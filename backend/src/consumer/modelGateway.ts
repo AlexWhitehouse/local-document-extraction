@@ -13,6 +13,7 @@ import { MAX_RENDERED_PDF_BYTES, renderPdfPages, withPdfOperationCapacity } from
 import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
 import { createByteBudget } from "../lib/byteBudget";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
+import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
 import { localMemoryLimits } from "../localMemoryLimits";
 import { readModelCallUsage, type ModelCallObserver } from "./modelUsage";
 
@@ -465,9 +466,7 @@ function buildObjectAnswerSchema(field: FieldDefinition): JsonObject {
   };
 }
 
-function readObjectSchemaColumns(
-  description: string,
-): Array<{ key: string; dataType: "string" | "number" | "boolean" | "date" }> {
+function readObjectSchemaColumns(description: string): Array<{ key: string; dataType: TemplateColumnDataType }> {
   const schemaJson = readObjectSchemaBlock(description);
 
   if (!schemaJson) {
@@ -490,7 +489,7 @@ function readObjectSchemaColumns(
       const key = isString(column.key) ? column.key : "";
       const dataType = column.data_type;
 
-      if (!key || (dataType !== "string" && dataType !== "number" && dataType !== "boolean" && dataType !== "date")) {
+      if (!key || !isTemplateColumnDataType(dataType)) {
         return [];
       }
 

@@ -9,8 +9,15 @@ import {
   stripObjectMarkers,
 } from "../../../../shared/templateMarkers.ts";
 import { normalizeTemplateTags } from "../../../../shared/templateTags.ts";
-
-export const DATA_TYPES = ["string", "number", "boolean", "date", "object", "array", "array<object>"];
+import {
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  MAX_TEMPLATE_TABLE_FIELDS,
+  isTableType,
+  isTemplateColumnDataType,
+  isTemplateDataType,
+  normalizeTemplateName,
+  templateIdentity,
+} from "../../../../shared/templateVocabulary.ts";
 
 const DATA_TYPE_LABELS = {
   string: "Text",
@@ -25,10 +32,6 @@ const DATA_TYPE_LABELS = {
 export function getDataTypeLabel(dataType) {
   return DATA_TYPE_LABELS[dataType] ?? dataType;
 }
-
-export const OBJECT_SCHEMA_DATA_TYPES = ["string", "number", "boolean", "date"];
-
-export const MAX_TEMPLATE_OBJECT_COLUMNS = 20;
 
 export const EMPTY_OBJECT_COLUMN = {
   key: "",
@@ -57,8 +60,8 @@ function normalizeFields(fields, options = {}) {
       throw new Error(`Field ${index + 1}: must be an object`);
     }
 
-    const name = normalizeFieldName(field.name);
-    const id = toFieldId(name);
+    const name = normalizeTemplateName(String(field.name || ""));
+    const id = templateIdentity(name);
     const description = String(field.description || "").trim();
     const dataType = normalizeDataType(field.data_type);
 
@@ -80,7 +83,7 @@ function normalizeFields(fields, options = {}) {
       throw new Error(`Field ${index + 1}: description is required`);
     }
 
-    if (!DATA_TYPES.includes(dataType)) {
+    if (!isTemplateDataType(dataType)) {
       throw new Error(`Field ${index + 1}: unsupported type "${dataType}"`);
     }
 
@@ -127,7 +130,7 @@ function normalizeFields(fields, options = {}) {
 
   const tableFieldCount = normalizedFields.filter((field) => isObjectLikeType(field.data_type)).length;
 
-  if (tableFieldCount > 1) {
+  if (tableFieldCount > MAX_TEMPLATE_TABLE_FIELDS) {
     throw new Error("A Template may contain at most one table-shaped Template field");
   }
 
@@ -135,9 +138,7 @@ function normalizeFields(fields, options = {}) {
 }
 
 export function isObjectLikeType(dataType) {
-  const normalized = normalizeDataType(dataType);
-
-  return normalized === "object" || normalized === "array<object>";
+  return isTableType(normalizeDataType(dataType));
 }
 
 export function normalizeDataType(value) {
@@ -153,7 +154,7 @@ export function normalizeDataType(value) {
 
   const lowered = raw.toLowerCase();
 
-  if (DATA_TYPES.includes(lowered)) {
+  if (isTemplateDataType(lowered)) {
     return lowered;
   }
 
@@ -164,21 +165,13 @@ export function sanitizeFieldName(value) {
   return String(value || "").replace(/[^a-zA-Z0-9 ]+/g, "");
 }
 
-function normalizeFieldName(value) {
-  return sanitizeFieldName(value).trim().replace(/\s+/g, " ");
-}
-
-export function toFieldId(name) {
-  return normalizeFieldName(name).toLowerCase().replace(/\s+/g, "_");
-}
-
 export function normalizeObjectSchema(schema) {
   const rawColumns = Array.isArray(schema?.columns) ? schema.columns : [];
 
   const columns = rawColumns.map((column) => ({
     heading: sanitizeFieldName(String(column?.heading || "")).replace(/\s+/g, " "),
-    key: toFieldId(String(column?.heading || "")),
-    data_type: OBJECT_SCHEMA_DATA_TYPES.includes(String(column?.data_type || "")) ? String(column.data_type) : "string",
+    key: templateIdentity(String(column?.heading || "")),
+    data_type: isTemplateColumnDataType(String(column?.data_type || "")) ? String(column.data_type) : "string",
     description: String(column?.description || ""),
   }));
 
@@ -203,7 +196,7 @@ function validateObjectColumns(columns, fieldIndex) {
 
   const normalized = columns.map((column, columnIndex) => {
     const heading = String(column.heading || "").trim();
-    const key = toFieldId(heading);
+    const key = templateIdentity(heading);
     const description = String(column.description || "").trim();
     const dataType = String(column.data_type || "").trim();
 
@@ -215,7 +208,7 @@ function validateObjectColumns(columns, fieldIndex) {
       throw new Error(`Field ${fieldIndex + 1}, column ${columnIndex + 1}: heading must include letters or numbers`);
     }
 
-    if (!OBJECT_SCHEMA_DATA_TYPES.includes(dataType)) {
+    if (!isTemplateColumnDataType(dataType)) {
       throw new Error(`Field ${fieldIndex + 1}, column ${columnIndex + 1}: unsupported column type`);
     }
 
@@ -297,12 +290,12 @@ function extractObjectMetadata(description) {
 export function hydrateFieldFromTemplate(field) {
   const { baseDescription, objectSchema } = extractObjectMetadata(field.description);
 
-  const sanitizedName = normalizeFieldName(field.name);
+  const sanitizedName = normalizeTemplateName(String(field.name || ""));
   const normalizedDataType = normalizeDataType(field.data_type);
 
   const hydrated = {
     ...field,
-    id: toFieldId(sanitizedName),
+    id: templateIdentity(sanitizedName),
     name: sanitizedName,
     description: baseDescription,
     data_type: normalizedDataType || "string",

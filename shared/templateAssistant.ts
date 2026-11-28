@@ -1,17 +1,27 @@
 import { isString, isNumber, isJsonArray, type JsonValue, type JsonObject } from "./json";
 import {
-  COLUMN_DATA_TYPES,
-  TEMPLATE_DATA_TYPES,
   diagnoseTemplateDraft,
   isRecord,
-  isTableType,
   templateColumns,
-  templateIdentity,
   templateObjectMetadata,
-  normalizeTemplateName,
   type DraftRecord,
   type TemplateDiagnostic,
 } from "./templateDiagnostics";
+import {
+  COLUMN_DATA_TYPES,
+  MAX_TEMPLATE_FIELDS,
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  TABLE_DATA_TYPES,
+  TEMPLATE_DATA_TYPES,
+  isTableType,
+  isTemplateColumnDataType,
+  isTemplateDataType,
+  normalizeTemplateName,
+  templateIdentity,
+  type TemplateColumnDataType,
+  type TemplateDataType,
+  type TemplateTableDataType,
+} from "./templateVocabulary";
 
 export * from "./templateDiagnostics";
 
@@ -50,14 +60,14 @@ export type AssistantObservation = {
   references: EvidenceReference[];
 };
 
-type ProposedColumn = { heading: string; description: string; data_type: (typeof COLUMN_DATA_TYPES)[number] };
+type ProposedColumn = { heading: string; description: string; data_type: TemplateColumnDataType };
 
-type ProposedSchema = { mode?: "table"; data_type?: "object" | "array<object>"; columns: ProposedColumn[] };
+type ProposedSchema = { mode?: "table"; data_type?: TemplateTableDataType; columns: ProposedColumn[] };
 
 type ProposedField = {
   name: string;
   description: string;
-  data_type: (typeof TEMPLATE_DATA_TYPES)[number];
+  data_type: TemplateDataType;
   object_schema?: ProposedSchema | null;
 };
 
@@ -154,8 +164,7 @@ function validateColumn(value: JsonValue | undefined, partial = false): void {
 
   if (own(column, "description")) textValue(column.description, "column.description");
 
-  if (own(column, "data_type") && !COLUMN_DATA_TYPES.some((type) => type === column.data_type))
-    fail("Unsupported column data_type");
+  if (own(column, "data_type") && !isTemplateColumnDataType(column.data_type)) fail("Unsupported column data_type");
 }
 
 function validateSchema(value: JsonValue | undefined): void {
@@ -166,8 +175,8 @@ function validateSchema(value: JsonValue | undefined): void {
 
   if (own(schema, "data_type") && !isTableType(schema.data_type)) fail("object_schema.data_type must be a table type");
 
-  if (!isJsonArray(schema.columns) || !schema.columns.length || schema.columns.length > 20)
-    fail("object_schema.columns must contain 1 to 20 columns");
+  if (!isJsonArray(schema.columns) || !schema.columns.length || schema.columns.length > MAX_TEMPLATE_OBJECT_COLUMNS)
+    fail(`object_schema.columns must contain 1 to ${MAX_TEMPLATE_OBJECT_COLUMNS} columns`);
   schema.columns.forEach((column: JsonValue | undefined) => validateColumn(column));
 }
 
@@ -195,8 +204,7 @@ function validateField(value: JsonValue | undefined, partial = false): void {
       fail("Field instructions must be plain text; use object_schema for column changes");
   }
 
-  if (own(field, "data_type") && !TEMPLATE_DATA_TYPES.some((type) => type === field.data_type))
-    fail("Unsupported field data_type");
+  if (own(field, "data_type") && !isTemplateDataType(field.data_type)) fail("Unsupported field data_type");
 
   if (own(field, "object_schema")) validateSchema(field.object_schema);
 
@@ -969,7 +977,7 @@ Operations:
 {op:"add_column",fieldIndex,expectName:string|null,after:number|null,column:{heading,description,data_type}};
 {op:"update_column",fieldIndex,expectName:string|null,columnIndex,expectHeading:string|null,set:{heading?,description?,data_type?}};
 {op:"remove_column",fieldIndex,expectName:string|null,columnIndex,expectHeading:string|null}.
-Every target index addresses the BASE draft, and expectName/expectHeading must exactly equal the raw base value (null only for missing values). after is a base index, -1 to prepend, or null to append. Do not supply ids or keys; identities derive from names/headings. object_schema is {mode?:"table",data_type?:"object"|"array<object>",columns:[{heading,description,data_type}]} or null to remove it. Field types: string, number, boolean, date, object, array, array<object>. Column types: string, number, boolean, date. Plain instructions must never contain internal OBJECT_SCHEMA/OBJECT_TABLE_GUIDANCE markers. At most 20 groups, 25 operations per group, 100 operations total, 50 resulting fields, 20 table columns and one table-shaped field. Metadata changes require the user's request. Table conversions and explicit schema addition/removal must be in the SAME atomic group. No overlapping writes, removed targets, schema replacement mixed with column edits, unknown dependencies or cycles. Independent edits go in independently selectable groups; only inseparable edits go together. Preserve unrelated raw values and order. Do not repair unrelated issues silently. If unsupported or ambiguous, explain the limitation and return no groups. Keep the response below 64 KiB.`;
+Every target index addresses the BASE draft, and expectName/expectHeading must exactly equal the raw base value (null only for missing values). after is a base index, -1 to prepend, or null to append. Do not supply ids or keys; identities derive from names/headings. object_schema is {mode?:"table",data_type?:${TABLE_DATA_TYPES.map((type) => JSON.stringify(type)).join("|")},columns:[{heading,description,data_type}]} or null to remove it. Field types: ${TEMPLATE_DATA_TYPES.join(", ")}. Column types: ${COLUMN_DATA_TYPES.join(", ")}. Plain instructions must never contain internal OBJECT_SCHEMA/OBJECT_TABLE_GUIDANCE markers. At most 20 groups, 25 operations per group, 100 operations total, ${MAX_TEMPLATE_FIELDS} resulting fields, ${MAX_TEMPLATE_OBJECT_COLUMNS} table columns and one table-shaped field. Metadata changes require the user's request. Table conversions and explicit schema addition/removal must be in the SAME atomic group. No overlapping writes, removed targets, schema replacement mixed with column edits, unknown dependencies or cycles. Independent edits go in independently selectable groups; only inseparable edits go together. Preserve unrelated raw values and order. Do not repair unrelated issues silently. If unsupported or ambiguous, explain the limitation and return no groups. Keep the response below 64 KiB.`;
 
 export const SUGGESTION_LIMITS = Object.freeze({
   suggestions: 6,

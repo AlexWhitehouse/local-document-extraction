@@ -21,6 +21,12 @@ import {
   validateSuggestionOutput,
   type EvidenceContext,
 } from "../../../shared/templateAssistant";
+import {
+  COLUMN_DATA_TYPES,
+  MAX_TEMPLATE_FIELDS,
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  TEMPLATE_DATA_TYPES,
+} from "../../../shared/templateVocabulary";
 import { HttpError } from "../lib/http";
 
 export const ASSISTANCE_LIMITS = {
@@ -186,7 +192,7 @@ Mix two kinds of suggestion, problems first:
 2. Useful MISSING fields or table columns that fit this Template's purpose. Check existing names AND instructions for equivalent information already captured, including under another name. Each request must specify the proposed name, supported type, and concrete extraction instructions. Do not assume a date convention, currency, tax jurisdiction, or unseen document contents.
 When a stored result is supplied, prioritise its fields whose status is not_found, invalid_type, unreadable or error, or whose confidence is below 0.6: suggest requests that would make those fields extract reliably, citing the field in the reason. A missing value may be genuinely absent from that document, so phrase the cause as possible.
 When evaluationEvidence is supplied, prioritise its failing fields. Each failure pairs the candidate's value (model output) with an Expected answer the user verified, which is ground truth for that document. Suggest general guidance fixes; never copy expected values into instructions as fixed answers.
-Respect the supported schema: at most 50 fields, one table-shaped field, and 20 columns in that table. Add columns to an existing table when appropriate instead of suggesting a second table. Field types: string, number, boolean, date, object, array, array<object>. Table column types: string, number, boolean, date.`;
+Respect the supported schema: at most ${MAX_TEMPLATE_FIELDS} fields, one table-shaped field, and ${MAX_TEMPLATE_OBJECT_COLUMNS} columns in that table. Add columns to an existing table when appropriate instead of suggesting a second table. Field types: ${TEMPLATE_DATA_TYPES.join(", ")}. Table column types: ${COLUMN_DATA_TYPES.join(", ")}.`;
 
 /** One short, text-only model call. Suggestions only prefill the user's request; they never change the draft. */
 export async function suggestTemplateRequests(

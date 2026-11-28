@@ -7,7 +7,8 @@ import {
   type JsonValue,
   type JsonObject,
 } from "../../../shared/json";
-import type { DataType, FieldDefinition } from "../lib/types";
+import type { TemplateDataType } from "../../../shared/templateVocabulary";
+import type { FieldDefinition } from "../lib/types";
 
 export type ModelFieldResult = {
   field_id: string;
@@ -88,7 +89,7 @@ function isPlainObject(value: JsonValue | undefined): value is JsonObject {
   return isJsonObject(value);
 }
 
-function normalizeByType(dataType: DataType, value: JsonValue | undefined): TypedAnswer {
+function normalizeByType(dataType: TemplateDataType, value: JsonValue | undefined): TypedAnswer {
   if (value === null || value === undefined) return { ok: true, value: null, normalized: null };
 
   switch (dataType) {

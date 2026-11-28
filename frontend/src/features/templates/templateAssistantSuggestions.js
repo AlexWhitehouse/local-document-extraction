@@ -1,11 +1,10 @@
+import { SUGGESTION_LIMITS, templateColumns } from "../../../../shared/templateAssistant.ts";
 import {
   MAX_TEMPLATE_FIELDS,
   MAX_TEMPLATE_OBJECT_COLUMNS,
-  SUGGESTION_LIMITS,
   isTableType,
-  templateColumns,
   templateIdentity,
-} from "../../../../shared/templateAssistant.ts";
+} from "../../../../shared/templateVocabulary.ts";
 import { weakResultFields } from "../documents/templateImprovement.js";
 
 const named = (field) => String(field?.name || "").trim();

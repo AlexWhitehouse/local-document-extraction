@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { diagnoseTemplateDraft, groupIssuesByLocation } from "../../../../shared/templateAssistant.ts";
+import {
+  COLUMN_DATA_TYPES,
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  TEMPLATE_DATA_TYPES,
+  isTemplateColumnDataType,
+  isTemplateDataType,
+  templateIdentity,
+} from "../../../../shared/templateVocabulary.ts";
 import { focusDiagnostic } from "./focusDiagnostic.js";
 import { issueMessage, issueRemedy } from "./issueMessages.js";
 import { Field, Select, TextInput, Textarea } from "../ui/Field.jsx";
@@ -16,16 +24,12 @@ import { createNotifier, defaultToast } from "../../lib/notify";
 import { insertAt } from "../../lib/lists";
 
 import {
-  DATA_TYPES,
   EMPTY_FIELD,
   EMPTY_OBJECT_COLUMN,
-  MAX_TEMPLATE_OBJECT_COLUMNS,
-  OBJECT_SCHEMA_DATA_TYPES,
   getDataTypeLabel,
   isObjectLikeType,
   normalizeDataType,
   sanitizeFieldName,
-  toFieldId,
 } from "./templateFields.js";
 
 const defaultShowActionToast = createNotifier(defaultToast);
@@ -151,7 +155,7 @@ export function TemplateFieldEditor({
           return {
             ...field,
             name: sanitizedName,
-            id: toFieldId(sanitizedName),
+            id: templateIdentity(sanitizedName),
           };
         }
 
@@ -211,7 +215,7 @@ export function TemplateFieldEditor({
           return {
             ...column,
             heading: sanitizedHeading,
-            key: toFieldId(sanitizedHeading),
+            key: templateIdentity(sanitizedHeading),
           };
         }
 
@@ -291,7 +295,7 @@ export function TemplateFieldEditor({
 
     const copy = {
       ...source,
-      id: toFieldId(copyName),
+      id: templateIdentity(copyName),
       name: copyName,
       object_schema: source.object_schema ? structuredClone(source.object_schema) : undefined,
     };
@@ -403,7 +407,7 @@ export function TemplateFieldEditor({
                   value={activeField.data_type}
                   onChange={(event) => updateField(activeFieldIndex, "data_type", event.target.value)}
                 >
-                  {!DATA_TYPES.includes(activeField.data_type) && (
+                  {!isTemplateDataType(activeField.data_type) && (
                     <option value={activeField.data_type}>{activeField.data_type || "Choose a type"}</option>
                   )}
                   {activeField.data_type === "array" ? (
@@ -411,7 +415,7 @@ export function TemplateFieldEditor({
                       {getDataTypeLabel("array")}
                     </option>
                   ) : null}
-                  {DATA_TYPES.flatMap((dataType) =>
+                  {TEMPLATE_DATA_TYPES.flatMap((dataType) =>
                     dataType === "array"
                       ? []
                       : [
@@ -653,10 +657,10 @@ function ObjectSchemaModal({
                           value={column.data_type}
                           onChange={(event) => onUpdateColumn(columnIndex, "data_type", event.target.value)}
                         >
-                          {!OBJECT_SCHEMA_DATA_TYPES.includes(column.data_type) && (
+                          {!isTemplateColumnDataType(column.data_type) && (
                             <option value={column.data_type}>{column.data_type || "Choose a type"}</option>
                           )}
-                          {OBJECT_SCHEMA_DATA_TYPES.map((dataType) => (
+                          {COLUMN_DATA_TYPES.map((dataType) => (
                             <option key={dataType} value={dataType}>
                               {getDataTypeLabel(dataType)}
                             </option>
