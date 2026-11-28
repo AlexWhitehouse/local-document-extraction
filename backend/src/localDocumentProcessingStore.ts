@@ -10,7 +10,7 @@ import type {
 import type { createModelCostStore } from "./localModelCosts";
 import type { createCostProjection } from "./workspaceCostProjection";
 import type { WorkspaceDocumentProcessingSettings } from "./workspaceDocumentProcessing";
-import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessment";
+import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessmentContract";
 import type { ProcessingCosts } from "../../shared/processingCosts";
 import type { PacketStatus } from "../../shared/documentStatuses";
 import { isBoolean, isJsonArray, isJsonObject, isNumber, isString, parseJson, type JsonValue } from "../../shared/json";

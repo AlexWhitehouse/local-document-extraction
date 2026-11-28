@@ -15,7 +15,7 @@ import {
   CLASSIFICATION_RULES, SPLIT_RULES, classificationSchema, splitSchema, candidateMetadata, feedback,
   validateDocumentClassification, validateSplitPlan, DocumentAssessmentValidationError,
   record, keys, explanation, evidence,
-} from "./consumer/documentAssessment";
+} from "./consumer/documentAssessmentContract";
 import { readModelCallUsage, type ModelCallObserver, type ModelCallUsage } from "./consumer/modelUsage";
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } from "./lib/pdfPageOperations";

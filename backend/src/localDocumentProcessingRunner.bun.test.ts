@@ -9,7 +9,7 @@ import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/workspaceModelFixture";
-import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessment";
+import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalRetainedSourceObjects, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";

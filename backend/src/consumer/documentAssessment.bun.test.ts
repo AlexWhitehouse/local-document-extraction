@@ -3,12 +3,8 @@ import { isString, type JsonValue } from "../../../shared/json";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { PDFDocument } from "pdf-lib";
 import { loadImage } from "@napi-rs/canvas";
-import {
-  classifyDocument,
-  assessDocumentSplit,
-  validateSplitPlan,
-  DOCUMENT_ASSESSMENT_LIMITS,
-} from "./documentAssessment";
+import { classifyDocument, assessDocumentSplit } from "./documentAssessment";
+import { validateSplitPlan, DOCUMENT_ASSESSMENT_LIMITS } from "./documentAssessmentContract";
 import { materializePdfPages } from "../lib/pdfPageOperations";
 
 const config = {
