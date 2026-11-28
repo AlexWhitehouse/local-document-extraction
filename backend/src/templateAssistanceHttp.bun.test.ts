@@ -1,29 +1,13 @@
-import { textRequestBody } from "./testing/requestFixture";
-import type { JsonValue, JsonObject } from "../../shared/json";
-import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createLocalApplication } from "./localApplication";
-import type { LocalAuth } from "./localAuth";
-
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
+import { expect, test } from "bun:test";
+import type { JsonValue, JsonObject } from "../../shared/json";
+import { getModelPreparationSnapshot } from "./consumer/modelGateway";
+import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
-import { configureTestWorkspace } from "./testing/workspaceModelFixture";
-import { getModelPreparationSnapshot } from "./consumer/modelGateway";
-import { REVIEW_REQUEST } from "./consumer/templateAssistance";
-
-const cleanups: (() => void)[] = [];
-
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-});
+import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
 
 const draft = {
   name: "Invoice",
@@ -35,65 +19,49 @@ const base = { editorId: "editor_1", revision: 1, requestId: 1, scopeGeneration:
 
 const output = { explanation: "The Total field requests the total due.", observations: [], groups: [] };
 
-function fixture(
-  options: {
-    configured?: boolean;
-    sequential?: boolean;
-    timeout?: number;
-    assistantModel?: string;
-    sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
-    sourceObjects?: LocalRetainedSourceObjects;
-  } = {},
-) {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "template-assistance-"));
-  cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
+const responder = (value: JsonValue) => () =>
+  Response.json({ choices: [{ message: { content: JSON.stringify(value) } }] });
 
-  if (options.configured !== false)
-    configureTestWorkspace({
-      stateDirectory,
-      workspaceId: "workspace_a",
-      modelName: "workspace-model",
-      assistantModel: options.assistantModel
-        ? { model_name: options.assistantModel, supports_pdf_input: false, supports_structured_output: false }
-        : undefined,
-    });
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
-  const operations = createLocalWorkspaceProductOperations();
-  const workspace = workspaceFixture({ id: "workspace_a", name: "A", max_source_file_bytes: 100 });
+const respondWithOutput = responder(output);
 
-  const workspaceControl = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
-      [workspace.id, "workspace_b"].includes(workspaceId) && userId === "member"
-        ? workspaceFixture({ ...workspace, id: workspaceId, role: "member" })
-        : null,
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "inbound" ? workspace : null),
+function fixture({
+  configured = true,
+  sequential = false,
+  timeout,
+  assistantModel,
+  sourceFileStore,
+  sourceObjects,
+}: {
+  configured?: boolean;
+  sequential?: boolean;
+  timeout?: number;
+  assistantModel?: string;
+  sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
+  sourceObjects?: LocalRetainedSourceObjects;
+} = {}) {
+  const shared = createTemplateHttpFixture({
+    gatewayResponse: respondWithOutput,
+    additionalWorkspaceIds: ["workspace_b"],
+    configured,
+    timeout,
+    sourceFileStore,
+    sourceObjects,
+    ...(assistantModel && {
+      assistantModel: {
+        model_name: assistantModel,
+        supports_pdf_input: false,
+        supports_structured_output: false,
+      },
+    }),
   });
 
-  const auth: LocalAuth = {
-    handler: async () => new Response(null),
-    getSession: async (request) => {
-      const id = request.headers.get("cookie");
+  const { application, registry, workspace } = shared;
+  const store = registry.acquire({ workspaceId: workspace.id, mode: "create" });
 
-      return id ? { id, email: "test@example.com", name: "Test user" } : null;
-    },
-  };
+  if (!store) throw new Error("Could not acquire the test Workspace store");
+  shared.cleanup.defer(store.release);
 
-  const application = createLocalApplication({
-    stateDirectory,
-    auth,
-    workspaceControl,
-    productStoreRegistry: registry,
-    workspaceProductOperations: operations,
-    modelGatewayRequestTimeoutMs: options.timeout,
-    sourceFileStore: options.sourceFileStore?.(stateDirectory),
-    sourceObjects: options.sourceObjects,
-  });
-
-  const store = registry.acquire({ workspaceId: workspace.id, mode: "create" })!;
-  cleanups.push(store.release);
-
-  if (options.sequential) {
+  if (sequential) {
     const configuration = store.store.getModelConfiguration()!;
     store.store.putModelConfiguration({
       expectedRevision: configuration.revision,
@@ -133,26 +101,6 @@ function fixture(
         headers: { ...headers, ...customHeaders },
       }),
     );
-
-  const files = () => {
-    try {
-      return readdirSync(join(stateDirectory, "temporary", "submissions"));
-    } catch {
-      return [];
-    }
-  };
-
-  const mockGateway = (
-    impl: typeof fetch = Object.assign(
-      async () => Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] }),
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  ) => {
-    const mock = spyOn(globalThis, "fetch").mockImplementation(impl);
-    cleanups.push(() => mock.mockRestore());
-
-    return mock;
-  };
 
   const seedJob = (
     jobId = "job_a",
@@ -214,40 +162,18 @@ function fixture(
       }),
     );
 
-  return {
-    application,
-    submit,
-    suggest,
-    get,
-    registry,
-    store: store.store,
-    seedJob,
-    files,
-    mockGateway,
-    stateDirectory,
-    operations,
-  };
+  return { ...shared, submit, suggest, get, store: store.store, seedJob };
 }
-
-const responder = (value: JsonValue): typeof fetch =>
-  Object.assign(async () => Response.json({ choices: [{ message: { content: JSON.stringify(value) } }] }), {
-    preconnect: globalThis.fetch.preconnect,
-  });
 
 test("text-only explanation accepts an invalid draft, echoes identity, reserves memory, and makes no product writes", async () => {
   const f = fixture();
   let memory = 0;
 
-  const fetch = f.mockGateway(
-    Object.assign(
-      async () => {
-        memory = getModelPreparationSnapshot().reservedBytes;
+  f.gateway.respondWith(() => {
+    memory = getModelPreparationSnapshot().reservedBytes;
 
-        return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
-      },
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
+    return respondWithOutput();
+  });
 
   const response = await f.submit({ draft: { ...draft, name: "", fields: [] } });
   expect(response.status).toBe(200);
@@ -260,15 +186,14 @@ test("text-only explanation accepts an invalid draft, echoes identity, reserves 
   expect(getModelPreparationSnapshot().reservedBytes).toBe(0);
   expect(f.store.listTemplates()).toEqual([]);
   expect(f.store.listExtractionJobs()).toEqual([]);
-  expect(JSON.parse(textRequestBody(fetch.mock.calls[0][1]!.body)).model).toBe("workspace-model");
+  expect(JSON.parse(f.gateway.requests[0].body).model).toBe("workspace-model");
 });
 
 test("an empty edit request asks the model to review the draft", async () => {
   const f = fixture();
-  const gateway = f.mockGateway(responder(output));
   const response = await f.submit({ action: "edit", instructions: "" });
   expect(response.status).toBe(200);
-  const modelRequest = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  const modelRequest = JSON.parse(f.gateway.requests[0].body);
   const message = JSON.parse(modelRequest.messages[1].content[0].text);
   expect(message).toMatchObject({ action: "edit", userRequest: REVIEW_REQUEST });
   expect(modelRequest.messages[0].content).toContain("For a question, answer it in the explanation");
@@ -276,7 +201,6 @@ test("an empty edit request asks the model to review the draft", async () => {
 
 test("authorization and configuration are checked before reading samples and errors are no-store", async () => {
   const f = fixture({ configured: false });
-  const gateway = f.mockGateway();
 
   for (const [headers, status] of [
     [{}, 409],
@@ -288,7 +212,7 @@ test("authorization and configuration are checked before reading samples and err
     expect(response.headers.get("cache-control")).toBe("no-store");
   }
 
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
   expect(f.files()).toEqual([]);
 });
 
@@ -300,7 +224,6 @@ test.each([
 ])("%s %s requires a Workspace member's browser session", async (method, path) => {
   const f = fixture();
   f.seedJob();
-  const gateway = f.mockGateway();
 
   for (const authorization of ["Bearer inbound", "Bearer invalid", "Basic ignored", ""]) {
     for (const cookie of [undefined, "member"]) {
@@ -330,14 +253,13 @@ test.each([
     expect(response.headers.get("cache-control")).toBe("no-store");
   }
 
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
   expect(f.files()).toEqual([]);
   expect(f.store.getExtractionJobSummary("job_a")?.status).toBe("completed");
 });
 
 test("unsupported evidence and assistance request properties are rejected for frontend sessions", async () => {
   const f = fixture();
-  f.mockGateway();
 
   for (const payload of [
     { result: {} },
@@ -352,7 +274,7 @@ test("unsupported evidence and assistance request properties are rejected for fr
 
 test("sample limits and strict malformed output leave no temporary files", async () => {
   const f = fixture();
-  const gateway = f.mockGateway(responder({ ...output, unsupported: true }));
+  f.gateway.respondWith(responder({ ...output, unsupported: true }));
 
   for (const opts of [
     { size: 101 },
@@ -364,9 +286,9 @@ test("sample limits and strict malformed output leave no temporary files", async
     expect(f.files()).toEqual([]);
   }
 
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
   expect((await f.submit({}, { size: 4 })).status).toBe(422);
-  expect(gateway).toHaveBeenCalledTimes(3);
+  expect(f.gateway.requests).toHaveLength(3);
   expect(f.files()).toEqual([]);
 });
 
@@ -398,29 +320,27 @@ test("paginated picker is completed-only and returns historical fields after Tem
 test("result-only evidence is labeled and historical, missing selected jobs and oversized results fail", async () => {
   const f = fixture();
   f.seedJob();
-  const gateway = f.mockGateway();
   const response = await f.submit({ jobId: "job_a" });
   expect(response.status).toBe(200);
   expect((await response.json()).evidence).toMatchObject({
     source: "no_binary_source_supplied",
     job: { template_version: 1 },
   });
-  expect(JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body)).messages[1].content[0].text).toContain(
+  expect(JSON.parse(f.gateway.requests[0].body).messages[1].content[0].text).toContain(
     "Historical total guidance",
   );
   expect((await f.submit({ jobId: "missing" })).status).toBe(404);
   f.seedJob("job_huge", "x".repeat(128 * 1024));
   expect((await f.submit({ jobId: "job_huge" })).status).toBe(413);
-  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(f.gateway.requests).toHaveLength(1);
 });
 
 test("chosen retained sources are explicit and unavailable sources never silently reduce evidence", async () => {
   const f = fixture();
   f.seedJob("job_a", 12, true);
-  const gateway = f.mockGateway();
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true })).status).toBe(404);
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true }, { size: 4 })).status).toBe(400);
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
   const files = createLocalSourceFileStore({ stateDirectory: f.stateDirectory });
   await files.write({
     workspaceId: "workspace_a",
@@ -452,8 +372,7 @@ test("a local store without an opener reports missing retained evidence", async 
 });
 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
-  const database = new Database(":memory:");
-  cleanups.push(() => database.close());
+  using database = new Database(":memory:");
   const manifest = createLocalSourceObjectManifest(database);
   const key = "retained-job-a";
   let missing = true;
@@ -519,51 +438,45 @@ test("remote evidence releases its read slot after a failed open, a probe and an
 test("false model evidence references are rejected with bounded retries", async () => {
   const f = fixture();
 
-  const gateway = f.mockGateway(
+  f.gateway.respondWith(
     responder({ ...output, observations: [{ kind: "observation", text: "Seen", references: [{ scope: "sample" }] }] }),
   );
 
   expect((await f.submit()).status).toBe(422);
-  expect(gateway).toHaveBeenCalledTimes(3);
+  expect(f.gateway.requests).toHaveLength(3);
 });
 
 test("gateway transport response bounds cancel the stream without exposing content", async () => {
   const f = fixture();
-  let cancelled = false;
-  f.mockGateway(
-    Object.assign(
-      async () =>
-        new Response(
-          new ReadableStream({
-            pull(controller) {
-              controller.enqueue(new Uint8Array(600 * 1024));
-            },
-            cancel() {
-              cancelled = true;
-            },
-          }),
-        ),
-      { preconnect: globalThis.fetch.preconnect },
-    ),
+  const cancelled = Promise.withResolvers<boolean>();
+
+  f.gateway.respondWith(
+    () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            // Leave the stream open so cancellation is observable on the server.
+            controller.enqueue(new Uint8Array(600 * 1024));
+          },
+          cancel() {
+            cancelled.resolve(true);
+          },
+        }),
+      ),
   );
   expect((await f.submit()).status).toBe(502);
-  expect(cancelled).toBe(true);
+  expect(await cancelled.promise).toBe(true);
 });
 
 test("cancellation and job deletion cancel pending work and cleanup the sample", async () => {
   const f = fixture();
   f.seedJob();
   let deletion: Promise<void> | undefined;
-  f.mockGateway(
-    Object.assign(
-      async () => {
-        deletion = f.operations.beginDocumentDeletion({ workspaceId: "workspace_a", jobId: "job_a" });
+  f.gateway.respondWith(() => {
+    deletion = f.operations.beginDocumentDeletion({ workspaceId: "workspace_a", jobId: "job_a" });
 
-        return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
-      },
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
+    return respondWithOutput();
+  });
   expect((await f.submit({ jobId: "job_a" }, { size: 4 })).status).toBe(499);
   await deletion;
   f.operations.completeDocumentDeletion({ workspaceId: "workspace_a", jobId: "job_a" });
@@ -583,24 +496,19 @@ test("text-only requests obey Workspace sequential calls and cancelled waiters r
     resolveFirst = resolve;
   });
 
-  const gateway = f.mockGateway(
-    Object.assign(
-      async () => {
-        entered();
-        await pending;
+  f.gateway.respondWith(async () => {
+    entered();
+    await pending;
 
-        return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
-      },
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
+    return respondWithOutput();
+  });
 
   const first = f.submit();
   await started;
   const controller = new AbortController();
   const second = f.submit({}, { signal: controller.signal });
   await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(f.gateway.requests).toHaveLength(1);
   controller.abort();
   expect((await second).status).toBe(499);
   resolveFirst();
@@ -612,7 +520,7 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
   const f = fixture();
   f.seedJob();
 
-  const gateway = f.mockGateway(
+  f.gateway.respondWith(
     responder({
       ...output,
       observations: [
@@ -632,7 +540,7 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
     source: "separate_uploaded_sample",
     sample_name: "sample.png",
   });
-  gateway.mockImplementation(
+  f.gateway.respondWith(
     responder({
       ...output,
       observations: [
@@ -652,8 +560,8 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
     sample_name: "sample.png",
   });
 
-  for (const call of gateway.mock.calls) {
-    const modelRequest = JSON.parse(textRequestBody(call[1]!.body));
+  for (const request of f.gateway.requests) {
+    const modelRequest = JSON.parse(request.body);
     expect(modelRequest.messages[1].content[1].type).toBe("image_url");
     expect(modelRequest.messages[1].content[1].image_url.url).toContain("data:image/png;base64,");
   }
@@ -671,36 +579,30 @@ test("a job in another authorized Workspace cannot be used or enumerated by gues
     other.release();
   }
 
-  const gateway = f.mockGateway();
   expect((await f.get("/private_b", { "x-workspace-id": "workspace_b" })).status).toBe(200);
   expect((await f.get("/private_b")).status).toBe(404);
   expect((await (await f.get("")).json()).jobs).toEqual([]);
   expect((await f.submit({ jobId: "private_b" })).status).toBe(404);
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
 });
 
 test("the configured whole-request deadline aborts model IO and releases sample and admission", async () => {
-  const f = fixture({ timeout: 50 });
-  let aborted = false;
-  f.mockGateway(
-    Object.assign(
-      async (_url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]) => {
-        return new Promise<Response>((_resolve, reject) => {
-          const cancel = () => {
-            aborted = true;
-            reject(new DOMException("Cancelled", "AbortError"));
-          };
+  // Give the loopback request time to arrive before the deadline.
+  const f = fixture({ timeout: 200 });
+  const aborted = Promise.withResolvers<boolean>();
 
-          if (options?.signal?.aborted) cancel();
-          else options?.signal?.addEventListener("abort", cancel, { once: true });
-        });
-      },
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
+  f.gateway.respondWith(async (request) => {
+    const cancel = () => aborted.resolve(true);
+
+    if (request.signal.aborted) cancel();
+    else request.signal.addEventListener("abort", cancel, { once: true });
+    await aborted.promise;
+
+    return new Response(null, { status: 499 });
+  });
   const response = await f.submit({}, { size: 4 });
   expect(response.status).toBe(499);
-  expect(aborted).toBe(true);
+  expect(await aborted.promise).toBe(true);
   expect(f.files()).toEqual([]);
   expect(getModelPreparationSnapshot().reservedBytes).toBe(0);
 });
@@ -718,7 +620,7 @@ const suggestionOutput = {
 test("suggestions use one text-only call with the draft, its diagnostics and job evidence, and never write", async () => {
   const f = fixture();
   f.seedJob("job_a", 12, true);
-  const gateway = f.mockGateway(responder(suggestionOutput));
+  f.gateway.respondWith(responder(suggestionOutput));
 
   const response = await f.suggest({
     jobId: "job_a",
@@ -732,8 +634,8 @@ test("suggestions use one text-only call with the draft, its diagnostics and job
     source: "model",
     suggestions: [{ id: "model-0", ...suggestionOutput.suggestions[0] }],
   });
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const sent = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  expect(f.gateway.requests).toHaveLength(1);
+  const sent = JSON.parse(f.gateway.requests[0].body);
   expect(sent.model).toBe("workspace-model");
   const context = JSON.parse(sent.messages[1].content);
   expect(context.action).toBeUndefined();
@@ -748,7 +650,7 @@ test("suggestions use one text-only call with the draft, its diagnostics and job
 
 test("one set of suggestion rules mixes possible issues with additions and uses the attached evidence", async () => {
   const f = fixture();
-  const gateway = f.mockGateway(responder({ suggestions: [] }));
+  f.gateway.respondWith(responder({ suggestions: [] }));
 
   const currentDraft = {
     ...draft,
@@ -769,8 +671,8 @@ test("one set of suggestion rules mixes possible issues with additions and uses 
   const response = await f.suggest({ draft: currentDraft, sampleName: "unseen.pdf" });
   expect(response.status).toBe(200);
   expect(await response.json()).toEqual({ source: "model", suggestions: [] });
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const sent = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  expect(f.gateway.requests).toHaveLength(1);
+  const sent = JSON.parse(f.gateway.requests[0].body);
   const rules = sent.messages[0].content;
   expect(rules).toContain("contents have NOT been read");
   expect(rules).toContain("stored results are model output, not verified answers");
@@ -790,7 +692,7 @@ test("one set of suggestion rules mixes possible issues with additions and uses 
 
   const withEvaluation = await f.suggest({ evaluation: evaluationEvidence() });
   expect(withEvaluation.status).toBe(200);
-  const evaluated = JSON.parse(textRequestBody(gateway.mock.calls[1][1]!.body));
+  const evaluated = JSON.parse(f.gateway.requests[1].body);
   expect(evaluated.messages[0].content).toContain("When evaluationEvidence is supplied, prioritise its failing fields");
   expect(JSON.parse(evaluated.messages[1].content).untrustedContext.evaluationEvidence.documents[0].failures[0]).toMatchObject({
     field_id: "total",
@@ -800,7 +702,7 @@ test("one set of suggestion rules mixes possible issues with additions and uses 
 
 test("suggestions reject malformed requests and unsupported output, and report a missing model configuration", async () => {
   const f = fixture();
-  const gateway = f.mockGateway(responder({ suggestions: [{ ...suggestionOutput.suggestions[0], reason: "" }] }));
+  f.gateway.respondWith(responder({ suggestions: [{ ...suggestionOutput.suggestions[0], reason: "" }] }));
 
   for (const payload of [
     { instructions: "x" },
@@ -813,11 +715,11 @@ test("suggestions reject malformed requests and unsupported output, and report a
     { evaluation: evaluationEvidence(), jobId: "job_a" },
   ])
     expect((await f.suggest(payload)).status).toBe(400);
-  expect(gateway).not.toHaveBeenCalled();
+  expect(f.gateway.requests).toHaveLength(0);
   const invalidOutput = await f.suggest();
   expect(invalidOutput.status).toBe(422);
   expect((await invalidOutput.json()).error.code).toBe("template_suggestions_invalid");
-  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(f.gateway.requests).toHaveLength(2);
   const unconfigured = fixture({ configured: false });
   const response = await unconfigured.suggest();
   expect(response.status).toBe(409);
@@ -828,14 +730,13 @@ test("suggestions reject malformed requests and unsupported output, and report a
 
 test("assistance and suggestions call the Workspace's Template assistant model with its capabilities", async () => {
   const f = fixture({ assistantModel: "assistant-model" });
-  const gateway = f.mockGateway(responder(output));
   expect((await f.submit()).status).toBe(200);
-  const assisted = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  const assisted = JSON.parse(f.gateway.requests[0].body);
   expect(assisted.model).toBe("assistant-model");
   expect(assisted).not.toHaveProperty("response_format");
-  gateway.mockImplementation(responder(suggestionOutput));
+  f.gateway.respondWith(responder(suggestionOutput));
   expect((await f.suggest()).status).toBe(200);
-  expect(JSON.parse(textRequestBody(gateway.mock.calls[1][1]!.body)).model).toBe("assistant-model");
+  expect(JSON.parse(f.gateway.requests[1].body).model).toBe("assistant-model");
 });
 
 const evaluationEvidence = (sampleDocument: string | null = null, verified = true) => ({
@@ -876,7 +777,7 @@ test("evaluation evidence needs no job or file, reaches the model as ground trut
   const f = fixture();
   f.seedJob();
 
-  const gateway = f.mockGateway(
+  f.gateway.respondWith(
     responder({
       ...output,
       observations: [
@@ -899,7 +800,7 @@ test("evaluation evidence needs no job or file, reaches the model as ground trut
   });
   expect(body.evidence.limitation).toContain("verified expected answers are ground truth");
 
-  const modelRequest = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  const modelRequest = JSON.parse(f.gateway.requests[0].body);
   expect(modelRequest.messages[0].content).toContain("treat each verified Expected answer as ground truth");
   expect(modelRequest.messages[0].content).toContain("stored Extraction results remain model output");
   const context = JSON.parse(modelRequest.messages[1].content[0].text).untrustedContext;
@@ -918,13 +819,13 @@ test("evaluation evidence needs no job or file, reaches the model as ground trut
     expect((await rejected.json()).error.code).toBe("invalid_template_assistance");
   }
 
-  expect(gateway.mock.calls).toHaveLength(1);
+  expect(f.gateway.requests).toHaveLength(1);
 });
 
 test("an evaluation document's original is labelled as the source of the failing results", async () => {
   const f = fixture();
 
-  const gateway = f.mockGateway(
+  f.gateway.respondWith(
     responder({
       ...output,
       observations: [{ kind: "hypothesis", text: "The original shows VAT.", references: [{ scope: "sample" }] }],
@@ -937,7 +838,7 @@ test("an evaluation document's original is labelled as the source of the failing
     source: "original_of_evaluation_document",
     sample_name: "invoice.pdf",
   });
-  const modelRequest = JSON.parse(textRequestBody(gateway.mock.calls[0][1]!.body));
+  const modelRequest = JSON.parse(f.gateway.requests[0].body);
   expect(modelRequest.messages[1].content[1].type).toBe("image_url");
 
   // A file without sample_document is an unrelated uploaded sample.
