@@ -945,7 +945,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         parameters.push(cursor.updatedAt, cursor.documentId);
       }
 
-      const where = ` WHERE ${clauses.join(" AND ")}`;
+      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
 
       return database
         .query<LocalEvaluationDocumentSummary, SQLQueryBindings[]>(
