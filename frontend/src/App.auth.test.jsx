@@ -1,7 +1,7 @@
 import { toast as realToast } from "sonner";
 import React, { useSyncExternalStore } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const authClientMock = {
@@ -440,6 +440,32 @@ describe("auth sign-in feedback", () => {
     expect(authClientMock.resetPassword).not.toHaveBeenCalled();
   });
 
+  it("shows the maximum length on password reset and accepts a password at the limit", async () => {
+    const user = userEvent.setup();
+    const password = "Strong1!" + "a".repeat(120);
+    authClientMock.resetPassword.mockResolvedValue({ error: null });
+    window.history.replaceState(null, "", "/reset-password?token=abc123");
+
+    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+
+    const newPassword = screen.getByLabelText("New password");
+    const confirmation = screen.getByLabelText("Confirm new password");
+    const submit = screen.getByRole("button", { name: "Set new password" });
+    fireEvent.change(newPassword, { target: { value: password + "a" } });
+    fireEvent.change(confirmation, { target: { value: password + "a" } });
+    await user.click(submit);
+
+    expect(screen.getByText("At most 128 characters")).toBeTruthy();
+    expect(authClientMock.resetPassword).not.toHaveBeenCalled();
+
+    fireEvent.change(newPassword, { target: { value: password } });
+    fireEvent.change(confirmation, { target: { value: password } });
+    expect(screen.queryByText("At most 128 characters")).toBeNull();
+    await user.click(submit);
+
+    expect(authClientMock.resetPassword).toHaveBeenCalledWith({ newPassword: password, token: "abc123" });
+  });
+
   it("toasts a completed Account password reset", async () => {
     const user = userEvent.setup();
     authClientMock.resetPassword.mockResolvedValue({ error: null });
@@ -599,6 +625,33 @@ describe("auth sign-up password policy feedback", () => {
 
     expect(authClientMock.signUpEmail).not.toHaveBeenCalled();
     expectFormToast("Password doesn't meet all the requirements below.");
+  });
+
+  it("shows the maximum length on sign-up and accepts a password at the limit", async () => {
+    const user = userEvent.setup();
+    const password = "Strong1!" + "a".repeat(120);
+    authClientMock.signUpEmail.mockResolvedValue({ error: null });
+
+    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+
+    await fillSignUp(user);
+
+    const input = screen.getByLabelText("Password");
+    const confirmation = screen.getByLabelText("Confirm password");
+    const submit = screen.getByRole("button", { name: "Create account" });
+    fireEvent.change(input, { target: { value: password + "a" } });
+    fireEvent.change(confirmation, { target: { value: password + "a" } });
+    await user.click(submit);
+
+    expect(screen.getByText("At most 128 characters")).toBeTruthy();
+    expect(authClientMock.signUpEmail).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: password } });
+    fireEvent.change(confirmation, { target: { value: password } });
+    expect(screen.queryByText("At most 128 characters")).toBeNull();
+    await user.click(submit);
+
+    expect(authClientMock.signUpEmail).toHaveBeenCalledWith(expect.objectContaining({ password }));
   });
 
   it("outlines every missing sign-up field and toasts the first", async () => {

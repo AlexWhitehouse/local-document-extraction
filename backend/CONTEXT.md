@@ -330,7 +330,7 @@ _Avoid_: nested field limit, table array field limit, max table fields
 - Malformed Model gateway result envelopes or entries are retryable failures, including JSON `null`.
 - Extraction accepts JSON enclosed by one complete Markdown code fence, either unlabeled or labeled `json`. Surrounding prose, multiple blocks, and malformed JSON or result entries remain retryable failures. Evaluations identify response-format failures with a fixed message that excludes model output.
 
-- **Account password policy** requires at least 8 characters, one ASCII uppercase letter, one ASCII number, and one special character.
+- **Account password policy** requires 8 to 128 characters, one ASCII uppercase letter, one ASCII number, and one special character.
 - **Account email verification** is enabled by default; `AUTH_REQUIRE_EMAIL_VERIFICATION=true` requires it before email/password access.
 - A trusted social provider's verified email claim satisfies **Account email verification** without a separate Document Extraction verification email.
 - Email/password login is enabled by default; Google OAuth is explicitly enabled with a complete credential pair. At least one login method must remain enabled.

@@ -1,4 +1,8 @@
-import { MIN_ACCOUNT_PASSWORD_LENGTH } from "../../shared/accountPasswordPolicy";
+import {
+  MAX_ACCOUNT_PASSWORD_LENGTH,
+  MIN_ACCOUNT_PASSWORD_LENGTH,
+  unmetAccountPasswordRequirements,
+} from "../../shared/accountPasswordPolicy";
 import { isJsonObject, parseJson, isString } from "../../shared/json";
 import { betterAuth } from "better-auth";
 import { createAuthMiddleware, APIError } from "better-auth/api";
@@ -15,7 +19,7 @@ import type { LocalMailSink } from "./localMailSink";
 import { createLocalAuthRateLimitStorage } from "./localAuthRateLimit";
 import { LOCAL_AUTH_CLIENT_ADDRESS_HEADER, localAuthRequestHeaders } from "./localAuthClientAddress";
 import { createMcpProviderPolicy, type McpAuthorization, type McpConfiguration } from "./mcp/authorization";
-import { HttpError, httpErrorResponse } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 
 type LocalAuthLogger = {
   error(message: string, cause: unknown): void;
@@ -126,6 +130,7 @@ export async function createLocalAuth({
       enabled: emailPasswordEnabled,
       disableSignUp: false,
       minPasswordLength: MIN_ACCOUNT_PASSWORD_LENGTH,
+      maxPasswordLength: MAX_ACCOUNT_PASSWORD_LENGTH,
       requireEmailVerification,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
@@ -171,9 +176,30 @@ export async function createLocalAuth({
     ] as const,
     hooks: {
       before: createAuthMiddleware(async (context) => {
+        const { path, body } = context;
+
+        if (path === "/sign-up/email" || path === "/reset-password" || path === "/change-password") {
+          // Better Auth has already decoded the body using the route's accepted media types.
+          const password = path === "/sign-up/email" ? body?.password : body?.newPassword;
+
+          if (isString(password)) {
+            const unmet = unmetAccountPasswordRequirements(password);
+            const lengthFailure = unmet.find((requirement) => "code" in requirement);
+
+            if (path !== "/change-password" && lengthFailure) {
+              throw new APIError("BAD_REQUEST", { code: lengthFailure.code, message: lengthFailure.label });
+            }
+
+            // Preserve the change-password response contract. Better Auth handles its maximum.
+            if (unmet.some((requirement) => requirement.id !== "max_length")) {
+              return errorResponse(400, "password_policy_not_met", "Password must meet all complexity requirements.");
+            }
+          }
+        }
+
         // With verification enabled, Better Auth deliberately masks 403s thrown
         // during user creation as generic success. Reject before that catch.
-        if (context.path === "/sign-up/email" && isString(context.body?.email) && !access.canRegister(context.body.email)) {
+        if (path === "/sign-up/email" && isString(body?.email) && !access.canRegister(body.email)) {
           throw new APIError("FORBIDDEN", { code: "INVITATION_REQUIRED", message: "Sign-up is by invitation only. Ask a workspace admin to invite this email address." });
         }
       }),

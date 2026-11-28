@@ -3,7 +3,6 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { randomBytes } from "node:crypto";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { handleJobRetry, handleJobSearch, handleSearchCatalog } from "./jobSearchHttp";
-import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy";
 import { errorResponse, HttpError, httpErrorResponse, routeNotFound } from "./lib/http";
 import { nowIso } from "./lib/ids";
 import { boundLocalApiBody } from "./localApiBodyLimit";
@@ -219,7 +218,7 @@ export function createLocalApplication({
       if (!auth)
         return errorResponse(503, "local_auth_unavailable", "Local authentication has not finished initializing.");
 
-      return (await passwordPolicyFailure(request, url)) ?? auth.handler(request);
+      return auth.handler(request);
     }
 
     if (request.method === "GET" && pathname === "/v1/health") {
@@ -669,28 +668,6 @@ async function readJsonObject(request: Request): Promise<JsonObject> {
   } catch {
     return {};
   }
-}
-
-/** Better Auth only enforces a minimum length; the product requires the full complexity policy. */
-async function passwordPolicyFailure(request: Request, url: URL): Promise<Response | null> {
-  if (request.method !== "POST") return null;
-  const path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
-
-  const passwordField =
-    path === "/api/auth/sign-up/email"
-      ? "password"
-      : ["/api/auth/reset-password", "/api/auth/change-password"].includes(path)
-        ? "newPassword"
-        : null;
-
-  if (!passwordField) return null;
-
-  const body = await readJsonObject(request.clone());
-  const password = body[passwordField];
-
-  if (!isString(password) || unmetAccountPasswordRequirements(password).length === 0) return null;
-
-  return errorResponse(400, "password_policy_not_met", "Password must meet all complexity requirements.");
 }
 
 const invalidName = () => errorResponse(400, "invalid_name", "name must be a non-empty string");
