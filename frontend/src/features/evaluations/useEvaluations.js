@@ -4,6 +4,8 @@ import { validateTemplateJsonPayload } from "../templates/templateFields.js";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { createLibraryClient, documentDirty, emptyReferenceSet, parseReferenceSet } from "./evaluationLibrary.js";
 import { createResultCache } from "./resultCache.js";
+import { createEvaluationRunCoordinator } from "./evaluationRunCoordinator.js";
+import { markUnavailable, resultCacheError, SOURCE_FAILURES } from "./evaluationRunState.js";
 import { describeError } from "../../lib/describeError";
 import { insertAt } from "../../lib/lists";
 
@@ -11,13 +13,7 @@ const id = () => crypto.randomUUID();
 
 export const MAX_CANDIDATES = 8;
 
-const BUSY = ["staged", "submitting", "queued", "running", "retrying"];
-
-export const pairBusy = (pair) => BUSY.includes(pair?.status);
-
-export const candidateBusy = (candidate) => BUSY.includes(candidate?.status);
-
-export const documentRunnable = (document) => (document.availability || "ok") === "ok";
+export { candidateBusy, documentRunnable, pairBusy } from "./evaluationRunState.js";
 
 const empty = () => ({
   id: id(),
@@ -67,12 +63,6 @@ const savedDocument = ({ document, reference }) => ({
   availability: "ok",
 });
 
-const SOURCE_FAILURES = {
-  source_missing: ["missing", "The saved original is missing, so this document can’t run."],
-  source_unavailable: ["unavailable", "The saved original can’t be read right now. Try again, then run it."],
-  document_not_found: ["deleted", "Deleted from the library."],
-};
-
 const SAVE_FAILURES = {
   operation_conflict:
     "An earlier save may have finished with different details. Check the library, or save it as a new entry.",
@@ -89,6 +79,14 @@ async function readEvaluationError(response) {
   return error;
 }
 
+// Retirement is best-effort and must never clear the new Workspace on an old access denial.
+const deleteRetiredAction = (workspaceId, id) =>
+  fetch(`/v1/evaluations/actions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+    headers: { "x-workspace-id": workspaceId },
+  });
+
 export function useEvaluations({
   workspaceId,
   sessionId,
@@ -102,58 +100,44 @@ export function useEvaluations({
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  // Browser-side guards live outside React state so double clicks can't race a render.
-  const generation = useRef(0),
-    requests = useRef(new Set()),
-    owners = useRef(new Map());
-
-  const staging = useRef({ queue: [], open: 0, paused: false });
+  const generation = useRef(0);
+  const setupRequest = useRef(null);
   const cacheFactory = useRef(createCache);
   cacheFactory.current = createCache;
   const cacheRef = useRef(null);
 
   if (!cacheRef.current) cacheRef.current = createCache();
 
-  // Run actions hold captured model settings on the server; release them when their lifetime ends.
-  const liveActions = useRef(new Set()),
-    actionWorkspace = useRef(workspaceId);
+  const apiRef = useRef(null);
+  const runsRef = useRef(null);
+
+  if (!runsRef.current)
+    runsRef.current = createEvaluationRunCoordinator({
+      readState: () => stateRef.current,
+      updateState: setState,
+      request: (...args) => apiRef.current(...args),
+      deleteRetiredAction,
+    });
+
+  const runs = runsRef.current;
 
   // Ends the live Evaluation: late events, staged work and decrypted details all belong to the old lifetime.
   const retire = useCallback(() => {
-    const workspace = actionWorkspace.current;
-
-    for (const action of liveActions.current)
-      action.ready
-        .then(
-          (id) =>
-            id &&
-            fetch(`/v1/evaluations/actions/${encodeURIComponent(id)}`, {
-              method: "DELETE",
-              credentials: "same-origin",
-              headers: { "x-workspace-id": workspace },
-            }),
-        )
-        .catch(() => {});
-    liveActions.current.clear();
     generation.current++;
-
-    for (const controller of requests.current) controller.abort();
-    requests.current.clear();
-    owners.current.clear();
-    staging.current = { queue: [], open: 0, paused: false };
+    setupRequest.current?.abort();
+    setupRequest.current = null;
+    runs.retire();
     cacheRef.current.invalidate();
     cacheRef.current = cacheFactory.current();
-  }, []);
+  }, [runs]);
 
   const scope = `${workspaceId}:${sessionId}:${enabled}`;
-  const scopeRef = useRef(scope);
+  const scopeRef = useRef({ key: scope, workspaceId });
 
-  if (scopeRef.current !== scope) {
-    scopeRef.current = scope;
+  if (scopeRef.current.key !== scope) {
+    scopeRef.current = { key: scope, workspaceId };
     retire();
   }
-
-  actionWorkspace.current = workspaceId;
 
   const clear = useCallback(() => {
     retire();
@@ -164,7 +148,6 @@ export function useEvaluations({
     clear();
   }, [scope, clear]);
   useEffect(() => {
-    const controllers = requests.current;
     // Leaving the document (including into the back/forward cache) discards; a restored page starts empty.
     const hide = () => flushSync(() => clear());
 
@@ -179,10 +162,12 @@ export function useEvaluations({
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", show);
 
-      for (const controller of controllers) controller.abort();
+      setupRequest.current?.abort();
+      // Open runs still go through normal action settlement during unmount.
+      runs.abortRequests();
       cacheRef.current.invalidate();
     };
-  }, [clear]);
+  }, [clear, runs]);
 
   const api = useCallback(
     async (path, options = {}) => {
@@ -213,14 +198,13 @@ export function useEvaluations({
     [workspaceId, clear, onForbidden],
   );
 
-  const apiRef = useRef(api);
   apiRef.current = api;
   const library = useMemo(() => createLibraryClient((...args) => apiRef.current(...args)), []);
   useEffect(() => {
     if (!active || !enabled || state.setup) return;
     const current = generation.current;
     const controller = new AbortController();
-    requests.current.add(controller);
+    setupRequest.current = controller;
     apiRef
       .current("/evaluations/setup", { signal: controller.signal })
       .then((r) => r.json())
@@ -237,7 +221,9 @@ export function useEvaluations({
         if (current === generation.current && error.name !== "AbortError")
           setState((previous) => ({ ...previous, error: describeError(error, "Evaluations couldn’t be loaded. Try again.") }));
       })
-      .finally(() => requests.current.delete(controller));
+      .finally(() => {
+        if (setupRequest.current === controller) setupRequest.current = null;
+      });
     library
       .status()
       .then((status) => {
@@ -261,462 +247,15 @@ export function useEvaluations({
 
   const patchDocument = (key, update) => updateDocument(key, () => update);
 
-  // Applies an update to pairs still owned by one staged operation, so late or foreign events are ignored.
-  const updatePairs = (docKey, owner, update, only) =>
-    setState((previous) => {
-      const pairs = previous.pairs[docKey];
-
-      if (!pairs) return previous;
-      let changed = false;
-
-      const next = Object.fromEntries(
-        Object.entries(pairs).map(([candidateId, pair]) => {
-          if (pair.owner !== owner || (only && !only.includes(candidateId))) return [candidateId, pair];
-          changed = true;
-
-          return [candidateId, { ...pair, ...update(pair, candidateId) }];
-        }),
-      );
-
-      return changed ? { ...previous, pairs: { ...previous.pairs, [docKey]: next } } : previous;
-    });
-
-  const release = (docKey, candidateId, owner) => {
-    const key = `${docKey}|${candidateId}`;
-
-    if (owners.current.get(key) === owner) owners.current.delete(key);
-  };
-
-  // ---------- Result details that could not be kept ----------
-  const markUnavailable = (docKey, candidateId, recordId, error) =>
-    setState((previous) => {
-      const pair = previous.pairs[docKey]?.[candidateId];
-
-      if (!pair) return previous;
-
-      const next =
-        pair.result?.recordId === recordId
-          ? { ...pair, detail: "unavailable" }
-          : pair.previous?.recordId === recordId
-            ? { ...pair, previous: null }
-            : pair;
-
-      return {
-        ...previous,
-        cacheError: previous.cacheError || { message: describeError(error, "Results can’t be saved in this browser."), code: error.code },
-        pairs: { ...previous.pairs, [docKey]: { ...previous.pairs[docKey], [candidateId]: next } },
-      };
-    });
-
-  const pauseStaging = (error) => {
-    staging.current.paused = true;
-    patch({ cacheError: { message: describeError(error, "Results can’t be saved in this browser."), code: error.code } });
-  };
-
-  // ---------- Staged execution ----------
-  const createAction = async (evaluationId, revision) => {
-    try {
-      return (
-        await (
-          await apiRef.current("/evaluations/actions", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ evaluation_id: evaluationId, revision }),
-          })
-        ).json()
-      ).action_id;
-    } catch (error) {
-      if (error.code === "not_found") return null;
-      throw error;
-    }
-  };
-
-  const settleAction = (action) => {
-    if (--action.remaining > 0) return;
-    liveActions.current.delete(action);
-
-    if (!action.id) return;
-    apiRef.current(`/evaluations/actions/${encodeURIComponent(action.id)}`, { method: "DELETE" }).catch(() => {});
-  };
-
-  const pump = () => {
-    const work = staging.current;
-
-    while (
-      !work.paused &&
-      work.queue.length &&
-      work.open < Math.max(1, stateRef.current.setup?.staging?.document_concurrency || 1)
-    ) {
-      // Pending encrypted writes are bounded in bytes; wait for them before opening more documents.
-      if (!cacheRef.current.hasCapacity()) {
-        const current = generation.current;
-        cacheRef.current.drained().then(() => {
-          if (current === generation.current) pump();
-        });
-
-        return;
-      }
-
-      const operation = work.queue.shift();
-
-      if (operation.generation !== generation.current) continue;
-      work.open++;
-      runOperation(operation).finally(() => {
-        if (operation.generation !== generation.current) return;
-        work.open--;
-        settleAction(operation.action);
-        pump();
-      });
-    }
-  };
-
-  const acceptResult = (operation, snapshot, event) => {
-    const { raw, values, fields, ...meta } = event.result || {};
-
-    const docKey = operation.document.key,
-      recordId = id(),
-      cache = cacheRef.current,
-      current = generation.current;
-
-    const result = {
-      ...meta,
-      fields: fields || snapshot.fields,
-      recordId,
-      submissionId: event.submissionId,
-      revision: event.revision,
-      templateName: snapshot.templateName,
-      source: snapshot.source,
-    };
-
-    const detail = { raw: raw || [], values: values || null };
-    const superseded = stateRef.current.pairs[docKey]?.[snapshot.id]?.previous?.recordId;
-    setState((previous) => {
-      const pair = previous.pairs[docKey]?.[snapshot.id];
-
-      if (!pair || pair.owner !== operation.owner) return previous;
-
-      // A successful current attempt replaces the previous result: current plus one previous at most.
-      return {
-        ...previous,
-        pairs: {
-          ...previous.pairs,
-          [docKey]: {
-            ...previous.pairs[docKey],
-            [snapshot.id]: {
-              ...pair,
-              status: "success",
-              attempt: event.attempt,
-              message: "",
-              result,
-              previous: null,
-              detail: "pending",
-              cleanup: "unconfirmed",
-            },
-          },
-        },
-      };
-    });
-
-    if (superseded) cache.remove(superseded);
-    cache
-      .put(recordId, detail)
-      .then(() => {
-        if (current === generation.current)
-          setState((previous) => {
-            const pair = previous.pairs[docKey]?.[snapshot.id];
-
-            return pair?.result?.recordId === recordId
-              ? {
-                  ...previous,
-                  pairs: {
-                    ...previous.pairs,
-                    [docKey]: { ...previous.pairs[docKey], [snapshot.id]: { ...pair, detail: "retained" } },
-                  },
-                }
-              : previous;
-          });
-      })
-      .catch((error) => {
-        if (current === generation.current && error.code !== "invalidated") {
-          markUnavailable(docKey, snapshot.id, recordId, error);
-          pauseStaging(error);
-        }
-      });
-  };
-
-  const send = async (operation, submissionId, actionId, signal) => {
-    const { document, candidates, evaluation } = operation;
-
-    const body = {
-      id: submissionId,
-      evaluationId: evaluation.id,
-      revision: evaluation.revision,
-      mode: evaluation.mode,
-      document_instance_id: document.key,
-      candidates: candidates.map(({ id: candidateId, revision, model, pdf, structured, fields }) => ({
-        id: candidateId,
-        revision,
-        model,
-        pdf,
-        structured,
-        fields,
-      })),
-    };
-
-    if (actionId) body.action_id = actionId;
-
-    const headers = { "x-evaluation-submission": submissionId };
-
-    if (document.kind === "saved")
-      return apiRef.current("/evaluations/run", {
-        method: "POST",
-        signal,
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({ ...body, document: { kind: "saved", id: document.entryId } }),
-      });
-    const form = new FormData();
-    form.append("document", document.file);
-    form.append("evaluation", JSON.stringify(body));
-
-    return apiRef.current("/evaluations/run", { method: "POST", signal, headers, body: form });
-  };
-
-  const runOperation = async (operation) => {
-    const { document, candidates, owner, action } = operation;
-
-    const current = operation.generation,
-      docKey = document.key;
-
-    const apply = (update, only) => {
-      if (generation.current === current) updatePairs(docKey, owner, update, only);
-    };
-
-    const controller = new AbortController();
-    requests.current.add(controller);
-    let submissionId = id();
-
-    try {
-      let actionId = await action.ready;
-
-      if (generation.current !== current) return;
-      apply(() => ({ status: "submitting", submissionId }));
-      let response;
-
-      for (let attempt = 0; ; attempt++) {
-        try {
-          response = await send(operation, submissionId, actionId, controller.signal);
-          break;
-        } catch (error) {
-          // A released or restarted action is replaced once; the new action captures current configuration.
-          if (error.code !== "action_expired" || attempt > 0 || generation.current !== current) throw error;
-
-          if (action.id === actionId) {
-            action.ready = createAction(operation.evaluation.id, operation.evaluation.revision).then((next) => {
-              action.id = next;
-
-              return next;
-            });
-          }
-
-          actionId = await action.ready;
-          submissionId = id();
-          apply(() => ({ submissionId }));
-        }
-      }
-
-      const reader = response.body.getReader(),
-        decoder = new TextDecoder();
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        if (buffer.length > 5 * 1024 * 1024) throw new Error("This result is too large to show.");
-        let newline;
-
-        while ((newline = buffer.indexOf("\n")) >= 0) {
-          const event = JSON.parse(buffer.slice(0, newline));
-          buffer = buffer.slice(newline + 1);
-
-          if (
-            event.submissionId !== submissionId ||
-            generation.current !== current ||
-            (event.document_instance_id && event.document_instance_id !== docKey)
-          )
-            continue;
-
-          if (event.type === "cleanup")
-            setState((previous) => {
-              const pairs = previous.pairs[docKey];
-
-              if (!pairs) return previous;
-
-              return {
-                ...previous,
-                pairs: {
-                  ...previous.pairs,
-                  [docKey]: Object.fromEntries(
-                    Object.entries(pairs).map(([key, pair]) => [
-                      key,
-                      pair.result?.submissionId === submissionId ? { ...pair, cleanup: event.status } : pair,
-                    ]),
-                  ),
-                },
-              };
-            });
-          else if (event.type === "interrupted")
-            apply((pair) => (pairBusy(pair) ? { status: "interrupted", message: event.message } : {}));
-          else {
-            const snapshot =
-              event.candidateId && candidates.find((c) => c.id === event.candidateId && c.revision === event.revision);
-
-            if (!snapshot || !["queued", "running", "retrying", "success", "failure"].includes(event.type)) continue;
-
-            if (event.type === "success") acceptResult(operation, snapshot, event);
-            else
-              apply(
-                () => ({ status: event.type, attempt: event.attempt, message: event.message || "" }),
-                [snapshot.id],
-              );
-
-            if (event.type === "failure" && event.code === "document_deleted")
-              patchDocument(docKey, { availability: "deleted" });
-
-            if (["success", "failure"].includes(event.type)) release(docKey, snapshot.id, owner);
-          }
-        }
-      }
-    } catch (error) {
-      if (generation.current === current) {
-        const source = SOURCE_FAILURES[error.code];
-
-        if (source) {
-          patchDocument(docKey, { availability: source[0] });
-          apply((pair) => (pairBusy(pair) ? { status: "failure", message: source[1] } : {}));
-        } else {
-          if (error.code === "configuration_changed") patch({
-            stale: true,
-            error: describeError(error, "Settings changed while this ran. Run again to use the current settings."),
-          });
-          apply((pair) =>
-            pairBusy(pair)
-              ? { status: "interrupted", message: describeError(error, "Connection lost. Run it again.") }
-              : {},
-          );
-        }
-      }
-    } finally {
-      if (generation.current === current) {
-        apply((pair) =>
-          pairBusy(pair)
-            ? { status: "interrupted", message: "Connection ended before this run finished. Run it again." }
-            : {},
-        );
-
-        for (const candidate of candidates) release(docKey, candidate.id, owner);
-      }
-
-      requests.current.delete(controller);
-    }
-  };
-
-  // One Run click is one action: its targets, candidate snapshots and configuration are fixed now.
   const run = (candidateIds, docKeys) => {
-    const before = stateRef.current;
+    if (!enabled) return;
+    const current = generation.current;
 
-    if (!enabled || before.stale || !before.setup?.configured) return;
-
-    const snapshot = (c) => ({
-      id: c.id,
-      revision: c.revision,
-      model: c.model,
-      pdf: c.pdf,
-      structured: c.structured,
-      fields: validateTemplateJsonPayload(c.template).fields,
-      templateName: c.template.name,
-      source: c.template.source,
+    runs.run(candidateIds, docKeys, {
+      workspaceId: scopeRef.current.workspaceId,
+      cache: cacheRef.current,
+      isCurrent: () => current === generation.current,
     });
-
-    const candidates = before.candidates.filter((c) => candidateIds.includes(c.id) && c.model.trim());
-    const operations = [];
-
-    for (const document of before.documents) {
-      if ((docKeys && !docKeys.includes(document.key)) || !documentRunnable(document)) continue;
-
-      const idle = candidates.filter(
-        (c) => !owners.current.has(`${document.key}|${c.id}`) && !pairBusy(before.pairs[document.key]?.[c.id]),
-      );
-
-      if (idle.length)
-        operations.push({
-          owner: id(),
-          generation: generation.current,
-          evaluation: { id: before.id, revision: before.setup.revision, mode: before.mode },
-          document: { key: document.key, kind: document.kind, file: document.file, entryId: document.entry?.id },
-          candidates: idle.map(snapshot),
-        });
-    }
-
-    if (!operations.length) return;
-
-    for (const operation of operations)
-      for (const c of operation.candidates) owners.current.set(`${operation.document.key}|${c.id}`, operation.owner);
-
-    // The last successful output stays visible as Previous result while the new attempt runs.
-    const staged = (pair) =>
-      pair?.result ? (pair.detail !== "unavailable" ? pair.result : null) : pair?.previous || null;
-
-    for (const { document, candidates: targets } of operations)
-      for (const c of targets) {
-        const pair = before.pairs[document.key]?.[c.id];
-
-        for (const record of [pair?.result, pair?.previous])
-          if (record && record !== staged(pair)) cacheRef.current.remove(record.recordId);
-      }
-
-    setState((previous) => {
-      const pairs = { ...previous.pairs };
-
-      for (const { document, candidates: targets, owner } of operations) {
-        pairs[document.key] = { ...pairs[document.key] };
-
-        for (const c of targets) {
-          const pair = pairs[document.key][c.id];
-          pairs[document.key][c.id] = {
-            status: "staged",
-            attempt: 0,
-            message: "",
-            owner,
-            submissionId: null,
-            result: null,
-            previous: staged(pair),
-            detail: null,
-            cleanup: pair?.cleanup,
-          };
-        }
-      }
-
-      return { ...previous, error: "", pairs };
-    });
-    const action = { id: null, remaining: operations.length };
-    action.ready = createAction(before.id, before.setup.revision).then((actionId) => {
-      action.id = actionId;
-
-      return actionId;
-    });
-    action.ready.catch(() => {});
-    liveActions.current.add(action);
-
-    for (const operation of operations) {
-      operation.action = action;
-      staging.current.queue.push(operation);
-    }
-
-    pump();
   };
 
   // ---------- Documents, working copies and the shared library ----------
@@ -753,35 +292,13 @@ export function useEvaluations({
     }
   };
 
-  const anyBusy = (docKey, candidateId) =>
-    Object.entries(stateRef.current.pairs).some(
-      ([key, byCandidate]) =>
-        (!docKey || key === docKey) &&
-        Object.entries(byCandidate).some(([cid, pair]) => (!candidateId || cid === candidateId) && pairBusy(pair)),
-    );
-
-  const stopStaged = (docKeys, message) => {
-    const work = staging.current;
-    const stopped = work.queue.filter((operation) => docKeys.includes(operation.document.key));
-    work.queue = work.queue.filter((operation) => !docKeys.includes(operation.document.key));
-
-    for (const operation of stopped) {
-      updatePairs(operation.document.key, operation.owner, (pair) =>
-        pairBusy(pair) ? { status: "failure", message } : {},
-      );
-
-      for (const c of operation.candidates) release(operation.document.key, c.id, operation.owner);
-      settleAction(operation.action);
-    }
-  };
-
   const entryDeleted = (entryId) => {
     const keys = stateRef.current.documents.flatMap((document) =>
       document.entry?.id === entryId ? [document.key] : [],
     );
 
     // Staged work stops; calls already sent may settle. Results already shown stay visible.
-    stopStaged(keys, "Deleted from the library.");
+    runs.stopStaged(keys, "Deleted from the library.");
     setState((previous) => ({
       ...previous,
       libraryVersion: previous.libraryVersion + 1,
@@ -831,8 +348,8 @@ export function useEvaluations({
               )
               .find(([, , pair]) => pair.result?.recordId === recordId || pair.previous?.recordId === recordId);
 
-            if (owner) markUnavailable(owner[0], owner[1], recordId, error);
-            pauseStaging(error);
+            if (owner) setState((previous) => markUnavailable(previous, owner[0], owner[1], recordId, error));
+            runs.pause(error);
           });
       }
     },
@@ -842,15 +359,13 @@ export function useEvaluations({
       try {
         await cacheRef.current.probe();
       } catch (error) {
-        if (current === generation.current) patch({ cacheError: { message: describeError(error, "Results can’t be saved in this browser."), code: error.code } });
+        if (current === generation.current) patch({ cacheError: resultCacheError(error) });
 
         return false;
       }
 
       if (current !== generation.current) return false;
-      staging.current.paused = false;
-      patch({ cacheError: null });
-      pump();
+      runs.resume();
 
       return true;
     },
@@ -926,7 +441,7 @@ export function useEvaluations({
         generationAtStart = generation.current,
         modeAtStart = current.mode;
 
-      if (index < 0 || anyBusy(null, candidateId) || current.candidates.length <= 1) return null;
+      if (index < 0 || runs.anyBusy(null, candidateId) || current.candidates.length <= 1) return null;
 
       const removedPairs = Object.entries(current.pairs).flatMap(([docKey, byCandidate]) =>
         byCandidate[candidateId] ? [[docKey, byCandidate[candidateId]]] : [],
@@ -935,7 +450,7 @@ export function useEvaluations({
       const details = await snapshotDetails(removedPairs.map(([, pair]) => pair));
 
       // Results can change while the details load; leave the candidate alone if anything moved.
-      if (generation.current !== generationAtStart || anyBusy(null, candidateId)) return null;
+      if (generation.current !== generationAtStart || runs.anyBusy(null, candidateId)) return null;
 
       const latest = stateRef.current,
         candidate = latest.candidates[index];
@@ -982,7 +497,7 @@ export function useEvaluations({
     async changeMode(mode) {
       const requested = stateRef.current;
 
-      if (anyBusy() || mode === requested.mode) return;
+      if (runs.anyBusy() || mode === requested.mode) return;
 
       if (
         requested.candidates.length &&
@@ -1106,7 +621,7 @@ export function useEvaluations({
         generationAtStart = generation.current,
         modeAtStart = current.mode;
 
-      if (index < 0 || anyBusy(key)) return null;
+      if (index < 0 || runs.anyBusy(key)) return null;
 
       const removedDocument = current.documents[index],
         removedPairs = { ...current.pairs[key] };
@@ -1114,7 +629,7 @@ export function useEvaluations({
       const details = await snapshotDetails(Object.values(removedPairs));
 
       // Results can change while the details load; leave the document alone if anything moved.
-      if (generation.current !== generationAtStart || anyBusy(key)) return null;
+      if (generation.current !== generationAtStart || runs.anyBusy(key)) return null;
 
       if (!stateRef.current.documents.some((d) => d.key === key)) return null;
 

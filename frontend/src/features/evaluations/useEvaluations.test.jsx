@@ -238,6 +238,111 @@ it("same-Workspace navigation preserves state; clear ignores late events without
   expect(calls("POST", "/evaluations/run")).toHaveLength(1);
 });
 
+it("deletes a settled action through the Evaluation transport", async () => {
+  const onForbidden = vi.fn();
+  const { result } = await initialized({ extra: { onForbidden } });
+  overrides["DELETE /evaluations/actions/action-1"] = () =>
+    Response.json({ error: { code: "forbidden" } }, { status: 403 });
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  await act(async () => streams[0].controller.close());
+  expect(onForbidden).toHaveBeenCalledOnce();
+  expect(result.current.state.documents).toHaveLength(0);
+});
+
+it("retires a pending action ID in the Workspace that created it", async () => {
+  const action = Promise.withResolvers();
+  const onForbidden = vi.fn();
+  const { result, rerender } = await initialized({ extra: { onForbidden } });
+  overrides["POST /evaluations/actions"] = () => action.promise;
+  overrides["DELETE /evaluations/actions/old-action"] = () =>
+    Response.json({ error: { code: "forbidden" } }, { status: 403 });
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  expect(calls("POST", "/evaluations/actions")).toHaveLength(1);
+
+  rerender({ ...props, workspaceId: "new-workspace", onForbidden });
+  await waitFor(() => expect(result.current.state.setup).toEqual(setup));
+  act(() => result.current.addUploads([file("new.png")]));
+  await act(async () => action.resolve(Response.json({ action_id: "old-action" })));
+  expect(calls("DELETE", "/evaluations/actions/old-action").map(([, options]) => options.headers)).toEqual([
+    { "x-workspace-id": props.workspaceId },
+  ]);
+  expect(streams).toHaveLength(0);
+  expect(onForbidden).not.toHaveBeenCalled();
+  expect(result.current.state.documents.map((document) => document.name)).toEqual(["new.png"]);
+});
+
+it.each(["pagehide", "unmount"])("aborts open requests before invalidating the cache on %s", async (exit) => {
+  setup.staging.document_concurrency = 1;
+  const order = [];
+
+  const createCache = () => {
+    const cache = props.createCache();
+    const invalidate = cache.invalidate;
+    cache.invalidate = () => {
+      order.push("invalidate");
+      invalidate();
+    };
+
+    return cache;
+  };
+
+  const { result, unmount } = await initialized({ documents: exit === "pagehide" ? 2 : 1, extra: { createCache } });
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  const [stream] = streams;
+  stream.options.signal.addEventListener("abort", () => {
+    order.push("abort");
+    stream.controller.error(new DOMException("Aborted", "AbortError"));
+  });
+  overrides["DELETE /evaluations/actions/action-1"] = () => {
+    order.push("delete");
+
+    return new Response(null, { status: 204 });
+  };
+
+  order.length = 0;
+
+  if (exit === "pagehide") {
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      expect(result.current.state.documents).toEqual([]);
+      expect(order).toEqual(["abort", "invalidate"]);
+    });
+    await waitFor(() => expect(order).toEqual(["abort", "invalidate", "delete"]));
+    expect(streams).toHaveLength(1);
+    act(() => result.current.addUploads([file("before-restore.png")]));
+    act(() => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
+    expect(result.current.state.documents).toEqual([]);
+  } else {
+    unmount();
+    expect(order).toEqual(["abort", "invalidate"]);
+    await waitFor(() => expect(order).toEqual(["abort", "invalidate", "delete"]));
+  }
+});
+
+it("aborts the setup request on leaving the page while keeping an open run on same-Workspace navigation", async () => {
+  const pending = Promise.withResolvers();
+  overrides["GET /evaluations/setup"] = () => pending.promise;
+  const { result, rerender } = renderHook((value) => useEvaluations(value), { initialProps: props });
+  const [, firstSetup] = calls("GET", "/evaluations/setup").at(-1);
+  rerender({ ...props, active: false });
+  expect(firstSetup.signal.aborted).toBe(true);
+  await act(async () => pending.reject(new DOMException("Aborted", "AbortError")));
+  delete overrides["GET /evaluations/setup"];
+  rerender(props);
+  await waitFor(() => expect(result.current.state.setup).toEqual(setup));
+  act(() => {
+    result.current.start("models", [{ template }]);
+    result.current.addUploads([file("first.png")]);
+  });
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  rerender({ ...props, active: false });
+  expect(streams[0].options.signal.aborted).toBe(false);
+  await act(async () => streams[0].controller.close());
+});
+
 it("interruption retains completed results, marks unfinished pairs and never replays", async () => {
   const { result } = await initialized();
   act(() => {
@@ -661,6 +766,48 @@ it("stages one action's document operations within the service concurrency and r
   await waitFor(() => expect(calls("DELETE", "/evaluations/actions/action-1")).toHaveLength(1));
 });
 
+it("waits for pending encrypted writes to drain before opening the next document", async () => {
+  setup.staging.document_concurrency = 1;
+  const encryption = Promise.withResolvers();
+
+  const createCache = vi.fn(() => createResultCache({
+    indexedDB: database,
+    keyRange: FakeKeyRange,
+    pendingLimit: 1,
+    crypto: {
+      randomUUID: () => crypto.randomUUID(),
+      getRandomValues: (bytes) => crypto.getRandomValues(bytes),
+      subtle: {
+        generateKey: (...args) => crypto.subtle.generateKey(...args),
+        encrypt: async (...args) => {
+          await encryption.promise;
+
+          return crypto.subtle.encrypt(...args);
+        },
+      },
+    },
+  }));
+
+  const { result } = await initialized({ documents: 2, extra: { createCache } });
+  const drained = vi.spyOn(createCache.mock.results.at(-1).value, "drained");
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  await act(async () => {
+    success(streams[0], 0);
+    streams[0].controller.close();
+  });
+  expect(drained).toHaveBeenCalled();
+  expect(database.records()).toHaveLength(0);
+  expect(pairOf(result, 1, 0).status).toBe("staged");
+  expect(streams).toHaveLength(1);
+
+  encryption.resolve();
+  await waitFor(() => expect(streams).toHaveLength(2));
+  expect(database.records()).toHaveLength(1);
+  expect(pairOf(result, 0, 0).detail).toBe("retained");
+  await act(async () => streams[1].controller.close());
+});
+
 it("never overlaps a busy pair but lets idle pairs run, and snapshots staged work at click", async () => {
   setup.staging.document_concurrency = 1;
   const { result } = await initialized({ documents: 2 });
@@ -731,6 +878,77 @@ it("replaces an expired action once, then keeps the refreshed action for the ret
   );
 
   expect(expired).not.toBe(retried);
+
+  const [stream] = streams;
+  const [candidate] = stream.evaluation.candidates;
+  const failure = { type: "failure", candidateId: candidate.id, revision: candidate.revision };
+  await act(async () => {
+    send(stream, { ...failure, type: "retrying", attempt: 2 });
+    send(stream, { ...failure, submissionId: expired });
+    send(stream, { ...failure, document_instance_id: "another-document" });
+    send(stream, { ...failure, revision: candidate.revision + 1 });
+  });
+  expect(pairOf(result, 0, 0)).toMatchObject({ status: "retrying", attempt: 2, submissionId: retried });
+  await act(async () => {
+    success(stream, 0);
+    stream.controller.close();
+  });
+  expect(pairOf(result, 0, 0).result.submissionId).toBe(retried);
+  expect(calls("DELETE", "/evaluations/actions/action-2")).toHaveLength(1);
+  expect(calls("DELETE", "/evaluations/actions/action-1")).toHaveLength(0);
+});
+
+it("keeps a rerun owned by its new submission while the old stream finishes", async () => {
+  const { result } = await initialized();
+  const [candidate] = result.current.state.candidates;
+  act(() => result.current.run([candidate.id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  await act(async () => success(streams[0], 0));
+  await waitFor(() => expect(pairOf(result, 0, 0).detail).toBe("retained"));
+  const previous = pairOf(result, 0, 0).result;
+
+  act(() => result.current.run([candidate.id]));
+  await waitFor(() => expect(streams).toHaveLength(2));
+  await act(async () => {
+    send(streams[0], { type: "failure", candidateId: candidate.id, revision: candidate.revision });
+    streams[0].controller.close();
+    result.current.run([candidate.id]);
+  });
+  expect(pairOf(result, 0, 0)).toMatchObject({ status: "submitting", previous, submissionId: streams[1].evaluation.id });
+  expect(calls("POST", "/evaluations/actions")).toHaveLength(2);
+
+  await act(async () => {
+    success(streams[1], 0, 20);
+    streams[1].controller.close();
+  });
+  expect(pairOf(result, 0, 0)).toMatchObject({ status: "success", previous: null, result: { submissionId: streams[1].evaluation.id } });
+});
+
+it("cancels a deleted library entry's staged work while other documents settle", async () => {
+  setup.staging.document_concurrency = 1;
+  overrides["GET /evaluations/documents/evd_a"] = () =>
+    Response.json({ document: { id: "evd_a", name: "A", revision: 1 }, reference: { version: 1 } });
+  const { result } = await initialized();
+  await act(async () => result.current.addSaved([{ id: "evd_a" }]));
+  act(() => result.current.addUploads([file("last.png")]));
+  act(() => result.current.run([result.current.state.candidates[0].id]));
+  await waitFor(() => expect(streams).toHaveLength(1));
+  expect(pairOf(result, 1, 0).status).toBe("staged");
+
+  act(() => result.current.entryDeleted("evd_a"));
+  expect(result.current.state.documents[1].availability).toBe("deleted");
+  expect(pairOf(result, 1, 0)).toMatchObject({ status: "failure", message: "Deleted from the library." });
+  expect(streams[0].options.signal.aborted).toBe(false);
+  expect(calls("DELETE", "/evaluations/actions/action-1")).toHaveLength(0);
+  await act(async () => {
+    success(streams[0], 0);
+    streams[0].controller.close();
+  });
+  await waitFor(() => expect(streams).toHaveLength(2));
+  expect(streams[1].evaluation.document_instance_id).toBe(result.current.state.documents[2].key);
+  await act(async () => streams[1].controller.close());
+  expect(calls("DELETE", "/evaluations/actions/action-1")).toHaveLength(1);
+  expect(pairOf(result, 0, 0).status).toBe("success");
 });
 
 it("sends saved entries by identity and handles deletion and missing originals per document", async () => {
