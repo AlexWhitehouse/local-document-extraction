@@ -1,3 +1,4 @@
+import { insertSubmittedSourceFile, type SubmittedSourceFile } from "./localSourceFileRecord";
 import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { newId } from "./lib/ids";
 import type { LocalWorkspaceProductStore, LocalWorkspaceExtractionJobSummary } from "./localWorkspaceProductStore";
@@ -89,20 +90,14 @@ export type DocumentPacket = {
   updated_at: string;
 };
 
-type PacketInput = {
+type PacketInput = SubmittedSourceFile & {
   packetId: string;
   templateId: string | null;
   templateVersion: number | null;
   templateTags: string[];
   selectedPages: number[];
   processingPolicy: WorkspaceDocumentProcessingSettings;
-  sourceFileKey: string;
-  sourceMimeType: string;
-  sourceName: string | null;
   sourceFilePageCount: number;
-  sourceRetained?: boolean;
-  retainedObjectKey?: string | null;
-  submittedAt: string;
 };
 
 type RoundInput = {
@@ -253,7 +248,18 @@ export function initializeDocumentProcessingSchema(database: Database): void {
     .immediate();
 }
 
-export function createDocumentProcessingStore(database: Database, store: () => LocalWorkspaceProductStore) {
+// Packet operations use the same connection and enclosing transaction as the child jobs.
+type PacketJobAccess = Pick<LocalWorkspaceProductStore,
+  | "getExtractionJobSummaries"
+  | "getPacketCostsBatch"
+  | "getExtractionJobSummary"
+  | "getSubmissionTemplate"
+  | "createQueuedExtractionJob"
+  | "retainDeletedCostPacket"
+  | "deleteExtractionJob"
+>;
+
+export function createDocumentProcessingStore(database: Database, store: () => PacketJobAccess) {
   const getRouting = (jobId: string): DocumentRouting | null => {
     const row = database
       .query<RoutingRow, SQLQueryBindings[]>("SELECT * FROM document_routing WHERE job_id = ?")
@@ -554,20 +560,7 @@ export function createDocumentProcessingStore(database: Database, store: () => L
     createDocumentPacket: (input: PacketInput) =>
       database
         .transaction(() => {
-          database
-            .query(
-              "INSERT INTO source_files(key,job_id,mime_type,name,page_count,created_at,retained,retained_key) VALUES (?,?,?,?,?,?,?,?)",
-            )
-            .run(
-              input.sourceFileKey,
-              input.packetId,
-              input.sourceMimeType,
-              input.sourceName,
-              input.sourceFilePageCount,
-              input.submittedAt,
-              Number(Boolean(input.sourceRetained || input.retainedObjectKey)),
-              input.retainedObjectKey ?? null,
-            );
+          insertSubmittedSourceFile(database, input.packetId, input);
           database
             .query(
               `INSERT INTO document_packets(id,status,source_file_key,source_mime_type,source_name,source_file_page_count,template_id,template_version,template_tags,selected_pages,processing_policy,created_at,updated_at) VALUES (?,'queued',?,?,?,?,?,?,?,?,?,?,?)`,

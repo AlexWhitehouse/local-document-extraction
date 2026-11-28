@@ -1,3 +1,4 @@
+import { insertSubmittedSourceFile, type SubmittedSourceFile } from "./localSourceFileRecord";
 import { parseJson, type JsonValue } from "../../shared/json";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
@@ -312,20 +313,13 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     renameTemplateTag(input: { tagId: string; name: string; updatedAt: string }): LocalWorkspaceTemplateTag | null;
     deleteTemplateTag(input: { tagId: string; updatedAt: string }): boolean;
     ensureStarterInvoiceTemplate(input: { createdAt: string }): void;
-    createQueuedExtractionJob(input: {
+    createQueuedExtractionJob(input: SubmittedSourceFile & {
       jobId: string;
       templateId: string | null;
       templateVersion: number | null;
       templateTags?: string[];
       sourcePages?: number[] | null;
       parentPacketId?: string | null;
-      sourceFileKey: string;
-      sourceMimeType: string;
-      sourceName: string | null;
-      sourceFilePageCount: number | null;
-      sourceRetained?: boolean;
-      retainedObjectKey?: string | null;
-      submittedAt: string;
     }): LocalQueuedExtractionJob;
     failQueuedExtractionJob(input: {
       jobId: string;
@@ -1099,21 +1093,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .immediate(),
     createQueuedExtractionJob: (input) => {
       database.transaction(() => {
-        database
-          .query(
-            `INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, deleted_at, retained, retained_key)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-          )
-          .run(
-            input.sourceFileKey,
-            input.jobId,
-            input.sourceMimeType,
-            input.sourceName,
-            input.sourceFilePageCount,
-            input.submittedAt,
-            Number(Boolean(input.sourceRetained || input.retainedObjectKey)),
-            input.retainedObjectKey ?? null,
-          );
+        insertSubmittedSourceFile(database, input.jobId, input);
         database
           .query(
             `INSERT INTO jobs (
