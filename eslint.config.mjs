@@ -4,6 +4,25 @@ import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
+const nativeDialogGlobals = [
+  { name: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
+  { name: "alert", message: "Use a toast or an inline message." },
+  { name: "prompt", message: "Use a form in a ModalDialog." },
+];
+
+// Browser network access goes through the transports that own session, recovery and caching rules.
+const frontendTransports = [
+  "frontend/src/lib/appRuntime.js",
+  "frontend/src/lib/runtimeConfiguration.js",
+  "frontend/src/features/evaluations/useEvaluations.js",
+  "frontend/src/features/workspaces/useWorkspaceLiveUpdates.js",
+];
+
+const networkGlobals = ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"].map((name) => ({
+  name,
+  message: "Use the request function from the Workspace or app transport (lib/appRuntime.js).",
+}));
+
 const unusedVariables = {
   argsIgnorePattern: "^_",
   caughtErrors: "none",
@@ -169,12 +188,7 @@ export default tseslint.config(
     files: ["frontend/src/**/*.{js,jsx}"],
     ignores: ["frontend/src/**/*.test.{js,jsx}", "frontend/src/test/**"],
     rules: {
-      "no-restricted-globals": [
-        "error",
-        { name: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
-        { name: "alert", message: "Use a toast or an inline message." },
-        { name: "prompt", message: "Use a form in a ModalDialog." },
-      ],
+      "no-restricted-globals": ["error", ...nativeDialogGlobals, ...networkGlobals],
       "no-restricted-properties": [
         "error",
         { object: "window", property: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
@@ -197,6 +211,10 @@ export default tseslint.config(
         },
       ],
     },
+  },
+  {
+    files: frontendTransports,
+    rules: { "no-restricted-globals": ["error", ...nativeDialogGlobals] },
   },
   {
     // The toast library is wired up in exactly two places: the notifier and the root Toaster.
