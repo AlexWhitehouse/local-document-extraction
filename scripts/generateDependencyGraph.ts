@@ -18,7 +18,7 @@ const unresolved = new Set<string>();
 
 const checkOnly = process.argv.includes("--check");
 
-const runtimeDependencies = new Map<string, Set<string>>();
+const dependencies = new Map<string, Set<string>>();
 
 const violations = new Set<string>();
 
@@ -46,10 +46,10 @@ function addEdge(from: string, to: string, kind: string): void {
       violations.add(`Cross-layer dependency: ${from} -> ${to}`);
     }
 
-    if (kind !== "type") {
-      const imports = runtimeDependencies.get(from) ?? new Set<string>();
+    if (kind !== "type" || (layer && productionLayer(to))) {
+      const imports = dependencies.get(from) ?? new Set<string>();
       imports.add(to);
-      runtimeDependencies.set(from, imports);
+      dependencies.set(from, imports);
     }
 
     return;
@@ -167,7 +167,7 @@ if (checkOnly) {
     if (active.has(file)) {
       const chain = [...active];
 
-      violations.add(`Runtime import cycle: ${[...chain.slice(chain.indexOf(file)), file].join(" -> ")}`);
+      violations.add(`Module dependency cycle: ${[...chain.slice(chain.indexOf(file)), file].join(" -> ")}`);
 
       return;
     }
@@ -176,12 +176,12 @@ if (checkOnly) {
     visited.add(file);
     active.add(file);
 
-    for (const target of runtimeDependencies.get(file) ?? []) visitDependencies(target);
+    for (const target of dependencies.get(file) ?? []) visitDependencies(target);
 
     active.delete(file);
   }
 
-  for (const file of runtimeDependencies.keys()) visitDependencies(file);
+  for (const file of dependencies.keys()) visitDependencies(file);
 
   for (const message of unresolved) violations.add(`Unresolved relative reference: ${message}`);
 
