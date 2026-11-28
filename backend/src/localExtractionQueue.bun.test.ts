@@ -353,18 +353,17 @@ test("packet backlog and extraction alternate without starving either stage or r
 
 test.each([
   { environment: {}, waiting: 8 },
-  { environment: { GO_MODEL_CONCURRENCY: "" }, waiting: 1_500 },
-  { environment: { GO_MODEL_CONCURRENCY: "0" }, waiting: 1_500 },
-  { environment: { GO_MODEL_CONCURRENCY: "abc" }, waiting: 1_500 },
-  { environment: { GO_MODEL_CONCURRENCY: "1.5" }, waiting: 1_500 },
-  { environment: { GO_MODEL_CONCURRENCY: "-1" }, waiting: 1_500 },
-  { environment: { GO_MODEL_CONCURRENCY: "5000" }, waiting: 5_000 },
+  { environment: { GO_MODEL_CONCURRENCY: "" }, waiting: 8 },
+  { environment: { GO_MODEL_CONCURRENCY: "4096" }, waiting: 4_096 },
   { environment: { GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "" }, waiting: 8 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "5" }, waiting: 5 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
-  { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "" }, waiting: 1_500 },
-  { environment: { EXTRACTION_MAX_CONCURRENCY: "5000", EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000" }, waiting: 5_000 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "" }, waiting: 5 },
+  {
+    environment: { EXTRACTION_MAX_CONCURRENCY: "5000", EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000", GO_MODEL_CONCURRENCY: "96" },
+    waiting: 96,
+  },
 ])("the installation's queue admits up to $waiting suspended jobs with $environment", async ({ environment, waiting }) => {
   const configuration = readLocalConfiguration({ environment, cpuCount: 1, totalMemoryBytes: 1024 ** 3 });
 
@@ -387,6 +386,17 @@ test.each([
     release.resolve();
     await queue.close();
   }
+});
+
+test.each([
+  { environment: { GO_MODEL_CONCURRENCY: "0" }, message: "GO_MODEL_CONCURRENCY" },
+  { environment: { GO_MODEL_CONCURRENCY: "abc" }, message: "GO_MODEL_CONCURRENCY" },
+  { environment: { GO_MODEL_CONCURRENCY: "1.5" }, message: "GO_MODEL_CONCURRENCY" },
+  { environment: { GO_MODEL_CONCURRENCY: "-1" }, message: "GO_MODEL_CONCURRENCY" },
+  { environment: { GO_MODEL_CONCURRENCY: "5000" }, message: "GO_MODEL_CONCURRENCY" },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5000", EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000" }, message: "4096" },
+])("the Go processor's provider-call range is checked at startup: $environment", ({ environment, message }) => {
+  expect(() => readLocalConfiguration({ environment, cpuCount: 1, totalMemoryBytes: 1024 ** 3 })).toThrow(message);
 });
 
 test("provider waits release local permits but retain job ownership and shutdown waits", async () => {

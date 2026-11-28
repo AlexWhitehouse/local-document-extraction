@@ -14,7 +14,7 @@ import type { LocalConfiguration } from "./localConfiguration";
  * No callback route is exposed by the public application server.
  */
 export async function startGoProcessor(
-  { binary, modelConcurrencyEnv }: LocalConfiguration["goProcessor"],
+  { binary, modelConcurrency }: LocalConfiguration["goProcessor"],
   options: GoProcessingOptions,
 ) {
   if (!(await Bun.file(binary).exists())) throw new Error(`Go processor missing at ${binary}. Run bun run build before starting the application.`);
@@ -73,7 +73,7 @@ export async function startGoProcessor(
         GO_RESPONSE_BUFFER_MIB: process.env.GO_RESPONSE_BUFFER_MIB ?? String(Math.max(64, Math.min(512, Math.floor(totalmem() / (16 * 1024 * 1024))))),
         GO_PREPARED_ARTIFACT_MIB: process.env.GO_PREPARED_ARTIFACT_MIB ?? String(artifactMiB),
         GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? String(Math.max(1, Math.min(cpus().length, Math.floor(totalmem() / (4 * 384 * 1024 * 1024))))),
-        GO_MODEL_CONCURRENCY: modelConcurrencyEnv,
+        GO_MODEL_CONCURRENCY: String(modelConcurrency),
       },
       stdin: "pipe", stdout: "pipe", stderr: "inherit",
     });

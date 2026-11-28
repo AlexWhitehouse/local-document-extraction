@@ -219,13 +219,16 @@ export function readLocalConfiguration({
   if (extractionMaxConcurrency > extractionMaximumConcurrency)
     throw new Error("EXTRACTION_MAX_CONCURRENCY must not exceed EXTRACTION_MAX_CONCURRENCY_LIMIT.");
 
-  const extractionMaxWaiting = normalizeExtractionMaxWaiting(Number(env.GO_MODEL_CONCURRENCY ?? extractionMaxConcurrency));
+  // Provider calls are independent of local permits. An explicit GO_MODEL_CONCURRENCY also bounds
+  // the jobs suspended on provider waits; otherwise the queue suspends up to the local permits.
+  const goModelConcurrency = text("GO_MODEL_CONCURRENCY");
+  const explicitLocalConcurrency = text("EXTRACTION_MAX_CONCURRENCY") === undefined ? undefined : extractionMaxConcurrency;
+  const modelConcurrency = providerConcurrency(goModelConcurrency, explicitLocalConcurrency);
+  const extractionMaxWaiting = goModelConcurrency === undefined ? extractionMaxConcurrency : modelConcurrency;
 
   const goProcessor = {
     binary: env.GO_PROCESSOR_BINARY || resolve(repositoryRoot, "backend-go/bin/document-extraction"),
-    // Preserve the Go environment contract, including empty values and Go's own
-    // validation of supplied values. Derived local permits only feed the queue.
-    modelConcurrencyEnv: env.GO_MODEL_CONCURRENCY ?? env.EXTRACTION_MAX_CONCURRENCY ?? "96",
+    modelConcurrency,
   };
 
   const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
@@ -281,8 +284,18 @@ export function readLocalConfiguration({
 
 export type LocalConfiguration = ReturnType<typeof readLocalConfiguration>;
 
-export function normalizeExtractionMaxWaiting(value = 1_500): number {
-  return Number.isSafeInteger(value) && value > 0 ? value : 1_500;
+/** The Go processor accepts 1 to 4096 simultaneous model calls; see backend-go/cmd/document-extraction. */
+function providerConcurrency(goModelConcurrency: string | undefined, explicitLocalConcurrency: number | undefined): number {
+  const value = goModelConcurrency === undefined ? (explicitLocalConcurrency ?? 96) : /^\+?\d+$/.test(goModelConcurrency) ? Number(goModelConcurrency) : Number.NaN;
+
+  if (!Number.isSafeInteger(value) || value < 1 || value > 4096)
+    throw new Error(
+      goModelConcurrency === undefined
+        ? "EXTRACTION_MAX_CONCURRENCY must be at most 4096 unless GO_MODEL_CONCURRENCY is set."
+        : "GO_MODEL_CONCURRENCY must be an integer from 1 to 4096.",
+    );
+
+  return value;
 }
 
 /**

@@ -379,20 +379,16 @@ goTest("invalid extraction output records usage before scheduling its existing d
 }, 15000);
 
 
+// Out-of-range values fail installation configuration before the processor starts.
 test.each([
   { model: undefined, extraction: undefined, forwarded: "96", starts: true },
-  { model: "", extraction: undefined, forwarded: "", starts: true },
-  { model: "0", extraction: undefined, forwarded: "0", starts: false },
-  { model: "abc", extraction: undefined, forwarded: "abc", starts: false },
-  { model: "1.5", extraction: undefined, forwarded: "1.5", starts: false },
-  { model: "-1", extraction: undefined, forwarded: "-1", starts: false },
-  { model: "5000", extraction: undefined, forwarded: "5000", starts: false },
+  { model: "", extraction: undefined, forwarded: "96", starts: true },
   { model: "3", extraction: undefined, forwarded: "3", starts: true },
-  { model: undefined, extraction: "", forwarded: "", starts: true },
+  { model: "+12", extraction: undefined, forwarded: "12", starts: true },
+  { model: undefined, extraction: "", forwarded: "96", starts: true },
   { model: undefined, extraction: "5", forwarded: "5", starts: true },
   { model: "3", extraction: "5", forwarded: "3", starts: true, relaunch: true },
-  { model: "", extraction: "5", forwarded: "", starts: true },
-  { model: undefined, extraction: "5000", forwarded: "5000", starts: false },
+  { model: "", extraction: "5", forwarded: "5", starts: true },
 ])("Go processor starts=$starts and receives '$forwarded' with model=$model and extraction=$extraction", async ({
   model, extraction, forwarded, starts, relaunch,
 }) => {
