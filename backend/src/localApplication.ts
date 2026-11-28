@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { randomBytes } from "node:crypto";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { handleJobRetry, handleJobSearch, handleSearchCatalog } from "./jobSearchHttp";
@@ -65,7 +66,7 @@ export function createLocalApplication({
   evaluationDocuments,
   evaluations,
   jobPageSize = DEFAULT_JOB_PAGE_SIZE,
-  maxSourceFileBytes = 10 * 1024 * 1024,
+  maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
   maxJsonRequestBytes = 1024 * 1024,
   modelGatewayRequestTimeoutMs = "300000",
   liveUpdateHub,

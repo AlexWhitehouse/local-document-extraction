@@ -1,5 +1,6 @@
+import { SOURCE_FILE_MIME_TYPES } from "../../../../shared/sourceFileTypes.ts";
 import { describe, expect, it } from "vitest";
-import { ACCEPTED_FILE_TYPES, validateSourceFiles } from "./sourceFileValidation.js";
+import { validateSourceFiles } from "./sourceFileValidation.js";
 
 const MB = 1024 * 1024;
 
@@ -7,7 +8,7 @@ const file = (name, type, size = 1024) => ({ name, type, size });
 
 describe("validateSourceFiles", () => {
   it("accepts the extraction types the backend reads", () => {
-    expect(ACCEPTED_FILE_TYPES).toEqual(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
+    expect(SOURCE_FILE_MIME_TYPES).toEqual(["application/pdf", "image/png", "image/jpeg", "image/webp"]);
   });
 
   it("names each refused file and its reason, and keeps the valid ones", () => {

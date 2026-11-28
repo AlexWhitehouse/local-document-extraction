@@ -1,3 +1,4 @@
+import { SOURCE_FILE_MIME_TYPES } from "../../../shared/sourceFileTypes";
 import {
   isString,
   isNumber,
@@ -31,8 +32,6 @@ import {
 } from "../../../shared/templateVocabulary";
 import { HttpError } from "./http";
 import type { FieldDefinition } from "./types";
-
-const ALLOWED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
 
 type ObjectColumnInput = {
   heading: string;
@@ -508,7 +507,7 @@ export function validateSourceFileMetadata(
   sourceSize: number,
   maxSourceFileBytes: number,
 ): void {
-  if (!ALLOWED_MIME_TYPES.has(sourceMimeType)) {
+  if (!SOURCE_FILE_MIME_TYPES.includes(sourceMimeType)) {
     throw new HttpError(400, "invalid_document", `Unsupported Document MIME type: ${sourceMimeType}`);
   }
 

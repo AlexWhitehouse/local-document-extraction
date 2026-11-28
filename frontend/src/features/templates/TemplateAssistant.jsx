@@ -1,3 +1,4 @@
+import { SOURCE_FILE_MIME_TYPES } from "../../../../shared/sourceFileTypes.ts";
 import { isJsonObject } from "../../../../shared/json.ts";
 import React, { useMemo, useRef } from "react";
 import { diagnoseTemplateDraft, identityImpacts, previewRows } from "../../../../shared/templateAssistant.ts";
@@ -254,7 +255,7 @@ function ComposeView({ assistant, draft, issues, draftStatus, allowJobs }) {
               className="upload-input-hidden"
               tabIndex={-1}
               aria-label="Sample file"
-              accept="application/pdf,image/png,image/jpeg,image/webp"
+              accept={SOURCE_FILE_MIME_TYPES.join(",")}
               onChange={(event) => {
                 assistant.onFileChange(event.target.files?.[0] || null);
                 event.target.value = "";

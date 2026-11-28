@@ -1,7 +1,5 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../shared/sourceFileTypes.ts";
 import { isBoolean } from "../../../shared/json.ts";
-
-// Source file types the backend accepts for extraction.
-export const SOURCE_FILE_MIME_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
 
 export const DEFAULT_RUNTIME_CONFIGURATION = Object.freeze({
   auth: Object.freeze({
@@ -11,7 +9,7 @@ export const DEFAULT_RUNTIME_CONFIGURATION = Object.freeze({
     requireEmailVerification: false,
     mailDelivery: "local",
   }),
-  limits: Object.freeze({ maxSourceFileBytes: 10 * 1024 * 1024 }),
+  limits: Object.freeze({ maxSourceFileBytes: DEFAULT_MAX_SOURCE_FILE_BYTES }),
   sourceStorage: Object.freeze({ configured: false, retainsOriginals: false }),
 });
 

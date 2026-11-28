@@ -1,3 +1,4 @@
+import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { errorResponse, HttpError } from "./lib/http";
 import {
   countPdfSourceFilePages,
@@ -126,15 +127,8 @@ export function releaseWhenDone(stream: ReadableStream<Uint8Array>, release: () 
   });
 }
 
-const DOWNLOAD_EXTENSIONS = new Map([
-  ["application/pdf", "pdf"],
-  ["image/png", "png"],
-  ["image/jpeg", "jpg"],
-  ["image/webp", "webp"],
-]);
-
 export function attachmentDisposition(sourceName: string | null, mimeType: string): string {
-  const name = sourceName?.trim() || `document.${DOWNLOAD_EXTENSIONS.get(mimeType) ?? "bin"}`;
+  const name = sourceName?.trim() || `document.${sourceFileExtension(mimeType) ?? "bin"}`;
 
   const fallback =
     name

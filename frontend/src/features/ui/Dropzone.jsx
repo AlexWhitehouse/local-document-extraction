@@ -1,5 +1,5 @@
+import { SOURCE_FILE_MIME_TYPES } from "../../../../shared/sourceFileTypes.ts";
 import React, { useRef, useState } from "react";
-import { ACCEPTED_FILE_TYPES } from "../documents/sourceFileValidation.js";
 import { UploadIcon } from "../layout/Icons.jsx";
 import "./Dropzone.css";
 
@@ -12,7 +12,7 @@ export function Dropzone({
   hint,
   multiple = true,
   disabled = false,
-  accept = ACCEPTED_FILE_TYPES.join(","),
+  accept = SOURCE_FILE_MIME_TYPES.join(","),
   className,
   onFiles,
   children,

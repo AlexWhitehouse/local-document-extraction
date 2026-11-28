@@ -1,3 +1,4 @@
+import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { S3Client } from "bun";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
@@ -27,13 +28,6 @@ export type SourceObjectStore = {
   delete(key: string): Promise<void>;
 };
 
-const OBJECT_EXTENSIONS = new Map([
-  ["application/pdf", "pdf"],
-  ["image/png", "png"],
-  ["image/jpeg", "jpg"],
-  ["image/webp", "webp"],
-]);
-
 /** Each upload attempt gets its own key, so a late-completing attempt never overwrites another. */
 export function retainedObjectKey({
   prefix,
@@ -54,7 +48,7 @@ export function retainedObjectKey({
     if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error("Retained object keys accept only opaque identifiers");
   }
 
-  const extension = OBJECT_EXTENSIONS.get(mimeType);
+  const extension = sourceFileExtension(mimeType);
 
   if (!extension) throw new Error("Unsupported Source file MIME type");
 
@@ -79,7 +73,7 @@ export function evaluationDocumentObjectKey({
     if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error("Retained object keys accept only opaque identifiers");
   }
 
-  const extension = OBJECT_EXTENSIONS.get(mimeType);
+  const extension = sourceFileExtension(mimeType);
 
   if (!extension) throw new Error("Unsupported Source file MIME type");
 

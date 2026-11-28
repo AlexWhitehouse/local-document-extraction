@@ -1,9 +1,10 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
-import { localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
+import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
 type Environment = Record<string, string | undefined>;
 
@@ -198,12 +199,12 @@ export function readLocalConfiguration({
 
   if (fromName.length > 200 || /[\r\n\0]/.test(fromName))
     throw new Error("EMAIL_FROM_NAME must be a single line of at most 200 characters.");
-  const maxSourceFileBytes = integer("MAX_SOURCE_FILE_BYTES", 10 * 1024 * 1024, 1, Number.MAX_SAFE_INTEGER - 65536);
+  const maxSourceFileBytes = integer("MAX_SOURCE_FILE_BYTES", DEFAULT_MAX_SOURCE_FILE_BYTES, 1, Number.MAX_SAFE_INTEGER - 65536);
   const submissionMaxReservedBytes = integer("SUBMISSION_MAX_RESERVED_BYTES", 288 * 1024 * 1024);
 
   if (submissionMaxReservedBytes < localDocumentRequestBodyLimit(maxSourceFileBytes))
     throw new Error(
-      "SUBMISSION_MAX_RESERVED_BYTES must accommodate MAX_SOURCE_FILE_BYTES plus 40960 bytes of multipart overhead.",
+      `SUBMISSION_MAX_RESERVED_BYTES must accommodate MAX_SOURCE_FILE_BYTES plus ${LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES} bytes of multipart overhead.`,
     );
 
   if (!Number.isSafeInteger(cpuCount) || cpuCount < 1) throw new Error("Invalid CPU count.");

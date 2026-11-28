@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileTypes.ts";
 import React, { useId } from "react";
 import "./DocumentProcessing.css";
 import { DocumentUploadPanel } from "./DocumentUploadPanel.jsx";
@@ -17,7 +18,7 @@ export function DocumentUploadModal({
   uploadRejections = [],
   isUploadingDocuments,
   hasApiAccess,
-  maxSourceFileBytes = 10 * 1024 * 1024,
+  maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
   onClose,
   onSelectTemplate,
   onSelectSourceFiles,
