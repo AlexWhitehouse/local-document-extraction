@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { MAX_CANDIDATES, documentRunnable } from "./useEvaluations.js";
 import { Chips } from "./EvaluationLibrary.jsx";
 import { documentChips, kilobytes, saveUnavailableMessage, unavailableText } from "./evaluationLibrary.js";
+import { formatUploadLimit } from "../documents/sourceFileValidation.js";
 import { Button, IconButton } from "../ui/Button.jsx";
 import { Badge } from "../ui/Status.jsx";
 import { Dropzone } from "../ui/Dropzone.jsx";
@@ -28,9 +29,6 @@ const MODES = [
     diagram: ["M", ["v3", "v2", "v1"]],
   },
 ];
-
-const megabytes = (bytes) =>
-  new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(bytes / (1024 * 1024));
 
 function StepNumber({ number, complete }) {
   return (
@@ -264,7 +262,7 @@ export function EvaluationSetup({
                       {state.documents.length ? "Add more documents" : "Choose saved documents or drop new ones here"}
                     </strong>
                     <small>
-                      PDF, PNG, JPG or WEBP · up to {megabytes(maxSourceFileBytes)} MB each
+                      PDF, PNG, JPG or WEBP · up to {formatUploadLimit(maxSourceFileBytes)} each
                     </small>
                   </div>
                   <span className="evaluation-actions">

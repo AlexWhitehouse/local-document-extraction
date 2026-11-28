@@ -1086,6 +1086,14 @@ it("shows each candidate's run cost in its column head and marks partial or miss
   expect(screen.getByLabelText("Run cost: Cost not reported").classList.contains("evaluation-muted")).toBe(true);
 });
 
+it("shows the configured upload limit in MB rounded to two decimal places", () => {
+  setup({ candidates: [], document: null }, [], { maxSourceFileBytes: 1_294_000 });
+
+  const size = (1.23).toLocaleString();
+  const label = `PDF, PNG, JPG or WEBP · up to ${size} MB each`;
+  expect(screen.getByText(label, { selector: "small" }).textContent).toBe(label);
+});
+
 it("shows a missing Model gateway as one info callout that opens the Workspace page", () => {
   const onOpenWorkspace = vi.fn();
   setup({ candidates: [], document: null, setup: { configured: false, model: "" } }, [], { onOpenWorkspace });
