@@ -8,6 +8,12 @@ import {
 import { evaluationFieldIds } from "../../../../shared/evaluationEvidence.ts";
 import { validateSourceFiles } from "../documents/sourceFileValidation.js";
 import { describeError } from "../../lib/describeError";
+import {
+  getTemplateAssistantEvidence,
+  readTemplateAssistantProposal,
+  requestTemplateAssistance,
+  requestTemplateAssistantSuggestions,
+} from "./templateAssistantRequests.js";
 import { suggestTemplateRequests } from "./templateAssistantSuggestions.js";
 
 const SUGGESTION_DELAY_MS = 400;
@@ -194,10 +200,7 @@ export function useTemplateAssistant({
     const generation = state.generation;
 
     try {
-      const detail = await request(`/templates/assist/evidence/${encodeURIComponent(jobId)}`, {
-        method: "GET",
-        signal: controller.signal,
-      });
+      const detail = await getTemplateAssistantEvidence(request, jobId, controller.signal);
 
       if (!state.open || controller.signal.aborted || generation !== state.generation) return;
       setJob(detail);
@@ -291,7 +294,6 @@ export function useTemplateAssistant({
     setApplied(false);
 
     try {
-      const body = new FormData();
       const payload = { draft: baseDraft, action: ACTION, instructions: text, base };
 
       if (job) Object.assign(payload, { jobId: job.job_id, useRetainedSource });
@@ -301,24 +303,24 @@ export function useTemplateAssistant({
           ...evaluation.evidence,
           sample_document: evaluationFile ? evaluation.sample.name : null,
         };
-      body.append("payload", JSON.stringify(payload));
 
-      if (file) body.append("document", file);
-      else if (evaluationFile) body.append("document", evaluationFile);
-      const answer = await request("/templates/assist", { method: "POST", body, signal: controller.signal });
+      const answer = await requestTemplateAssistance(request, payload, { sample: file || evaluationFile, signal: controller.signal });
 
       if (!isCurrent(captured) || controller.signal.aborted) return;
 
-      if (!answer || JSON.stringify(answer.base) !== JSON.stringify(base))
-        throw new Error("The response belongs to a different draft. Try again.");
+      const proposal = readTemplateAssistantProposal(answer, base);
+
+      if (!proposal) throw new Error("The response belongs to a different draft. Try again.");
+
+      const { output, evidence: returnedEvidence } = proposal;
 
       if (
-        answer.evidence &&
-        ((job && answer.evidence.job?.job_id !== job.job_id) ||
-          (file && answer.evidence.source !== "separate_uploaded_sample") ||
-          (evaluationFile && answer.evidence.source !== "original_of_evaluation_document") ||
-          (evaluation && !answer.evidence.evaluation) ||
-          (useRetainedSource && answer.evidence.source !== "retained_source_of_selected_job"))
+        returnedEvidence &&
+        ((job && returnedEvidence.job?.job_id !== job.job_id) ||
+          (file && returnedEvidence.source !== "separate_uploaded_sample") ||
+          (evaluationFile && returnedEvidence.source !== "original_of_evaluation_document") ||
+          (evaluation && !returnedEvidence.evaluation) ||
+          (useRetainedSource && returnedEvidence.source !== "retained_source_of_selected_job"))
       ) {
         throw new Error(
           "The response ignored your attached file. Try again.",
@@ -326,8 +328,7 @@ export function useTemplateAssistant({
       }
 
       // Validate the model contract again before exposing or applying its operations.
-      const output = { explanation: answer.explanation, observations: answer.observations, groups: answer.groups };
-      const evidence = answer.evidence?.job || job;
+      const evidence = returnedEvidence?.job || job;
       validateAssistantOutput(output, baseDraft, ACTION, {
         resultFields: evidence?.fields,
         result: Array.isArray(evidence?.results)
@@ -337,7 +338,7 @@ export function useTemplateAssistant({
         evaluationFieldIds: evaluation ? evaluationFieldIds(evaluation.evidence) : undefined,
       });
       lifetime.current.consumed = false;
-      setResponse({ ...output, base, captured, baseDraft, evidence: answer.evidence || job });
+      setResponse({ ...output, base, captured, baseDraft, evidence: returnedEvidence || job });
       setSelectedIds(new Set(output.groups.map((group) => group.id)));
     } catch (failure) {
       if (isCurrent(captured) && !controller.signal.aborted)
@@ -395,12 +396,7 @@ export function useTemplateAssistant({
 
         if (evaluation) payload.evaluation = { ...evaluation.evidence, sample_document: null };
 
-        const data = await send("/templates/assist/suggestions", {
-          method: "POST",
-          signal: controller.signal,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+        const data = await requestTemplateAssistantSuggestions(send, payload, controller.signal);
 
         if (controller.signal.aborted) return;
 
@@ -492,10 +488,7 @@ export function useTemplateAssistant({
     setPicker((previous) => ({ ...previous, loading: true, error: "" }));
 
     try {
-      const detail = await request(`/templates/assist/evidence/${encodeURIComponent(jobId)}`, {
-        method: "GET",
-        signal: controller.signal,
-      });
+      const detail = await getTemplateAssistantEvidence(request, jobId, controller.signal);
 
       if (!state.open || controller.signal.aborted || generation !== state.generation) return;
       revise(() => {

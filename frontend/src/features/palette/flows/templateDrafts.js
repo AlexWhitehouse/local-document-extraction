@@ -1,4 +1,9 @@
 import { validateAssistantOutput } from "../../../../../shared/templateAssistant.ts";
+import {
+  readTemplateAssistantProposal,
+  requestTemplateAssistance,
+  requestTemplateAssistantSuggestions,
+} from "../../templates/templateAssistantRequests.js";
 import { hydrateFieldFromTemplate } from "../../templates/templateFields.js";
 import { describeError } from "../../../lib/describeError";
 
@@ -30,26 +35,17 @@ export async function requestProposal({ request, draft, templateId, instructions
     templateId,
   };
 
-  const body = new FormData();
-  body.append("payload", JSON.stringify({ draft, action: "edit", instructions, base }));
-  const answer = await request("/templates/assist", { method: "POST", body, signal });
+  const answer = await requestTemplateAssistance(request, { draft, action: "edit", instructions, base }, { signal });
+  const proposal = readTemplateAssistantProposal(answer, base);
 
-  if (!answer || JSON.stringify(answer.base) !== JSON.stringify(base))
-    throw new Error("The response belongs to a different request.");
+  if (!proposal) throw new Error("The response belongs to a different request.");
 
-  const output = { explanation: answer.explanation, observations: answer.observations, groups: answer.groups };
-
-  return validateAssistantOutput(output, draft, "edit", { sampleSupplied: false });
+  return validateAssistantOutput(proposal.output, draft, "edit", { sampleSupplied: false });
 }
 
 /** Up to three short requests for the open draft, from the model. Empty when it can't suggest any. */
 export async function requestSuggestions({ request, draft, signal }) {
-  const data = await request("/templates/assist/suggestions", {
-    method: "POST",
-    signal,
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ draft }),
-  });
+  const data = await requestTemplateAssistantSuggestions(request, { draft }, signal);
 
   return Array.isArray(data?.suggestions) ? data.suggestions.slice(0, 3) : [];
 }
