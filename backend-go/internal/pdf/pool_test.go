@@ -31,7 +31,7 @@ func TestWarmWorkerSurvivesCompletedOperationCancellation(t *testing.T) {
 	defer pool.Close()
 	for i := 0; i < 40; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
-		paths, err := pool.Run(ctx, source, t.TempDir(), map[string]string{"operation": "render"})
+		paths, err := renderTestPDF(ctx, pool, source, t.TempDir())
 		cancel()
 		if err != nil {
 			t.Fatalf("operation %d: %v", i, err)
@@ -70,7 +70,7 @@ const output=Buffer.alloc(11);output.writeInt32BE(3);output.write("png",4);outpu
 	pool := New([]string{bun, script}, nil, 1, true)
 	defer pool.Close()
 	artifacts := t.TempDir()
-	_, err = pool.Run(context.Background(), source, artifacts, map[string]string{"operation": "render"})
+	_, err = renderTestPDF(context.Background(), pool, source, artifacts)
 	if !errors.Is(err, ErrArtifactLimit) {
 		t.Fatalf("expected artifact limit, got %v", err)
 	}
@@ -78,6 +78,15 @@ const output=Buffer.alloc(11);output.writeInt32BE(3);output.write("png",4);outpu
 	if err != nil || len(files) != 0 {
 		t.Fatalf("partial files retained: %v %v", files, err)
 	}
+}
+
+func renderTestPDF(ctx context.Context, pool *Pool, source, dir string) ([]string, error) {
+	release, err := pool.Admit(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return pool.RunAdmitted(ctx, source, dir, map[string]string{"operation": "render"}, nil)
 }
 
 // pdfiumWorker returns the worker built by `bun run build:go`.

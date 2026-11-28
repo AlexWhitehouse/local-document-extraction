@@ -90,21 +90,6 @@ func stop(w *worker) {
 	w.cmd.Wait()
 }
 
-// Run writes artifacts into a private task directory, never into authoritative
-// source storage. The durable adapter promotes only accepted child sources.
-func (p *Pool) Run(ctx context.Context, source, dir string, metadata any) ([]string, error) {
-	return p.RunPriority(ctx, source, dir, metadata, false, nil)
-}
-
-func (p *Pool) RunPriority(ctx context.Context, source, dir string, metadata any, continuation bool, reserve func() error) ([]string, error) {
-	release, err := p.Admit(ctx, continuation)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return p.RunAdmitted(ctx, source, dir, metadata, reserve)
-}
-
 // TryAdmit takes a free slot without waiting or overtaking queued work.
 func (p *Pool) TryAdmit() (func(), bool) {
 	if !p.track() {
@@ -151,6 +136,8 @@ func (p *Pool) releaser() func() {
 }
 
 // RunAdmitted runs one operation inside a slot obtained from Admit or TryAdmit.
+// It writes artifacts into a private task directory. The durable adapter
+// promotes accepted child sources into authoritative storage.
 func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any, reserve func() error) ([]string, error) {
 	if reserve != nil {
 		if err := reserve(); err != nil {
