@@ -660,12 +660,21 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 }
 
 func retryAfter(value string) int64 {
-	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-	if err == nil && seconds >= 0 && seconds <= 86400*365 {
-		return seconds * 1000
+	return retryAfterAt(value, time.Now())
+}
+
+// retryAfterAt reads RFC 9110 delay-seconds (digits only, at most a year) or an HTTP-date.
+// Zero means no usable hint. testdata/retry_after.json is shared with the Bun transport.
+func retryAfterAt(value string, now time.Time) int64 {
+	value = strings.TrimSpace(value)
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds <= 86400*365 {
+			return seconds * 1000
+		}
+		return 0
 	}
 	if deadline, err := http.ParseTime(value); err == nil {
-		return max(0, time.Until(deadline).Milliseconds())
+		return max(0, deadline.Sub(now).Milliseconds())
 	}
 	return 0
 }

@@ -71,14 +71,27 @@ type failingWriter struct{}
 func (*failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestRetryAfter(t *testing.T) {
-	if retryAfter("12") != 12000 {
-		t.Fatal("seconds not honored")
+	var fixture struct {
+		Now   time.Time `json:"now"`
+		Cases []struct {
+			Header     string `json:"header"`
+			ExpectedMS *int64 `json:"expected_ms"`
+		} `json:"cases"`
 	}
-	if retryAfter("-1") != 0 || retryAfter("bogus") != 0 {
-		t.Fatal("invalid retry")
+	data, err := os.ReadFile(filepath.Join("testdata", "retry_after.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	future := time.Now().Add(time.Minute).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
-	if delay := retryAfter(future); delay < 58000 || delay > 60000 {
-		t.Fatalf("HTTP date %d", delay)
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range fixture.Cases {
+		want := int64(0)
+		if c.ExpectedMS != nil {
+			want = *c.ExpectedMS
+		}
+		if got := retryAfterAt(c.Header, fixture.Now); got != want {
+			t.Errorf("retryAfterAt(%q) = %d, want %d", c.Header, got, want)
+		}
 	}
 }

@@ -568,18 +568,80 @@ function waitForModelTurn(previous: Promise<void>, signal?: AbortSignal): Promis
   });
 }
 
-function retryAfterDelayMs(value: string | null, now = Date.now()): number | null {
+const MAX_RETRY_AFTER_SECONDS = 365 * 24 * 60 * 60;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const MONTH = MONTHS.join("|");
+
+const TIME = "(\\d{2}):(\\d{2}):(\\d{2})";
+
+type DateParts = [year: string, month: string, day: string, hour: string, minute: string, second: string];
+
+/** The three HTTP-date forms a recipient must accept (RFC 9110 §5.6.7), all in UTC. */
+const HTTP_DATES: Array<{ pattern: RegExp; parts: (match: string[]) => DateParts }> = [
+  {
+    pattern: new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) (${MONTH}) (\\d{4}) ${TIME} GMT$`),
+    parts: ([, day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [year, month, day, hour, minute, second],
+  },
+  {
+    pattern: new RegExp(
+      `^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-(${MONTH})-(\\d{2}) ${TIME} GMT$`,
+    ),
+    // Two-digit years pivot at 69, as Go's time package reads them.
+    parts: ([, day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+      String(Number(year) + (Number(year) >= 69 ? 1900 : 2000)),
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
+  },
+  {
+    pattern: new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (${MONTH}) ( \\d|\\d{2}) ${TIME} (\\d{4})$`),
+    parts: ([, month = "", day = "", hour = "", minute = "", second = "", year = ""]) => [year, month, day, hour, minute, second],
+  },
+];
+
+function parseHttpDate(value: string): number | null {
+  for (const { pattern, parts } of HTTP_DATES) {
+    const match = pattern.exec(value);
+
+    if (!match) continue;
+
+    const [year, month, day, hour, minute, second] = parts(match).map((part, index) =>
+      index === 1 ? MONTHS.indexOf(part) : Number(part),
+    );
+
+    const time = Date.UTC(year ?? 0, month ?? 0, day, hour, minute, second);
+
+    return new Date(time).getUTCDate() === day && (hour ?? 0) < 24 && (minute ?? 0) < 60 && (second ?? 0) < 60
+      ? time
+      : null;
+  }
+
+  return null;
+}
+
+/**
+ * RFC 9110 delay-seconds (digits only, at most a year) or an HTTP-date; null when the header
+ * gives no usable hint. backend-go/internal/pipeline/testdata/retry_after.json is shared with Go.
+ */
+export function retryAfterDelayMs(value: string | null, now = Date.now()): number | null {
   const normalized = value?.trim();
 
   if (!normalized) return null;
 
   if (/^\d+$/.test(normalized)) {
-    return Math.max(0, Number(normalized) * 1_000);
+    const seconds = Number(normalized);
+
+    return seconds <= MAX_RETRY_AFTER_SECONDS ? seconds * 1_000 : null;
   }
 
-  const retryAt = Date.parse(normalized);
+  const retryAt = parseHttpDate(normalized);
 
-  return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : null;
+  return retryAt === null ? null : Math.max(0, retryAt - now);
 }
 
 function buildPrompt(fields: FieldDefinition[], sourceMimeType: string, pdfRenderedAsImages: boolean): string {
