@@ -25,7 +25,7 @@ type PdfWorkerEnvironment = {
 };
 
 /** The PDFium worker the Go processor uses; GO_PDF_WORKER_BINARY overrides it for both. */
-export function pdfWorkerBinary(): string {
+function pdfWorkerBinary(): string {
   return process.env.GO_PDF_WORKER_BINARY || fileURLToPath(new URL("../../../backend-go/bin/document-extraction-pdf", import.meta.url));
 }
 

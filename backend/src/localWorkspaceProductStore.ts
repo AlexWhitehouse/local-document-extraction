@@ -226,7 +226,6 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     }): LocalEvaluationDocumentSummary[];
     listEvaluationDocumentDeletionIntents(input: { limit: number }): LocalEvaluationDocumentDeletionIntent[];
     completeEvaluationDocumentDeletionIntent(documentId: string): void;
-    hasEvaluationDocumentDeletionIntent(documentId: string): boolean;
     getModelConfiguration(): StoredWorkspaceModelConfiguration | null;
     putModelConfiguration(input: {
       expectedRevision: number | null;
@@ -964,10 +963,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
     completeEvaluationDocumentDeletionIntent: (documentId) => {
       database.query("DELETE FROM evaluation_document_deletion_intents WHERE document_id = ?").run(documentId);
     },
-    hasEvaluationDocumentDeletionIntent: (documentId) =>
-      Boolean(
-        database.query("SELECT 1 FROM evaluation_document_deletion_intents WHERE document_id = ?").get(documentId),
-      ),
     getModelConfiguration: readModelConfiguration,
     putModelConfiguration: (input) =>
       database

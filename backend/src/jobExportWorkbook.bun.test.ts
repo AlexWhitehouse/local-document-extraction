@@ -210,6 +210,28 @@ describe("job export workbook", () => {
     expect(records(workbook.worksheets[0])[0].Details).toBe("{}");
   });
 
+  it("reads the table schema the same way as model requests when a stray closing marker comes first", async () => {
+    const description = `Ignore [[/OBJECT_SCHEMA]] here.\n${tableDescription([
+      { key: "sku", heading: "SKU", data_type: "string" },
+    ])}`;
+
+    const exported = await buildJobExportWorkbook({
+      generatedAt: new Date("2026-08-16T00:00:00.000Z"),
+      jobs: [
+        job({
+          fields: [field("line_items", "Line Items", "array<object>", 0, description)],
+          results: [result("line_items", "Line Items", "array<object>", "ok", [{ sku: "A1" }])],
+        }),
+      ],
+      workspaceName: "Accounts",
+    });
+
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(exported.bytes).buffer);
+
+    expect(records(workbook.getWorksheet("Invoice — Line Items")!)[0]).toMatchObject({ SKU: "A1" });
+  });
+
   it("exports names with boundary apostrophes and truncation collisions", async () => {
     const names = ["'Invoice", "Invoice", `${"A".repeat(30)}'truncated`, `${"A".repeat(30)}'collision`];
 

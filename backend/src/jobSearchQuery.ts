@@ -43,8 +43,6 @@ export type CostSearchMatch = {
   display: string | null;
 };
 
-export type SearchMatch = FieldSearchMatch | CostSearchMatch;
-
 export type JobSearchCursor = { createdAt: string; jobId: string };
 
 export type JobSearchInput = {

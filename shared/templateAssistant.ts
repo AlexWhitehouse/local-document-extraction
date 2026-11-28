@@ -7,6 +7,7 @@ import {
   type DraftRecord,
   type TemplateDiagnostic,
 } from "./templateDiagnostics";
+import { OBJECT_SCHEMA_START } from "./templateMarkers";
 import {
   COLUMN_DATA_TYPES,
   MAX_TEMPLATE_FIELDS,
@@ -614,7 +615,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
             })),
           };
 
-        if (/\[\[OBJECT_SCHEMA\]\]/.test(isString(original.description) ? original.description : ""))
+        if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
           next.description = own(op.set, "description")
             ? op.set.description
             : templateObjectMetadata(original).description;
@@ -668,7 +669,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
     const schema = templateObjectMetadata(original).schema;
     next.object_schema = { ...(isRecord(schema) ? schema : { mode: "table" }), columns: nextColumns };
 
-    if (/\[\[OBJECT_SCHEMA\]\]/.test(isString(original.description) ? original.description : ""))
+    if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
       next.description = templateObjectMetadata(next).description;
     updates.set(fieldIndex, next);
   }

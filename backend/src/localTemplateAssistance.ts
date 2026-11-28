@@ -84,7 +84,7 @@ type SuggestionRequest = {
   evaluation?: EvaluationEvidence;
 };
 
-export function validateSuggestionRequest(value: JsonValue | undefined): SuggestionRequest {
+function validateSuggestionRequest(value: JsonValue | undefined): SuggestionRequest {
   if (
     !object(value) ||
     Object.keys(value).some((key) => !["draft", "jobId", "sampleName", "evaluation"].includes(key))
@@ -123,7 +123,7 @@ type AssistanceRequest = {
   evaluation?: EvaluationEvidence;
 };
 
-export function validateAssistanceRequest(raw: string): AssistanceRequest {
+function validateAssistanceRequest(raw: string): AssistanceRequest {
   let value: JsonValue;
 
   try {

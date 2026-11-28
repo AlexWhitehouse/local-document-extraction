@@ -1,7 +1,6 @@
 import { isJsonObject, isNumber, isString, type JsonValue } from "../../shared/json";
 import { dayMonthYearToIso, EXPORT_FORMATS, type ExportFormat } from "../../shared/documentSearch";
 import { HttpError } from "./lib/http";
-import { exportFilename } from "./jobExportWorkbook";
 import type { LocalWorkspaceExtractionJobExport } from "./localWorkspaceProductStore";
 
 export function readJobExportFormat(input: JsonValue | undefined): ExportFormat {
@@ -128,10 +127,24 @@ function csvValue(answer: JsonValue, dataType: string): string {
 }
 
 /** Spreadsheet applications evaluate cells that start with these characters as formulas. */
-export function neutralizeFormula(value: string): string {
+function neutralizeFormula(value: string): string {
   return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
 }
 
 function csvCell(value: string): string {
   return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+}
+
+export function exportFilename(workspaceName: string, generatedAt: Date, extension = "xlsx"): string {
+  const workspaceSlug =
+    workspaceName
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "workspace";
+
+  const timestamp = generatedAt.toISOString().slice(0, 16).replace("T", "-").replace(":", "");
+
+  return `${workspaceSlug}-job-export-${timestamp}.${extension}`;
 }

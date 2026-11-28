@@ -57,6 +57,30 @@ export default tseslint.config(
     },
   },
   {
+    // ExcelJS is heavy; only the export worker loads the workbook builder.
+    files: ["backend/src/**/*.ts"],
+    ignores: [
+      "backend/src/**/*.test.ts",
+      "backend/src/jobExportWorker.ts",
+      "backend/src/jobExportWorkbook.ts",
+    ],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": [
+        "error",
+        {
+          paths: [{ name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
+          patterns: [
+            {
+              group: ["**/jobExportWorkbook"],
+              allowTypeImports: true,
+              message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["backend/**/*.test.ts"],
     rules: {
       "@typescript-eslint/no-non-null-asserted-optional-chain": "off",
