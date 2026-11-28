@@ -1,6 +1,7 @@
 import { expect, type Page } from "@playwright/test";
 
 import type { RuntimeHarness } from "./runtimeHarnessClient";
+import { runtimeHarnessProtocol } from "./runtimeHarnessProtocol";
 
 export type BrowserAccount = {
   email: string;
@@ -40,7 +41,7 @@ export async function saveModelGateway(page: Page, harness: RuntimeHarness, mode
     .click();
   await page.getByLabel("Gateway URL", { exact: true }).fill(harness.gatewayOrigin);
   await page.getByLabel("Extraction model", { exact: true }).fill(modelName);
-  await page.getByLabel("Gateway API key", { exact: true }).fill("browser-journey-key");
+  await page.getByLabel("Gateway API key", { exact: true }).fill(runtimeHarnessProtocol.gatewayApiKey);
   await page.getByRole("button", { name: "Save configuration", exact: true }).click();
   await expect(page.getByText("Model gateway saved", { exact: true }).last()).toBeVisible();
 }

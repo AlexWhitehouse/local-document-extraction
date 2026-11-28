@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 
 import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "../../backend/src/testSupport/localRuntimeProcess";
 import { sanitizeConsoleText } from "./browserEvidence";
+import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
 
 const rootDirectory = resolve(import.meta.dir, "../..");
 
@@ -33,7 +34,7 @@ try {
     async fetch(request) {
       const url = new URL(request.url);
 
-      if (url.pathname === "/__e2e/shutdown" && request.method === "POST") {
+      if (url.pathname === runtimeHarnessProtocol.shutdownPath && request.method === "POST") {
         requestShutdown();
 
         return new Response(null, { status: 202 });
@@ -41,7 +42,7 @@ try {
 
       // Journeys can't wait out the 10-minute resend cooldown, so this moves every recorded
       // invitation email attempt 11 minutes back. Quotas still count them.
-      if (url.pathname === "/__e2e/invitation-email-cooldown" && request.method === "POST") {
+      if (url.pathname === runtimeHarnessProtocol.invitationEmailCooldownPath && request.method === "POST") {
         const control = new Database(join(stateDirectory, "data", "control.sqlite"));
 
         try {
@@ -59,7 +60,7 @@ try {
         return new Response("Not found", { status: 404 });
       }
 
-      if (request.headers.get("authorization") !== "Bearer browser-journey-key") {
+      if (request.headers.get("authorization") !== `Bearer ${runtimeHarnessProtocol.gatewayApiKey}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
 
@@ -322,14 +323,14 @@ try {
     }
   });
 
-  console.log(
-    `E2E_RUNTIME_READY ${JSON.stringify({
-      bunVersion: Bun.version,
-      controlOrigin: `http://127.0.0.1:${modelGateway.port}`,
-      origin: runtime.origin,
-      stateDirectory,
-    })}`,
-  );
+  const ready: RuntimeHarnessReady = {
+    bunVersion: Bun.version,
+    controlOrigin: `http://127.0.0.1:${modelGateway.port}`,
+    origin: runtime.origin,
+    stateDirectory,
+  };
+
+  console.log(`${runtimeHarnessProtocol.readyPrefix}${JSON.stringify(ready)}`);
   await waitForShutdownRequest(shutdownRequested);
 } catch (error) {
   exitCode = 1;
@@ -354,7 +355,7 @@ process.exit(exitCode);
 function waitForShutdownRequest(shutdownRequested: Promise<void>): Promise<void> {
   return new Promise((resolvePromise) => {
     let resolved = false;
-    const parentPid = Number(process.env.E2E_PARENT_PID || "0");
+    const parentPid = Number(process.env[runtimeHarnessProtocol.parentPidVariable] || "0");
 
     const parentWatchdog =
       parentPid > 0

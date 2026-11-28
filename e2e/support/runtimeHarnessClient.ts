@@ -5,18 +5,12 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { sanitizeConsoleText } from "./browserEvidence";
+import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
 
 const expectedBunVersion: string = JSON.parse(readFileSync(resolve("package.json"), "utf8")).packageManager.replace(
   /^bun@/,
   "",
 );
-
-type ReadyPayload = {
-  bunVersion: string;
-  controlOrigin: string;
-  origin: string;
-  stateDirectory: string;
-};
 
 export type RuntimeHarness = Awaited<ReturnType<typeof startRuntimeHarness>>;
 
@@ -41,7 +35,7 @@ export async function startRuntimeHarness({
     ...process.env,
     AUTH_REQUIRE_EMAIL_VERIFICATION: String(requireEmailVerification),
     AUTH_SIGNUP_ENABLED: String(signupEnabled),
-    E2E_PARENT_PID: String(process.pid),
+    [runtimeHarnessProtocol.parentPidVariable]: String(process.pid),
   };
 
   if (sourceStorage) Object.assign(environment, { SOURCE_STORAGE_PROVIDER: sourceStorage });
@@ -65,11 +59,11 @@ export async function startRuntimeHarness({
   let stdout = "";
   let stderr = "";
   let pendingLine = "";
-  let resolveReady!: (payload: ReadyPayload) => void;
+  let resolveReady!: (payload: RuntimeHarnessReady) => void;
   let rejectReady!: (error: Error) => void;
   let readySettled = false;
 
-  const ready = new Promise<ReadyPayload>((resolvePromise, rejectPromise) => {
+  const ready = new Promise<RuntimeHarnessReady>((resolvePromise, rejectPromise) => {
     resolveReady = resolvePromise;
     rejectReady = rejectPromise;
   });
@@ -97,9 +91,9 @@ export async function startRuntimeHarness({
     const lines = pendingLine.split(/\r?\n/);
     pendingLine = lines.pop() || "";
 
-    for (const line of lines) {
-      const prefix = "E2E_RUNTIME_READY ";
+    const prefix = runtimeHarnessProtocol.readyPrefix;
 
+    for (const line of lines) {
       if (!line.startsWith(prefix) || readySettled) continue;
 
       try {
@@ -123,7 +117,7 @@ export async function startRuntimeHarness({
     }
   }, timeoutMs);
 
-  let payload: ReadyPayload;
+  let payload: RuntimeHarnessReady;
 
   try {
     payload = await ready;
@@ -175,7 +169,9 @@ export async function startRuntimeHarness({
         type: "workspace_invitation",
       }),
     async endInvitationEmailCooldown(): Promise<void> {
-      const response = await fetch(`${payload.controlOrigin}/__e2e/invitation-email-cooldown`, { method: "POST" });
+      const response = await fetch(`${payload.controlOrigin}${runtimeHarnessProtocol.invitationEmailCooldownPath}`, {
+        method: "POST",
+      });
 
       if (!response.ok) throw new Error(`Couldn't end the invitation email cooldown (${response.status})`);
     },
@@ -234,7 +230,7 @@ async function waitForTransactionalMail({
   throw new Error(`Timed out waiting for isolated ${type} mail`);
 }
 
-function validateReadyPayload(candidate: JsonValue): ReadyPayload {
+function validateReadyPayload(candidate: JsonValue): RuntimeHarnessReady {
   if (!isJsonObject(candidate)) throw new Error("ready payload must be an object");
   const origin = new URL(String(candidate.origin || ""));
   const controlOrigin = new URL(String(candidate.controlOrigin || ""));
@@ -272,7 +268,7 @@ async function stopHarness(
   output: () => { stderr: string; stdout: string },
 ): Promise<void> {
   if (!child.killed && child.exitCode === null) {
-    await fetch(`${controlOrigin}/__e2e/shutdown`, { method: "POST" }).catch(() => {
+    await fetch(`${controlOrigin}${runtimeHarnessProtocol.shutdownPath}`, { method: "POST" }).catch(() => {
       child.kill("SIGTERM");
     });
   }
