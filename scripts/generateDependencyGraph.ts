@@ -40,13 +40,13 @@ function addEdge(from: string, to: string, kind: string): void {
   if (checkOnly) {
     const layer = productionLayer(from);
 
-    if (layer === "shared" && !to.startsWith("shared/") ||
-        layer === "frontend/src" && to.startsWith("backend/") ||
-        layer === "backend/src" && to.startsWith("frontend/")) {
+    const targetLayer = productionLayer(to);
+
+    if (layer && targetLayer !== layer && targetLayer !== "shared") {
       violations.add(`Cross-layer dependency: ${from} -> ${to}`);
     }
 
-    if (kind !== "type" || (layer && productionLayer(to))) {
+    if (kind !== "type" || (layer && targetLayer)) {
       const imports = dependencies.get(from) ?? new Set<string>();
       imports.add(to);
       dependencies.set(from, imports);
