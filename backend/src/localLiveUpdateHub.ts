@@ -1,24 +1,27 @@
+import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
+
 export type LocalLiveUpdateSocket = {
   data?: { workspaceId?: string; isAuthorized?: () => boolean };
   close?(code?: number, reason?: string): void;
   send(message: string): number;
 };
 
-type LocalLiveUpdateJob = {
-  job_id: string;
-  parent_packet_id?: string | null;
-  status: string;
-  template_id: string | null;
-  template_version: number | null;
-  error_code: string | null;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-  completed_at: string | null;
-  current_attempt: number;
-  completed_attempt: number;
-  last_failed_attempt: number;
-};
+type LocalLiveUpdateJob = Pick<
+  LocalWorkspaceExtractionJobSummary,
+  | "job_id"
+  | "parent_packet_id"
+  | "status"
+  | "template_id"
+  | "template_version"
+  | "error_code"
+  | "error_message"
+  | "created_at"
+  | "updated_at"
+  | "completed_at"
+  | "current_attempt"
+  | "completed_attempt"
+  | "last_failed_attempt"
+>;
 
 /** A membership change keeps access but changes a role or the member list. */
 export type LocalWorkspaceContextInvalidationReason =

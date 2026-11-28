@@ -9,6 +9,7 @@ import {
   type ModelGatewayConfiguration,
 } from "./modelGateway";
 import { parseJson } from "../../../shared/json";
+import { JOB_STATUSES } from "../../../shared/documentStatuses";
 import {
   BOOLEAN_OPERATORS,
   COMMAND_ACTIONS,
@@ -16,7 +17,6 @@ import {
   COMPARISON_OPERATORS,
   EXPORT_FORMATS,
   INVITE_ROLES,
-  SEARCH_JOB_STATUSES,
   SEARCH_LIMITS,
   STATE_OPERATORS,
   TEXT_OPERATORS,
@@ -64,7 +64,7 @@ const list = (values: readonly string[]) => values.join(", ");
 const INTERPRETATION_OUTPUT_CONTRACT = `Return exactly a JSON object {"action":string,"args":object,"filter":object|null,"unrecognised":[string],"notes":[note]}. No additional properties anywhere.
 action: one of ${list(COMMAND_ACTIONS)}.
 args: only these optional keys. template_id: a catalogue Template ID (the Template to edit, or the one the action is about). instruction: the requested Template change or new Template description in the user's words (at most ${SEARCH_LIMITS.instructionCharacters} characters). format: one of ${list(EXPORT_FORMATS)}. email: an email address written in the request. role: one of ${list(INVITE_ROLES)}. page: one of ${list(COMMAND_PAGES)}. workspace: a Workspace name exactly as written. limit: an integer from 1 to ${SEARCH_LIMITS.idsPageSize} for "the latest N".
-filter: null when the action doesn't act on documents. Otherwise an object with only these optional keys. text: plain search words (at most ${SEARCH_LIMITS.textCharacters} characters), matched against document names, document IDs and extracted text. statuses: up to ${SEARCH_LIMITS.statuses} of ${list(SEARCH_JOB_STATUSES)}. template_ids: up to ${SEARCH_LIMITS.templates} catalogue Template IDs. uploaded_from, uploaded_to: inclusive upload days as YYYY-MM-DD, from not after to. model: one of the catalogue models. conditions: a list whose members must all hold. Each member is a field condition {"template_id":string,"field_id":string,"op":string,"value"?:string|number,"value2"?:string|number}, a cost condition {"cost":{"op":string,"value":number,"value2"?:number}}, or a group {"any":[member,...]} that holds when at least one member does, or {"all":[member,...]} that holds when every member does. Groups may nest ${SEARCH_LIMITS.conditionDepth} deep, and the whole list holds at most ${SEARCH_LIMITS.conditions} field and cost conditions. A cost condition compares the document's total processing cost in USD with op one of ${list(COMPARISON_OPERATORS)}; its values are plain numbers of 0 or more and only "between" takes value2, which must not be smaller than value. Use cost conditions only when catalogue.capabilities.cost is true.
+filter: null when the action doesn't act on documents. Otherwise an object with only these optional keys. text: plain search words (at most ${SEARCH_LIMITS.textCharacters} characters), matched against document names, document IDs and extracted text. statuses: up to ${SEARCH_LIMITS.statuses} of ${list(JOB_STATUSES)}. template_ids: up to ${SEARCH_LIMITS.templates} catalogue Template IDs. uploaded_from, uploaded_to: inclusive upload days as YYYY-MM-DD, from not after to. model: one of the catalogue models. conditions: a list whose members must all hold. Each member is a field condition {"template_id":string,"field_id":string,"op":string,"value"?:string|number,"value2"?:string|number}, a cost condition {"cost":{"op":string,"value":number,"value2"?:number}}, or a group {"any":[member,...]} that holds when at least one member does, or {"all":[member,...]} that holds when every member does. Groups may nest ${SEARCH_LIMITS.conditionDepth} deep, and the whole list holds at most ${SEARCH_LIMITS.conditions} field and cost conditions. A cost condition compares the document's total processing cost in USD with op one of ${list(COMPARISON_OPERATORS)}; its values are plain numbers of 0 or more and only "between" takes value2, which must not be smaller than value. Use cost conditions only when catalogue.capabilities.cost is true.
 Condition operators by field type. text: ${list(TEXT_OPERATORS)}. number and date: ${list(COMPARISON_OPERATORS)}. boolean: ${list(BOOLEAN_OPERATORS)}. Any type: ${list(STATE_OPERATORS)}. State and boolean operators take no value. Only "between" takes value2, which must not be smaller than value. Text values are written as in the request; number values are plain numbers; date values are YYYY-MM-DD. Fields whose type is null can't be used.
 unrecognised: up to ${SEARCH_LIMITS.unrecognised} words or phrases from the request you could not use, each exactly as written.
 notes: up to ${SEARCH_LIMITS.notes} of {"kind":"ambiguous_field","text":string,"alternatives":[{"template_id":string,"field_id":string}]} with at most 5 alternatives, {"kind":"matched","text":string} or {"kind":"unrecognised","text":string}. Note text is at most 300 characters.`;

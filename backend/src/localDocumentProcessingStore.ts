@@ -12,6 +12,7 @@ import type { createCostProjection } from "./workspaceCostProjection";
 import type { WorkspaceDocumentProcessingSettings } from "./workspaceDocumentProcessing";
 import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessment";
 import type { ProcessingCosts } from "../../shared/processingCosts";
+import type { PacketStatus } from "../../shared/documentStatuses";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 
 export type ProcessingSource = {
@@ -41,8 +42,7 @@ export type PacketChildSlot = {
 export type DocumentPacket = {
   costs?: ProcessingCosts;
   packet_id: string;
-  status:
-    "queued" | "processing" | "awaiting_review" | "materializing" | "processing_children" | "completed" | "failed";
+  status: PacketStatus;
   stage: "analysis" | "review" | "materialization" | "extraction" | "finished";
   source_name: string | null;
   source_mime_type: string;

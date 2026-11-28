@@ -1,4 +1,5 @@
 import type { ProcessingCosts } from "../../shared/processingCosts";
+import type { JobStatus } from "../../shared/documentStatuses";
 import type { SubmittedSourceFile } from "./localSourceFileRecord";
 
 export type RoutingCandidate = {
@@ -50,7 +51,7 @@ export type LocalWorkspaceExtractionJobSummary = Partial<
 > & {
   costs?: ProcessingCosts;
   job_id: string;
-  status: "queued" | "processing" | "completed" | "failed" | "awaiting_template";
+  status: JobStatus;
   source_name: string | null;
   source_mime_type: string;
   source_file_page_count: number | null;

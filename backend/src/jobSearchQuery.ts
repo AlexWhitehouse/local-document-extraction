@@ -1,4 +1,5 @@
 import { COST_STAGE_IDS, type ProcessingCostStage } from "../../shared/processingCosts";
+import type { JobStatus } from "../../shared/documentStatuses";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 
 import {
@@ -15,7 +16,6 @@ import {
   type FieldCondition,
   type SearchCatalog,
   type SearchCondition,
-  type SearchJobStatus,
   type SearchValueState,
   type SearchValueType,
 } from "../../shared/documentSearch";
@@ -58,7 +58,7 @@ export type JobSearchInput = {
 
 export type JobSearchHit = {
   job_id: string;
-  status: SearchJobStatus;
+  status: JobStatus;
   created_at: string;
   template_id: string | null;
   template_name: string | null;
@@ -315,7 +315,7 @@ function combine(clauses: Clause[]): Clause {
   };
 }
 
-type PageRow = { job_id: string; status: SearchJobStatus; created_at: string; template_id: string | null };
+type PageRow = { job_id: string; status: JobStatus; created_at: string; template_id: string | null };
 
 type StoredMatchRow = {
   job_id: string;

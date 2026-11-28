@@ -1,5 +1,6 @@
 import { insertSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import { parseJson, type JsonValue } from "../../shared/json";
+import { JOB_STATUSES, type JobStatus } from "../../shared/documentStatuses";
 import { createEvaluationDocumentStore, type EvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
@@ -1354,10 +1355,11 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .map((template) => ({ ...template, tags: tagsByTemplate.get(template.id) ?? [] }));
     },
     getExtractionJobCounts: () => {
-      const status_counts = { queued: 0, processing: 0, completed: 0, failed: 0, awaiting_template: 0 };
+      // SAFETY: The entries include every JobStatus exactly once, in response property order.
+      const status_counts = Object.fromEntries(JOB_STATUSES.map((status) => [status, 0])) as Record<JobStatus, number>;
 
       const rows = database
-        .query<{ status: keyof typeof status_counts; count: number }, SQLQueryBindings[]>(
+        .query<{ status: JobStatus; count: number }, SQLQueryBindings[]>(
           "SELECT status, count FROM job_status_totals",
         )
         .all();

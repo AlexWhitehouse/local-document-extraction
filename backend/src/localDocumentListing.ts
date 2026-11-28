@@ -1,4 +1,5 @@
 import type { SQLQueryBindings, Database } from "bun:sqlite";
+import { JOB_STATUSES, PACKET_STATUSES } from "../../shared/documentStatuses";
 
 export type DocumentListQuery = {
   cursor?: { createdAt: string; jobId: string } | null;
@@ -8,18 +9,6 @@ export type DocumentListQuery = {
   search?: string;
   limit: number;
 };
-
-const JOB_STATUSES = ["queued", "processing", "completed", "failed", "awaiting_template"];
-
-const PACKET_STATUSES = [
-  "queued",
-  "processing",
-  "awaiting_review",
-  "materializing",
-  "processing_children",
-  "completed",
-  "failed",
-];
 
 /** A trigram prefilter for a literal search. The literal LIKE remains authoritative. */
 type SearchCandidates =

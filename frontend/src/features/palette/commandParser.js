@@ -27,7 +27,7 @@ import { utcToday } from "./utcToday.js";
  * @typedef {import("../../../../shared/documentSearch.ts").CostTerm} CostTerm
  * @typedef {import("../../../../shared/documentSearch.ts").SearchCondition} SearchCondition
  * @typedef {import("../../../../shared/documentSearch.ts").InterpretationNote} InterpretationNote
- * @typedef {import("../../../../shared/documentSearch.ts").SearchJobStatus} SearchJobStatus
+ * @typedef {import("../../../../shared/documentStatuses.ts").JobStatus} JobStatus
  * @typedef {import("../../../../shared/documentSearch.ts").SearchOperator} SearchOperator
  *
  * @typedef {"plain"|"action"|"quantity"|"subject"|"template"|"field"|"condition"|"value"|"date"|"status"|"person"|"role"|"format"|"page"|"workspace"|"instruction"} SegmentType
@@ -84,7 +84,7 @@ const ACTION_BY_VERB = new Map(ACTION_VERBS.flatMap(([action, verbs]) => verbs.m
 /** Actions whose subject is a set of documents described by a filter. */
 const FILTER_ACTIONS = new Set(["find_documents", "retry", "export", "delete"]);
 
-/** @type {Array<[SearchJobStatus, string[]]>} */
+/** @type {Array<[JobStatus, string[]]>} */
 const STATUS_WORDS = [
   ["failed", ["failed"]],
   ["completed", ["completed"]],
@@ -96,7 +96,7 @@ const STATUS_WORDS = [
   ],
 ];
 
-/** @type {Map<string, SearchJobStatus>} */
+/** @type {Map<string, JobStatus>} */
 const STATUS_BY_WORD = new Map(STATUS_WORDS.flatMap(([status, words]) => words.map((word) => [word, status])));
 
 const STATUS_LABELS = {
@@ -1859,7 +1859,7 @@ function parseCostCondition(text) {
  *   hints: string[],
  *   terms: Term[],
  *   joined: Set<number>,
- *   statuses: SearchJobStatus[],
+ *   statuses: JobStatus[],
  *   text: string[],
  *   uploaded: DateRange,
  *   guarded: Set<number>,
