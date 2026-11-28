@@ -36,14 +36,12 @@ import {
 } from "./localWorkspaceProductDataAccess";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type {
+  EvaluationDocumentStore,
   LocalEvaluationDocumentDeletionIntent,
   LocalEvaluationDocumentSaveReceipt,
   LocalEvaluationDocumentSummary,
-} from "./localWorkspaceProductStore";
-import type {
-  LocalWorkspaceProductStoreHandle,
-  LocalWorkspaceProductStoreRegistry,
-} from "./localWorkspaceProductStoreRegistry";
+} from "./localEvaluationDocumentStore";
+import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
 import type { HeldRetainedObjectDestination, LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { openRetainedSource } from "./localRetainedSourceRead";
@@ -148,7 +146,7 @@ export function createLocalEvaluationDocuments({
   /** Hands a deleted entry's original to cleanup; the intent stays for the sweep until both succeed. */
   const releaseDeletedSource = async (
     workspaceId: string,
-    store: LocalWorkspaceProductStoreHandle,
+    store: Pick<EvaluationDocumentStore, "completeEvaluationDocumentDeletionIntent">,
     intent: LocalEvaluationDocumentDeletionIntent,
   ) => {
     if (intent.retained_object_key) {
@@ -750,7 +748,7 @@ export function createLocalEvaluationDocuments({
   }
 
   function replay(
-    store: LocalWorkspaceProductStoreHandle,
+    store: Pick<EvaluationDocumentStore, "getEvaluationDocument">,
     receipt: LocalEvaluationDocumentSaveReceipt,
     digest: string,
   ): Response {

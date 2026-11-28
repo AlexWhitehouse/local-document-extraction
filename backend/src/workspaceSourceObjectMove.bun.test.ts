@@ -436,6 +436,10 @@ test("local originals move into the Workspace bucket; retention cleanup then rem
   expect(bucket.objects.has(job.retained_object_key!)).toBe(true);
   const entry = h.original("evaluation_document", "edoc_local")!;
   expect(entry.source_file_key).toBeNull();
+  expect(withStore(h.registry, (store) => store.getEvaluationDocumentSource("edoc_local"))).toMatchObject({
+    source_file_key: null,
+    retained_object_key: entry.retained_object_key,
+  });
   expect(new TextDecoder().decode(bucket.objects.get(entry.retained_object_key!)!.bytes)).toBe("%PDF-1.4 library original");
   // The library's local file stays for reads that opened it before the swap, then goes.
   expect(await Bun.file(documentPath).exists()).toBe(true);
