@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React, { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { confirmDialog } from "./confirm.jsx";
+import { confirmDialog, dismissConfirmDialogs } from "./confirm.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
 
 function open(options) {
@@ -116,6 +116,28 @@ describe("ModalDialog", () => {
     await user.keyboard("{Escape}");
     await user.click(await screen.findByRole("button", { name: "Discard" }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps the app inert when a discard confirmation outlives its modal", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const app = document.createElement("div");
+    app.id = "root";
+    document.body.append(app);
+    const { unmount } = render(<DirtyModal onClose={onClose} />, { container: app });
+
+    await user.type(screen.getByLabelText("Name"), "Jane");
+    await user.keyboard("{Escape}");
+    const confirmation = await screen.findByRole("alertdialog", { name: "Discard changes?" });
+
+    unmount();
+    expect(confirmation.isConnected).toBe(true);
+    expect(app.hasAttribute("inert")).toBe(true);
+
+    await act(async () => dismissConfirmDialogs());
+    expect(confirmation.isConnected).toBe(false);
+    expect(app.hasAttribute("inert")).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("closes on the backdrop only when the press starts and ends there", async () => {

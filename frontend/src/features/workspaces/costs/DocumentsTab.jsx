@@ -5,7 +5,7 @@ import { ChartTip, FigureStrip, StageBar, StageLegend, StageTipRows } from "./co
 import { costLabel, percent, plural, shortDate } from "./costFormat.js";
 import { useChartTip } from "./costHooks.js";
 import { useCostResource } from "./useCostResource.js";
-import { CostResourceStatus } from "./WorkspaceCosts.jsx";
+import { CostResourceStatus } from "./CostResourceStatus.jsx";
 import { EmptyState } from "../../ui/States.jsx";
 import { Pager } from "../../ui/Pager.jsx";
 import { Badge } from "../../ui/Status.jsx";
