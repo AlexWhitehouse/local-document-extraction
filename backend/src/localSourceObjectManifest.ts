@@ -2,7 +2,19 @@ import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
-import { SOURCE_OBJECT_MOVE_ITEMS_SCHEMA } from "./localSourceObjectMoves";
+
+export const SOURCE_OBJECT_MOVE_ITEMS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS source_object_move_items (
+    new_key TEXT PRIMARY KEY,
+    move_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    old_key TEXT,
+    old_local_key TEXT,
+    created_at TEXT NOT NULL
+  );
+`;
 
 export type SourceObjectPhase = "preparing" | "linked" | "deleting";
 
