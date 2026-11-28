@@ -44,6 +44,17 @@ const errorProtocolOwners = ["backend/src/lib/http.ts", "backend/src/mcp/server.
 
 const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
 
+const rawErrorMessages = ["", "ChainExpression > "].map((chain) => ({
+  selector: `JSXExpressionContainer > ${chain}MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]`,
+  message: "Don't render raw error messages; use describeError from lib/describeError.js.",
+}));
+
+// Copying gives the same feedback everywhere through one helper.
+const clipboardWrite = {
+  selector: "CallExpression[callee.object.property.name='clipboard'][callee.property.name=/^write(Text)?$/]",
+  message: "Copy through copyWithFeedback from lib/copyWithFeedback.js.",
+};
+
 const unusedVariables = {
   argsIgnorePattern: "^_",
   caughtErrors: "none",
@@ -234,18 +245,12 @@ export default tseslint.config(
         "error",
         { name: "sonner", message: "Report outcomes through lib/notify.js so every toast uses the shared messages." },
       ],
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector: "JSXExpressionContainer > MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]",
-          message: "Don't render raw error messages; use describeError from lib/describeError.js.",
-        },
-        {
-          selector: "JSXExpressionContainer > ChainExpression > MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]",
-          message: "Don't render raw error messages; use describeError from lib/describeError.js.",
-        },
-      ],
+      "no-restricted-syntax": ["error", ...rawErrorMessages, clipboardWrite],
     },
+  },
+  {
+    files: ["frontend/src/lib/copyWithFeedback.js"],
+    rules: { "no-restricted-syntax": ["error", ...rawErrorMessages] },
   },
   {
     files: frontendTransports,
@@ -253,7 +258,16 @@ export default tseslint.config(
   },
   {
     // The toast library is wired up in exactly two places: the notifier and the root Toaster.
-    files: ["frontend/src/lib/notify.js", "frontend/src/App.jsx"],
+    files: ["frontend/src/lib/notify.js"],
     rules: { "no-restricted-imports": "off" },
+  },
+  {
+    files: ["frontend/src/App.jsx"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        { name: "sonner", allowImportNames: ["Toaster"], message: "App mounts only the Toaster; toasts go through lib/notify.js." },
+      ],
+    },
   },
 );

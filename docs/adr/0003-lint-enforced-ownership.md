@@ -12,4 +12,6 @@ Some responsibilities have one owner, and drift from them was easy to reintroduc
 
 Shared contracts may not use host globals such as `Bun`, `process`, `window`, `document` or browser storage; callers pass host values in. Browser network rules also cover `window.fetch`, `globalThis.fetch` and `self.fetch`. Protocol modules exempt from the error envelope remain subject to the SQLite and workbook rules.
 
+In the frontend, clipboard writes go through `copyWithFeedback`, and App may import only `Toaster` from Sonner while every toast goes through `lib/notify.js`. The CSS token check also rejects `!important` and doubled class selectors. An exception needs a `token-exempt` comment that gives the reason.
+
 Each rule names its owner in the lint message. To add an exemption, the module must own a different protocol or process contract. Record that reason here.

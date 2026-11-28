@@ -436,7 +436,7 @@ td.evaluation-compare-missing.none, .evaluation-compare-none td.evaluation-compa
 @media (max-width: 600px) {
   .app-frame:has(.studio-main-evaluations) { grid-template-columns: minmax(0, 1fr); }
   .evaluation-contextbar { grid-template-columns: minmax(0, 1fr); }
-  .evaluation-context-item { padding-inline: var(--evaluation-page-gutter) !important; }
+  .evaluation-context-item { padding-inline: var(--evaluation-page-gutter) !important; } /* token-exempt: overrides the shared context-list item padding on the narrow Evaluations layout */
   .evaluation-dropzone { grid-template-columns: minmax(0, 1fr); }
   .evaluation-setup-file { gap: 10px; }
   .evaluation-library-selection { flex-wrap: wrap; }
