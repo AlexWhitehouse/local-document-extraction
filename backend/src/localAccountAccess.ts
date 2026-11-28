@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 
+import { hasAvailableWorkspaceInvitation, normalizeInvitationEmail } from "./workspaceInvitationQueries";
+
 /** Installation access is independent of the account-management admin role. */
 export function createLocalAccountAccess(database: Database, {
   signupEnabled = true,
@@ -19,9 +21,8 @@ export function createLocalAccountAccess(database: Database, {
     return Boolean(user && (user.role === "admin" || isConfiguredAdminEmail(user.email)));
   };
 
-  const hasPendingInvitation = (email: string) => hasTable("workspace_invitations") && Boolean(database.query(
-    "SELECT 1 FROM workspace_invitations WHERE email = ? AND status = 'pending' AND expires_at > ? LIMIT 1",
-  ).get(email.trim().toLowerCase(), new Date().toISOString()));
+  const hasPendingInvitation = (email: string) =>
+    hasTable("workspace_invitations") && hasAvailableWorkspaceInvitation(database, normalizeInvitationEmail(email));
 
   return {
     isConfiguredAdminEmail,

@@ -1,8 +1,15 @@
-import { type SQLQueryBindings, Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
 import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
 import { createLocalAccountAccess } from "./localAccountAccess";
+import {
+  hasAvailableWorkspaceInvitation,
+  INVITATION_SELECT,
+  listAvailableWorkspaceInvitations,
+  normalizeInvitationEmail,
+  type WorkspaceInvitationRow,
+} from "./workspaceInvitationQueries";
 
 import { newId, nowIso } from "./lib/ids";
 
@@ -35,30 +42,13 @@ export type CreatedLocalWorkspace = {
 
 export type LocalApiKeyWorkspace = Omit<LocalWorkspace, "role">;
 
-export type LocalWorkspaceInvitation = {
-  id: string;
-  workspace_id: string;
-  workspace_name: string;
-  email: string;
-  role: "admin" | "member";
-  status: "pending";
-  inviter_user_id: string;
-  inviter_name: string | null;
-  inviter_email: string;
-  inviter_display: string;
-  created_at: string;
-  updated_at: string;
-  expires_at: string;
+export type LocalWorkspaceInvitation = WorkspaceInvitationRow & {
   invite_url: string;
   expired: boolean;
   email_last_sent_at: string | null;
   email_resends_remaining: number;
   email_resend_available_at: string | null;
 };
-
-type WorkspaceInvitationRow = Omit<LocalWorkspaceInvitation,
-  "invite_url" | "expired" | "email_last_sent_at" | "email_resends_remaining" | "email_resend_available_at"
->;
 
 export type LocalWorkspaceMember = {
   user_id: string;
@@ -213,7 +203,7 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
           .query("SELECT 1 FROM workspace_product_bootstraps WHERE workspace_id = ? LIMIT 1")
           .get(input.workspaceId),
       ),
-    listPendingInvitations: (input) => listPendingInvitations(database, input).map(decorate),
+    listPendingInvitations: (input) => listAvailableWorkspaceInvitations(database, input.email).map(decorate),
     leaveWorkspace: (input) => leaveWorkspace(database, input, access.canCreateWorkspaces(input.userId)),
     listWorkspaceInvitations: (input) => listWorkspaceInvitations(database, input).map(decorate),
     listWorkspaceUsers: (input) => listWorkspaceUsers(database, input),
@@ -239,7 +229,7 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
         const user = database.query<{ email: string }, [string]>("SELECT email FROM user WHERE id = ?").get(input.userId);
 
         if (user) {
-          for (const invitation of listPendingInvitations(database, { email: user.email })) {
+          for (const invitation of listAvailableWorkspaceInvitations(database, user.email)) {
             acceptInvitation(database, { invitationId: invitation.id, userId: input.userId, userEmail: user.email });
           }
         }
@@ -290,7 +280,7 @@ function declineInvitation(
   if (!invitation || invitation.status !== "pending")
     throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-  if (normalizeEmail(invitation.email) !== normalizeEmail(input.userEmail))
+  if (normalizeInvitationEmail(invitation.email) !== normalizeInvitationEmail(input.userEmail))
     throw new LocalWorkspaceControlError("forbidden", "This invitation is for a different email address");
   database
     .query("UPDATE workspace_invitations SET status = 'cancelled', updated_at = ? WHERE id = ?")
@@ -320,7 +310,7 @@ function acceptInvitation(
   }
 
   if (
-    normalizeEmail(invitation.email) !== normalizeEmail(input.userEmail) ||
+    normalizeInvitationEmail(invitation.email) !== normalizeInvitationEmail(input.userEmail) ||
     Date.parse(invitation.expires_at) <= Date.now()
   ) {
     throw new LocalWorkspaceControlError("forbidden", "This invitation is not available");
@@ -356,7 +346,7 @@ function createInvitation(
   input: { workspaceId: string; inviterUserId: string; email: string; role?: string },
 ): WorkspaceInvitationRow {
   requireManager(database, input.workspaceId, input.inviterUserId, "Only owners/admins can invite users");
-  const email = normalizeEmail(input.email);
+  const email = normalizeInvitationEmail(input.email);
 
   if (!email) {
     throw new LocalWorkspaceControlError("not_found", "Invitation email is required");
@@ -369,11 +359,7 @@ function createInvitation(
     )
     .get(input.workspaceId, email);
 
-  const existingInvitation = database
-    .query(
-      "SELECT 1 FROM workspace_invitations WHERE workspace_id = ? AND email = ? AND status = 'pending' AND expires_at > ? LIMIT 1",
-    )
-    .get(input.workspaceId, email, nowIso());
+  const existingInvitation = hasAvailableWorkspaceInvitation(database, email, { workspaceId: input.workspaceId });
 
   if (existingMember || existingInvitation) {
     throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
@@ -395,14 +381,6 @@ function createInvitation(
   return database
     .query<WorkspaceInvitationRow, SQLQueryBindings[]>(INVITATION_SELECT + " WHERE i.id = ? LIMIT 1")
     .get(id)!;
-}
-
-function listPendingInvitations(database: Database, input: { email: string }): WorkspaceInvitationRow[] {
-  return database
-    .query<WorkspaceInvitationRow, SQLQueryBindings[]>(
-      INVITATION_SELECT + " WHERE i.email = ? AND i.status = 'pending' AND i.expires_at > ? ORDER BY i.updated_at DESC",
-    )
-    .all(normalizeEmail(input.email), nowIso());
 }
 
 function listWorkspaceInvitations(
@@ -790,23 +768,10 @@ function normalizedUserName(value: string | null | undefined): string {
   return value?.trim() || "New";
 }
 
-function normalizeEmail(value: string): string {
-  return value.trim().toLowerCase();
-}
-
 const MEMBERSHIP_WORKSPACE_SELECT = `
   SELECT w.id, w.name, w.created_at, w.max_source_file_bytes, w.source_retention_disabled, w.api_key_hash IS NOT NULL AS has_api_key, m.role
   FROM workspaces w
   JOIN workspace_memberships m ON m.workspace_id = w.id`;
-
-const INVITATION_SELECT = `
-  SELECT i.id, i.workspace_id, w.name AS workspace_name, i.email, i.role, i.status,
-         i.invited_by_user_id AS inviter_user_id, u.name AS inviter_name, u.email AS inviter_email,
-         COALESCE(NULLIF(u.name, ''), u.email) AS inviter_display,
-         i.created_at, i.updated_at, i.expires_at
-  FROM workspace_invitations i
-  JOIN workspaces w ON w.id = i.workspace_id
-  JOIN user u ON u.id = i.invited_by_user_id`;
 
 const CONTROL_SCHEMA = `
   CREATE TABLE IF NOT EXISTS workspaces (
@@ -877,7 +842,10 @@ function refreshInvitation(database: Database, input: { workspaceId: string; inv
 
   if (!invitation) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-  const conflict = database.query("SELECT 1 FROM workspace_invitations WHERE workspace_id = ? AND email = ? AND status = 'pending' AND expires_at > ? AND id != ?").get(input.workspaceId, invitation.email, nowIso(), invitation.id);
+  const conflict = hasAvailableWorkspaceInvitation(database, invitation.email, {
+    workspaceId: input.workspaceId,
+    excludingInvitationId: invitation.id,
+  });
 
   if (conflict) throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
 
