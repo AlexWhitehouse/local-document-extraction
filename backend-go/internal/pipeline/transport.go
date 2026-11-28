@@ -671,16 +671,27 @@ func retryAfter(value string) int64 {
 func retryAfterAt(value string, now time.Time) int64 {
 	value = strings.TrimSpace(value)
 	if value != "" && strings.Trim(value, "0123456789") == "" {
-		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds <= 86400*365 {
+		if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds <= int64(maxRetryAfter/time.Second) {
 			return seconds * 1000
 		}
 		return 0
 	}
-	if deadline, err := http.ParseTime(value); err == nil {
-		return max(0, deadline.Sub(now).Milliseconds())
+	for _, layout := range httpDateLayouts {
+		// A round trip rejects what time.Parse tolerates: other zones, unpadded days and wrong weekdays.
+		if deadline, err := time.Parse(layout, value); err == nil && deadline.Format(layout) == value {
+			if delay := deadline.Sub(now); delay <= maxRetryAfter {
+				return max(0, delay.Milliseconds())
+			}
+			return 0
+		}
 	}
 	return 0
 }
+
+const maxRetryAfter = 365 * 24 * time.Hour
+
+// The three HTTP-date forms of RFC 9110 section 5.6.7. Two-digit years use Go's fixed pivot at 69.
+var httpDateLayouts = [...]string{http.TimeFormat, "Monday, 02-Jan-06 15:04:05 GMT", time.ANSIC}
 
 func (t *Transport) releaseSharedPages(cache *preparationCache) {
 	if t.pages == nil {

@@ -576,20 +576,33 @@ const MONTH = MONTHS.join("|");
 
 const TIME = "(\\d{2}):(\\d{2}):(\\d{2})";
 
-type DateParts = [year: string, month: string, day: string, hour: string, minute: string, second: string];
+type DateParts = [weekday: string, year: string, month: string, day: string, hour: string, minute: string, second: string];
 
-/** The three HTTP-date forms a recipient must accept (RFC 9110 §5.6.7), all in UTC. */
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * The three HTTP-date forms of RFC 9110 §5.6.7, in UTC. Like Go's round trip through each layout,
+ * the weekday must match, asctime days are space-padded, and two-digit years pivot at 69.
+ */
 const HTTP_DATES: Array<{ pattern: RegExp; parts: (match: string[]) => DateParts }> = [
   {
-    pattern: new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) (${MONTH}) (\\d{4}) ${TIME} GMT$`),
-    parts: ([, day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [year, month, day, hour, minute, second],
+    pattern: new RegExp(`^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) (${MONTH}) (\\d{4}) ${TIME} GMT$`),
+    parts: ([, weekday = "", day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+      weekday,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
   },
   {
     pattern: new RegExp(
-      `^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-(${MONTH})-(\\d{2}) ${TIME} GMT$`,
+      `^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-(${MONTH})-(\\d{2}) ${TIME} GMT$`,
     ),
-    // Two-digit years pivot at 69, as Go's time package reads them.
-    parts: ([, day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+    parts: ([, weekday = "", day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+      weekday.slice(0, 3),
       String(Number(year) + (Number(year) >= 69 ? 1900 : 2000)),
       month,
       day,
@@ -599,8 +612,16 @@ const HTTP_DATES: Array<{ pattern: RegExp; parts: (match: string[]) => DateParts
     ],
   },
   {
-    pattern: new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (${MONTH}) ( \\d|\\d{2}) ${TIME} (\\d{4})$`),
-    parts: ([, month = "", day = "", hour = "", minute = "", second = "", year = ""]) => [year, month, day, hour, minute, second],
+    pattern: new RegExp(`^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (${MONTH}) ( [1-9]|[12]\\d|3[01]) ${TIME} (\\d{4})$`),
+    parts: ([, weekday = "", month = "", day = "", hour = "", minute = "", second = "", year = ""]) => [
+      weekday,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
   },
 ];
 
@@ -610,23 +631,31 @@ function parseHttpDate(value: string): number | null {
 
     if (!match) continue;
 
-    const [year, month, day, hour, minute, second] = parts(match).map((part, index) =>
+    const [weekday, ...fields] = parts(match);
+
+    const [year, month, day, hour, minute, second] = fields.map((part, index) =>
       index === 1 ? MONTHS.indexOf(part) : Number(part),
     );
 
     const time = Date.UTC(year ?? 0, month ?? 0, day, hour, minute, second);
+    const date = new Date(time);
 
-    return new Date(time).getUTCDate() === day && (hour ?? 0) < 24 && (minute ?? 0) < 60 && (second ?? 0) < 60
-      ? time
-      : null;
+    const valid =
+      date.getUTCDate() === day &&
+      WEEKDAYS[date.getUTCDay()] === weekday &&
+      (hour ?? 0) < 24 &&
+      (minute ?? 0) < 60 &&
+      (second ?? 0) < 60;
+
+    return valid ? time : null;
   }
 
   return null;
 }
 
 /**
- * RFC 9110 delay-seconds (digits only, at most a year) or an HTTP-date; null when the header
- * gives no usable hint. backend-go/internal/pipeline/testdata/retry_after.json is shared with Go.
+ * RFC 9110 delay-seconds or an HTTP-date, at most a year ahead; null when the header gives no
+ * usable hint. backend-go/internal/pipeline/testdata/retry_after.json is shared with Go.
  */
 export function retryAfterDelayMs(value: string | null, now = Date.now()): number | null {
   const normalized = value?.trim();
@@ -641,7 +670,9 @@ export function retryAfterDelayMs(value: string | null, now = Date.now()): numbe
 
   const retryAt = parseHttpDate(normalized);
 
-  return retryAt === null ? null : Math.max(0, retryAt - now);
+  if (retryAt === null || retryAt - now > MAX_RETRY_AFTER_SECONDS * 1_000) return null;
+
+  return Math.max(0, retryAt - now);
 }
 
 function buildPrompt(fields: FieldDefinition[], sourceMimeType: string, pdfRenderedAsImages: boolean): string {
