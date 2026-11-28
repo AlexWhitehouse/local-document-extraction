@@ -32,7 +32,7 @@ const base = { editorId: "editor_1", revision: 1, requestId: 1, scopeGeneration:
 const output = { explanation: "The Total field requests the total due.", observations: [], groups: [] };
 
 function fixture(
-  options: { configured?: boolean; sequential?: boolean; timeout?: string; assistantModel?: string } = {},
+  options: { configured?: boolean; sequential?: boolean; timeout?: number; assistantModel?: string } = {},
 ) {
   const stateDirectory = mkdtempSync(join(tmpdir(), "template-assistance-"));
   cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
@@ -585,7 +585,7 @@ test("a job in another authorized Workspace cannot be used or enumerated by gues
 });
 
 test("the configured whole-request deadline aborts model IO and releases sample and admission", async () => {
-  const f = fixture({ timeout: "50" });
+  const f = fixture({ timeout: 50 });
   let aborted = false;
   f.mockGateway(
     Object.assign(

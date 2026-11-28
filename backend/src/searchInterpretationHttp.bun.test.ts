@@ -49,7 +49,7 @@ const body = {
 
 type Reply = { content: string; cost?: number; header?: string } | { status: number };
 
-function fixture(options: { configured?: boolean; assistantModel?: string; timeout?: string } = {}) {
+function fixture(options: { configured?: boolean; assistantModel?: string; timeout?: number } = {}) {
   const stateDirectory = mkdtempSync(join(tmpdir(), "search-interpretation-"));
   cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
 
@@ -355,7 +355,7 @@ test("a cancelled request is 499", async () => {
 });
 
 test("a model that misses the deadline is a 502 failure, not a cancellation", async () => {
-  const f = fixture({ timeout: "50" });
+  const f = fixture({ timeout: 50 });
 
   // The gateway ignores its abort signal and answers after the 100 ms overall deadline.
   const mock = spyOn(globalThis, "fetch").mockImplementation(

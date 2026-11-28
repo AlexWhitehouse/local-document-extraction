@@ -12,11 +12,14 @@ import {
 import { materializePdfPages } from "../lib/pdfPageOperations";
 
 const config = {
-  AI_MODEL: "qwen3.6-classification",
-  LITELLM_KEY: "dummy-key",
-  MODEL_GATEWAY_URL: "http://localhost:1234/v1",
-  MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
-  MODEL_SUPPORTS_PDF_INPUT: "true",
+  workspaceId: "assessment-test",
+  requestTimeoutMs: 300_000,
+  sequential_calls: false,
+  model_name: "qwen3.6-classification",
+  credential: "dummy-key",
+  gateway_url: "http://localhost:1234/v1",
+  supports_structured_output: true,
+  supports_pdf_input: true,
 };
 
 const candidates = [
@@ -158,7 +161,7 @@ test("an otherwise suitable single candidate still requires assessment", async (
 test("targeted feedback and disabled structured output are honored without hidden retry calls", async () => {
   const fetch = mockFetch(selected);
   await classify(
-    { MODEL_SUPPORTS_STRUCTURED_OUTPUT: "false" },
+    { supports_structured_output: false },
     {
       previous: { reason: "Compare whether payment is due or already received", evidence: ["Footer mentions payment"] },
     },
@@ -191,12 +194,12 @@ test("rendered classification and splitting keep sibling/excluded pages out", as
   const source = await fixture();
   const child = new Blob([Uint8Array.from(await materializePdfPages(source, [3]))], { type: "application/pdf" });
   const classifyFetch = mockFetch(selected);
-  await classify({ MODEL_SUPPORTS_PDF_INPUT: "false" }, { source: child, mimeType: "application/pdf" });
+  await classify({ supports_pdf_input: false }, { source: child, mimeType: "application/pdf" });
   const classificationParts = JSON.parse(textRequestBody(classifyFetch.mock.calls[0]![1]!.body)).messages[1].content;
   expect(classificationParts).toHaveLength(2);
   expect((await loadImage(Buffer.from(classificationParts[1].image_url.url.split(",")[1], "base64"))).width).toBe(206);
   const splitFetch = mockFetch(resolved([[1], [4]]));
-  await split(source, [1, 4], false, { MODEL_SUPPORTS_PDF_INPUT: "false" });
+  await split(source, [1, 4], false, { supports_pdf_input: false });
   const splitParts = JSON.parse(textRequestBody(splitFetch.mock.calls[0]![1]!.body)).messages[1].content;
   expect(splitParts).toHaveLength(3);
   expect((await loadImage(Buffer.from(splitParts[1].image_url.url.split(",")[1], "base64"))).width).toBe(202);

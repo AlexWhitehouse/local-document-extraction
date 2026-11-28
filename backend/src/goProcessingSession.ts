@@ -8,7 +8,7 @@ import { nowIso, newId } from "./lib/ids";
 import { HttpError } from "./lib/http";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import {
-  buildExtractionRequest, buildChatCompletionsUrl, buildModelResponseFormat, parseExtractionContent,
+  buildExtractionRequest, buildChatCompletionsUrl, getModelGatewayRouteLabel, buildModelResponseFormat, parseExtractionContent,
   readRunResultContent, type ModelRequest, type ModelGatewayConfiguration,
 } from "./consumer/modelGateway";
 import {
@@ -19,7 +19,7 @@ import {
 import { readModelCallUsage, type ModelCallObserver, type ModelCallUsage } from "./consumer/modelUsage";
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } from "./lib/pdfPageOperations";
-import { classificationModelEnvironment, classificationModelOf, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
+import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
@@ -150,29 +150,21 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     throw new HttpError(404, "missing_source_file", "Source file is missing from local storage");
   };
 
-  const environment = (stage: "extraction" | "auto_template" | "split") => {
+  const resolveModel = (stage: "extraction" | "auto_template" | "split") => {
     const config = store.getModelConfiguration();
 
     if (!config) throw configurationMissing();
     const credential = vault.decrypt(workspaceId, config.credential_ciphertext);
-    const selected = stage === "extraction" ? config : classificationModelOf(config);
-
-    const env: ModelGatewayConfiguration = stage === "extraction" ? {
-      AI_MODEL: config.model_name,
-      MODEL_GATEWAY_URL: config.gateway_url,
-      MODEL_SUPPORTS_PDF_INPUT: String(config.supports_pdf_input),
-      MODEL_SUPPORTS_STRUCTURED_OUTPUT: String(config.supports_structured_output),
-      MODEL_GATEWAY_SEQUENTIAL_CALLS: String(config.sequential_calls),
-      LITELLM_KEY: credential,
-    } : classificationModelEnvironment(config, { credential, workspaceId, requestTimeoutMs: String(options.timeoutMs) });
+    const selected = workspaceModelForRole(config, stage === "extraction" ? "extraction" : "classification");
+    const gateway = { ...selected, workspaceId, credential, requestTimeoutMs: options.timeoutMs };
 
     observer = store.modelCallObserver({ ownerId, stage, model: selected.model_name, configurationRevision: config.revision, now });
-    model = { modelName: selected.model_name, route: new URL(selected.gateway_url).hostname };
+    model = { modelName: selected.model_name, route: getModelGatewayRouteLabel(gateway) };
 
-    return { env, snapshot: { revision: config.revision, model_name: selected.model_name, gateway_url: selected.gateway_url, supports_pdf_input: selected.supports_pdf_input, supports_structured_output: selected.supports_structured_output, sequential_calls: selected.sequential_calls }, revision: config.revision };
+    return { gateway, snapshot: { ...selected, revision: config.revision } };
   };
 
-  const descriptor = async (env: ModelGatewayConfiguration, request: ModelRequest, mime: string, marker: string, pages?: number[]) => {
+  const descriptor = async (gateway: ModelGatewayConfiguration, request: ModelRequest, mime: string, marker: string, pages?: number[]) => {
     const body = JSON.stringify(request);
     const sourceMarker = JSON.stringify({ type: "text", text: marker });
     const index = body.indexOf(sourceMarker);
@@ -181,7 +173,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
     const source = await sourcePath();
     sourceByteSize = (await stat(source)).size;
-    const render = mime === "application/pdf" && env.MODEL_SUPPORTS_PDF_INPUT !== "true";
+    const render = mime === "application/pdf" && !gateway.supports_pdf_input;
     const pageCount = store.getProcessingSource(ownerId)?.source_file_page_count ?? undefined;
     let selected = sourceView?.pages ? (pages ? pages.map((page) => sourceView!.pages![page - 1]!) : sourceView.pages) : pages;
 
@@ -190,33 +182,33 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!render && !sourceView?.pages && selected && selected.length === pageCount && selected.every((page, index) => page === index + 1)) selected = undefined;
 
     return {
-      url: buildChatCompletionsUrl(env), credential: env.LITELLM_KEY,
+      url: buildChatCompletionsUrl(gateway.gateway_url), credential: gateway.credential,
       prefix: body.slice(0, index), suffix: body.slice(index + sourceMarker.length),
       source, mime, pages: selected,
       // Lets Go split long whole-document renders across PDF workers.
       page_count: selected ? undefined : pageCount,
       cache_id: sourceView?.identity ?? source,
       render,
-      sequential: env.MODEL_GATEWAY_SEQUENTIAL_CALLS === "true",
+      sequential: gateway.sequential_calls,
       timeout_ms: options.timeoutMs,
       maximum_response_bytes: job.kind === "packet" || !claimed ? 192 * 1024 : 32 * 1024 * 1024,
     };
   };
 
-  const assessment = (env: ModelGatewayConfiguration, rules: string, input: JsonObject, schema: JsonObject, name: string, mime: string, pages?: number[]) => {
+  const assessment = (gateway: ModelGatewayConfiguration, rules: string, input: JsonObject, schema: JsonObject, name: string, mime: string, pages?: number[]) => {
     const marker = newId("source");
 
     const request: ModelRequest = {
-      model: env.AI_MODEL!,
+      model: gateway.model_name,
       messages: [
         { role: "system", content: `${rules}\nOutput contract:\n${JSON.stringify(schema)}` },
         { role: "user", content: [{ type: "text", text: JSON.stringify(input) }, { type: "text", text: marker }] },
       ],
     };
 
-    if (env.MODEL_SUPPORTS_STRUCTURED_OUTPUT === "true") request.response_format = buildModelResponseFormat(request.model, name, schema);
+    if (gateway.supports_structured_output) request.response_format = buildModelResponseFormat(request.model, name, schema);
 
-    return descriptor(env, request, mime, marker, pages);
+    return descriptor(gateway, request, mime, marker, pages);
   };
 
   const cleanup = async () => {
@@ -295,7 +287,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           return { done: true };
         }
 
-        const { env, snapshot } = environment("auto_template");
+        const { gateway, snapshot } = resolveModel("auto_template");
         routing = await write(() => store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: snapshot }));
 
         if (!routing) return { done: true };
@@ -306,7 +298,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         if (previous) input.previous = { ...previous };
 
-        return assessment(env, CLASSIFICATION_RULES, input, classificationSchema(projected.map((c) => c.id)), "document_classification", store.getProcessingSource(ownerId)!.source_mime_type);
+        return assessment(gateway, CLASSIFICATION_RULES, input, classificationSchema(projected.map((c) => c.id)), "document_classification", store.getProcessingSource(ownerId)!.source_mime_type);
       }
 
       case "route/complete": {
@@ -346,7 +338,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           return { done: true };
         }
 
-        const { env, snapshot } = environment("split");
+        const { gateway, snapshot } = resolveModel("split");
         packet = await write(() => store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: snapshot }));
 
         if (!packet) return { done: true };
@@ -357,7 +349,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         if (previous) input.previous = { ...previous };
 
-        return assessment(env, SPLIT_RULES, input, splitSchema, "document_split", "application/pdf", packet.selected_pages);
+        return assessment(gateway, SPLIT_RULES, input, splitSchema, "document_split", "application/pdf", packet.selected_pages);
       }
 
       case "split/complete": {
@@ -490,9 +482,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "extract/claim": {
         // Resolve the configuration first so the claim and model record share one
         // commit; a configuration failure still surfaces after the claim, as before.
-        let resolved: ReturnType<typeof environment> | null = null;
+        let resolved: ReturnType<typeof resolveModel> | null = null;
 
-        try { resolved = environment("extraction"); } catch { /* Re-raised after the claim below. */ }
+        try { resolved = resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
 
         let recorded = false;
 
@@ -500,19 +492,19 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           const current = store.claimExtractionJobForProcessing({ jobId: ownerId, attempt, claimedAt: updatedAt });
 
           if (current && resolved)
-            recorded = store.recordExtractionJobModel({ jobId: ownerId, attempt, configurationRevision: resolved.revision, modelName: resolved.env.AI_MODEL!, route: new URL(resolved.env.MODEL_GATEWAY_URL!).hostname });
+            recorded = store.recordExtractionJobModel({ jobId: ownerId, attempt, configurationRevision: resolved.snapshot.revision, modelName: resolved.gateway.model_name, route: getModelGatewayRouteLabel(resolved.gateway) });
 
           return current;
         });
 
         if (!claimed) return { done: true };
         notify();
-        const { env } = resolved ?? environment("extraction");
+        const { gateway } = resolved ?? resolveModel("extraction");
 
         if (!recorded) return { done: true };
         const marker = newId("source");
 
-        return { ...await descriptor(env, buildExtractionRequest(env, claimed.fields, claimed.source_mime_type, [{ type: "text", text: marker }]), claimed.source_mime_type, marker) };
+        return { ...await descriptor(gateway, buildExtractionRequest(gateway, claimed.fields, claimed.source_mime_type, [{ type: "text", text: marker }]), claimed.source_mime_type, marker) };
       }
 
       case "extract/complete": {

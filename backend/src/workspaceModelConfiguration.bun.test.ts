@@ -14,8 +14,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import {
-  classificationModelEnvironment,
-  assistantModelEnvironment,
+  workspaceModelForRole,
   createWorkspaceCredentialVault,
   publicModelConfiguration,
   validateWorkspaceModelDraft,
@@ -212,19 +211,17 @@ test("the assistant model persists with the configuration and replaces only the 
   expect(overridden.assistant_model).toEqual(assistant_model);
   expect(publicModelConfiguration(overridden, "workspace_a", true, vault)).toMatchObject({ assistant_model });
   expect(publicModelConfiguration(overridden, "workspace_a", false, vault)).toEqual({ configured: true });
-  const environment = { credential: "dummy-secret", workspaceId: "workspace_a", requestTimeoutMs: "1000" };
-  expect(assistantModelEnvironment(overridden, environment)).toMatchObject({
-    AI_MODEL: "assistant/model",
-    MODEL_GATEWAY_URL: draft.gateway_url,
-    LITELLM_KEY: "dummy-secret",
-    MODEL_GATEWAY_SEQUENTIAL_CALLS: "true",
-    MODEL_SUPPORTS_PDF_INPUT: "true",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
+  expect(workspaceModelForRole(overridden, "assistant")).toMatchObject({
+    model_name: "assistant/model",
+    gateway_url: draft.gateway_url,
+    sequential_calls: true,
+    supports_pdf_input: true,
+    supports_structured_output: true,
   });
-  expect(assistantModelEnvironment(inherited, environment)).toMatchObject({
-    AI_MODEL: draft.model_name,
-    MODEL_SUPPORTS_PDF_INPUT: "false",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "false",
+  expect(workspaceModelForRole(inherited, "assistant")).toMatchObject({
+    model_name: draft.model_name,
+    supports_pdf_input: false,
+    supports_structured_output: false,
   });
 
   const cleared = store.putModelConfiguration({
@@ -331,8 +328,6 @@ test("classification and splitting use one strictly validated role independently
     expect(() => validateWorkspaceModelDraft({ ...draft, classification_model: invalid })).toThrow();
   }
 
-  const input = { credential: "dummy-secret", workspaceId: "workspace_a", requestTimeoutMs: "1500" };
-
   const configuration = {
     ...draft,
     sequential_calls: true,
@@ -340,21 +335,18 @@ test("classification and splitting use one strictly validated role independently
     assistant_model: { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: false },
   };
 
-  expect(classificationModelEnvironment(configuration, input)).toEqual({
-    AI_MODEL: "classify/model",
-    MODEL_GATEWAY_URL: draft.gateway_url,
-    LITELLM_KEY: "dummy-secret",
-    MODEL_GATEWAY_SEQUENTIAL_CALLS: "true",
-    MODEL_SUPPORTS_PDF_INPUT: "true",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
-    MODEL_GATEWAY_WORKSPACE_ID: "workspace_a",
-    MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "1500",
+  expect(workspaceModelForRole(configuration, "classification")).toEqual({
+    model_name: "classify/model",
+    gateway_url: draft.gateway_url,
+    sequential_calls: true,
+    supports_pdf_input: true,
+    supports_structured_output: true,
   });
-  expect(assistantModelEnvironment(configuration, input).AI_MODEL).toBe("assistant/model");
-  expect(classificationModelEnvironment({ ...configuration, classification_model: null }, input)).toMatchObject({
-    AI_MODEL: draft.model_name,
-    MODEL_SUPPORTS_PDF_INPUT: "false",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "false",
+  expect(workspaceModelForRole(configuration, "assistant").model_name).toBe("assistant/model");
+  expect(workspaceModelForRole({ ...configuration, classification_model: null }, "classification")).toMatchObject({
+    model_name: draft.model_name,
+    supports_pdf_input: false,
+    supports_structured_output: false,
   });
 });
 

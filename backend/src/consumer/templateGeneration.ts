@@ -4,7 +4,6 @@ import {
   buildModelResponseFormat,
   ExtractionCancelledError,
   getExtractionModelName,
-  readBooleanConfiguration,
   readRunResultContent,
   runViaModelGateway,
   withPreparedModelSource,
@@ -185,7 +184,7 @@ export async function generateTemplate(
 
       const request: ModelRequest = { model, messages };
 
-      if (readBooleanConfiguration(configuration.MODEL_SUPPORTS_STRUCTURED_OUTPUT))
+      if (configuration.supports_structured_output)
         request.response_format = buildModelResponseFormat(model, "generated_template", proposalSchema);
       const body = JSON.stringify(request);
 

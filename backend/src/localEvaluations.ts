@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from "./localConfiguration";
 import {
   isJsonObject,
   isJsonArray,
@@ -222,7 +223,7 @@ export function createLocalEvaluations({
   stateDirectory,
   queue,
   maxSourceFileBytes,
-  requestTimeoutMs = 300000,
+  requestTimeoutMs = DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS,
   retryDelayMs = 1000,
   extract = runExtraction,
   remove = (path: string) => rm(path, { force: true }),
@@ -832,14 +833,14 @@ export function createLocalEvaluations({
 
                         const extracted = await extract(
                           {
-                            AI_MODEL: candidate.model,
-                            MODEL_GATEWAY_URL: captured.gateway_url,
-                            LITELLM_KEY: captured.credential,
-                            MODEL_GATEWAY_WORKSPACE_ID: workspaceId,
-                            MODEL_GATEWAY_REQUEST_TIMEOUT_MS: String(requestTimeoutMs),
-                            MODEL_GATEWAY_SEQUENTIAL_CALLS: String(captured.sequential_calls),
-                            MODEL_SUPPORTS_PDF_INPUT: String(candidate.pdf),
-                            MODEL_SUPPORTS_STRUCTURED_OUTPUT: String(candidate.structured),
+                            model_name: candidate.model,
+                            gateway_url: captured.gateway_url,
+                            credential: captured.credential,
+                            workspaceId,
+                            requestTimeoutMs,
+                            sequential_calls: captured.sequential_calls,
+                            supports_pdf_input: candidate.pdf,
+                            supports_structured_output: candidate.structured,
                             modelCallObserver: {
                               started: () => String(receipts.length),
                               finished: (_, receipt) => receipts.push(receipt),

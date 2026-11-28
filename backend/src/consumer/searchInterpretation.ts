@@ -3,7 +3,6 @@ import {
   type ModelRequest,
   ExtractionCancelledError,
   getExtractionModelName,
-  readBooleanConfiguration,
   readRunResultContent,
   runViaModelGateway,
   withModelTextAdmission,
@@ -172,7 +171,7 @@ export async function interpretCommand(
 
       const request: ModelRequest = { model: getExtractionModelName(configuration), messages };
 
-      if (readBooleanConfiguration(configuration.MODEL_SUPPORTS_STRUCTURED_OUTPUT))
+      if (configuration.supports_structured_output)
         request.response_format = { type: "json_object" };
 
       const response = await runViaModelGateway(

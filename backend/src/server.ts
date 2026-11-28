@@ -427,7 +427,7 @@ const application = createLocalApplication({
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
-  modelGatewayRequestTimeoutMs: String(configuration.modelGatewayRequestTimeoutMs),
+  modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
   diagnostics: async () => {
     const snapshot = {

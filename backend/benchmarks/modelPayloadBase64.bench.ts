@@ -126,10 +126,13 @@ function formatMiB(bytes: number): string {
 
 function gatewayEnvironment(): ModelGatewayConfiguration {
   return {
-    AI_MODEL: "benchmark/model",
-    LITELLM_KEY: "benchmark-only",
-    MODEL_GATEWAY_URL: "https://benchmark.invalid",
-    MODEL_SUPPORTS_PDF_INPUT: "true",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
+    workspaceId: "benchmark",
+    requestTimeoutMs: 300_000,
+    sequential_calls: false,
+    model_name: "benchmark/model",
+    credential: "benchmark-only",
+    gateway_url: "https://benchmark.invalid",
+    supports_pdf_input: true,
+    supports_structured_output: true,
   };
 }

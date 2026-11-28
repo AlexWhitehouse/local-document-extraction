@@ -26,7 +26,7 @@ import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductSt
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 import {
-  assistantModelEnvironment,
+  workspaceModelForRole,
   configurationMissing,
   createWorkspaceCredentialVault,
 } from "./workspaceModelConfiguration";
@@ -342,14 +342,14 @@ export async function handleTemplateSuggestions({
 }: {
   product: ProductServices;
   request: Request;
-  modelGatewayRequestTimeoutMs: string;
+  modelGatewayRequestTimeoutMs: number;
 }): Promise<Response> {
   const response = await withAuthorizedProductStore(
     product,
     request,
     async ({ store, signal: workspaceSignal, workspace }) => {
       let jobOperation: LocalWorkspaceProductOperation | undefined;
-      const timeoutMs = Math.max(1, Math.min(60_000, Number(modelGatewayRequestTimeoutMs) || 60_000));
+      const timeoutMs = Math.max(1, Math.min(60_000, modelGatewayRequestTimeoutMs));
       let signal = AbortSignal.any([request.signal, workspaceSignal, AbortSignal.timeout(timeoutMs)]);
 
       try {
@@ -379,11 +379,12 @@ export async function handleTemplateSuggestions({
         );
 
         const suggestions = await suggestTemplateRequests(
-          assistantModelEnvironment(configuration, {
+          {
+            ...workspaceModelForRole(configuration, "assistant"),
             credential,
             workspaceId: workspace.id,
             requestTimeoutMs: modelGatewayRequestTimeoutMs,
-          }),
+          },
           {
             draft: input.draft,
             evidence: {
@@ -444,7 +445,7 @@ export async function handleTemplateAssistance({
   product: ProductServices;
   request: Request;
   maxSourceFileBytes: number;
-  modelGatewayRequestTimeoutMs: string;
+  modelGatewayRequestTimeoutMs: number;
   evidenceJobId?: string;
 }): Promise<Response> {
   const response = await withAuthorizedProductStore(
@@ -453,7 +454,7 @@ export async function handleTemplateAssistance({
     async ({ store, signal: workspaceSignal, workspace }) => {
       let temporaryPath: string | undefined;
       let jobOperation: LocalWorkspaceProductOperation | undefined;
-      const timeoutMs = Math.max(1, Math.min(300_000, Number(modelGatewayRequestTimeoutMs) || 300_000));
+      const timeoutMs = Math.max(1, Math.min(300_000, modelGatewayRequestTimeoutMs));
       let signal = AbortSignal.any([request.signal, workspaceSignal, AbortSignal.timeout(timeoutMs)]);
 
       try {
@@ -615,11 +616,12 @@ export async function handleTemplateAssistance({
         };
 
         const output = await assistTemplate(
-          assistantModelEnvironment(configuration, {
+          {
+            ...workspaceModelForRole(configuration, "assistant"),
             credential,
             workspaceId: workspace.id,
             requestTimeoutMs: modelGatewayRequestTimeoutMs,
-          }),
+          },
           {
             draft: input.draft,
             action: input.action,

@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
+export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
+
 type Environment = Record<string, string | undefined>;
 
 export type SourceStorageProvider = "none" | "local" | "s3";
@@ -246,7 +248,7 @@ export function readLocalConfiguration({
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
     failedSourceRetentionMs: integer("FAILED_SOURCE_RETENTION_MS", 604800000, 0, 8640000000000000),
     shutdownTimeoutMs: integer("LOCAL_SHUTDOWN_TIMEOUT_MS", 10000, 1, 2147483647),
-    modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", 300000, 1, 2147483647),
+    modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS, 1, 2147483647),
     analyticsEnabled: boolean("LOCAL_ANALYTICS_ENABLED", true),
     sourceStorage,
     auth: {

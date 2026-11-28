@@ -9,10 +9,14 @@ const proposal = {
 };
 
 const config = {
-  AI_MODEL: "test/model",
-  LITELLM_KEY: "dummy-key",
-  MODEL_GATEWAY_URL: "http://localhost:1234/v1",
-  MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
+  workspaceId: "generation-test",
+  requestTimeoutMs: 300_000,
+  sequential_calls: false,
+  supports_pdf_input: false,
+  model_name: "test/model",
+  credential: "dummy-key",
+  gateway_url: "http://localhost:1234/v1",
+  supports_structured_output: true,
 };
 
 afterEach(() => {
@@ -74,7 +78,7 @@ test("does not retry a timeout", async () => {
       }),
   );
 
-  await expect(run({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "5" })).rejects.toThrow("timed out");
+  await expect(run({ requestTimeoutMs: 5 })).rejects.toThrow("timed out");
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -93,7 +97,7 @@ test("cancellation prevents further correction attempts", async () => {
 
 test.each(["gemma-4-local", "qwen3.6-27b"])("uses template JSON Schema for %s", async (model) => {
   const fetch = mockFetch(async () => completion(JSON.stringify(proposal)));
-  await run({ AI_MODEL: model });
+  await run({ model_name: model });
   const body = JSON.parse(textRequestBody(fetch.mock.calls[0][1]!.body));
   expect(body.response_format.json_schema.name).toBe("generated_template");
   expect(body.response_format.json_schema.schema.properties.fields).toBeDefined();
@@ -101,7 +105,7 @@ test.each(["gemma-4-local", "qwen3.6-27b"])("uses template JSON Schema for %s", 
 
 test("omits response format when the workspace does not support structured output", async () => {
   const fetch = mockFetch(async () => completion(JSON.stringify(proposal)));
-  await run({ MODEL_SUPPORTS_STRUCTURED_OUTPUT: "false" });
+  await run({ supports_structured_output: false });
   expect(JSON.parse(textRequestBody(fetch.mock.calls[0][1]!.body))).not.toHaveProperty("response_format");
 });
 
@@ -160,8 +164,8 @@ test("cancels a queued sequential generation without waiting for or overtaking t
   });
 
   const configuration = {
-    MODEL_GATEWAY_SEQUENTIAL_CALLS: "true",
-    MODEL_GATEWAY_WORKSPACE_ID: "generation-cancel-test",
+    sequential_calls: true,
+    workspaceId: "generation-cancel-test",
   };
 
   const first = run(configuration);

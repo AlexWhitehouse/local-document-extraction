@@ -13,3 +13,9 @@ Admission verifies model readiness before it stores a Source or creates a job. E
 The optional connection test sends one minimal chat-completions request. It does not verify model capabilities. Saving configuration does not contact the gateway. Requests do not follow redirects or use managed-file uploads.
 
 The application migrates existing Workspace data when needed. It does not import legacy configuration or provide fallback, dual writes, or rollback support.
+
+## Model calls and snapshots
+
+Extraction, Template assistance and classification select a model from the same Workspace configuration. A role override supplies its model name and capabilities. The gateway URL and sequential-call setting belong to the Workspace. The role selector returns only those five fields so a persisted processing snapshot can add its revision without copying credentials. Evaluation runs supply the capabilities of their captured candidate.
+
+The Bun gateway and the adapter that builds Go requests consume typed settings. Only the operator configuration loader reads the request timeout from the environment. Each feature still owns its overall deadline, cancellation and accounting.

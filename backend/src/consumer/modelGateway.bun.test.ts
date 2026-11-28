@@ -8,7 +8,6 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import type { FieldDefinition } from "../lib/types";
 import {
   ExtractionCancelledError,
-  getModelGatewayRequestTimeoutMs,
   getModelGatewayRouteLabel,
   ModelGatewayRequestError,
   RetryableError,
@@ -53,12 +52,14 @@ async function waitForMockCallCount(
 
 function createEnv(overrides: Partial<ModelGatewayConfiguration> = {}): ModelGatewayConfiguration {
   return {
-    LITELLM_KEY: "litellm-secret",
-    MODEL_GATEWAY_URL: "https://litellm.example/proxy",
-    MODEL_SUPPORTS_PDF_INPUT: "true",
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
-    MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "300000",
-    AI_MODEL: "claude-opus-configured",
+    workspaceId: "transport-test",
+    sequential_calls: false,
+    credential: "litellm-secret",
+    gateway_url: "https://litellm.example/proxy",
+    supports_pdf_input: true,
+    supports_structured_output: true,
+    requestTimeoutMs: 300000,
+    model_name: "claude-opus-configured",
     ...overrides,
   };
 }
@@ -147,7 +148,7 @@ describe("runExtraction", () => {
   });
 
   it("omits structured output for models that do not support response formats", async () => {
-    const env = createEnv({ MODEL_SUPPORTS_STRUCTURED_OUTPUT: "false" });
+    const env = createEnv({ supports_structured_output: false });
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
 
     await runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png");
@@ -158,7 +159,7 @@ describe("runExtraction", () => {
   });
 
   it("uses JSON Schema output for Gemma 4 model deployments", async () => {
-    const env = createEnv({ AI_MODEL: "google/gemma-4-e4b" });
+    const env = createEnv({ model_name: "google/gemma-4-e4b" });
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
 
     await runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png");
@@ -214,7 +215,7 @@ describe("runExtraction", () => {
   it("refuses an absent model instead of inheriting a default", async () => {
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
     await expect(
-      runExtraction(createEnv({ AI_MODEL: undefined }), fields, new Uint8Array([1]).buffer, "image/png"),
+      runExtraction(createEnv({ model_name: "" }), fields, new Uint8Array([1]).buffer, "image/png"),
     ).rejects.toThrow(ModelGatewayRequestError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -250,8 +251,8 @@ describe("runExtraction", () => {
 
   it("renders PDF Source file pages as images when direct PDF input is disabled", async () => {
     const env = createEnv({
-      AI_MODEL: "google/gemma-4-e4b",
-      MODEL_SUPPORTS_PDF_INPUT: "false",
+      model_name: "google/gemma-4-e4b",
+      supports_pdf_input: false,
     });
 
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
@@ -295,8 +296,8 @@ describe("runExtraction", () => {
     "renders PDF Source file pages as image content accepted by Qwen model %s",
     async (model) => {
       const env = createEnv({
-        AI_MODEL: model,
-        MODEL_SUPPORTS_PDF_INPUT: "false",
+        model_name: model,
+        supports_pdf_input: false,
       });
 
       const fetchMock = stubGatewayResponse(successfulGatewayPayload());
@@ -339,7 +340,7 @@ describe("runExtraction", () => {
   );
 
   it("builds Qwen JSON Schema answer types from the requested Template fields", async () => {
-    const env = createEnv({ AI_MODEL: "qwen/qwen3.6-27b" });
+    const env = createEnv({ model_name: "qwen/qwen3.6-27b" });
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
 
     const typedFields: FieldDefinition[] = [
@@ -417,7 +418,7 @@ describe("runExtraction", () => {
   it("never uses managed files or model-prefix inference for PDF input", async () => {
     for (const model of ["azure/gpt", "azure_ai/gpt", "custom/alias"]) {
       const fetchMock = stubGatewayResponse(successfulGatewayPayload());
-      const legacyConfig = { ...createEnv({ AI_MODEL: model }), MODEL_GATEWAY_USE_MANAGED_FILES: "true" };
+      const legacyConfig = { ...createEnv({ model_name: model }), MODEL_GATEWAY_USE_MANAGED_FILES: "true" };
       await runExtraction(legacyConfig, fields, new Uint8Array([1, 2, 3]).buffer, "application/pdf");
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(readGatewayRequest(fetchMock).url).toBe("https://litellm.example/proxy/chat/completions");
@@ -497,7 +498,7 @@ describe("runExtraction", () => {
   });
 
   it("parses Qwen reasoning content when assistant content is empty", async () => {
-    const env = createEnv({ AI_MODEL: "qwen/qwen3.6-27b" });
+    const env = createEnv({ model_name: "qwen/qwen3.6-27b" });
     stubGatewayResponse({
       choices: [
         {
@@ -519,7 +520,7 @@ describe("runExtraction", () => {
   });
 
   it("treats missing LiteLLM credentials as a non-retryable configuration failure", async () => {
-    const env = createEnv({ LITELLM_KEY: undefined });
+    const env = createEnv({ credential: "" });
     const fetchMock = stubGatewayResponse(successfulGatewayPayload());
 
     await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "application/pdf")).rejects.toThrow(
@@ -546,7 +547,7 @@ describe("runExtraction", () => {
     });
 
     replaceFetch(fetchMock);
-    const env = createEnv({ MODEL_GATEWAY_SEQUENTIAL_CALLS: "false", MODEL_SUPPORTS_PDF_INPUT: "false" });
+    const env = createEnv({ sequential_calls: false, supports_pdf_input: false });
     const calls = [runExtraction(env, fields, source.slice(0), "application/pdf")];
 
     try {
@@ -595,7 +596,7 @@ describe("runExtraction", () => {
     });
 
     replaceFetch(fetchMock);
-    const env = createEnv({ MODEL_GATEWAY_SEQUENTIAL_CALLS: "true", MODEL_SUPPORTS_PDF_INPUT: "false" });
+    const env = createEnv({ sequential_calls: true, supports_pdf_input: false });
 
     const first = runExtraction(env, fields, source.slice(0), sourceMimeType);
 
@@ -715,7 +716,7 @@ describe("runExtraction", () => {
   });
 
   it("treats deterministic inline PDF request failures as non-retryable", async () => {
-    const env = createEnv({ AI_MODEL: "azure_ai/gpt-configured" });
+    const env = createEnv({ model_name: "azure_ai/gpt-configured" });
 
     const fetchMock = stubGatewayResponse({ error: { message: "file upload rejected" } }, { status: 400 });
 
@@ -758,13 +759,7 @@ describe("model gateway configuration", () => {
     expect(getModelGatewayRouteLabel(createEnv())).toBe("litellm.example");
     const legacyConfig = { ...createEnv(), MODEL_GATEWAY_ROUTE_LABEL: "ignored-global-label" };
     expect(getModelGatewayRouteLabel(legacyConfig)).toBe("litellm.example");
-    expect(() => getModelGatewayRouteLabel(createEnv({ MODEL_GATEWAY_URL: "not a url" }))).toThrow();
-  });
-
-  it("normalizes model gateway timeout configuration", () => {
-    expect(getModelGatewayRequestTimeoutMs(createEnv({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "120000" }))).toBe(120_000);
-    expect(getModelGatewayRequestTimeoutMs(createEnv({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "bad" }))).toBe(300_000);
-    expect(getModelGatewayRequestTimeoutMs(createEnv({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "-1" }))).toBe(300_000);
+    expect(() => getModelGatewayRouteLabel(createEnv({ gateway_url: "not a url" }))).toThrow();
   });
 });
 
@@ -774,7 +769,7 @@ it("releases unused derivative capacity before the model call and releases the r
   const upperBound = 32 * 1024 * 1024;
   await expect(
     withPreparedModelSourceFactory(
-      createEnv({ MODEL_SUPPORTS_PDF_INPUT: "true" }),
+      createEnv({ supports_pdf_input: true }),
       upperBound,
       "application/pdf",
       undefined,

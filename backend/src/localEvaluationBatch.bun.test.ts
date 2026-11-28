@@ -487,7 +487,7 @@ test("a run action keeps its captured configuration while newer submissions must
 
   const f = fixture({
     extract: async (env) => {
-      seen.push({ url: env.MODEL_GATEWAY_URL, key: env.LITELLM_KEY });
+      seen.push({ url: env.gateway_url, key: env.credential });
 
       return [{ field_id: "total", status: "ok", answer: 12 }];
     },
@@ -609,12 +609,12 @@ test("the Workspace sequential-calls setting serializes pairs across document op
   let active = 0,
     peak = 0;
 
-  const flags = new Set<string>();
+  const flags = new Set<boolean>();
 
   const f = fixture(
     {
       extract: async (env) => {
-        flags.add(env.MODEL_GATEWAY_SEQUENTIAL_CALLS!);
+        flags.add(env.sequential_calls);
         active++;
         peak = Math.max(peak, active);
         await Bun.sleep(5);
@@ -637,5 +637,5 @@ test("the Workspace sequential-calls setting serializes pairs across document op
 
   expect(pairs(runs.flat(), "success")).toHaveLength(4);
   expect(peak).toBe(1);
-  expect([...flags]).toEqual(["true"]);
+  expect([...flags]).toEqual([true]);
 });

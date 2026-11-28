@@ -239,7 +239,7 @@ async function testModel(
   };
 
   try {
-    const response = await fetch(buildChatCompletionsUrl({ MODEL_GATEWAY_URL: gatewayUrl }), {
+    const response = await fetch(buildChatCompletionsUrl(gatewayUrl), {
       method: "POST",
       redirect: "manual",
       headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },

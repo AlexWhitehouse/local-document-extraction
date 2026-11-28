@@ -7,6 +7,7 @@ import {
   type JsonValue,
   type JsonObject,
 } from "../../../shared/json";
+import type { WorkspaceGatewayModel } from "../workspaceModelConfiguration";
 import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
 import { MAX_RENDERED_PDF_BYTES, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
@@ -41,17 +42,10 @@ export class ModelGatewayRequestError extends Error {
 
 export class ExtractionCancelledError extends Error {}
 
-const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
-
-export type ModelGatewayConfiguration = {
-  AI_MODEL?: string;
-  LITELLM_KEY?: string;
-  MODEL_GATEWAY_REQUEST_TIMEOUT_MS?: string;
-  MODEL_GATEWAY_SEQUENTIAL_CALLS?: string;
-  MODEL_GATEWAY_WORKSPACE_ID?: string;
-  MODEL_GATEWAY_URL?: string;
-  MODEL_SUPPORTS_PDF_INPUT?: string;
-  MODEL_SUPPORTS_STRUCTURED_OUTPUT?: string;
+export type ModelGatewayConfiguration = WorkspaceGatewayModel & {
+  credential: string;
+  workspaceId: string;
+  requestTimeoutMs: number;
   modelCallObserver?: ModelCallObserver;
 };
 
@@ -70,29 +64,19 @@ const preparationBudget = createByteBudget(localMemoryLimits.preparationMaxBytes
 
 export const getModelPreparationSnapshot = preparationBudget.snapshot;
 
-export function getExtractionModelName(env: ModelGatewayConfiguration): string {
-  if (!env.AI_MODEL) throw new ModelGatewayRequestError("Workspace model is not configured");
+export function getExtractionModelName(configuration: ModelGatewayConfiguration): string {
+  if (!configuration.model_name) throw new ModelGatewayRequestError("Workspace model is not configured");
 
-  return env.AI_MODEL;
+  return configuration.model_name;
 }
 
-export function getModelGatewayRouteLabel(env: ModelGatewayConfiguration): string {
-  return new URL(getModelGatewayBaseUrl(env)).hostname;
-}
-
-export function getModelGatewayRequestTimeoutMs(env: ModelGatewayConfiguration): number {
-  const configured = Number(env.MODEL_GATEWAY_REQUEST_TIMEOUT_MS || DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS);
-
-  if (!Number.isFinite(configured) || configured <= 0) {
-    return DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS;
-  }
-
-  return Math.trunc(configured);
+export function getModelGatewayRouteLabel(configuration: ModelGatewayConfiguration): string {
+  return new URL(configuration.gateway_url).hostname;
 }
 
 /** Prepare a document once, under the same memory and sequencing limits as extraction. */
 export async function withPreparedModelSource<T>(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   source: ArrayBuffer | Blob,
   sourceMimeType: string,
   signal: AbortSignal | undefined,
@@ -102,7 +86,7 @@ export async function withPreparedModelSource<T>(
   const sourceSize = source instanceof Blob ? source.size : source.byteLength;
 
   return withPreparedModelSourceFactory(
-    env,
+    configuration,
     sourceSize,
     sourceMimeType,
     signal,
@@ -114,7 +98,7 @@ export async function withPreparedModelSource<T>(
 
 /** Source derivatives are created only after shared memory and sequencing admission. */
 export async function withPreparedModelSourceFactory<T>(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   sourceSizeUpperBound: number,
   sourceMimeType: string,
   signal: AbortSignal | undefined,
@@ -126,7 +110,7 @@ export async function withPreparedModelSourceFactory<T>(
 
   if (!Number.isSafeInteger(sourceSize) || sourceSize < 0)
     throw new ModelGatewayRequestError("Invalid model source size");
-  const rendered = sourceMimeType === "application/pdf" && !readBooleanConfiguration(env.MODEL_SUPPORTS_PDF_INPUT);
+  const rendered = sourceMimeType === "application/pdf" && !configuration.supports_pdf_input;
 
   const reservation =
     Math.max(1024 * 1024, rendered ? MAX_RENDERED_PDF_BYTES * 3 + sourceSize + 16 * 1024 * 1024 : sourceSize * 4) +
@@ -136,7 +120,7 @@ export async function withPreparedModelSourceFactory<T>(
     throw new ModelGatewayRequestError("Source exceeds the local model preparation budget");
 
   return scheduleModelCall(
-    env,
+    configuration,
     () =>
       preparationBudget.run(
         reservation,
@@ -201,7 +185,7 @@ export async function withDocumentProcessingMemory<T>(
 
 /** Source-free assistance shares the extraction scheduler and preparation memory budget. */
 export async function withModelTextAdmission<T>(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   characters: number,
   signal: AbortSignal,
   work: () => Promise<T>,
@@ -209,7 +193,7 @@ export async function withModelTextAdmission<T>(
   const reservation = Math.max(1024 * 1024, characters * 6);
 
   return scheduleModelCall(
-    env,
+    configuration,
     () =>
       preparationBudget.run(
         reservation,
@@ -256,19 +240,19 @@ export type ExtractionUsage = {
 };
 
 export async function runExtraction(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   fields: FieldDefinition[],
   source: ArrayBuffer | Blob,
   sourceMimeType: string,
   signal?: AbortSignal,
   onUsage?: (usage: ExtractionUsage) => void,
 ): Promise<ModelFieldResult[]> {
-  return withPreparedModelSource(env, source, sourceMimeType, signal, async (sourceContentParts, onPrepared) => {
-    const request = buildExtractionRequest(env, fields, sourceMimeType, sourceContentParts);
+  return withPreparedModelSource(configuration, source, sourceMimeType, signal, async (sourceContentParts, onPrepared) => {
+    const request = buildExtractionRequest(configuration, fields, sourceMimeType, sourceContentParts);
     const requestBody = JSON.stringify(request);
 
     onPrepared(requestBody.length);
-    const runResult = await runViaModelGateway(env, requestBody, signal);
+    const runResult = await runViaModelGateway(configuration, requestBody, signal);
     const content = readRunResultContent(runResult);
     const usage = isJsonObject(runResult) ? runResult.usage : undefined;
 
@@ -320,15 +304,15 @@ export function parseExtractionContent(content: string): ModelFieldResult[] {
 }
 
 export function buildExtractionRequest(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   fields: FieldDefinition[],
   sourceMimeType: string,
   sourceContentParts: ModelContentPart[],
 ): ModelRequest {
-  const model = getExtractionModelName(env);
+  const model = getExtractionModelName(configuration);
 
   const renderPdfAsImages =
-    sourceMimeType === "application/pdf" && !readBooleanConfiguration(env.MODEL_SUPPORTS_PDF_INPUT);
+    sourceMimeType === "application/pdf" && !configuration.supports_pdf_input;
 
   const request: ModelRequest = {
     model,
@@ -348,7 +332,7 @@ export function buildExtractionRequest(
     ],
   };
 
-  if (readBooleanConfiguration(env.MODEL_SUPPORTS_STRUCTURED_OUTPUT))
+  if (configuration.supports_structured_output)
     request.response_format = buildResponseFormat(model, fields);
 
   return request;
@@ -524,15 +508,15 @@ function buildInlineImageContentPart(sourceBytes: ArrayBuffer | Uint8Array, sour
 }
 
 function scheduleModelCall<T>(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   task: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (!readBooleanConfiguration(env.MODEL_GATEWAY_SEQUENTIAL_CALLS)) {
+  if (!configuration.sequential_calls) {
     return task();
   }
 
-  const scope = env.MODEL_GATEWAY_WORKSPACE_ID ?? "transport-test";
+  const scope = configuration.workspaceId;
   const previous = sequentialModelCallTails.get(scope) ?? Promise.resolve();
   const result = waitForModelTurn(previous, signal).then(task);
   // A cancelled waiter must not let later work overtake the call already running.
@@ -580,10 +564,6 @@ function retryAfterDelayMs(value: string | null, now = Date.now()): number | nul
   const retryAt = Date.parse(normalized);
 
   return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : null;
-}
-
-export function readBooleanConfiguration(value: string | undefined): boolean {
-  return ["1", "true", "yes", "on"].includes(value?.trim().toLowerCase() || "");
 }
 
 function buildPrompt(fields: FieldDefinition[], sourceMimeType: string, pdfRenderedAsImages: boolean): string {
@@ -650,12 +630,12 @@ function readContentValue(value: JsonValue | undefined): string | null {
 }
 
 export async function runViaModelGateway(
-  env: ModelGatewayConfiguration,
+  configuration: ModelGatewayConfiguration,
   requestBody: string,
   signal?: AbortSignal,
   maximumResponseBytes?: number,
 ): Promise<JsonValue> {
-  if (!env.LITELLM_KEY) {
+  if (!configuration.credential) {
     throw new ModelGatewayRequestError("Model gateway key is not configured");
   }
 
@@ -664,7 +644,7 @@ export async function runViaModelGateway(
   let callId: string | undefined;
 
   try {
-    callId = env.modelCallObserver?.started();
+    callId = configuration.modelCallObserver?.started();
   } catch {
     throw new ModelGatewayRequestError("Model call accounting is temporarily unavailable");
   }
@@ -674,7 +654,7 @@ export async function runViaModelGateway(
 
   const controller = new AbortController();
 
-  const timeout = setTimeout(() => controller.abort(), getModelGatewayRequestTimeoutMs(env));
+  const timeout = setTimeout(() => controller.abort(), configuration.requestTimeoutMs);
 
   const abortForWorkspaceDeletion = () => controller.abort();
 
@@ -685,11 +665,11 @@ export async function runViaModelGateway(
   }
 
   try {
-    const response = await fetch(buildChatCompletionsUrl(env), {
+    const response = await fetch(buildChatCompletionsUrl(configuration.gateway_url), {
       method: "POST",
       redirect: "manual",
       headers: {
-        authorization: `Bearer ${env.LITELLM_KEY}`,
+        authorization: `Bearer ${configuration.credential}`,
         "content-type": "application/json",
       },
       body: requestBody,
@@ -748,7 +728,7 @@ export async function runViaModelGateway(
 
     if (callId) {
       try {
-        env.modelCallObserver?.finished(callId, readModelCallUsage(responseBody, responseHeaders));
+        configuration.modelCallObserver?.finished(callId, readModelCallUsage(responseBody, responseHeaders));
       } catch {
         /* Keep the pending receipt JsonValue | undefined; an accounting error must not repeat a billable call. */
       }
@@ -756,21 +736,14 @@ export async function runViaModelGateway(
   }
 }
 
-export function buildChatCompletionsUrl(env: ModelGatewayConfiguration): string {
+export function buildChatCompletionsUrl(baseUrl: string): string {
   try {
-    const baseUrl = getModelGatewayBaseUrl(env);
     const normalized = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
 
     return new URL("chat/completions", normalized).toString();
   } catch {
     throw new RetryableError("Model gateway URL is not valid");
   }
-}
-
-function getModelGatewayBaseUrl(env: ModelGatewayConfiguration): string {
-  if (!env.MODEL_GATEWAY_URL) throw new ModelGatewayRequestError("Workspace gateway is not configured");
-
-  return env.MODEL_GATEWAY_URL;
 }
 
 /** Bound the transport envelope before JSON parsing, including providers returning huge error-like payloads. */

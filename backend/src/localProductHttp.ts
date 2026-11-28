@@ -42,7 +42,7 @@ import { TemplateTagNameConflictError } from "./localWorkspaceProductStore";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { effectiveDocumentProcessingPolicy } from "./workspaceDocumentProcessing";
 import {
-  assistantModelEnvironment,
+  workspaceModelForRole,
   configurationMissing,
   createWorkspaceCredentialVault,
 } from "./workspaceModelConfiguration";
@@ -59,7 +59,7 @@ export function handleTemplateGeneration({
   product: ProductServices;
   request: Request;
   maxSourceFileBytes: number;
-  modelGatewayRequestTimeoutMs: string;
+  modelGatewayRequestTimeoutMs: number;
 }): Promise<Response> {
   const { stateDirectory } = product;
 
@@ -94,11 +94,12 @@ export function handleTemplateGeneration({
       }
 
       const template = await generateTemplate(
-        assistantModelEnvironment(configuration, {
+        {
+          ...workspaceModelForRole(configuration, "assistant"),
           credential,
           workspaceId: workspace.id,
           requestTimeoutMs: modelGatewayRequestTimeoutMs,
-        }),
+        },
         Bun.file(temporaryPath),
         sample.source.mimeType,
         sample.instructions || "",

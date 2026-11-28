@@ -1,3 +1,4 @@
+import { DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from "./localConfiguration";
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { randomBytes } from "node:crypto";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
@@ -68,7 +69,7 @@ export function createLocalApplication({
   jobPageSize = DEFAULT_JOB_PAGE_SIZE,
   maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
   maxJsonRequestBytes = 1024 * 1024,
-  modelGatewayRequestTimeoutMs = "300000",
+  modelGatewayRequestTimeoutMs = DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS,
   liveUpdateHub,
   onWorkspaceModelConfigurationChanged,
   productAnalytics,
@@ -95,7 +96,7 @@ export function createLocalApplication({
   jobPageSize?: number;
   maxSourceFileBytes?: number;
   maxJsonRequestBytes?: number;
-  modelGatewayRequestTimeoutMs?: string;
+  modelGatewayRequestTimeoutMs?: number;
   liveUpdateHub?: LocalLiveUpdateHub;
   /** Runs after a Workspace model configuration save or clear commits. */
   onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void;
