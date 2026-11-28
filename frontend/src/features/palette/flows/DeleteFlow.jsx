@@ -83,7 +83,7 @@ export function DeleteFlow({ interpretation, targets, context, onFinish, onBack,
     else if (removed) context.notify("document.bulkDelete", "success", { removed });
     else context.notify("document.bulkAlreadyDeleted", "success", { count: gone });
 
-    context.documentController?.contextList?.onRetryDocumentList?.();
+    context.refreshDocumentList?.();
     onFinish();
   });
 

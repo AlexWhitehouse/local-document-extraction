@@ -128,15 +128,11 @@ function createContext(overrides = {}) {
     refreshCatalog: vi.fn(async () => catalog),
     today: "2026-10-13",
     templateController: { templates: catalog.templates },
-    documentController: {
-      statusCounts: { queued: 0, processing: 0, completed: 1, failed: 1 },
-      toolbar: { documentCount: 2 },
-      contextList: {
-        documents: jobs,
-        onRetryDocumentList: vi.fn(),
-      },
-      actions: { applySearchFilter: vi.fn() },
-    },
+    recentDocuments: jobs,
+    documentStatusCounts: { queued: 0, processing: 0, completed: 1, failed: 1 },
+    documentCount: 2,
+    applyDocumentSearchFilter: vi.fn(),
+    refreshDocumentList: vi.fn(),
     workspaceController: {},
     evaluation: {},
     modelReady: true,
@@ -432,6 +428,7 @@ describe("CommandPalette", () => {
     await user.click(screen.getByRole("button", { name: "Delete 2 documents" }));
     await waitFor(() => expect(context.notify).toHaveBeenCalledWith("document.bulkDelete", "success", { removed: 2 }));
     expect(context.request).toHaveBeenCalledWith("/jobs/job-1", { method: "DELETE" });
+    expect(context.refreshDocumentList).toHaveBeenCalledOnce();
     await paletteClosed();
   });
 
@@ -464,7 +461,7 @@ describe("CommandPalette", () => {
     await user.click(await screen.findByRole("button", { name: "Open in Documents" }));
 
     expect(searches[0].filter).toMatchObject({ text: "hnh", uploaded_from: "2026-10-01" });
-    expect(context.documentController.actions.applySearchFilter).toHaveBeenCalledWith({
+    expect(context.applyDocumentSearchFilter).toHaveBeenCalledWith({
       filter: { text: "hnh", uploaded_from: "2026-10-01" },
       summary: "uploaded since 1 Oct · text “hnh”",
     });
@@ -480,7 +477,11 @@ describe("CommandPalette", () => {
     expect(context.navigate).toHaveBeenCalledWith("/workspaces/w1/costs");
   });
 
-  it("searches again when documents change while results are open", async () => {
+  it.each([
+    ["a recent row changes", { recentDocuments: [{ ...jobs[0], updated_at: "2026-10-13T14:00:00Z" }, jobs[1]] }],
+    ["status counts change", { documentStatusCounts: { queued: 0, processing: 0, completed: 2, failed: 0 } }],
+    ["the document total changes", { documentCount: 3 }],
+  ])("searches again when %s while results are open", async (_, changes) => {
     const context = createContext();
     const view = render(<CommandPalette context={context} onClose={() => {}} />);
     await user.type(input(), HNH);
@@ -488,12 +489,7 @@ describe("CommandPalette", () => {
     await screen.findByText("hnh-inv-20517.pdf");
     const before = context.request.mock.calls.filter(([path]) => path === "/jobs/search").length;
 
-    const changed = {
-      ...context,
-      documentController: { ...context.documentController, statusCounts: { completed: 2, failed: 0 } },
-    };
-
-    view.rerender(<CommandPalette context={changed} onClose={() => {}} />);
+    view.rerender(<CommandPalette context={{ ...context, ...changes }} onClose={() => {}} />);
     await waitFor(() =>
       expect(context.request.mock.calls.filter(([path]) => path === "/jobs/search").length).toBeGreaterThan(before),
     );
@@ -579,6 +575,7 @@ describe("CommandPalette bulk actions", () => {
     await waitFor(() => expect(context.notify).toHaveBeenCalledWith("document.retry", "success", { retried: 1, skipped: 0 }));
     const sent = context.request.mock.calls.find(([path]) => path === "/jobs/retry")[1];
     expect(JSON.parse(sent.body)).toEqual({ job_ids: ["job-2"] });
+    expect(context.refreshDocumentList).toHaveBeenCalledOnce();
   });
 
   it("holds the palette open while a delete runs, and reports documents already gone", async () => {
@@ -925,7 +922,7 @@ describe("CommandPalette review regressions", () => {
     // Cost criteria are only for people who may read costs.
     const context = await openInDocuments(filter, { catalog: { ...catalog, capabilities: { cost: true } } });
 
-    expect(context.documentController.actions.applySearchFilter).toHaveBeenCalledWith({
+    expect(context.applyDocumentSearchFilter).toHaveBeenCalledWith({
       filter,
       summary: expect.stringMatching(
         /^Invoice · Invoice › Invoice number starts with “hnh” or starts with “abc” · cost over \$0\.50 · .*failed.* · uploaded 1 Oct – 10 Oct$/i,

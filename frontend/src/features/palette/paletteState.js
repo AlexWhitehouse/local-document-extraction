@@ -113,17 +113,13 @@ export function usePaletteShortcut({ enabled, onToggle }) {
 }
 
 // Changes whenever a document is added, removed or changes status, so open results can refresh.
-export function documentsSignature(documentController) {
-  const counts = documentController?.statusCounts || {};
-  const total = documentController?.toolbar?.documentCount ?? "";
-  const rows = documentController?.contextList?.documents || [];
-
+export function documentsSignature(rows, counts, total) {
   return [
-    total,
-    ...Object.keys(counts)
+    total ?? "",
+    ...Object.keys(counts || {})
       .sort()
       .map((status) => `${status}:${counts[status]}`),
-    ...rows.map((row) => `${row.job_id}:${row.status}:${row.updated_at || ""}`),
+    ...(rows || []).map((row) => `${row.job_id}:${row.status}:${row.updated_at || ""}`),
   ].join("|");
 }
 

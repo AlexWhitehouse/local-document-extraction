@@ -74,7 +74,7 @@ export function RetryFlow({ interpretation, targets, context, onFinish, onBack, 
     const skipped = Array.isArray(result?.skipped) ? result.skipped.length : 0;
 
     context.notify("document.retry", retried ? "success" : "failure", { retried, skipped });
-    context.documentController?.contextList?.onRetryDocumentList?.();
+    context.refreshDocumentList?.();
     onFinish();
   });
 

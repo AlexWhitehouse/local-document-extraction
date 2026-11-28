@@ -95,10 +95,8 @@ function makeContext(overrides = {}) {
       toolbar: { selectedTemplateId: "" },
       navigation: { hasUnsavedChanges: false, retry: vi.fn() },
     },
-    documentController: {
-      uploadModal: { maxSourceFileBytes: 10 * 1024 * 1024 },
-      actions: { uploadEntries: vi.fn() },
-    },
+    maxSourceFileBytes: 10 * 1024 * 1024,
+    uploadDocumentEntries: vi.fn(),
     workspaceController: { acceptedPage: { onRetryWorkspaceInvitations: vi.fn() } },
     evaluation: { state: { candidates: [], setup: null, error: "" }, api: vi.fn(), start: vi.fn() },
     modelReady: true,
@@ -355,7 +353,7 @@ describe("upload flow", () => {
 
   it("validates picked files, lets you remove one and uploads the rest with the chosen template", async () => {
     const context = makeContext();
-    context.documentController.actions.uploadEntries.mockResolvedValue({ queued: 1, failed: 0 });
+    context.uploadDocumentEntries.mockResolvedValue({ queued: 1, failed: 0 });
     const props = flowProps(context);
     render(<UploadFlow {...props} />);
     const template = screen.getByLabelText("Template");
@@ -371,7 +369,7 @@ describe("upload flow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Upload 1 document" }));
     await waitFor(() => expect(props.onFinish).toHaveBeenCalled());
 
-    const [{ entries, templateId, templateTags }] = context.documentController.actions.uploadEntries.mock.calls[0];
+    const [{ entries, templateId, templateTags }] = context.uploadDocumentEntries.mock.calls[0];
     expect(entries.map((entry) => entry.file.name)).toEqual(["a.pdf"]);
     expect([templateId, templateTags]).toEqual(["tpl", undefined]);
   });
@@ -379,7 +377,7 @@ describe("upload flow", () => {
   it("keeps failed files listed with their reason and needs a model", async () => {
     const context = makeContext();
 
-    context.documentController.actions.uploadEntries.mockImplementation(async ({ entries, onProgress }) => {
+    context.uploadDocumentEntries.mockImplementation(async ({ entries, onProgress }) => {
       onProgress(entries[0].id, "failed", "This is too large to upload.");
 
       return { queued: 0, failed: 1 };
@@ -390,7 +388,7 @@ describe("upload flow", () => {
     fireEvent.change(screen.getByLabelText("Files"), { target: { files: [pdf("a.pdf")] } });
     fireEvent.click(screen.getByRole("button", { name: "Upload 1 document" }));
     expect(await screen.findByText("This is too large to upload.")).toBeTruthy();
-    expect(context.documentController.actions.uploadEntries.mock.calls[0][0].templateTags).toEqual(["finance"]);
+    expect(context.uploadDocumentEntries.mock.calls[0][0].templateTags).toEqual(["finance"]);
     expect(props.onFinish).not.toHaveBeenCalled();
     rerender(<UploadFlow {...props} context={{ ...context, modelReady: false }} />);
     expect(screen.getByText(/Uploads need a Model gateway/)).toBeTruthy();
@@ -533,7 +531,7 @@ describe("catalogue arriving after the flow opens", () => {
 describe("interrupted uploads", () => {
   it("says the upload stopped rather than blaming another upload", async () => {
     const context = makeContext();
-    context.documentController.actions.uploadEntries.mockResolvedValue({ interrupted: true });
+    context.uploadDocumentEntries.mockResolvedValue({ interrupted: true });
     const props = flowProps(context);
     render(<UploadFlow {...props} />);
     fireEvent.change(screen.getByLabelText("Files"), {
@@ -594,7 +592,7 @@ describe("pending actions", () => {
   it("keeps Esc inside the flow while uploading and inviting", async () => {
     const upload = deferred();
     const context = makeContext();
-    context.documentController.actions.uploadEntries.mockReturnValue(upload.promise);
+    context.uploadDocumentEntries.mockReturnValue(upload.promise);
     const uploadProps = flowProps(context);
     const uploadView = render(<UploadFlow {...uploadProps} />);
     expect(latestBack(uploadProps)()).toBe(false);
