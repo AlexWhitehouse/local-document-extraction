@@ -38,6 +38,17 @@ export type McpRuntimeServices = {
   admission: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 };
 
+export function findMcpSubmissionResult(
+  store: Pick<LocalWorkspaceProductStoreHandle, "getDocumentPacket" | "getExtractionJobSummary">, operationId: string,
+): JsonObject | null {
+  const packet = store.getDocumentPacket(operationId);
+
+  if (packet) return { packet_id: packet.packet_id, status: packet.status };
+  const job = store.getExtractionJobSummary(operationId);
+
+  return job ? { job_id: job.job_id, status: job.status } : null;
+}
+
 function result(output: JsonObject): CallToolResult {
   const text = JSON.stringify(output);
 

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type { LocalWorkspaceProductStoreHandle } from "../localWorkspaceProductStoreRegistry";
 import { isJsonObject, parseJson, type JsonObject, type JsonValue } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import type { DelegatedActor } from "./grants";
@@ -25,15 +24,6 @@ function canonical(value: JsonValue | undefined): string {
 
 export function mcpInputHash(input: JsonObject): string {
   return createHash("sha256").update(canonical(input)).digest("hex");
-}
-
-export function findMcpSubmissionResult(store: LocalWorkspaceProductStoreHandle, operationId: string): JsonObject | null {
-  const packet = store.getDocumentPacket(operationId);
-
-  if (packet) return { packet_id: packet.packet_id, status: packet.status };
-  const job = store.getExtractionJobSummary(operationId);
-
-  return job ? { job_id: job.job_id, status: job.status } : null;
 }
 
 function jsonObject(text: string): JsonObject {

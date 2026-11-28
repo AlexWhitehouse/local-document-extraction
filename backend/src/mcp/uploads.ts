@@ -15,8 +15,7 @@ import type { DelegatedActor } from "./grants";
 import { actorFor } from "./grants";
 import { mcpClient, assertMcpBrowserSession } from "./management";
 import { approvalResponse } from "./approvals";
-import { registerMcpTool, type McpToolContext } from "./tools";
-import { findMcpSubmissionResult } from "./operations";
+import { findMcpSubmissionResult, registerMcpTool, type McpToolContext } from "./tools";
 
 type Upload = {
   id: string; grant_id: string; workspace_id: string; scope: "documents:submit" | "templates:write";
