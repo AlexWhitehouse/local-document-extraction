@@ -38,7 +38,7 @@ Use these before writing new markup. Most live in `frontend/src/features/ui/`.
 | Modals | `ModalDialog`, `ModalHeader` and `ModalFooter` from `features/layout/ModalDialog.jsx`. Every modal goes through them. They trap and restore focus, mark the app inert, and ask before discarding edits when `isDirty` is set. |
 | Confirmations | `confirmDialog` from `confirm.jsx`, and `DISCARD_CHANGES` |
 | Forms | `Field` (label, hint and error wired to the control), `TextInput`, `Textarea`, `Select`, `CheckboxField` |
-| Status | `Badge`, `StatusBadge`, `StatusDot`, `Tag`, `CountBadge`, with `statusTone` and `statusLabel` from `lib/status.js`. One tone vocabulary: neutral, info, success, warning, danger. |
+| Status | `Badge`, `StatusDot`, `Tag`, `CountBadge`, with `statusTone` and `statusLabel` from `lib/status.js`. One tone vocabulary: neutral, info, success, warning, danger. |
 | Switching views | `Tabs` (tablist and panels) for views, `Segmented` (radio group) for one choice among a few options |
 | Floating surfaces | `Popover`, `Tooltip` |
 | Persistent messages | `Callout` (`tone`, optional `action`) |
