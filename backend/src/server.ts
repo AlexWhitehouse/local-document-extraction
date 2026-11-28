@@ -1,3 +1,4 @@
+import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
@@ -74,10 +75,7 @@ let runtimeReady = false;
 const server = Bun.serve<{ workspaceId: string }>({
   fetch: async (request, bunServer) => {
     if (!runtimeReady) {
-      return Response.json(
-        { error: { code: "runtime_starting", message: "Local Bun Runtime is starting" } },
-        { status: 503, headers: { "retry-after": "1" } },
-      );
+      return errorResponse(503, "runtime_starting", "Local Bun Runtime is starting", { "retry-after": "1" });
     }
 
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);

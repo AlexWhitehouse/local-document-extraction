@@ -22,7 +22,7 @@ import {
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import type { ModelCallUsage } from "./consumer/modelUsage";
 import { costAmount, type CostAmount } from "../../shared/processingCosts";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata, validateTemplatePayload } from "./lib/validation";
 import type { FieldDefinition } from "./lib/types";
 import { countPdfSourceFilePages } from "./lib/sourceFilePageCount";
@@ -325,19 +325,8 @@ export function createLocalEvaluations({
 
   const fail = (cause: unknown) =>
     cause instanceof HttpError
-      ? Response.json(
-          { error: { code: cause.code, message: cause.message } },
-          { status: cause.status, headers: cause.status === 503 ? { "retry-after": "5" } : {} },
-        )
-      : Response.json(
-          {
-            error: {
-              code: "evaluation_failed",
-              message: "Evaluation could not be started. Check the document and try again.",
-            },
-          },
-          { status: 400 },
-        );
+      ? httpErrorResponse(cause, cause.status === 503 ? { "retry-after": "5" } : {})
+      : errorResponse(400, "evaluation_failed", "Evaluation could not be started. Check the document and try again.");
 
   return {
     sweep,

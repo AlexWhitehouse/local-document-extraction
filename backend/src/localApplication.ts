@@ -703,7 +703,8 @@ const productStoreUnavailable = () =>
   );
 
 function workspaceErrorResponse(cause: unknown): Response {
-  if (cause instanceof InvitationEmailRateLimitError) return Response.json({ error: { code: "invitation_email_rate_limited", message: cause.message, retry_after_seconds: cause.retryAfterSeconds } }, { status: 429, headers: cause.retryAfterSeconds === null ? {} : { "Retry-After": String(cause.retryAfterSeconds) } });
+  if (cause instanceof InvitationEmailRateLimitError)
+    return errorResponse(429, "invitation_email_rate_limited", cause.message, cause.retryAfterSeconds === null ? {} : { "Retry-After": String(cause.retryAfterSeconds) }, { retry_after_seconds: cause.retryAfterSeconds });
 
   if (!(cause instanceof LocalWorkspaceControlError))
     return errorResponse(500, "internal_error", "Unexpected server error");

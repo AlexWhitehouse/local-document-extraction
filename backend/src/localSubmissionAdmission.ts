@@ -1,3 +1,5 @@
+import { errorResponse } from "./lib/http";
+
 export function createLocalSubmissionAdmission({
   canReserve = () => true,
   maxConcurrent = 24,
@@ -91,21 +93,10 @@ export function createLocalSubmissionAdmission({
 async function rejectSubmission(request: Request, retryAfterSeconds: number): Promise<Response> {
   await drainRequestBody(request.body);
 
-  return Response.json(
-    {
-      error: {
-        code: "local_submission_capacity_unavailable",
-        message: "Local Document submission capacity is temporarily full",
-      },
-    },
-    {
-      status: 503,
-      headers: {
-        "cache-control": "no-store",
-        "retry-after": String(retryAfterSeconds),
-      },
-    },
-  );
+  return errorResponse(503, "local_submission_capacity_unavailable", "Local Document submission capacity is temporarily full", {
+    "cache-control": "no-store",
+    "retry-after": String(retryAfterSeconds),
+  });
 }
 
 async function drainRequestBody(body: ReadableStream<Uint8Array> | null): Promise<void> {

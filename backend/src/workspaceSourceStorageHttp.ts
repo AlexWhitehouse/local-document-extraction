@@ -235,10 +235,7 @@ class ProbeFailure extends Error {
 }
 
 function probeFailureResponse(failure: ProbeFailure): Response {
-  return Response.json(
-    { error: { code: "source_storage_test_failed", message: failure.message, stage: failure.stage } },
-    { status: 422, headers: noStore },
-  );
+  return errorResponse(422, "source_storage_test_failed", failure.message, noStore, { stage: failure.stage });
 }
 
 function publicOverride(destination: WorkspaceSourceStorageDestination, credential_status: "configured" | "unavailable") {

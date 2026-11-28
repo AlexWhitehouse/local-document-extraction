@@ -81,6 +81,26 @@ export default tseslint.config(
     },
   },
   {
+    // Product API errors share one envelope; protocol owners render their own.
+    files: ["backend/src/**/*.ts"],
+    ignores: [
+      "backend/src/**/*.test.ts",
+      "backend/src/lib/http.ts",
+      "backend/src/mcp/server.ts",
+      "backend/src/mcp/authorization.ts",
+    ],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "CallExpression[callee.object.name='Response'][callee.property.name='json'] > ObjectExpression > Property[key.name='error']",
+          message: "Render product API errors with errorResponse or httpErrorResponse from lib/http.ts.",
+        },
+      ],
+    },
+  },
+  {
     files: ["backend/**/*.test.ts"],
     rules: {
       "@typescript-eslint/no-non-null-asserted-optional-chain": "off",

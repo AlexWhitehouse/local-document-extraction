@@ -1,3 +1,4 @@
+import { errorResponse } from "./lib/http";
 import type { LocalAuth } from "./localAuth";
 
 /** Browser cookies require a trusted origin for cross-origin requests. */
@@ -17,10 +18,5 @@ export function localRequestOriginFailure(
 
   return trusted
     ? null
-    : Response.json(
-        {
-          error: { code: "untrusted_origin", message: "Request origin is not trusted." },
-        },
-        { status: 403 },
-      );
+    : errorResponse(403, "untrusted_origin", "Request origin is not trusted.");
 }

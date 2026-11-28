@@ -209,15 +209,8 @@ async function testModel(
 ): Promise<Response | null> {
   const timeout = AbortSignal.timeout(30_000);
 
-  const error = (status: number, code: string, message: string, gateway_status?: number) => {
-    type ConnectionFailure = { code: string; message: string; model_role: string; gateway_status?: number };
-
-    const detail: ConnectionFailure = { code, message, model_role };
-
-    if (gateway_status !== undefined) detail.gateway_status = gateway_status;
-
-    return Response.json({ error: detail }, { status, headers: noStore });
-  };
+  const error = (status: number, code: string, message: string, gateway_status?: number) =>
+    errorResponse(status, code, message, noStore, gateway_status === undefined ? { model_role } : { model_role, gateway_status });
 
   try {
     const response = await fetch(buildChatCompletionsUrl(gatewayUrl), {

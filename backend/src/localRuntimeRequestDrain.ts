@@ -1,3 +1,5 @@
+import { errorResponse } from "./lib/http";
+
 export type LocalRuntimeRequestDrain = {
   close(): Promise<void>;
   run<T extends Response | undefined>(handle: () => T | Promise<T>): Promise<T | Response>;
@@ -24,18 +26,9 @@ export function createLocalRuntimeRequestDrain(): LocalRuntimeRequestDrain {
     },
     run: async (handle) => {
       if (!accepting) {
-        return Response.json(
-          {
-            error: {
-              code: "local_runtime_shutting_down",
-              message: "The Local Bun Runtime is shutting down",
-            },
-          },
-          {
-            status: 503,
-            headers: { "cache-control": "no-store" },
-          },
-        );
+        return errorResponse(503, "local_runtime_shutting_down", "The Local Bun Runtime is shutting down", {
+          "cache-control": "no-store",
+        });
       }
 
       active += 1;
