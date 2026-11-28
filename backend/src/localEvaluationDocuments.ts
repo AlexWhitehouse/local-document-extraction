@@ -46,12 +46,12 @@ import type {
 } from "./localWorkspaceProductStoreRegistry";
 import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
 import type { HeldRetainedObjectDestination, LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
+import { openRetainedSource } from "./localRetainedSourceRead";
 import {
   workspaceSourceStorageResolver,
   type LocalSourceStorageDestinations,
   type WorkspaceSourceStorage,
 } from "./localSourceStorageDestinations";
-import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
 export type LocalEvaluationDocumentsSnapshot = {
   deletionsCompleted: number;
@@ -161,47 +161,6 @@ export function createLocalEvaluationDocuments({
     snapshot.deletionsCompleted += 1;
   };
 
-  type Read =
-    | { ok: true; size: number; stream(): ReadableStream<Uint8Array>; release(): void }
-    | { ok: false; reason: "missing" | "unavailable" };
-
-  const readSource = async (source: {
-    source_file_key: string | null;
-    retained_object_key: string | null;
-  }): Promise<Read> => {
-    if (source.retained_object_key) {
-      const release = sourceObjects?.acquireRead(source.retained_object_key);
-
-      if (!sourceObjects || !release) return { ok: false, reason: "unavailable" };
-
-      try {
-        const object = await sourceObjects.store.open(source.retained_object_key);
-
-        return { ok: true, size: object.size, stream: () => object.stream(), release };
-      } catch (error) {
-        release();
-
-        if (error instanceof SourceObjectMissingError) return { ok: false, reason: "missing" };
-        console.warn("Evaluation document original could not be read from object storage", error);
-
-        return { ok: false, reason: "unavailable" };
-      }
-    }
-
-    try {
-      if (!sourceFileStore.open) throw new Error("Source file store cannot open library originals");
-      const file = await sourceFileStore.open(source.source_file_key!);
-
-      return file
-        ? { ok: true, size: file.size, stream: () => file.stream(), release: () => {} }
-        : { ok: false, reason: "missing" };
-    } catch (error) {
-      console.warn("Evaluation document original could not be opened", error);
-
-      return { ok: false, reason: "unavailable" };
-    }
-  };
-
   const sources: EvaluationDocumentSourceAccess = {
     exists: ({ workspaceId, documentId }) => {
       const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
@@ -231,9 +190,9 @@ export function createLocalEvaluationDocuments({
       if (!source) return { ok: false, reason: "not_found" };
 
       if (source.source_byte_size > maxBytes) return { ok: false, reason: "too_large" };
-      const read = await readSource(source);
+      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore });
 
-      if (!read.ok) return read;
+      if (!read.ok) return { ok: false, reason: read.reason };
 
       try {
         const size = await writeBounded(read.stream(), destinationPath, maxBytes, signal);
@@ -516,7 +475,7 @@ export function createLocalEvaluationDocuments({
       const source = store?.getEvaluationDocumentSource(documentId);
 
       if (!source) return notFound();
-      const read = await readSource(source);
+      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore });
 
       if (!read.ok) {
         return read.reason === "missing"

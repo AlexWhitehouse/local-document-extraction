@@ -2,6 +2,7 @@ import { textRequestBody } from "./testing/requestFixture";
 import type { JsonValue, JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,10 @@ import type { LocalAuth } from "./localAuth";
 
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
+import { SourceObjectMissingError } from "./s3SourceObjectStore";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { getModelPreparationSnapshot } from "./consumer/modelGateway";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
@@ -32,7 +36,14 @@ const base = { editorId: "editor_1", revision: 1, requestId: 1, scopeGeneration:
 const output = { explanation: "The Total field requests the total due.", observations: [], groups: [] };
 
 function fixture(
-  options: { configured?: boolean; sequential?: boolean; timeout?: number; assistantModel?: string } = {},
+  options: {
+    configured?: boolean;
+    sequential?: boolean;
+    timeout?: number;
+    assistantModel?: string;
+    sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
+    sourceObjects?: LocalRetainedSourceObjects;
+  } = {},
 ) {
   const stateDirectory = mkdtempSync(join(tmpdir(), "template-assistance-"));
   cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
@@ -75,6 +86,8 @@ function fixture(
     productStoreRegistry: registry,
     workspaceProductOperations: operations,
     modelGatewayRequestTimeoutMs: options.timeout,
+    sourceFileStore: options.sourceFileStore?.(stateDirectory),
+    sourceObjects: options.sourceObjects,
   });
 
   const store = registry.acquire({ workspaceId: workspace.id, mode: "create" })!;
@@ -147,6 +160,7 @@ function fixture(
     retained = false,
     complete = true,
     targetStore = store.store,
+    retainedObjectKey?: string,
   ) => {
     if (!targetStore.getTemplate("template_a"))
       targetStore.createTemplate({
@@ -165,6 +179,7 @@ function fixture(
       sourceName: `${jobId}.png`,
       sourceFilePageCount: null,
       sourceRetained: retained,
+      retainedObjectKey,
       submittedAt: "2026-01-01T00:00:00.000Z",
     });
 
@@ -419,6 +434,86 @@ test("chosen retained sources are explicit and unavailable sources never silentl
   expect((await response.json()).evidence.source).toBe("retained_source_of_selected_job");
   expect(await files.open!("workspaces/workspace_a/jobs/job_a/source.png")).not.toBeNull();
   expect(f.files()).toEqual([]);
+});
+
+test("a local store without an opener reports missing retained evidence", async () => {
+  const f = fixture({
+    sourceFileStore: (stateDirectory) => {
+      const { open: _open, ...store } = createLocalSourceFileStore({ stateDirectory });
+
+      return store;
+    },
+  });
+
+  f.seedJob("job_a", 12, true);
+  const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
+  expect(response.status).toBe(404);
+  expect(await response.json()).toMatchObject({ error: { code: "source_missing" } });
+});
+
+test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
+  const database = new Database(":memory:");
+  cleanups.push(() => database.close());
+  const manifest = createLocalSourceObjectManifest(database);
+  const key = "retained-job-a";
+  let missing = true;
+  const reading = Promise.withResolvers<void>();
+  let streams = 0;
+  let cancellations = 0;
+
+  const sourceObjects = createLocalRetainedSourceObjects({
+    installation: {
+      bucket: "documents",
+      region: "us-east-1",
+      prefix: "",
+      forcePathStyle: false,
+      accessKeyId: "test-access",
+      secretAccessKey: "test-secret",
+    },
+    manifest,
+    namespace: manifest.namespace(),
+    maxConcurrentReads: 1,
+    createStore: () => ({
+      put: async () => {},
+      delete: async () => {},
+      open: async () => {
+        if (missing) throw new SourceObjectMissingError();
+
+        return {
+          size: 4,
+          stream: () => {
+            streams += 1;
+
+            return new ReadableStream<Uint8Array>({
+              pull() {
+                reading.resolve();
+              },
+              cancel() {
+                cancellations += 1;
+              },
+            });
+          },
+        };
+      },
+    }),
+  });
+
+  const f = fixture({ sourceObjects });
+  f.seedJob("job_a", 12, true, true, f.store, key);
+  const input = { jobId: "job_a", useRetainedSource: true };
+  expect((await f.submit(input)).status).toBe(404);
+  missing = false;
+  expect(await (await f.get("/job_a")).json()).toMatchObject({ source_available: true });
+  expect(streams).toBe(0);
+
+  const controller = new AbortController();
+  const response = f.submit(input, { signal: controller.signal });
+  await reading.promise;
+  controller.abort();
+  expect((await response).status).toBe(499);
+  expect(cancellations).toBe(1);
+  expect(await (await f.get("/job_a")).json()).toMatchObject({ source_available: true });
+  expect(streams).toBe(1);
 });
 
 test("false model evidence references are rejected with bounded retries", async () => {

@@ -22,6 +22,7 @@ import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { openRetainedSource } from "./localRetainedSourceRead";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
@@ -251,70 +252,57 @@ async function retainedSource(
     );
 
   try {
-    if (source.retained_object_key) {
-      const objects = product.sourceObjects;
-      const release = objects?.acquireRead(source.retained_object_key);
+    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing" });
 
-      if (!objects || !release) throw new Error("Source unavailable");
-
-      try {
-        const remote = await objects.store.open(source.retained_object_key);
-        signal.throwIfAborted();
-        validateSourceFileMetadata(source.source_mime_type, remote.size, maximumBytes);
-
-        if (probe) return { mimeType: source.source_mime_type };
-        const reader = remote.stream().getReader();
-
-        const abort = () => {
-          void reader.cancel().catch(() => {});
-        };
-
-        signal.addEventListener("abort", abort, { once: true });
-
-        try {
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-
-          for (;;) {
-            signal.throwIfAborted();
-            const { done, value } = await reader.read();
-
-            if (done) break;
-            size += value.byteLength;
-
-            if (size > maximumBytes)
-              throw new HttpError(
-                400,
-                "source_file_too_large",
-                "The retained Source exceeds the current source size limit",
-              );
-            chunks.push(value);
-          }
-
-          signal.throwIfAborted();
-
-          if (size !== remote.size) throw new Error("Source changed while reading");
-
-          return { blob: new Blob([Buffer.concat(chunks)]), mimeType: source.source_mime_type };
-        } finally {
-          signal.removeEventListener("abort", abort);
-          await reader.cancel().catch(() => {});
-          reader.releaseLock();
-        }
-      } finally {
-        release();
-      }
+    if (!read.ok) {
+      if (read.reason === "missing") throw new SourceObjectMissingError();
+      throw read.cause ?? new Error("Source unavailable");
     }
 
-    const file = await product.sourceFileStore.open?.(source.source_file_key);
-    signal.throwIfAborted();
+    try {
+      signal.throwIfAborted();
+      validateSourceFileMetadata(source.source_mime_type, read.size, maximumBytes);
 
-    if (!file) throw new SourceObjectMissingError();
-    validateSourceFileMetadata(source.source_mime_type, file.size, maximumBytes);
+      if (probe) return { mimeType: source.source_mime_type };
 
-    if (probe) return { mimeType: source.source_mime_type };
+      if (read.file) return { blob: read.file, mimeType: source.source_mime_type };
+      const reader = read.stream().getReader();
 
-    return { blob: file, mimeType: source.source_mime_type };
+      const abort = () => {
+        void reader.cancel().catch(() => {});
+      };
+
+      signal.addEventListener("abort", abort, { once: true });
+
+      try {
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+
+        for (;;) {
+          signal.throwIfAborted();
+          const { done, value } = await reader.read();
+
+          if (done) break;
+          size += value.byteLength;
+
+          if (size > maximumBytes)
+            throw new HttpError(400, "source_file_too_large", "The retained Source exceeds the current source size limit");
+          chunks.push(value);
+        }
+
+        signal.throwIfAborted();
+
+        if (size !== read.size) throw new Error("Source changed while reading");
+
+        return { blob: new Blob([Buffer.concat(chunks)]), mimeType: source.source_mime_type };
+      } finally {
+        signal.removeEventListener("abort", abort);
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    } finally {
+      read.release();
+    }
   } catch (error) {
     if (signal.aborted) throw new ExtractionCancelledError("Evidence loading cancelled");
 

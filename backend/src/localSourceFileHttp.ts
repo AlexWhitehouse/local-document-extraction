@@ -7,6 +7,7 @@ import {
   PdfSourceFileLimitError,
 } from "./lib/sourceFilePageCount";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
+import { openRetainedSource } from "./localRetainedSourceRead";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
 /**
@@ -39,6 +40,8 @@ export function handleRetainedSourceFileRead({
 
     if (!retained) return errorResponse(404, "source_not_retained", "The original document was not retained", noStore);
 
+    const missing = () => errorResponse(404, "source_missing", "The original document is missing from storage", noStore);
+
     const unavailable = () =>
       errorResponse(503, "source_unavailable", "The original document is temporarily unavailable", {
         ...noStore,
@@ -52,49 +55,29 @@ export function handleRetainedSourceFileRead({
       "x-content-type-options": "nosniff",
     });
 
-    if (retained.retained_object_key) {
-      const objects = product.sourceObjects;
-      const release = objects?.acquireRead(retained.retained_object_key);
+    const read = await openRetainedSource(retained, product);
 
-      if (!objects || !release) return unavailable();
+    if (!read.ok) return read.reason === "missing" ? missing() : unavailable();
+    headers.set("content-length", String(read.size));
 
-      try {
-        const object = await objects.store.open(retained.retained_object_key);
-        headers.set("content-length", String(object.size));
+    if (request.method === "HEAD") {
+      read.release();
 
-        if (request.method === "HEAD") {
-          release();
-
-          return new Response(null, { headers });
-        }
-
-        return new Response(releaseWhenDone(object.stream(), release), { headers });
-      } catch (error) {
-        release();
-
-        if (error instanceof SourceObjectMissingError)
-          return errorResponse(404, "source_missing", "The original document is missing from storage", noStore);
-        console.warn("Retained original could not be read from object storage", error);
-
-        return unavailable();
-      }
+      return new Response(null, { headers });
     }
 
-    let file: Blob | null;
+    if (read.file) return new Response(read.stream(), { headers });
 
     try {
-      if (!product.sourceFileStore.open) throw new Error("Source file store cannot open retained originals");
-      file = await product.sourceFileStore.open(retained.source_file_key);
+      return new Response(releaseWhenDone(read.stream(), read.release), { headers });
     } catch (error) {
-      console.warn("Retained Source file could not be opened", error);
+      read.release();
+
+      if (error instanceof SourceObjectMissingError) return missing();
+      console.warn("Retained original could not be read from object storage", error);
 
       return unavailable();
     }
-
-    if (!file) return errorResponse(404, "source_missing", "The original document is missing from storage", noStore);
-    headers.set("content-length", String(file.size));
-
-    return new Response(request.method === "HEAD" ? null : file.stream(), { headers });
   });
 }
 
