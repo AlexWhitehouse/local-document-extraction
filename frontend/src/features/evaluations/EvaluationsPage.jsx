@@ -18,7 +18,7 @@ import { pluralize } from "../../lib/text.js";
 import { createNotifier, defaultToast } from "../../lib/notify";
 import { TemplateEditorModal } from "../templates/TemplateEditorModal.jsx";
 import { hydrateFieldFromTemplate, validateTemplateJsonPayload } from "../templates/templateFields.js";
-import { templateSavePayload } from "../palette/flows/templateDrafts.js";
+import { buildTemplateAssistantPatch, diffTemplatePayload } from "../templates/templatePatch.js";
 import { TemplateAssistant } from "../templates/TemplateAssistant.jsx";
 import { useTemplateAssistant } from "../templates/useTemplateAssistant.js";
 import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
@@ -271,13 +271,7 @@ export function EvaluationsPage({
       await onTemplateSaved?.();
     } else if (editor.documentKey && editor.initial.source) {
       const initial = editor.initial;
-      const baseline = validateTemplateJsonPayload(initial);
-
-      // Match the main Template editor: unchanged fields do not create a version,
-      // and unchanged tags cannot undo another member's shared tag edits.
-      const changes = Object.fromEntries(
-        Object.entries(payload).filter(([key, value]) => JSON.stringify(baseline[key]) !== JSON.stringify(value)),
-      );
+      const changes = diffTemplatePayload(validateTemplateJsonPayload(initial), payload);
 
       if (!Object.keys(changes).length) return;
 
@@ -335,7 +329,7 @@ export function EvaluationsPage({
 
     if (!id) throw new Error("This candidate’s template isn’t in the library, so the changes can’t be saved.");
     const saved = await (await api(`/templates/${encodeURIComponent(id)}`)).json();
-    const changes = templateSavePayload(saved, payload);
+    const changes = buildTemplateAssistantPatch(saved, payload);
     let version = saved.current_version;
 
     if (Object.keys(changes).length) {

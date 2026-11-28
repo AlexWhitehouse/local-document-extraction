@@ -1,13 +1,8 @@
 import { validateAssistantOutput } from "../../../../../shared/templateAssistant.ts";
-import { normalizeTemplateTags } from "../../../../../shared/templateTags.ts";
-import {
-  hydrateFieldFromTemplate,
-  serializeTemplatePayload,
-  validateTemplateJsonPayload,
-} from "../../templates/templateFields.js";
+import { hydrateFieldFromTemplate } from "../../templates/templateFields.js";
 import { describeError } from "../../../lib/describeError";
 
-// Shared by the edit and create template flows. Requests and payloads match the template editor's.
+// Shared by the edit and create template flows.
 
 export const EMPTY_DRAFT = Object.freeze({ name: "", description: "", fields: [] });
 
@@ -57,20 +52,6 @@ export async function requestSuggestions({ request, draft, signal }) {
   });
 
   return Array.isArray(data?.suggestions) ? data.suggestions.slice(0, 3) : [];
-}
-
-/**
- * The PATCH body the editor would send after applying `draft` to the saved `template`:
- * only the members that changed, so unchanged fields keep their version.
- */
-export function templateSavePayload(template, draft) {
-  const tags = normalizeTemplateTags(template.tags ?? []);
-  const payload = validateTemplateJsonPayload({ ...draft, tags });
-  const saved = JSON.parse(serializeTemplatePayload({ ...template, tags }));
-
-  return Object.fromEntries(
-    Object.entries(payload).filter(([key, value]) => JSON.stringify(saved[key]) !== JSON.stringify(value)),
-  );
 }
 
 /** Inline text for a failed request; the model's "not configured" reason is shown as written. */
