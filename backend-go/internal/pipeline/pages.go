@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"document-extraction.local/backend/internal/pdf"
 )
 
 type cachedPage struct {
@@ -77,7 +79,7 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 	for _, key := range keys {
 		element := c.entries[key]
 		page := element.Value.(cachedPage)
-		file, err := os.CreateTemp(directory, "artifact-")
+		file, err := os.CreateTemp(directory, pdf.ArtifactPrefix)
 		if err == nil {
 			err = file.Close()
 		}

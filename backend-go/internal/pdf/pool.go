@@ -18,6 +18,9 @@ import (
 	"document-extraction.local/backend/internal/pdfwire"
 )
 
+// ArtifactPrefix identifies temporary artifacts in a private run directory.
+const ArtifactPrefix = "artifact-"
+
 var ErrArtifactLimit = errors.New("PDF artifacts exceed limit")
 
 type worker struct {
@@ -295,7 +298,7 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 		if size > pdfwire.Contract.MaxArtifactBytes || total > pdfwire.Contract.MaxTotalArtifactBytes || len(paths) >= pdfwire.Contract.MaxArtifactFrames {
 			return nil, ErrArtifactLimit
 		}
-		out, err := os.CreateTemp(dir, "artifact-")
+		out, err := os.CreateTemp(dir, ArtifactPrefix)
 		if err != nil {
 			return nil, err
 		}

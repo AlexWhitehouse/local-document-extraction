@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -30,7 +29,7 @@ func TestStreamingModelBodyPreservesSourceAndLength(t *testing.T) {
 				t.Fatal(err)
 			}
 			task := ModelTask{Prefix: `{"messages":[{"role":"user","content":[{"type":"text","text":"quoted \\\" field"},`, Suffix: `]}]}`}
-			stream, length := streamBody(context.Background(), task, parts)
+			stream, length := streamBody(task, parts)
 			defer stream.Close()
 			body, err := io.ReadAll(stream)
 			if err != nil {
@@ -75,7 +74,7 @@ func TestModelGatewayAttachmentContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stream, length := streamBody(t.Context(), ModelTask{Prefix: "[", Suffix: "]"}, parts)
+			stream, length := streamBody(ModelTask{Prefix: "[", Suffix: "]"}, parts)
 			defer stream.Close()
 			body, err := io.ReadAll(stream)
 			if err != nil {
@@ -105,7 +104,7 @@ func TestClosingStreamingBodyUnblocksProducer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := streamBody(context.Background(), ModelTask{Prefix: "[", Suffix: "]"}, parts)
+	r, _ := streamBody(ModelTask{Prefix: "[", Suffix: "]"}, parts)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}

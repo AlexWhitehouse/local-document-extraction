@@ -53,7 +53,7 @@ func (e *Engine) Run(ctx context.Context, input RunRequest) error {
 		e.transport.releaseResponse(cache)
 		e.transport.releaseSharedPages(cache)
 		os.RemoveAll(input.Directory)
-		e.transport.Artifacts.release(cache.bytes)
+		e.transport.refundArtifacts(cache, cache.bytes)
 	}()
 	for {
 		var next step
@@ -182,11 +182,7 @@ func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, c
 	artifacts := []string{}
 	if len(task.Groups) > 0 {
 		reserve := func() error {
-			if err := e.transport.reserveArtifacts(ctx, b, pdfwire.Contract.MaxTotalArtifactBytes); err != nil {
-				return err
-			}
-			cache.bytes += pdfwire.Contract.MaxTotalArtifactBytes
-			return nil
+			return e.transport.reserveArtifacts(ctx, b, cache, pdfwire.Contract.MaxTotalArtifactBytes)
 		}
 		paths, err := runPDF(ctx, b, e.transport.PDF, task.Source, input.Directory, map[string]any{"operation": "materialize", "groups": task.Groups}, true, reserve)
 		if err != nil {
