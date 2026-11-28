@@ -10,4 +10,6 @@ Some responsibilities have one owner, and drift from them was easy to reintroduc
 | SQLite connections (`new Database`) | `localWorkspaceProductStore.ts` opens Workspace databases for the store registry. `localAuthRuntime.ts` opens the control database. | Test support under `backend/src/testing` | Connection lifetime, leases, WAL settings and erasure depend on one owner. Previous rounds fixed late writes from connections opened outside the registry. |
 | Browser `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` | `lib/appRuntime.js` (session, 304 and 401 rechecks), `lib/runtimeConfiguration.js` (public bootstrap), `useEvaluations.js` (streaming and best-effort retirement) and `useWorkspaceLiveUpdates.js` (the live socket) | None | Features call the request function they are given, so session recovery and Workspace scoping apply to every product request. |
 
+Shared contracts may not use host globals such as `Bun`, `process`, `window`, `document` or browser storage; callers pass host values in. Browser network rules also cover `window.fetch`, `globalThis.fetch` and `self.fetch`. Protocol modules exempt from the error envelope remain subject to the SQLite and workbook rules.
+
 Each rule names its owner in the lint message. To add an exemption, the module must own a different protocol or process contract. Record that reason here.

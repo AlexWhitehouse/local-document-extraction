@@ -40,6 +40,8 @@ const workbookDynamicImport = {
   message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
 };
 
+const errorProtocolOwners = ["backend/src/lib/http.ts", "backend/src/mcp/server.ts", "backend/src/mcp/authorization.ts"];
+
 const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
 
 const unusedVariables = {
@@ -138,19 +140,31 @@ export default tseslint.config(
     },
   },
   {
+    // Shared contracts run in both the browser and Bun, so they use neither host's globals.
+    files: ["shared/**/*.ts"],
+    ignores: ["shared/**/*.test.ts"],
+    rules: {
+      "no-restricted-globals": [
+        "error",
+        ...["Bun", "process", "window", "document", "navigator", "localStorage", "sessionStorage"].map((name) => ({
+          name,
+          message: "Shared contracts are runtime-neutral; pass host values in from the caller.",
+        })),
+      ],
+    },
+  },
+  {
     // Product API errors share one envelope; protocol owners render their own.
     files: ["backend/src/**/*.ts"],
-    ignores: [
-      "backend/src/**/*.test.ts",
-      "backend/src/testing/**",
-      "backend/src/testSupport/**",
-      "backend/src/lib/http.ts",
-      "backend/src/mcp/server.ts",
-      "backend/src/mcp/authorization.ts",
-    ],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
     rules: {
       "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport],
     },
+  },
+  {
+    // The error envelope's owner and the JSON-RPC and OAuth protocol owners keep the other backend rules.
+    files: errorProtocolOwners,
+    rules: { "no-restricted-syntax": ["error", sqliteConnection, workbookDynamicImport] },
   },
   {
     files: sqliteOwners,
@@ -212,6 +226,9 @@ export default tseslint.config(
         { object: "window", property: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
         { object: "window", property: "alert", message: "Use a toast or an inline message." },
         { object: "window", property: "prompt", message: "Use a form in a ModalDialog." },
+        ...["window", "globalThis", "self"].flatMap((object) =>
+          networkGlobals.map(({ name, message }) => ({ object, property: name, message })),
+        ),
       ],
       "no-restricted-imports": [
         "error",

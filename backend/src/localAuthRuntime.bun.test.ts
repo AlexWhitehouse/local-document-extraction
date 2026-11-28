@@ -1,5 +1,6 @@
 import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +23,22 @@ test("migration waits for OAuth initialization and can immediately close and reo
 
       expect(code, stderr).toBe(0);
       expect(stdout).toContain("Local state is initialized");
+
+      // A repeated migration keeps control data and leaves Workspace databases to first use.
+      const control = new Database(join(stateDirectory, "data", "control.sqlite"));
+
+      try {
+        if (run === 0)
+          control
+            .query("INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('kept', 'Kept', 'kept@example.com', 0, 0, 0)")
+            .run();
+        else expect(control.query("SELECT id FROM user WHERE id = 'kept'").get()).toEqual({ id: "kept" });
+      } finally {
+        control.close();
+      }
+
+      const workspaceFiles = await readdir(join(stateDirectory, "data", "workspaces")).catch(() => []);
+      expect(workspaceFiles.filter((name) => name.endsWith(".sqlite"))).toEqual([]);
     }
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });

@@ -123,3 +123,24 @@ test("export usage follows barrels, quoted names, nested JSDoc types and destruc
     await rm(fixture, { recursive: true, force: true });
   }
 });
+
+test("only a composition parent imports a protocol entry point", async () => {
+  const fixture = await mkdtemp(join(tmpdir(), "architecture-entry-"));
+  const script = "scripts/generateDependencyGraph.ts";
+
+  try {
+    for (const directory of ["backend/src", "scripts"]) await mkdir(join(fixture, directory), { recursive: true });
+
+    await copyFile(join(import.meta.dir, "generateDependencyGraph.ts"), join(fixture, script));
+    await symlink(join(dirname(import.meta.dir), "node_modules"), join(fixture, "node_modules"));
+    await writeFile(join(fixture, "backend/src/localApplication.ts"), "void 0;");
+    await writeFile(join(fixture, "backend/src/server.ts"), 'import "./localApplication";');
+    const run = () => spawnSync(process.execPath, [script, "--check"], { cwd: fixture, encoding: "utf8" });
+    expect(run().status).toBe(0);
+
+    await writeFile(join(fixture, "backend/src/feature.ts"), 'import "./localApplication";');
+    expect(run().stderr.trim()).toBe("Entry point import: backend/src/feature.ts -> backend/src/localApplication.ts");
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});

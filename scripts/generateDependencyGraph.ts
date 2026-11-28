@@ -31,6 +31,16 @@ const importedNames = new Map<string, Set<string>>();
 /** `export * from` edges, so names imported through a barrel reach the module that declares them. */
 const starReExports = new Map<string, Set<string>>();
 
+/** Protocol entry points compose features (ADR 0001); only their composition parent imports them. */
+const compositionParents = new Map([
+  ["backend/src/server.ts", []],
+  ["backend/src/localApplication.ts", ["backend/src/server.ts"]],
+  ["backend/src/mcp/server.ts", ["backend/src/localApplication.ts"]],
+  ["frontend/src/main.jsx", []],
+  ["frontend/src/ApplicationBootstrap.jsx", ["frontend/src/main.jsx"]],
+  ["frontend/src/App.jsx", ["frontend/src/ApplicationBootstrap.jsx"]],
+]);
+
 function productionLayer(path: string): string | null {
   if (/\.test\.[cm]?[jt]sx?$/.test(path) || /\/(test|testSupport|testing)\//.test(path)) return null;
 
@@ -53,6 +63,12 @@ function addEdge(from: string, to: string, kind: string): void {
 
     if (layer && targetLayer !== layer && targetLayer !== "shared") {
       violations.add(`Cross-layer dependency: ${from} -> ${to}`);
+    }
+
+    const parents = compositionParents.get(to);
+
+    if (layer && kind !== "type" && parents && !parents.includes(from)) {
+      violations.add(`Entry point import: ${from} -> ${to}`);
     }
 
     if (kind !== "type" || (layer && targetLayer)) {
@@ -289,6 +305,11 @@ const sourcePaths = existsSync(resolve(root, ".git"))
 
 for (const path of sourcePaths) {
   const file = resolve(root, path);
+
+  // Local runtime state and private settings never belong in the repository (AGENTS.md).
+  if (checkOnly && (/^\.local\//.test(path) || /(^|\/)\.env(\.(?!example$)[^/]+)?$/.test(path))) {
+    violations.add(`Local state or secret file in the repository: ${path}`);
+  }
 
   if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) && ts.sys.fileExists(file)) files.add(file);
 }
