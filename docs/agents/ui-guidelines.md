@@ -45,7 +45,7 @@ Use these before writing new markup. Most live in `frontend/src/features/ui/`.
 | Tables | `DataTable` (`compact`, `matrix`) |
 | File picking | `Dropzone`, with `features/documents/sourceFileValidation.js` |
 | Paging | `Pager`, `LoadMore` |
-| Load states | `EmptyState`, `LoadingState`, `Spinner`, `Skeleton`, `ErrorState`, `ListStatus` from `States.jsx` |
+| Load states | `EmptyState`, `LoadingState`, `Skeleton`, `ErrorState`, `ListStatus` from `States.jsx` |
 | A region with nothing to show (an unavailable original, an empty workspace) | `StateNotice` from `States.jsx` (`tone`, `title`, `message`, `action`) |
 | Pending actions | `useAsyncAction`. There is no app-wide busy flag. |
 | Toasts | `createNotifier(toast)` from `lib/notify.js`, the only module that imports `sonner`. Messages live in `lib/toastNotifications.js`, one per action. |

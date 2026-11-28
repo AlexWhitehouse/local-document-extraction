@@ -35,6 +35,11 @@ const sqliteConnection = {
   message: "Open Workspace data through the product store registry or the control database owner.",
 };
 
+const workbookDynamicImport = {
+  selector: "ImportExpression[source.value=/(^exceljs$|jobExportWorkbook)/]",
+  message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+};
+
 const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
 
 const unusedVariables = {
@@ -104,7 +109,7 @@ export default tseslint.config(
           paths: [{ name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
           patterns: [
             {
-              group: ["**/jobExportWorkbook"],
+              group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
               allowTypeImports: true,
               message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
             },
@@ -144,12 +149,12 @@ export default tseslint.config(
       "backend/src/mcp/authorization.ts",
     ],
     rules: {
-      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection],
+      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport],
     },
   },
   {
     files: sqliteOwners,
-    rules: { "no-restricted-syntax": ["error", productErrorEnvelope] },
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport] },
   },
   {
     files: ["backend/**/*.test.ts"],
