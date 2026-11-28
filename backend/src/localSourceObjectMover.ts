@@ -84,6 +84,7 @@ export function createLocalSourceObjectMover({
   /**
    * Read failures in a row per source, for each move's current pass. One unreadable original costs only
    * itself; a source that keeps failing is skipped until the next pass.
+   * Each sweep discards entries whose durable moves are no longer running.
    */
   const sourceFailures = new Map<string, { pass: number; counts: Map<string, number> }>();
 
@@ -452,7 +453,6 @@ export function createLocalSourceObjectMover({
       return;
     }
 
-    sourceFailures.delete(move.id);
     moves.finish({ moveId: move.id, status: "completed" });
   };
 
@@ -475,6 +475,10 @@ export function createLocalSourceObjectMover({
     run: () => {
       activeRun ??= sweep().finally(() => {
         activeRun = null;
+
+        for (const moveId of sourceFailures.keys()) {
+          if (moves.get(moveId)?.status !== "running") sourceFailures.delete(moveId);
+        }
       });
 
       return activeRun;

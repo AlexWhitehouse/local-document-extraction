@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -721,6 +721,34 @@ test("a missing original fails on its own; cancelling stops the move; a location
   await h.useBucket(fakeBucket(), "fourth/");
   expect((await h.runMove()).move).toMatchObject({ status: "stopped", moved: 0 });
   expect(objectAt(await h.summary(), "move").message).toContain("storage location changed");
+});
+
+test("a cancelled move's read-failure entry is discarded even after its report is replaced", async () => {
+  const h = await harness();
+  await h.submit();
+  await h.useBucket(fakeBucket());
+  expect((await start(h)).status).toBe(202);
+  const moveId = h.moves.latest(WORKSPACE_ID)!.id;
+  const mover = h.mover();
+
+  h.installationS3.state.down = true;
+  await mover.run();
+  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ id: moveId, status: "running", moved: 0, pass: 2 });
+
+  expect((await h.storage("/move", { method: "DELETE" })).status).toBe(200);
+  expect((await start(h)).status).toBe(202);
+  expect(h.moves.get(moveId)).toBeNull();
+  h.installationS3.state.down = false;
+
+  // An absent move can only be looked up by the sweep if its read-failure entry is still cached.
+  const lookup = spyOn(h.moves, "get");
+  await mover.run();
+  expect(lookup).toHaveBeenCalledWith(moveId);
+  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "completed", moved: 1 });
+
+  lookup.mockClear();
+  await mover.run();
+  expect(lookup).not.toHaveBeenCalledWith(moveId);
 });
 
 test("Workspace deletion mid-move stops it and releases every copy", async () => {
