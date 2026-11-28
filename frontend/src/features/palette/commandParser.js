@@ -7,6 +7,7 @@ import {
   operatorsFor,
   SEARCH_LIMITS,
 } from "../../../../shared/documentSearch.ts";
+import { utcToday } from "./utcToday.js";
 
 /**
  * Local command parser for the command palette. Pure and synchronous: it runs on every keystroke.
@@ -565,11 +566,6 @@ function truncate(text, length) {
 // Calendar helpers. Dates are UTC calendar days (`YYYY-MM-DD`), as the server compares upload dates
 // by UTC day. Callers pass `today` as the UTC date.
 // ---------------------------------------------------------------------------
-
-/** Today's UTC calendar day. */
-function utcToday() {
-  return new Date().toISOString().slice(0, 10);
-}
 
 /** @param {string} iso */
 function utcDate(iso) {

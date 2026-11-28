@@ -112,11 +112,6 @@ export function usePaletteShortcut({ enabled, onToggle }) {
   }, [enabled]);
 }
 
-// Today as a UTC day (YYYY-MM-DD). Upload dates are compared as UTC days, like the Documents filters.
-export function utcToday(now = new Date()) {
-  return now.toISOString().slice(0, 10);
-}
-
 // Changes whenever a document is added, removed or changes status, so open results can refresh.
 export function documentsSignature(documentController) {
   const counts = documentController?.statusCounts || {};
