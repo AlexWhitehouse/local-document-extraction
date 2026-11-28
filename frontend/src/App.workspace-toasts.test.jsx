@@ -327,7 +327,7 @@ describe("Workspace action toast feedback", () => {
     expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
   });
 
-  it("keeps a generated key when navigating within the same Workspace", async () => {
+  it("clears a generated key once you leave the Workspace page", async () => {
     const user = userEvent.setup();
     const generatedKey = "generated-key";
     routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
@@ -340,7 +340,7 @@ describe("Workspace action toast feedback", () => {
     expect(screen.queryByDisplayValue(generatedKey)).toBeNull();
     await user.click(navLink(/Workspaces/));
 
-    expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
+    expect(screen.queryByDisplayValue(generatedKey)).toBeNull();
   });
 
   it("keeps the key visible with a failed-copy toast when clipboard access is unavailable", async () => {

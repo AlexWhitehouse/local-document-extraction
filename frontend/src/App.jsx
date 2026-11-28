@@ -593,12 +593,14 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     navigateDocument,
   ]);
 
-  const { dismissCreatedInvitation } = workspaceController.actions;
+  // A one-time key and invitation link are shown only on the Workspace page that produced them.
+  const { dismissApiKey, dismissCreatedInvitation } = workspaceController.actions;
   useEffect(() => {
     if (activePage === "workspace") return;
 
+    dismissApiKey();
     dismissCreatedInvitation();
-  }, [activePage, dismissCreatedInvitation]);
+  }, [activePage, dismissApiKey, dismissCreatedInvitation]);
 
   async function handleImpersonationStarted() {
     workspaceController.actions.clearSessionWorkspaceData();
