@@ -24,3 +24,13 @@ export function bearerApiKey(request: Request): string | null {
 
   return value.slice(7).trim() || null;
 }
+
+export function errorResponse(status: number, code: string, message: string, headers?: HeadersInit): Response {
+  return Response.json({ error: { code, message } }, { status, headers });
+}
+
+export function httpErrorResponse(error: HttpError): Response {
+  return errorResponse(error.status, error.code, error.message);
+}
+
+export const routeNotFound = () => errorResponse(404, "not_found", "Route not found");

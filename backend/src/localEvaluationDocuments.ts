@@ -19,7 +19,7 @@ import { parseExpectedAnswerSet, referenceFields, type ExpectedAnswerSet } from 
 import { HttpError } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { boundLocalApiBody } from "./localApiBodyLimit";
-import { attachmentDisposition, countLocalSourceFilePages, releaseWhenDone } from "./localApplication";
+import { attachmentDisposition, countLocalSourceFilePages, releaseWhenDone } from "./localSourceFileHttp";
 import type { LocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import type { EvaluationDocumentSourceAccess } from "./localEvaluations";

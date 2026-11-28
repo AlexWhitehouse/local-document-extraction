@@ -5,7 +5,7 @@ import { HttpError } from "../lib/http";
 import { newId, nowIso } from "../lib/ids";
 import { normalizeTemplateTagName } from "../../../shared/templateTags";
 import { createWorkspaceTemplate, updateWorkspaceTemplate } from "../workspaceTemplateOperations";
-import { registerMcpTool, toolResult, type McpToolContext } from "./server";
+import { registerMcpTool, toolResult, type McpToolContext } from "./tools";
 import type { McpScope } from "./scopes";
 import type { LocalWorkspaceProductStoreHandle } from "../localWorkspaceProductStoreRegistry";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "../workspaceModelConfiguration";

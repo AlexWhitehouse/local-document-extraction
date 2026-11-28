@@ -14,10 +14,10 @@ import {
   type SearchCatalog,
 } from "../../shared/documentSearch";
 import { formatUsd, type ProcessingCosts } from "../../shared/processingCosts";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError } from "./lib/http";
 import { nowIso } from "./lib/ids";
 import { parseJsonBody } from "./lib/validation";
-import { errorResponse, withAuthorizedProductStore, type ProductServices } from "./localApplication";
+import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import type { CostSearchMatch, JobSearchCursor } from "./jobSearchQuery";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";

@@ -3,7 +3,8 @@ import { z } from "zod";
 import { HttpError } from "../lib/http";
 import { nowIso } from "../lib/ids";
 import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
-import { handleLocalJobRead, type ProductServices } from "../localApplication";
+import { handleLocalJobRead } from "../localProductHttp";
+import type { ProductServices } from "../localProductHttpAccess";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { handleWorkspaceModelConfiguration } from "../workspaceModelConfigurationHttp";
 import { validateDocumentProcessingSettings } from "../workspaceDocumentProcessing";
@@ -13,7 +14,7 @@ import type { LocalSession } from "../localAuth";
 import { boundLocalApiBody } from "../localApiBodyLimit";
 import { assertMcpBrowserSession, mcpClient } from "./management";
 import { mcpInputHash, type McpOperation } from "./operations";
-import { registerMcpTool, toolResult, type McpToolContext } from "./server";
+import { registerMcpTool, toolResult, type McpToolContext } from "./tools";
 import type { McpScope } from "./scopes";
 
 const id = z.string().min(1).max(200);

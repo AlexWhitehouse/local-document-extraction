@@ -19,7 +19,8 @@ import { assistTemplate, ASSISTANCE_LIMITS, suggestTemplateRequests } from "./co
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
-import { countLocalSourceFilePages, withAuthorizedProductStore, type ProductServices } from "./localApplication";
+import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
+import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";

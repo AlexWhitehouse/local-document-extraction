@@ -3,7 +3,7 @@ import { SEARCH_LIMITS, isIsoDate } from "../../shared/documentSearch";
 import { interpretCommand, type InterpretationSegment } from "./consumer/searchInterpretation";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
-import { withAuthorizedProductStore, type ProductServices } from "./localApplication";
+import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import {
   assistantModelEnvironment,
   assistantModelOf,
