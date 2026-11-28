@@ -1,5 +1,5 @@
 import { isString } from "../../../../shared/json.ts";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { documentScopeKey } from "./documentReconciliation";
 import { usePacketController } from "./usePacketController.js";
 import { isSingleDocumentPacket, listedEntryIds, singlePacketDocument } from "./packetListing.js";
@@ -21,12 +21,7 @@ const FALLBACK_POLL_ACTIVE_DELAY_MS = 8000;
 
 const FALLBACK_POLL_MAX_FAILURE_DELAY_MS = 30000;
 
-const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_DELAY_MS = 150;
-
-const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_MIN_INTERVAL_MS = 3000;
-
 export function useDocumentController({
-  apiBase = "/v1",
   initialWorkspace,
   templates,
   workspaceTags = [],
@@ -39,14 +34,10 @@ export function useDocumentController({
   showDocumentUploadToast,
   hasApiAccess,
   hasWorkspaceApiAccess,
-  isWorkspaceDeletionInProgress = false,
   sessionId,
   workspaceId,
   onActivePageChange,
-  onWorkspaceCapacityRefresh,
-  onWorkspaceAccessRevalidation,
-  onModelConfigurationInvalidation,
-  onEvaluationDocumentChanged,
+  liveUpdates,
   modelReady = true,
   maxSourceFileBytes,
   routeDocumentId = "",
@@ -67,10 +58,6 @@ export function useDocumentController({
   actionScopeRef.current = actionScope;
   const documentRequestsRef = useRef(documentRequests);
   documentRequestsRef.current = documentRequests;
-  const [liveUpdatesUnavailable, setLiveUpdatesUnavailable] = useState(false);
-  // Stays set from a dropped connection until a socket opens again, so a reconnect
-  // loop reads as one outage rather than a flicker.
-  const [liveUpdatesDisconnected, setLiveUpdatesDisconnected] = useState(false);
   const [isDownloadingOriginal, setIsDownloadingOriginal] = useState(false);
   // The packet tab showing a child document; empty shows the packet overview.
   const [packetChildId, setPacketChildId] = useState("");
@@ -82,93 +69,12 @@ export function useDocumentController({
   // Ticked packet rows; bulk actions apply to a packet and all of its documents.
   const [selectedPacketIds, setSelectedPacketIds] = useState([]);
   const [isSelectingAll, setIsSelectingAll] = useState(false);
-  const liveUpdateSocketRef = useRef(null);
-  const liveUpdateReconnectTimerRef = useRef(null);
-  const liveUpdateAccessRevalidationPendingRef = useRef(false);
-  const workspaceDeletionInProgressRef = useRef(isWorkspaceDeletionInProgress);
-  const workspaceCapacityRefreshTimerRef = useRef(null);
-  const lastWorkspaceCapacityRefreshAtRef = useRef(0);
-  const onWorkspaceCapacityRefreshRef = useRef(onWorkspaceCapacityRefresh);
-  const onWorkspaceAccessRevalidationRef = useRef(onWorkspaceAccessRevalidation);
-  const onModelConfigurationInvalidationRef = useRef(onModelConfigurationInvalidation);
-  const onEvaluationDocumentChangedRef = useRef(onEvaluationDocumentChanged);
   const normalizedWorkspaceId = String(workspaceId || "").trim();
-  const canOpenLiveUpdates = hasApiAccess && Boolean(normalizedWorkspaceId) && typeof WebSocket !== "undefined";
-  const shouldUseLiveUpdates = canOpenLiveUpdates && !liveUpdatesUnavailable;
-
-  useEffect(() => {
-    onWorkspaceCapacityRefreshRef.current = onWorkspaceCapacityRefresh;
-    onWorkspaceAccessRevalidationRef.current = onWorkspaceAccessRevalidation;
-    onModelConfigurationInvalidationRef.current = onModelConfigurationInvalidation;
-    onEvaluationDocumentChangedRef.current = onEvaluationDocumentChanged;
-    workspaceDeletionInProgressRef.current = isWorkspaceDeletionInProgress;
-  }, [
-    onWorkspaceCapacityRefresh,
-    onWorkspaceAccessRevalidation,
-    onModelConfigurationInvalidation,
-    onEvaluationDocumentChanged,
-    isWorkspaceDeletionInProgress,
-  ]);
-
-  const clearLiveUpdateReconnectTimer = useCallback(() => {
-    if (!liveUpdateReconnectTimerRef.current) {
-      return;
-    }
-
-    window.clearTimeout(liveUpdateReconnectTimerRef.current);
-    liveUpdateReconnectTimerRef.current = null;
-  }, []);
-
-  const clearWorkspaceCapacityRefreshTimer = useCallback(() => {
-    if (!workspaceCapacityRefreshTimerRef.current) {
-      return;
-    }
-
-    window.clearTimeout(workspaceCapacityRefreshTimerRef.current);
-    workspaceCapacityRefreshTimerRef.current = null;
-  }, []);
-
-  const scheduleWorkspaceCapacityRefresh = useCallback(() => {
-    const refreshWorkspaceCapacity = onWorkspaceCapacityRefreshRef.current;
-
-    if (!refreshWorkspaceCapacity) {
-      return;
-    }
-
-    if (workspaceCapacityRefreshTimerRef.current) {
-      return;
-    }
-
-    const now = Date.now();
-    const lastRefreshAt = lastWorkspaceCapacityRefreshAtRef.current;
-
-    const refreshDelay = lastRefreshAt
-      ? Math.max(WORKSPACE_CONTEXT_INVALIDATION_REFRESH_MIN_INTERVAL_MS - (now - lastRefreshAt), 0)
-      : WORKSPACE_CONTEXT_INVALIDATION_REFRESH_DELAY_MS;
-
-    workspaceCapacityRefreshTimerRef.current = window.setTimeout(() => {
-      workspaceCapacityRefreshTimerRef.current = null;
-      lastWorkspaceCapacityRefreshAtRef.current = Date.now();
-      Promise.resolve(refreshWorkspaceCapacity()).catch(() => {});
-    }, refreshDelay);
-  }, []);
-
-  const revalidateWorkspaceAccessNow = useCallback(() => {
-    const revalidateWorkspaceAccess = onWorkspaceAccessRevalidationRef.current;
-
-    if (!revalidateWorkspaceAccess) {
-      return;
-    }
-
-    clearWorkspaceCapacityRefreshTimer();
-    lastWorkspaceCapacityRefreshAtRef.current = Date.now();
-    liveUpdateAccessRevalidationPendingRef.current = true;
-    Promise.resolve(revalidateWorkspaceAccess())
-      .then(() => {
-        liveUpdateAccessRevalidationPendingRef.current = false;
-      })
-      .catch(() => {});
-  }, [clearWorkspaceCapacityRefreshTimer]);
+  const subscribeToDocuments = liveUpdates?.subscribeToDocuments;
+  const scheduleCapacityRefresh = liveUpdates?.scheduleCapacityRefresh;
+  const revalidateAccess = liveUpdates?.revalidateAccess;
+  const shouldUseLiveUpdates = liveUpdates?.shouldUseLiveUpdates ?? false;
+  const scopeKey = documentScopeKey(sessionId, normalizedWorkspaceId, hasApiAccess);
 
   const { reconciliation, snapshot } = useDocumentReconciliation({
     sessionId,
@@ -178,10 +84,19 @@ export function useDocumentController({
     initialWorkspace,
     routeDocumentId,
     callbacks: {
-      onCapacityChange: scheduleWorkspaceCapacityRefresh,
-      onAccessDenied: revalidateWorkspaceAccessNow,
+      onCapacityChange: scheduleCapacityRefresh,
+      onAccessDenied: revalidateAccess,
     },
   });
+
+  useLayoutEffect(() => {
+    if (!scopeKey || !subscribeToDocuments) return;
+
+    return subscribeToDocuments({
+      receive: (jobs) => reconciliation.receiveLiveUpdates(jobs, scopeKey),
+      refresh: reconciliation.refresh,
+    });
+  }, [reconciliation, scopeKey, subscribeToDocuments]);
 
   const {
     documents,
@@ -200,7 +115,7 @@ export function useDocumentController({
     sessionId,
     workspaceId: normalizedWorkspaceId,
     enabled: hasApiAccess,
-    onAccessDenied: revalidateWorkspaceAccessNow,
+    onAccessDenied: revalidateAccess,
     onJobsChanged: () => reconciliation.refresh(),
     showActionToast,
     listing: documentRequests.listDocumentEntries
@@ -227,10 +142,8 @@ export function useDocumentController({
       setPendingPacketTab(null);
       setPacketChildError(null);
       actionScopeRef.current = null;
-      clearWorkspaceCapacityRefreshTimer();
-      lastWorkspaceCapacityRefreshAtRef.current = 0;
     },
-    [reconciliation, clearWorkspaceCapacityRefreshTimer],
+    [reconciliation],
   );
 
   useEffect(() => {
@@ -261,7 +174,6 @@ export function useDocumentController({
     selectedDocument?.current_attempt,
     loadingDocumentDetailsId,
   ]);
-  useEffect(() => () => clearWorkspaceCapacityRefreshTimer(), [clearWorkspaceCapacityRefreshTimer]);
   useEffect(() => {
     if (hasApiAccess && routeDocumentId) void reconciliation.loadDetails(routeDocumentId, { showLoading: true });
   }, [reconciliation, hasApiAccess, normalizedWorkspaceId, sessionId, routeDocumentId]);
@@ -424,7 +336,7 @@ export function useDocumentController({
       const result = await documentRequests.resolveTemplate(documentId, templateId);
 
       if (scope !== actionScopeRef.current) return;
-      reconciliation.receiveLiveUpdates([result], documentScopeKey(sessionId, normalizedWorkspaceId, hasApiAccess));
+      reconciliation.receiveLiveUpdates([result], scopeKey);
       showActionToast("document.useTemplate", "success", { targetName, templateName });
       await reconciliation.loadDetails(documentId);
       void reconciliation.refresh();
@@ -432,7 +344,7 @@ export function useDocumentController({
       if (scope !== actionScopeRef.current) return;
       showActionToast("document.useTemplate", "failure", { error, targetName });
 
-      if (error.status === 403) revalidateWorkspaceAccessNow();
+      if (error.status === 403) revalidateAccess?.();
 
       if (error.status === 409) await reconciliation.loadDetails(documentId);
     } finally {
@@ -842,119 +754,6 @@ export function useDocumentController({
   }
 
   useEffect(() => {
-    if (!canOpenLiveUpdates || liveUpdatesUnavailable) {
-      if (!canOpenLiveUpdates) {
-        clearLiveUpdateReconnectTimer();
-        clearWorkspaceCapacityRefreshTimer();
-        lastWorkspaceCapacityRefreshAtRef.current = 0;
-      }
-
-      liveUpdateSocketRef.current?.close();
-      liveUpdateSocketRef.current = null;
-
-      if (!canOpenLiveUpdates) {
-        setLiveUpdatesUnavailable(false);
-        setLiveUpdatesDisconnected(false);
-      }
-
-      return;
-    }
-
-    clearLiveUpdateReconnectTimer();
-    const socket = new WebSocket(createWorkspaceLiveUpdateUrl(apiBase, normalizedWorkspaceId));
-    liveUpdateSocketRef.current = socket;
-    setLiveUpdatesUnavailable(false);
-    socket.onopen = () => {
-      if (liveUpdateSocketRef.current === socket) {
-        setLiveUpdatesUnavailable(false);
-        setLiveUpdatesDisconnected(false);
-        void onModelConfigurationInvalidationRef.current?.();
-      }
-    };
-
-    const scheduleReconnect = () => {
-      if (liveUpdateSocketRef.current === socket) {
-        liveUpdateSocketRef.current = null;
-        setLiveUpdatesUnavailable(true);
-        setLiveUpdatesDisconnected(true);
-        clearLiveUpdateReconnectTimer();
-        liveUpdateReconnectTimerRef.current = window.setTimeout(() => {
-          liveUpdateReconnectTimerRef.current = null;
-          setLiveUpdatesUnavailable(false);
-          void reconciliation.refresh();
-        }, 1000);
-      }
-    };
-
-    socket.onclose = scheduleReconnect;
-    socket.onerror = scheduleReconnect;
-    socket.onmessage = (event) => {
-      if (liveUpdateSocketRef.current !== socket) {
-        return;
-      }
-
-      const { jobs, invalidationReasons, evaluationDocuments } = parseWorkspaceLiveUpdateMessage(event?.data);
-
-      // Library changes are freshness hints for an open Evaluation; they never carry content.
-      for (const change of evaluationDocuments) onEvaluationDocumentChangedRef.current?.(change);
-
-      if (invalidationReasons.includes("model_configuration_changed")) {
-        void onModelConfigurationInvalidationRef.current?.();
-      }
-
-      const contextInvalidationReasons = invalidationReasons.filter(
-        (reason) => reason !== "model_configuration_changed",
-      );
-
-      if (contextInvalidationReasons.length) {
-        if (contextInvalidationReasons.includes("workspace_access")) {
-          if (!workspaceDeletionInProgressRef.current) {
-            revalidateWorkspaceAccessNow();
-          }
-
-          return;
-        }
-
-        if (liveUpdateAccessRevalidationPendingRef.current) {
-          return;
-        }
-
-        scheduleWorkspaceCapacityRefresh();
-      }
-
-      if (liveUpdateAccessRevalidationPendingRef.current) {
-        return;
-      }
-
-      reconciliation.receiveLiveUpdates(jobs, documentScopeKey(sessionId, normalizedWorkspaceId, hasApiAccess));
-    };
-
-    return () => {
-      if (liveUpdateSocketRef.current === socket) {
-        liveUpdateSocketRef.current = null;
-        clearLiveUpdateReconnectTimer();
-        clearWorkspaceCapacityRefreshTimer();
-        lastWorkspaceCapacityRefreshAtRef.current = 0;
-        liveUpdateAccessRevalidationPendingRef.current = false;
-      }
-
-      socket.close();
-    };
-  }, [
-    apiBase,
-    canOpenLiveUpdates,
-    hasApiAccess,
-    clearLiveUpdateReconnectTimer,
-    clearWorkspaceCapacityRefreshTimer,
-    liveUpdatesUnavailable,
-    normalizedWorkspaceId,
-    revalidateWorkspaceAccessNow,
-    scheduleWorkspaceCapacityRefresh,
-    reconciliation,
-    sessionId,
-  ]);
-
-  useEffect(() => {
     if (!hasApiAccess || !selectedDocumentId.trim() || shouldUseLiveUpdates) {
       return;
     }
@@ -1138,8 +937,6 @@ export function useDocumentController({
       loadingDocumentDetailsId,
       loadOriginal,
     },
-    // True while the live-update socket is down and reconnecting (the polling fallback).
-    liveUpdatesPaused: canOpenLiveUpdates && liveUpdatesDisconnected,
     statusCounts: snapshot.statusCounts,
     // Models the workspace's documents used, suggested when setting up an evaluation.
     availableModels: snapshot.availableModels,
@@ -1167,55 +964,6 @@ function documentTemplateName(document, templates) {
   ]
     .filter(Boolean)
     .join(" · ");
-}
-
-function createWorkspaceLiveUpdateUrl(apiBase, workspaceId) {
-  const basePath = apiBase.replace(/\/+$/, "");
-
-  const url = new URL(`${basePath}/workspaces/${encodeURIComponent(workspaceId)}/live`, window.location.origin);
-
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-
-  return url.toString();
-}
-
-function parseWorkspaceLiveUpdateMessage(message) {
-  const jobs = [];
-  const invalidationReasons = [];
-  const evaluationDocuments = [];
-  let envelope = null;
-
-  try {
-    envelope = JSON.parse(message);
-  } catch {
-    // Malformed messages carry nothing to apply.
-  }
-
-  if (Number(envelope?.version) !== 1 || !Array.isArray(envelope.events)) {
-    return { jobs, invalidationReasons, evaluationDocuments };
-  }
-
-  for (const event of envelope.events) {
-    if (event?.type === "extraction_job_lifecycle" && event.job?.job_id) {
-      jobs.push(event.job);
-    } else if (
-      event?.type === "workspace_context_invalidated" &&
-      isString(event.reason) &&
-      event.reason.trim() &&
-      isString(event.occurred_at) &&
-      event.occurred_at.trim()
-    ) {
-      invalidationReasons.push(event.reason.trim());
-    } else if (event?.type === "evaluation_document_changed" && isString(event.document_id) && event.document_id) {
-      evaluationDocuments.push({
-        document_id: event.document_id,
-        revision: event.revision ?? null,
-        deleted: event.deleted === true,
-      });
-    }
-  }
-
-  return { jobs, invalidationReasons, evaluationDocuments };
 }
 
 function fileDedupKey(file) {

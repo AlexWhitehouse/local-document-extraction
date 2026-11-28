@@ -44,6 +44,7 @@ import {
   WorkspaceUserActionModal,
 } from "./features/workspaces/WorkspacePages.jsx";
 import { useWorkspaceController } from "./features/workspaces/useWorkspaceController.js";
+import { useWorkspaceLiveUpdates } from "./features/workspaces/useWorkspaceLiveUpdates.js";
 import { useWorkspaceDocumentProcessingSettings } from "./features/workspaces/useWorkspaceDocumentProcessingSettings.js";
 import { useWorkspaceModelConfiguration } from "./features/workspaces/useWorkspaceModelConfiguration.js";
 import { useWorkspaceSourceRetention } from "./features/workspaces/useWorkspaceSourceRetention.js";
@@ -146,8 +147,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
   const [isTourActive, setIsTourActive] = useState(false);
   const [isStoppingImpersonation, setIsStoppingImpersonation] = useState(false);
   const activePage = route.page;
-  // Live Workspace events reach the Evaluation controller, which is created after the socket owner.
-  const evaluationRef = useRef(null);
 
   const sessionUserId = String(session?.user?.id || "").trim();
   const hasSession = Boolean(session?.user?.id);
@@ -221,7 +220,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     onClearWorkspaceScopedData: (options) => {
       evaluation.clear();
       templateController.actions.clearWorkspaceScopedTemplates();
-      documentController.actions.clearWorkspaceScopedDocuments(options);
+      clearWorkspaceScopedDocuments(options);
     },
   });
 
@@ -308,9 +307,28 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     [navigate, workspaceId],
   );
 
+  const evaluation = useEvaluations({
+    workspaceId,
+    sessionId,
+    enabled: hasApiAccess && !isWorkspaceInvitationSelected,
+    active: activePage === "evaluations",
+    onForbidden: recoverForbiddenWorkspaceAccess,
+  });
+
+  const workspaceLiveUpdates = useWorkspaceLiveUpdates({
+    apiBase: API_BASE,
+    workspaceId,
+    sessionId,
+    hasApiAccess,
+    isWorkspaceDeletionInProgress: workspaceContext.isDeletingWorkspace,
+    onWorkspaceCapacityRefresh: refreshSelectedWorkspaceContext,
+    onWorkspaceAccessRevalidation: recoverForbiddenWorkspaceAccess,
+    onModelConfigurationInvalidation: workspaceModel.invalidate,
+    onEvaluationDocumentChanged: evaluation.documentChanged,
+  });
+
   const documentController = useDocumentController({
     maxSourceFileBytes,
-    apiBase: API_BASE,
     templates,
     workspaceTags: templateController.templatePage.tagPicker.tags,
     onTagsRefresh: templateController.templatePage.tagPicker.onReload,
@@ -322,30 +340,22 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     showDocumentUploadToast,
     hasApiAccess,
     hasWorkspaceApiAccess,
-    isWorkspaceDeletionInProgress: workspaceContext.isDeletingWorkspace,
     workspaceId,
     sessionId,
     onActivePageChange: setActivePage,
-    onWorkspaceCapacityRefresh: refreshSelectedWorkspaceContext,
+    liveUpdates: workspaceLiveUpdates,
     modelReady: workspaceModel.ready,
-    onModelConfigurationInvalidation: workspaceModel.invalidate,
-    onWorkspaceAccessRevalidation: recoverForbiddenWorkspaceAccess,
-    onEvaluationDocumentChanged: (change) => evaluationRef.current?.documentChanged(change),
     routeDocumentId: activePage === "documents" ? route.documentId : "",
     routePacketId: activePage === "documents" ? route.packetId : "",
     onDocumentNavigation: navigateDocument,
   });
 
-  const evaluation = useEvaluations({
-    workspaceId,
-    sessionId,
-    enabled: hasApiAccess && !isWorkspaceInvitationSelected,
-    active: activePage === "evaluations",
-    onForbidden: recoverForbiddenWorkspaceAccess,
-  });
-
-  evaluationRef.current = evaluation;
   const documentToolbar = documentController.toolbar;
+
+  function clearWorkspaceScopedDocuments(options) {
+    workspaceLiveUpdates.resetCapacityRefresh();
+    documentController.actions.clearWorkspaceScopedDocuments(options);
+  }
 
   // The command palette (⌘K / Ctrl+K and the sidebar Search button). Its catalogue of Templates
   // and fields loads when it opens, and again on each open. A closing palette stays mounted while
@@ -634,7 +644,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     sessionUserName,
     sessionUserEmail,
     onClearWorkspaceScopedTemplates: templateController.actions.clearWorkspaceScopedTemplates,
-    onClearWorkspaceScopedDocuments: documentController.actions.clearWorkspaceScopedDocuments,
+    onClearWorkspaceScopedDocuments: clearWorkspaceScopedDocuments,
     // The next account signs in at /, not at a Workspace route that belonged to the last one,
     // unless it signs out to open an invite link with the right address.
     onClearSessionWorkspaceData: () => {
@@ -926,7 +936,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         }}
         isUploadDisabled={!hasWorkspaceApiAccess}
         isModelSetupRequired={hasWorkspaceApiAccess && !workspaceModel.ready}
-        liveUpdatesPaused={documentController.liveUpdatesPaused}
+        liveUpdatesPaused={workspaceLiveUpdates.liveUpdatesPaused}
         showAdminNavigation={isApplicationAdmin}
         impersonationSlot={
           isImpersonating ? (
