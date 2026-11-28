@@ -72,6 +72,7 @@ type SerializedAnalyticsEvent = {
 
 export type LocalProductAnalytics = {
   flush(): Promise<void>;
+  /** Never throws. Callers record after durable writes, and analytics must not change their outcome. */
   record(event: LocalWorkspaceProductAnalyticsEvent): void;
 };
 
@@ -136,9 +137,18 @@ export function createLocalProductAnalytics({
       } while (pending.length || writing);
     },
     record: (event) => {
-      const occurredAt = now();
-      const path = join(stateDirectory, "analytics", `${occurredAt.toISOString().slice(0, 10)}.jsonl`);
-      const line = `${JSON.stringify(serializeEvent(event, occurredAt))}\n`;
+      let path: string, line: string;
+
+      try {
+        const occurredAt = now();
+        path = join(stateDirectory, "analytics", `${occurredAt.toISOString().slice(0, 10)}.jsonl`);
+        line = `${JSON.stringify(serializeEvent(event, occurredAt))}\n`;
+      } catch (error) {
+        logger.warn("Local product analytics emission failed", error);
+
+        return;
+      }
+
       const bytes = Buffer.byteLength(line);
 
       if (bytes > 64 * 1024 || pendingBytes + bytes > 1024 * 1024) {

@@ -21,7 +21,7 @@ import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { buildJobExportInWorker } from "./localJobExportWorker";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
-import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
+import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
   authorizeLocalProductRequest,
   withAuthorizedProductStore,
@@ -159,7 +159,7 @@ export function handleTemplateRequest({
         const updated = updateWorkspaceTemplate(store, templateId, patch);
 
         if (!updated) throw templateNotFound();
-        recordLocalProductAnalytics(productAnalytics, {
+        productAnalytics?.record({
           type: "template_updated",
           workspaceId: workspace.id,
           templateId: updated.template_id,
@@ -187,7 +187,7 @@ export function handleTemplateRequest({
 
         const created = createWorkspaceTemplate(store, payload);
 
-        recordLocalProductAnalytics(productAnalytics, {
+        productAnalytics?.record({
           type: "template_created",
           workspaceId: workspace.id,
           templateId: created.template_id,
@@ -508,7 +508,7 @@ export function handleLocalDocumentSubmission({
           }
 
           if (template)
-            recordLocalProductAnalytics(productAnalytics, {
+            productAnalytics?.record({
               type: "document_submitted",
               workspaceId,
               templateId: template.template_id,
@@ -546,7 +546,7 @@ export function handleLocalDocumentSubmission({
                 if (failedJob) liveUpdateHub?.broadcastJob(workspaceId, failedJob);
 
                 if (template)
-                  recordLocalProductAnalytics(productAnalytics, {
+                  productAnalytics?.record({
                     type: "extraction_failed",
                     workspaceId,
                     templateId: template.template_id,
@@ -1141,17 +1141,6 @@ async function deleteLocalSourceFileQuietly(
   } catch {
     // Document deletion retains durable cleanup intent until a later sweep.
     return false;
-  }
-}
-
-function recordLocalProductAnalytics(
-  productAnalytics: LocalProductAnalytics | undefined,
-  event: LocalWorkspaceProductAnalyticsEvent,
-): void {
-  try {
-    productAnalytics?.record(event);
-  } catch (error) {
-    console.warn("Local product analytics emission failed", error);
   }
 }
 

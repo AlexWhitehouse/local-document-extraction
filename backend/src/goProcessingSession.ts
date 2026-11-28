@@ -518,9 +518,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           try { options.completed?.(workspaceId); }
           catch { /* Diagnostics cannot change processing outcomes. */ }
 
-          try {
-            options.productAnalytics?.record({ type: "extraction_completed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "completed", attempt, sourceMimeType: claimed.source_mime_type, sourceByteSize, modelName: model.modelName, fieldCount: claimed.fields.length });
-          } catch { /* Analytics never changes a durable outcome. */ }
+          options.productAnalytics?.record({ type: "extraction_completed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "completed", attempt, sourceMimeType: claimed.source_mime_type, sourceByteSize, modelName: model.modelName, fieldCount: claimed.fields.length });
 
           await cleanup();
         }
@@ -584,9 +582,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             const failed = store.failExtractionJob({ jobId: ownerId, attempt, failedAt: updatedAt, errorCode, errorMessage: message, ...model });
 
             if (failed) {
-              try {
-                options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: claimed.source_mime_type, errorCode, fieldCount: claimed.fields.length });
-              } catch { /* Analytics never changes a durable outcome. */ }
+              options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: claimed.source_mime_type, errorCode, fieldCount: claimed.fields.length });
             }
           }
         }
