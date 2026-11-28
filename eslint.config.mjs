@@ -81,6 +81,25 @@ export default tseslint.config(
     },
   },
   {
+    // Installation configuration owns operator settings. The exceptions launch child processes
+    // with their own environment contracts or read retired names to migrate them.
+    files: ["backend/src/**/*.ts", "shared/**/*.ts"],
+    ignores: [
+      "**/*.test.ts",
+      "backend/src/localConfiguration.ts",
+      "backend/src/retireGlobalModelConfiguration.ts",
+      "backend/src/goProcessor.ts",
+      "backend/src/lib/pdfProcessPool.ts",
+    ],
+    rules: {
+      "no-restricted-properties": [
+        "error",
+        { object: "process", property: "env", message: "Read settings through localConfiguration.ts." },
+        { object: "Bun", property: "env", message: "Read settings through localConfiguration.ts." },
+      ],
+    },
+  },
+  {
     // Product API errors share one envelope; protocol owners render their own.
     files: ["backend/src/**/*.ts"],
     ignores: [

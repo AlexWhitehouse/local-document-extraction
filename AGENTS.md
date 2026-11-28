@@ -39,6 +39,8 @@
 
 Follow the enforced anti-slop policy in `docs/agents/anti-slop.md`. `bun run lint` checks both existing ESLint rules and the vendored anti-slop rules.
 
+`bun run lint` also enforces architecture rules. Production modules must not form import cycles, cross runtime layers or export values that no other module imports. See `docs/dependency-graph.md` and ADR 0002. Environment reads, product API errors and spreadsheet generation each have one owner. See `docs/adr/0003-lint-enforced-ownership.md`.
+
 ### UI guidelines
 
 Frontend changes follow `docs/agents/ui-guidelines.md`, which covers the feedback policy, shared components, tokens, copy rules and terminology. Lint enforces some of it: no native dialogs, no `sonner` imports outside `lib/notify.js`, no raw `error.message` in JSX, and no colour or z-index literals outside `:root`.
