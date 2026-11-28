@@ -3,6 +3,7 @@ import { diagnoseTemplateDraft, evaluateSelection } from "../../../../../shared/
 import { ChangeGroup, SelectionCheck } from "../../templates/TemplateAssistant.jsx";
 import "../../templates/TemplateAssistant.css";
 import { suggestTemplateRequests } from "../../templates/templateAssistantSuggestions.js";
+import { buildTemplateAssistantPatch } from "../../templates/templatePatch.js";
 import { TemplateIcon } from "../../layout/Icons.jsx";
 import { Button } from "../../ui/Button.jsx";
 import { Callout } from "../../ui/Callout.jsx";
@@ -14,14 +15,7 @@ import { describeError } from "../../../lib/describeError";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep, FlowThinking, PickList } from "./flowParts.jsx";
 import { useFinish, useFlowBack } from "./useFlowBack.js";
-import {
-  editorDraft,
-  proposalError,
-  requestProposal,
-  requestSuggestions,
-  templateSavePayload,
-  toggleGroup,
-} from "./templateDrafts.js";
+import { editorDraft, proposalError, requestProposal, requestSuggestions, toggleGroup } from "./templateDrafts.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
@@ -94,7 +88,7 @@ export function EditTemplateFlow({ interpretation, context, onFinish, onBack, re
     if (!selection?.canApply || !template) return null;
 
     try {
-      return templateSavePayload(template, selection.result);
+      return buildTemplateAssistantPatch(template, selection.result);
     } catch {
       return null;
     }

@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileTypes.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   diagnoseTemplateDraft,
@@ -45,7 +46,7 @@ export function useTemplateAssistant({
   getRevision,
   onApply,
   showActionToast,
-  maxSourceFileBytes = 10 * 1024 * 1024,
+  maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
 }) {
   const [isOpen, setOpen] = useState(false);
   const [instructions, setInstructions] = useState("");

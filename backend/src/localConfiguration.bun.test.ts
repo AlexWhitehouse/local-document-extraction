@@ -9,6 +9,12 @@ const read = (environment: Record<string, string | undefined> = {}) =>
     totalMemoryBytes: 1024 ** 3,
   });
 
+test("the installation owns the model request timeout and validates the operator override", () => {
+  expect(read().modelGatewayRequestTimeoutMs).toBe(300_000);
+  expect(read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "120000" }).modelGatewayRequestTimeoutMs).toBe(120_000);
+  expect(() => read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "bad" })).toThrow("MODEL_GATEWAY_REQUEST_TIMEOUT_MS");
+});
+
 test("a clean local install has usable private defaults and a secret-free public configuration", () => {
   const config = read();
   expect(config.stateDirectory).toBe("/tmp/document-extraction-config-test/.local");

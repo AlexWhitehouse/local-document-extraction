@@ -36,7 +36,6 @@ function renderUploadController({ submitDocument, showDocumentUploadToast = vi.f
 
 function UploadHarness({ documentRequests, showDocumentUploadToast, onController }) {
   const controller = useDocumentController({
-    apiBase: "/v1",
     initialWorkspace: {},
     templates,
     selectedUploadTemplateId: "",
@@ -58,17 +57,8 @@ function UploadHarness({ documentRequests, showDocumentUploadToast, onController
   return null;
 }
 
-function installWebSocketStub() {
-  class WebSocketStub {
-    close = vi.fn();
-  }
-
-  globalThis.WebSocket = WebSocketStub;
-}
-
 describe("useDocumentController upload modal", () => {
   it("closes the modal once every file is queued and reports the batch", async () => {
-    installWebSocketStub();
     const submitDocument = vi.fn(async () => ({ job_id: "job_1", status: "queued" }));
     const { controller, showDocumentUploadToast } = renderUploadController({ submitDocument });
 
@@ -80,8 +70,6 @@ describe("useDocumentController upload modal", () => {
   });
 
   it("keeps the modal open on partial failure and marks which files failed", async () => {
-    installWebSocketStub();
-
     const submitDocument = vi
       .fn()
       .mockResolvedValueOnce({ job_id: "job_1", status: "queued" })
@@ -99,8 +87,6 @@ describe("useDocumentController upload modal", () => {
   });
 
   it("sends only the files that have not been queued when the user retries", async () => {
-    installWebSocketStub();
-
     const submitDocument = vi
       .fn()
       .mockResolvedValueOnce({ job_id: "job_1", status: "queued" })

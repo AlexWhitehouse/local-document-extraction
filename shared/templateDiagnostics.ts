@@ -1,14 +1,17 @@
 import { isString, isJsonObject, isJsonArray, parseJson, type JsonValue, type JsonObject } from "./json";
 import { OBJECT_SCHEMA_START, readObjectSchemaBlock, stripObjectMarkers } from "./templateMarkers";
-
-/** Authoritative, non-mutating schema diagnostics shared by saving and draft assistance. */
-export const TEMPLATE_DATA_TYPES = ["string", "number", "boolean", "date", "object", "array", "array<object>"] as const;
-
-export const COLUMN_DATA_TYPES = ["string", "number", "boolean", "date"] as const;
-
-export const MAX_TEMPLATE_FIELDS = 50;
-
-export const MAX_TEMPLATE_OBJECT_COLUMNS = 20;
+import {
+  COLUMN_DATA_TYPES,
+  MAX_TEMPLATE_FIELDS,
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  MAX_TEMPLATE_TABLE_FIELDS,
+  TEMPLATE_DATA_TYPES,
+  isTableType,
+  isTemplateColumnDataType,
+  isTemplateDataType,
+  normalizeTemplateName,
+  templateIdentity,
+} from "./templateVocabulary";
 
 export type DraftRecord = JsonObject;
 
@@ -32,19 +35,6 @@ export type TemplateDiagnostic = {
 };
 
 export const isRecord = (value: JsonValue | undefined): value is DraftRecord => isJsonObject(value);
-
-export const normalizeTemplateName = (value: JsonValue | undefined): string =>
-  isString(value)
-    ? value
-        .replace(/[^a-zA-Z0-9 ]+/g, "")
-        .trim()
-        .replace(/\s+/g, " ")
-    : "";
-
-export const templateIdentity = (value: JsonValue | undefined): string =>
-  normalizeTemplateName(value).toLowerCase().replace(/\s+/g, "_");
-
-export const isTableType = (value: JsonValue | undefined): boolean => value === "object" || value === "array<object>";
 
 type TemplateObjectMetadata = { description: string; schema: JsonValue | undefined; malformed: boolean };
 
@@ -157,7 +147,7 @@ export function diagnoseTemplateDraft(
       "template.fields_required",
       { scope: "template", property: "fields" },
       "Add at least one field",
-      "A Template must contain 1 to 50 fields.",
+      `A Template must contain 1 to ${MAX_TEMPLATE_FIELDS} fields.`,
       "Add one field and describe the value to extract.",
     );
 
@@ -165,7 +155,7 @@ export function diagnoseTemplateDraft(
     push(
       "template.too_many_fields",
       { scope: "template", property: "fields" },
-      "fields must contain 1 to 50 items",
+      `fields must contain 1 to ${MAX_TEMPLATE_FIELDS} items`,
       `This draft contains ${fields.length} top-level fields.`,
       `Remove ${fields.length - MAX_TEMPLATE_FIELDS} fields.`,
     );
@@ -233,7 +223,7 @@ export function diagnoseTemplateDraft(
       );
     }
 
-    if (!TEMPLATE_DATA_TYPES.some((type) => type === field.data_type)) {
+    if (!isTemplateDataType(field.data_type)) {
       push(
         "field.type_unsupported",
         at("data_type"),
@@ -297,7 +287,7 @@ export function diagnoseTemplateDraft(
       push(
         "table.too_many_columns",
         at("object_schema"),
-        `${label}: object fields may contain at most 20 table columns`,
+        `${label}: object fields may contain at most ${MAX_TEMPLATE_OBJECT_COLUMNS} table columns`,
         `This schema contains ${columns.length} columns.`,
         `Remove ${columns.length - MAX_TEMPLATE_OBJECT_COLUMNS} columns.`,
       );
@@ -366,13 +356,13 @@ export function diagnoseTemplateDraft(
         else keys.set(key, columnIndex);
       }
 
-      if (!COLUMN_DATA_TYPES.some((type) => type === column.data_type))
+      if (!isTemplateColumnDataType(column.data_type))
         push(
           "column.type_unsupported",
           cat("data_type"),
           `${where}: unsupported column type`,
           "Table columns must use scalar types; nested tables are unsupported.",
-          "Choose string, number, boolean or date.",
+          `Choose ${COLUMN_DATA_TYPES.slice(0, -1).join(", ")} or ${COLUMN_DATA_TYPES.at(-1)}.`,
         );
 
       if (!isString(column.description) || !column.description.trim())
@@ -386,7 +376,7 @@ export function diagnoseTemplateDraft(
     });
   });
   tables
-    .slice(1)
+    .slice(MAX_TEMPLATE_TABLE_FIELDS)
     .forEach((fieldIndex) =>
       push(
         "template.multiple_tables",

@@ -1,5 +1,5 @@
+import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
 import {
-  fieldIdentity,
   linkAlignments,
   normalizeReferenceDates,
   scoreField,

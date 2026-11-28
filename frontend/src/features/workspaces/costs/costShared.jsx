@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { STAGES } from "./costConstants.js";
+import { COST_STAGES } from "../../../../../shared/processingCosts.ts";
 import { costLabel, percent } from "./costFormat.js";
 import { PRESETS, todayUTC, validCustomRange } from "./costRange.js";
 import { PlusIcon } from "../../layout/Icons.jsx";
@@ -43,7 +43,7 @@ export function StageTipRows({ costs, title, meta }) {
       {title ? <div className="cp-tip-title">{title}</div> : null}
       {meta ? <div className="cp-tip-meta">{meta}</div> : null}
       <dl>
-        {STAGES.map((stage) => (
+        {COST_STAGES.map((stage) => (
           <div key={stage.id}>
             <dt>
               <i className={`cp-swatch cp-stage-${stage.id}`} />
@@ -66,7 +66,7 @@ export function StageLegend({ costs }) {
 
   return (
     <ul className="cp-legend" aria-label="Cost stages">
-      {STAGES.map((stage) => (
+      {COST_STAGES.map((stage) => (
         <li key={stage.id}>
           <i className={`cp-swatch cp-stage-${stage.id}`} aria-hidden="true" />
           <span>{stage.label}</span>
@@ -104,10 +104,10 @@ export function StageBar({ costs, max, height = 8, label }) {
     <span
       className="cp-stagebar"
       role="img"
-      aria-label={`${label || "Cost"}: ${STAGES.map((stage) => `${stage.label} ${costLabel(costs[stage.id], "unavailable")}`).join(", ")}`}
+      aria-label={`${label || "Cost"}: ${COST_STAGES.map((stage) => `${stage.label} ${costLabel(costs[stage.id], "unavailable")}`).join(", ")}`}
     >
       <span className="cp-stagebar-fill" style={{ width: `${share * 100}%`, height }}>
-        {STAGES.flatMap((stage) =>
+        {COST_STAGES.flatMap((stage) =>
           costs[stage.id].amount > 0
             ? [
                 <span

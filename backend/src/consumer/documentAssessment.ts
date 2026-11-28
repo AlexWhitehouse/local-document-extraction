@@ -4,7 +4,6 @@ import {
   buildModelResponseFormat,
   ExtractionCancelledError,
   getExtractionModelName,
-  readBooleanConfiguration,
   readRunResultContent,
   runViaModelGateway,
   withPreparedModelSource,
@@ -305,7 +304,7 @@ async function assessmentCall(
       ],
     };
 
-    if (readBooleanConfiguration(configuration.MODEL_SUPPORTS_STRUCTURED_OUTPUT))
+    if (configuration.supports_structured_output)
       request.response_format = buildModelResponseFormat(model, name, schema);
     const body = JSON.stringify(request);
     onPrepared(body.length + DOCUMENT_ASSESSMENT_LIMITS.outputBytes);

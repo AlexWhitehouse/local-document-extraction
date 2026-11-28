@@ -148,6 +148,7 @@ describe("Workspace action toast feedback", () => {
   });
 
   it("revalidates a second browser's explicit Workspace route after a live access invalidation", async () => {
+    const user = userEvent.setup();
     const sockets = [];
 
     class WebSocketStub {
@@ -181,6 +182,11 @@ describe("Workspace action toast feedback", () => {
     await waitFor(() => {
       expect(sockets).toHaveLength(1);
     });
+    await user.click(navLink(/Documents/));
+    await user.click(navLink(/Workspaces/));
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0].close).not.toHaveBeenCalled();
+
     await act(async () => {
       sockets[0].onmessage({
         data: JSON.stringify({

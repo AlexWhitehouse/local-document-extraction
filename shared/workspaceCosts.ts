@@ -1,7 +1,5 @@
 import type { ProcessingCosts } from "./processingCosts";
 
-export const COST_STAGES = ["split", "auto_template", "extraction"] as const;
-
 export const COST_MAX_DAYS = 366;
 
 export type CostRange = { start: string; end: string; unit: "hour" | "day" };

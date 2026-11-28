@@ -1,3 +1,4 @@
+import type { WorkspaceProductLocation } from "./localWorkspaceProductDatabaseFiles";
 import {
   createLocalWorkspaceProductStore,
   openLocalWorkspaceProductStore,
@@ -11,7 +12,7 @@ export type LocalWorkspaceProductStoreLease = {
   release(): void;
 };
 
-type StoreFactory<Store> = (input: { stateDirectory: string; workspaceId: string }) => Store;
+type StoreFactory<Store> = (input: WorkspaceProductLocation) => Store;
 
 export type LocalWorkspaceProductStoreRegistry = {
   acquire(input: { workspaceId: string; mode?: "create" | "existing" }): LocalWorkspaceProductStoreLease | null;
@@ -46,12 +47,14 @@ type StoreEntry = {
 export function createLocalWorkspaceProductStoreRegistry({
   stateDirectory,
   maxOpenStores = 64,
+  retainIdleStores = true,
   now = Date.now,
   createStore = createLocalWorkspaceProductStore,
   openStore = openLocalWorkspaceProductStore,
 }: {
   stateDirectory: string;
   maxOpenStores?: number;
+  retainIdleStores?: boolean;
   now?: () => number;
   createStore?: StoreFactory<LocalWorkspaceProductStore>;
   openStore?: StoreFactory<LocalWorkspaceProductStore | null>;
@@ -129,7 +132,7 @@ export function createLocalWorkspaceProductStoreRegistry({
           entry.activeLeases -= 1;
           entry.lastReleasedAt = now();
 
-          if (entry.invalidated && entry.activeLeases === 0) {
+          if (entry.activeLeases === 0 && (entry.invalidated || !retainIdleStores)) {
             closeEntry(workspaceId, entry);
           }
         },

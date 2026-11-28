@@ -1,5 +1,5 @@
 import React, { useId, useState } from "react";
-import { ModalDialog } from "../layout/ModalDialog";
+import { ModalSurface } from "../layout/ModalSurface.jsx";
 import { describeError } from "../../lib/describeError";
 
 // One confirmation surface for destructive and discard prompts. `action` keeps the
@@ -41,7 +41,7 @@ export function ConfirmDialog({
   };
 
   return (
-    <ModalDialog
+    <ModalSurface
       labelledBy={titleId}
       className="confirm-dialog"
       role="alertdialog"
@@ -81,6 +81,6 @@ export function ConfirmDialog({
           </button>
         </div>
       </form>
-    </ModalDialog>
+    </ModalSurface>
   );
 }

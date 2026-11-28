@@ -1,3 +1,4 @@
+import { SOURCE_FILE_MIME_TYPES } from "../../../shared/sourceFileTypes";
 import {
   isString,
   isNumber,
@@ -17,14 +18,20 @@ import {
   stripObjectMarkers,
 } from "../../../shared/templateMarkers";
 import { normalizeTemplateTags } from "../../../shared/templateTags";
+import {
+  MAX_TEMPLATE_FIELDS,
+  MAX_TEMPLATE_OBJECT_COLUMNS,
+  MAX_TEMPLATE_TABLE_FIELDS,
+  isTableType,
+  isTemplateColumnDataType,
+  isTemplateDataType,
+  normalizeTemplateName,
+  templateIdentity,
+  type TemplateColumnDataType,
+  type TemplateTableDataType,
+} from "../../../shared/templateVocabulary";
 import { HttpError } from "./http";
-import type { DataType, FieldDefinition } from "./types";
-
-const ALLOWED_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
-
-const OBJECT_SCHEMA_DATA_TYPES: ReadonlySet<DataType> = new Set(["string", "number", "boolean", "date"]);
-
-export const MAX_TEMPLATE_OBJECT_COLUMNS = 20;
+import type { FieldDefinition } from "./types";
 
 type ObjectColumnInput = {
   heading: string;
@@ -46,18 +53,6 @@ export function parseJsonBody(body: string): JsonValue {
 }
 
 type ValidatedTemplate = { name?: string; description?: string | null; fields?: FieldDefinition[]; tags?: string[] };
-
-function isDataType(value: JsonValue | undefined): value is DataType {
-  return (
-    value === "string" ||
-    value === "number" ||
-    value === "boolean" ||
-    value === "date" ||
-    value === "object" ||
-    value === "array" ||
-    value === "array<object>"
-  );
-}
 
 export function validateTemplatePayload(input: JsonValue | undefined, allowPartial = false) {
   const diagnostics = diagnoseTemplateDraft(input, { allowPartial });
@@ -111,8 +106,8 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
       throw new HttpError(400, "invalid_fields", "fields must be an array");
     }
 
-    if (input.fields.length === 0 || input.fields.length > 50) {
-      throw new HttpError(400, "invalid_fields", "fields must contain 1 to 50 items");
+    if (input.fields.length === 0 || input.fields.length > MAX_TEMPLATE_FIELDS) {
+      throw new HttpError(400, "invalid_fields", `fields must contain 1 to ${MAX_TEMPLATE_FIELDS} items`);
     }
 
     const ids = new Set<string>();
@@ -120,8 +115,8 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
     output.fields = input.fields.map((item, index) => {
       if (!isJsonObject(item)) throw new HttpError(400, "invalid_fields", `Field ${index + 1} must be an object`);
       const field = item;
-      const name = normalizeFieldName(field.name);
-      const id = toFieldId(name);
+      const name = normalizeTemplateName(field.name);
+      const id = templateIdentity(name);
       const description = isString(field.description) ? field.description.trim() : "";
       const dataType = field.data_type;
 
@@ -137,14 +132,13 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
         throw new HttpError(400, "invalid_fields", `Field ${index + 1} is missing description`);
       }
 
-      if (!isDataType(dataType)) {
+      if (!isTemplateDataType(dataType)) {
         throw new HttpError(400, "invalid_fields", `Field ${index + 1} has unsupported data_type`);
       }
 
-      const normalizedDescription =
-        dataType === "object" || dataType === "array<object>"
-          ? normalizeObjectMetadata(description, field.object_schema, index, dataType)
-          : description;
+      const normalizedDescription = isTableType(dataType)
+        ? normalizeObjectMetadata(description, field.object_schema, index, dataType)
+        : description;
 
       if (ids.has(id)) {
         throw new HttpError(400, "invalid_fields", `Duplicate field id: ${id}`);
@@ -165,11 +159,9 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
       };
     });
 
-    const tableFieldCount = output.fields.filter(
-      (field) => field.data_type === "object" || field.data_type === "array<object>",
-    ).length;
+    const tableFieldCount = output.fields.filter((field) => isTableType(field.data_type)).length;
 
-    if (tableFieldCount > 1) {
+    if (tableFieldCount > MAX_TEMPLATE_TABLE_FIELDS) {
       throw new HttpError(400, "invalid_fields", "A Template may contain at most one table-shaped Template field");
     }
   } else if (!allowPartial) {
@@ -189,24 +181,11 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
   return output;
 }
 
-function normalizeFieldName(value: JsonValue | undefined): string {
-  return isString(value)
-    ? value
-        .replace(/[^a-zA-Z0-9 ]+/g, "")
-        .trim()
-        .replace(/\s+/g, " ")
-    : "";
-}
-
-function toFieldId(name: string): string {
-  return normalizeFieldName(name).toLowerCase().replace(/\s+/g, "_");
-}
-
 function normalizeObjectMetadata(
   description: string,
   schemaInput: JsonValue | undefined,
   fieldIndex: number,
-  fieldDataType: "object" | "array<object>",
+  fieldDataType: TemplateTableDataType,
 ): string {
   const { baseDescription, objectSchema: descriptionObjectSchema } = extractObjectMetadata(description);
   const objectSchema = normalizeObjectSchemaInput(schemaInput) || descriptionObjectSchema;
@@ -231,10 +210,10 @@ function normalizeObjectMetadata(
 
   const normalizedColumns = objectSchema.columns.map((column, columnIndex) => {
     const columnError = (message: string) => fieldError(`, column ${columnIndex + 1}: ${message}`);
-    const heading = normalizeFieldName(column.heading);
+    const heading = normalizeTemplateName(column.heading);
     const rawHeading = column.heading.trim();
     const dataType = column.data_type.trim();
-    const key = toFieldId(heading);
+    const key = templateIdentity(heading);
 
     if (!rawHeading) throw columnError("heading is required");
 
@@ -244,7 +223,7 @@ function normalizeObjectMetadata(
 
     if (!key) throw columnError("key must include letters or numbers");
 
-    if (!isDataType(dataType) || !OBJECT_SCHEMA_DATA_TYPES.has(dataType)) throw columnError("unsupported column type");
+    if (!isTemplateColumnDataType(dataType)) throw columnError("unsupported column type");
 
     return { key, heading, data_type: dataType, description: column.description.trim() };
   });
@@ -290,8 +269,8 @@ function normalizeObjectSchemaInput(value: JsonValue | undefined): ObjectSchemaI
 
 function appendObjectMetadata(
   baseDescription: string,
-  columns: Array<{ key: string; heading: string; data_type: string; description: string }>,
-  dataType: string,
+  columns: Array<{ key: string; heading: string; data_type: TemplateColumnDataType; description: string }>,
+  dataType: TemplateTableDataType,
 ): string {
   const schema = {
     mode: "table",
@@ -528,7 +507,7 @@ export function validateSourceFileMetadata(
   sourceSize: number,
   maxSourceFileBytes: number,
 ): void {
-  if (!ALLOWED_MIME_TYPES.has(sourceMimeType)) {
+  if (!SOURCE_FILE_MIME_TYPES.includes(sourceMimeType)) {
     throw new HttpError(400, "invalid_document", `Unsupported Document MIME type: ${sourceMimeType}`);
   }
 

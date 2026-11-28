@@ -1,5 +1,6 @@
+import { scalarValue } from "../../../../shared/expectedAnswers.ts";
 import { isBoolean, isNumber } from "../../../../shared/json.ts";
-import { scalarValue, tableAnswerRows, tableSchemaChanges } from "./evaluationScoring.js";
+import { tableAnswerRows, tableSchemaChanges } from "./evaluationScoring.js";
 
 export function draftValue(value, type) {
   if (type === "string" && (isBoolean(value) || isNumber(value))) return String(value);

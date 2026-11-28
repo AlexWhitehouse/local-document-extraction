@@ -16,6 +16,7 @@ import {
   serializeTemplatePayload,
   validateTemplateJsonPayload,
 } from "./templateFields.js";
+import { diffTemplatePayload } from "./templatePatch.js";
 
 const DEFAULT_FIELDS = [
   {
@@ -443,13 +444,8 @@ export function useTemplateController({
 
   function buildSavePayload(payload) {
     if (!updateTemplateId || !loadedTemplateSnapshot) return payload;
-    const saved = JSON.parse(loadedTemplateSnapshot);
 
-    // Omit unchanged fields to preserve versions, and unchanged tags so a stale
-    // editor cannot undo another member's shared tag rename or deletion.
-    return Object.fromEntries(
-      Object.entries(payload).filter(([key, value]) => JSON.stringify(saved[key]) !== JSON.stringify(value)),
-    );
+    return diffTemplatePayload(JSON.parse(loadedTemplateSnapshot), payload);
   }
 
   async function mutateTemplateTag(tag, name) {

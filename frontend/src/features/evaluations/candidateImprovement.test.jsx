@@ -189,7 +189,7 @@ describe("Improve failing fields and Test changes", () => {
 
         if (path === "/templates/tpl_1" && options?.method === "PATCH") return patchResponse();
 
-        if (path === "/templates/tpl_1") return Response.json({ ...template, tags: [], current_version: 3 });
+        if (path === "/templates/tpl_1") return Response.json({ ...template, tags: ["finance"], current_version: 3 });
 
         return Response.json({ source: "model", suggestions: [] });
       }),

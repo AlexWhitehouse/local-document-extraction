@@ -1,3 +1,4 @@
+import { COST_STAGES, COST_STAGE_IDS } from "../../../../../shared/processingCosts.ts";
 import React, { useState } from "react";
 import { ChartTip, FigureStrip, StageLegend, StageTipRows } from "./costShared.jsx";
 import { Segmented } from "../../ui/Tabs.jsx";
@@ -5,8 +6,6 @@ import { EmptyState } from "../../ui/States.jsx";
 import { DataTable } from "../../ui/DataTable.jsx";
 import { costLabel, niceMax, percent, plural, shortDate, usd, weightedQuantile } from "./costFormat.js";
 import { useChartTip, useWidth } from "./costHooks.js";
-
-const STACK = ["split", "auto_template", "extraction"];
 
 const PAD = { left: 56, right: 12 };
 
@@ -194,7 +193,7 @@ function SpendCharts({ buckets, unit, totals }) {
             {grid(columnHeight, columnMax, [0, 0.5, 1])}
             {buckets.map((bucket, index) => {
               let top = columnHeight;
-              const segments = STACK.filter((stage) => bucket.costs[stage].amount > 0);
+              const segments = COST_STAGE_IDS.filter((stage) => bucket.costs[stage].amount > 0);
 
               return (
                 <g key={bucket.key} aria-hidden="true">
@@ -267,9 +266,7 @@ function SpendCharts({ buckets, unit, totals }) {
               <tr>
                 <th>{unit === "hour" ? "Hour" : "Date"}</th>
                 <th className="cp-num">Documents</th>
-                <th className="cp-num">Splitting</th>
-                <th className="cp-num">Template generation</th>
-                <th className="cp-num">Extraction</th>
+                {COST_STAGES.map(({ id, label }) => <th key={id} className="cp-num">{label}</th>)}
                 <th className="cp-num">Total</th>
                 <th className="cp-num">Per document</th>
               </tr>
@@ -279,7 +276,7 @@ function SpendCharts({ buckets, unit, totals }) {
                 <tr key={bucket.key}>
                   <td>{unit === "hour" ? `${shortDate(bucket.date)}, ${label(bucket)}` : label(bucket)}</td>
                   <td className="cp-num">{bucket.documents}</td>
-                  {STACK.map((stage) => (
+                  {COST_STAGE_IDS.map((stage) => (
                     <td key={stage} className="cp-num">
                       {costLabel(bucket.costs[stage], "—")}
                     </td>

@@ -15,9 +15,14 @@ function gateway(fetch: (request: Request) => Response | Promise<Response>) {
   let started = 0;
 
   const configuration: ModelGatewayConfiguration = {
-    AI_MODEL: "any-model",
-    MODEL_GATEWAY_URL: server.url.toString(),
-    LITELLM_KEY: "dummy",
+    workspaceId: "cost-test",
+    requestTimeoutMs: 300_000,
+    sequential_calls: false,
+    supports_pdf_input: false,
+    supports_structured_output: false,
+    model_name: "any-model",
+    gateway_url: server.url.toString(),
+    credential: "dummy",
     modelCallObserver: {
       started: () => String(++started),
       finished: (_id, usage) => {
@@ -64,7 +69,7 @@ test("captures an error response cost header without reading its sensitive body"
 
 test("an interrupted request finalizes an unknown receipt", async () => {
   const g = gateway(() => new Response("bad gateway", { status: 502 }));
-  g.configuration.MODEL_GATEWAY_URL = "http://127.0.0.1:1";
+  g.configuration.gateway_url = "http://127.0.0.1:1";
   await expect(runViaModelGateway(g.configuration, "{}")).rejects.toThrow();
   expect(g.started).toBe(1);
   expect(g.receipts[0]?.cost).toBeNull();

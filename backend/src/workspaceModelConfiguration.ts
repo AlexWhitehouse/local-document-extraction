@@ -27,13 +27,13 @@ export type WorkspaceAssistantModel = {
   supports_structured_output: boolean;
 };
 
-export type WorkspaceModelDraft = {
+export type WorkspaceGatewayModel = WorkspaceAssistantModel & {
   gateway_url: string;
-  model_name: string;
-  credential?: string;
   sequential_calls: boolean;
-  supports_pdf_input: boolean;
-  supports_structured_output: boolean;
+};
+
+export type WorkspaceModelDraft = WorkspaceGatewayModel & {
+  credential?: string;
   /** Absent or null: Template authoring uses the extraction model. */
   assistant_model?: WorkspaceAssistantModel | null;
   /** Absent or null: document classification and splitting use the extraction model. */
@@ -135,52 +135,19 @@ export function validateWorkspaceModelDraft(value: JsonValue | undefined): Works
   return draft;
 }
 
-/** The model Template authoring (assistant, suggestions, Auto generate) should call. */
-export function assistantModelOf(
-  configuration: Omit<WorkspaceModelDraft, "credential">,
-): Omit<WorkspaceModelDraft, "credential" | "assistant_model" | "classification_model"> {
-  const { assistant_model, classification_model: _classification, ...extraction } = configuration;
+/** Resolve a model role and select only the settings allowed in persisted run snapshots. */
+export function workspaceModelForRole(
+  configuration: WorkspaceModelDraft,
+  role: "extraction" | "assistant" | "classification",
+): WorkspaceGatewayModel {
+  const model = role === "extraction" ? configuration : configuration[`${role}_model`] ?? configuration;
 
-  return assistant_model ? { ...extraction, ...assistant_model } : extraction;
-}
-
-/** The shared model for document classification, splitting and targeted reassessment. */
-export function classificationModelOf(
-  configuration: Omit<WorkspaceModelDraft, "credential">,
-): Omit<WorkspaceModelDraft, "credential" | "assistant_model" | "classification_model"> {
-  const { classification_model, assistant_model: _assistant, ...extraction } = configuration;
-
-  return classification_model ? { ...extraction, ...classification_model } : extraction;
-}
-
-type ModelEnvironmentInput = { credential: string; workspaceId: string; requestTimeoutMs: string };
-
-/** Gateway environment for a Template authoring call; extraction keeps its own job-scoped setup. */
-export function assistantModelEnvironment(
-  configuration: Omit<WorkspaceModelDraft, "credential">,
-  input: ModelEnvironmentInput,
-) {
-  return taskModelEnvironment(assistantModelOf(configuration), input);
-}
-
-/** Uses the effective classification role without changing final field extraction. */
-export function classificationModelEnvironment(
-  configuration: Omit<WorkspaceModelDraft, "credential">,
-  input: ModelEnvironmentInput,
-) {
-  return taskModelEnvironment(classificationModelOf(configuration), input);
-}
-
-function taskModelEnvironment(model: Omit<WorkspaceModelDraft, "credential">, input: ModelEnvironmentInput) {
   return {
-    AI_MODEL: model.model_name,
-    MODEL_GATEWAY_URL: model.gateway_url,
-    LITELLM_KEY: input.credential,
-    MODEL_GATEWAY_SEQUENTIAL_CALLS: String(model.sequential_calls),
-    MODEL_SUPPORTS_PDF_INPUT: String(model.supports_pdf_input),
-    MODEL_SUPPORTS_STRUCTURED_OUTPUT: String(model.supports_structured_output),
-    MODEL_GATEWAY_WORKSPACE_ID: input.workspaceId,
-    MODEL_GATEWAY_REQUEST_TIMEOUT_MS: input.requestTimeoutMs,
+    gateway_url: configuration.gateway_url,
+    sequential_calls: configuration.sequential_calls,
+    model_name: model.model_name,
+    supports_pdf_input: model.supports_pdf_input,
+    supports_structured_output: model.supports_structured_output,
   };
 }
 

@@ -1,9 +1,11 @@
+import { workspaceModelForRole } from "../workspaceModelConfiguration";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "../localSourceFileStore";
+import { workspaceProductDatabasePath } from "../localWorkspaceProductDatabaseFiles";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
 import { runExtraction, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
@@ -25,7 +27,7 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
   materializePages?: typeof materializePdfPageGroups;
   sourceFileStore?: LocalSourceFileStore;
   sourceObjects?: GoProcessingOptions["sourceObjects"];
-  modelGatewayRequestTimeoutMs?: string;
+  modelGatewayRequestTimeoutMs?: number;
   retryDelayMs?: number;
   maxRetryDelayMs?: number;
   random?: () => number;
@@ -55,7 +57,7 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
 
     const session = createGoProcessingSession(context, {
       stateDirectory: input.stateDirectory, sourceFiles: files, sourceObjects: input.sourceObjects,
-      timeoutMs: Number(input.modelGatewayRequestTimeoutMs ?? 120000), retryDelayMs: input.retryDelayMs ?? 0,
+      timeoutMs: input.modelGatewayRequestTimeoutMs ?? 120000, retryDelayMs: input.retryDelayMs ?? 0,
       schedule: input.scheduleJob ?? (() => {}), notify: input.onJobLifecycleChange ?? (() => {}),
       outcome: input.onGatewayOutcome ?? (() => {}), productAnalytics: input.productAnalytics,
       now: input.now, random: input.random, maxAttempts: input.maxAttempts, maxRetryDelayMs: input.maxRetryDelayMs,
@@ -66,11 +68,12 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
 
     try {
       for (let round = 0; round < 10; round++) {
+        // The claim selects its model before Source resolution can yield to a settings change.
+        const configuration = context.store.getModelConfiguration();
         const next = await session("next", null);
 
         if (next.stage === "done" || !isString(next.stage) || !isJsonObject(next.task)) return;
         stage = next.stage;
-        const configuration = context.store.getModelConfiguration();
         const task = next.task;
 
         if (task.done) return;
@@ -100,13 +103,17 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
         const request = parseJson(`${task.prefix}{"type":"text","text":"source"}${task.suffix}`);
 
         if (!isJsonObject(request) || !isString(request.model)) throw new Error("Invalid model request");
-        const role = stage === "extract" ? configuration : configuration?.classification_model ?? configuration;
+
+        if (!configuration) throw new Error("Model configuration missing for test task");
 
         const environment: ModelGatewayConfiguration = {
-          AI_MODEL: request.model, MODEL_GATEWAY_URL: configuration?.gateway_url,
-          LITELLM_KEY: isString(task.credential) ? task.credential : "",
-          MODEL_SUPPORTS_PDF_INPUT: String(role?.supports_pdf_input), MODEL_SUPPORTS_STRUCTURED_OUTPUT: String(role?.supports_structured_output),
-          modelCallObserver: context.store.modelCallObserver({ ownerId: context.job.job_id, stage: stage === "extract" ? "extraction" : stage === "route" ? "auto_template" : "split", model: request.model, configurationRevision: configuration?.revision ?? 1, now: input.now ?? (() => new Date().toISOString()) }),
+          ...workspaceModelForRole(configuration, stage === "extract" ? "extraction" : "classification"),
+          model_name: request.model,
+          credential: isString(task.credential) ? task.credential : "",
+          workspaceId: context.job.workspace_id,
+          requestTimeoutMs: 300_000,
+          sequential_calls: false,
+          modelCallObserver: context.store.modelCallObserver({ ownerId: context.job.job_id, stage: stage === "extract" ? "extraction" : stage === "route" ? "auto_template" : "split", model: request.model, configurationRevision: configuration.revision, now: input.now ?? (() => new Date().toISOString()) }),
         };
 
         const metadata = context.store.getProcessingSource(context.job.job_id)!;
@@ -117,7 +124,13 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
           try {
             if (stage === "extract") {
               const job = context.store.getExtractionJob(context.job.job_id)!;
-              const database = new Database(join(input.stateDirectory, "data", "workspaces", `${context.job.workspace_id}.sqlite`), { readonly: true });
+
+              const path = workspaceProductDatabasePath({
+                stateDirectory: input.stateDirectory,
+                workspaceId: context.job.workspace_id,
+              });
+
+              const database = new Database(path, { readonly: true });
               let fields: FieldDefinition[];
 
               try { fields = database.query<FieldDefinition, [string, number]>("SELECT field_id AS id, name, description, data_type FROM template_fields WHERE template_id = ? AND version = ? ORDER BY position").all(job.template_id!, job.template_version!); }

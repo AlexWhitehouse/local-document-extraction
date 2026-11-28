@@ -1,13 +1,10 @@
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { localBrowserOrigin, readLocalConfiguration } from "./localConfiguration";
 import { retireGlobalModelConfiguration } from "./retireGlobalModelConfiguration";
-import { ensureLocalStateDirectories } from "./localRuntime";
 
 const configuration = readLocalConfiguration();
 
 const { stateDirectory } = configuration;
-
-await ensureLocalStateDirectories(stateDirectory);
 
 const runtime = await createLocalAuthRuntime({
   ...configuration.auth,

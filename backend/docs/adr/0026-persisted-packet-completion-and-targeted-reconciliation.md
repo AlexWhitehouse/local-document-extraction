@@ -38,3 +38,5 @@ Opening a database that records every known schema version runs no DDL. Any othe
 ## Storage telemetry
 
 The diagnostic Source byte total is sampled from a walk of the Source tree every 15 minutes, not every minute. Database file sizes come from one flat directory and are still read every minute. Incremental tracking was rejected because the Go processor and several Bun paths create and remove Sources. Admission never depends on this total.
+
+Workspace database discovery, existing-only opens, creation and erasure use the same file owner. Discovery returns candidate IDs from regular database files. Recovery checks control-plane Workspace existence before it takes a lease. File protection and canonical parent checks run when opening the store. Metrics can count SQLite sidecars without making them recovery candidates.

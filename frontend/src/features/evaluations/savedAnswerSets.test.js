@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  documentCompatibility,
-  fieldIdentity,
-  linkAlignments,
-  referenceCompatibility,
-  scoreCandidate,
-} from "./evaluationScoring.js";
+import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
+import { documentCompatibility, linkAlignments, referenceCompatibility, scoreCandidate } from "./evaluationScoring.js";
 import { documentDirty, parseReferenceSet, serializeReferenceSet } from "./evaluationLibrary.js";
 
 const field = (name, type = "string") => ({ id: name.toLowerCase(), name, data_type: type, description: "" });

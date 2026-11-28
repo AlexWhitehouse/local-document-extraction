@@ -1,15 +1,12 @@
+import { insertSubmittedSourceFile } from "./localSourceFileRecord";
 import { parseJson, type JsonValue } from "../../shared/json";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
-  hasFilesystemErrorCode,
-  assertRealStateDirectorySync,
-  assertRegularStateFileSync,
-  ensurePrivateStateDirectorySync,
-} from "./localStatePaths";
+  prepareExistingWorkspaceProductDatabaseFile,
+  prepareWorkspaceProductDatabaseFile,
+  type WorkspaceProductLocation,
+} from "./localWorkspaceProductDatabaseFiles";
 import { type SQLQueryBindings, Database, constants as sqliteConstants } from "bun:sqlite";
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, openSync, realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
 
 import {
   createDocumentProcessingStore,
@@ -17,8 +14,12 @@ import {
   reconcileFinishedDocumentPackets,
   settleParentDocumentPacket,
   type DocumentProcessingStore,
-  type DocumentRouting,
 } from "./localDocumentProcessingStore";
+import type {
+  DeletedLocalWorkspaceExtractionJob,
+  DocumentProcessingJobs,
+  LocalWorkspaceExtractionJobSummary,
+} from "./documentProcessingJobs";
 import { createModelCostStore, initializeModelCostSchema } from "./localModelCosts";
 import { initializeWorkspaceCostSchema } from "./workspaceCostSchema";
 import { createWorkspaceCostStore } from "./workspaceCosts";
@@ -33,7 +34,6 @@ import {
 import { searchJobs, type JobSearchInput, type JobSearchResult } from "./jobSearchQuery";
 import { retryFailedJobs, type JobRetryResult } from "./jobRetry";
 import type { SearchCatalog } from "../../shared/documentSearch";
-import type { ProcessingCosts } from "../../shared/processingCosts";
 import {
   createWorkspaceDocumentProcessingSettingsStore,
   DOCUMENT_PROCESSING_SETTINGS_SCHEMA,
@@ -64,53 +64,6 @@ type PositionedField = FieldDefinition & { position: number };
 
 export type LocalWorkspaceTemplateDetail = LocalWorkspaceTemplate & {
   fields: PositionedField[];
-};
-
-export type LocalWorkspaceSubmissionTemplate = {
-  template_id: string;
-  template_version: number;
-};
-
-export type LocalQueuedExtractionJob = {
-  job_id: string;
-  status: "queued";
-  source_name: string | null;
-  template_id: string | null;
-  template_version: number | null;
-};
-
-export type LocalWorkspaceExtractionJobSummary = Partial<
-  Pick<
-    DocumentRouting,
-    | "template_tags"
-    | "selection_mode"
-    | "routing_status"
-    | "selection_reason"
-    | "routing_rounds"
-    | "parent_packet_id"
-    | "source_pages"
-  >
-> & {
-  costs?: ProcessingCosts;
-  job_id: string;
-  status: "queued" | "processing" | "completed" | "failed" | "awaiting_template";
-  source_name: string | null;
-  source_mime_type: string;
-  source_file_page_count: number | null;
-  /** The original is kept for viewing and download (Source file retention), rather than only for processing. */
-  source_retained: boolean;
-  template_id: string | null;
-  template_version: number | null;
-  model_name: string | null;
-  model_configuration_revision: number | null;
-  error_code: string | null;
-  error_message: string | null;
-  created_at: string;
-  updated_at: string;
-  completed_at: string | null;
-  current_attempt: number;
-  completed_attempt: number;
-  last_failed_attempt: number;
 };
 
 export type LocalWorkspaceExtractionResult = {
@@ -152,13 +105,6 @@ export type LocalScheduledExtractionJob = {
   template_version: number | null;
   attempt: number;
   not_before?: string;
-};
-
-export type DeletedLocalWorkspaceExtractionJob = {
-  job_id: string;
-  source_file_key: string;
-  retained_object_key: string | null;
-  status: LocalWorkspaceExtractionJobSummary["status"];
 };
 
 export type LocalRetainedSourceFile = {
@@ -237,6 +183,7 @@ export type LocalEvaluationDocumentDeletionIntent = {
 type EvaluationDocumentAuthor = { userId: string; name: string };
 
 export type LocalWorkspaceProductStore = DocumentProcessingStore &
+  DocumentProcessingJobs &
   ReturnType<typeof createMcpProductReceipts> &
   ReturnType<typeof createModelCostStore> &
   ReturnType<typeof createWorkspaceCostStore> &
@@ -316,21 +263,6 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     renameTemplateTag(input: { tagId: string; name: string; updatedAt: string }): LocalWorkspaceTemplateTag | null;
     deleteTemplateTag(input: { tagId: string; updatedAt: string }): boolean;
     ensureStarterInvoiceTemplate(input: { createdAt: string }): void;
-    createQueuedExtractionJob(input: {
-      jobId: string;
-      templateId: string | null;
-      templateVersion: number | null;
-      templateTags?: string[];
-      sourcePages?: number[] | null;
-      parentPacketId?: string | null;
-      sourceFileKey: string;
-      sourceMimeType: string;
-      sourceName: string | null;
-      sourceFilePageCount: number | null;
-      sourceRetained?: boolean;
-      retainedObjectKey?: string | null;
-      submittedAt: string;
-    }): LocalQueuedExtractionJob;
     failQueuedExtractionJob(input: {
       jobId: string;
       failedAt: string;
@@ -384,13 +316,8 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
       isJobActive?: (jobId: string) => boolean;
     }): LocalScheduledExtractionJob[];
     getTemplate(templateId: string, version?: number): LocalWorkspaceTemplateDetail | null;
-    /** Deleting a packet child settles its packet unless the caller is deleting the whole packet. */
-    deleteExtractionJob(input: { jobId: string; settlePacket?: boolean }): DeletedLocalWorkspaceExtractionJob | null;
     getExtractionJob(jobId: string): LocalWorkspaceExtractionJob | null;
     getExtractionJobResults(jobId: string): LocalWorkspaceExtractionResult[];
-    getExtractionJobSummary(jobId: string): LocalWorkspaceExtractionJobSummary | null;
-    /** Summaries for a page of jobs, read with a fixed number of queries. Missing jobs are absent. */
-    getExtractionJobSummaries(jobIds: readonly string[]): Map<string, LocalWorkspaceExtractionJobSummary>;
     /** Whether queued, retrying, processing or unfinished packet-analysis work exists. */
     hasPendingExtractionWork(): boolean;
     /** The retained original for a job, or null when the job is absent or its original was not retained. */
@@ -419,7 +346,6 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     }): boolean;
     getExtractionJobExports(jobIds: string[]): LocalWorkspaceExtractionJobExport[];
     getTemplateAssistantEvidence(jobId: string, maximumBytes: number): LocalWorkspaceExtractionJobExport | null;
-    getSubmissionTemplate(templateId: string): LocalWorkspaceSubmissionTemplate | null;
     listTemplates(): LocalWorkspaceTemplate[];
     countExtractionJobs(): number;
     getExtractionJobCounts(): {
@@ -470,80 +396,14 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     retryFailedExtractionJobs(input: { jobIds: readonly string[]; retriedAt: string }): JobRetryResult;
   };
 
-type WorkspaceProductLocation = { stateDirectory: string; workspaceId: string };
-
-export function createLocalWorkspaceProductStore({
-  stateDirectory,
-  workspaceId,
-}: WorkspaceProductLocation): LocalWorkspaceProductStore {
-  workspaceProductDatabasePath({ stateDirectory, workspaceId });
-  const directory = join(stateDirectory, "data", "workspaces");
-  ensurePrivateStateDirectorySync(stateDirectory, { recursive: true });
-  ensurePrivateStateDirectorySync(join(stateDirectory, "data"));
-  ensurePrivateStateDirectorySync(directory);
-  // Canonical parents keep SQLite NOFOLLOW compatible with OS /var aliases.
-  const databasePath = join(realpathSync(directory), `${workspaceId}.sqlite`);
-  protectProductFiles(databasePath);
-  const file = openSync(databasePath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
-
-  try {
-    fchmodSync(file, 0o600);
-  } finally {
-    closeSync(file);
-  }
-
-  return openProtectedProductStore(databasePath);
+export function createLocalWorkspaceProductStore(location: WorkspaceProductLocation): LocalWorkspaceProductStore {
+  return openProtectedProductStore(prepareWorkspaceProductDatabaseFile(location));
 }
 
-export function openLocalWorkspaceProductStore({
-  stateDirectory,
-  workspaceId,
-}: WorkspaceProductLocation): LocalWorkspaceProductStore | null {
-  workspaceProductDatabasePath({ stateDirectory, workspaceId });
-  const directory = join(stateDirectory, "data", "workspaces");
+export function openLocalWorkspaceProductStore(location: WorkspaceProductLocation): LocalWorkspaceProductStore | null {
+  const databasePath = prepareExistingWorkspaceProductDatabaseFile(location);
 
-  try {
-    for (const path of [stateDirectory, join(stateDirectory, "data"), directory]) assertRealStateDirectorySync(path);
-  } catch (error) {
-    if (hasFilesystemErrorCode(error, "ENOENT")) return null;
-    throw error;
-  }
-
-  const databasePath = join(realpathSync(directory), `${workspaceId}.sqlite`);
-  assertRegularStateFileSync(databasePath);
-
-  if (!existsSync(databasePath)) return null;
-  ensurePrivateStateDirectorySync(directory);
-  protectProductFiles(databasePath);
-
-  return openProtectedProductStore(databasePath);
-}
-
-export async function eraseLocalWorkspaceProductData(location: WorkspaceProductLocation): Promise<void> {
-  const databasePath = workspaceProductDatabasePath(location);
-  await Promise.all(productDatabaseFiles(databasePath).map((path) => rm(path, { force: true })));
-}
-
-function productDatabaseFiles(databasePath: string): string[] {
-  return [databasePath, `${databasePath}-journal`, `${databasePath}-shm`, `${databasePath}-wal`];
-}
-
-function protectProductFiles(databasePath: string): void {
-  for (const file of productDatabaseFiles(databasePath)) {
-    assertRegularStateFileSync(file);
-
-    try {
-      const descriptor = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-
-      try {
-        fchmodSync(descriptor, 0o600);
-      } finally {
-        closeSync(descriptor);
-      }
-    } catch (error) {
-      if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
-    }
-  }
+  return databasePath === null ? null : openProtectedProductStore(databasePath);
 }
 
 function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
@@ -555,14 +415,6 @@ function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
     database.close();
     throw error;
   }
-}
-
-function workspaceProductDatabasePath({ stateDirectory, workspaceId }: WorkspaceProductLocation): string {
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspaceId)) {
-    throw new Error("Workspace ID contains unsupported characters for local product storage.");
-  }
-
-  return join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`);
 }
 
 const JOB_SUMMARY_SELECT = `SELECT j.id AS job_id, j.status, j.source_name, j.source_mime_type,
@@ -602,7 +454,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
   }
 
   initializeProductSchema(database);
-  const processing = createDocumentProcessingStore(database, () => store);
   const modelCosts = createModelCostStore(database);
   const workspaceCosts = createWorkspaceCostStore(database);
 
@@ -850,7 +701,117 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
       )
       .get(operationId);
 
+  const jobs: DocumentProcessingJobs = {
+    createQueuedExtractionJob: (input) => {
+      database.transaction(() => {
+        insertSubmittedSourceFile(database, input.jobId, input);
+        database
+          .query(
+            `INSERT INTO jobs (
+             id, template_id, template_version, status,
+             source_file_key, source_mime_type, source_name,
+             created_at, updated_at, completed_at, error_code, error_message,
+             current_attempt, completed_attempt, last_failed_attempt
+           ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, 0)`,
+          )
+          .run(
+            input.jobId,
+            input.templateId,
+            input.templateVersion,
+            input.sourceFileKey,
+            input.sourceMimeType,
+            input.sourceName,
+            input.submittedAt,
+            input.submittedAt,
+          );
+
+        if (!input.templateId || input.templateTags !== undefined || input.parentPacketId || input.sourcePages) {
+          database
+            .query(
+              `INSERT INTO document_routing(job_id,template_tags,selection_mode,routing_status,parent_packet_id,source_pages)
+            VALUES (?,?,?,?,?,?)`,
+            )
+            .run(
+              input.jobId,
+              JSON.stringify(input.templateTags ?? []),
+              input.templateId ? "explicit" : "automatic",
+              input.templateId ? "resolved" : "pending",
+              input.parentPacketId ?? null,
+              input.sourcePages ? JSON.stringify(input.sourcePages) : null,
+            );
+        }
+      })();
+
+      return {
+        job_id: input.jobId,
+        status: "queued",
+        source_name: input.sourceName,
+        template_id: input.templateId,
+        template_version: input.templateVersion,
+      };
+    },
+    getSubmissionTemplate: (templateId) => {
+      const template = database
+        .query<{ id: string; current_version: number }, SQLQueryBindings[]>(
+          `SELECT id, current_version
+         FROM templates
+         WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
+        )
+        .get(templateId);
+
+      if (!template) return null;
+
+      const { count } = database
+        .query<{ count: number }, SQLQueryBindings[]>(
+          `SELECT COUNT(*) AS count
+         FROM template_fields
+         WHERE template_id = ? AND version = ?`,
+        )
+        .get(template.id, template.current_version)!;
+
+      if (count < 1) return null;
+
+      return { template_id: template.id, template_version: template.current_version };
+    },
+    getExtractionJobSummary: readJobSummary,
+    getExtractionJobSummaries: readJobSummaries,
+    deleteExtractionJob: (input) =>
+      database.transaction(() => {
+        const job = database
+          .query<DeletedLocalWorkspaceExtractionJob, SQLQueryBindings[]>(
+            `SELECT j.id AS job_id, j.status, j.source_file_key, s.retained_key AS retained_object_key
+         FROM jobs j LEFT JOIN source_files s ON s.job_id = j.id WHERE j.id = ? LIMIT 1`,
+          )
+          .get(input.jobId);
+
+        if (!job) return null;
+        // Commit cleanup intent with logical deletion so crashes and unlink errors
+        // cannot lose the only pointer to a local Source binary or remote original.
+        workspaceCosts.retainDeletedCostDocument(job.job_id);
+        database
+          .query(
+            "INSERT OR REPLACE INTO source_file_deletion_intents (job_id, source_file_key, retained_key) VALUES (?, ?, ?)",
+          )
+          .run(job.job_id, job.source_file_key, job.retained_object_key ?? null);
+        database.query("DELETE FROM job_results WHERE job_id = ?").run(job.job_id);
+        deleteJobFieldValues(database, job.job_id);
+        database.query("DELETE FROM source_files WHERE job_id = ?").run(job.job_id);
+        database.query("UPDATE document_packet_children SET state='deleted' WHERE job_id=?").run(job.job_id);
+        database.query("DELETE FROM document_routing WHERE job_id=?").run(job.job_id);
+        // Accounting snapshots and receipts survive Document deletion, including late finalization.
+        database.query("DELETE FROM jobs WHERE id = ?").run(job.job_id);
+
+        // Deleting the last unfinished child finishes its packet.
+        if (input.settlePacket !== false) settleParentDocumentPacket(database, job.job_id, new Date().toISOString());
+
+        return job;
+      })(),
+  };
+
+  const processing = createDocumentProcessingStore(database, { jobs, modelCosts, workspaceCosts });
+
   const store: LocalWorkspaceProductStore = {
+    ...jobs,
     ...createMcpProductReceipts(database),
     batch: (operation) => database.transaction(operation).immediate(),
     ...processing,
@@ -1175,68 +1136,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
           });
         })
         .immediate(),
-    createQueuedExtractionJob: (input) => {
-      database.transaction(() => {
-        database
-          .query(
-            `INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, deleted_at, retained, retained_key)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-          )
-          .run(
-            input.sourceFileKey,
-            input.jobId,
-            input.sourceMimeType,
-            input.sourceName,
-            input.sourceFilePageCount,
-            input.submittedAt,
-            Number(Boolean(input.sourceRetained || input.retainedObjectKey)),
-            input.retainedObjectKey ?? null,
-          );
-        database
-          .query(
-            `INSERT INTO jobs (
-             id, template_id, template_version, status,
-             source_file_key, source_mime_type, source_name,
-             created_at, updated_at, completed_at, error_code, error_message,
-             current_attempt, completed_attempt, last_failed_attempt
-           ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, 0)`,
-          )
-          .run(
-            input.jobId,
-            input.templateId,
-            input.templateVersion,
-            input.sourceFileKey,
-            input.sourceMimeType,
-            input.sourceName,
-            input.submittedAt,
-            input.submittedAt,
-          );
-
-        if (!input.templateId || input.templateTags !== undefined || input.parentPacketId || input.sourcePages) {
-          database
-            .query(
-              `INSERT INTO document_routing(job_id,template_tags,selection_mode,routing_status,parent_packet_id,source_pages)
-            VALUES (?,?,?,?,?,?)`,
-            )
-            .run(
-              input.jobId,
-              JSON.stringify(input.templateTags ?? []),
-              input.templateId ? "explicit" : "automatic",
-              input.templateId ? "resolved" : "pending",
-              input.parentPacketId ?? null,
-              input.sourcePages ? JSON.stringify(input.sourcePages) : null,
-            );
-        }
-      })();
-
-      return {
-        job_id: input.jobId,
-        status: "queued",
-        source_name: input.sourceName,
-        template_id: input.templateId,
-        template_version: input.templateVersion,
-      };
-    },
     failQueuedExtractionJob: (input) =>
       database.transaction(() => {
         const failed =
@@ -1515,41 +1414,8 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
 
       return { ...template, tags: readTemplateTags(templateId), fields };
     },
-    deleteExtractionJob: (input) =>
-      database.transaction(() => {
-        const job = database
-          .query<DeletedLocalWorkspaceExtractionJob, SQLQueryBindings[]>(
-            `SELECT j.id AS job_id, j.status, j.source_file_key, s.retained_key AS retained_object_key
-         FROM jobs j LEFT JOIN source_files s ON s.job_id = j.id WHERE j.id = ? LIMIT 1`,
-          )
-          .get(input.jobId);
-
-        if (!job) return null;
-        // Commit cleanup intent with logical deletion so crashes and unlink errors
-        // cannot lose the only pointer to a local Source binary or remote original.
-        workspaceCosts.retainDeletedCostDocument(job.job_id);
-        database
-          .query(
-            "INSERT OR REPLACE INTO source_file_deletion_intents (job_id, source_file_key, retained_key) VALUES (?, ?, ?)",
-          )
-          .run(job.job_id, job.source_file_key, job.retained_object_key ?? null);
-        database.query("DELETE FROM job_results WHERE job_id = ?").run(job.job_id);
-        deleteJobFieldValues(database, job.job_id);
-        database.query("DELETE FROM source_files WHERE job_id = ?").run(job.job_id);
-        database.query("UPDATE document_packet_children SET state='deleted' WHERE job_id=?").run(job.job_id);
-        database.query("DELETE FROM document_routing WHERE job_id=?").run(job.job_id);
-        // Accounting snapshots and receipts survive Document deletion, including late finalization.
-        database.query("DELETE FROM jobs WHERE id = ?").run(job.job_id);
-
-        // Deleting the last unfinished child finishes its packet.
-        if (input.settlePacket !== false) settleParentDocumentPacket(database, job.job_id, new Date().toISOString());
-
-        return job;
-      })(),
     getExtractionJob: readJob,
     getExtractionJobResults: readJobResults,
-    getExtractionJobSummary: readJobSummary,
-    getExtractionJobSummaries: readJobSummaries,
     hasPendingExtractionWork: () =>
       Boolean(
         database
@@ -1706,29 +1572,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
           return [{ ...job, template_id: job.template_id, template_version: job.template_version, ...template }];
         });
       })(),
-    getSubmissionTemplate: (templateId) => {
-      const template = database
-        .query<{ id: string; current_version: number }, SQLQueryBindings[]>(
-          `SELECT id, current_version
-         FROM templates
-         WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
-        )
-        .get(templateId);
-
-      if (!template) return null;
-
-      const { count } = database
-        .query<{ count: number }, SQLQueryBindings[]>(
-          `SELECT COUNT(*) AS count
-         FROM template_fields
-         WHERE template_id = ? AND version = ?`,
-        )
-        .get(template.id, template.current_version)!;
-
-      if (count < 1) return null;
-
-      return { template_id: template.id, template_version: template.current_version };
-    },
     listTemplates: () => {
       const assignments = database
         .query<{ template_id: string; name: string }, SQLQueryBindings[]>(
@@ -2127,6 +1970,7 @@ const PRODUCT_SCHEMA = `
     field_id TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT NOT NULL,
+    -- An installed table keeps this CHECK. Extend it through a versioned table migration.
     data_type TEXT NOT NULL CHECK (data_type IN ('string', 'number', 'boolean', 'date', 'object', 'array', 'array<object>')),
     position INTEGER NOT NULL,
     PRIMARY KEY (template_id, version, field_id)

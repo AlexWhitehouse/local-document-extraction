@@ -1,9 +1,12 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
-import { localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
+import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
+
+export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
 
@@ -198,12 +201,12 @@ export function readLocalConfiguration({
 
   if (fromName.length > 200 || /[\r\n\0]/.test(fromName))
     throw new Error("EMAIL_FROM_NAME must be a single line of at most 200 characters.");
-  const maxSourceFileBytes = integer("MAX_SOURCE_FILE_BYTES", 10 * 1024 * 1024, 1, Number.MAX_SAFE_INTEGER - 65536);
+  const maxSourceFileBytes = integer("MAX_SOURCE_FILE_BYTES", DEFAULT_MAX_SOURCE_FILE_BYTES, 1, Number.MAX_SAFE_INTEGER - 65536);
   const submissionMaxReservedBytes = integer("SUBMISSION_MAX_RESERVED_BYTES", 288 * 1024 * 1024);
 
   if (submissionMaxReservedBytes < localDocumentRequestBodyLimit(maxSourceFileBytes))
     throw new Error(
-      "SUBMISSION_MAX_RESERVED_BYTES must accommodate MAX_SOURCE_FILE_BYTES plus 40960 bytes of multipart overhead.",
+      `SUBMISSION_MAX_RESERVED_BYTES must accommodate MAX_SOURCE_FILE_BYTES plus ${LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES} bytes of multipart overhead.`,
     );
 
   if (!Number.isSafeInteger(cpuCount) || cpuCount < 1) throw new Error("Invalid CPU count.");
@@ -245,7 +248,7 @@ export function readLocalConfiguration({
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
     failedSourceRetentionMs: integer("FAILED_SOURCE_RETENTION_MS", 604800000, 0, 8640000000000000),
     shutdownTimeoutMs: integer("LOCAL_SHUTDOWN_TIMEOUT_MS", 10000, 1, 2147483647),
-    modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", 300000, 1, 2147483647),
+    modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS, 1, 2147483647),
     analyticsEnabled: boolean("LOCAL_ANALYTICS_ENABLED", true),
     sourceStorage,
     auth: {

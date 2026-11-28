@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { fieldIdentity, scalarValue } from "../../../../shared/expectedAnswers.ts";
 import {
-  fieldIdentity,
-  scalarValue,
   scoreCandidate,
   scoreField,
   validateReference,

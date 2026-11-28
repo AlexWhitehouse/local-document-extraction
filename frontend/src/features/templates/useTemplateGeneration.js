@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileTypes.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { validateTemplateJsonPayload } from "./templateFields.js";
 import { describeError } from "../../lib/describeError";
@@ -10,7 +11,7 @@ export function useTemplateGeneration({
   activePage,
   templateId,
   hasApiAccess,
-  maxSourceFileBytes = 10 * 1024 * 1024,
+  maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
   hasUnsavedChanges,
   onApply,
 }) {

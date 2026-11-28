@@ -4,9 +4,8 @@ import { RangePicker } from "./costShared.jsx";
 import { rangeLabel, resolveRange } from "./costRange.js";
 import { useCostResource } from "./useCostResource.js";
 import { OverviewTab } from "./OverviewTab.jsx";
-import { ErrorState, LoadingState } from "../../ui/States.jsx";
 import { Tabs } from "../../ui/Tabs.jsx";
-import { Callout } from "../../ui/Callout.jsx";
+import { CostResourceStatus } from "./CostResourceStatus.jsx";
 import { DocumentsTab } from "./DocumentsTab.jsx";
 import { Button } from "../../ui/Button.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction.js";
@@ -121,22 +120,4 @@ function Overview({ request, path }) {
       {resource.data ? <OverviewTab data={resource.data} /> : null}
     </>
   );
-}
-
-export function CostResourceStatus({ resource }) {
-  if (resource.error)
-    return <ErrorState message={resource.error} onRetry={resource.reload} />;
-
-  if (!resource.data && resource.loading) return <LoadingState label="Loading cost history…" />;
-
-  if (resource.data?.updating)
-    return (
-      <Callout tone="info" role="status">
-        {resource.data.historyBuilding
-          ? "Cost history is still building. Figures may be incomplete."
-          : "Recent costs are updating. Figures may be incomplete."}
-      </Callout>
-    );
-
-  return null;
 }

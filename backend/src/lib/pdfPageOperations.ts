@@ -1,7 +1,13 @@
 import { isNumber, isJsonArray, isString, parseJson, type JsonValue } from "../../../shared/json";
-import { createPdfProcessPool, exchangePdfWorker, PdfWorkerFailure, type PdfProcessWorker } from "./pdfProcessPool";
+import {
+  createPdfProcessPool,
+  exchangePdfWorker,
+  PdfSourceFileCapacityError,
+  PdfWorkerFailure,
+  type PdfProcessWorker,
+} from "./pdfProcessPool";
 import { PDF_INSPECTION_LIMITS } from "./pdfInspectionLimits";
-import { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./sourceFilePageCount";
+import { InvalidPdfSourceFileError, PdfSourceFileLimitError } from "./sourceFilePageCount";
 
 export const PDF_PAGE_OPERATION_LIMITS = Object.freeze({
   sourceBytes: PDF_INSPECTION_LIMITS.sourceBytes,
@@ -68,64 +74,15 @@ export function createPdfPageOperations(
   if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || !Number.isSafeInteger(maxQueued) || maxQueued < 0)
     throw new Error("Invalid PDF operation capacity");
 
-  const pool = createPdfProcessPool(PDF_PAGE_OPERATION_LIMITS.workerIdleMs, {
-    documents: PDF_PAGE_OPERATION_LIMITS.workerDocuments,
-    recycleRssBytes: PDF_PAGE_OPERATION_LIMITS.workerRssBytes,
-    hardRssBytes: options.workerHardRssBytes ?? PDF_PAGE_OPERATION_LIMITS.workerHardRssBytes,
-  });
-
-  let active = 0;
-  let accepting = true;
-  const closeWaiters: Array<() => void> = [];
-  const waiting: Array<() => void> = [];
-
-  const acquire = async (signal?: AbortSignal) => {
-    signal?.throwIfAborted();
-
-    if (!accepting) throw new PdfSourceFileCapacityError();
-
-    if (active < maxConcurrent) {
-      active++;
-
-      return;
-    }
-
-    if (waiting.length >= maxQueued) throw new PdfSourceFileCapacityError();
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-      };
-
-      const ready = () => {
-        cleanup();
-        resolve();
-      };
-
-      const fail = (error: Error) => {
-        const index = waiting.indexOf(ready);
-
-        if (index < 0) return;
-        waiting.splice(index, 1);
-        cleanup();
-        reject(error);
-      };
-
-      const abort = () => fail(new DOMException("PDF operation cancelled", "AbortError"));
-      const timer = setTimeout(() => fail(new PdfSourceFileCapacityError()), queueTimeoutMs);
-      waiting.push(ready);
-      signal?.addEventListener("abort", abort, { once: true });
-    });
-  };
-
-  const release = () => {
-    const next = waiting.shift();
-
-    if (next) next();
-    else active--;
-
-    if (!active) for (const resolve of closeWaiters.splice(0)) resolve();
-  };
+  const pool = createPdfProcessPool(
+    PDF_PAGE_OPERATION_LIMITS.workerIdleMs,
+    {
+      documents: PDF_PAGE_OPERATION_LIMITS.workerDocuments,
+      recycleRssBytes: PDF_PAGE_OPERATION_LIMITS.workerRssBytes,
+      hardRssBytes: options.workerHardRssBytes ?? PDF_PAGE_OPERATION_LIMITS.workerHardRssBytes,
+    },
+    { maxConcurrent, maxQueued, queueTimeoutMs, cancellationMessage: "PDF operation cancelled" },
+  );
 
   const run = async (source: PdfInput, operation: PdfPageOperation, signal?: AbortSignal): Promise<Uint8Array[]> => {
     const sourceSize = isString(source) ? Bun.file(source).size : source instanceof Blob ? source.size : source.byteLength;
@@ -163,7 +120,7 @@ export function createPdfPageOperations(
 
     if (new TextEncoder().encode(JSON.stringify(operation)).byteLength > PDF_PAGE_OPERATION_LIMITS.metadataBytes)
       throw new PdfSourceFileLimitError();
-    await acquire(signal);
+    const release = await pool.acquire(0, signal);
     let worker: PdfProcessWorker | undefined;
     let reusable = false;
 
@@ -233,24 +190,22 @@ export function createPdfPageOperations(
         signal?.removeEventListener("abort", terminate);
       }
     } finally {
-      if (worker) {
-        if (reusable && accepting && !signal?.aborted) pool.put(worker);
-        else await pool.stop(worker);
-      }
-
-      release();
+      await release(worker, reusable && !signal?.aborted);
     }
   };
 
   return {
-    snapshot: () => ({ active, queued: waiting.length }),
-    diagnostics: () => ({ active, queued: waiting.length, ...pool.snapshot() }),
-    close: async () => {
-      accepting = false;
-      await pool.close();
+    snapshot: () => {
+      const { active, queued } = pool.snapshot();
 
-      if (active) await new Promise<void>((resolve) => closeWaiters.push(resolve));
+      return { active, queued };
     },
+    diagnostics: () => {
+      const { active, queued, idle, spawned } = pool.diagnostics();
+
+      return { active, queued, idle, spawned };
+    },
+    close: pool.close,
     async blank(source: PdfInput, pages: number[], signal?: AbortSignal): Promise<number[]> {
       const [output] = await run(source, { operation: "blank", pages }, signal);
       const results = parseJson(new TextDecoder().decode(output));

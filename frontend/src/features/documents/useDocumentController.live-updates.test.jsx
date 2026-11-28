@@ -2,6 +2,7 @@ import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useDocumentController } from "./useDocumentController";
+import { useWorkspaceLiveUpdates } from "../workspaces/useWorkspaceLiveUpdates.js";
 import { createDocumentRequestAdapter } from "./documentRequestAdapter";
 import { DocumentContextList } from "./DocumentContextList.jsx";
 
@@ -12,7 +13,7 @@ async function answerDialog(name) {
   await act(async () => {});
 }
 
-describe("useDocumentController Workspace live updates", () => {
+describe("Workspace live updates with Document reconciliation", () => {
   it("shows workspace status totals when only the first 50 documents are loaded", async () => {
     installWebSocketStub();
     const jobs = Array.from({ length: 50 }, (_, i) => ({ job_id: `job_${i}`, status: "completed" }));
@@ -99,8 +100,10 @@ describe("useDocumentController Workspace live updates", () => {
   it("opens one session-only live update connection for the accepted Workspace context", async () => {
     const WebSocketStub = installWebSocketStub();
 
-    const { rerender } = render(<DocumentControllerHarness workspaceId="ws_1" />);
+    const { rerender } = render(<DocumentControllerHarness workspaceId="ws_1" hasApiAccess={false} />);
 
+    expect(WebSocketStub.instances).toHaveLength(0);
+    rerender(<DocumentControllerHarness workspaceId="ws_1" />);
     await waitFor(() => {
       expect(WebSocketStub.instances).toHaveLength(1);
     });
@@ -115,16 +118,102 @@ describe("useDocumentController Workspace live updates", () => {
     expect(WebSocketStub.instances[1].url).toMatch(/^ws:\/\/localhost(:\d+)?\/v1\/workspaces\/ws_2\/live$/);
   });
 
+  it("retires retry work when the same Workspace is opened by another session", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const outgoingRequest = vi.fn(async () => jobList([]));
+    const incomingRequest = vi.fn(async () => jobList([]));
+
+    try {
+      const { rerender } = render(
+        <DocumentControllerHarness workspaceId="ws_1" sessionId="session_1" request={outgoingRequest} />,
+      );
+
+      expect(sockets).toHaveLength(1);
+
+      act(() => sockets[0].onerror());
+      expect(sockets[0].close).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        rerender(<DocumentControllerHarness workspaceId="ws_1" sessionId="session_2" request={incomingRequest} />);
+      });
+      expect(sockets).toHaveLength(2);
+      incomingRequest.mockClear();
+
+      await act(async () => {
+        sockets[0].onopen();
+        sockets[0].onclose();
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      expect(sockets).toHaveLength(2);
+      expect(incomingRequest).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the new session's access revalidation pending when the old session finishes", async () => {
+    const { instances: sockets } = installWebSocketStub();
+    let finishOldRevalidation;
+    let finishNewRevalidation;
+
+    const oldRevalidation = new Promise((resolve) => {
+      finishOldRevalidation = resolve;
+    });
+
+    const newRevalidation = new Promise((resolve) => {
+      finishNewRevalidation = resolve;
+    });
+
+    const onWorkspaceCapacityRefresh = vi.fn();
+    const firstRecovery = vi.fn(() => oldRevalidation);
+    const nextRecovery = vi.fn(() => newRevalidation);
+
+    const { rerender } = render(
+      <DocumentControllerHarness workspaceId="ws_1" sessionId="session_1" onWorkspaceAccessRevalidation={firstRecovery} />,
+    );
+
+    act(() => sockets[0].onmessage(liveMessage(invalidation("workspace_access"))));
+    expect(firstRecovery).toHaveBeenCalledOnce();
+
+    rerender(
+      <DocumentControllerHarness
+        workspaceId="ws_1"
+        sessionId="session_2"
+        onWorkspaceAccessRevalidation={nextRecovery}
+        onWorkspaceCapacityRefresh={onWorkspaceCapacityRefresh}
+      />,
+    );
+    expect(sockets[0].close).toHaveBeenCalledOnce();
+    expect(sockets).toHaveLength(2);
+    act(() => sockets[1].onmessage(liveMessage(invalidation("workspace_access"))));
+    expect(nextRecovery).toHaveBeenCalledOnce();
+
+    await act(async () => finishOldRevalidation());
+
+    const timer = vi.spyOn(window, "setTimeout");
+
+    act(() => sockets[1].onmessage(liveMessage(invalidation("workspace_membership_changed"))));
+    expect(timer).not.toHaveBeenCalled();
+    expect(onWorkspaceCapacityRefresh).not.toHaveBeenCalled();
+
+    await act(async () => finishNewRevalidation());
+    act(() => sockets[1].onmessage(liveMessage(invalidation("workspace_membership_changed"))));
+    expect(timer).toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+  });
+
   it("does not poll selected live Extraction jobs while live updates are active", async () => {
     installWebSocketStub();
-    const intervalSpy = vi.spyOn(window, "setInterval").mockReturnValue(123);
-    vi.spyOn(window, "clearInterval").mockImplementation(() => {});
-
-    renderController({ initialWorkspace: seeded(processingJob()) });
+    const timeoutSpy = vi.spyOn(window, "setTimeout");
+    const job = processingJob();
+    const request = vi.fn(async (path) => (path === "/jobs/job_processing_1" ? job : jobList([job])));
+    const { controller } = renderController({ request, initialWorkspace: seeded(job) });
 
     await waitFor(() => {
-      expect(intervalSpy).not.toHaveBeenCalledWith(expect.any(Function), 1000);
+      expect(controller().documentPage.selectedDocument?.status).toBe("processing");
     });
+    expect(timeoutSpy.mock.calls.some(([, delay]) => delay >= 5000)).toBe(false);
   });
 
   it("backs off and retries fallback polling after a transient detail failure", async () => {
@@ -680,9 +769,10 @@ describe("useDocumentController Workspace live updates", () => {
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
     const onModelConfigurationInvalidation = vi.fn();
+    const onEvaluationDocumentChanged = vi.fn();
 
     try {
-      renderController({ request, onModelConfigurationInvalidation });
+      renderController({ request, onModelConfigurationInvalidation, onEvaluationDocumentChanged });
 
       expect(WebSocketStub.instances).toHaveLength(1);
       request.mockClear();
@@ -703,10 +793,20 @@ describe("useDocumentController Workspace live updates", () => {
       expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(1);
       act(() => {
         WebSocketStub.instances[1].onmessage(
-          liveMessage(invalidation("model_configuration_changed", "2026-09-03T00:00:00.000Z")),
+          liveMessage(
+            invalidation("model_configuration_changed", "2026-09-03T00:00:00.000Z"),
+            {
+              type: "evaluation_document_changed",
+              document_id: "eval_1",
+              revision: 2,
+              deleted: false,
+              occurred_at: "2026-09-03T00:00:00.000Z",
+            },
+          ),
         );
       });
       expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(2);
+      expect(onEvaluationDocumentChanged).toHaveBeenCalledWith({ document_id: "eval_1", revision: 2, deleted: false });
     } finally {
       vi.useRealTimers();
     }
@@ -1010,6 +1110,8 @@ function renderController(props = {}) {
 
 function DocumentControllerHarness({
   workspaceId,
+  sessionId = "user_1",
+  hasApiAccess = true,
   initialWorkspace = {},
   isWorkspaceDeletionInProgress = false,
   documentRequests,
@@ -1017,7 +1119,9 @@ function DocumentControllerHarness({
   showList = false,
   showActionToast = vi.fn(),
   onWorkspaceCapacityRefresh,
+  onWorkspaceAccessRevalidation = onWorkspaceCapacityRefresh,
   onModelConfigurationInvalidation,
+  onEvaluationDocumentChanged,
   request = vi.fn(async () => jobList([])),
 }) {
   const resolvedDocumentRequests = {
@@ -1042,8 +1146,19 @@ function DocumentControllerHarness({
     ...documentRequests,
   };
 
+  const liveUpdates = useWorkspaceLiveUpdates({
+    workspaceId,
+    sessionId,
+    hasApiAccess,
+    isWorkspaceDeletionInProgress,
+    onWorkspaceAccessRevalidation,
+    onWorkspaceCapacityRefresh,
+    onModelConfigurationInvalidation,
+    onEvaluationDocumentChanged,
+  });
+
   const controller = useDocumentController({
-    apiBase: "/v1",
+    liveUpdates,
     initialWorkspace,
     templates: [],
     selectedUploadTemplateId: "",
@@ -1051,15 +1166,10 @@ function DocumentControllerHarness({
     documentRequests: resolvedDocumentRequests,
     showActionToast,
     showDocumentUploadToast: vi.fn(),
-    hasApiAccess: true,
-    hasWorkspaceApiAccess: true,
-    isAppBusy: false,
-    isWorkspaceDeletionInProgress,
+    hasApiAccess,
+    hasWorkspaceApiAccess: hasApiAccess,
     workspaceId,
-    sessionId: "user_1",
-    onWorkspaceAccessRevalidation: onWorkspaceCapacityRefresh,
-    onWorkspaceCapacityRefresh,
-    onModelConfigurationInvalidation,
+    sessionId,
     onActivePageChange: vi.fn(),
   });
 

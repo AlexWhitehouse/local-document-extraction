@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
-import type { LocalSourceObjectManifest, SourceObjectOwnerKind } from "./localSourceObjectManifest";
+import { SOURCE_OBJECT_MOVE_ITEMS_SCHEMA, type LocalSourceObjectManifest, type SourceObjectOwnerKind } from "./localSourceObjectManifest";
 
 export type SourceObjectMoveStatus = "running" | "completed" | "cancelled" | "stopped";
 
@@ -51,19 +51,6 @@ export type SourceObjectMoveItem = {
   old_local_key: string | null;
   created_at: string;
 };
-
-export const SOURCE_OBJECT_MOVE_ITEMS_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS source_object_move_items (
-    new_key TEXT PRIMARY KEY,
-    move_id TEXT NOT NULL,
-    workspace_id TEXT NOT NULL,
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    old_key TEXT,
-    old_local_key TEXT,
-    created_at TEXT NOT NULL
-  );
-`;
 
 const SCHEMA = `
   ${SOURCE_OBJECT_MOVE_ITEMS_SCHEMA}

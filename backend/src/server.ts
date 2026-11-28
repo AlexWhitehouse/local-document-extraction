@@ -339,14 +339,19 @@ const localExtractionRunner = createLocalExtractionRunner({
 
 localExtractionQueue.subscribe((job, capacity) => localExtractionRunner.run(job, capacity));
 
-const extractionRefills = new Set<Promise<void>>();
+const backgroundWork = new Set<Promise<void>>();
+
+function trackBackgroundWork(work: Promise<void>): Promise<void> {
+  const tracked = work.finally(() => backgroundWork.delete(tracked));
+  backgroundWork.add(tracked);
+
+  return tracked;
+}
 
 function refillExtraction(workspaceId?: string): Promise<void> {
   if (!localExtractionQueue.snapshot().accepting) return Promise.resolve();
-  const refill = localExtractionRunner.recover(workspaceId).finally(() => extractionRefills.delete(refill));
-  extractionRefills.add(refill);
 
-  return refill;
+  return trackBackgroundWork(localExtractionRunner.recover(workspaceId));
 }
 
 await retireGlobalModelConfiguration(stateDirectory);
@@ -358,18 +363,10 @@ await localExtractionRunner.recover();
 
 localResourceController.start();
 
-const recurringWork = new Set<Promise<void>>();
-
 const runRecurringWork = (description: string, work: () => Promise<void>) => {
-  const tracked = work()
-    .catch((error) => {
-      console.error(`${description} failed`, error);
-    })
-    .finally(() => {
-      recurringWork.delete(tracked);
-    });
-
-  recurringWork.add(tracked);
+  void trackBackgroundWork(work().catch((error) => {
+    console.error(`${description} failed`, error);
+  }));
 };
 
 const localEvaluationDocuments = createLocalEvaluationDocuments({
@@ -430,7 +427,7 @@ const application = createLocalApplication({
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
-  modelGatewayRequestTimeoutMs: String(configuration.modelGatewayRequestTimeoutMs),
+  modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
   diagnostics: async () => {
     const snapshot = {
@@ -510,7 +507,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     clearInterval(sourceObjectMoveTimer);
     removeMemoryPressureListener();
     localResourceController.stop();
-    await Promise.all([...recurringWork, ...extractionRefills]);
+    await Promise.all(backgroundWork);
   },
   stopServer: (force) => {
     if (force) localLiveUpdateHub.closeAll();

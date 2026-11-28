@@ -246,9 +246,9 @@ test("automatic jobs filter tags with any-match and classify using only metadata
     classify: async (environment, input) => {
       calls++;
       expect(environment).toMatchObject({
-        AI_MODEL: "classification/model",
-        MODEL_SUPPORTS_PDF_INPUT: "false",
-        MODEL_SUPPORTS_STRUCTURED_OUTPUT: "true",
+        model_name: "classification/model",
+        supports_pdf_input: false,
+        supports_structured_output: true,
       });
       expect(input.candidates.map(({ id }) => id)).toEqual(["tpl_finance", "tpl_invoice"]);
       expect(JSON.stringify(input.candidates)).not.toContain("PRIVATE FIELD GUIDANCE");
@@ -736,7 +736,7 @@ test("each classification round snapshots the current role without resetting pri
   await f
     .runner({
       classify: async (environment) => {
-        models.push(environment.AI_MODEL!);
+        models.push(environment.model_name);
 
         if (models.length === 1) {
           const configuration = f.store.getModelConfiguration()!;

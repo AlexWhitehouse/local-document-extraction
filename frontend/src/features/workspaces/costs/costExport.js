@@ -1,12 +1,12 @@
 import { statusLabel } from "../../../lib/status.js";
 import { Formatted } from "../../../lib/xlsx.js";
-import { STAGES } from "./costConstants.js";
+import { COST_STAGES, COST_STAGE_IDS } from "../../../../../shared/processingCosts.ts";
 import { sumItemCosts } from "./costFormat.js";
 import { fullyCosted } from "../../../../../shared/workspaceCosts.ts";
 
-const STAGE_IDS = [...STAGES.map((stage) => stage.id), "total"];
+const STAGE_IDS = [...COST_STAGE_IDS, "total"];
 
-const STAGE_COLUMNS = [...STAGES, { label: "Total" }].map((stage) => ({ header: stage.label, width: 18, format: "usd" }));
+const STAGE_COLUMNS = [...COST_STAGES, { label: "Total" }].map((stage) => ({ header: stage.label, width: 18, format: "usd" }));
 
 // Template groups are keyed by ID, so prefixes keep real templates apart from the synthetic rows.
 const OVERHEAD = "overhead";
@@ -126,7 +126,7 @@ function summarySheet({ overview, exported, label }) {
       ["From", new Formatted(new Date(range.start), hourly ? "datetime" : "date")],
       ["To", new Formatted(hourly ? new Date(range.end) : lastDay(range), hourly ? "datetime" : "date")],
       ["Total spend", usd(costs.total.amount)],
-      ...STAGES.map((stage) => [stage.label, usd(costs[stage.id].amount)]),
+      ...COST_STAGES.map((stage) => [stage.label, usd(costs[stage.id].amount)]),
       ["Uploads", exported.uploadCount],
       ["Documents", totals.documents],
       ["Pages", totals.pages],

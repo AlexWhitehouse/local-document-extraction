@@ -1,3 +1,4 @@
+import { TEMPLATE_DATA_TYPES } from "../../shared/templateVocabulary";
 import { parseJson } from "../../shared/json";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readTextFieldsResponse, readObjectResponse, readTemplateCreation } from "./testing/responseFixture";
@@ -23,6 +24,34 @@ import {
 } from "./localWorkspaceProductStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { validateTemplatePayload } from "./lib/validation";
+
+test("Workspace storage round-trips every supported Template field type after reopening", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "template-storage-vocabulary-"));
+  const location = { stateDirectory, workspaceId: "workspace_types" };
+  let store = createLocalWorkspaceProductStore(location);
+
+  try {
+    for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
+      store.createTemplate({
+        templateId: `tpl_${index}`,
+        name: `Type ${index}`,
+        description: null,
+        fields: [{ id: "value", name: "Value", description: "A value", data_type }],
+        createdAt: "2026-11-28T00:00:00.000Z",
+      });
+    }
+
+    store.close();
+    store = openLocalWorkspaceProductStore(location)!;
+
+    for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
+      expect(store.getTemplate(`tpl_${index}`)?.fields[0]?.data_type).toBe(data_type);
+    }
+  } finally {
+    store.close();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
 
 test("starter Templates use unique generated IDs and remain idempotent after edits, restart, and deletion", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-starter-template-"));

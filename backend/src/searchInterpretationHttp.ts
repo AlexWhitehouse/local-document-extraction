@@ -3,10 +3,9 @@ import { SEARCH_LIMITS, isIsoDate } from "../../shared/documentSearch";
 import { interpretCommand, type InterpretationSegment } from "./consumer/searchInterpretation";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
-import { withAuthorizedProductStore, type ProductServices } from "./localApplication";
+import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import {
-  assistantModelEnvironment,
-  assistantModelOf,
+  workspaceModelForRole,
   configurationMissing,
   createWorkspaceCredentialVault,
 } from "./workspaceModelConfiguration";
@@ -72,10 +71,10 @@ export async function handleSearchInterpretation({
 }: {
   product: ProductServices;
   request: Request;
-  modelGatewayRequestTimeoutMs: string;
+  modelGatewayRequestTimeoutMs: number;
 }): Promise<Response> {
   const response = await withAuthorizedProductStore(product, request, async ({ store, signal: workspaceSignal, workspace, canReadCosts }) => {
-    const callTimeoutMs = Math.max(1, Math.min(60_000, Number(modelGatewayRequestTimeoutMs) || 60_000));
+    const callTimeoutMs = Math.max(1, Math.min(60_000, modelGatewayRequestTimeoutMs));
     // Only the client or Workspace deletion cancels; the deadline is a model failure, not a cancellation.
     const cancelled = AbortSignal.any([request.signal, workspaceSignal]);
     // Each call has its own gateway timeout; the overall deadline leaves the correction attempt a full call.
@@ -104,18 +103,19 @@ export async function handleSearchInterpretation({
         configuration.credential_ciphertext,
       );
 
-      const environment = assistantModelEnvironment(configuration, {
+      const environment = {
+        ...workspaceModelForRole(configuration, "assistant"),
         credential,
         workspaceId: workspace.id,
-        requestTimeoutMs: String(callTimeoutMs),
-      });
+        requestTimeoutMs: callTimeoutMs,
+      };
 
       const interpretation = await interpretCommand(
         {
           ...environment,
           modelCallObserver: store.workspaceModelCallObserver({
             purpose: "search",
-            model: assistantModelOf(configuration).model_name,
+            model: environment.model_name,
             configurationRevision: configuration.revision,
             now: () => new Date().toISOString(),
           }),

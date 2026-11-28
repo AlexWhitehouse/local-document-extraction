@@ -9,7 +9,7 @@ import { createLocalAuth } from "./localAuth";
 import { RetryableError } from "./consumer/modelGateway";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import type { LocalWorkspaceExtractionJobSummary } from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";

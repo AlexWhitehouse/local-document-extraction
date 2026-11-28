@@ -19,7 +19,7 @@ import { parseExpectedAnswerSet, referenceFields, type ExpectedAnswerSet } from 
 import { HttpError } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { boundLocalApiBody } from "./localApiBodyLimit";
-import { attachmentDisposition, countLocalSourceFilePages, releaseWhenDone } from "./localApplication";
+import { attachmentDisposition, countLocalSourceFilePages, releaseWhenDone } from "./localSourceFileHttp";
 import type { LocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import type { EvaluationDocumentSourceAccess } from "./localEvaluations";
@@ -27,7 +27,7 @@ import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
-import { listLocalWorkspaceIds } from "./localSourceFileRetention";
+import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 import { ensurePrivateStateDirectory } from "./localStatePaths";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
@@ -44,7 +44,8 @@ import type {
   LocalWorkspaceProductStoreHandle,
   LocalWorkspaceProductStoreRegistry,
 } from "./localWorkspaceProductStoreRegistry";
-import type { LocalRetainedSourceObjects, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
+import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
+import type { HeldRetainedObjectDestination, LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import {
   workspaceSourceStorageResolver,
   type LocalSourceStorageDestinations,
@@ -592,7 +593,7 @@ export function createLocalEvaluationDocuments({
   };
 
   const retryDeletions = async () => {
-    for (const workspaceId of await listLocalWorkspaceIds(stateDirectory)) {
+    for (const workspaceId of await discoverWorkspaceProductDatabaseIds(stateDirectory)) {
       if (!workspaceControl.workspaceExists({ workspaceId })) continue;
       let lease;
 
@@ -849,10 +850,6 @@ function saveStatus(
   return { save_available: reason === null, reason };
 }
 
-/**
- * Uploads a library original before its entry commits. The manifest entry is recorded first so a crash
- * or late write can always be found; recovery links it only if the committed entry references it.
- */
 async function publishOriginal({
   objects,
   destination,
@@ -863,8 +860,7 @@ async function publishOriginal({
   signal,
 }: {
   objects?: LocalRetainedSourceObjects;
-  /** Resolved when the save started; null when no bucket was available then. */
-  destination: RetainedObjectDestination | null;
+  destination: HeldRetainedObjectDestination | null;
   workspaceId: string;
   documentId: string;
   mimeType: string;
@@ -874,34 +870,27 @@ async function publishOriginal({
   if (!objects || !destination)
     throw new SourceUnavailableError("Object storage is not available for library originals");
   const objectKey = destination.documentKeyFor({ workspaceId, documentId, mimeType });
-  const file = Bun.file(path);
 
-  try {
-    objects.manifest.prepare({
-      objectKey,
-      destinationId: destination.id,
-      workspaceId,
-      ownerKind: OWNER_KIND,
-      ownerId: documentId,
-      byteSize: file.size,
-    });
-  } catch (error) {
-    console.warn("Library object manifest entry could not be recorded", error);
-    throw new SourceUnavailableError("The original could not be saved");
-  }
-
-  try {
-    await destination.store.put({ key: objectKey, file, mimeType });
-    signal.throwIfAborted();
-  } catch (error) {
-    objects.manifest.markDeleting({ objectKey });
-
-    if (signal.aborted) throw error;
-    console.warn("Library original could not be saved to object storage", error);
-    throw new SourceUnavailableError("The original could not be saved");
-  }
-
-  return objectKey;
+  return publishLocalRetainedSourceObject({
+    destination,
+    manifest: objects.manifest,
+    objectKey,
+    workspaceId,
+    ownerKind: OWNER_KIND,
+    ownerId: documentId,
+    file: Bun.file(path),
+    mimeType,
+    signal,
+    onPrepareFailure: ({ error }) => {
+      console.warn("Library object manifest entry could not be recorded", error);
+      throw new SourceUnavailableError("The original could not be saved");
+    },
+    onUploadFailure: ({ error }) => {
+      if (signal.aborted) throw error;
+      console.warn("Library original could not be saved to object storage", error);
+      throw new SourceUnavailableError("The original could not be saved");
+    },
+  });
 }
 
 async function writeBounded(

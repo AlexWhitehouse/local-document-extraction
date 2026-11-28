@@ -1,18 +1,13 @@
 import { commitDelegatedProductMutation } from "./localActor";
 import { isJsonObject, isJsonArray, isNumber, parseJson, isString } from "../../shared/json";
-import {
-  withAuthorizedProductStore,
-  handleRetainedSourceFileRead,
-  errorResponse,
-  httpErrorResponse,
-  type ProductServices,
-} from "./localApplication";
 import type { DocumentPacket } from "./localDocumentProcessingStore";
+import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
+import { handleRetainedSourceFileRead } from "./localSourceFileHttp";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { validateSplitPlan, DocumentAssessmentValidationError } from "./consumer/documentAssessment";
 import { renderPdfPagePreview, verifyPdfBlankPages, PdfPageSelectionError } from "./lib/pdfPageOperations";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import {
   PdfSourceFileCapacityError,
   PdfSourceFileLimitError,

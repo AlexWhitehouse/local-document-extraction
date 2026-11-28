@@ -1,26 +1,20 @@
-import { randomUUID } from "node:crypto";
-import { McpServer, createMcpHandler, type CallToolResult } from "@modelcontextprotocol/server";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
+import { isJsonObject, parseJson } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import { boundLocalApiBody } from "../localApiBodyLimit";
-import type { ProductServices } from "../localApplication";
+import type { ProductServices } from "../localProductHttpAccess";
 import { publicDocumentPacket } from "../localDocumentProcessingHttp";
-import { LocalWorkspaceControlError } from "../localWorkspaceControl";
-import type { LocalWorkspaceProductStoreHandle } from "../localWorkspaceProductStoreRegistry";
 import type { McpAuthorization } from "./authorization";
 import type { DelegatedActor } from "./grants";
 import { createMcpMaintenance } from "./maintenance";
 import { createMcpManagement } from "./management";
 import { createMcpOperationStore } from "./operations";
 import type { McpScope } from "./scopes";
+import { registerMcpTool, toolResult, type McpRuntimeServices, type McpToolContext } from "./tools";
 import { registerMcpProductTools } from "./productTools";
 import { handleMcpApproval, registerMcpApprovalTools, mcpActionScope } from "./approvals";
 import { actorFor } from "./grants";
-import type { LocalWorkspaceDeletion } from "../localWorkspaceDeletion";
-import type { LocalQueuedExtractionJob } from "../localExtractionQueue";
-import type { LocalLiveUpdateHub } from "../localLiveUpdateHub";
-import { createLocalSubmissionAdmission } from "../localSubmissionAdmission";
 import { createMcpUploadStore, handleMcpUpload, handleMcpSource, registerMcpUploadTools } from "./uploads";
 
 const id = z.string().min(1).max(200);
@@ -28,82 +22,6 @@ const id = z.string().min(1).max(200);
 const paging = { cursor: z.string().max(2048).optional(), limit: z.number().int().min(1).max(50).default(25) };
 
 const cursorSchema = z.object({ createdAt: z.string(), jobId: z.string() });
-
-export type McpToolContext = {
-  requiredScopes: Map<string, McpScope>;
-  signal: AbortSignal;
-  runtime: McpRuntimeServices;
-  actor: DelegatedActor;
-  authorization: McpAuthorization;
-  product: ProductServices;
-  operations: ReturnType<typeof createMcpOperationStore>;
-  assert(scope: McpScope): void;
-  withStore<T>(scope: McpScope, work: (store: LocalWorkspaceProductStoreHandle) => T | Promise<T>): Promise<T>;
-  url(path: string): string;
-};
-
-export type McpRuntimeServices = {
-  workspaceDeletion?: LocalWorkspaceDeletion | null;
-  maxSourceFileBytes: number;
-  modelGatewayRequestTimeoutMs: string;
-  scheduleQueuedJob: (job: LocalQueuedExtractionJob) => void | Promise<void>;
-  liveUpdateHub?: LocalLiveUpdateHub;
-  onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void;
-  admission: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
-};
-
-function result(output: JsonObject): CallToolResult {
-  const text = JSON.stringify(output);
-
-  if (Buffer.byteLength(text) > 256 * 1024) throw new HttpError(413, "mcp_result_too_large", "The result is too large. Request fewer records or open it in the application.");
-
-  return { content: [{ type: "text", text }], structuredContent: output };
-}
-
-export function toolResult<T extends object>(value: T): JsonObject {
-  const valueJson = parseJson(JSON.stringify(value));
-
-  if (!isJsonObject(valueJson)) throw new Error("MCP tools must return an object");
-
-  return valueJson;
-}
-
-export function registerMcpTool<Fields extends Record<string, z.ZodType>>(
-  server: McpServer, context: McpToolContext, name: string, scope: McpScope,
-  description: string, schema: z.ZodObject<Fields>,
-  work: (input: z.output<z.ZodObject<Fields>>) => Promise<JsonObject> | JsonObject,
-  mutation = false,
-) {
-  context.requiredScopes.set(name, scope);
-
-  if (!context.actor.scopes.includes(scope) || !context.authorization.grants.active(context.actor.grantId).scopes.includes(scope)) return;
-
-  server.registerTool(name, { description, inputSchema: schema,
-    annotations: { readOnlyHint: !mutation, destructiveHint: mutation, idempotentHint: !mutation, openWorldHint: false },
-  }, async (input) => {
-    const requestId = randomUUID();
-    const startedAt = performance.now();
-
-    try {
-      context.assert(scope);
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "started" });
-
-      const output = await work(input);
-
-      // Revocation during an awaited read must also prevent delivery of data.
-      context.assert(scope);
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "completed" });
-      context.authorization.grants.touch(context.actor.grantId);
-
-      return result({ ...output, duration_ms: Math.round(performance.now() - startedAt) });
-    } catch (error) {
-      const code = error instanceof HttpError ? error.code : error instanceof LocalWorkspaceControlError ? error.code : "mcp_operation_failed";
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: code });
-
-      return { ...result({ error: { code, message: error instanceof HttpError || error instanceof LocalWorkspaceControlError ? error.message : "The action could not be completed. Try again." } }), isError: true };
-    }
-  });
-}
 
 export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; runtime: McpRuntimeServices }) {
   const { product, authorization } = input;

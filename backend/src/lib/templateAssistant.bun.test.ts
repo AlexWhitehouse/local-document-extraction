@@ -1,5 +1,5 @@
 import { jsonPath, jsonArray, jsonObject } from "../testing/jsonFixture";
-import type { DataType } from "./types";
+import type { TemplateDataType } from "../../../shared/templateVocabulary";
 import type { JsonValue } from "../../../shared/json";
 import { describe, expect, it } from "bun:test";
 import {
@@ -16,7 +16,7 @@ import {
 } from "../../../shared/templateAssistant";
 import { validateTemplatePayload } from "./validation";
 
-const field = (name = "Total", description = "Exact amount", data_type: DataType = "number") => ({
+const field = (name = "Total", description = "Exact amount", data_type: TemplateDataType = "number") => ({
   name,
   description,
   data_type,

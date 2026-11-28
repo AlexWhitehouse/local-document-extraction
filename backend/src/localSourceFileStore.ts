@@ -1,15 +1,9 @@
+import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { publishSourceFile } from "./localSourcePublication";
 import { readPdfSourceView, writePdfSourceView, deletePdfSourceView, type LocalPdfSourceView } from "./localPdfSourceView";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
-
-const EXTENSION_BY_MIME_TYPE = new Map([
-  ["image/png", "png"],
-  ["image/jpeg", "jpg"],
-  ["image/webp", "webp"],
-  ["application/pdf", "pdf"],
-]);
 
 export type LocalEvaluationDocumentDirectory = {
   workspaceId: string;
@@ -216,7 +210,7 @@ function ownedSourceFileKey(
 ): string {
   assertIdentifier(workspaceId, "Workspace ID");
   assertIdentifier(ownerId, owners === "jobs" ? "Extraction job ID" : "Evaluation document ID");
-  const extension = EXTENSION_BY_MIME_TYPE.get(mimeType);
+  const extension = sourceFileExtension(mimeType);
 
   if (!extension) throw new Error("Unsupported Source file MIME type");
 

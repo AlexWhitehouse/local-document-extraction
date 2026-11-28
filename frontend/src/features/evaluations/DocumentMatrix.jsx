@@ -1,5 +1,6 @@
 import { pluralize } from "../../lib/text.js";
 import { statusLabel } from "../../lib/status.js";
+import { fieldIdentity, scalarValue } from "../../../../shared/expectedAnswers.ts";
 import { isJsonObject } from "../../../../shared/json.ts";
 import React, { useState } from "react";
 import { getDataTypeLabel } from "../templates/templateFields.js";
@@ -23,9 +24,7 @@ import {
   answerSignature,
   bestCandidateId,
   candidateAccuracy,
-  fieldIdentity,
   linkAlignments,
-  scalarValue,
   scoreCandidate,
   tableAnswerRows,
   tableColumns,

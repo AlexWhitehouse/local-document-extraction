@@ -1,8 +1,6 @@
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
-
 import type { LocalSourceFileStore } from "./localSourceFileStore";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
+import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 
 const DEFAULT_FAILED_SOURCE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -57,7 +55,7 @@ export function createLocalSourceFileRetention({
     snapshot.lastStartedAt = new Date(startedAt).toISOString();
     snapshot.runs += 1;
     const failedBefore = new Date(startedAt - failedSourceRetentionMs).toISOString();
-    const workspaceIds = await listLocalWorkspaceIds(stateDirectory);
+    const workspaceIds = await discoverWorkspaceProductDatabaseIds(stateDirectory);
     let visited = 0;
 
     for (const workspaceId of workspaceIds) {
@@ -143,16 +141,4 @@ export function createLocalSourceFileRetention({
     },
     snapshot: () => ({ ...snapshot }),
   };
-}
-
-export async function listLocalWorkspaceIds(stateDirectory: string): Promise<string[]> {
-  const workspaceDirectory = join(stateDirectory, "data", "workspaces");
-  const entries = await readdir(workspaceDirectory, { withFileTypes: true }).catch(() => []);
-
-  return entries.flatMap((entry) => {
-    if (!entry.isFile() || !entry.name.endsWith(".sqlite")) return [];
-    const workspaceId = entry.name.slice(0, -".sqlite".length);
-
-    return /^[a-zA-Z0-9_-]+$/.test(workspaceId) ? [workspaceId] : [];
-  });
 }

@@ -1,106 +1,26 @@
-import { isString, isNumber, isBoolean, isJsonObject } from "../../../../shared/json.ts";
+import {
+  calendarDateValue,
+  fieldIdentity,
+  isBlankValue as blankCell,
+  isExpectedScalarType,
+  scalarValue as storedScalarValue,
+} from "../../../../shared/expectedAnswers.ts";
+import { isJsonObject } from "../../../../shared/json.ts";
 import { hydrateFieldFromTemplate } from "../templates/templateFields.js";
 
-export const fieldIdentity = (field) => `${field.name.trim().toLocaleLowerCase()}:${field.data_type}`;
+export { blankCell, fieldIdentity };
 
-const text = (value) =>
-  value
-    .normalize("NFKC")
-    .toLocaleLowerCase()
-    .replace(/[\p{P}\p{S}]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-const invalid = () => ({ valid: false });
-
+// Drafts can carry the chosen input order. Saved expected values and row keys use storedScalarValue.
 export function scalarValue(value, type, exact = false, dateOrder) {
-  if (value === null || value === undefined || (isString(value) && !value.trim())) return invalid();
-
-  if (type === "string") return isString(value) ? { valid: true, value: exact ? value : text(value) } : invalid();
-
-  if (type === "number") {
-    if (isNumber(value)) return Number.isFinite(value) ? { valid: true, value } : invalid();
-
-    if (!isString(value)) return invalid();
-    const cleaned = value.trim().replace(/^[£$€]\s*/, "");
-
-    if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(cleaned)) return invalid();
-    const number = Number(cleaned.replaceAll(",", ""));
-
-    return Number.isFinite(number) ? { valid: true, value: number } : invalid();
-  }
-
-  if (type === "boolean") {
-    if (isBoolean(value)) return { valid: true, value };
-
-    if (isString(value) && /^(true|false|yes|no)$/i.test(value.trim()))
-      return { valid: true, value: /^(true|yes)$/i.test(value.trim()) };
-
-    return invalid();
-  }
-
-  if (type === "date" && isString(value)) {
-    const source = value.trim();
-    let year, month, day;
-    let match = source.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-
-    if (match) [, year, month, day] = match.map(Number);
-    else {
-      match = source.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
-
-      if (match) {
-        const a = Number(match[1]),
-          b = Number(match[2]);
-
-        if (!dateOrder && a <= 12 && b <= 12 && a !== b) return invalid();
-        year = Number(match[3]);
-        month = dateOrder === "dmy" ? b : dateOrder === "mdy" ? a : a > 12 ? b : a;
-        day = dateOrder === "dmy" ? a : dateOrder === "mdy" ? b : a > 12 ? a : b;
-      } else {
-        const months = [
-          "january",
-          "february",
-          "march",
-          "april",
-          "may",
-          "june",
-          "july",
-          "august",
-          "september",
-          "october",
-          "november",
-          "december",
-        ];
-
-        match = source.toLowerCase().match(/^(?:(\d{1,2})\s+([a-z]+)|([a-z]+)\s+(\d{1,2})),?\s+(\d{4})$/);
-
-        if (!match) return invalid();
-        day = Number(match[1] || match[4]);
-        year = Number(match[5]);
-        const name = match[2] || match[3];
-        month = months.findIndex((m) => m === name || m.slice(0, 3) === name) + 1;
-      }
-    }
-
-    const date = new Date(Date.UTC(year, month - 1, day));
-
-    return year >= 1000 &&
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-      ? { valid: true, value: date.toISOString().slice(0, 10) }
-      : invalid();
-  }
-
-  return invalid();
+  return type === "date" && dateOrder ? calendarDateValue(value, dateOrder) : storedScalarValue(value, type, exact);
 }
 
 // The app uses DD/MM/YYYY. Keep other unambiguous formats supported, but interpret
 // ambiguous candidate dates using that day-first convention.
 function candidateValue(value, type, exact = false) {
-  const normalized = scalarValue(value, type, exact);
+  const normalized = storedScalarValue(value, type, exact);
 
-  return type === "date" && !normalized.valid ? scalarValue(value, type, exact, "dmy") : normalized;
+  return type === "date" && !normalized.valid ? calendarDateValue(value, "dmy") : normalized;
 }
 
 // The gateway supports both row arrays and structured { columns, rows } answers.
@@ -165,7 +85,7 @@ export function tableSchemaChanges(previous, next) {
 // User-entered expected dates have an explicit order and are stored as ISO dates.
 export function normalizeReferenceDates(field, reference, dateOrder) {
   const normalize = (value) => {
-    const parsed = scalarValue(value, "date", false, dateOrder);
+    const parsed = calendarDateValue(value, dateOrder);
 
     return parsed.valid ? parsed.value : value;
   };
@@ -199,7 +119,7 @@ const valueProblem = (type) =>
 export function referenceProblem(field, reference, dateOrder) {
   if (reference.absent) return null;
 
-  if (["string", "number", "boolean", "date"].includes(field.data_type))
+  if (isExpectedScalarType(field.data_type))
     return scalarValue(reference.value, field.data_type, reference.exact, dateOrder).valid
       ? null
       : { message: valueProblem(field.data_type), control: "value" };
@@ -259,7 +179,7 @@ export function referenceProblem(field, reference, dateOrder) {
         column: column.key,
         control: "status",
       };
-    const keys = reference.value.map((row) => scalarValue(row[column.key], column.data_type).value);
+    const keys = reference.value.map((row) => storedScalarValue(row[column.key], column.data_type).value);
 
     if (new Set(keys).size !== keys.length)
       return {
@@ -274,8 +194,6 @@ export function referenceProblem(field, reference, dateOrder) {
 export const validateReference = (field, reference, dateOrder) =>
   referenceProblem(field, reference, dateOrder)?.message || "";
 
-export const blankCell = (value) => value === undefined || value === null || (isString(value) && !value.trim());
-
 export function tableCellMatches(column, actual, expected, state, exact = false, rowPresent = true) {
   if (state === "ignored") return true;
 
@@ -284,7 +202,7 @@ export function tableCellMatches(column, actual, expected, state, exact = false,
   if (state === "absent") return blankCell(actual);
 
   const a = candidateValue(actual, column.data_type, exact),
-    e = scalarValue(expected, column.data_type, exact);
+    e = storedScalarValue(expected, column.data_type, exact);
 
   return a.valid && e.valid && a.value === e.value;
 }
@@ -309,10 +227,10 @@ export function scoreField(field, raw, reference, referenceField = field, option
 
   if (field.data_type === "array<object>")
     return scoreTable(field, found ? raw.answer : null, reference, referenceField, options.columns || {});
-  const expected = scalarValue(reference.value, field.data_type, reference.exact);
+  const expected = storedScalarValue(reference.value, field.data_type, reference.exact);
 
   if (!expected.valid) return { state: "Needs review" };
-  const actual = found ? candidateValue(raw.answer, field.data_type, reference.exact) : invalid();
+  const actual = found ? candidateValue(raw.answer, field.data_type, reference.exact) : { valid: false };
   const matches = actual.valid && actual.value === expected.value;
 
   return { state: matches ? "Match" : "Mismatch", matched: matches ? 1 : 0, total: 1, kind: "field" };
@@ -357,7 +275,7 @@ function scoreTable(field, value, reference, referenceField, mappings) {
 
       const normalized = actual
         ? candidateValue(row?.[column.key], column.data_type)
-        : scalarValue(row?.[column.key], column.data_type);
+        : storedScalarValue(row?.[column.key], column.data_type);
 
       return normalized.valid ? normalized.value : null;
     });
@@ -544,9 +462,7 @@ function tableColumnPairs(expectedField, actualField, mappings = {}) {
 }
 
 export function tableCellsEqual(column, a, b, exact = false) {
-  const blank = (value) => value === undefined || value === null || (isString(value) && !value.trim());
-
-  if (blank(a) || blank(b)) return blank(a) && blank(b);
+  if (blankCell(a) || blankCell(b)) return blankCell(a) && blankCell(b);
 
   const left = candidateValue(a, column.data_type, exact),
     right = candidateValue(b, column.data_type, exact);
@@ -583,7 +499,7 @@ export function alignTableRows(definition, reference, sources) {
       const value =
         keyColumn &&
         (sources[sourceIndex].expected
-          ? scalarValue(row[keyColumn.key], keyColumn.data_type)
+          ? storedScalarValue(row[keyColumn.key], keyColumn.data_type)
           : candidateValue(row[keyColumn.key], keyColumn.data_type));
 
       let key = keyColumn ? (value.valid ? `key:${JSON.stringify(value.value)}` : `row:${index}`) : `position:${index}`;

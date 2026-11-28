@@ -1,7 +1,8 @@
 import { parseJson, isString, isNumber, isBoolean } from "../../shared/json";
+import { isTemplateDataType, type TemplateDataType } from "../../shared/templateVocabulary";
 import ExcelJS from "exceljs";
 
-import type { DataType, FieldDefinition } from "./lib/types";
+import type { FieldDefinition } from "./lib/types";
 import type {
   LocalWorkspaceExtractionJobExport as StoredExtractionJobExport,
   LocalWorkspaceExtractionResult as StoredExtractionResult,
@@ -50,7 +51,7 @@ type ExportColumn = {
   key: string;
   fieldId?: string;
   heading: string;
-  dataType?: DataType;
+  dataType?: TemplateDataType;
   path?: string[];
   statusTarget?: boolean;
 };
@@ -259,7 +260,7 @@ function collectHeaderExtractionColumns(group: TemplateGroup): ExportColumn[] {
       return answer !== null && answer !== undefined ? [answer] : [];
     });
 
-    const discoveredPaths = new Map<string, { path: string[]; headingPath?: string[]; dataType?: DataType }>();
+    const discoveredPaths = new Map<string, { path: string[]; headingPath?: string[]; dataType?: TemplateDataType }>();
 
     const expectedColumns = readObjectSchemaColumns(field.description);
 
@@ -533,8 +534,8 @@ function schemaColumn(value: WorkbookValue, fallbackKey: string | number = ""): 
 function discoverObjectPaths(
   value: WorkbookObject,
   parent: string[] = [],
-): Array<{ path: string[]; dataType?: DataType }> {
-  const paths: Array<{ path: string[]; dataType?: DataType }> = [];
+): Array<{ path: string[]; dataType?: TemplateDataType }> {
+  const paths: Array<{ path: string[]; dataType?: TemplateDataType }> = [];
 
   for (const key of Object.keys(value).sort((left, right) => left.localeCompare(right))) {
     const child = value[key];
@@ -564,7 +565,7 @@ function readPath(value: WorkbookValue, path: string[]): WorkbookValue {
   return current;
 }
 
-function cellValue(value: WorkbookValue, dataType?: DataType): WorkbookValue {
+function cellValue(value: WorkbookValue, dataType?: TemplateDataType): WorkbookValue {
   if (value === null || value === undefined) {
     return null;
   }
@@ -735,19 +736,8 @@ function readableObjectKey(value: string): string {
   return words.map((word) => `${word[0]?.toUpperCase() || ""}${word.slice(1)}`).join(" ") || value;
 }
 
-function readDataType(value: WorkbookValue): DataType | undefined {
+function readDataType(value: WorkbookValue): TemplateDataType | undefined {
   const normalized = String(value || "").trim();
 
-  switch (normalized) {
-    case "string":
-    case "number":
-    case "boolean":
-    case "date":
-    case "object":
-    case "array":
-    case TABLE_DATA_TYPE:
-      return normalized;
-    default:
-      return undefined;
-  }
+  return isTemplateDataType(normalized) ? normalized : undefined;
 }

@@ -104,6 +104,54 @@ describe("isolated PDF page operations", () => {
     expect(operations.snapshot()).toEqual({ active: 0, queued: 0 });
   });
 
+  it("closes idle workers and drains admitted operations in order", async () => {
+    const source = await fixture();
+    const operations = createPdfPageOperations({ maxConcurrent: 1 });
+    const readStarted = Promise.withResolvers<void>();
+    const readAllowed = Promise.withResolvers<void>();
+    const reads: number[] = [];
+
+    const run = (page: number) => {
+      const input = new class extends Blob {
+        override async arrayBuffer() {
+          if (page === 1) {
+            readStarted.resolve();
+            await readAllowed.promise;
+          }
+
+          reads.push(page);
+
+          return super.arrayBuffer();
+        }
+      }([source]);
+
+      return operations.materialize(input, [[page]]);
+    };
+
+    await operations.materialize(source, [[4]]);
+    expect(operations.diagnostics()).toEqual({ active: 0, queued: 0, idle: 1, spawned: 1 });
+    const admitted = Promise.all([run(1), run(2), run(3)]);
+    await readStarted.promise;
+    const closing = operations.close();
+    const repeatClose = operations.close();
+
+    const drained = closing.then(() => {
+      expect(reads).toEqual([1, 2, 3]);
+      expect(operations.diagnostics()).toEqual({ active: 0, queued: 0, idle: 0, spawned: 4 });
+    });
+
+    try {
+      expect(repeatClose).toBe(closing);
+      await expect(operations.materialize(source, [[4]])).rejects.toMatchObject({
+        code: "pdf_validation_capacity_unavailable",
+      });
+      expect(operations.diagnostics()).toEqual({ active: 1, queued: 2, idle: 0, spawned: 1 });
+    } finally {
+      readAllowed.resolve();
+      await Promise.all([admitted, drained, repeatClose]);
+    }
+  });
+
   it("cancels a running process and sanitizes malformed source errors", async () => {
     const operations = createPdfPageOperations();
     const controller = new AbortController();

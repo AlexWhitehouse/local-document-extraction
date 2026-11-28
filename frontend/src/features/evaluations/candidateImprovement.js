@@ -1,5 +1,6 @@
 import { buildEvaluationEvidence } from "../../../../shared/evaluationEvidence.ts";
-import { candidateAccuracy, fieldIdentity, linkAlignments, scoreCandidate, tableColumns } from "./evaluationScoring.js";
+import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
+import { candidateAccuracy, linkAlignments, scoreCandidate, tableColumns } from "./evaluationScoring.js";
 
 // Template assistance from Evaluation results: failing fields with their verified Expected answers,
 // and before/after accuracy when an edited copy of a candidate is tested on the same documents.

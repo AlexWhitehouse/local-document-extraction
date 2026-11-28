@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileTypes.ts";
 import React from "react";
 import { formatUploadLimit } from "./sourceFileValidation.js";
 import { pluralize } from "../../lib/text";
@@ -14,7 +15,7 @@ export function DocumentUploadPanel({
   sourceFiles = [],
   rejections = [],
   disabled = false,
-  maxSourceFileBytes = 10 * 1024 * 1024,
+  maxSourceFileBytes = DEFAULT_MAX_SOURCE_FILE_BYTES,
   onSelectSourceFiles,
   onRemoveSourceFile,
   tourTarget,

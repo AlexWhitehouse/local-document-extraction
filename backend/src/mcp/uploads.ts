@@ -5,7 +5,8 @@ import type { Database } from "bun:sqlite";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { parseLocalMultipartSubmission } from "../localMultipartSubmission";
-import { countLocalSourceFilePages, handleLocalDocumentSubmission, handleTemplateGeneration, handleRetainedSourceFileRead } from "../localApplication";
+import { handleLocalDocumentSubmission, handleTemplateGeneration } from "../localProductHttp";
+import { countLocalSourceFilePages, handleRetainedSourceFileRead } from "../localSourceFileHttp";
 import { handleTemplateAssistance } from "../localTemplateAssistance";
 import { HttpError } from "../lib/http";
 import type { LocalSession } from "../localAuth";
@@ -14,8 +15,7 @@ import type { DelegatedActor } from "./grants";
 import { actorFor } from "./grants";
 import { mcpClient, assertMcpBrowserSession } from "./management";
 import { approvalResponse } from "./approvals";
-import { registerMcpTool, type McpToolContext } from "./server";
-import { findMcpSubmissionResult } from "./operations";
+import { findMcpSubmissionResult, registerMcpTool, type McpToolContext } from "./tools";
 
 type Upload = {
   id: string; grant_id: string; workspace_id: string; scope: "documents:submit" | "templates:write";

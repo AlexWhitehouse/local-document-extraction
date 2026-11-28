@@ -1,4 +1,5 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
+import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -8,13 +9,11 @@ import {
   open,
   readFile,
   readdir,
-  realpath,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   collectInstallerConfiguration,
@@ -24,7 +23,6 @@ import {
 } from "./installerConfiguration";
 import { collectSourceStorageSettings, probeS3SourceStorage } from "./sourceStorageSetup";
 import {
-  hasSystemErrorCode,
   privateDirectory,
   runApplicationCommand,
   runningInstallation,
@@ -56,85 +54,6 @@ const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const exists = async (path: string) => Boolean(await lstat(path).catch(() => null));
 
-const within = (parent: string, child: string) => {
-  const path = relative(parent, child);
-
-  return path === "" || (!path.startsWith(`..${sep}`) && path !== ".." && !path.startsWith(sep));
-};
-
-// Resolve symlink ancestors even when the destination does not exist yet.
-async function canonicalPath(path: string): Promise<string> {
-  const absolute = resolve(path);
-
-  try {
-    return await realpath(absolute);
-  } catch (error) {
-    if (!hasSystemErrorCode(error, "ENOENT")) throw error;
-    const parent = dirname(absolute);
-
-    if (parent === absolute) throw error;
-
-    return join(await canonicalPath(parent), relative(parent, absolute));
-  }
-}
-
-async function validateDirectories(paths: string[], source: string) {
-  const protectedRoots = await Promise.all(
-    [
-      "/",
-      "/tmp",
-      "/var/tmp",
-      "/var",
-      "/usr",
-      "/opt",
-      "/etc",
-      "/bin",
-      "/sbin",
-      "/Applications",
-      "/Library",
-      "/Users",
-      "/home",
-      "/root",
-      homedir(),
-      tmpdir(),
-      process.cwd(),
-      source,
-      dirname(source),
-      ...[
-        "Documents",
-        "Downloads",
-        "Desktop",
-        "Library",
-        "Applications",
-        ".config",
-        ".local/share",
-        ".local/state",
-        ".local/bin",
-      ].map((path) => join(homedir(), path)),
-      ...[process.env.XDG_CONFIG_HOME, process.env.XDG_DATA_HOME, process.env.XDG_STATE_HOME].filter(
-        (path): path is string => Boolean(path),
-      ),
-    ].map(canonicalPath),
-  );
-
-  for (const path of paths) {
-    if (protectedRoots.some((protectedRoot) => within(path, protectedRoot)))
-      throw new Error(
-        "Choose dedicated application, configuration, and state subdirectories; broad filesystem/home/working/temporary roots are not allowed.",
-      );
-  }
-
-  for (let first = 0; first < paths.length; first += 1) {
-    for (let second = first + 1; second < paths.length; second += 1) {
-      if (within(paths[first]!, paths[second]!) || within(paths[second]!, paths[first]!)) {
-        throw new Error(
-          "Application, configuration, and state directories must be separate, non-overlapping directories.",
-        );
-      }
-    }
-  }
-}
-
 async function ensureArchiveSafe(directory: string) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
     if (
@@ -156,10 +75,13 @@ async function ensureArchiveSafe(directory: string) {
 async function install() {
   const { values, required } = argumentsMap();
   const source = resolve(required("--source"));
-  const root = await canonicalPath(required("--install-dir"));
-  const configDirectory = await canonicalPath(required("--config-dir"));
-  const state = await canonicalPath(required("--state-dir"));
-  await validateDirectories([root, configDirectory, state], source);
+
+  const { root, configDirectory, state } = await resolveInstallationDirectories({
+    root: required("--install-dir"),
+    configDirectory: required("--config-dir"),
+    state: required("--state-dir"),
+    source,
+  });
 
   for (const ownedPath of [
     join(root, "runtimes"),
@@ -186,7 +108,7 @@ async function install() {
     const bunVersion = packageJson.packageManager.replace(/^bun@/, "");
     const runtimeBin = join(root, "runtimes", `bun-${bunVersion}`, "bin");
 
-    if ((await canonicalPath(runtimeBin)) !== runtimeBin)
+    if ((await canonicalInstallationPath(runtimeBin)) !== runtimeBin)
       throw new Error("The application runtime directory must not contain symbolic links.");
     await privateDirectory(runtimeBin);
     const bun = join(runtimeBin, "bun");

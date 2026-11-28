@@ -11,7 +11,7 @@ import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from 
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import type { LocalWorkspaceExtractionJobSummary } from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 

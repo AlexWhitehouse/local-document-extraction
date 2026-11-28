@@ -23,3 +23,5 @@ First-time terminal installs ask conditional questions for optional public-origi
 Upgrades keep state and machine secrets. Backups must include the matching databases and keys. Automatic downgrade and database rollback are not guaranteed.
 
 ADR-0008 controls model configuration. Each Workspace owns its gateway URL, model, capabilities, and encrypted outbound credentials. Release configuration must not restore global model defaults or import a maintainer's legacy configuration.
+
+The installer checks directory ancestry before changing permissions. Existing paths use filesystem identity so a volume alias refers to the same directory. For missing names that share a parent, a private temporary directory on that filesystem provides its case and Unicode comparison behavior. The installer removes the probe after comparison. On macOS, the system path resolver can inspect protected folders and automounts without opening their contents.

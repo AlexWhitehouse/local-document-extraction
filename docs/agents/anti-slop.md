@@ -11,3 +11,5 @@
 - Keep blank lines around declarations and control-flow boundaries as enforced by the spacing rule.
 
 The complete executable policy is in `oxlint.config.ts`. Fix the contract or boundary when a rule reports a problem; do not bypass it with broad casts, blanket disables or unsupported safety claims.
+
+The root lint command also runs `bun run lint:architecture`. It checks module boundaries and runtime cycles across literal imports, re-exports and require calls. The same scanner can generate a file-level dependency graph for planning a change. [Graph coverage and usage](../dependency-graph.md)

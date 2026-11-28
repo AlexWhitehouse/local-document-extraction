@@ -1,5 +1,4 @@
-import { formatUsd, sumCosts } from "../../../../../shared/processingCosts.ts";
-import { STAGES } from "./costConstants.js";
+import { COST_STAGES, formatUsd, sumCosts } from "../../../../../shared/processingCosts.ts";
 
 /** Three significant digits below $1 so sub-cent document costs stay comparable. */
 export function usd(amount) {
@@ -21,7 +20,7 @@ export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"
 
 export function sumItemCosts(items) {
   return Object.fromEntries(
-    [...STAGES, { id: "total" }].map((stage) => [stage.id, sumCosts(items.map((item) => item.costs[stage.id]))]),
+    [...COST_STAGES, { id: "total" }].map((stage) => [stage.id, sumCosts(items.map((item) => item.costs[stage.id]))]),
   );
 }
 

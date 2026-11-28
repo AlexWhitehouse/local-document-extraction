@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import type { LocalExtractionQueueSnapshot } from "./localExtractionQueue";
 import type { LocalMemoryPressureLevel } from "./localMemoryPressure";
+import { measureWorkspaceProductDatabaseStorage } from "./localWorkspaceProductDatabaseFiles";
 
 type GatewayOutcome = "failed" | "success" | "throttled" | "timeout";
 
@@ -291,7 +292,7 @@ export function createLocalResourceController({
 
     const [sourceBytes, databaseBytes] = await Promise.all([
       inventorySources ? directoryBytes(join(stateDirectory, "source-files")) : null,
-      databaseStorageBytes(join(stateDirectory, "data", "workspaces")),
+      measureWorkspaceProductDatabaseStorage(stateDirectory),
     ]);
 
     if (sourceBytes !== null) {
@@ -392,22 +393,6 @@ async function directoryBytes(root: string): Promise<number> {
   }
 
   return bytes;
-}
-
-async function databaseStorageBytes(root: string): Promise<{ sqliteBytes: number; walBytes: number }> {
-  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-  let sqliteBytes = 0;
-  let walBytes = 0;
-
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const size = (await stat(join(root, entry.name)).catch(() => null))?.size ?? 0;
-
-    if (entry.name.endsWith("-wal") || entry.name.endsWith("-shm")) walBytes += size;
-    else if (entry.name.endsWith(".sqlite") || entry.name.endsWith("-journal")) sqliteBytes += size;
-  }
-
-  return { sqliteBytes, walBytes };
 }
 
 function positiveInteger(value: number, fallback: number): number {

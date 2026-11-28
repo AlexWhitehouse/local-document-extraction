@@ -3,8 +3,9 @@ import type { SQLQueryBindings, Database } from "bun:sqlite";
 import {
   allocateCost,
   costAmount,
-  sumCosts,
-  type CostAmount,
+  emptyStageCosts,
+  totalStageCost,
+  type StageCosts,
   type ProcessingCosts,
   type ProcessingCostStage,
 } from "../../shared/processingCosts";
@@ -47,8 +48,8 @@ export function initializeModelCostSchema(database: Database): void {
 type Aggregate = { stage: ProcessingCostStage; amount: number; reported: number; unreported: number };
 
 export function createModelCostStore(database: Database) {
-  function summary(costs: Record<ProcessingCostStage, CostAmount>): ProcessingCosts {
-    return { currency: "USD", ...costs, total: sumCosts(Object.values(costs)) };
+  function summary(costs: StageCosts): ProcessingCosts {
+    return { currency: "USD", ...costs, total: totalStageCost(costs) };
   }
 
   return {
@@ -136,13 +137,13 @@ export function createModelCostStore(database: Database) {
 
     const packetStages = lineages.length
       ? stagesByOwner("owner_id", [...new Set(lineages.map((lineage) => lineage.packet_id))])
-      : new Map<string, Record<ProcessingCostStage, CostAmount>>();
+      : new Map<string, StageCosts>();
 
     const lineageByJob = new Map(lineages.map((lineage) => [lineage.job_id, lineage]));
     const result = new Map<string, ProcessingCosts>();
 
     for (const jobId of jobIds) {
-      const costs = owned.get(jobId) ?? emptyStages();
+      const costs = owned.get(jobId) ?? emptyStageCosts();
       const lineage = lineageByJob.get(jobId);
 
       if (!lineage) {
@@ -153,7 +154,7 @@ export function createModelCostStore(database: Database) {
       const documentPages = pageCount(lineage.source_pages);
       const packetPages = pageCount(lineage.selected_pages);
       costs.split = allocateCost(
-        (packetStages.get(lineage.packet_id) ?? emptyStages()).split,
+        (packetStages.get(lineage.packet_id) ?? emptyStageCosts()).split,
         documentPages,
         packetPages,
       );
@@ -182,7 +183,7 @@ export function createModelCostStore(database: Database) {
     const result = new Map<string, ProcessingCosts>();
 
     for (const packetId of packetIds) {
-      const costs = owned.get(packetId) ?? emptyStages();
+      const costs = owned.get(packetId) ?? emptyStageCosts();
       const packet = packets.get(packetId);
       const total = summary(costs);
 
@@ -199,7 +200,7 @@ export function createModelCostStore(database: Database) {
   }
 
   function stagesByOwner(column: "owner_id" | "packet_id", ids: readonly string[]) {
-    const costs = new Map<string, Record<ProcessingCostStage, CostAmount>>();
+    const costs = new Map<string, StageCosts>();
 
     if (!ids.length) return costs;
 
@@ -210,17 +211,13 @@ export function createModelCostStore(database: Database) {
       FROM model_call_costs WHERE ${column} IN (SELECT value FROM json_each(?)) GROUP BY ${column},stage`,
       )
       .all(JSON.stringify(ids))) {
-      const stages = costs.get(row.id) ?? emptyStages();
+      const stages = costs.get(row.id) ?? emptyStageCosts();
       stages[row.stage] = costAmount(row.amount, row.reported, row.unreported);
       costs.set(row.id, stages);
     }
 
     return costs;
   }
-}
-
-function emptyStages(): Record<ProcessingCostStage, CostAmount> {
-  return { split: costAmount(), auto_template: costAmount(), extraction: costAmount() };
 }
 
 function pageCount(encoded: string): number {

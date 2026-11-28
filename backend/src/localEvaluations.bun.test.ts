@@ -313,7 +313,7 @@ test("configuration snapshots survive retry; changed revision blocks future subm
 
   const f = fixture({
     extract: async (env) => {
-      seen.push(env.AI_MODEL!);
+      seen.push(env.model_name);
 
       if (seen.length === 1) {
         await gate.promise;
@@ -602,8 +602,8 @@ test("candidate inputs cannot change the controlled comparison or send arbitrary
   const f = fixture({
     extract: async (env) => {
       calls++;
-      expect(env.MODEL_GATEWAY_URL).toBe("http://localhost:1234");
-      expect(env.LITELLM_KEY).toBe("private-credential");
+      expect(env.gateway_url).toBe("http://localhost:1234");
+      expect(env.credential).toBe("private-credential");
 
       return [];
     },
