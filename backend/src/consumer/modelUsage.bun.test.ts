@@ -53,6 +53,21 @@ test("selects one total with stable precedence, including a genuine zero", () =>
   });
 });
 
+test("uses the first valid request ID from the response body and fallback headers", () => {
+  const headers = new Headers({
+    "x-request-id": "request-id",
+    "x-requesty-request-id": "requesty-id",
+    "x-litellm-call-id": "litellm-id",
+  });
+
+  expect(readModelCallUsage({ id: "body-id" }, headers).request_id).toBe("body-id");
+  expect(readModelCallUsage({ id: 123 }, headers).request_id).toBe("request-id");
+  headers.set("x-request-id", "");
+  expect(readModelCallUsage({}, headers).request_id).toBe("requesty-id");
+  headers.delete("x-requesty-request-id");
+  expect(readModelCallUsage({}, headers).request_id).toBe("litellm-id");
+});
+
 test("missing and invalid costs stay unknown while token usage remains available", () => {
   for (const cost of [null, undefined, "0.1", -1, NaN, Infinity, {}, true]) {
     expect(readModelCallUsage({ usage: { cost, input_tokens: 10, output_tokens: 2 } })).toMatchObject({

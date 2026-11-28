@@ -7,33 +7,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"document-extraction.local/backend/internal/pdfwire"
 )
 
 type wireResponse struct {
-	Name         string
-	FramesHex    string
-	ArtifactsHex []string
-	Status       int
-	ExitCode     int
-	Retirement   byte
-	Metrics      struct {
+	Name          string
+	FramesHex     string
+	ArtifactsHex  []string
+	Status        int
+	ExitCode      int
+	ArtifactLimit bool
+	Reusable      *bool
+	Metrics       struct {
 		Load, Raster, Encode float64
 		Pages, RSS           uint64
 	}
 }
 
 func readWireFixture(t *testing.T) (fixture struct {
-	Constants map[string]int
-	Requests  struct {
+	Requests struct {
 		Path struct {
 			Metadata   map[string]string
 			SourcePath string
@@ -58,22 +55,6 @@ func readWireFixture(t *testing.T) (fixture struct {
 	return fixture
 }
 
-func TestPDFWireConstants(t *testing.T) {
-	want := readWireFixture(t).Constants
-	got := map[string]int{
-		"headerBytes": pdfwire.HeaderBytes, "sourceBytes": pdfwire.MaxSourceBytes,
-		"metadataBytes": pdfwire.MaxMetadataBytes, "artifactBytes": pdfwire.MaxArtifactBytes,
-		"totalArtifactBytes": pdfwire.MaxTotalArtifactBytes, "artifactFrames": pdfwire.MaxArtifactFrames,
-		"metricsBytes": pdfwire.MaxMetricsBytes, "invalidStatus": pdfwire.StatusInvalid,
-		"limitStatus": pdfwire.StatusLimit, "selectionStatus": pdfwire.StatusSelection,
-		"metricsMarker": pdfwire.MetricsMarker, "keepAlive": pdfwire.KeepAlive,
-		"retire": pdfwire.Retire, "memoryCeilingExit": pdfwire.MemoryCeilingExit,
-	}
-	if !maps.Equal(got, want) {
-		t.Fatalf("wire constants = %v, fixture = %v", got, want)
-	}
-}
-
 func TestPDFPoolWireExchanges(t *testing.T) {
 	fixture := readWireFixture(t)
 	request := fixture.Requests.Path
@@ -86,17 +67,17 @@ func TestPDFPoolWireExchanges(t *testing.T) {
 			dir := t.TempDir()
 			paths, err := runPDFTestOperation(t, context.Background(), pool, request.SourcePath, dir, request.Metadata)
 			switch {
-			case response.Status == pdfwire.StatusLimit:
+			case response.ExitCode != 0:
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("expected EOF after worker exit %d, got %v", response.ExitCode, err)
+				}
+			case response.ArtifactLimit:
 				if !errors.Is(err, ErrArtifactLimit) {
 					t.Fatalf("expected artifact limit, got %v", err)
 				}
 			case response.Status != 0:
 				if err == nil || err.Error() != fmt.Sprintf("PDF operation rejected (-%d)", response.Status) {
 					t.Fatalf("expected status %d, got %v", response.Status, err)
-				}
-			case response.ExitCode != 0:
-				if !errors.Is(err, io.EOF) {
-					t.Fatalf("expected EOF after worker exit %d, got %v", response.ExitCode, err)
 				}
 			case err != nil:
 				t.Fatal(err)
@@ -113,7 +94,7 @@ func TestPDFPoolWireExchanges(t *testing.T) {
 				}
 			}
 			wantRecycles := uint64(0)
-			if response.Retirement != 0 {
+			if response.Reusable != nil && !*response.Reusable {
 				wantRecycles = 1
 			}
 			metrics := response.Metrics

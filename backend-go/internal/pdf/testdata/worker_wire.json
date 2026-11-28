@@ -1,20 +1,4 @@
 {
-  "constants": {
-    "headerBytes": 4,
-    "sourceBytes": 33554432,
-    "metadataBytes": 131072,
-    "artifactBytes": 33554432,
-    "totalArtifactBytes": 67108864,
-    "artifactFrames": 10000,
-    "metricsBytes": 4096,
-    "invalidStatus": 21,
-    "limitStatus": 22,
-    "selectionStatus": 24,
-    "metricsMarker": -30,
-    "keepAlive": 0,
-    "retire": 1,
-    "memoryCeilingExit": 3
-  },
   "requests": {
     "path": {
       "metadata": {
@@ -35,7 +19,8 @@
     {
       "name": "artifact followed by limit failure",
       "framesHex": "00000003706e67ffffffea",
-      "status": 22
+      "status": 22,
+      "artifactLimit": true
     },
     {
       "name": "invalid operation or source",
@@ -60,24 +45,26 @@
         "Pages": 1,
         "RSS": 4096
       },
-      "retirement": 0
+      "reusable": true
     },
     {
       "name": "retirement",
       "framesHex": "0000000001",
       "artifactsHex": [],
-      "retirement": 1
+      "reusable": false
     },
     {
       "name": "noncanonical retirement",
       "framesHex": "0000000002",
       "artifactsHex": [],
-      "retirement": 2
+      "reusable": false,
+      "bunError": "Invalid PDF worker retirement flag"
     },
     {
       "name": "memory ceiling exit",
       "framesHex": "",
-      "exitCode": 3
+      "exitCode": 3,
+      "status": 22
     }
   ],
   "metadataBoundary": {

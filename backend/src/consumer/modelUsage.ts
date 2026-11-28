@@ -1,9 +1,13 @@
+import receiptContract from "../../../backend-go/internal/pipeline/usage_receipt.json";
 import { isString, isNumber, isJsonObject, type JsonValue, type JsonObject } from "../../../shared/json";
+
+// This label is persisted with the receipt.
+const headerCostSource = "x-litellm-response-cost";
 
 export type ModelCallUsage = {
   cost: number | null;
   currency: "USD" | null;
-  cost_source: "usage.cost" | "cost_breakdown.total_cost" | "x-litellm-response-cost" | null;
+  cost_source: "usage.cost" | "cost_breakdown.total_cost" | typeof headerCostSource | null;
   request_id: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
@@ -30,37 +34,42 @@ const identifier = (value: JsonValue | undefined): string | null =>
  * A body total wins over a header total; components are never added to a total.
  */
 export function readModelCallUsage(body?: JsonValue | undefined, headers = new Headers()): ModelCallUsage {
+  const fields = receiptContract.body;
+
   const response = record(body),
-    usage = record(response.usage),
-    breakdown = record(response.cost_breakdown);
+    usage = record(response[fields.usage]),
+    breakdown = record(response[fields.costBreakdown]);
 
   const details = record(usage.prompt_tokens_details ?? usage.input_tokens_details);
+
+  let requestId = identifier(response[fields.requestId]);
+
+  for (const name of receiptContract.headers.requestIds) {
+    if (requestId !== null) break;
+    requestId = identifier(headers.get(name));
+  }
 
   const result: ModelCallUsage = {
     cost: null,
     currency: null,
     cost_source: null,
-    request_id:
-      identifier(response.id) ??
-      identifier(headers.get("x-request-id")) ??
-      identifier(headers.get("x-requesty-request-id")) ??
-      identifier(headers.get("x-litellm-call-id")),
+    request_id: requestId,
     input_tokens: tokens(usage.prompt_tokens ?? usage.input_tokens),
     output_tokens: tokens(usage.completion_tokens ?? usage.output_tokens),
     cached_input_tokens: tokens(details.cached_tokens),
   };
 
-  const currency = usage.currency ?? breakdown.currency ?? response.currency;
+  const currency = usage.currency ?? breakdown.currency ?? response[fields.currency];
 
   // Never silently combine another currency with the known USD conventions.
   if (currency != null && currency !== "USD") return result;
-  const header = headers.get("x-litellm-response-cost");
+  const header = headers.get(receiptContract.headers.cost);
 
   const candidates = [
     ["usage.cost", usage.cost],
     ["cost_breakdown.total_cost", breakdown.total_cost],
     [
-      "x-litellm-response-cost",
+      headerCostSource,
       header?.trim() && /^[+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(header.trim()) ? Number(header) : null,
     ],
   ] as const;

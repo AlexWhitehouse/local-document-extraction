@@ -38,29 +38,25 @@ async function exchangeWithFixture(
   }
 }
 
-test("Bun PDF wire constants match the Go worker contract", () => {
-  expect(fixture.constants).toEqual(wire);
-});
-
 test.each(fixture.responses)("decodes the worker response for $name", async (response) => {
   const request = fixture.requests.path;
   const result = exchangeWithFixture(request.metadata, request.sourcePath, request.framesHex, response.framesHex, response.exitCode);
 
-  if (response.status !== undefined || response.exitCode === fixture.constants.memoryCeilingExit) {
-    await expect(result).rejects.toMatchObject({ status: response.status ?? fixture.constants.limitStatus });
-  } else if (response.retirement !== fixture.constants.keepAlive && response.retirement !== fixture.constants.retire) {
-    await expect(result).rejects.toThrow("Invalid PDF worker retirement flag");
+  if (response.status !== undefined) {
+    await expect(result).rejects.toMatchObject({ status: response.status });
+  } else if (response.bunError !== undefined) {
+    await expect(result).rejects.toThrow(response.bunError);
   } else {
     const { artifacts, reusable } = await result;
 
-    expect(reusable).toBe(response.retirement === fixture.constants.keepAlive);
+    expect(reusable).toBe(response.reusable);
     expect(artifacts.map((artifact) => Buffer.from(artifact).toString("hex"))).toEqual(response.artifactsHex);
   }
 });
 
 test("encodes a byte-backed request without source_path", async () => {
   const request = fixture.requests.bytes;
-  const response = fixture.responses.find(({ retirement }) => retirement === fixture.constants.retire)!;
+  const response = fixture.responses.find(({ reusable, bunError }) => reusable === false && bunError === undefined)!;
   const result = await exchangeWithFixture(request.metadata, Buffer.from(request.sourceHex, "hex"), request.framesHex, response.framesHex);
 
   expect(result).toEqual({ artifacts: [], reusable: false });
@@ -69,7 +65,7 @@ test("encodes a byte-backed request without source_path", async () => {
 const boundary = fixture.metadataBoundary;
 
 const boundaryCases = [
-  { name: "at limit", suffix: "", headerHex: boundary.atLimitHeaderHex, status: fixture.constants.invalidStatus },
+  { name: "at limit", suffix: "", headerHex: boundary.atLimitHeaderHex, status: wire.invalidStatus },
   { name: "over limit", suffix: boundary.overLimitSuffix, headerHex: boundary.overLimitHeaderHex },
 ];
 

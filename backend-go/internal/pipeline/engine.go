@@ -300,10 +300,10 @@ func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, c
 	artifacts := []string{}
 	if len(task.Groups) > 0 {
 		reserve := func() error {
-			if err := e.Transport.reserveArtifacts(ctx, b, pdfwire.MaxTotalArtifactBytes); err != nil {
+			if err := e.Transport.reserveArtifacts(ctx, b, pdfwire.Contract.MaxTotalArtifactBytes); err != nil {
 				return err
 			}
-			cache.bytes += pdfwire.MaxTotalArtifactBytes
+			cache.bytes += pdfwire.Contract.MaxTotalArtifactBytes
 			return nil
 		}
 		paths, err := runPDF(ctx, b, e.Transport.PDF, task.Source, input.Directory, map[string]any{"operation": "materialize", "groups": task.Groups}, true, reserve)

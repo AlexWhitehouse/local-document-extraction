@@ -1,7 +1,5 @@
 {
   "description": "Provider responses and the receipt payloads Go sends to Bun. For non-2xx responses both transports account from headers without reading the body.",
-  "body_fields": ["id", "usage", "cost_breakdown", "currency"],
-  "header_names": ["x-request-id", "x-requesty-request-id", "x-litellm-call-id", "x-litellm-response-cost"],
   "cases": [
     {
       "name": "body cost, request identity and token details",

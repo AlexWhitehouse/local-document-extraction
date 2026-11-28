@@ -141,6 +141,9 @@ describe("macOS/Linux release installer", () => {
     passed(listing);
     const entries = new Set(listing.output.trim().split("\n"));
 
+    expect(entries.has("./backend-go/internal/pdfwire/contract.json")).toBe(true);
+    expect(entries.has("./backend-go/internal/pipeline/usage_receipt.json")).toBe(true);
+
     for (const platform of ["linux", "darwin"]) {
       for (const architecture of ["x64", "arm64"]) {
         const directory = `./backend-go/bin/${platform}-${architecture}`;

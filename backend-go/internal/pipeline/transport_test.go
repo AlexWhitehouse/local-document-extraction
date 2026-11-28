@@ -11,9 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,9 +102,7 @@ func TestRetryAfter(t *testing.T) {
 
 func TestUsageReceiptContract(t *testing.T) {
 	var fixture struct {
-		BodyFields  []string `json:"body_fields"`
-		HeaderNames []string `json:"header_names"`
-		Cases       []struct {
+		Cases []struct {
 			Name      string            `json:"name"`
 			Status    int               `json:"status"`
 			Body      json.RawMessage   `json:"body"`
@@ -120,21 +116,6 @@ func TestUsageReceiptContract(t *testing.T) {
 	}
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
-	}
-	var fields []string
-	for _, field := range reflect.VisibleFields(reflect.TypeFor[usageEnvelope]()) {
-		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		fields = append(fields, name)
-	}
-	slices.Sort(fields)
-	slices.Sort(fixture.BodyFields)
-	if !slices.Equal(fields, fixture.BodyFields) {
-		t.Errorf("receipt body fields = %v, want %v", fields, fixture.BodyFields)
-	}
-	gotHeaders := slices.Sorted(slices.Values(usageHeaderNames[:]))
-	slices.Sort(fixture.HeaderNames)
-	if !slices.Equal(gotHeaders, fixture.HeaderNames) {
-		t.Errorf("receipt header names = %v, want %v", gotHeaders, fixture.HeaderNames)
 	}
 
 	for _, c := range fixture.Cases {

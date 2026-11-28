@@ -87,7 +87,7 @@ func libraryPath() string {
 func watchMemory() {
 	for range time.Tick(25 * time.Millisecond) {
 		if peakRSS() > hardRSS {
-			os.Exit(pdfwire.MemoryCeilingExit)
+			os.Exit(pdfwire.Contract.MemoryCeilingExit)
 		}
 	}
 }
@@ -118,9 +118,9 @@ type renderRequest struct {
 
 func (r renderRequest) open(library *pdfium.Library) (*pdfium.Document, error) {
 	if r.source != nil {
-		return library.OpenBytes(r.source, pdfwire.MaxSourceBytes)
+		return library.OpenBytes(r.source, pdfwire.Contract.MaxSourceBytes)
 	}
-	return library.OpenFile(r.SourcePath, pdfwire.MaxSourceBytes)
+	return library.OpenFile(r.SourcePath, pdfwire.Contract.MaxSourceBytes)
 }
 
 func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
@@ -128,13 +128,13 @@ func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
 	if value, err := strconv.Atoi(os.Getenv("GO_PDF_WORKER_DOCUMENTS")); err == nil && value > 0 {
 		maxOperations = value
 	}
-	header := make([]byte, pdfwire.HeaderBytes)
+	header := make([]byte, pdfwire.Contract.HeaderBytes)
 	for operations := 1; ; operations++ {
 		if _, err := io.ReadFull(in, header); err != nil {
 			return
 		}
 		size := binary.BigEndian.Uint32(header)
-		if size == 0 || size > pdfwire.MaxMetadataBytes {
+		if size == 0 || int64(size) > int64(pdfwire.Contract.MaxMetadataBytes) {
 			return
 		}
 		metadata := make([]byte, size)
@@ -146,7 +146,7 @@ func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
 			return
 		}
 		var source []byte
-		if size := binary.BigEndian.Uint32(header); size > pdfwire.MaxSourceBytes {
+		if size := binary.BigEndian.Uint32(header); int64(size) > pdfwire.Contract.MaxSourceBytes {
 			return
 		} else if size > 0 {
 			source = make([]byte, size)
@@ -156,7 +156,7 @@ func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
 		}
 		var request renderRequest
 		if err := json.Unmarshal(metadata, &request); err != nil {
-			fail(out, pdfwire.StatusInvalid)
+			fail(out, pdfwire.Contract.StatusInvalid)
 			return
 		}
 		request.source = source
@@ -173,26 +173,26 @@ func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
 		case "materialize":
 			err = materialize(library, request, out)
 		default:
-			fail(out, pdfwire.StatusInvalid)
+			fail(out, pdfwire.Contract.StatusInvalid)
 			return
 		}
 		if err != nil {
-			code := int32(pdfwire.StatusInvalid)
+			code := pdfwire.Contract.StatusInvalid
 			if errors.Is(err, pdfium.ErrLimit) {
-				code = pdfwire.StatusLimit
+				code = pdfwire.Contract.StatusLimit
 			} else if errors.Is(err, errSelection) {
-				code = pdfwire.StatusSelection
+				code = pdfwire.Contract.StatusSelection
 			}
 			fail(out, code)
 			return
 		}
 		retire := operations >= maxOperations || peakRSS() >= recycleRSS
-		var complete [pdfwire.HeaderBytes + 1]byte
-		complete[pdfwire.HeaderBytes] = pdfwire.KeepAlive
+		flag := pdfwire.Contract.KeepAlive
 		if retire {
-			complete[pdfwire.HeaderBytes] = pdfwire.Retire
+			flag = pdfwire.Contract.Retire
 		}
-		_, _ = out.Write(complete[:])
+		complete := binary.BigEndian.AppendUint32(out.AvailableBuffer(), 0)
+		_, _ = out.Write(append(complete, byte(flag)))
 		if out.Flush() != nil || retire {
 			return
 		}
@@ -200,9 +200,7 @@ func serveRender(library *pdfium.Library, in *bufio.Reader, out *bufio.Writer) {
 }
 
 func fail(out *bufio.Writer, code int32) {
-	var frame [pdfwire.HeaderBytes]byte
-	binary.BigEndian.PutUint32(frame[:], uint32(-code))
-	_, _ = out.Write(frame[:])
+	_, _ = out.Write(binary.BigEndian.AppendUint32(out.AvailableBuffer(), uint32(-code)))
 	_ = out.Flush()
 }
 
@@ -239,11 +237,11 @@ func render(library *pdfium.Library, request renderRequest, out *bufio.Writer) e
 		Pages, RSS           uint64
 	}{Load: milliseconds(time.Since(started))}
 	best := request.Compression == "best"
-	written := 0
+	written := int64(0)
 	emit := func(page encodedPage) error {
 		timings.Encode += milliseconds(page.elapsed)
-		written += len(page.png)
-		if len(page.png) > pdfwire.MaxArtifactBytes || written > pdfwire.MaxTotalArtifactBytes {
+		written += int64(len(page.png))
+		if int64(len(page.png)) > pdfwire.Contract.MaxArtifactBytes || written > pdfwire.Contract.MaxTotalArtifactBytes {
 			return pdfium.ErrLimit
 		}
 		return writeArtifact(out, page.png)
@@ -274,11 +272,8 @@ func render(library *pdfium.Library, request renderRequest, out *bufio.Writer) e
 	}
 	timings.RSS = peakRSS()
 	metrics, _ := json.Marshal(timings)
-	var frame [2 * pdfwire.HeaderBytes]byte
-	marker := int32(pdfwire.MetricsMarker)
-	binary.BigEndian.PutUint32(frame[:pdfwire.HeaderBytes], uint32(marker))
-	binary.BigEndian.PutUint32(frame[pdfwire.HeaderBytes:], uint32(len(metrics)))
-	_, _ = out.Write(frame[:])
+	marker := binary.BigEndian.AppendUint32(out.AvailableBuffer(), uint32(pdfwire.Contract.MetricsMarker))
+	_, _ = out.Write(binary.BigEndian.AppendUint32(marker, uint32(len(metrics))))
 	_, err = out.Write(metrics)
 	return err
 }
@@ -308,14 +303,14 @@ func materialize(library *pdfium.Library, request renderRequest, out *bufio.Writ
 			used[page] = true
 		}
 	}
-	written := 0
+	written := int64(0)
 	for _, group := range request.Groups {
 		pages := slices.Sorted(slices.Values(group))
-		data, err := document.Subset(pages, min(pdfwire.MaxArtifactBytes, pdfwire.MaxTotalArtifactBytes-written))
+		data, err := document.Subset(pages, int(min(pdfwire.Contract.MaxArtifactBytes, pdfwire.Contract.MaxTotalArtifactBytes-written)))
 		if err != nil {
 			return err
 		}
-		written += len(data)
+		written += int64(len(data))
 		if err := writeArtifact(out, data); err != nil {
 			return err
 		}
@@ -324,9 +319,7 @@ func materialize(library *pdfium.Library, request renderRequest, out *bufio.Writ
 }
 
 func writeArtifact(out *bufio.Writer, data []byte) error {
-	var frame [pdfwire.HeaderBytes]byte
-	binary.BigEndian.PutUint32(frame[:], uint32(len(data)))
-	_, _ = out.Write(frame[:])
+	_, _ = out.Write(binary.BigEndian.AppendUint32(out.AvailableBuffer(), uint32(len(data))))
 	_, err := out.Write(data)
 	return err
 }

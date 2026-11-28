@@ -43,18 +43,6 @@ type ModelTask struct {
 	MaximumResponseBytes int64  `json:"maximum_response_bytes"`
 }
 
-// Accounting needs these envelope fields, never the potentially large extraction
-// content. Preserve their JSON representation for the existing usage validator.
-type usageEnvelope struct {
-	ID            json.RawMessage `json:"id,omitempty"`
-	Usage         json.RawMessage `json:"usage,omitempty"`
-	CostBreakdown json.RawMessage `json:"cost_breakdown,omitempty"`
-	Currency      json.RawMessage `json:"currency,omitempty"`
-}
-
-// The response headers Bun uses for accounting. See testdata/usage_receipt.json.
-var usageHeaderNames = [...]string{"x-request-id", "x-requesty-request-id", "x-litellm-call-id", "x-litellm-response-cost"}
-
 type GatewayFailure struct {
 	Message      string `json:"message"`
 	Retryable    bool   `json:"retryable"`
@@ -292,36 +280,36 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 		var reused []string
 		var actual int64
 		// Reserve before linking cache artifacts. Waiting releases local capacity.
-		if err = t.reserveArtifacts(ctx, b, pdfwire.MaxTotalArtifactBytes); err != nil {
+		if err = t.reserveArtifacts(ctx, b, pdfwire.Contract.MaxTotalArtifactBytes); err != nil {
 			return nil, err
 		}
-		cache.bytes += pdfwire.MaxTotalArtifactBytes
+		cache.bytes += pdfwire.Contract.MaxTotalArtifactBytes
 		reused, actual, err = t.pages.lookup(keys, dir)
 		if err != nil {
 			return nil, err
 		}
 		if reused != nil {
-			if actual > pdfwire.MaxTotalArtifactBytes {
+			if actual > pdfwire.Contract.MaxTotalArtifactBytes {
 				return nil, pdf.ErrArtifactLimit
 			}
-			t.Artifacts.release(pdfwire.MaxTotalArtifactBytes - actual)
-			cache.bytes -= pdfwire.MaxTotalArtifactBytes - actual
+			t.Artifacts.release(pdfwire.Contract.MaxTotalArtifactBytes - actual)
+			cache.bytes -= pdfwire.Contract.MaxTotalArtifactBytes - actual
 			cache.paths[key] = reused
 			if task.Continuation {
 				cache.sharedKeys = keys
 			}
 			return partsFor(reused, mime)
 		}
-		t.Artifacts.release(pdfwire.MaxTotalArtifactBytes)
-		cache.bytes -= pdfwire.MaxTotalArtifactBytes
+		t.Artifacts.release(pdfwire.Contract.MaxTotalArtifactBytes)
+		cache.bytes -= pdfwire.Contract.MaxTotalArtifactBytes
 	}
 	// A subset can occupy 32 MiB and rendered pages at most 64 MiB.
 	reservation := int64(0)
 	if len(task.Pages) > 0 && !task.Render {
-		reservation += pdfwire.MaxArtifactBytes
+		reservation += pdfwire.Contract.MaxArtifactBytes
 	}
 	if task.Render {
-		reservation += pdfwire.MaxTotalArtifactBytes
+		reservation += pdfwire.Contract.MaxTotalArtifactBytes
 	}
 	var reserveMu sync.Mutex
 	reserved := false
@@ -501,7 +489,7 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		return nil, err
 	}
 	var body json.RawMessage
-	var accounting usageEnvelope
+	var accounting any = struct{}{}
 	headers := map[string]string{}
 	successful := false
 	defer func() {
@@ -586,11 +574,11 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	if err != nil {
 		return nil, err
 	}
-	if json.Unmarshal(body, &accounting) != nil {
-		body = nil
-		accounting = usageEnvelope{}
+	projected, err := projectUsageBody(body)
+	if err != nil {
 		return nil, &GatewayFailure{Message: "Model gateway returned invalid JSON", Retryable: true}
 	}
+	accounting = projected
 	successful = true
 	return body, nil
 }
