@@ -1,0 +1,39 @@
+# Internal dependency graph
+
+From the repository root, use the Bun version pinned in `package.json` and a Go toolchain compatible with `backend-go/go.mod`.
+
+```sh
+bun install --frozen-lockfile
+bun scripts/generateDependencyGraph.ts
+```
+
+The generator writes `.scratch/architecture/dependencies.dot`. Git ignores this file. The graph is sorted for diffs between runs with the same source and Go build settings. It includes nodes with no internal edges. Each edge points from the importer to its dependency, and repeated references of the same kind collapse to one edge. Search the DOT text for a file or Go import path to inspect its immediate dependencies and dependents.
+
+```sh
+rg -F '"backend/src/localApplication.ts" -> ' .scratch/architecture/dependencies.dot
+```
+
+## Coverage
+
+| Scope | Included edges |
+| --- | --- |
+| JS and TypeScript | File-level edges from Git-tracked and unignored working-tree JS, TS, JSX and TSX files, including module variants, declarations, tests, test support, benchmarks, scripts, lint tools and root configs. The TypeScript parser identifies literal relative references, and its bundler resolver handles extensionless and index imports. Unresolved relative references produce file and line diagnostics. |
+| JS and TypeScript edge kinds | `import` covers static imports, including side-effect imports. `re-export` covers exports from another module. `type` covers explicit type imports and exports, import type expressions and JSDoc. Mixed declarations produce both kinds. `dynamic import` and `require` cover literal calls, and `require` also covers TypeScript's external import assignment. These labels describe source syntax. |
+| Go | Package-level edges from `go list` with the active Go platform and build settings. `go import`, `go test import` and `go external test import` come from regular source, in-package tests and external test packages. Test edges originate at the package under test. |
+
+Edges stay within the repository. The graph omits third-party and standard-library modules, non-code assets, computed specifiers, and relationships declared as paths in configuration or shell commands. Examples include Vite's test setup file and the Oxlint plugin specifier. Go module metadata may need to be downloaded on the first run. Generating the graph requires no application build, running server, migration, PDFium installation or Graphviz.
+
+## Architecture checks
+
+`bun run lint:architecture` checks the JS and TypeScript graph without writing a graph file or starting Go. The root lint command includes it. Runtime cycles include literal dynamic imports and re-exports. Type-only edges still count for production layer boundaries. Shared contracts must be usable in both runtimes. Production backend and frontend code communicate through protocol boundaries or shared contracts. Test adapters can import either side for integration coverage.
+
+## Boundaries outside the import graph
+
+| Boundary | Where to inspect it |
+| --- | --- |
+| Browser → Bun | The SPA uses `/api/auth/*` and `/v1/*` over HTTP, including a WebSocket under `/v1/workspaces/*/live`. Vite proxies these in development. It also proxies the exact `/mcp` protocol endpoint and OAuth discovery routes. [Vite config](../frontend/vite.config.js), [Bun server](../backend/src/server.ts), [context map](../CONTEXT-MAP.md) |
+| Bun → built SPA | The Bun runtime reads `frontend/dist` by default and provides an `index.html` fallback for SPA routes. [Runtime handler](../backend/src/localRuntime.ts), [runtime configuration](../backend/src/localConfiguration.ts) |
+| Bun ↔ Go processor | Bun spawns `document-extraction` and sends authenticated `/run` requests over loopback HTTP. Go calls back into a private Bun listener for claims, product state and result commits. [Bun supervisor](../backend/src/goProcessor.ts), [Go entry point](../backend-go/cmd/document-extraction/main.go), [Go bridge](../backend-go/internal/pipeline/engine.go) |
+| Bun and Go → PDF worker → PDFium | Both runtimes launch `document-extraction-pdf` and use a framed protocol over stdin and stdout. The worker loads the PDFium shared library through purego. [Bun pool](../backend/src/lib/pdfProcessPool.ts), [Go pool](../backend-go/internal/pdf/pool.go), [PDFium loader](../backend-go/internal/pdfium/pdfium.go) |
+| Bun and Go → model gateway, Bun → optional S3 | Both runtimes make model HTTP requests. The Bun runtime can also retain original Source files in S3-compatible storage. [Bun model transport](../backend/src/consumer/modelGateway.ts), [Go model transport](../backend-go/internal/pipeline/transport.go), [S3 adapter](../backend/src/s3SourceObjectStore.ts) |
+| Build and test processes | The build script invokes `go build` for both binaries when packaged binaries are unavailable. E2E tests launch a Bun harness that starts the app and provides a loopback test gateway. [Go build script](../scripts/buildGo.ts), [harness client](../e2e/support/runtimeHarnessClient.ts), [harness](../e2e/support/runtimeHarness.ts) |
