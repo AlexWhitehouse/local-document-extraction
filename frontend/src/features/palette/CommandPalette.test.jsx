@@ -936,9 +936,13 @@ describe("CommandPalette in the app", () => {
   const response = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+  const noModelCatalog = { ...catalog, interpretation: { available: false } };
+
+  let sessionId, catalogRequest;
+
   const createAuthClient = () => ({
     useSession: () => ({
-      data: { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: "session" } },
+      data: { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: sessionId } },
       isPending: false,
       refetch: vi.fn(),
     }),
@@ -948,6 +952,8 @@ describe("CommandPalette in the app", () => {
   });
 
   beforeEach(() => {
+    sessionId = "session";
+    catalogRequest = vi.fn(async () => response(catalog));
     localStorage.setItem("documentextraction.workspace.v1", JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }));
     vi.stubGlobal("WebSocket", undefined);
     globalThis.fetch = vi.fn(async (input) => {
@@ -961,7 +967,7 @@ describe("CommandPalette in the app", () => {
           ],
         });
 
-      if (path === "/v1/search/catalog") return response(catalog);
+      if (path === "/v1/search/catalog") return catalogRequest();
 
       if (path === "/v1/templates") return response({ templates: [] });
 
@@ -999,14 +1005,83 @@ describe("CommandPalette in the app", () => {
     field.remove();
   });
 
-  async function openApp() {
-    window.history.replaceState(null, "", "/workspaces/a/documents");
-    render(<App createAuthClient={createAuthClient} notifications={{ error: vi.fn(), success: vi.fn() }} />);
+  async function readySearch() {
     const search = await screen.findByRole("button", { name: "Search" });
     await waitFor(() => expect(search.disabled).toBe(false));
 
     return search;
   }
+
+  function renderSearchApp() {
+    window.history.replaceState(null, "", "/workspaces/a/documents");
+
+    const props = { createAuthClient, notifications: { error: vi.fn(), success: vi.fn() } };
+    const view = render(<App {...props} />);
+
+    return () => view.rerender(<App {...props} />);
+  }
+
+  function openApp() {
+    renderSearchApp();
+
+    return readySearch();
+  }
+
+  function navigateWorkspace(workspaceId) {
+    act(() => {
+      window.history.pushState(null, "", `/workspaces/${workspaceId}/documents`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+  }
+
+  it.each(["a Workspace round trip", "a session change"])("reuses a pending catalogue after %s with the same Workspace ID", async (scope) => {
+    const pending = deferred();
+    catalogRequest.mockImplementationOnce(() => pending.promise);
+    const rerender = renderSearchApp();
+    fireEvent.click(await readySearch());
+    expect(catalogRequest).toHaveBeenCalledTimes(1);
+
+    if (scope === "a Workspace round trip") {
+      navigateWorkspace("b");
+      await paletteClosed();
+      await readySearch();
+      navigateWorkspace("a");
+    } else {
+      sessionId = "next-session";
+      rerender();
+      await paletteClosed();
+    }
+
+    fireEvent.click(await readySearch());
+    expect(catalogRequest).toHaveBeenCalledTimes(1);
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+    expect(screen.queryByText(NO_MODEL_MESSAGE)).toBeNull();
+
+    await act(async () => pending.resolve(response(noModelCatalog)));
+
+    expect(await screen.findByText(NO_MODEL_MESSAGE)).toBeTruthy();
+  });
+
+  it("refreshes on reopening and keeps the previous catalogue if the refresh fails", async () => {
+    catalogRequest.mockResolvedValueOnce(response(noModelCatalog));
+    const search = await openApp();
+    fireEvent.click(search);
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+    await screen.findByText(NO_MODEL_MESSAGE);
+    fireEvent.keyDown(input(), { key: "k", metaKey: true });
+    await paletteClosed();
+
+    const pending = deferred();
+    catalogRequest.mockImplementationOnce(() => pending.promise);
+    fireEvent.click(search);
+    expect(catalogRequest).toHaveBeenCalledTimes(2);
+
+    await act(async () => pending.resolve(response({ error: "Unavailable" }, 500)));
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+
+    expect(screen.getByText(NO_MODEL_MESSAGE)).toBeTruthy();
+    expect(screen.queryByText(/Couldn't load your templates and fields/)).toBeNull();
+  });
 
   it("closes when the workspace changes, so nothing acts on the previous workspace", async () => {
     const user = userEvent.setup();
