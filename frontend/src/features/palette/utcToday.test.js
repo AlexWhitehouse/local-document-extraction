@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { describeFilter, interpretLocally, lexCommand, resolveRelativeDate } from "./commandParser.js";
+import { interpretLocally, lexCommand } from "./commandParser.js";
+import { describeFilter } from "./describeFilter.js";
+import { resolveRelativeDate } from "./paletteCalendar.js";
 import { utcToday } from "./utcToday.js";
 
 describe("Palette UTC day", () => {

@@ -9,7 +9,7 @@ import { Callout } from "../../ui/Callout.jsx";
 import { ErrorState, Skeleton } from "../../ui/States.jsx";
 import { Segmented } from "../../ui/Tabs.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction";
-import { describeFilter } from "../commandParser.js";
+import { describeFilter } from "../describeFilter.js";
 import { bulkLimit, capNote, searchTargets } from "../paletteSearch.js";
 import { useBusyFlow, useLoad } from "../paletteState.js";
 import { FlowStep } from "./flowParts.jsx";

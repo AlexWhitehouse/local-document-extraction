@@ -1,13 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { validateCommandInterpretation } from "../../../../shared/documentSearch.ts";
-import {
-  askLooksLikeQuestion,
-  describeFilter,
-  interpretLocally,
-  lexCommand,
-  mergeInterpretations,
-  resolveRelativeDate,
-} from "./commandParser";
+import { askLooksLikeQuestion, interpretLocally, lexCommand, mergeInterpretations } from "./commandParser";
+import { describeFilter } from "./describeFilter.js";
+import { resolveRelativeDate } from "./paletteCalendar.js";
 
 const TODAY = "2026-10-13"; // a Tuesday
 
@@ -813,6 +808,26 @@ describe("describeFilter", () => {
   it("describes open-ended upload ranges", () => {
     expect(describeFilter({ uploaded_from: "2026-03-01" }, catalog, { today: TODAY })).toBe("uploaded since 1 Mar");
     expect(describeFilter({ uploaded_to: "2025-02-28" }, catalog, { today: TODAY })).toBe("uploaded up to 28 Feb 2025");
+  });
+
+  it("uses the first catalogue entry for each template ID and falls back to the ID", () => {
+    const summaryCatalog = {
+      ...catalog,
+      templates: [catalog.templates[0], { ...catalog.templates[0], name: "Another invoice" }],
+    };
+
+    const filter = { template_ids: ["tpl_invoice", "unlisted_id"] };
+
+    expect(describeFilter(filter, summaryCatalog)).toBe("Invoice or unlisted_id");
+    expect(describeFilter(filter, null)).toBe("tpl_invoice or unlisted_id");
+  });
+
+  it("uses lowercase labels only for exact search status keys", () => {
+    const statuses = ["queued", "processing", "completed", "failed", "awaiting_template", "Completed", "success", "external_state"];
+
+    expect(describeFilter({ statuses }, null)).toBe(
+      "queued or processing or completed or failed or needs template or Completed or success or external_state",
+    );
   });
 
   it("returns an empty string for no filter", () => {

@@ -6,7 +6,7 @@ import { Callout } from "../../ui/Callout.jsx";
 import { CheckboxField } from "../../ui/Field.jsx";
 import { ErrorState, Skeleton } from "../../ui/States.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction";
-import { describeFilter } from "../commandParser.js";
+import { describeFilter } from "../describeFilter.js";
 import { bulkLimit, failedTargetIds, searchDocuments } from "../paletteSearch.js";
 import { formatUploadDay, templateName, useBusyFlow, useLoad } from "../paletteState.js";
 import { FlowStep } from "./flowParts.jsx";
