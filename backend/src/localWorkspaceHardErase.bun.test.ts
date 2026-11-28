@@ -125,7 +125,7 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
       workspace_id: doomedWorkspace.id,
     });
 
-    expect(workspaceControl.invitationEmailAttempts(invitation.id, doomedWorkspace.id, session!.id)).toHaveLength(1);
+    expect(workspaceControl.invitationEmailAttempts(invitation.id, doomedWorkspace.id, session!.id, 0)).toHaveLength(1);
     expect(workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
     expect(workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
     expect(workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);

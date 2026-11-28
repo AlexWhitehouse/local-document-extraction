@@ -5,6 +5,14 @@ import { createLocalAccountAccess } from "./localAccountAccess";
 
 import { newId, nowIso } from "./lib/ids";
 
+const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const INVITATION_EMAIL_ATTEMPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+const INVITATION_EMAIL_RESEND_LIMIT = 3;
+
+const INVITATION_EMAIL_RESEND_COOLDOWN_MS = 10 * 60 * 1000;
+
 export type LocalWorkspace = {
   id: string;
   name: string;
@@ -94,7 +102,7 @@ export type InvitationEmailAttempt = {
 };
 
 export type LocalWorkspaceControl = {
-  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string): InvitationEmailAttempt[];
+  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string, recentCutoffMs: number): InvitationEmailAttempt[];
   recordInvitationEmailAttempt(input: InvitationEmailAttempt): void;
   refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): LocalWorkspaceInvitation;
   canCreateWorkspaces(userId: string): boolean;
@@ -164,9 +172,17 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
   const decorate = (invitation: WorkspaceInvitationRow) => invitationEmailFields(database, invitation, settings.baseURL ?? "http://127.0.0.1:8787");
 
   return {
-    invitationEmailAttempts: (invitationId, workspaceId, actorUserId) => database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? OR (workspace_id = ? AND attempted_at > ?) OR (actor_user_id = ? AND attempted_at > ?) ORDER BY attempted_at").all(invitationId, workspaceId, new Date(Date.now() - 86400000).toISOString(), actorUserId, new Date(Date.now() - 86400000).toISOString()),
+    invitationEmailAttempts: (invitationId, workspaceId, actorUserId, recentCutoffMs) => {
+      const cutoff = new Date(recentCutoffMs).toISOString();
+
+      return database.query<InvitationEmailAttempt, SQLQueryBindings[]>(`
+        SELECT * FROM workspace_invitation_email_attempts
+        WHERE invitation_id = ? OR (workspace_id = ? AND attempted_at > ?) OR (actor_user_id = ? AND attempted_at > ?)
+        ORDER BY attempted_at
+      `).all(invitationId, workspaceId, cutoff, actorUserId, cutoff);
+    },
     recordInvitationEmailAttempt: (input) => {
-      database.query("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < ? ORDER BY attempted_at LIMIT 500)").run(new Date(Date.now() - 7 * 86400000).toISOString());
+      database.query("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < ? ORDER BY attempted_at LIMIT 500)").run(new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString());
       database.query("INSERT INTO workspace_invitation_email_attempts (id, workspace_id, invitation_id, actor_user_id, trigger, outcome, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET outcome = excluded.outcome").run(input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
     },
     refreshInvitation: (input) => decorate(refreshInvitation(database, input)),
@@ -368,7 +384,7 @@ function createInvitation(
 
   const id = newId("invite");
   const createdAt = nowIso();
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   const role = input.role === "admin" ? "admin" : "member";
   database
     .query(
@@ -893,21 +909,51 @@ function refreshInvitation(database: Database, input: { workspaceId: string; inv
 
   if (conflict) throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
 
-  invitation.expires_at = new Date(Date.now() + 7 * 86400000).toISOString();
+  invitation.expires_at = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   invitation.updated_at = nowIso();
   database.query("UPDATE workspace_invitations SET expires_at = ?, updated_at = ? WHERE id = ?").run(invitation.expires_at, invitation.updated_at, invitation.id);
 
   return invitation;
 }
 
+export function invitationEmailResendPolicy(
+  attempts: readonly Pick<InvitationEmailAttempt, "trigger" | "outcome" | "attempted_at">[],
+  now: number,
+) {
+  let resends = 0;
+  let latestAttemptAt: string | undefined;
+
+  for (const attempt of attempts) {
+    if (attempt.outcome === "rate_limited") continue;
+
+    if (attempt.trigger === "resend") resends++;
+
+    if (latestAttemptAt === undefined || attempt.attempted_at > latestAttemptAt) {
+      latestAttemptAt = attempt.attempted_at;
+    }
+  }
+
+  const remainingResends = Math.max(0, INVITATION_EMAIL_RESEND_LIMIT - resends);
+  const cooldownEndsAt = latestAttemptAt === undefined ? null : Date.parse(latestAttemptAt) + INVITATION_EMAIL_RESEND_COOLDOWN_MS;
+  const availableAt = remainingResends > 0 && cooldownEndsAt !== null && cooldownEndsAt > now ? cooldownEndsAt : null;
+
+  return { remainingResends, availableAt };
+}
+
 function invitationEmailFields(database: Database, invitation: WorkspaceInvitationRow, baseURL: string): LocalWorkspaceInvitation {
-  const attempts = database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? AND outcome != 'rate_limited' ORDER BY attempted_at DESC").all(invitation.id);
-  const last = attempts[0];
+  const attempts = database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? ORDER BY attempted_at DESC").all(invitation.id);
   const successful = attempts.find((attempt) => attempt.outcome === "sent" || attempt.outcome === "captured");
-  const remaining = Math.max(0, 3 - attempts.filter((attempt) => attempt.trigger === "resend").length);
-  const available = last ? Date.parse(last.attempted_at) + 600000 : 0;
+  const now = Date.now();
+  const { remainingResends, availableAt } = invitationEmailResendPolicy(attempts, now);
   const url = new URL(`/invitations/${invitation.id}`, baseURL);
   url.searchParams.set("email", invitation.email);
 
-  return { ...invitation, invite_url: url.href, expired: Date.parse(invitation.expires_at) <= Date.now(), email_last_sent_at: successful?.attempted_at ?? null, email_resends_remaining: remaining, email_resend_available_at: remaining && available > Date.now() ? new Date(available).toISOString() : null };
+  return {
+    ...invitation,
+    invite_url: url.href,
+    expired: Date.parse(invitation.expires_at) <= now,
+    email_last_sent_at: successful?.attempted_at ?? null,
+    email_resends_remaining: remainingResends,
+    email_resend_available_at: availableAt === null ? null : new Date(availableAt).toISOString(),
+  };
 }

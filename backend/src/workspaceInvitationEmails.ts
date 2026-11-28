@@ -1,10 +1,12 @@
 import type { Database } from "bun:sqlite";
 import type { LocalWorkspaceControl, LocalWorkspaceInvitation, InvitationEmailAttempt } from "./localWorkspaceControl";
-import { LocalWorkspaceControlError } from "./localWorkspaceControl";
+import { invitationEmailResendPolicy, LocalWorkspaceControlError } from "./localWorkspaceControl";
 import type { LocalMailSink } from "./localMailSink";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import { renderWorkspaceInvitationEmail } from "./lib/email/accountEmails";
 import { newId } from "./lib/ids";
+
+const INVITATION_EMAIL_QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export class InvitationEmailRateLimitError extends Error {
   constructor(public readonly retryAfterSeconds: number | null) {
@@ -23,21 +25,27 @@ export function createWorkspaceInvitationEmails(input: {
   let analytics: LocalProductAnalytics | undefined;
   const { control } = input;
 
-  function limit(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", actorUserId: string): number | null | undefined {
-    const attempts = control.invitationEmailAttempts(invitation.id, invitation.workspace_id, actorUserId).filter((attempt) => attempt.outcome !== "rate_limited");
-    const own = attempts.filter((attempt) => attempt.invitation_id === invitation.id);
-
-    if (trigger === "resend" && own.filter((attempt) => attempt.trigger === "resend").length >= 3) return null;
-
-    const recent = attempts.filter((attempt) => attempt.workspace_id === invitation.workspace_id && Date.parse(attempt.attempted_at) > Date.now() - 86400000);
-    const actorRecent = attempts.filter((attempt) => attempt.actor_user_id === actorUserId && Date.parse(attempt.attempted_at) > Date.now() - 86400000);
+  function limit(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", actorUserId: string, now: number): number | null | undefined {
+    const cutoff = now - INVITATION_EMAIL_QUOTA_WINDOW_MS;
+    const attempts = control.invitationEmailAttempts(invitation.id, invitation.workspace_id, actorUserId, cutoff);
     const waits: number[] = [];
 
-    if (actorRecent.length >= 50) waits.push(Date.parse(actorRecent[actorRecent.length - 50]!.attempted_at) + 86400000 - Date.now());
+    if (trigger === "resend") {
+      const own = attempts.filter((attempt) => attempt.invitation_id === invitation.id);
+      const { remainingResends, availableAt } = invitationEmailResendPolicy(own, now);
 
-    if (recent.length >= 20) waits.push(Date.parse(recent[recent.length - 20]!.attempted_at) + 86400000 - Date.now());
+      if (remainingResends === 0) return null;
 
-    if (trigger === "resend" && own.length) waits.push(Date.parse(own[own.length - 1]!.attempted_at) + 600000 - Date.now());
+      if (availableAt !== null) waits.push(availableAt - now);
+    }
+
+    const recent = attempts.filter((attempt) => attempt.outcome !== "rate_limited" && Date.parse(attempt.attempted_at) > cutoff);
+    const workspaceLimitAttempt = recent.filter((attempt) => attempt.workspace_id === invitation.workspace_id).at(-20);
+    const actorLimitAttempt = recent.filter((attempt) => attempt.actor_user_id === actorUserId).at(-50);
+
+    if (workspaceLimitAttempt) waits.push(Date.parse(workspaceLimitAttempt.attempted_at) - cutoff);
+
+    if (actorLimitAttempt) waits.push(Date.parse(actorLimitAttempt.attempted_at) - cutoff);
 
     const wait = Math.max(0, ...waits);
 
@@ -45,12 +53,14 @@ export function createWorkspaceInvitationEmails(input: {
   }
 
   async function deliver(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", userId = invitation.inviter_user_id) {
+    const now = Date.now();
+
     const attempt: InvitationEmailAttempt = {
       id: newId("invite_email"), workspace_id: invitation.workspace_id, invitation_id: invitation.id,
-      actor_user_id: userId, trigger, outcome: "failed", attempted_at: new Date().toISOString(),
+      actor_user_id: userId, trigger, outcome: "failed", attempted_at: new Date(now).toISOString(),
     };
 
-    const retry = limit(invitation, trigger, userId);
+    const retry = limit(invitation, trigger, userId, now);
 
     if (retry !== undefined) {
       attempt.outcome = "rate_limited";
