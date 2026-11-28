@@ -36,7 +36,6 @@ import {
 } from "./workspaceDocumentProcessing";
 import type { FieldDefinition } from "./lib/types";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
-import { TEMPLATE_DATA_TYPES } from "../../shared/templateVocabulary";
 import { newId } from "./lib/ids";
 import { listDocumentEntries, searchCandidates, type DocumentListQuery } from "./localDocumentListing";
 import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
@@ -2050,7 +2049,8 @@ const PRODUCT_SCHEMA = `
     field_id TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT NOT NULL,
-    data_type TEXT NOT NULL CHECK (data_type IN (${TEMPLATE_DATA_TYPES.map((type) => `'${type}'`).join(", ")})),
+    -- An installed table keeps this CHECK. Extend it through a versioned table migration.
+    data_type TEXT NOT NULL CHECK (data_type IN ('string', 'number', 'boolean', 'date', 'object', 'array', 'array<object>')),
     position INTEGER NOT NULL,
     PRIMARY KEY (template_id, version, field_id)
   );
