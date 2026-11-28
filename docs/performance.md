@@ -64,10 +64,10 @@ References: [Bun Workers](https://bun.sh/docs/runtime/workers), [SQLite FTS5 tri
 
 ## Benchmark measurements
 
-Use `bun run benchmark:loopback-saturation` for the real preparation, automatic selection, splitting, and extraction paths with simulated model replies. CPU profiling is opt-in through `LOOPBACK_BENCH_CPU_PROFILE=true`: [Bun 1.4.2 can retain sampled closures and their captured buffers](https://github.com/oven-sh/bun/issues/42377). Profiled runs are diagnostic; use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once.
+From the repository root, run `bun run build:go` before `bun run benchmark:loopback-saturation`. The benchmark uses the built processor at `backend-go/bin/document-extraction` and exercises preparation, automatic selection, splitting, and extraction with simulated model replies. Enable CPU profiling with `LOOPBACK_BENCH_CPU_PROFILE=true` for diagnostics. Use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once. [Bun 1.4.2 profiler issue](https://github.com/oven-sh/bun/issues/42377)
 
 
-A 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB; eight inspectors and four page-operation workers used a five-second idle timeout.
+Revision `9491794` records a 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM. It used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB. Eight inspectors and four page-operation workers used a five-second idle timeout.
 
 | Inline PDF scenario | Completed uploads/s | Extracted Documents/s | Upload p95 | Peak API RSS | Peak API + worker RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |

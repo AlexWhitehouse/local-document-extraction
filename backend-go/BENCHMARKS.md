@@ -1,6 +1,6 @@
 # Document processing throughput
 
-> Historical experiment record. ADR-0022 makes Go mandatory and removes the intake/result prototypes and Bun engine. Commands referring to those paths describe the measured revision, not the current runtime.
+> Historical measurements from the Go migration. The source and recorded Bun and Go results are archived at revision `14abab4`.
 
 
 For the subsequent provider-wait and PNG-encoding improvements, see
@@ -82,7 +82,7 @@ There were no missing Documents, unexpected model-stage counts, invalid gateway
 requests, network errors or drain failures. Expected admission backpressure did
 occur. [The complete comparison](benchmarks/COMPARISON.md) includes its counts and
 Go admission timing. Raw aggregate evidence is checked in under
-[benchmarks/results](benchmarks/results).
+[the archived results](https://github.com/AlexWhitehouse/local-document-extraction/tree/14abab4/backend-go/benchmarks/results).
 
 Throughput improves in every scenario, but latency does not uniformly improve:
 explicit and automatic inline Documents have higher lifecycle p95 in the Go run.
@@ -117,8 +117,8 @@ Successful upload response p95 fell from **686 ms to 428 ms**. Both runs drained
 without failed or missing work. A separate integration test asserts that the
 entire 64 KiB answer and its model cost are persisted correctly.
 
-Raw evidence: [Bun](benchmarks/results/bun-response.json) and
-[Go](benchmarks/results/go-response.json).
+The raw evidence includes both engines. [Bun](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/bun-response.json) ·
+[Go](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/go-response.json)
 
 ## Provider-delay tests
 
@@ -160,31 +160,30 @@ and backend work account for the gap. This supports provider-limited operation
 under the tested delays, not a claim that no workload or faster provider can
 bottleneck the host. The zero-delay matrix quantifies the backend's own capacity.
 
-## Reproduce and verify
+## Run the workload and review the recorded comparison
+
+From the repository root, build and run the workload with the default processor
+binary at `backend-go/bin/document-extraction`.
 
 ```sh
 bun run build:go
+GO_PDF_WORKERS=6 \
 LOOPBACK_BENCH_DURATION_SECONDS=60 LOOPBACK_BENCH_WARMUP_SECONDS=10 \
+LOOPBACK_BENCH_RUNNER_CONCURRENCY=24 \
 LOOPBACK_BENCH_BACKLOG=24 LOOPBACK_BENCH_SUBMITTERS=24 \
 bun run benchmark:loopback-saturation
-
-GO_PROCESSOR_BINARY=$PWD/.scratch/go-backend/document-extraction GO_PDF_WORKERS=6 \
-LOOPBACK_BENCH_DURATION_SECONDS=60 LOOPBACK_BENCH_WARMUP_SECONDS=10 \
-LOOPBACK_BENCH_BACKLOG=24 LOOPBACK_BENCH_SUBMITTERS=24 \
-bun run benchmark:loopback-saturation
-
-python3 backend-go/benchmarks/compare.py <bun-result.json> <go-result.json>
-bun run test:go
 ```
 
-Each raw result includes its benchmark command/settings and fixture SHA-256.
-Prefix the recorded command with `GO_PROCESSOR_BINARY` for Go runs; for the
-run-ahead probes also set `GO_MODEL_CONCURRENCY=24`, since their Document limit is
-48. The comparison script rejects mismatched fixtures/settings or incomplete,
-failed, invalid or unexpected work. [Implementation evidence](benchmarks/results/implementation.json)
-records the measured source hashes, base revision and binary hash. After capacity
-measurements, an observer-failure guard was added to keep failed live-update or
-diagnostic callbacks from changing durable outcomes; it has its own regression test.
+Each raw result includes its benchmark command, settings and fixture SHA-256.
+For the run-ahead probes, set `GO_MODEL_CONCURRENCY=24` with a Document limit
+of 48. Compare the archived Bun and Go JSON reports with
+`python3 backend-go/benchmarks/compare.py path/to/bun-result.json path/to/go-result.json`.
+The script rejects mismatched fixtures or settings and incomplete, failed,
+invalid or unexpected work. The manifest records the measured source hashes,
+base revision and binary hash. [Implementation evidence](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/implementation.json)
+
+After capacity measurements, a regression test verified that failed live-update
+or diagnostic callbacks could no longer change durable outcomes.
 
 Across all nine recorded runs, 30,487 Documents completed and passed the aggregate
 validation checks.
