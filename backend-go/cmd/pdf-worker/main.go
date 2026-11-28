@@ -232,10 +232,7 @@ func render(library *pdfium.Library, request renderRequest, out *bufio.Writer) e
 	if err := validatePages(pages, count); err != nil {
 		return err
 	}
-	timings := struct {
-		Load, Raster, Encode float64
-		Pages, RSS           uint64
-	}{Load: milliseconds(time.Since(started))}
+	timings := pdfwire.RenderMetrics{Load: milliseconds(time.Since(started))}
 	best := request.Compression == "best"
 	written := int64(0)
 	emit := func(page encodedPage) error {

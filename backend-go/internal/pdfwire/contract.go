@@ -36,6 +36,15 @@ type wireContract struct {
 	MemoryCeilingExit int `json:"memoryCeilingExit"`
 }
 
+// RenderMetrics reports elapsed milliseconds, pages and peak resident bytes.
+type RenderMetrics struct {
+	Load   float64 `json:"Load"`
+	Raster float64 `json:"Raster"`
+	Encode float64 `json:"Encode"`
+	Pages  uint64  `json:"Pages"`
+	RSS    uint64  `json:"RSS"`
+}
+
 func loadContract() wireContract {
 	// A missing or null retirement flag must be distinguishable from zero.
 	wire := wireContract{KeepAlive: -1, Retire: -1}

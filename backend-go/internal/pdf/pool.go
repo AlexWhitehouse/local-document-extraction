@@ -4,10 +4,7 @@ package pdf
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -17,11 +14,6 @@ import (
 
 	"document-extraction.local/backend/internal/pdfwire"
 )
-
-// ArtifactPrefix identifies temporary artifacts in a private run directory.
-const ArtifactPrefix = "artifact-"
-
-var ErrArtifactLimit = errors.New("PDF artifacts exceed limit")
 
 type worker struct {
 	cmd      *exec.Cmd
@@ -199,119 +191,18 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 	if info.Size() < 1 || info.Size() > pdfwire.Contract.MaxSourceBytes {
 		return nil, errors.New("PDF source exceeds limit")
 	}
-	meta, err := json.Marshal(metadata)
+	if err := w.writeRequest(source, metadata); err != nil {
+		return nil, err
+	}
+	paths, good, err := p.readArtifacts(ctx, w.out, dir)
 	if err != nil {
 		return nil, err
 	}
-	var descriptor map[string]any
-	if err = json.Unmarshal(meta, &descriptor); err != nil {
-		return nil, err
+	if !good {
+		p.Recycles.Add(1)
 	}
-	descriptor["source_path"] = source
-	meta, err = json.Marshal(descriptor)
-	if err != nil {
-		return nil, err
-	}
-	if len(meta) > pdfwire.Contract.MaxMetadataBytes {
-		return nil, errors.New("PDF operation metadata exceeds limit")
-	}
-	header := make([]byte, pdfwire.Contract.HeaderBytes)
-	binary.BigEndian.PutUint32(header, uint32(len(meta)))
-	if _, err = w.in.Write(header); err != nil {
-		return nil, err
-	}
-	if _, err = w.in.Write(meta); err != nil {
-		return nil, err
-	}
-	binary.BigEndian.PutUint32(header, 0)
-	if _, err = w.in.Write(header); err != nil {
-		return nil, err
-	}
-	var paths []string
-	complete := false
-	defer func() {
-		if !complete {
-			for _, path := range paths {
-				_ = os.Remove(path)
-			}
-		}
-	}()
-	total := int64(0)
-	for {
-		if _, err = io.ReadFull(w.out, header); err != nil {
-			return nil, err
-		}
-		size := int64(int32(binary.BigEndian.Uint32(header)))
-		if size == int64(pdfwire.Contract.MetricsMarker) && p.renderer {
-			if _, err = io.ReadFull(w.out, header); err != nil {
-				return nil, err
-			}
-			n := binary.BigEndian.Uint32(header)
-			if n > pdfwire.Contract.MaxMetricsBytes {
-				return nil, errors.New("invalid PDF metrics")
-			}
-			data := make([]byte, n)
-			if _, err = io.ReadFull(w.out, data); err != nil {
-				return nil, err
-			}
-			var metrics struct {
-				Load, Raster, Encode float64
-				Pages, RSS           uint64
-			}
-			if err = json.Unmarshal(data, &metrics); err != nil {
-				return nil, err
-			}
-			p.LoadMicros.Add(uint64(metrics.Load * 1000))
-			p.RasterMicros.Add(uint64(metrics.Raster * 1000))
-			p.EncodeMicros.Add(uint64(metrics.Encode * 1000))
-			p.Pages.Add(metrics.Pages)
-			for old := p.PeakRSS.Load(); metrics.RSS > old; old = p.PeakRSS.Load() {
-				if p.PeakRSS.CompareAndSwap(old, metrics.RSS) {
-					break
-				}
-			}
-			continue
-		}
-		if size == -int64(pdfwire.Contract.StatusLimit) {
-			return nil, ErrArtifactLimit
-		}
-		if size < 0 {
-			return nil, fmt.Errorf("PDF operation rejected (%d)", size)
-		}
-		if size == 0 {
-			flag := make([]byte, 1)
-			if _, err = io.ReadFull(w.out, flag); err != nil {
-				return nil, err
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			good = int16(flag[0]) == pdfwire.Contract.KeepAlive
-			if !good {
-				p.Recycles.Add(1)
-			}
-			p.Operations.Add(1)
-			complete = true
-			return paths, nil
-		}
-		total += size
-		if size > pdfwire.Contract.MaxArtifactBytes || total > pdfwire.Contract.MaxTotalArtifactBytes || len(paths) >= pdfwire.Contract.MaxArtifactFrames {
-			return nil, ErrArtifactLimit
-		}
-		out, err := os.CreateTemp(dir, ArtifactPrefix)
-		if err != nil {
-			return nil, err
-		}
-		paths = append(paths, out.Name())
-		_, err = io.CopyN(out, w.out, size)
-		closeErr := out.Close()
-		if err != nil {
-			return nil, err
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-	}
+	p.Operations.Add(1)
+	return paths, nil
 }
 
 func (p *Pool) Stats() map[string]uint64 {
