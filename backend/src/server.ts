@@ -2,7 +2,7 @@ import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./consumer/modelGateway";
+import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./consumer/modelPreparationBudget";
 import { closePdfPageOperations, getPdfPageOperationsSnapshot } from "./lib/pdfPageOperations";
 import { closePdfInspection, getPdfInspectionSnapshot } from "./lib/sourceFilePageCount";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import type { JsonValue, JsonObject } from "../../shared/json";
-import { getModelPreparationSnapshot } from "./consumer/modelGateway";
+import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";

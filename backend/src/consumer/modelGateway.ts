@@ -12,10 +12,9 @@ import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
 import { MAX_RENDERED_PDF_BYTES, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
 import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
-import { createByteBudget } from "../lib/byteBudget";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
-import { readLocalMemoryLimits } from "../localConfiguration";
+import { getModelPreparationBudget } from "./modelPreparationBudget";
 import { readModelCallUsage, type ModelCallObserver } from "./modelUsage";
 
 export class RetryableError extends Error {
@@ -59,21 +58,6 @@ export type ModelMessage = { role: "system" | "user" | "assistant"; content: str
 export type ModelRequest = { model: string; messages: ModelMessage[]; response_format?: JsonObject };
 
 const sequentialModelCallTails = new Map<string, Promise<void>>();
-
-let preparationBudget: ReturnType<typeof createByteBudget> | undefined;
-
-export function initializeModelPreparationBudget(maxBytes: number) {
-  if (preparationBudget) throw new Error("Model preparation budget is already initialized");
-  preparationBudget = createByteBudget(maxBytes);
-}
-
-function getModelPreparationBudget() {
-  return preparationBudget ??= createByteBudget(readLocalMemoryLimits().preparationMaxBytes);
-}
-
-export function getModelPreparationSnapshot() {
-  return getModelPreparationBudget().snapshot();
-}
 
 export function getExtractionModelName(configuration: ModelGatewayConfiguration): string {
   if (!configuration.model_name) throw new ModelGatewayRequestError("Workspace model is not configured");

@@ -10,7 +10,7 @@ import type { LocalAuth } from "./localAuth";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
-import { getModelPreparationSnapshot } from "./consumer/modelGateway";
+import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { catalogueForPrompt, INTERPRETATION_LIMITS } from "./consumer/searchInterpretation";
 import { parseCostRange } from "../../shared/workspaceCosts";
 import { costAmount } from "../../shared/processingCosts";

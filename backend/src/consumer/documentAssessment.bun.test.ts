@@ -255,8 +255,8 @@ test("gateway failures propagate without switching model or resetting assessment
 });
 
 test("lazy PDF preparation waits for shared memory admission and cancellation does not materialize a source", async () => {
-  const { getModelPreparationSnapshot, withDocumentProcessingMemory, withPreparedModelSourceFactory } =
-    await import("./modelGateway");
+  const { withDocumentProcessingMemory, withPreparedModelSourceFactory } = await import("./modelGateway");
+  const { getModelPreparationSnapshot } = await import("./modelPreparationBudget");
 
   const before = getModelPreparationSnapshot();
   const controller = new AbortController();

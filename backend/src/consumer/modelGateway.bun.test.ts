@@ -734,9 +734,8 @@ describe("model gateway configuration", () => {
   ])("uses $source for the process-wide preparation budget", async ({ initialize, maxBytes }) => {
     const script = `
       import { readLocalConfiguration } from "../localConfiguration";
-      import {
-        getModelPreparationSnapshot, initializeModelPreparationBudget, withDocumentProcessingMemory,
-      } from "./modelGateway";
+      import { withDocumentProcessingMemory } from "./modelGateway";
+      import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./modelPreparationBudget";
 
       if (${initialize}) {
         const configuration = readLocalConfiguration({
@@ -769,7 +768,9 @@ describe("model gateway configuration", () => {
 });
 
 it("releases unused derivative capacity before the model call and releases the remainder on failure", async () => {
-  const { withPreparedModelSourceFactory, getModelPreparationSnapshot } = await import("./modelGateway");
+  const { withPreparedModelSourceFactory } = await import("./modelGateway");
+  const { getModelPreparationSnapshot } = await import("./modelPreparationBudget");
+
   const baseline = getModelPreparationSnapshot().reservedBytes;
   const upperBound = 32 * 1024 * 1024;
   await expect(
