@@ -82,14 +82,6 @@ export async function createLocalAuth({
   const allowedOrigins = localTrustedOrigins(baseURL, trustedOrigins);
   const access = createLocalAccountAccess(database, { signupEnabled, adminEmails });
 
-  const configuredAdminEmails = new Set(
-    adminEmails.flatMap((email) => {
-      const normalized = email.trim().toLowerCase();
-
-      return normalized ? [normalized] : [];
-    }),
-  );
-
   const configuredGoogleClientId = googleClientId?.trim();
   const configuredGoogleClientSecret = googleClientSecret?.trim();
 
@@ -204,7 +196,8 @@ export async function createLocalAuth({
             }
           },
           after: async (user) => {
-            if (configuredAdminEmails.has(user.email.trim().toLowerCase())) {
+            // Only nonblank email addresses seed the persisted admin role.
+            if (user.email.trim() && access.isConfiguredAdminEmail(user.email)) {
               database.query("UPDATE user SET role = 'admin' WHERE id = ?").run(user.id);
             }
           },

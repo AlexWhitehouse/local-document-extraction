@@ -7,6 +7,8 @@ export function createLocalAccountAccess(database: Database, {
 }: { signupEnabled?: boolean; adminEmails?: string[] } = {}) {
   const configuredEmails = new Set(adminEmails.map((email) => email.trim().toLowerCase()));
 
+  const isConfiguredAdminEmail = (email: string) => configuredEmails.has(email.trim().toLowerCase());
+
   const hasTable = (name: string) => Boolean(database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
 
   const account = (userId: string) => database.query<{ email: string; role: string | null }, [string]>("SELECT email, role FROM user WHERE id = ?").get(userId);
@@ -14,7 +16,7 @@ export function createLocalAccountAccess(database: Database, {
   const isInstallationAdmin = (userId: string) => {
     const user = account(userId);
 
-    return Boolean(user && (user.role === "admin" || configuredEmails.has(user.email.trim().toLowerCase())));
+    return Boolean(user && (user.role === "admin" || isConfiguredAdminEmail(user.email)));
   };
 
   const hasPendingInvitation = (email: string) => hasTable("workspace_invitations") && Boolean(database.query(
@@ -22,7 +24,8 @@ export function createLocalAccountAccess(database: Database, {
   ).get(email.trim().toLowerCase(), new Date().toISOString()));
 
   return {
-    canRegister: (email: string) => signupEnabled || configuredEmails.has(email.trim().toLowerCase()) || hasPendingInvitation(email),
+    isConfiguredAdminEmail,
+    canRegister: (email: string) => signupEnabled || isConfiguredAdminEmail(email) || hasPendingInvitation(email),
     canCreateWorkspaces: (userId: string) => signupEnabled || isInstallationAdmin(userId),
     qualifies: (userId: string) => {
       if (signupEnabled || isInstallationAdmin(userId)) return true;

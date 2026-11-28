@@ -298,6 +298,24 @@ test("open-mode access checks need no account or workspace queries", () => {
   }
 });
 
+test("direct invite-only access treats a blank configured entry as a match for blank emails", () => {
+  const database = new Database(":memory:");
+
+  try {
+    database.exec("CREATE TABLE user (id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT)");
+    database.query("INSERT INTO user (id, email, role) VALUES (?, ?, ?)").run("blank-email", " ", "user");
+    const access = createLocalAccountAccess(database, { signupEnabled: false, adminEmails: [" \t "] });
+
+    expect(access.canRegister("")).toBe(true);
+    expect(access.canRegister(" \n ")).toBe(true);
+    expect(access.canCreateWorkspaces("blank-email")).toBe(true);
+    expect(access.qualifies("blank-email")).toBe(true);
+    expect(access.canRegister("unknown@example.org")).toBe(false);
+  } finally {
+    database.close();
+  }
+});
+
 test("open-mode users and invite-only admins can list existing workspaces during another writer's reservation", async () => {
   for (const signupEnabled of [true, false]) {
     const directory = mkdtempSync(join(tmpdir(), "workspace-list-lock-"));
