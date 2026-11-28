@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import {
   assertCoverageBaseline,
@@ -80,5 +83,45 @@ describe("backend test evidence", () => {
       "Authorization: Bearer real-secret-value; password=hunter22",
       ["real-secret-value", "hunter22"],
     )).toBe("Authorization: Bearer [REDACTED]; password=[REDACTED]");
+  });
+
+  test("an early failure replaces reports from the previous run", async () => {
+    const fixture = await mkdtemp(join(tmpdir(), "backend-evidence-"));
+    const backend = join(fixture, "backend");
+    const artifacts = join(fixture, "artifacts");
+    const junit = Bun.file(join(artifacts, "backend-junit-merged.xml"));
+    const timings = Bun.file(join(artifacts, "backend-test-timings.json"));
+
+    function runEvidence() {
+      return Bun.spawnSync([process.execPath, "--no-env-file", "scripts/runBackendTestEvidence.ts"], {
+        cwd: backend,
+        env: { ...process.env, BACKEND_TEST_ARTIFACT_DIR: artifacts },
+      });
+    }
+
+    try {
+      for (const file of ["backend/scripts/runBackendTestEvidence.ts", "backend/scripts/backendTestEvidence.ts", "shared/json.ts"]) {
+        const destination = join(fixture, file);
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(resolve(import.meta.dir, "../../..", file), destination);
+      }
+
+      await Bun.write(join(backend, "coverage-baseline.json"), '{"lines":0,"functions":0}');
+      await Bun.write(join(backend, "fixture.bun.test.ts"), 'import { test } from "bun:test"; test("first run", () => {});');
+
+      const first = runEvidence();
+      expect(first.exitCode, first.stderr.toString()).toBe(0);
+      expect(await junit.text()).toContain("first run");
+      expect(await timings.text()).toContain("fixture.bun.test.ts");
+
+      await Bun.write(join(backend, "bunfig.toml"), '[test]\npreload = ["./missing.ts"]\n');
+
+      const second = runEvidence();
+      expect(second.exitCode).toBe(1);
+      expect(await junit.text()).toContain("preload not found");
+      expect(await timings.json()).toEqual({ error: "Bun did not emit timings" });
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
   });
 });

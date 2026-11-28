@@ -1,5 +1,5 @@
 import { isJsonObject, isNumber, parseJson } from "../../shared/json";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 
 import {
@@ -38,48 +38,17 @@ const deterministicSeed = 9_140_001;
 
 await mkdir(artifactDirectory, { recursive: true });
 
-await rm(coverageDirectory, { recursive: true, force: true });
+await Promise.all([
+  rm(coverageDirectory, { recursive: true, force: true }),
+  rm(junitPath, { force: true }),
+  rm(timingsPath, { force: true }),
+  rm(outputPath, { force: true }),
+  rm(summaryPath, { force: true }),
+]);
 
 await mkdir(coverageDirectory, { recursive: true });
 
-const child = Bun.spawn(
-  [
-    process.execPath,
-    "--no-env-file",
-    "test",
-    "--isolate",
-    "--parallel",
-    "--max-concurrency=1",
-    "--retry=0",
-    "--no-orphans",
-    "--randomize",
-    `--seed=${deterministicSeed}`,
-    "--coverage",
-    "--coverage-reporter=text",
-    "--coverage-reporter=lcov",
-    `--coverage-dir=${coverageDirectory}`,
-    "--reporter=junit",
-    `--reporter-outfile=${junitPath}`,
-    `--timings=${timingsPath}`,
-    "--update-timings",
-  ],
-  {
-    cwd: backendDirectory,
-    env: sanitizedTestEnvironment({
-      DOCUMENT_EXTRACTION_STATE_DIR: resolve(artifactDirectory, "synthetic-state"),
-    }),
-    stderr: "pipe",
-    stdout: "pipe",
-    timeout: 120_000,
-    killSignal: "SIGKILL",
-  },
-);
-
-const [stdout, stderr, testExitCode] = await Promise.all([
-  new Response(child.stdout).text(),
-  new Response(child.stderr).text(),
-  child.exited,
-]);
+const { stdout, stderr, testExitCode, junit, timings } = await runEvidenceTests();
 
 const sensitiveValues = discoverSensitiveValues();
 
@@ -87,19 +56,14 @@ const testOutput = sanitizeArtifact(`${stdout}\n${stderr}`.trim(), sensitiveValu
 
 await writeFile(outputPath, `${testOutput}\n`);
 
-if (!(await Bun.file(junitPath).exists())) {
-  await writeFile(junitPath, fallbackJunit(testExitCode, testOutput));
-} else {
-  const junit = await readFile(junitPath, "utf8");
-  await writeFile(
-    junitPath,
-    sanitizeArtifact(junit, sensitiveValues).replaceAll(/hostname="[^"]*"/g, 'hostname="synthetic-test-host"'),
-  );
-}
+await writeFile(
+  junitPath,
+  junit === undefined
+    ? fallbackJunit(testExitCode, testOutput)
+    : sanitizeArtifact(junit, sensitiveValues).replaceAll(/hostname="[^"]*"/g, 'hostname="synthetic-test-host"'),
+);
 
-if (!(await Bun.file(timingsPath).exists())) {
-  await writeFile(timingsPath, JSON.stringify({ error: "Bun did not emit timings" }, null, 2));
-}
+await writeFile(timingsPath, timings ?? JSON.stringify({ error: "Bun did not emit timings" }, null, 2));
 
 if (!(await Bun.file(lcovPath).exists())) await writeFile(lcovPath, "");
 
@@ -151,6 +115,63 @@ console.log(`Artifacts: ${relative(workspaceDirectory, artifactDirectory)}`);
 if (testExitCode !== 0 && testOutput) console.log(testOutput);
 
 process.exitCode = testExitCode === 0 && coverageExitCode === 0 ? 0 : 1;
+
+async function runEvidenceTests() {
+  const reportDirectory = await mkdtemp(resolve(artifactDirectory, ".backend-reports-"));
+  const junit = Bun.file(resolve(reportDirectory, "junit.xml"));
+  const timings = Bun.file(resolve(reportDirectory, "timings.json"));
+
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "--no-env-file",
+        "test",
+        "--isolate",
+        "--parallel",
+        "--max-concurrency=1",
+        "--retry=0",
+        "--no-orphans",
+        "--randomize",
+        `--seed=${deterministicSeed}`,
+        "--coverage",
+        "--coverage-reporter=text",
+        "--coverage-reporter=lcov",
+        `--coverage-dir=${coverageDirectory}`,
+        "--reporter=junit",
+        `--reporter-outfile=${junit.name}`,
+        `--timings=${timings.name}`,
+        "--update-timings",
+      ],
+      {
+        cwd: backendDirectory,
+        env: sanitizedTestEnvironment({
+          DOCUMENT_EXTRACTION_STATE_DIR: resolve(artifactDirectory, "synthetic-state"),
+        }),
+        stderr: "pipe",
+        stdout: "pipe",
+        timeout: 120_000,
+        killSignal: "SIGKILL",
+      },
+    );
+
+    const [stdout, stderr, testExitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+
+    return {
+      stdout,
+      stderr,
+      testExitCode,
+      junit: (await junit.exists()) ? await junit.text() : undefined,
+      timings: (await timings.exists()) ? await timings.text() : undefined,
+    };
+  } finally {
+    await rm(reportDirectory, { recursive: true, force: true });
+  }
+}
 
 async function discoverProductionModules() {
   const modules: string[] = [];
