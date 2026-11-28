@@ -395,6 +395,10 @@ export function handleLocalDocumentSubmission({
                   sourceMimeType,
                   signal,
                   ownerKind: isPacket ? "packet" : "job",
+                }).catch(async (error) => {
+                  // No product row owns the promoted working copy until publication succeeds.
+                  await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+                  throw error;
                 })
               : null;
 
@@ -901,7 +905,6 @@ async function publishRetainedOriginal({
   const file = objects && destination && (await product.sourceFileStore.open?.(sourceFileKey));
 
   if (!objects || !destination || !file) {
-    await deleteLocalSourceFileQuietly(product.sourceFileStore, sourceFileKey);
     throw new SourceStorageUnavailableError("Object storage is not available for retained originals");
   }
 
@@ -917,9 +920,7 @@ async function publishRetainedOriginal({
     file,
     mimeType: sourceMimeType,
     signal,
-    onUploadFailure: async ({ error }) => {
-      await deleteLocalSourceFileQuietly(product.sourceFileStore, sourceFileKey);
-
+    onUploadFailure: ({ error }) => {
       if (signal.aborted) throw error;
       console.warn("Retained original could not be saved to object storage", error);
       throw new SourceStorageUnavailableError("The original could not be saved");

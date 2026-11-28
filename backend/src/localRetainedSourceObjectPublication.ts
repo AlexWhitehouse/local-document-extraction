@@ -30,7 +30,7 @@ export async function publishLocalRetainedSourceObject({
   mimeType: string;
   signal: AbortSignal;
   onPrepareFailure?: (failure: RetainedSourceObjectFailure) => never;
-  onUploadFailure: (failure: RetainedSourceObjectFailure) => never | Promise<never>;
+  onUploadFailure: (failure: RetainedSourceObjectFailure) => never;
 }): Promise<string> {
   try {
     manifest.prepare({ objectKey, destinationId: destination.id, workspaceId, ownerKind, ownerId, byteSize: file.size });

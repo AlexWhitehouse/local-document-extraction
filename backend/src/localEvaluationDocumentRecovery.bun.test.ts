@@ -353,6 +353,8 @@ test("manifest preparation failures preserve each API's error mapping and preven
   expect(submission.status).toBe(500);
   expect(await submission.json()).toMatchObject({ error: { code: "document_submission_failed" } });
   expect(h.product((store) => store.listExtractionJobs({ limit: 10 }))).toEqual([]);
+  const files = await readdir(join(h.stateDirectory, "source-files"), { recursive: true, withFileTypes: true });
+  expect(files.filter((entry) => entry.isFile())).toEqual([]);
   expect(h.s3.state.puts).toBe(0);
   expect(h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
 });
