@@ -24,8 +24,9 @@ import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductSt
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { LocalWorkspaceExtractionJobSummary, LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
-import type { PacketChildSlot, DocumentRouting, DocumentPacket } from "./localDocumentProcessingStore";
+import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
+import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
+import type { PacketChildSlot, DocumentPacket } from "./localDocumentProcessingStore";
 
 export type GoProcessingContext = {
   capacity?: LocalProcessingCapacity;

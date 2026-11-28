@@ -37,7 +37,8 @@ import type { LocalSourceFileStore } from "./localSourceFileStore";
 import type { WorkspaceSourceStorage, WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { LocalWorkspaceOperationError } from "./localWorkspaceProductOperations";
-import { TemplateTagNameConflictError, type LocalWorkspaceExtractionJobSummary } from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
+import { TemplateTagNameConflictError } from "./localWorkspaceProductStore";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { effectiveDocumentProcessingPolicy } from "./workspaceDocumentProcessing";
 import {

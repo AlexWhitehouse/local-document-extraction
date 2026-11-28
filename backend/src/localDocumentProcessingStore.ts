@@ -1,33 +1,18 @@
 import { insertSubmittedSourceFile, type SubmittedSourceFile } from "./localSourceFileRecord";
 import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { newId } from "./lib/ids";
-import type { LocalWorkspaceProductStore, LocalWorkspaceExtractionJobSummary } from "./localWorkspaceProductStore";
+import type {
+  DocumentProcessingJobs,
+  DocumentRouting,
+  LocalWorkspaceExtractionJobSummary,
+  RoutingCandidate,
+} from "./documentProcessingJobs";
+import type { createModelCostStore } from "./localModelCosts";
+import type { createCostProjection } from "./workspaceCostProjection";
 import type { WorkspaceDocumentProcessingSettings } from "./workspaceDocumentProcessing";
 import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessment";
 import type { ProcessingCosts } from "../../shared/processingCosts";
 import { finishedPacketStatus } from "./documentPacketCompletion";
-
-export type RoutingCandidate = {
-  id: string;
-  name: string;
-  description: string | null;
-  template_version: number;
-  tags: string[];
-};
-
-export type DocumentRouting = {
-  job_id: string;
-  template_tags: string[];
-  selection_mode: "explicit" | "automatic" | "manual";
-  routing_status: "pending" | "assessing" | "awaiting_template" | "resolved";
-  selection_reason: string | null;
-  routing_rounds: number;
-  parent_packet_id: string | null;
-  source_pages: number[] | null;
-  candidates: RoutingCandidate[];
-  evidence: string[];
-  configuration_snapshot: unknown;
-};
 
 export type ProcessingSource = {
   source_file_key: string;
@@ -248,18 +233,16 @@ export function initializeDocumentProcessingSchema(database: Database): void {
     .immediate();
 }
 
-// Packet operations use the same connection and enclosing transaction as the child jobs.
-type PacketJobAccess = Pick<LocalWorkspaceProductStore,
-  | "getExtractionJobSummaries"
-  | "getPacketCostsBatch"
-  | "getExtractionJobSummary"
-  | "getSubmissionTemplate"
-  | "createQueuedExtractionJob"
-  | "retainDeletedCostPacket"
-  | "deleteExtractionJob"
->;
+type DocumentProcessingDependencies = {
+  jobs: DocumentProcessingJobs;
+  modelCosts: Pick<ReturnType<typeof createModelCostStore>, "getPacketCostsBatch">;
+  workspaceCosts: Pick<ReturnType<typeof createCostProjection>, "retainDeletedCostPacket">;
+};
 
-export function createDocumentProcessingStore(database: Database, store: () => PacketJobAccess) {
+export function createDocumentProcessingStore(
+  database: Database,
+  { jobs, modelCosts, workspaceCosts }: DocumentProcessingDependencies,
+) {
   const getRouting = (jobId: string): DocumentRouting | null => {
     const row = database
       .query<RoutingRow, SQLQueryBindings[]>("SELECT * FROM document_routing WHERE job_id = ?")
@@ -387,7 +370,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
       else slotsByPacket.set(packet_id, [parsed]);
     }
 
-    const summaries = store().getExtractionJobSummaries(
+    const summaries = jobs.getExtractionJobSummaries(
       [...slotsByPacket.values()].flatMap((slots) => slots.map((slot) => slot.job_id)),
     );
 
@@ -400,7 +383,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
         .map((row) => row.job_id),
     );
 
-    const costs = store().getPacketCostsBatch(packetIds);
+    const costs = modelCosts.getPacketCostsBatch(packetIds);
 
     for (const row of rows) {
       const slots = slotsByPacket.get(row.id) ?? [];
@@ -472,7 +455,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
       database
         .transaction(() => {
           const row = getRouting(input.jobId);
-          const job = store().getExtractionJobSummary(input.jobId);
+          const job = jobs.getExtractionJobSummary(input.jobId);
 
           if (!row || !job || job.template_id || job.status !== "queued" || row.routing_rounds >= 3) return null;
           const snapshot = candidates(row.template_tags);
@@ -526,8 +509,8 @@ export function createDocumentProcessingStore(database: Database, store: () => P
       database
         .transaction(() => {
           const routing = getRouting(input.jobId),
-            job = store().getExtractionJobSummary(input.jobId),
-            template = store().getSubmissionTemplate(input.templateId);
+            job = jobs.getExtractionJobSummary(input.jobId),
+            template = jobs.getSubmissionTemplate(input.templateId);
 
           if (!routing || !job || job.template_id || !template) return false;
 
@@ -806,7 +789,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
             throw new DocumentAssessmentValidationError("Derived source page count does not match its committed group");
           const source = getSource(input.packetId);
 
-          const queued = store().createQueuedExtractionJob({
+          const queued = jobs.createQueuedExtractionJob({
             jobId: input.jobId,
             templateId: packet.template_id,
             templateVersion: packet.template_version,
@@ -877,7 +860,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
           if (!packet) return null;
           // Capture once before deleting children; per-child capture would repeatedly
           // rebuild the whole packet and turn a large deletion into quadratic work.
-          store().retainDeletedCostPacket(input.packetId);
+          workspaceCosts.retainDeletedCostPacket(input.packetId);
 
           const sources: {
             job_id: string;
@@ -887,7 +870,7 @@ export function createDocumentProcessingStore(database: Database, store: () => P
 
           for (const slot of packet.child_slots) {
             // The packet row is deleted below, so its completion is not settled once per child.
-            const deleted = store().deleteExtractionJob({ jobId: slot.job_id, settlePacket: false });
+            const deleted = jobs.deleteExtractionJob({ jobId: slot.job_id, settlePacket: false });
 
             if (deleted) sources.push(deleted);
             else if (slot.source_file_key) {
