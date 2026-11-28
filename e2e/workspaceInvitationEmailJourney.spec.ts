@@ -96,7 +96,10 @@ test("with invite-only sign-up, the emailed link lands in the workspace that acc
     harness = await startRuntimeHarness({ requireEmailVerification: true, signupEnabled: false });
     const admin = await adminContext.newPage();
     await signUpAndVerify(admin, harness, ADMIN);
-    const workspaceName = await admin.getByLabel("Workspace name").inputValue();
+    // The field renders before the Workspace loads, so wait for the name before reading it.
+    const workspaceNameField = admin.getByLabel("Workspace name");
+    await expect(workspaceNameField).not.toHaveValue("");
+    const workspaceName = await workspaceNameField.inputValue();
     await invite(admin, INVITEE.email);
 
     const invitee = await inviteeContext.newPage();
