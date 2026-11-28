@@ -39,9 +39,38 @@ export class PdfWorkerFailure extends Error {
   }
 }
 
-/** Callers admit bounded work before taking a process. Idle processes never keep the API alive. */
-export function createPdfProcessPool(idleMs: number, limits: PdfWorkerLimits) {
+export class PdfSourceFileCapacityError extends Error {
+  code = "pdf_validation_capacity_unavailable" as const;
+  constructor() {
+    super("PDF validation capacity is temporarily full");
+  }
+}
+
+/** Each pool admits bounded work before taking a process and reaps retired workers before returning permits. */
+export function createPdfProcessPool(
+  idleMs: number,
+  limits: PdfWorkerLimits,
+  {
+    maxConcurrent,
+    maxQueued,
+    queueTimeoutMs,
+    maxReservedBytes = Infinity,
+    cancellationMessage,
+  }: {
+    maxConcurrent: number;
+    maxQueued: number;
+    queueTimeoutMs: number;
+    maxReservedBytes?: number;
+    cancellationMessage: string;
+  },
+) {
   const idle: PdfProcessWorker[] = [];
+  const waiting: Array<() => void> = [];
+  const drained = Promise.withResolvers<void>();
+  let closing: Promise<void> | undefined;
+  let accepting = true;
+  let active = 0;
+  let reservedBytes = 0;
   let spawned = 0;
 
   const env: PdfWorkerEnvironment = {
@@ -59,9 +88,86 @@ export function createPdfProcessPool(idleMs: number, limits: PdfWorkerLimits) {
     await worker.reader.close();
   };
 
+  const put = (worker: PdfProcessWorker) => {
+    worker.child.unref();
+    idle.push(worker);
+    worker.idleTimer = setTimeout(() => {
+      const index = idle.indexOf(worker);
+
+      if (index < 0) return;
+      idle.splice(index, 1);
+      void stop(worker);
+    }, idleMs);
+    worker.idleTimer.unref();
+  };
+
+  const release = async (bytes: number, worker: PdfProcessWorker | undefined, reusable: boolean) => {
+    if (worker) {
+      if (reusable && accepting) put(worker);
+      else await stop(worker);
+    }
+
+    reservedBytes -= bytes;
+    const next = waiting.shift();
+
+    if (next) next();
+    else active--;
+
+    if (!accepting && !active) drained.resolve();
+  };
+
+  const close = async () => {
+    accepting = false;
+    await Promise.all(idle.splice(0).map(stop));
+
+    if (active) await drained.promise;
+  };
+
+  const snapshot = () => ({ active, queued: waiting.length, reservedBytes });
+
   return {
-    snapshot: () => ({ idle: idle.length, spawned }),
-    stop,
+    snapshot,
+    diagnostics: () => ({ ...snapshot(), idle: idle.length, spawned }),
+    close: () => closing ??= close(),
+    async acquire(bytes: number, signal?: AbortSignal) {
+      signal?.throwIfAborted();
+
+      if (!accepting || reservedBytes + bytes > maxReservedBytes || (active >= maxConcurrent && waiting.length >= maxQueued))
+        throw new PdfSourceFileCapacityError();
+      reservedBytes += bytes;
+
+      if (active < maxConcurrent) active++;
+      else {
+        await new Promise<void>((resolve, reject) => {
+          const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+          };
+
+          const ready = () => {
+            cleanup();
+            resolve();
+          };
+
+          const fail = (error: Error) => {
+            const index = waiting.indexOf(ready);
+
+            if (index < 0) return;
+            waiting.splice(index, 1);
+            reservedBytes -= bytes;
+            cleanup();
+            reject(error);
+          };
+
+          const abort = () => fail(new DOMException(cancellationMessage, "AbortError"));
+          const timer = setTimeout(() => fail(new PdfSourceFileCapacityError()), queueTimeoutMs);
+          waiting.push(ready);
+          signal?.addEventListener("abort", abort, { once: true });
+        });
+      }
+
+      return (worker: PdfProcessWorker | undefined, reusable: boolean) => release(bytes, worker, reusable);
+    },
     async take(): Promise<PdfProcessWorker> {
       for (;;) {
         const worker = idle.pop();
@@ -84,21 +190,6 @@ export function createPdfProcessPool(idleMs: number, limits: PdfWorkerLimits) {
       spawned++;
 
       return { child, reader: createPdfFrameReader(child.stdout) };
-    },
-    put(worker: PdfProcessWorker) {
-      worker.child.unref();
-      idle.push(worker);
-      worker.idleTimer = setTimeout(() => {
-        const index = idle.indexOf(worker);
-
-        if (index < 0) return;
-        idle.splice(index, 1);
-        void stop(worker);
-      }, idleMs);
-      worker.idleTimer.unref();
-    },
-    async close() {
-      await Promise.all(idle.splice(0).map(stop));
     },
   };
 }

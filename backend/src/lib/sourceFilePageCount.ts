@@ -17,12 +17,7 @@ export class PdfSourceFileLimitError extends Error {
   }
 }
 
-export class PdfSourceFileCapacityError extends Error {
-  code = "pdf_validation_capacity_unavailable" as const;
-  constructor() {
-    super("PDF validation capacity is temporarily full");
-  }
-}
+export { PdfSourceFileCapacityError } from "./pdfProcessPool";
 
 /** Isolated, recycled PDFium workers keep hostile uploads outside the API process. */
 export function createPdfSourceFilePageCounter({
@@ -43,80 +38,26 @@ export function createPdfSourceFilePageCounter({
   )
     throw new Error("Invalid PDF inspection capacity");
 
-  const pool = createPdfProcessPool(limits.workerIdleMs, {
-    documents: limits.workerDocuments,
-    recycleRssBytes: limits.workerRssBytes,
-    hardRssBytes: limits.workerHardRssBytes,
-  });
-
-  let accepting = true;
-  const closeWaiters: Array<() => void> = [];
-  let active = 0;
-  let reservedBytes = 0;
-  const waiting: Array<() => void> = [];
-
-  const acquire = async (bytes: number, signal?: AbortSignal) => {
-    signal?.throwIfAborted();
-
-    if (!accepting) throw new PdfSourceFileCapacityError();
-
-    if (reservedBytes + bytes > limits.reservedSourceBytes || (active >= maxConcurrent && waiting.length >= maxQueued))
-      throw new PdfSourceFileCapacityError();
-    reservedBytes += bytes;
-
-    if (active < maxConcurrent) {
-      active++;
-
-      return;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", abort);
-      };
-
-      const ready = () => {
-        cleanup();
-        resolve();
-      };
-
-      const rejectWaiting = (error: Error) => {
-        const index = waiting.indexOf(ready);
-
-        if (index < 0) return;
-        waiting.splice(index, 1);
-        reservedBytes -= bytes;
-        cleanup();
-        reject(error);
-      };
-
-      const abort = () => rejectWaiting(new DOMException("PDF inspection cancelled", "AbortError"));
-      const timer = setTimeout(() => rejectWaiting(new PdfSourceFileCapacityError()), queueTimeoutMs);
-      waiting.push(ready);
-      signal?.addEventListener("abort", abort, { once: true });
-    });
-  };
-
-  const release = (bytes: number) => {
-    reservedBytes -= bytes;
-    const next = waiting.shift();
-
-    if (next) next();
-    else active--;
-
-    if (!active) for (const resolve of closeWaiters.splice(0)) resolve();
-  };
+  const pool = createPdfProcessPool(
+    limits.workerIdleMs,
+    {
+      documents: limits.workerDocuments,
+      recycleRssBytes: limits.workerRssBytes,
+      hardRssBytes: limits.workerHardRssBytes,
+    },
+    {
+      maxConcurrent,
+      maxQueued,
+      queueTimeoutMs,
+      maxReservedBytes: limits.reservedSourceBytes,
+      cancellationMessage: "PDF inspection cancelled",
+    },
+  );
 
   return {
-    snapshot: () => ({ active, queued: waiting.length, reservedBytes }),
-    diagnostics: () => ({ active, queued: waiting.length, reservedBytes, ...pool.snapshot() }),
-    close: async () => {
-      accepting = false;
-      await pool.close();
-
-      if (active) await new Promise<void>((resolve) => closeWaiters.push(resolve));
-    },
+    snapshot: pool.snapshot,
+    diagnostics: pool.diagnostics,
+    close: pool.close,
     async count(sourceBytes: ArrayBuffer | Uint8Array | string, signal?: AbortSignal): Promise<number> {
       signal?.throwIfAborted();
 
@@ -125,7 +66,7 @@ export function createPdfSourceFilePageCounter({
       if (sourceSize > limits.sourceBytes) throw new PdfSourceFileLimitError();
 
       if (isString(sourceBytes) && new TextEncoder().encode(sourceBytes).byteLength > 4096) throw new InvalidPdfSourceFileError();
-      await acquire(sourceSize, signal);
+      const release = await pool.acquire(sourceSize, signal);
       let worker: PdfProcessWorker | undefined;
       let reusable = false;
       let timedOut = false;
@@ -167,12 +108,7 @@ export function createPdfSourceFilePageCounter({
         clearTimeout(timer);
         signal?.removeEventListener("abort", terminate);
 
-        if (worker) {
-          if (reusable && accepting && !signal?.aborted) pool.put(worker);
-          else await pool.stop(worker);
-        }
-
-        release(sourceSize);
+        await release(worker, reusable && !signal?.aborted);
       }
     },
   };
