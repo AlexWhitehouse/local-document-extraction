@@ -38,6 +38,30 @@ export async function requestDocumentSearch(request, filter, pagination, signal)
   };
 }
 
+export async function requestDocumentExport(request, jobIds, format) {
+  const body = { job_ids: jobIds };
+
+  if (format !== undefined) body.format = format;
+
+  const result = await request("/jobs/export", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    responseType: "blob",
+  });
+
+  if (!result) return result;
+
+  const { blob, headers } = result;
+
+  return {
+    blob,
+    headers,
+    exportedCount: nonNegativeCount(headers?.get?.("x-exported-job-count")),
+    skippedCount: nonNegativeCount(headers?.get?.("x-skipped-job-count")),
+  };
+}
+
 export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
   // Reconciliation owns access-recovery effects, after checking the session and
   // Workspace that originated the request.
@@ -214,12 +238,7 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
         throw new Error("Select at least one job to export");
       }
 
-      const result = await documentRequest("/jobs/export", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ job_ids: jobIds }),
-        responseType: "blob",
-      });
+      const result = await requestDocumentExport(documentRequest, jobIds);
 
       if (!result?.blob) {
         throw new Error("Job export returned an invalid response");
@@ -228,8 +247,8 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
       return {
         blob: result.blob,
         filename: responseFilename(result.headers) || "job-export.xlsx",
-        exportedCount: responseCount(result.headers, "x-exported-job-count"),
-        skippedCount: responseCount(result.headers, "x-skipped-job-count"),
+        exportedCount: result.exportedCount,
+        skippedCount: result.skippedCount,
       };
     },
     async resolveTemplate(documentId, templateId) {
@@ -294,8 +313,7 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
   };
 }
 
-function responseFilename(headers) {
-  const contentDisposition = headers?.get?.("content-disposition") || "";
+export function extendedDownloadFilename(contentDisposition) {
   // RFC 6266: prefer the UTF-8 `filename*` form, which carries non-ASCII names.
   const extended = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
 
@@ -307,6 +325,15 @@ function responseFilename(headers) {
     }
   }
 
+  return null;
+}
+
+function responseFilename(headers) {
+  const contentDisposition = headers?.get?.("content-disposition") || "";
+  const extended = extendedDownloadFilename(contentDisposition);
+
+  if (extended !== null) return extended;
+
   const quoted = contentDisposition.match(/filename="([^"]+)"/i);
 
   if (quoted?.[1]) {
@@ -316,10 +343,4 @@ function responseFilename(headers) {
   const unquoted = contentDisposition.match(/filename=([^;]+)/i);
 
   return unquoted?.[1]?.trim() || "";
-}
-
-function responseCount(headers, name) {
-  const value = Number(headers?.get?.(name));
-
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }

@@ -3,6 +3,7 @@ import { SEARCH_LIMITS } from "../../../../../shared/documentSearch.ts";
 import { describeError } from "../../../lib/describeError";
 import { downloadBlob } from "../../../lib/download";
 import { pluralize } from "../../../lib/text";
+import { extendedDownloadFilename, requestDocumentExport } from "../../documents/documentRequestAdapter.js";
 import { Button } from "../../ui/Button.jsx";
 import { Callout } from "../../ui/Callout.jsx";
 import { ErrorState, Skeleton } from "../../ui/States.jsx";
@@ -21,25 +22,13 @@ const FORMATS = [
 
 function filenameFrom(headers, format) {
   const disposition = headers?.get?.("content-disposition") || "";
-  const extended = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const extended = extendedDownloadFilename(disposition);
 
-  if (extended?.[1]) {
-    try {
-      return decodeURIComponent(extended[1].trim());
-    } catch {
-      // Fall through to the plain filename.
-    }
-  }
+  if (extended !== null) return extended;
 
   const plain = disposition.match(/filename="?([^";]+)"?/i);
 
   return plain?.[1]?.trim() || `documents.${format}`;
-}
-
-function headerCount(headers, name) {
-  const value = Number(headers?.get?.(name));
-
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 // Export: choose CSV, JSON or Excel for up to 500 matching documents, then download.
@@ -62,17 +51,12 @@ export function ExportFlow({ interpretation, targets, context, onFinish, onBack,
     setError(null);
 
     try {
-      const result = await context.request("/jobs/export", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ job_ids: jobIds, format }),
-        responseType: "blob",
-      });
+      const result = await requestDocumentExport(context.request, jobIds, format);
 
       downloadBlob(result.blob, filenameFrom(result.headers, format));
       context.notify("document.export", "success", {
-        exportedCount: headerCount(result.headers, "x-exported-job-count") || jobIds.length,
-        skippedCount: headerCount(result.headers, "x-skipped-job-count"),
+        exportedCount: result.exportedCount || jobIds.length,
+        skippedCount: result.skippedCount,
       });
       onFinish();
     } catch (failure) {
