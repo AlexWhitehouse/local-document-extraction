@@ -1,7 +1,7 @@
 import type { LocalSourceFileStore } from "./localSourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
-import { eraseLocalWorkspaceProductData } from "./localWorkspaceProductStore";
+import { eraseLocalWorkspaceProductData } from "./localWorkspaceProductDatabaseFiles";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";

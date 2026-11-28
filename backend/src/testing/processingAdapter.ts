@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "../localSourceFileStore";
+import { workspaceProductDatabasePath } from "../localWorkspaceProductDatabaseFiles";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
 import { runExtraction, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
@@ -117,7 +118,13 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
           try {
             if (stage === "extract") {
               const job = context.store.getExtractionJob(context.job.job_id)!;
-              const database = new Database(join(input.stateDirectory, "data", "workspaces", `${context.job.workspace_id}.sqlite`), { readonly: true });
+
+              const path = workspaceProductDatabasePath({
+                stateDirectory: input.stateDirectory,
+                workspaceId: context.job.workspace_id,
+              });
+
+              const database = new Database(path, { readonly: true });
               let fields: FieldDefinition[];
 
               try { fields = database.query<FieldDefinition, [string, number]>("SELECT field_id AS id, name, description, data_type FROM template_fields WHERE template_id = ? AND version = ? ORDER BY position").all(job.template_id!, job.template_version!); }

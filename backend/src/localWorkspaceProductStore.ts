@@ -1,15 +1,11 @@
 import { parseJson, type JsonValue } from "../../shared/json";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
-  hasFilesystemErrorCode,
-  assertRealStateDirectorySync,
-  assertRegularStateFileSync,
-  ensurePrivateStateDirectorySync,
-} from "./localStatePaths";
+  prepareExistingWorkspaceProductDatabaseFile,
+  prepareWorkspaceProductDatabaseFile,
+  type WorkspaceProductLocation,
+} from "./localWorkspaceProductDatabaseFiles";
 import { type SQLQueryBindings, Database, constants as sqliteConstants } from "bun:sqlite";
-import { closeSync, constants as fsConstants, existsSync, fchmodSync, openSync, realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
 
 import {
   createDocumentProcessingStore,
@@ -471,80 +467,14 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     retryFailedExtractionJobs(input: { jobIds: readonly string[]; retriedAt: string }): JobRetryResult;
   };
 
-type WorkspaceProductLocation = { stateDirectory: string; workspaceId: string };
-
-export function createLocalWorkspaceProductStore({
-  stateDirectory,
-  workspaceId,
-}: WorkspaceProductLocation): LocalWorkspaceProductStore {
-  workspaceProductDatabasePath({ stateDirectory, workspaceId });
-  const directory = join(stateDirectory, "data", "workspaces");
-  ensurePrivateStateDirectorySync(stateDirectory, { recursive: true });
-  ensurePrivateStateDirectorySync(join(stateDirectory, "data"));
-  ensurePrivateStateDirectorySync(directory);
-  // Canonical parents keep SQLite NOFOLLOW compatible with OS /var aliases.
-  const databasePath = join(realpathSync(directory), `${workspaceId}.sqlite`);
-  protectProductFiles(databasePath);
-  const file = openSync(databasePath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW, 0o600);
-
-  try {
-    fchmodSync(file, 0o600);
-  } finally {
-    closeSync(file);
-  }
-
-  return openProtectedProductStore(databasePath);
+export function createLocalWorkspaceProductStore(location: WorkspaceProductLocation): LocalWorkspaceProductStore {
+  return openProtectedProductStore(prepareWorkspaceProductDatabaseFile(location));
 }
 
-export function openLocalWorkspaceProductStore({
-  stateDirectory,
-  workspaceId,
-}: WorkspaceProductLocation): LocalWorkspaceProductStore | null {
-  workspaceProductDatabasePath({ stateDirectory, workspaceId });
-  const directory = join(stateDirectory, "data", "workspaces");
+export function openLocalWorkspaceProductStore(location: WorkspaceProductLocation): LocalWorkspaceProductStore | null {
+  const databasePath = prepareExistingWorkspaceProductDatabaseFile(location);
 
-  try {
-    for (const path of [stateDirectory, join(stateDirectory, "data"), directory]) assertRealStateDirectorySync(path);
-  } catch (error) {
-    if (hasFilesystemErrorCode(error, "ENOENT")) return null;
-    throw error;
-  }
-
-  const databasePath = join(realpathSync(directory), `${workspaceId}.sqlite`);
-  assertRegularStateFileSync(databasePath);
-
-  if (!existsSync(databasePath)) return null;
-  ensurePrivateStateDirectorySync(directory);
-  protectProductFiles(databasePath);
-
-  return openProtectedProductStore(databasePath);
-}
-
-export async function eraseLocalWorkspaceProductData(location: WorkspaceProductLocation): Promise<void> {
-  const databasePath = workspaceProductDatabasePath(location);
-  await Promise.all(productDatabaseFiles(databasePath).map((path) => rm(path, { force: true })));
-}
-
-function productDatabaseFiles(databasePath: string): string[] {
-  return [databasePath, `${databasePath}-journal`, `${databasePath}-shm`, `${databasePath}-wal`];
-}
-
-function protectProductFiles(databasePath: string): void {
-  for (const file of productDatabaseFiles(databasePath)) {
-    assertRegularStateFileSync(file);
-
-    try {
-      const descriptor = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-
-      try {
-        fchmodSync(descriptor, 0o600);
-      } finally {
-        closeSync(descriptor);
-      }
-    } catch (error) {
-      if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
-    }
-  }
+  return databasePath === null ? null : openProtectedProductStore(databasePath);
 }
 
 function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
@@ -556,14 +486,6 @@ function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
     database.close();
     throw error;
   }
-}
-
-function workspaceProductDatabasePath({ stateDirectory, workspaceId }: WorkspaceProductLocation): string {
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspaceId)) {
-    throw new Error("Workspace ID contains unsupported characters for local product storage.");
-  }
-
-  return join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`);
 }
 
 const JOB_SUMMARY_SELECT = `SELECT j.id AS job_id, j.status, j.source_name, j.source_mime_type,

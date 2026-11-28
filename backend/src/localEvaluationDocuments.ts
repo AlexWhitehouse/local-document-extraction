@@ -27,7 +27,7 @@ import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
-import { listLocalWorkspaceIds } from "./localSourceFileRetention";
+import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 import { ensurePrivateStateDirectory } from "./localStatePaths";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
@@ -593,7 +593,7 @@ export function createLocalEvaluationDocuments({
   };
 
   const retryDeletions = async () => {
-    for (const workspaceId of await listLocalWorkspaceIds(stateDirectory)) {
+    for (const workspaceId of await discoverWorkspaceProductDatabaseIds(stateDirectory)) {
       if (!workspaceControl.workspaceExists({ workspaceId })) continue;
       let lease;
 

@@ -4,6 +4,7 @@ import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { workspaceProductDatabasePath } from "../src/localWorkspaceProductDatabaseFiles";
 import { createLocalWorkspaceProductStore } from "../src/localWorkspaceProductStore";
 import { emptyCosts, emptyMetrics } from "../src/workspaceCostProjection";
 import { costAmount } from "../../shared/processingCosts";
@@ -25,7 +26,7 @@ const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "b
 
 store.closeCostUpdates();
 
-const path = join(stateDirectory, "data/workspaces/benchmark.sqlite");
+const path = workspaceProductDatabasePath({ stateDirectory, workspaceId: "benchmark" });
 
 const db = new Database(path);
 

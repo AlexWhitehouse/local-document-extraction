@@ -11,6 +11,7 @@ import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { createLocalAuth } from "../src/localAuth";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
+import { workspaceProductDatabasePath } from "../src/localWorkspaceProductDatabaseFiles";
 import { createLocalWorkspaceProductStore } from "../src/localWorkspaceProductStore";
 import { PDF_INSPECTION_LIMITS } from "../src/lib/pdfInspectionLimits";
 import { PDF_PAGE_OPERATION_LIMITS } from "../src/lib/pdfPageOperations";
@@ -1376,7 +1377,7 @@ export function readPersistedTiming({
   splitting: boolean;
   jobsPerSubmission: number;
 }): PersistedTiming {
-  const database = new Database(join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`), {
+  const database = new Database(workspaceProductDatabasePath({ stateDirectory, workspaceId }), {
     readonly: true,
   });
 

@@ -1,3 +1,4 @@
+import type { WorkspaceProductLocation } from "./localWorkspaceProductDatabaseFiles";
 import {
   createLocalWorkspaceProductStore,
   openLocalWorkspaceProductStore,
@@ -11,7 +12,7 @@ export type LocalWorkspaceProductStoreLease = {
   release(): void;
 };
 
-type StoreFactory<Store> = (input: { stateDirectory: string; workspaceId: string }) => Store;
+type StoreFactory<Store> = (input: WorkspaceProductLocation) => Store;
 
 export type LocalWorkspaceProductStoreRegistry = {
   acquire(input: { workspaceId: string; mode?: "create" | "existing" }): LocalWorkspaceProductStoreLease | null;

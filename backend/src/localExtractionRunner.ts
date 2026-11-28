@@ -12,8 +12,7 @@ import {
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductDataAccess, LocalWorkspaceProductDataAccessError } from "./localWorkspaceProductDataAccess";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 
 export type LocalExtractionRunner = {
   /**
@@ -111,7 +110,7 @@ export function createLocalExtractionRunner({
     const workspaceIds = targetWorkspaceId
       ? [targetWorkspaceId]
       : full
-        ? await listLocalWorkspaceIds(stateDirectory)
+        ? await discoverWorkspaceProductDatabaseIds(stateDirectory)
         : [...pendingWorkspaceIds];
 
     const staleProcessingBefore = startup
@@ -243,16 +242,4 @@ function workspaceExists(
   workspaceId: string,
 ): boolean {
   return workspaceControl?.workspaceExists({ workspaceId }) ?? true;
-}
-
-async function listLocalWorkspaceIds(stateDirectory: string): Promise<string[]> {
-  const workspaceDirectory = join(stateDirectory, "data", "workspaces");
-  const entries = await readdir(workspaceDirectory, { withFileTypes: true }).catch(() => []);
-
-  return entries.flatMap((entry) => {
-    if (!entry.isFile() || !entry.name.endsWith(".sqlite")) return [];
-    const workspaceId = entry.name.slice(0, -".sqlite".length);
-
-    return /^[a-zA-Z0-9_-]+$/.test(workspaceId) ? [workspaceId] : [];
-  });
 }
