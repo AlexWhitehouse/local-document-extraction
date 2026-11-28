@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, relative, resolve } from "node:path";
 import ts from "typescript";
@@ -151,7 +151,11 @@ function scanGo(): void {
   }
 }
 
-for (const path of run("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], root).split("\0")) {
+const sourcePaths = existsSync(resolve(root, ".git"))
+  ? run("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], root).split("\0")
+  : ts.sys.readDirectory(root, undefined, ["**/node_modules", "**/dist", "**/coverage", "**/.local", "**/.git", "**/.scratch"]);
+
+for (const path of sourcePaths) {
   const file = resolve(root, path);
 
   if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) && ts.sys.fileExists(file)) files.add(file);
