@@ -233,7 +233,7 @@ async function testModel(
     const body = await response.text();
 
     try {
-      readRunResultContent(JSON.parse(body));
+      readRunResultContent(parseJson(body));
     } catch {
       if (timeout.aborted) return error(504, "model_gateway_test_timeout", "The Model gateway test timed out.");
 

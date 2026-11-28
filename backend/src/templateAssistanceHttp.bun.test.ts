@@ -7,6 +7,7 @@ import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } fro
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
+import { readObjectResponse } from "./testing/responseFixture";
 import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
 
 const draft = {
@@ -315,6 +316,30 @@ test("paginated picker is completed-only and returns historical fields after Tem
   expect(detail.source_available).toBe(false);
   expect(detail.source_limitation).toContain("not retained");
   expect((await f.get("/job_a", { "x-workspace-id": "other" })).status).toBe(403);
+});
+
+test("malformed evidence cursors return the Template assistance request error", async () => {
+  const f = fixture();
+  const cursor = { createdAt: "2026-01-01T00:00:00.000Z", jobId: "job_a" };
+
+  const invalidPayloads = [
+    "{",
+    "null",
+    "[]",
+    JSON.stringify({ ...cursor, extra: true }),
+    JSON.stringify({ ...cursor, createdAt: 1 }),
+    JSON.stringify({ ...cursor, createdAt: "invalid-date" }),
+    JSON.stringify({ ...cursor, jobId: "invalid/id" }),
+  ];
+
+  for (const raw of ["x".repeat(513), ...invalidPayloads.map((body) => Buffer.from(body).toString("base64url"))]) {
+    const response = await f.get(`?cursor=${raw}`);
+    expect(response.status).toBe(400);
+    expect((await readObjectResponse(response)).error).toMatchObject({
+      code: "invalid_template_assistance",
+      message: "Invalid evidence page cursor",
+    });
+  }
 });
 
 test("result-only evidence is labeled and historical, missing selected jobs and oversized results fail", async () => {

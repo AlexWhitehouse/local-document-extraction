@@ -41,6 +41,30 @@ const object = isJsonObject;
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(value);
 
+function parseEvidenceCursor(raw: string) {
+  const message = "Invalid evidence page cursor";
+
+  if (raw.length > 512) throw invalid(message);
+  let value: JsonValue;
+
+  try {
+    value = parseJson(Buffer.from(raw, "base64url").toString());
+  } catch {
+    throw invalid(message);
+  }
+
+  if (
+    !object(value) ||
+    Object.keys(value).sort().join(",") !== "createdAt,jobId" ||
+    !identifier(value.jobId) ||
+    !isString(value.createdAt) ||
+    !Number.isFinite(Date.parse(value.createdAt))
+  )
+    throw invalid(message);
+
+  return { createdAt: value.createdAt, jobId: value.jobId };
+}
+
 function validateAssistanceDraft(draft: JsonValue | undefined) {
   if (!object(draft)) throw invalid("draft must be a Template draft object; incomplete fields are supported");
 
@@ -486,28 +510,8 @@ export async function handleTemplateAssistance({
 
           if (!Number.isInteger(limit) || limit < 1 || limit > 50)
             throw invalid("Evidence page limit must be between 1 and 50");
-          let cursor: { createdAt: string; jobId: string } | undefined;
           const rawCursor = params.get("cursor");
-
-          if (rawCursor) {
-            if (rawCursor.length > 512) throw invalid("Invalid evidence page cursor");
-
-            try {
-              cursor = JSON.parse(Buffer.from(rawCursor, "base64url").toString());
-            } catch {
-              throw invalid("Invalid evidence page cursor");
-            }
-
-            if (
-              !cursor ||
-              Object.keys(cursor).sort().join(",") !== "createdAt,jobId" ||
-              !identifier(cursor.jobId) ||
-              !isString(cursor.createdAt) ||
-              !Number.isFinite(Date.parse(cursor.createdAt))
-            )
-              throw invalid("Invalid evidence page cursor");
-          }
-
+          const cursor = rawCursor ? parseEvidenceCursor(rawCursor) : undefined;
           const jobs = store.listExtractionJobs({ status: "completed", limit: limit + 1, cursor });
           const hasMore = jobs.length > limit;
           const page = jobs.slice(0, limit);
