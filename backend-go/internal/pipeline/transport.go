@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"document-extraction.local/backend/internal/pdf"
+	"document-extraction.local/backend/internal/pdfwire"
 )
 
 type ModelTask struct {
@@ -288,36 +289,36 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 		var reused []string
 		var actual int64
 		// Reserve before linking cache artifacts. Waiting releases local capacity.
-		if err = t.reserveArtifacts(ctx, b, 64<<20); err != nil {
+		if err = t.reserveArtifacts(ctx, b, pdfwire.MaxTotalArtifactBytes); err != nil {
 			return nil, err
 		}
-		cache.bytes += 64 << 20
+		cache.bytes += pdfwire.MaxTotalArtifactBytes
 		reused, actual, err = t.pages.lookup(keys, dir)
 		if err != nil {
 			return nil, err
 		}
 		if reused != nil {
-			if actual > 64<<20 {
+			if actual > pdfwire.MaxTotalArtifactBytes {
 				return nil, pdf.ErrArtifactLimit
 			}
-			t.Artifacts.release((64 << 20) - actual)
-			cache.bytes -= (64 << 20) - actual
+			t.Artifacts.release(pdfwire.MaxTotalArtifactBytes - actual)
+			cache.bytes -= pdfwire.MaxTotalArtifactBytes - actual
 			cache.paths[key] = reused
 			if task.Continuation {
 				cache.sharedKeys = keys
 			}
 			return partsFor(reused, mime)
 		}
-		t.Artifacts.release(64 << 20)
-		cache.bytes -= 64 << 20
+		t.Artifacts.release(pdfwire.MaxTotalArtifactBytes)
+		cache.bytes -= pdfwire.MaxTotalArtifactBytes
 	}
 	// A subset can occupy 32 MiB and rendered pages at most 64 MiB.
 	reservation := int64(0)
 	if len(task.Pages) > 0 && !task.Render {
-		reservation += 32 << 20
+		reservation += pdfwire.MaxArtifactBytes
 	}
 	if task.Render {
-		reservation += 64 << 20
+		reservation += pdfwire.MaxTotalArtifactBytes
 	}
 	var reserveMu sync.Mutex
 	reserved := false

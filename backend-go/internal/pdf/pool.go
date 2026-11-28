@@ -14,12 +14,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"document-extraction.local/backend/internal/pdfwire"
 )
 
 var ErrArtifactLimit = errors.New("PDF artifacts exceed limit")
-
-const maxArtifact = 32 << 20
-const maxArtifacts = 64 << 20
 
 type worker struct {
 	cmd      *exec.Cmd
@@ -194,7 +193,7 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 	if err != nil {
 		return nil, err
 	}
-	if info.Size() < 1 || info.Size() > 32<<20 {
+	if info.Size() < 1 || info.Size() > pdfwire.MaxSourceBytes {
 		return nil, errors.New("PDF source exceeds limit")
 	}
 	meta, err := json.Marshal(metadata)
@@ -210,10 +209,10 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 	if err != nil {
 		return nil, err
 	}
-	if len(meta) > 128<<10 {
+	if len(meta) > pdfwire.MaxMetadataBytes {
 		return nil, errors.New("PDF operation metadata exceeds limit")
 	}
-	header := make([]byte, 4)
+	header := make([]byte, pdfwire.HeaderBytes)
 	binary.BigEndian.PutUint32(header, uint32(len(meta)))
 	if _, err = w.in.Write(header); err != nil {
 		return nil, err
@@ -240,12 +239,12 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 			return nil, err
 		}
 		size := int64(int32(binary.BigEndian.Uint32(header)))
-		if size == -30 && p.renderer {
+		if size == pdfwire.MetricsMarker && p.renderer {
 			if _, err = io.ReadFull(w.out, header); err != nil {
 				return nil, err
 			}
 			n := binary.BigEndian.Uint32(header)
-			if n > 4096 {
+			if n > pdfwire.MaxMetricsBytes {
 				return nil, errors.New("invalid PDF metrics")
 			}
 			data := make([]byte, n)
@@ -270,7 +269,7 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 			}
 			continue
 		}
-		if size == -22 {
+		if size == -pdfwire.StatusLimit {
 			return nil, ErrArtifactLimit
 		}
 		if size < 0 {
@@ -284,7 +283,7 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			good = flag[0] == 0
+			good = flag[0] == pdfwire.KeepAlive
 			if !good {
 				p.Recycles.Add(1)
 			}
@@ -293,7 +292,7 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 			return paths, nil
 		}
 		total += size
-		if size > maxArtifact || total > maxArtifacts || len(paths) >= 10000 {
+		if size > pdfwire.MaxArtifactBytes || total > pdfwire.MaxTotalArtifactBytes || len(paths) >= pdfwire.MaxArtifactFrames {
 			return nil, ErrArtifactLimit
 		}
 		out, err := os.CreateTemp(dir, "artifact-")

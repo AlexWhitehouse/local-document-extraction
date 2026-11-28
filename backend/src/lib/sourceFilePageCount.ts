@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import { isString, isNumber, isJsonObject, parseJson } from "../../../shared/json";
 import { createPdfProcessPool, exchangePdfWorker, PdfWorkerFailure, type PdfProcessWorker } from "./pdfProcessPool";
 import { PDF_INSPECTION_LIMITS as limits } from "./pdfInspectionLimits";
+import { PDF_WORKER_WIRE } from "./pdfWorkerWire";
 
 export class InvalidPdfSourceFileError extends Error {
   code = "invalid_pdf_source_file" as const;
@@ -100,7 +101,7 @@ export function createPdfSourceFilePageCounter({
       } catch (error) {
         if (signal?.aborted) throw new DOMException("PDF inspection cancelled", "AbortError");
 
-        if (timedOut || (error instanceof PdfWorkerFailure && error.status === 22)) throw new PdfSourceFileLimitError();
+        if (timedOut || (error instanceof PdfWorkerFailure && error.status === PDF_WORKER_WIRE.limitStatus)) throw new PdfSourceFileLimitError();
 
         if (error instanceof InvalidPdfSourceFileError || error instanceof PdfSourceFileLimitError) throw error;
         throw new InvalidPdfSourceFileError();

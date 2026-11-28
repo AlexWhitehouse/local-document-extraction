@@ -1,0 +1,92 @@
+{
+  "constants": {
+    "headerBytes": 4,
+    "sourceBytes": 33554432,
+    "metadataBytes": 131072,
+    "artifactBytes": 33554432,
+    "totalArtifactBytes": 67108864,
+    "artifactFrames": 10000,
+    "metricsBytes": 4096,
+    "invalidStatus": 21,
+    "limitStatus": 22,
+    "selectionStatus": 24,
+    "metricsMarker": -30,
+    "keepAlive": 0,
+    "retire": 1,
+    "memoryCeilingExit": 3
+  },
+  "requests": {
+    "path": {
+      "metadata": {
+        "operation": "render"
+      },
+      "sourcePath": "source.pdf",
+      "framesHex": "000000317b226f7065726174696f6e223a2272656e646572222c22736f757263655f70617468223a22736f757263652e706466227d00000000"
+    },
+    "bytes": {
+      "metadata": {
+        "operation": "render"
+      },
+      "sourceHex": "706466",
+      "framesHex": "000000167b226f7065726174696f6e223a2272656e646572227d00000003706466"
+    }
+  },
+  "responses": [
+    {
+      "name": "artifact followed by limit failure",
+      "framesHex": "00000003706e67ffffffea",
+      "status": 22
+    },
+    {
+      "name": "invalid operation or source",
+      "framesHex": "ffffffeb",
+      "status": 21
+    },
+    {
+      "name": "invalid page selection",
+      "framesHex": "ffffffe8",
+      "status": 24
+    },
+    {
+      "name": "artifact and metrics before keep-alive",
+      "framesHex": "00000003706e67ffffffe20000003d7b224c6f6164223a312e32352c22526173746572223a322e352c22456e636f6465223a332e37352c225061676573223a312c22525353223a343039367d0000000000",
+      "artifactsHex": [
+        "706e67"
+      ],
+      "metrics": {
+        "Load": 1.25,
+        "Raster": 2.5,
+        "Encode": 3.75,
+        "Pages": 1,
+        "RSS": 4096
+      },
+      "retirement": 0
+    },
+    {
+      "name": "retirement",
+      "framesHex": "0000000001",
+      "artifactsHex": [],
+      "retirement": 1
+    },
+    {
+      "name": "noncanonical retirement",
+      "framesHex": "0000000002",
+      "artifactsHex": [],
+      "retirement": 2
+    },
+    {
+      "name": "memory ceiling exit",
+      "framesHex": "",
+      "exitCode": 3
+    }
+  ],
+  "metadataBoundary": {
+    "operation": "boundary",
+    "sourcePath": "source.pdf",
+    "paddingCharacter": "é",
+    "paddingRepeats": 65504,
+    "overLimitSuffix": "x",
+    "atLimitHeaderHex": "00020000",
+    "overLimitHeaderHex": "00020001"
+  }
+}

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"document-extraction.local/backend/internal/pdfwire"
 )
 
 var adapterHTTP = &http.Client{Transport: &http.Transport{
@@ -298,10 +300,10 @@ func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, c
 	artifacts := []string{}
 	if len(task.Groups) > 0 {
 		reserve := func() error {
-			if err := e.Transport.reserveArtifacts(ctx, b, 64<<20); err != nil {
+			if err := e.Transport.reserveArtifacts(ctx, b, pdfwire.MaxTotalArtifactBytes); err != nil {
 				return err
 			}
-			cache.bytes += 64 << 20
+			cache.bytes += pdfwire.MaxTotalArtifactBytes
 			return nil
 		}
 		paths, err := runPDF(ctx, b, e.Transport.PDF, task.Source, input.Directory, map[string]any{"operation": "materialize", "groups": task.Groups}, true, reserve)

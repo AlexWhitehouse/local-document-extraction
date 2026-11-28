@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../../shared/json";
+import { PDF_WORKER_WIRE as wire } from "./pdfWorkerWire";
 
 export type PdfProcessWorker = {
   child: Bun.Subprocess<"pipe", "pipe", "ignore">;
@@ -28,9 +29,6 @@ type PdfWorkerEnvironment = {
 function pdfWorkerBinary(): string {
   return process.env.GO_PDF_WORKER_BINARY || fileURLToPath(new URL("../../../backend-go/bin/document-extraction-pdf", import.meta.url));
 }
-
-/** The worker exits with this status when it breaches its memory ceiling. */
-const MEMORY_CEILING_EXIT = 3;
 
 /** A negative status frame from the worker: 22 is a limit, 24 an invalid selection. */
 export class PdfWorkerFailure extends Error {
@@ -207,7 +205,7 @@ export async function exchangePdfWorker(
   bounds: { maxArtifacts: number; artifactBytes: number; totalBytes: number },
 ): Promise<{ artifacts: Uint8Array[]; reusable: boolean }> {
   const metadata = new TextEncoder().encode(JSON.stringify(isString(source) ? { ...request, source_path: source } : request));
-  const header = new Uint8Array(4);
+  const header = new Uint8Array(wire.headerBytes);
   const view = new DataView(header.buffer);
   const { child, reader } = worker;
 
@@ -227,18 +225,18 @@ export async function exchangePdfWorker(
 
     if (bytes) return bytes;
 
-    if ((await child.exited) === MEMORY_CEILING_EXIT) throw new PdfWorkerFailure(22);
+    if ((await child.exited) === wire.memoryCeilingExit) throw new PdfWorkerFailure(wire.limitStatus);
     throw new Error("PDF worker ended unexpectedly");
   };
 
   for (;;) {
-    const length = new DataView((await read(4)).buffer).getInt32(0);
+    const length = new DataView((await read(wire.headerBytes)).buffer).getInt32(0);
 
     // Renderer phase metrics are diagnostics for the Go processor.
-    if (length === -30) {
-      const metricsLength = new DataView((await read(4)).buffer).getUint32(0);
+    if (length === wire.metricsMarker) {
+      const metricsLength = new DataView((await read(wire.headerBytes)).buffer).getUint32(0);
 
-      if (metricsLength > 4096 || !isJsonObject(parseJson(new TextDecoder().decode(await read(metricsLength)))))
+      if (metricsLength > wire.metricsBytes || !isJsonObject(parseJson(new TextDecoder().decode(await read(metricsLength)))))
         throw new Error("Invalid PDF worker metrics");
       continue;
     }
@@ -248,15 +246,15 @@ export async function exchangePdfWorker(
     if (length === 0) {
       const retire = await read(1);
 
-      if (retire[0]! > 1) throw new Error("Invalid PDF worker retirement flag");
+      if (retire[0] !== wire.keepAlive && retire[0] !== wire.retire) throw new Error("Invalid PDF worker retirement flag");
 
-      return { artifacts, reusable: retire[0] === 0 };
+      return { artifacts, reusable: retire[0] === wire.keepAlive };
     }
 
     size += length;
 
     if (length > bounds.artifactBytes || size > bounds.totalBytes || artifacts.length >= bounds.maxArtifacts)
-      throw new PdfWorkerFailure(22);
+      throw new PdfWorkerFailure(wire.limitStatus);
     artifacts.push(await read(length));
   }
 }

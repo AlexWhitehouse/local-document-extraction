@@ -7,12 +7,13 @@ import {
   type PdfProcessWorker,
 } from "./pdfProcessPool";
 import { PDF_INSPECTION_LIMITS } from "./pdfInspectionLimits";
+import { PDF_WORKER_WIRE as wire } from "./pdfWorkerWire";
 import { InvalidPdfSourceFileError, PdfSourceFileLimitError } from "./sourceFilePageCount";
 
 export const PDF_PAGE_OPERATION_LIMITS = Object.freeze({
-  sourceBytes: PDF_INSPECTION_LIMITS.sourceBytes,
-  artifactBytes: 32 * 1024 * 1024,
-  totalArtifactBytes: 64 * 1024 * 1024,
+  sourceBytes: wire.sourceBytes,
+  artifactBytes: wire.artifactBytes,
+  totalArtifactBytes: wire.totalArtifactBytes,
   previewBytes: 16 * 1024 * 1024,
   groups: 100,
   pages: PDF_INSPECTION_LIMITS.pages,
@@ -21,7 +22,7 @@ export const PDF_PAGE_OPERATION_LIMITS = Object.freeze({
   renderWallTimeMs: 300_000,
   concurrent: 4,
   queued: 8,
-  metadataBytes: 128 * 1024,
+  metadataBytes: wire.metadataBytes,
   workerDocuments: 128,
   workerRssBytes: 384 * 1024 * 1024,
   workerHardRssBytes: 1024 * 1024 * 1024,
@@ -118,6 +119,7 @@ export function createPdfPageOperations(
     )
       throw new PdfPageSelectionError("Invalid preview page");
 
+    // This precheck measures the operation before the sender adds source_path.
     if (new TextEncoder().encode(JSON.stringify(operation)).byteLength > PDF_PAGE_OPERATION_LIMITS.metadataBytes)
       throw new PdfSourceFileLimitError();
     const release = await pool.acquire(0, signal);
@@ -159,7 +161,7 @@ export function createPdfPageOperations(
           operation.operation === "materialize"
             ? { maxArtifacts: operation.groups.length, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
             : operation.operation === "render"
-              ? { maxArtifacts: PDF_PAGE_OPERATION_LIMITS.pages, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
+              ? { maxArtifacts: wire.artifactFrames, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
               : operation.operation === "blank"
                 ? { maxArtifacts: 1, totalBytes: 256 * 1024 }
                 : { maxArtifacts: 1, totalBytes: PDF_PAGE_OPERATION_LIMITS.previewBytes };
@@ -178,9 +180,9 @@ export function createPdfPageOperations(
 
         if (timedOut) throw new PdfSourceFileLimitError();
 
-        if (error instanceof PdfWorkerFailure && error.status === 22) throw new PdfSourceFileLimitError();
+        if (error instanceof PdfWorkerFailure && error.status === wire.limitStatus) throw new PdfSourceFileLimitError();
 
-        if (error instanceof PdfWorkerFailure && error.status === 24)
+        if (error instanceof PdfWorkerFailure && error.status === wire.selectionStatus)
           throw new PdfPageSelectionError("Page selection must contain unique, in-range physical page numbers");
 
         if (error instanceof PdfSourceFileLimitError || error instanceof PdfPageSelectionError) throw error;

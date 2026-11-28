@@ -1,10 +1,12 @@
+import { PDF_WORKER_WIRE } from "./pdfWorkerWire";
+
 /**
  * Upload inspection runs PDFium in isolated workers. Parsing is lazy: inspection
  * reads the page tree and page sizes, never content or unrelated streams. The
  * deadline and per-process memory ceiling bound whatever PDFium does decode.
  */
 export const PDF_INSPECTION_LIMITS = Object.freeze({
-  sourceBytes: 32 * 1024 * 1024,
+  sourceBytes: PDF_WORKER_WIRE.sourceBytes,
   reservedSourceBytes: 64 * 1024 * 1024,
   pages: 10_000,
   wallTimeMs: 5_000,
