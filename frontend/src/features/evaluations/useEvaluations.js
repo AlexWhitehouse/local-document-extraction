@@ -745,7 +745,7 @@ export function useEvaluations({
             () => null,
           ),
         ),
-    );
+    ).then((details) => details.filter(Boolean));
 
   const restoreDetails = (details) => {
     for (const [recordId, detail] of details) {

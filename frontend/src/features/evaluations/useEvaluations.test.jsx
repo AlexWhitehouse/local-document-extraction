@@ -468,6 +468,40 @@ it("removes a candidate with its results at once, and undo restores both", async
   );
 });
 
+it("undo after removing a candidate whose result can't be read restores the candidate", async () => {
+  let failReads = false;
+
+  const createCache = () => {
+    const cache = createResultCache({ indexedDB: database, keyRange: FakeKeyRange });
+
+    return { ...cache, load: (...args) => (failReads ? Promise.reject(new Error("corrupt")) : cache.load(...args)) };
+  };
+
+  const { result } = await initialized({ extra: { createCache } });
+  act(() => {
+    result.current.run(result.current.state.candidates.map((c) => c.id));
+  });
+  await waitFor(() => expect(streams).toHaveLength(1));
+  await act(async () => {
+    success(streams[0], 0, 10);
+    success(streams[0], 1, 12);
+    streams[0].controller.close();
+  });
+  await waitFor(() => expect(pairOf(result, 0, 1)?.detail).toBe("retained"));
+  const [first, second] = result.current.state.candidates;
+
+  failReads = true;
+  let undo;
+  await act(async () => {
+    undo = await result.current.remove(second.id);
+  });
+
+  await act(async () => {
+    undo();
+  });
+  expect(result.current.state.candidates.map((c) => c.id)).toEqual([first.id, second.id]);
+});
+
 it("removes a document with its results at once, and undo restores it in its position", async () => {
   const { result } = await initialized({ documents: 3 });
   act(() => {
