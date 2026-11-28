@@ -16,8 +16,6 @@ export function costLabel(cost, unavailable = "Unavailable") {
 
 export const percent = (value) => `${Math.round(value * 100)}%`;
 
-export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
-
 export function sumItemCosts(items) {
   return Object.fromEntries(
     [...COST_STAGES, { id: "total" }].map((stage) => [stage.id, sumCosts(items.map((item) => item.costs[stage.id]))]),

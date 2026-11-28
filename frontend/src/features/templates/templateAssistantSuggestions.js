@@ -5,11 +5,10 @@ import {
   isTableType,
   templateIdentity,
 } from "../../../../shared/templateVocabulary.ts";
+import { pluralize } from "../../lib/text.js";
 import { weakResultFields } from "../documents/templateImprovement.js";
 
 const named = (field) => String(field?.name || "").trim();
-
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 const quoted = (names) => {
   const shown = names.slice(0, 3).map((name) => `“${name}”`);
@@ -46,7 +45,7 @@ export function suggestTemplateRequests({ draft, issues, job, evaluation }) {
     add(
       "fix-problems",
       "Fix the problems that stop this template saving",
-      `${plural(issues.length, "problem")} found by the app`,
+      `${pluralize(issues.length, "problem")} found by the app`,
     );
 
   for (const issue of issues) {
@@ -144,7 +143,7 @@ export function suggestTemplateRequests({ draft, issues, job, evaluation }) {
       add(
         "table-pages",
         `How will “${table.name}” handle tables that continue onto another page?`,
-        `Review page handling for this ${plural(columns.length, "column")} table`,
+        `Review page handling for this ${pluralize(columns.length, "column")} table`,
       );
 
     const vague = fields.find(

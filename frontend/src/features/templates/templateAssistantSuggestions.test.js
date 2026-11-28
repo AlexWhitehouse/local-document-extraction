@@ -39,6 +39,7 @@ describe("suggestTemplateRequests", () => {
       "Is “Line Items” specific enough to extract reliably?",
       ...ADDITIONS,
     ]);
+    expect(suggestions.find(({ id }) => id === "table-pages")?.reason).toBe("Review page handling for this 2 columns table");
 
     for (const suggestion of suggestions.filter((entry) => ADDITIONS.includes(entry.label))) {
       expect(suggestion.request).toContain("type string");
