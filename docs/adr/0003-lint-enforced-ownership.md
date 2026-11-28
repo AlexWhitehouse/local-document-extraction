@@ -14,4 +14,6 @@ Shared contracts may not use host globals such as `Bun`, `process`, `window`, `d
 
 In the frontend, clipboard writes go through `copyWithFeedback`, and App may import only `Toaster` from Sonner while every toast goes through `lib/notify.js`. The CSS token check also rejects `!important` and doubled class selectors. An exception needs a `token-exempt` comment that gives the reason.
 
+`lint:docs` checks that relative links and backticked repository paths in the guides, context maps and ADRs name files that exist, so agents don't follow stale paths. Release notes are historical and exempt.
+
 Each rule names its owner in the lint message. To add an exemption, the module must own a different protocol or process contract. Record that reason here.
