@@ -74,15 +74,15 @@ test("indexed search preserves literal substring semantics, lifecycle updates an
       });
       expect(store.listExtractionJobs({ search: "failed" }).map((job) => job.job_id)).toEqual(["job_0"]);
       expect(store.listExtractionJobs({ search: "queued" })).toHaveLength(4);
-      expect(store.countExtractionJobs()).toBe(5);
+      expect(store.getExtractionJobCounts().total).toBe(5);
       store.deleteExtractionJob({ jobId: "job_0" });
       expect(store.listExtractionJobs({ search: "invoice" })).toEqual([]);
-      expect(store.countExtractionJobs()).toBe(4);
+      expect(store.getExtractionJobCounts().total).toBe(4);
       db.transaction(() => {
         db.exec("DELETE FROM jobs");
-        expect(store.countExtractionJobs()).toBe(4); // separate connection cannot see an uncommitted transaction
+        expect(store.getExtractionJobCounts().total).toBe(4); // separate connection cannot see an uncommitted transaction
       })();
-      expect(store.countExtractionJobs()).toBe(0);
+      expect(store.getExtractionJobCounts().total).toBe(0);
     } finally {
       db.close();
     }
@@ -107,10 +107,9 @@ test("search and count migration backfills an existing history once", async () =
   });
   store.close();
   const db = new Database(join(dir, "data/workspaces/test.sqlite"));
-  db.exec(`DROP TRIGGER jobs_count_insert; DROP TRIGGER jobs_count_delete;
-    DROP TRIGGER jobs_search_insert; DROP TRIGGER jobs_search_delete; DROP TRIGGER jobs_search_update;
-    DROP TABLE job_totals; DROP TABLE job_search; DROP INDEX idx_sources_uncleaned; DROP INDEX idx_jobs_runnable;
-    DELETE FROM product_schema_version WHERE version = 4;`);
+  db.exec(`DROP TRIGGER jobs_search_insert; DROP TRIGGER jobs_search_delete; DROP TRIGGER jobs_search_update;
+    DROP TABLE job_search; DROP INDEX idx_sources_uncleaned; DROP INDEX idx_jobs_runnable;
+    DELETE FROM product_schema_version WHERE version IN (4, 19);`);
   db.close();
 
   try {
@@ -118,8 +117,9 @@ test("search and count migration backfills an existing history once", async () =
       const reopened = openLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" })!;
 
       try {
-        expect(reopened.countExtractionJobs()).toBe(1);
+        expect(reopened.getExtractionJobCounts().total).toBe(1);
         expect(reopened.listExtractionJobs({ search: "invoice" })[0]?.job_id).toBe("job_old");
+        expect(countSchemaObjects(dir, ["job_totals", "jobs_count_insert", "jobs_count_delete"])).toBe(0);
       } finally {
         reopened.close();
       }
@@ -160,7 +160,7 @@ test("reopening a current product database runs no schema DDL, while an older on
     expect(hasIndex()).toBe(true);
 
     const versions = new Database(path);
-    expect(versions.query("SELECT MAX(version) AS version FROM product_schema_version").get()).toEqual({ version: 18 });
+    expect(versions.query("SELECT MAX(version) AS version FROM product_schema_version").get()).toEqual({ version: 19 });
     versions.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -287,3 +287,17 @@ test("Source deletion removes only its empty job directory and is idempotent", a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+function countSchemaObjects(dir: string, names: string[]): number {
+  const db = new Database(join(dir, "data/workspaces/test.sqlite"), { readonly: true });
+
+  try {
+    return db
+      .query<{ count: number }, SQLQueryBindings[]>(
+        "SELECT COUNT(*) AS count FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?))",
+      )
+      .get(JSON.stringify(names))!.count;
+  } finally {
+    db.close();
+  }
+}

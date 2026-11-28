@@ -157,7 +157,7 @@ test("admission requires ID or tags, normalizes scope, rejects overrides and nev
     expect((await f.submit(fields)).status).toBe(400);
   expect((await f.submit({ template_id: "missing", template_tags: '["invoice"]' })).status).toBe(404);
   expect(f.scheduled).toHaveLength(0);
-  expect(f.store.countExtractionJobs()).toBe(0);
+  expect(f.store.getExtractionJobCounts().total).toBe(0);
   const response = await f.submit();
   expect(response.status).toBe(202);
 
@@ -294,7 +294,7 @@ test("multi-page PDF uploads retain split assessment and blank exclusion when on
 
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ status: "completed", outcome: "no_documents", children: [] });
-  expect(f.store.countExtractionJobs()).toBe(0);
+  expect(f.store.getExtractionJobCounts().total).toBe(0);
 });
 
 test("smart splitting captures workspace policy, holds without children, previews, and commits one revision", async () => {
@@ -310,7 +310,7 @@ test("smart splitting captures workspace policy, holds without children, preview
     children: [],
   });
   expect(packet).not.toHaveProperty("source_file_key");
-  expect(f.store.countExtractionJobs()).toBe(0);
+  expect(f.store.getExtractionJobCounts().total).toBe(0);
   f.store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
   await f.runner.run(f.scheduled[0]!);
   expect(f.store.getDocumentPacket(packet.packet_id)?.status).toBe("awaiting_review");
@@ -347,9 +347,9 @@ test("smart splitting captures workspace policy, holds without children, preview
   await f.runner.run(f.scheduled.at(-1)!);
   expect(f.store.getDocumentPacket(packet.packet_id)?.children).toHaveLength(2);
   const slots = f.store.getDocumentPacket(packet.packet_id)!.child_slots;
-  expect(f.store.countExtractionJobs()).toBe(2);
+  expect(f.store.getExtractionJobCounts().total).toBe(2);
   expect((await f.request(`/packets/${packet.packet_id}`, "DELETE")).status).toBe(200);
-  expect(f.store.countExtractionJobs()).toBe(0);
+  expect(f.store.getExtractionJobCounts().total).toBe(0);
 
   for (const slot of slots) expect(await f.sourceFileStore.read(slot.source_file_key!)).toBeNull();
   expect((await f.request(`/packets/${packet.packet_id}`)).status).toBe(404);
@@ -369,7 +369,7 @@ test("manual zero-child completion independently verifies every page and exclude
 
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ status: "completed", outcome: "no_documents", children: [] });
-  expect(f.store.countExtractionJobs()).toBe(0);
+  expect(f.store.getExtractionJobCounts().total).toBe(0);
   expect((await f.request("/packets")).status).toBe(200);
 });
 

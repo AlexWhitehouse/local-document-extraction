@@ -346,7 +346,6 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     getExtractionJobExports(jobIds: string[]): LocalWorkspaceExtractionJobExport[];
     getTemplateAssistantEvidence(jobId: string, maximumBytes: number): LocalWorkspaceExtractionJobExport | null;
     listTemplates(): LocalWorkspaceTemplate[];
-    countExtractionJobs(): number;
     getExtractionJobCounts(): {
       total: number;
       status_counts: Record<LocalWorkspaceExtractionJobSummary["status"], number>;
@@ -1592,9 +1591,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .all()
         .map((template) => ({ ...template, tags: tagsByTemplate.get(template.id) ?? [] }));
     },
-    countExtractionJobs: () =>
-      database.query<{ count: number }, SQLQueryBindings[]>("SELECT count FROM job_totals WHERE singleton = 1").get()!
-        .count,
     getExtractionJobCounts: () => {
       const status_counts = { queued: 0, processing: 0, completed: 0, failed: 0, awaiting_template: 0 };
 
@@ -1868,6 +1864,16 @@ const LATE_PRODUCT_MIGRATIONS: Array<[version: number, migrate: (database: Datab
   [17, migrateJobFieldValueIndex],
   // Search interpretation spend, which belongs to the Workspace rather than a Document.
   [18, createWorkspaceModelCostSchema],
+  // The status counts from version 5 give the job total. Drop the separate counter from version 4.
+  [
+    19,
+    (database) =>
+      database.exec(`
+      DROP TRIGGER IF EXISTS jobs_count_insert;
+      DROP TRIGGER IF EXISTS jobs_count_delete;
+      DROP TABLE IF EXISTS job_totals;
+    `),
+  ],
 ];
 
 // Versions 11 to 14 are recorded by the document processing, model cost and Workspace cost

@@ -112,7 +112,7 @@ async function fixture() {
   function jobCount() {
     const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
 
-    try { return store.countExtractionJobs(); }
+    try { return store.getExtractionJobCounts().total; }
     finally { store.close(); }
   }
 

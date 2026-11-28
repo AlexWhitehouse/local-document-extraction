@@ -180,7 +180,7 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
   })();
   db.close();
   const store = h.reopen();
-  expect(store.countExtractionJobs()).toBe(1);
+  expect(store.getExtractionJobCounts().total).toBe(1);
   expect(store.getExtractionJobCounts()).toMatchObject({
     total: 1,
     status_counts: { queued: 1, awaiting_template: 0 },
@@ -198,7 +198,7 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
     status_counts: { queued: 1, awaiting_template: 1 },
   });
   store.deleteExtractionJob({ jobId: "legacy" });
-  expect(store.countExtractionJobs()).toBe(1);
+  expect(store.getExtractionJobCounts().total).toBe(1);
   expect(h.reopen().listExtractionJobs({ search: "Acme" })).toHaveLength(1);
 });
 

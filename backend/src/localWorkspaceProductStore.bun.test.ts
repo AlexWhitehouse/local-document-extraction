@@ -844,7 +844,7 @@ test("known oversized bodies use the same authenticated preflight for sessions a
 
     expect(scheduledJobs).toBe(0);
     const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
-    expect(store.countExtractionJobs()).toBe(0);
+    expect(store.getExtractionJobCounts().total).toBe(0);
     expect(store.listTemplates()).toEqual([]);
     store.close();
   } finally {

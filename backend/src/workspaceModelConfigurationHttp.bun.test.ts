@@ -326,7 +326,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect(await (await request("GET")).json()).toMatchObject({ configured: true, credential_status: "unavailable" });
   expect(await (await request("GET", undefined, { cookie: "member" })).json()).toEqual({ configured: true });
   const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  expect(lease.store.countExtractionJobs()).toBe(0);
+  expect(lease.store.getExtractionJobCounts().total).toBe(0);
   lease.release();
   expect(readdirSync(stateDirectory)).not.toContain("source-files");
   const { credential: _credential, ...preserve } = draft;
