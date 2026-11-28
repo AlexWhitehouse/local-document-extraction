@@ -321,6 +321,39 @@ it("ignores an old Workspace denial after switching scope", async () => {
   expect(forbidden).not.toHaveBeenCalled();
 });
 
+it("preserves the current Evaluation on a storage refusal and reports structured error details", async () => {
+  const forbidden = vi.fn();
+  const { result } = await initialized({ extra: { onForbidden: forbidden } });
+  const path = "/evaluations/documents";
+  const body = { error: { code: "save_unavailable", message: "Saving is unavailable", reason: "storage" } };
+
+  overrides[`POST ${path}`] = () => Response.json(body, { status: 403, headers: { "x-error-code": "forbidden" } });
+  await expect(result.current.api(path, { method: "POST" })).rejects.toMatchObject({
+    status: 403,
+    code: "save_unavailable",
+    message: "Saving is unavailable",
+    body,
+  });
+  expect(forbidden).not.toHaveBeenCalled();
+  expect(result.current.state.documents).toHaveLength(1);
+
+  overrides[`POST ${path}`] = () =>
+    new Response("<html>Proxy error</html>", {
+      status: 503,
+      headers: { "x-error-code": "save_unavailable" },
+    });
+  await act(async () => {
+    await expect(result.current.api(path, { method: "POST" })).rejects.toMatchObject({
+      status: 503,
+      code: "save_unavailable",
+      message: "Request failed. Try again.",
+      body: null,
+    });
+  });
+  expect(forbidden).not.toHaveBeenCalled();
+  expect(result.current.state.documents).toHaveLength(1);
+});
+
 it("starts the chosen candidates in the chosen mode and removes idle candidates", async () => {
   const hook = renderHook((value) => useEvaluations(value), { initialProps: props });
   await waitFor(() => expect(hook.result.current.state.setup).toEqual(setup));

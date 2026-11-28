@@ -127,4 +127,34 @@ describe("app runtime requests", () => {
     await expect(core.request("/workspaces")).rejects.toMatchObject({ status: 401, code: "session_required" });
     expect(onUnauthorized).toHaveBeenCalledOnce();
   });
+
+  it("keeps structured error details and uses the runtime message fallbacks", async () => {
+    const core = createAppRuntimeCore({ apiBase: "/v1", toast: { success: vi.fn(), error: vi.fn() } });
+    const details = { code: "revision_conflict", message: "Changed", stage: "save" };
+
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ error: details, message: "Legacy message" }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ message: "Legacy message" }, { status: 400 }))
+      .mockResolvedValueOnce(
+        new Response("<html>Proxy error</html>", {
+          status: 502,
+          headers: { "x-error-code": "proxy_error" },
+        }),
+      );
+
+    await expect(core.request("/templates")).rejects.toMatchObject({
+      status: 409,
+      message: "Changed",
+      code: "revision_conflict",
+      details,
+    });
+    await expect(core.request("/templates")).rejects.toMatchObject({ message: "Legacy message", code: null });
+    await expect(core.request("/templates")).rejects.toMatchObject({
+      status: 502,
+      message: "Request failed (502)",
+      code: null,
+      details: null,
+    });
+  });
 });
