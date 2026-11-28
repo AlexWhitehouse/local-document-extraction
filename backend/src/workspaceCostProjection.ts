@@ -1,17 +1,15 @@
 import { isJsonArray, isJsonObject, isNumber, parseJson } from "../../shared/json";
 import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { allocateCost, costAmount, sumCosts, type ProcessingCosts } from "../../shared/processingCosts";
-import { COST_STAGES, fullyCosted, type CostDocument, type CostMetrics, type CostUpload } from "../../shared/workspaceCosts";
+import { allocateCost, COST_STAGE_IDS, costAmount, emptyStageCosts, sumCosts, totalStageCost, type ProcessingCosts, type ProcessingCostStage } from "../../shared/processingCosts";
+import { fullyCosted, type CostDocument, type CostMetrics, type CostUpload } from "../../shared/workspaceCosts";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 
 export function emptyCosts(): ProcessingCosts {
   return {
     currency: "USD",
     total: costAmount(),
-    split: costAmount(),
-    auto_template: costAmount(),
-    extraction: costAmount(),
+    ...emptyStageCosts(),
   };
 }
 
@@ -29,7 +27,7 @@ export function emptyMetrics(): CostMetrics {
 export function addMetrics(a: CostMetrics, b: CostMetrics, sign = 1): CostMetrics {
   const result = emptyMetrics();
 
-  for (const stage of [...COST_STAGES, "total"] as const) {
+  for (const stage of [...COST_STAGE_IDS, "total"] as const) {
     const x = a.costs[stage],
       y = b.costs[stage];
 
@@ -123,7 +121,7 @@ export function createCostProjection(db: Database) {
 
     const receiptRows = db
       .query<
-        { owner_id: string; stage: (typeof COST_STAGES)[number]; amount: number; reported: number; unreported: number },
+        { owner_id: string; stage: ProcessingCostStage; amount: number; reported: number; unreported: number },
         SQLQueryBindings[]
       >(
         `SELECT owner_id,stage,COALESCE(SUM(amount),0) AS amount,COUNT(amount) AS reported,COUNT(*)-COUNT(amount) AS unreported
@@ -209,7 +207,7 @@ export function createCostProjection(db: Database) {
         costs.split_allocation = { document_pages: pages.length, packet_pages: upload.pages };
       }
 
-      costs.total = sumCosts(COST_STAGES.map((stage) => costs[stage]));
+      costs.total = totalStageCost(costs);
 
       const templateId = live?.template_id ?? before?.templateId ?? packet?.template_id ?? null;
 
@@ -239,7 +237,7 @@ export function createCostProjection(db: Database) {
     });
 
     if (kind === "packet") {
-      for (const stage of COST_STAGES)
+      for (const stage of COST_STAGE_IDS)
         upload.costs[stage] = sumCosts([...owners.values()].map((costs) => costs[stage]));
       // Allocated shares above must not be counted a second time in the packet.
       upload.costs.split = (owners.get(id) ?? emptyCosts()).split;
@@ -249,7 +247,7 @@ export function createCostProjection(db: Database) {
         upload.pages || 1,
       );
     } else upload.costs = documents[0]!.costs;
-    upload.costs.total = sumCosts(COST_STAGES.map((stage) => upload.costs[stage]));
+    upload.costs.total = totalStageCost(upload.costs);
     upload.documentCount = documents.length;
 
     // The packet row persists completion when its last child finishes; this covers a projection

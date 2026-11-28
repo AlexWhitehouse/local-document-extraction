@@ -1,4 +1,12 @@
-export type ProcessingCostStage = "split" | "auto_template" | "extraction";
+export const COST_STAGES = [
+  { id: "split", label: "Splitting" },
+  { id: "auto_template", label: "Template generation" },
+  { id: "extraction", label: "Extraction" },
+] as const;
+
+export const COST_STAGE_IDS = COST_STAGES.map((stage) => stage.id);
+
+export type ProcessingCostStage = (typeof COST_STAGES)[number]["id"];
 
 /** Amount is the known subtotal; null means calls occurred but none reported cost. */
 export type CostAmount = {
@@ -8,12 +16,11 @@ export type CostAmount = {
   unreported_calls: number;
 };
 
-export type ProcessingCosts = {
+export type StageCosts = Record<ProcessingCostStage, CostAmount>;
+
+export type ProcessingCosts = StageCosts & {
   currency: "USD";
   total: CostAmount;
-  split: CostAmount;
-  auto_template: CostAmount;
-  extraction: CostAmount;
   split_allocation?: { document_pages: number; packet_pages: number };
   excluded_pages_cost?: CostAmount;
 };
@@ -25,6 +32,14 @@ export function costAmount(amount = 0, reported = 0, unreported = 0): CostAmount
     reported_calls: reported,
     unreported_calls: unreported,
   };
+}
+
+export function emptyStageCosts(): StageCosts {
+  return { split: costAmount(), auto_template: costAmount(), extraction: costAmount() };
+}
+
+export function totalStageCost(costs: StageCosts): CostAmount {
+  return sumCosts(COST_STAGE_IDS.map((stage) => costs[stage]));
 }
 
 export function sumCosts(costs: CostAmount[]): CostAmount {

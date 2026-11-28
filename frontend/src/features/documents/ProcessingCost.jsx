@@ -1,4 +1,5 @@
 import React from "react";
+import { COST_STAGES } from "../../../../shared/processingCosts.ts";
 import { Tooltip } from "../ui/Tooltip.jsx";
 import "./ProcessingCost.css";
 
@@ -32,11 +33,7 @@ export function ProcessingCost({ costs, kind = "Document" }) {
               {kind} model cost <span>USD</span>
             </div>
             <dl>
-              {[
-                ["split", "Splitting"],
-                ["auto_template", "Template generation"],
-                ["extraction", "Extraction"],
-              ].map(([stage, label]) => (
+              {COST_STAGES.map(({ id: stage, label }) => (
                 <div key={stage}>
                   <dt>{label}</dt>
                   <dd>{amountLabel(costs?.[stage])}</dd>

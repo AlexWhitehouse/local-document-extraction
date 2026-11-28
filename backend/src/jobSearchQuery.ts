@@ -1,3 +1,4 @@
+import { COST_STAGE_IDS, type ProcessingCostStage } from "../../shared/processingCosts";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 
 import {
@@ -226,7 +227,7 @@ const SPLIT_SHARE = `(SELECT COALESCE((SELECT SUM(c.amount) FROM model_call_cost
 const HAS_LINEAGE = `EXISTS (SELECT 1 FROM document_routing r JOIN document_packets p ON p.id = r.parent_packet_id
   WHERE r.job_id = j.id)`;
 
-const ownedStage = (stage: string) =>
+const ownedStage = (stage: ProcessingCostStage) =>
   `COALESCE((SELECT SUM(c.amount) FROM model_call_costs c WHERE c.owner_id = j.id AND c.stage = '${stage}'), 0)`;
 
 /**
@@ -235,10 +236,11 @@ const ownedStage = (stage: string) =>
  * the document came from a packet, then added in stage order. It is rounded to 10 decimal places so
  * floating-point noise from summing (0.01 + 0.02) can't decide a comparison with a typed amount.
  */
-const DOCUMENT_COST = `ROUND(0.0
-  + CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${SPLIT_SHARE}, 0) ELSE ${ownedStage("split")} END
-  + ${ownedStage("auto_template")}
-  + ${ownedStage("extraction")}, 10)`;
+const stageCosts = COST_STAGE_IDS.map((stage) =>
+  stage === "split" ? `CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${SPLIT_SHARE}, 0) ELSE ${ownedStage(stage)} END` : ownedStage(stage),
+);
+
+const DOCUMENT_COST = `ROUND(0.0 + ${stageCosts.join(" + ")}, 10)`;
 
 function costClause(cost: CostCondition): Clause {
   switch (cost.op) {

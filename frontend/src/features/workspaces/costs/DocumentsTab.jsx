@@ -1,6 +1,6 @@
 import { statusLabel } from "../../../lib/status.js";
 import React, { useEffect, useState } from "react";
-import { allocateCost, costAmount } from "../../../../../shared/processingCosts.ts";
+import { allocateCost, COST_STAGES, COST_STAGE_IDS, emptyStageCosts } from "../../../../../shared/processingCosts.ts";
 import { ChartTip, FigureStrip, StageBar, StageLegend, StageTipRows } from "./costShared.jsx";
 import { costLabel, percent, plural, shortDate } from "./costFormat.js";
 import { useChartTip } from "./costHooks.js";
@@ -11,8 +11,6 @@ import { Pager } from "../../ui/Pager.jsx";
 import { Badge } from "../../ui/Status.jsx";
 import { DataTable } from "../../ui/DataTable.jsx";
 import { Segmented } from "../../ui/Tabs.jsx";
-
-const STACK = ["split", "auto_template", "extraction"];
 
 const perPage = (item) =>
   item.pages && item.costs.total.amount !== null ? item.costs.total.amount / item.pages : null;
@@ -186,7 +184,7 @@ function CostAnatomy({ item }) {
             sub: "Split overhead",
             pages: item.excludedPages,
             pageNumbers: item.excludedPageNumbers,
-            costs: { split: excluded, auto_template: costAmount(), extraction: costAmount(), total: excluded },
+            costs: { ...emptyStageCosts(), split: excluded, total: excluded },
             overhead: true,
           },
         ]
@@ -204,7 +202,7 @@ function CostAnatomy({ item }) {
       sub: "Awaiting document boundaries",
       pages: unassigned.length,
       pageNumbers: unassigned,
-      costs: { split: share, auto_template: costAmount(), extraction: costAmount(), total: share },
+      costs: { ...emptyStageCosts(), split: share, total: share },
       overhead: true,
     });
   }
@@ -280,7 +278,7 @@ function CostAnatomy({ item }) {
             {...events(part)}
           >
             <span className="cp-anatomy-stack">
-              {STACK.flatMap((stage) =>
+              {COST_STAGE_IDS.flatMap((stage) =>
                 part.costs[stage].amount > 0
                   ? [
                       <span
@@ -334,9 +332,9 @@ function CostAnatomy({ item }) {
             <tr>
               <th>Document</th>
               <th className="cp-num">Pages</th>
-              <th className="cp-num">Split share</th>
-              <th className="cp-num">Template generation</th>
-              <th className="cp-num">Extraction</th>
+              {COST_STAGES.map(({ id, label }) => (
+                <th key={id} className="cp-num">{id === "split" ? "Split share" : label}</th>
+              ))}
               <th className="cp-num">Total</th>
             </tr>
           </thead>
@@ -355,9 +353,12 @@ function CostAnatomy({ item }) {
                 <td className="cp-num">
                   {part.pages} <span className="cp-muted">/ {item.pages}</span>
                 </td>
-                <td className="cp-num">{usedCalls(part.costs.split) ? costLabel(part.costs.split) : "—"}</td>
-                <td className="cp-num">{part.overhead ? "—" : costLabel(part.costs.auto_template, "—")}</td>
-                <td className="cp-num">{part.overhead ? "—" : costLabel(part.costs.extraction, "—")}</td>
+                {COST_STAGE_IDS.map((stage) => {
+                  const cost = part.costs[stage];
+                  const show = stage === "split" ? usedCalls(cost) : !part.overhead;
+
+                  return <td key={stage} className="cp-num">{show ? costLabel(cost, stage === "split" ? "Unavailable" : "—") : "—"}</td>;
+                })}
                 <td className="cp-num cp-strong">{costLabel(part.costs.total)}</td>
               </tr>
             ))}
@@ -366,9 +367,7 @@ function CostAnatomy({ item }) {
             <tr>
               <td>Total</td>
               <td className="cp-num">{item.pages}</td>
-              <td className="cp-num">{costLabel(split)}</td>
-              <td className="cp-num">{costLabel(item.costs.auto_template)}</td>
-              <td className="cp-num">{costLabel(item.costs.extraction)}</td>
+              {COST_STAGE_IDS.map((stage) => <td key={stage} className="cp-num">{costLabel(item.costs[stage])}</td>)}
               <td className="cp-num cp-strong">{costLabel(item.costs.total)}</td>
             </tr>
           </tfoot>
