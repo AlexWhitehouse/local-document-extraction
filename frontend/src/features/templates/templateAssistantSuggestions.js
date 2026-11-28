@@ -1,4 +1,5 @@
-import { SUGGESTION_LIMITS, templateColumns } from "../../../../shared/templateAssistant.ts";
+import { SUGGESTION_LIMITS } from "../../../../shared/templateAssistant.ts";
+import { templateColumns } from "../../../../shared/templateDiagnostics.ts";
 import {
   MAX_TEMPLATE_FIELDS,
   MAX_TEMPLATE_OBJECT_COLUMNS,

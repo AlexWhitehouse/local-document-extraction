@@ -8,7 +8,7 @@ import {
   isBoolean,
 } from "../../shared/json";
 import { rm } from "node:fs/promises";
-import { diagnoseTemplateDraft, templateColumns } from "../../shared/templateAssistant";
+import { diagnoseTemplateDraft, templateColumns } from "../../shared/templateDiagnostics";
 import {
   EvaluationEvidenceError,
   evaluationFieldIds,

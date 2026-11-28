@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { diagnoseTemplateDraft, validateSuggestionOutput } from "../../../../shared/templateAssistant.ts";
+import { validateSuggestionOutput } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { suggestTemplateRequests } from "./templateAssistantSuggestions.js";
 
 const invoice = {

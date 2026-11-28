@@ -1,6 +1,6 @@
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../../../shared/templateTags.ts";
 import { useTemplateAssistant } from "./useTemplateAssistant.js";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { useTemplateGeneration } from "./useTemplateGeneration.js";
 import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";

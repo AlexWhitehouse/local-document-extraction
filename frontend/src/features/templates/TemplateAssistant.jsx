@@ -1,7 +1,8 @@
 import { SOURCE_FILE_MIME_TYPES } from "../../../../shared/sourceFileTypes.ts";
 import { isJsonObject } from "../../../../shared/json.ts";
 import React, { useMemo, useRef } from "react";
-import { diagnoseTemplateDraft, identityImpacts, previewRows } from "../../../../shared/templateAssistant.ts";
+import { identityImpacts, previewRows } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { getDataTypeLabel } from "./templateFields.js";
 import { pluralize } from "../../lib/text.js";
 import { CloseIcon, EditIcon, MagicIcon } from "../layout/Icons.jsx";

@@ -28,6 +28,9 @@ const exportedNames = new Map<string, Map<string, number>>();
 /** Names other modules import from each file; "*" when a reference can reach every export. */
 const importedNames = new Map<string, Set<string>>();
 
+/** `export * from` edges, so names imported through a barrel reach the module that declares them. */
+const starReExports = new Map<string, Set<string>>();
+
 function productionLayer(path: string): string | null {
   if (/\.test\.[cm]?[jt]sx?$/.test(path) || /\/(test|testSupport|testing)\//.test(path)) return null;
 
@@ -72,7 +75,7 @@ function scanFile(file: string): void {
   const from = relative(root, file);
   const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
 
-  function reference(node: ts.Node | undefined, kind: string, names: string[] = ["*"]): void {
+  function reference(node: ts.Node | undefined, kind: string, names: string[] = ["*"]): string | undefined {
     if (!node || !ts.isStringLiteralLike(node)) return;
 
     if (!/^\.{1,2}(\/|$)/.test(node.text)) {
@@ -93,6 +96,8 @@ function scanFile(file: string): void {
       for (const name of names) used.add(name);
       importedNames.set(to, used);
       addEdge(from, to, kind);
+
+      return to;
     } else if (!resolved && !ts.sys.fileExists(resolve(dirname(file), node.text))) {
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
 
@@ -117,13 +122,22 @@ function scanFile(file: string): void {
       const named = clause && ts.isNamedExports(clause) ? clause.elements : [];
       const hasTypes = named.some((element) => element.isTypeOnly);
       const hasValues = !hasTypes || named.some((element) => !element.isTypeOnly);
-      const names = clause && ts.isNamedExports(clause) ? named.map((element) => (element.propertyName ?? element.name).text) : ["*"];
+      // A bare `export *` uses only what importers take from the barrel; see propagateStarReExports.
+      const names = !clause ? [] : ts.isNamedExports(clause) ? named.map((element) => (element.propertyName ?? element.name).text) : ["*"];
 
       if (node.isTypeOnly || hasTypes) reference(node.moduleSpecifier, "type", names);
 
-      if (!node.isTypeOnly && hasValues) reference(node.moduleSpecifier, "re-export", names);
+      if (!node.isTypeOnly && hasValues) {
+        const target = reference(node.moduleSpecifier, "re-export", names);
+
+        if (target && !clause) starReExports.set(from, (starReExports.get(from) ?? new Set()).add(target));
+
+        // A production barrel hides which module owns a name; import it from that module.
+        if (checkOnly && target && !clause && productionLayer(from))
+          violations.add(`Barrel re-export: ${from} -> ${target}`);
+      }
     } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
-      reference(node.argument.literal, "type", node.qualifier ? [ts.isIdentifier(node.qualifier) ? node.qualifier.text : node.qualifier.left.getText(source)] : ["*"]);
+      reference(node.argument.literal, "type", node.qualifier ? [rootName(node.qualifier)] : ["*"]);
     } else if (ts.isJSDocImportTag(node)) {
       reference(node.moduleSpecifier, "type", importClauseNames(node.importClause));
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
@@ -146,6 +160,10 @@ function scanFile(file: string): void {
   if (checkOnly && productionLayer(from)) exportedNames.set(from, declaredExports(source));
 }
 
+function rootName(name: ts.EntityName): string {
+  return ts.isIdentifier(name) ? name.text : rootName(name.left);
+}
+
 function importClauseNames(clause: ts.ImportClause | undefined): string[] {
   if (!clause) return [];
   const bindings = clause.namedBindings;
@@ -159,17 +177,38 @@ function importClauseNames(clause: ts.ImportClause | undefined): string[] {
 
 function declaredExports(source: ts.SourceFile): Map<string, number> {
   const names = new Map<string, number>();
-  const add = (name: ts.Node) => names.set(name.getText(source), source.getLineAndCharacterOfPosition(name.getStart(source)).line + 1);
+  const line = (node: ts.Node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+  const add = (name: ts.Identifier | ts.StringLiteral) => names.set(name.text, line(name));
+
+  const addBindings = (name: ts.BindingName): void => {
+    if (ts.isIdentifier(name)) add(name);
+    else for (const element of name.elements) if (!ts.isOmittedExpression(element)) addBindings(element.name);
+  };
+
+  // Types are exempt, including a local type later listed in `export { ... }`.
+  const localTypes = new Set(
+    source.statements.flatMap((statement) =>
+      ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) ? [statement.name.text] : [],
+    ),
+  );
 
   for (const statement of source.statements) {
     if (ts.isExportAssignment(statement)) {
-      names.set("default", source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1);
+      names.set("default", line(statement));
       continue;
     }
 
     if (ts.isExportDeclaration(statement)) {
-      if (!statement.isTypeOnly && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-        for (const element of statement.exportClause.elements) if (!element.isTypeOnly) add(element.name);
+      const clause = statement.exportClause;
+
+      if (!statement.isTypeOnly && clause && ts.isNamespaceExport(clause)) add(clause.name);
+
+      if (!statement.isTypeOnly && clause && ts.isNamedExports(clause)) {
+        for (const element of clause.elements) {
+          const local = statement.moduleSpecifier ? undefined : (element.propertyName ?? element.name).text;
+
+          if (!element.isTypeOnly && !(local && localTypes.has(local))) add(element.name);
+        }
       }
 
       continue;
@@ -183,11 +222,9 @@ function declaredExports(source: ts.SourceFile): Map<string, number> {
     if (!modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) continue;
 
     if (modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)) {
-      names.set("default", source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1);
+      names.set("default", line(statement));
     } else if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) {
-        if (ts.isIdentifier(declaration.name)) add(declaration.name);
-      }
+      for (const declaration of statement.declarationList.declarations) addBindings(declaration.name);
     } else if (
       (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement) || ts.isEnumDeclaration(statement)) &&
       statement.name
@@ -197,6 +234,33 @@ function declaredExports(source: ts.SourceFile): Map<string, number> {
   }
 
   return names;
+}
+
+/** Names taken from a barrel that it does not declare itself come from its `export *` sources. */
+function propagateStarReExports(): void {
+  let changed = true;
+
+  while (changed) {
+    changed = false;
+
+    for (const [barrel, sources] of starReExports) {
+      const declared = exportedNames.get(barrel);
+      const forwarded = [...(importedNames.get(barrel) ?? [])].filter((name) => name !== "default" && !declared?.has(name));
+
+      for (const target of sources) {
+        const used = importedNames.get(target) ?? new Set<string>();
+
+        for (const name of forwarded) {
+          if (!used.has(name)) {
+            used.add(name);
+            changed = true;
+          }
+        }
+
+        importedNames.set(target, used);
+      }
+    }
+  }
 }
 
 function scanGo(): void {
@@ -256,6 +320,8 @@ if (checkOnly) {
   for (const file of dependencies.keys()) visitDependencies(file);
 
   for (const message of unresolved) violations.add(`Unresolved relative reference: ${message}`);
+
+  propagateStarReExports();
 
   for (const [file, names] of exportedNames) {
     const used = importedNames.get(file);

@@ -1,5 +1,5 @@
 import React from "react";
-import { describeLocation } from "../../../../shared/templateAssistant.ts";
+import { describeLocation } from "../../../../shared/templateDiagnostics.ts";
 import "./TemplateAssistant.css";
 import { ChevronLeftIcon, ChevronRightIcon } from "../layout/Icons.jsx";
 import { Button } from "../ui/Button.jsx";

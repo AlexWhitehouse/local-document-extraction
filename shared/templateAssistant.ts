@@ -24,8 +24,6 @@ import {
   type TemplateTableDataType,
 } from "./templateVocabulary";
 
-export * from "./templateDiagnostics";
-
 export const ASSISTANT_LIMITS = Object.freeze({
   draftBytes: 65_536,
   instructionCharacters: 4_000,

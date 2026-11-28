@@ -1,10 +1,7 @@
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileTypes.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  diagnoseTemplateDraft,
-  evaluateSelection,
-  validateAssistantOutput,
-} from "../../../../shared/templateAssistant.ts";
+import { evaluateSelection, validateAssistantOutput } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { evaluationFieldIds } from "../../../../shared/evaluationEvidence.ts";
 import { validateSourceFiles } from "../documents/sourceFileValidation.js";
 import { describeError } from "../../lib/describeError";

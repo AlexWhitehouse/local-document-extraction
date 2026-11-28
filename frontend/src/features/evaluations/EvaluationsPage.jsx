@@ -21,7 +21,7 @@ import { hydrateFieldFromTemplate, validateTemplateJsonPayload } from "../templa
 import { buildTemplateAssistantPatch, diffTemplatePayload } from "../templates/templatePatch.js";
 import { TemplateAssistant } from "../templates/TemplateAssistant.jsx";
 import { useTemplateAssistant } from "../templates/useTemplateAssistant.js";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { templateLabel } from "./evaluationFormat.js";
 import { TemplateVersionDialog } from "./TemplateVersionDialog.jsx";
 import { CandidateTrial } from "./CandidateTrial.jsx";

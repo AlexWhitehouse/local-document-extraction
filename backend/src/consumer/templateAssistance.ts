@@ -15,11 +15,11 @@ import type { EvaluationEvidence } from "../../../shared/evaluationEvidence";
 import {
   ASSISTANT_OUTPUT_CONTRACT,
   SUGGESTION_OUTPUT_CONTRACT,
-  diagnoseTemplateDraft,
   validateAssistantOutput,
   validateSuggestionOutput,
   type EvidenceContext,
 } from "../../../shared/templateAssistant";
+import { diagnoseTemplateDraft } from "../../../shared/templateDiagnostics";
 import {
   COLUMN_DATA_TYPES,
   MAX_TEMPLATE_FIELDS,

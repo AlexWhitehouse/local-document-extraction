@@ -71,3 +71,55 @@ test("production value exports need an importer outside their module", async () 
     await rm(fixture, { recursive: true, force: true });
   }
 });
+
+test("export usage follows barrels, quoted names, nested JSDoc types and destructuring", async () => {
+  const fixture = await mkdtemp(join(tmpdir(), "architecture-export-forms-"));
+  const script = "scripts/generateDependencyGraph.ts";
+
+  try {
+    for (const directory of ["shared", "scripts", "backend/src/testing"]) await mkdir(join(fixture, directory), { recursive: true });
+
+    await copyFile(join(import.meta.dir, "generateDependencyGraph.ts"), join(fixture, script));
+    await symlink(join(dirname(import.meta.dir), "node_modules"), join(fixture, "node_modules"));
+    await writeFile(
+      join(fixture, "shared/source.ts"),
+      [
+        "type Options = { flag: boolean };",
+        "const original = 1;",
+        "export { Options, original as \"named\" };",
+        "export const viaBarrel = 1;",
+        "export const unreached = 2;",
+        "export class Service { static Nested = { value: 1 } }",
+        "export const { hidden } = { hidden: 1 };",
+        "export * as everything from \"./other\";",
+      ].join("\n"),
+    );
+    await writeFile(join(fixture, "shared/other.ts"), "export const other = 1;");
+    await writeFile(join(fixture, "backend/src/testing/barrel.ts"), 'export * from "../../../shared/source";');
+    await writeFile(
+      join(fixture, "shared/use.test.ts"),
+      [
+        'import { "named" as named } from "./source";',
+        'import { viaBarrel } from "../backend/src/testing/barrel";',
+        '/** @type {import("./source").Service.Nested} */',
+        "const nested = null;",
+        'import { other } from "./other";',
+        "void [named, viaBarrel, nested, other];",
+      ].join("\n"),
+    );
+
+    const run = () => spawnSync(process.execPath, [script, "--check"], { cwd: fixture, encoding: "utf8" });
+    const rejected = run();
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr.trim().split("\n").sort()).toEqual([
+      "Unused export: shared/source.ts:5 unreached",
+      "Unused export: shared/source.ts:7 hidden",
+      "Unused export: shared/source.ts:8 everything",
+    ]);
+
+    await writeFile(join(fixture, "shared/barrel.ts"), 'export * from "./other";');
+    expect(run().stderr).toContain("Barrel re-export: shared/barrel.ts -> shared/other.ts");
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});

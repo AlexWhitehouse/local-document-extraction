@@ -5,7 +5,6 @@ import { describe, expect, it } from "bun:test";
 import {
   ASSISTANT_LIMITS,
   SUGGESTION_LIMITS,
-  diagnoseTemplateDraft,
   evaluateSelection,
   identityImpacts,
   previewRows,
@@ -14,6 +13,7 @@ import {
   type ProposalGroup,
   type ProposalOperation,
 } from "../../../shared/templateAssistant";
+import { diagnoseTemplateDraft } from "../../../shared/templateDiagnostics";
 import { validateTemplatePayload } from "./validation";
 
 const field = (name = "Total", description = "Exact amount", data_type: TemplateDataType = "number") => ({

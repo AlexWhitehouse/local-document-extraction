@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { diagnoseTemplateDraft, evaluateSelection } from "../../../../../shared/templateAssistant.ts";
+import { evaluateSelection } from "../../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../../shared/templateDiagnostics.ts";
 import { ChangeGroup, SelectionCheck } from "../../templates/TemplateAssistant.jsx";
 import "../../templates/TemplateAssistant.css";
 import { suggestTemplateRequests } from "../../templates/templateAssistantSuggestions.js";

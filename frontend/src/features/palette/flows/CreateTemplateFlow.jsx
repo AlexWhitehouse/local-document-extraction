@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { applyGroups, templateColumns } from "../../../../../shared/templateAssistant.ts";
+import { applyGroups } from "../../../../../shared/templateAssistant.ts";
+import { templateColumns } from "../../../../../shared/templateDiagnostics.ts";
 import { getDataTypeLabel, validateTemplateJsonPayload } from "../../templates/templateFields.js";
 import { Button } from "../../ui/Button.jsx";
 import { Callout } from "../../ui/Callout.jsx";

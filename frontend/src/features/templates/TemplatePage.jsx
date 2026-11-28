@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { TemplateTags } from "./TemplateTags.jsx";
 import { TemplateAssistant } from "./TemplateAssistant.jsx";
 import { focusDiagnostic } from "./focusDiagnostic.js";
