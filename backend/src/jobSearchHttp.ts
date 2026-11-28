@@ -28,7 +28,7 @@ const noStore = { "cache-control": "private, no-store" };
 const RETRY_LIMIT = 500;
 
 /** The Workspace's search catalogue, with whether a model can interpret requests and what the caller may search by. */
-export function buildSearchCatalog(
+function buildSearchCatalog(
   store: Pick<LocalWorkspaceProductStoreHandle, "getSearchCatalog" | "getModelConfiguration">,
   capabilities: SearchCapabilities,
 ): SearchCatalog {

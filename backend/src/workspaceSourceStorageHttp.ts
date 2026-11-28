@@ -41,7 +41,7 @@ const PROBE_FAILURES = {
 /** Instance metadata services: signed requests there could expose the host's own cloud credentials. */
 const BLOCKED_HOSTNAMES = new Set(["metadata", "metadata.google.internal", "metadata.goog", "instance-data"]);
 
-export type EndpointAddressLookup = (hostname: string) => Promise<string[]>;
+type EndpointAddressLookup = (hostname: string) => Promise<string[]>;
 
 const lookupAddresses: EndpointAddressLookup = async (hostname) =>
   (await lookup(hostname, { all: true })).map((entry) => entry.address);
@@ -224,7 +224,7 @@ export function createWorkspaceSourceStorageHttp({
   };
 }
 
-export function sourceStorageETag(revision: number): string {
+function sourceStorageETag(revision: number): string {
   return `"source-storage-${revision}"`;
 }
 

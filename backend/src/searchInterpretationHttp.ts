@@ -18,7 +18,7 @@ const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 
 const invalid = (message: string) => new HttpError(400, "invalid_search_interpretation_request", message);
 
-export type SearchInterpretationRequest = {
+type SearchInterpretationRequest = {
   text: string;
   segments: InterpretationSegment[];
   today: string;
@@ -26,7 +26,7 @@ export type SearchInterpretationRequest = {
 };
 
 /** The client's lexer output travels as hints; only each segment's type and text reach the model. */
-export function validateSearchInterpretationRequest(body: JsonValue | undefined): SearchInterpretationRequest {
+function validateSearchInterpretationRequest(body: JsonValue | undefined): SearchInterpretationRequest {
   if (!isJsonObject(body)) throw invalid("Send a JSON object with text, segments, today and time_zone.");
   const extra = Object.keys(body).find((key) => !["text", "segments", "today", "time_zone"].includes(key));
 
