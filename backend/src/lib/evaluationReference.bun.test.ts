@@ -159,6 +159,7 @@ test("a verified table must be complete, type-valid and have a unique row identi
   expect(() => verifyTable({ value: complete, rows: { mode: "key", key: "colour" } })).toThrow(/one of its columns/);
   expect(() =>
     verifyTable({
+      exact: true,
       value: [
         { sku: "A", qty: 1 },
         { sku: "a!", qty: 2 },

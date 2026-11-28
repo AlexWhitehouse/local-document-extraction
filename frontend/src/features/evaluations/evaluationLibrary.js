@@ -1,10 +1,6 @@
+import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
 import { isString, isNumber, isBoolean } from "../../../../shared/json.ts";
-import {
-  documentCompatibility,
-  fieldIdentity,
-  referenceCompatibility,
-  verifiedIdentities,
-} from "./evaluationScoring.js";
+import { documentCompatibility, referenceCompatibility, verifiedIdentities } from "./evaluationScoring.js";
 import { display } from "./evaluationFormat.js";
 import { hydrateFieldFromTemplate } from "../templates/templateFields.js";
 

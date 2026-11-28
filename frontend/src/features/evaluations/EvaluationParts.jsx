@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { candidateBusy } from "./useEvaluations.js";
-import { normalizeReferenceDates, scalarValue, validateReference } from "./evaluationScoring.js";
+import { scalarValue } from "../../../../shared/expectedAnswers.ts";
+import { normalizeReferenceDates, validateReference } from "./evaluationScoring.js";
 import { DateFormatSelect, DatePreview } from "./DateFormatSelect.jsx";
 import { display, dollars, seconds } from "./evaluationFormat.js";
 import { Button, IconButton } from "../ui/Button.jsx";

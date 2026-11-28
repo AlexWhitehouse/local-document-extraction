@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
 import { adaptReferenceDraft } from "./referenceDraft.js";
-import { referenceCompatibility, scoreField, validateReference } from "./evaluationScoring.js";
+import {
+  normalizeReferenceDates,
+  referenceCompatibility,
+  scoreField,
+  validateReference,
+} from "./evaluationScoring.js";
 import { parseReferenceSet, serializeReferenceSet, summaryCompatibility } from "./evaluationLibrary.js";
 import { parseExpectedAnswerSet } from "../../../../backend/src/lib/evaluationReference.ts";
 
@@ -49,6 +54,41 @@ it("carries both true and false into the new type without mutating or verifying 
   const roundTrip = parseReferenceSet(parseExpectedAnswerSet(serializeReferenceSet(set(after, verified))));
   expect(roundTrip.references[identity].value).toEqual(draft.value);
   expect(scoreField(after, { status: "ok", answer: draft.value }, verified).state).toBe("Match");
+});
+
+it.each([
+  ["dmy", "2026-04-03"],
+  ["mdy", "2026-03-04"],
+])("normalizes %s date drafts in fields and row keys before storage", (dateOrder, iso) => {
+  const date = { id: "date", name: "Date", data_type: "date" };
+  const dateReference = { verified: true, value: "03/04/2026" };
+  const datedTable = table([column("date", "date")]);
+
+  const tableReference = {
+    verified: true,
+    value: [{ date: dateReference.value }],
+    rows: { mode: "key", key: "date" },
+  };
+
+  const payload = (scalar, rows) =>
+    serializeReferenceSet({
+      definitions: { "date:date": date, [identity]: datedTable },
+      references: { "date:date": scalar, [identity]: rows },
+    });
+
+  expect(validateReference(date, dateReference, dateOrder)).toBe("");
+  expect(validateReference(datedTable, tableReference, dateOrder)).toBe("");
+  expect(() => parseExpectedAnswerSet(payload(dateReference, tableReference))).toThrow(/not a valid date/);
+
+  const normalizedDate = normalizeReferenceDates(date, dateReference, dateOrder);
+
+  expect(() => parseExpectedAnswerSet(payload(normalizedDate, tableReference))).toThrow(/complete table/);
+  const normalizedTable = normalizeReferenceDates(datedTable, tableReference, dateOrder);
+
+  const parsed = parseExpectedAnswerSet(payload(normalizedDate, normalizedTable));
+
+  expect(parsed.references["date:date"].value).toBe(iso);
+  expect(parsed.references[identity].value).toEqual([{ date: iso }]);
 });
 
 it("keeps compatible values and statuses, adds empty columns and asks for a removed row identifier", () => {

@@ -1,4 +1,5 @@
 import { pluralize } from "../../lib/text.js";
+import { scalarValue } from "../../../../shared/expectedAnswers.ts";
 import { isJsonObject } from "../../../../shared/json.ts";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ModalDialog } from "../layout/ModalDialog.jsx";
@@ -9,7 +10,6 @@ import { getDataTypeLabel } from "../templates/templateFields.js";
 import {
   normalizeReferenceDates,
   referenceProblem,
-  scalarValue,
   tableAnswerRows,
   tableColumns,
   tableSchemaChanges,

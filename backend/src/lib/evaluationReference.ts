@@ -1,4 +1,11 @@
-import { isString, isNumber, isBoolean, isJsonArray, type JsonValue, type JsonObject } from "../../../shared/json";
+import { isString, isBoolean, isJsonArray, type JsonValue, type JsonObject } from "../../../shared/json";
+import {
+  EXPECTED_SCALAR_TYPES,
+  fieldIdentity,
+  isExpectedScalarType,
+  scalarValue,
+  type ExpectedScalarType,
+} from "../../../shared/expectedAnswers";
 import { HttpError } from "./http";
 
 /** The Expected answer set of a Saved Evaluation document, stored exactly as validated. */
@@ -8,14 +15,12 @@ export type ExpectedAnswerSet = {
   references: Record<string, ExpectedAnswer>;
 };
 
-type ScalarType = "string" | "number" | "boolean" | "date";
-
-type TableColumn = { key: string; heading: string; data_type: ScalarType; description?: string };
+type TableColumn = { key: string; heading: string; data_type: ExpectedScalarType; description?: string };
 
 export type ReferenceDefinition = {
   id?: string;
   name: string;
-  data_type: ScalarType | "array<object>" | "object" | "array";
+  data_type: ExpectedScalarType | "array<object>" | "object" | "array";
   description?: string;
   object_schema?: { mode: "table"; columns: TableColumn[] };
 };
@@ -42,107 +47,7 @@ export const MAX_REFERENCE_DEFINITIONS = 500;
 
 const MAX_TABLE_COLUMNS = 20;
 
-const SCALAR_TYPES: readonly string[] = ["string", "number", "boolean", "date"];
-
-const DATA_TYPES: readonly string[] = [...SCALAR_TYPES, "array<object>", "object", "array"];
-
-const MONTHS = [
-  "january",
-  "february",
-  "march",
-  "april",
-  "may",
-  "june",
-  "july",
-  "august",
-  "september",
-  "october",
-  "november",
-  "december",
-];
-
-export const fieldIdentity = (field: { name: string; data_type: string }) =>
-  `${field.name.trim().toLocaleLowerCase()}:${field.data_type}`;
-
-const text = (value: string) =>
-  value
-    .normalize("NFKC")
-    .toLocaleLowerCase()
-    .replace(/[\p{P}\p{S}]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-type Scalar = { valid: false } | { valid: true; value: string | number | boolean };
-
-const invalidScalar: Scalar = { valid: false };
-
-/** A port of the browser scorer's `scalarValue`; both sides must accept exactly the same values. */
-export function scalarValue(value: JsonValue | undefined, type: string, exact = false): Scalar {
-  if (value === null || value === undefined || (isString(value) && !value.trim())) return invalidScalar;
-
-  if (type === "string") return isString(value) ? { valid: true, value: exact ? value : text(value) } : invalidScalar;
-
-  if (type === "number") {
-    if (isNumber(value)) return Number.isFinite(value) ? { valid: true, value } : invalidScalar;
-
-    if (!isString(value)) return invalidScalar;
-    const cleaned = value.trim().replace(/^[£$€]\s*/, "");
-
-    if (!/^[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(cleaned)) return invalidScalar;
-    const number = Number(cleaned.replaceAll(",", ""));
-
-    return Number.isFinite(number) ? { valid: true, value: number } : invalidScalar;
-  }
-
-  if (type === "boolean") {
-    if (isBoolean(value)) return { valid: true, value };
-
-    if (isString(value) && /^(true|false|yes|no)$/i.test(value.trim()))
-      return { valid: true, value: /^(true|yes)$/i.test(value.trim()) };
-
-    return invalidScalar;
-  }
-
-  if (type === "date" && isString(value)) {
-    const source = value.trim();
-    let year: number, month: number, day: number;
-    let match = source.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-
-    if (match) [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
-    else {
-      match = source.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
-
-      if (match) {
-        const a = Number(match[1]),
-          b = Number(match[2]);
-
-        if (a <= 12 && b <= 12 && a !== b) return invalidScalar;
-        year = Number(match[3]);
-        month = a > 12 ? b : a;
-        day = a > 12 ? a : b;
-      } else {
-        match = source.toLowerCase().match(/^(?:(\d{1,2})\s+([a-z]+)|([a-z]+)\s+(\d{1,2})),?\s+(\d{4})$/);
-
-        if (!match) return invalidScalar;
-        day = Number(match[1] || match[4]);
-        year = Number(match[5]);
-        const name = match[2] || match[3];
-        month = MONTHS.findIndex((m) => m === name || m.slice(0, 3) === name) + 1;
-      }
-    }
-
-    const date = new Date(Date.UTC(year, month - 1, day));
-
-    return year >= 1000 &&
-      date.getUTCFullYear() === year &&
-      date.getUTCMonth() === month - 1 &&
-      date.getUTCDate() === day
-      ? { valid: true, value: date.toISOString().slice(0, 10) }
-      : invalidScalar;
-  }
-
-  return invalidScalar;
-}
+const DATA_TYPES: readonly string[] = [...EXPECTED_SCALAR_TYPES, "array<object>", "object", "array"];
 
 const invalid = (message: string) => new HttpError(400, "invalid_reference", message);
 
@@ -246,8 +151,7 @@ function validateDefinition(identity: string, value: JsonValue | undefined): ass
       !column.key ||
       keys.has(column.key) ||
       !isString(column.heading) ||
-      !isString(column.data_type) ||
-      !SCALAR_TYPES.includes(column.data_type) ||
+      !isExpectedScalarType(column.data_type) ||
       !optionalString(column.description)
     ) {
       throw invalid(`${label} columns need unique keys, headings and scalar data types`);
@@ -309,7 +213,7 @@ function validateAnswer(identity: string, definition: ReferenceDefinition, value
   // SAFETY: The checks above validate every optional flag, row choice, and cell-state entry; draft answer values intentionally remain JSON.
   const answer = value as ExpectedAnswer;
 
-  if (SCALAR_TYPES.includes(definition.data_type)) {
+  if (isExpectedScalarType(definition.data_type)) {
     if (!scalarValue(answer.value, definition.data_type, answer.exact).valid)
       throw invalid(`${label} is not a valid ${definition.data_type} value`);
 

@@ -7,7 +7,8 @@ import { DataTable } from "../ui/DataTable.jsx";
 import { LoadMore } from "../ui/Pager.jsx";
 import { Field, TextInput } from "../ui/Field.jsx";
 import { Callout } from "../ui/Callout.jsx";
-import { documentCompatibility, fieldIdentity } from "./evaluationScoring.js";
+import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
+import { documentCompatibility } from "./evaluationScoring.js";
 import {
   documentDirty,
   kilobytes,

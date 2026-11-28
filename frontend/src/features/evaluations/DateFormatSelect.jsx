@@ -1,5 +1,5 @@
 import React from "react";
-import { scalarValue } from "./evaluationScoring.js";
+import { calendarDateValue } from "../../../../shared/expectedAnswers.ts";
 
 export function DateFormatSelect({ value, onChange }) {
   return (
@@ -15,7 +15,7 @@ export function DateFormatSelect({ value, onChange }) {
 }
 
 export function DatePreview({ value, dateOrder }) {
-  const parsed = scalarValue(value, "date", false, dateOrder);
+  const parsed = calendarDateValue(value, dateOrder);
 
   return parsed.valid ? (
     <small className="evaluation-input-hint">
