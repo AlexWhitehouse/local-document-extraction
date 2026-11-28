@@ -1,0 +1,33 @@
+{
+  "source_bytes": [0, 255, 17, 42],
+  "cases": [
+    {
+      "mime_type": "application/pdf",
+      "part": {
+        "type": "file",
+        "file": {
+          "file_data": "data:application/pdf;base64,AP8RKg==",
+          "format": "application/pdf"
+        }
+      }
+    },
+    {
+      "mime_type": "image/png",
+      "part": {
+        "type": "image_url",
+        "image_url": {
+          "url": "data:image/png;base64,AP8RKg=="
+        }
+      }
+    },
+    {
+      "mime_type": "image/jpeg",
+      "part": {
+        "type": "image_url",
+        "image_url": {
+          "url": "data:image/jpeg;base64,AP8RKg=="
+        }
+      }
+    }
+  ]
+}

@@ -50,6 +50,52 @@ func TestStreamingModelBodyPreservesSourceAndLength(t *testing.T) {
 	}
 }
 
+func TestModelGatewayAttachmentContract(t *testing.T) {
+	var fixture struct {
+		SourceBytes []byte `json:"source_bytes"`
+		Cases       []struct {
+			MimeType string         `json:"mime_type"`
+			Part     map[string]any `json:"part"`
+		} `json:"cases"`
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "model_gateway_attachments.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(source, fixture.SourceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range fixture.Cases {
+		t.Run(c.MimeType, func(t *testing.T) {
+			parts, err := partsFor([]string{source}, c.MimeType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, length := streamBody(t.Context(), ModelTask{Prefix: "[", Suffix: "]"}, parts)
+			defer stream.Close()
+			body, err := io.ReadAll(stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if int64(len(body)) != length {
+				t.Fatalf("content length %d != %d", len(body), length)
+			}
+			var got []map[string]any
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := []map[string]any{c.Part}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("content parts = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
 func TestClosingStreamingBodyUnblocksProducer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "source")
 	if err := os.WriteFile(path, make([]byte, 1<<20), 0600); err != nil {
