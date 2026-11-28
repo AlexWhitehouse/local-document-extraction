@@ -1,6 +1,43 @@
 import { isJsonObject, isString } from "../../../../shared/json.ts";
 import { createByteBoundedCache } from "../../lib/byteBoundedCache";
 
+export function nonNegativeCount(value) {
+  const count = Number(value);
+
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+/** Reads one search page, leaving total and cursor fallback to the caller. */
+export async function requestDocumentSearch(request, filter, pagination, signal) {
+  const body = {
+    filter,
+    ...pagination,
+    cursor: pagination.cursor || undefined,
+    ids_only: pagination.ids_only ? true : undefined,
+  };
+
+  const options = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+
+  if (signal) options.signal = signal;
+
+  const result = await request("/jobs/search", options);
+
+  const page = {
+    total: result?.total,
+    total_capped: result?.total_capped === true,
+    next_cursor: isString(result?.next_cursor) ? result.next_cursor : null,
+    has_more: result?.has_more === true,
+  };
+
+  if (!body.ids_only) return { ...page, jobs: Array.isArray(result?.jobs) ? result.jobs : [] };
+
+  return {
+    ...page,
+    job_ids: Array.isArray(result?.job_ids) ? result.job_ids.filter(isString) : [],
+    statuses: isJsonObject(result?.statuses) ? result.statuses : {},
+  };
+}
+
 export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
   // Reconciliation owns access-recovery effects, after checking the session and
   // Workspace that originated the request.
@@ -124,33 +161,12 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
      * and statuses. `total` stops counting at the search's count cap and then sets `total_capped`.
      */
     async searchDocuments({ filter, cursor = null, limit = 50, idsOnly = false }) {
-      const body = { filter, limit };
-
-      if (cursor) body.cursor = cursor;
-
-      if (idsOnly) body.ids_only = true;
-
-      const result = await documentRequest("/jobs/search", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-
-      const total = Number(result?.total);
-
-      const page = {
-        total: Number.isSafeInteger(total) && total >= 0 ? total : 0,
-        total_capped: result?.total_capped === true,
-        next_cursor: isString(result?.next_cursor) && result.next_cursor ? result.next_cursor : null,
-        has_more: result?.has_more === true,
-      };
-
-      if (!idsOnly) return { ...page, jobs: Array.isArray(result?.jobs) ? result.jobs : [] };
+      const page = await requestDocumentSearch(documentRequest, filter, { limit, cursor, ids_only: idsOnly });
 
       return {
         ...page,
-        job_ids: Array.isArray(result?.job_ids) ? result.job_ids.filter(isString) : [],
-        statuses: isJsonObject(result?.statuses) ? result.statuses : {},
+        total: nonNegativeCount(page.total),
+        next_cursor: page.next_cursor || null,
       };
     },
     /** Fetches a retained original into memory; errors carry `source_*` codes for availability messages. */

@@ -1,6 +1,6 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
-import { isJsonObject, isString } from "../../../../shared/json.ts";
 import { pluralize } from "../../lib/text";
+import { nonNegativeCount, requestDocumentSearch } from "../documents/documentRequestAdapter.js";
 import { NO_MODEL_MESSAGE } from "./paletteState.js";
 
 // The palette's fixed vocabulary (actions and pages) and its requests. Starting an action never
@@ -190,12 +190,6 @@ function jsonRequest(body, signal) {
   return options;
 }
 
-function count(value) {
-  const number = Number(value);
-
-  return Number.isSafeInteger(number) && number >= 0 ? number : 0;
-}
-
 /** Documents whose name or ID matches, for the Documents group. */
 export async function fetchDocumentMatches(request, query, signal) {
   const result = await request(`/jobs?search=${encodeURIComponent(query)}`, { method: "GET", signal });
@@ -205,34 +199,27 @@ export async function fetchDocumentMatches(request, query, signal) {
 
 /** One page of `POST /v1/jobs/search`. */
 export async function searchDocuments(request, { filter, cursor = null, limit = RESULT_PAGE_SIZE, signal }) {
-  const body = { filter, limit };
-
-  if (cursor) body.cursor = cursor;
-
-  const result = await request("/jobs/search", jsonRequest(body, signal));
-  const jobs = Array.isArray(result?.jobs) ? result.jobs : [];
+  const page = await requestDocumentSearch(request, filter, { limit, cursor }, signal);
 
   return {
-    jobs,
-    total: Number.isSafeInteger(result?.total) ? result.total : jobs.length,
-    totalCapped: result?.total_capped === true,
-    nextCursor: isString(result?.next_cursor) ? result.next_cursor : null,
-    hasMore: result?.has_more === true,
+    jobs: page.jobs,
+    total: Number.isSafeInteger(page.total) ? page.total : page.jobs.length,
+    totalCapped: page.total_capped,
+    nextCursor: page.next_cursor,
+    hasMore: page.has_more,
   };
 }
 
 /** The IDs and statuses of every match, up to the bulk limit, for Export, Try again and Delete. */
 export async function searchTargets(request, filter, { limit = SEARCH_LIMITS.idsPageSize, signal } = {}) {
-  const result = await request("/jobs/search", jsonRequest({ filter, ids_only: true, limit }, signal));
-  const jobIds = Array.isArray(result?.job_ids) ? result.job_ids.filter(isString) : [];
-  const statuses = isJsonObject(result?.statuses) ? result.statuses : {};
+  const page = await requestDocumentSearch(request, filter, { ids_only: true, limit }, signal);
 
   return {
-    jobIds,
-    total: count(result?.total) || jobIds.length,
-    totalCapped: result?.total_capped === true,
-    statuses,
-    hasMore: result?.has_more === true,
+    jobIds: page.job_ids,
+    total: nonNegativeCount(page.total) || page.job_ids.length,
+    totalCapped: page.total_capped,
+    statuses: page.statuses,
+    hasMore: page.has_more,
   };
 }
 

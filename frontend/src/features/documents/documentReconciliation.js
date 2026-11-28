@@ -1,3 +1,4 @@
+import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { createCompletedDocumentCache } from "../../lib/completedDocumentCache";
 import { describeError } from "../../lib/describeError";
 
@@ -7,8 +8,6 @@ const TERMINAL_STATUSES = new Set(["completed", "failed"]);
 
 // Search pages match the palette's result pages; ID pages are the search route's largest.
 const SEARCH_PAGE_SIZE = 50;
-
-const SEARCH_IDS_PAGE_SIZE = 500;
 
 const normalizeId = (value) => String(value || "").trim();
 
@@ -588,7 +587,7 @@ export function createDocumentReconciliation({
         data = await ctx.requests.searchDocuments({
           filter: search.filter,
           cursor,
-          limit: SEARCH_IDS_PAGE_SIZE,
+          limit: SEARCH_LIMITS.idsPageSize,
           idsOnly: true,
         });
       } catch (error) {
