@@ -354,6 +354,49 @@ it("preserves the current Evaluation on a storage refusal and reports structured
   expect(result.current.state.documents).toHaveLength(1);
 });
 
+it.each([
+  {
+    source: "response body",
+    reason: "retention_disabled",
+    respond: () => Response.json({ error: { code: "save_unavailable", reason: "retention_disabled" } }, { status: 403 }),
+  },
+  {
+    source: "header on an empty response",
+    reason: null,
+    respond: () => new Response(null, { status: 403, headers: { "x-error-code": "save_unavailable" } }),
+  },
+  {
+    source: "header on an unreadable response",
+    reason: null,
+    respond: () => new Response("<html>Proxy error</html>", {
+      status: 403,
+      headers: { "x-error-code": "save_unavailable" },
+    }),
+  },
+])("keeps the save draft and shows the outage with a code from the $source", async ({ respond, reason }) => {
+  const onForbidden = vi.fn();
+  overrides["POST /evaluations/documents"] = respond;
+  const { result } = await initialized({ extra: { onForbidden } });
+  const { key, file } = result.current.state.documents[0];
+  const answer = { verified: true, value: "12" };
+  act(() => result.current.setReference(key, "total:number", answer, template.fields[0]));
+
+  await act(async () => {
+    expect(await result.current.saveDocument(key, "Invoice")).toBe(false);
+  });
+
+  expect(onForbidden).not.toHaveBeenCalled();
+  expect(result.current.state.library).toEqual({ save_available: false, reason });
+  expect(result.current.state.documents[0]).toMatchObject({
+    key,
+    file,
+    kind: "upload",
+    reference: { references: { "total:number": answer } },
+    save: "failed",
+    saveError: "Saving to the library isn’t available right now.",
+  });
+});
+
 it("starts the chosen candidates in the chosen mode and removes idle candidates", async () => {
   const hook = renderHook((value) => useEvaluations(value), { initialProps: props });
   await waitFor(() => expect(hook.result.current.state.setup).toEqual(setup));
@@ -693,6 +736,14 @@ it("sends saved entries by identity and handles deletion and missing originals p
   expect(streams[0].options.headers["content-type"]).toBe("application/json");
   expect(JSON.parse(streams[0].options.body).document).toEqual({ kind: "saved", id: "evd_a" });
   await waitFor(() => expect(result.current.state.documents[1].availability).toBe("missing"));
+  overrides["HEAD /evaluations/documents/evd_b/source"] = () =>
+    new Response(null, { status: 503, headers: { "x-error-code": "source_unavailable" } });
+  await act(async () => {
+    await expect(result.current.retrySource(result.current.state.documents[1].key)).rejects.toMatchObject({
+      code: "source_unavailable",
+    });
+  });
+  expect(result.current.state.documents[1].availability).toBe("unavailable");
   expect(pairOf(result, 1, 0).status).toBe("failure");
   await act(async () => {
     success(streams[0], 0);

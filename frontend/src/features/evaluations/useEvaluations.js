@@ -79,6 +79,16 @@ const SAVE_FAILURES = {
   document_deleted: "This document was saved earlier and then deleted from the library. Save it again as a new entry.",
 };
 
+async function readEvaluationError(response) {
+  const body = await response.json().catch(() => null);
+  const error = new Error(body?.error?.message || "Request failed. Try again.");
+  error.code = body?.error?.code || response.headers.get("x-error-code") || undefined;
+  error.status = response.status;
+  error.body = body;
+
+  return error;
+}
+
 export function useEvaluations({
   workspaceId,
   sessionId,
@@ -185,21 +195,17 @@ export function useEvaluations({
       });
 
       if (!response.ok) {
-        const body = await response.json().catch(() => null);
+        const error = await readEvaluationError(response);
 
         if (
-          (response.status === 401 || (response.status === 403 && body?.error?.code !== "save_unavailable")) &&
+          (error.status === 401 || (error.status === 403 && error.code !== "save_unavailable")) &&
           ownerGeneration === generation.current
         ) {
           clear();
           onForbidden?.();
         }
 
-        const failure = new Error(body?.error?.message || "Request failed. Try again.");
-        failure.code = body?.error?.code || response.headers.get("x-error-code") || undefined;
-        failure.status = response.status;
-        failure.body = body;
-        throw failure;
+        throw error;
       }
 
       return response;
@@ -1369,7 +1375,7 @@ export function useEvaluations({
           saveError:
             SAVE_FAILURES[error.code] ||
             (error.code === "save_unavailable"
-              ? describeError(error, "Saving to the library isn’t available right now.")
+              ? "Saving to the library isn’t available right now."
               : "Couldn’t save. Nothing was added to the library; your document and answers are still in this tab. Try again."),
         });
 
