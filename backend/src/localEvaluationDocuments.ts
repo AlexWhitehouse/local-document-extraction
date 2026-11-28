@@ -10,8 +10,8 @@ import {
 } from "../../shared/json";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { readdir, rm } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { rm } from "node:fs/promises";
+import { relative, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -23,12 +23,12 @@ import { attachmentDisposition, countLocalSourceFilePages, releaseWhenDone } fro
 import type { LocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import type { EvaluationDocumentSourceAccess } from "./localEvaluations";
+import { createEvaluationStaging, evaluationStagingDirectory } from "./localEvaluationStaging";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
 import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
-import { ensurePrivateStateDirectory } from "./localStatePaths";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
   createLocalWorkspaceProductDataAccess,
@@ -108,11 +108,9 @@ export function createLocalEvaluationDocuments({
   now?: () => number;
 }) {
   const access = createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations });
-  const uploadDirectory = join(stateDirectory, "temporary", "evaluation-documents");
-  const evaluationDirectory = resolve(stateDirectory, "temporary", "evaluations");
-  const ownedUploads = new Set<string>();
+  const staging = createEvaluationStaging(stateDirectory, "evaluation-document");
+  const evaluationDirectory = evaluationStagingDirectory(stateDirectory, "evaluation");
   const storageFor = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
-  let uploading = 0;
   let activeSweep: Promise<void> | null = null;
   let orphanCursor: string | null = null;
 
@@ -123,11 +121,7 @@ export function createLocalEvaluationDocuments({
     lastCompletedAt: null,
   };
 
-  const ready = (async () => {
-    await ensurePrivateStateDirectory(stateDirectory, { recursive: true });
-    await ensurePrivateStateDirectory(join(stateDirectory, "temporary"), { recursive: true });
-    await ensurePrivateStateDirectory(uploadDirectory);
-  })();
+  const ready = staging.initialize();
 
   const broadcast = (workspaceId: string, documentId: string, revision: number | null) => {
     try {
@@ -226,21 +220,16 @@ export function createLocalEvaluationDocuments({
       let temporaryPath: string | null = null;
 
       try {
-        uploading += 1;
-        let upload;
-
-        try {
-          upload = await parseLocalMultipartSubmission({
+        const upload = await staging.stageUpload(() =>
+          parseLocalMultipartSubmission({
             request: new Request(request, { signal }),
             stateDirectory,
             purpose: "evaluation-document",
             maxSourceFileBytes: workspace.max_source_file_bytes ?? maxSourceFileBytes,
-          });
-          temporaryPath = upload.source.temporaryPath;
-          ownedUploads.add(temporaryPath);
-        } finally {
-          uploading -= 1;
-        }
+          }),
+        );
+
+        temporaryPath = upload.source.temporaryPath;
 
         const metadata = parseSaveMetadata(upload.metadata!);
         const bytes = await Bun.file(temporaryPath).arrayBuffer();
@@ -316,7 +305,7 @@ export function createLocalEvaluationDocuments({
             throw new SourceUnavailableError("The original could not be saved");
           }
 
-          ownedUploads.delete(temporaryPath);
+          staging.release(temporaryPath);
           temporaryPath = null;
         }
 
@@ -391,7 +380,7 @@ export function createLocalEvaluationDocuments({
       } finally {
         if (temporaryPath) {
           await rm(temporaryPath, { force: true }).catch(() => {});
-          ownedUploads.delete(temporaryPath);
+          staging.release(temporaryPath);
         }
       }
       // Every exit releases the held bucket, including replays, rejections and failed uploads.
@@ -532,22 +521,6 @@ export function createLocalEvaluationDocuments({
         : notFound();
     });
 
-  const removeAbandonedUploads = async () => {
-    await ready;
-
-    // A parse in progress has not reported its file yet, so no upload is abandoned while one runs.
-    if (uploading) return;
-
-    for (const entry of await readdir(uploadDirectory, { withFileTypes: true }).catch(() => [])) {
-      // A save that started during the listing has not registered its file yet.
-      if (uploading) return;
-      const path = join(uploadDirectory, entry.name);
-
-      if (entry.isFile() && /^[a-f0-9-]{36}\.upload$/.test(entry.name) && !ownedUploads.has(path))
-        await rm(path, { force: true }).catch(() => {});
-    }
-  };
-
   const retryDeletions = async () => {
     for (const workspaceId of await discoverWorkspaceProductDatabaseIds(stateDirectory)) {
       if (!workspaceControl.workspaceExists({ workspaceId })) continue;
@@ -648,7 +621,8 @@ export function createLocalEvaluationDocuments({
     /** Background recovery: abandoned uploads, unfinished deletion cleanup and uncommitted local originals. */
     sweep: () => {
       activeSweep ??= (async () => {
-        await removeAbandonedUploads();
+        await ready;
+        await staging.sweep({ tolerateUnreadableDirectory: true });
         await retryDeletions();
         await reclaimOrphans();
         snapshot.lastCompletedAt = new Date(now()).toISOString();
