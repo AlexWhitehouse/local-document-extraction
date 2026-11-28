@@ -16,6 +16,8 @@ export type Installation = {
 
 type Running = { pid: number; server: string; origin: string };
 
+export const UPGRADE_INCOMPLETE_FILE = "upgrade-incomplete.json";
+
 export function parseInstallation(contents: string): Installation {
   const value = JSON.parse(contents);
 
@@ -195,7 +197,7 @@ export async function runningInstallation(root: string): Promise<Running | null>
   return running;
 }
 
-export function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
+function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
   return {
     ...process.env,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
@@ -217,7 +219,12 @@ export function runApplicationCommand(installation: Installation, script: string
   if (result.status !== 0) throw new Error(`Application check failed: ${script}`);
 }
 
-export async function assertReady(origin: string) {
+export function checkInstallationPrerequisites(installation: Installation) {
+  runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
+  runApplicationCommand(installation, "scripts/nativeSmoke.ts");
+}
+
+async function assertReady(origin: string) {
   const health = await fetch(`${origin}/v1/health`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
   const details = await health.json();
 
@@ -380,7 +387,7 @@ async function manage() {
 
   if (
     (command === "start" || command === "doctor") &&
-    (await Bun.file(join(root, "upgrade-incomplete.json")).exists())
+    (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
   ) {
     throw new Error(
       "An installation failed after migration began. Retry installation or restore the documented backup before starting an older release.",
@@ -468,8 +475,7 @@ async function manage() {
       }
 
       case "doctor": {
-        runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
-        runApplicationCommand(installation, "scripts/nativeSmoke.ts");
+        checkInstallationPrerequisites(installation);
         const running = await runningInstallation(root);
 
         if (running) await assertReady(running.origin);
