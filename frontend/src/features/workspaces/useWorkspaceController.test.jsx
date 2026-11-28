@@ -1,4 +1,5 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useWorkspaceController } from "./useWorkspaceController";
 
@@ -18,11 +19,13 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function setup(contextRequest) {
+function setup(contextRequest, issueRequest, availableWorkspaces = workspaces) {
   const coreRequest = vi.fn(async (path) => {
     if (path.endsWith("/context")) return contextRequest.promise;
 
-    if (path === "/workspaces") return { workspaces };
+    if (path.endsWith("/api-key")) return issueRequest.promise;
+
+    if (path === "/workspaces") return { workspaces: availableWorkspaces };
 
     return { invitations: [], users: [] };
   });
@@ -42,6 +45,39 @@ function setup(contextRequest) {
 
 describe("workspace refresh scope", () => {
   beforeEach(() => window.localStorage.clear());
+
+  it("preserves a name draft edited while Workspace metadata is loading", async () => {
+    const pending = deferred();
+    const { result } = setup(pending);
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    let refresh;
+    act(() => {
+      refresh = result.current.actions.refreshSelectedWorkspaceContext();
+    });
+    act(() => result.current.acceptedPage.onWorkspaceNameChange("Unsaved name"));
+    await act(async () => {
+      pending.resolve({ workspace: { ...workspaces[0], name: "Server name" } });
+      await refresh;
+    });
+
+    expect(result.current.toolbar.workspaceName).toBe("Server name");
+    expect(result.current.acceptedPage.workspaceName).toBe("Unsaved name");
+    expect(result.current.acceptedPage.isWorkspaceNameDirty).toBe(true);
+    expect(JSON.parse(window.localStorage.getItem("documentextraction.workspace.v1")).workspaceName).toBe("Server name");
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    expect(result.current.acceptedPage.workspaceName).toBe("Workspace B");
+    expect(result.current.acceptedPage.isWorkspaceNameDirty).toBe(false);
+  });
+
+  it("updates an unedited name when the Workspace metadata changes", async () => {
+    const { result } = setup({ promise: Promise.resolve({ workspace: { ...workspaces[0], name: "Server name" } }) });
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+
+    await act(() => result.current.actions.refreshSelectedWorkspaceContext());
+
+    expect(result.current.acceptedPage.workspaceName).toBe("Server name");
+    expect(result.current.acceptedPage.isWorkspaceNameDirty).toBe(false);
+  });
 
   it.each(["success", "forbidden"])("ignores a delayed %s after switching away and back", async (outcome) => {
     const pending = deferred();
@@ -96,6 +132,114 @@ describe("workspace refresh scope", () => {
       await refresh;
     });
     expect(result.current.context.workspaceName).toBe("Workspace A");
+  });
+
+  it("discards a delayed refresh when the Workspace controller unmounts after route canonicalization", async () => {
+    const pending = deferred();
+    const { result, rerender, props, unmount } = setup(pending);
+    await waitFor(() => expect(result.current.context.hasApiAccess).toBe(true));
+    rerender({ ...props, requestedWorkspaceId: "workspace_a" });
+
+    const refresh = result.current.actions.refreshSelectedWorkspaceContext();
+    unmount();
+    pending.resolve({ workspace: workspaces[0] });
+
+    expect(await refresh).toBeNull();
+  });
+});
+
+describe("one-time Workspace API keys", () => {
+  const issuedKey = { workspace_id: "workspace_a", api_key: "one-time-key" };
+
+  beforeEach(() => window.localStorage.clear());
+
+  it("keeps an issued key across a same-Workspace metadata refresh", async () => {
+    const { result } = setup(
+      { promise: Promise.resolve({ workspace: { ...workspaces[0], name: "Server name", has_api_key: true } }) },
+      { promise: Promise.resolve(issuedKey) },
+    );
+
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    await act(() => result.current.acceptedPage.onRefreshApiKey());
+    expect(result.current.acceptedPage.apiKey).toBe(issuedKey.api_key);
+
+    await act(() => result.current.actions.refreshSelectedWorkspaceContext());
+
+    expect(result.current.toolbar.workspaceName).toBe("Server name");
+    expect(result.current.acceptedPage.apiKey).toBe(issuedKey.api_key);
+    act(() => result.current.actions.dismissApiKey());
+    expect(result.current.acceptedPage.apiKey).toBe("");
+  });
+
+  it.each(["Workspace", "session"])("clears an already issued key when the %s changes", async (scope) => {
+    const { result, props, rerender } = setup(null, { promise: Promise.resolve(issuedKey) });
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    await act(() => result.current.acceptedPage.onRefreshApiKey());
+    expect(result.current.acceptedPage.apiKey).toBe(issuedKey.api_key);
+
+    if (scope === "session") rerender({ ...props, sessionId: "session_2" });
+    else act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+
+    expect(result.current.acceptedPage.apiKey).toBe("");
+    await waitFor(() => expect(result.current.context.hasApiAccess).toBe(true));
+    expect(result.current.acceptedPage.apiKey).toBe("");
+  });
+
+  it.each(["success", "failure"])("ignores a delayed issuance %s after switching Workspace", async (outcome) => {
+    const pending = deferred();
+    const { result, props } = setup(null, pending);
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    let issuance;
+    act(() => {
+      issuance = result.current.acceptedPage.onRefreshApiKey();
+    });
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    await act(async () => {
+      if (outcome === "success") pending.resolve(issuedKey);
+      else pending.reject(new Error("Key issuance failed"));
+      await issuance;
+    });
+
+    expect(result.current.context.workspaceId).toBe("workspace_b");
+    expect(result.current.acceptedPage.apiKey).toBe("");
+    expect(props.showActionToast).not.toHaveBeenCalled();
+  });
+
+  it("ignores delayed issuance from a previous session in the same Workspace", async () => {
+    const pending = deferred();
+    const { result, rerender, props } = setup(null, pending);
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    let issuance;
+    act(() => {
+      issuance = result.current.acceptedPage.onRefreshApiKey();
+    });
+    rerender({ ...props, sessionId: "session_2" });
+    await waitFor(() => expect(result.current.context.hasApiAccess).toBe(true));
+    await act(async () => {
+      pending.resolve(issuedKey);
+      await issuance;
+    });
+
+    expect(result.current.acceptedPage.apiKey).toBe("");
+    expect(result.current.acceptedPage.workspaceApiKeyActionLabel).toBe("Generate API key");
+    expect(props.showActionToast).not.toHaveBeenCalled();
+  });
+
+  it("does not rotate a different Workspace when an old confirmation is accepted", async () => {
+    const { result, coreRequest } = setup(null, { promise: Promise.resolve(issuedKey) }, [
+      { ...workspaces[0], has_api_key: true },
+      workspaces[1],
+    ]);
+
+    await waitFor(() => expect(result.current.acceptedPage.workspaceApiKeyActionLabel).toBe("Rotate API key"));
+    act(() => {
+      void result.current.acceptedPage.onRefreshApiKey();
+    });
+    const confirm = await screen.findByRole("button", { name: "Rotate key" });
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    await userEvent.click(confirm);
+
+    expect(coreRequest.mock.calls.some(([path]) => path.endsWith("/api-key"))).toBe(false);
   });
 });
 

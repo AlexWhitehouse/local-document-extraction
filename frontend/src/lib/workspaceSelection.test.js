@@ -233,12 +233,11 @@ describe("accepted Workspace resolution", () => {
     { id: "workspace_stored", name: "Backend Workspace" },
   ];
 
-  it("clears pending invitation selection and API key material for an accepted Workspace", () => {
+  it("clears pending invitation selection for an accepted Workspace", () => {
     expect(selectAcceptedWorkspaceContext({ id: "workspace_alpha", name: "Alpha Workspace" })).toEqual({
       workspaceId: "workspace_alpha",
       workspaceName: "Alpha Workspace",
       selectedWorkspaceInvitationId: "",
-      apiKey: "",
     });
   });
 

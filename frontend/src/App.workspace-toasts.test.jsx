@@ -327,6 +327,22 @@ describe("Workspace action toast feedback", () => {
     expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
   });
 
+  it("keeps a generated key when navigating within the same Workspace", async () => {
+    const user = userEvent.setup();
+    const generatedKey = "generated-key";
+    routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
+
+    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+
+    await user.click(await screen.findByRole("button", { name: "Generate API key" }));
+    expect(await screen.findByDisplayValue(generatedKey)).toBeTruthy();
+    await user.click(navLink(/Documents/));
+    expect(screen.queryByDisplayValue(generatedKey)).toBeNull();
+    await user.click(navLink(/Workspaces/));
+
+    expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
+  });
+
   it("keeps the key visible with a failed-copy toast when clipboard access is unavailable", async () => {
     const user = userEvent.setup();
     const generatedKey = "unavailable-clipboard-key";
@@ -416,12 +432,13 @@ describe("Workspace action toast feedback", () => {
 
     await user.click(navLink(/Workspaces/));
     await user.clear(screen.getByLabelText("Workspace name"));
-    await user.type(screen.getByLabelText("Workspace name"), "Clinical Workspace");
+    await user.type(screen.getByLabelText("Workspace name"), " Clinical Workspace ");
     await user.click(screen.getByRole("button", { name: "Save name" }));
 
     await waitFor(() => {
       expect(toastMock.success).toHaveBeenCalledWith("Workspace renamed: Clinical Workspace", expect.anything());
     });
+    expect(screen.getByLabelText("Workspace name").value).toBe("Clinical Workspace");
     expect(screen.getByRole("link", { name: "Documents1" })).toBeTruthy();
 
     await user.click(navLink(/Documents/));

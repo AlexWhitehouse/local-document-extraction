@@ -131,6 +131,26 @@ async function history(direction) {
 }
 
 describe("stable app navigation", () => {
+  it.each([null, { workspaceId: "private", workspaceName: "Previous Workspace" }])(
+    "preserves the remembered Workspace on direct Connected apps navigation (%j)",
+    async (preference) => {
+      const storageKey = "documentextraction.workspace.v1";
+      const stored = preference && JSON.stringify(preference);
+
+      if (stored) localStorage.setItem(storageKey, stored);
+      else localStorage.removeItem(storageKey);
+
+      open("/connected-apps");
+      await screen.findByRole("heading", { name: "Connected apps" });
+      await waitFor(() => expect(nav(/Workspaces/).getAttribute("href")).toBe("/workspaces/a"));
+
+      expect(localStorage.getItem(storageKey)).toBe(stored);
+      await userEvent.click(nav(/Workspaces/));
+      await userEvent.click(await screen.findByRole("link", { name: /Workspace b/ }));
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(storageKey)).workspaceId).toBe("b"));
+    },
+  );
+
   it("restores a cross-Workspace document link beyond the first page, including refresh", async () => {
     const view = open("/workspaces/b/documents/older");
     expect(await screen.findByText("Value older")).toBeTruthy();

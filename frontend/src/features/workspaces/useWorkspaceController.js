@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { createWorkspaceRequestLayer } from "../../lib/appRuntime";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
@@ -9,6 +9,7 @@ import {
   canShowWorkspaceUserAction,
   getWorkspaceContextDisplay,
   getWorkspaceMemberPermissions,
+  getWorkspaceName,
   getWorkspacePrimaryAction,
   getWorkspaceUserActions,
   resolveAcceptedWorkspace,
@@ -46,12 +47,13 @@ export function useWorkspaceController({
   requestedInvitationId = "",
   requestedInvitationEmail = "",
   sessionUserEmail = "",
+  persistWorkspacePreference = true,
   onWorkspaceNavigation,
 }) {
   const [storedWorkspacePreference] = useState(loadStoredWorkspacePreference);
-  const [workspaceName, setWorkspaceName] = useState("");
+  const [{ saved: workspaceName, draft: workspaceNameDraft }, setWorkspaceNames] = useState({ saved: "", draft: "" });
   const [workspaceId, setWorkspaceId] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  const [issuedApiKey, setApiKey] = useState("");
   const [isSavingWorkspace, setIsSavingWorkspace] = useState(false);
   const [isDeletingWorkspace, setIsDeletingWorkspace] = useState(false);
   const [userWorkspaces, setUserWorkspaces] = useState([]);
@@ -94,7 +96,6 @@ export function useWorkspaceController({
   const requestRef = useRef(null);
   const workspaceRequestsRef = useRef(null);
   const workspaceIdRef = useRef(workspaceId);
-  const workspaceNameRef = useRef(workspaceName);
   const resolutionRef = useRef(null);
   resolutionRef.current = {
     status: workspaceResolutionStatus,
@@ -125,6 +126,7 @@ export function useWorkspaceController({
     Boolean(normalizedWorkspaceId);
 
   const hasApiAccess = hasSession && hasWorkspaceContext;
+  const apiKey = hasSession && resolvedSessionId === sessionId ? issuedApiKey : "";
 
   const isWorkspaceContextLoading =
     hasSession &&
@@ -151,7 +153,6 @@ export function useWorkspaceController({
   requestRef.current = request;
   workspaceRequestsRef.current = workspaceRequests;
   workspaceIdRef.current = workspaceId;
-  workspaceNameRef.current = workspaceName;
 
   const {
     availableWorkspaces,
@@ -186,10 +187,18 @@ export function useWorkspaceController({
   const canListWorkspaceUsers = memberPermissions.canListUsers;
   const canManageWorkspaceInvitations = memberPermissions.canManage;
 
-  const isWorkspaceNameDirty = Boolean(normalizedWorkspaceId) && workspaceName.trim() !== selectedWorkspaceName.trim();
+  const isWorkspaceNameDirty = Boolean(normalizedWorkspaceId) && workspaceNameDraft.trim() !== workspaceName.trim();
+  const dismissApiKey = useCallback(() => setApiKey(""), []);
+
+  function isCurrentWorkspaceScope(targetWorkspaceId, generation) {
+    return (
+      generation === contextGenerationRef.current && hasSessionRef.current && targetWorkspaceId === workspaceIdRef.current
+    );
+  }
 
   function clearWorkspaceScopedData({ isSwitchingAcceptedWorkspace = false, sessionEnded = false } = {}) {
     contextGenerationRef.current += 1;
+    dismissApiKey();
     onClearWorkspaceScopedData?.({ sessionEnded });
     workspaceUsersRequestRef.current += 1;
     setWorkspaceUsers([]);
@@ -210,8 +219,9 @@ export function useWorkspaceController({
 
     const has = (key) => Object.hasOwn(update, key);
     const nextWorkspaceId = has("workspaceId") ? String(update.workspaceId || "") : workspaceIdRef.current;
+    const isWorkspaceChanging = nextWorkspaceId !== workspaceIdRef.current;
 
-    if (nextWorkspaceId !== workspaceIdRef.current) {
+    if (isWorkspaceChanging) {
       const nextInvitationId = has("selectedWorkspaceInvitationId")
         ? String(update.selectedWorkspaceInvitationId || "")
         : selectedWorkspaceInvitationId;
@@ -226,17 +236,23 @@ export function useWorkspaceController({
       setWorkspaceId(update.workspaceId);
     }
 
-    if (has("workspaceName")) setWorkspaceName(update.workspaceName);
+    if (has("workspaceName")) {
+      setWorkspaceNames(({ saved, draft }) => ({
+        saved: update.workspaceName,
+        draft: isWorkspaceChanging || draft === saved ? update.workspaceName : draft,
+      }));
+    }
 
     if (has("selectedWorkspaceInvitationId")) setSelectedWorkspaceInvitationId(update.selectedWorkspaceInvitationId);
-
-    if (has("apiKey")) setApiKey(update.apiKey);
   }
 
   applyWorkspaceContextUpdateRef.current = applyWorkspaceContextUpdate;
 
   useEffect(() => {
-    if (hasSession && (workspaceResolutionStatus !== "resolved" || unavailableRoute)) {
+    if (
+      !persistWorkspacePreference ||
+      (hasSession && (workspaceResolutionStatus !== "resolved" || resolvedSessionId !== sessionId || unavailableRoute))
+    ) {
       return;
     }
 
@@ -252,9 +268,17 @@ export function useWorkspaceController({
       WORKSPACE_STORAGE_KEY,
       JSON.stringify({ workspaceId: storedWorkspaceId, workspaceName }),
     );
-  }, [hasSession, workspaceResolutionStatus, workspaceName, workspaceId, unavailableRoute]);
+  }, [
+    hasSession,
+    persistWorkspacePreference,
+    resolvedSessionId,
+    sessionId,
+    workspaceResolutionStatus,
+    workspaceName,
+    workspaceId,
+    unavailableRoute,
+  ]);
 
-  // The key stays visible until the user leaves the Workspace; the copy is their explicit action.
   const copyVisibleWorkspaceApiKey = () => (apiKey ? copyWithFeedback(toast, apiKey, "API key") : false);
 
   const [isCreatingWorkspace, runCreateWorkspace] = useAsyncAction(createWorkspace);
@@ -279,8 +303,7 @@ export function useWorkspaceController({
       }
 
       setWorkspaceId(createdWorkspaceId);
-      setWorkspaceName(createdWorkspaceName);
-      setApiKey("");
+      setWorkspaceNames({ saved: createdWorkspaceName, draft: createdWorkspaceName });
       showActionToast("workspace.create", "success", { targetName: createdWorkspaceName });
       await listWorkspaces({
         storedWorkspacePreference: { workspaceId: createdWorkspaceId, workspaceName: createdWorkspaceName },
@@ -298,7 +321,9 @@ export function useWorkspaceController({
       return;
     }
 
+    const generation = contextGenerationRef.current;
     const wasRotation = selectedWorkspaceHasApiKey;
+    const issueKey = () => runIssueApiKey(normalizedWorkspaceId, generation);
 
     if (wasRotation) {
       // Rotation is confirmed first; a failed request stays inline in the dialog.
@@ -307,7 +332,7 @@ export function useWorkspaceController({
         body: "Apps using the current key will stop working. This can't be undone.",
         confirmLabel: "Rotate key",
         pendingLabel: "Rotating…",
-        action: runIssueApiKey,
+        action: issueKey,
       });
 
       if (!confirmed) {
@@ -315,33 +340,48 @@ export function useWorkspaceController({
       }
     } else {
       try {
-        await runIssueApiKey();
+        if (!(await issueKey())) return;
       } catch (error) {
-        showActionToast("workspace.apiKey.generate", "failure", { error });
+        if (isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+          showActionToast("workspace.apiKey.generate", "failure", { error });
+        }
 
         return;
       }
     }
 
-    showActionToast(wasRotation ? "workspace.apiKey.rotate" : "workspace.apiKey.generate", "success");
+    if (isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+      showActionToast(wasRotation ? "workspace.apiKey.rotate" : "workspace.apiKey.generate", "success");
+    }
   }
 
-  async function issueWorkspaceApiKey() {
-    const data = await request(
-      `/workspaces/${encodeURIComponent(normalizedWorkspaceId)}/api-key`,
-      { method: "POST" },
-      true,
-      false,
-    );
+  async function issueWorkspaceApiKey(targetWorkspaceId, generation) {
+    if (!isCurrentWorkspaceScope(targetWorkspaceId, generation)) return false;
 
-    const rotatedWorkspaceId = data.workspace_id || normalizedWorkspaceId;
-    setWorkspaceId(rotatedWorkspaceId);
+    let data;
+
+    try {
+      data = await requestRef.current(
+        `/workspaces/${encodeURIComponent(targetWorkspaceId)}/api-key`,
+        { method: "POST" },
+        true,
+        false,
+      );
+    } catch (error) {
+      if (isCurrentWorkspaceScope(targetWorkspaceId, generation)) throw error;
+
+      return false;
+    }
+
+    if (!isCurrentWorkspaceScope(targetWorkspaceId, generation)) return false;
     setApiKey(data.api_key || "");
     setUserWorkspaces((prev) =>
       prev.map((workspace) =>
-        String(workspace.id || "") === String(rotatedWorkspaceId) ? { ...workspace, has_api_key: true } : workspace,
+        String(workspace.id || "") === targetWorkspaceId ? { ...workspace, has_api_key: true } : workspace,
       ),
     );
+
+    return true;
   }
 
   // Resolves to the accepted Workspace that became selected, or null.
@@ -378,9 +418,7 @@ export function useWorkspaceController({
             (routeRef.current.requestedWorkspaceId && !options.ignoreRoute
               ? { workspaceId: routeRef.current.requestedWorkspaceId }
               : null) ||
-            (workspaceIdRef.current.trim()
-              ? { workspaceId: workspaceIdRef.current, workspaceName: workspaceNameRef.current }
-              : storedWorkspacePreference),
+            (workspaceIdRef.current.trim() ? { workspaceId: workspaceIdRef.current } : storedWorkspacePreference),
           userWorkspaces: workspaces,
         });
 
@@ -417,7 +455,6 @@ export function useWorkspaceController({
           applyWorkspaceContextUpdateRef.current({
             workspaceId: "",
             workspaceName: "",
-            apiKey: "",
             selectedWorkspaceInvitationId: "",
           });
           setWorkspaceResolutionStatus("resolved");
@@ -464,10 +501,8 @@ export function useWorkspaceController({
     const requestId = ++contextRefreshRequestRef.current;
 
     const isCurrent = () =>
-      generation === contextGenerationRef.current &&
       requestId === contextRefreshRequestRef.current &&
-      hasSessionRef.current &&
-      targetWorkspaceId === workspaceIdRef.current;
+      isCurrentWorkspaceScope(targetWorkspaceId, generation);
 
     try {
       const data = await requestRef.current(
@@ -489,7 +524,7 @@ export function useWorkspaceController({
           ? prev.map((workspace) => (String(workspace.id || "") === targetWorkspaceId ? refreshedWorkspace : workspace))
           : [...prev, refreshedWorkspace],
       );
-      applyWorkspaceContextUpdateRef.current(selectAcceptedWorkspaceContext(refreshedWorkspace));
+      applyWorkspaceContextUpdateRef.current({ workspaceName: getWorkspaceName(refreshedWorkspace) });
       setWorkspaceResolutionStatus("resolved");
 
       return refreshedWorkspace;
@@ -832,7 +867,8 @@ export function useWorkspaceController({
       return;
     }
 
-    const nextName = workspaceName.trim();
+    const nextName = workspaceNameDraft.trim();
+    const generation = contextGenerationRef.current;
     setIsSavingWorkspace(true);
 
     try {
@@ -841,7 +877,14 @@ export function useWorkspaceController({
         headers: JSON_HEADERS,
         body: JSON.stringify({ name: nextName }),
       });
-      await listWorkspaces();
+      const refreshedWorkspace = await listWorkspaces();
+
+      if (refreshedWorkspace && isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+        setWorkspaceNames((current) =>
+          current.draft === workspaceNameDraft && current.saved === nextName ? { ...current, draft: nextName } : current,
+        );
+      }
+
       showActionToast("workspace.rename", "success", { targetName: nextName });
     } catch (error) {
       showActionToast("workspace.rename", "failure", { error });
@@ -874,8 +917,7 @@ export function useWorkspaceController({
     try {
       clearWorkspaceScopedData();
       setWorkspaceId("");
-      setWorkspaceName("");
-      setApiKey("");
+      setWorkspaceNames({ saved: "", draft: "" });
       await listWorkspaces({ ignoreRoute: true });
       showActionToast("workspace.delete", "success");
     } catch (error) {
@@ -975,9 +1017,8 @@ export function useWorkspaceController({
 
   function clearSessionWorkspaceData() {
     workspaceIdRef.current = "";
-    setApiKey("");
     setWorkspaceId("");
-    setWorkspaceName("");
+    setWorkspaceNames({ saved: "", draft: "" });
     clearWorkspaceScopedData({ sessionEnded: true });
     setUserWorkspaces([]);
     setUserWorkspaceInvitations([]);
@@ -990,8 +1031,15 @@ export function useWorkspaceController({
     window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
   }
 
-  const dismissApiKey = useCallback(() => setApiKey(""), []);
   const dismissCreatedInvitation = useCallback(() => setCreatedInvitation(null), []);
+
+  useEffect(() => {
+    dismissApiKey();
+  }, [dismissApiKey, hasSession, sessionId]);
+
+  useLayoutEffect(() => () => {
+    contextGenerationRef.current += 1;
+  }, []);
 
   useEffect(() => {
     if (!hasSession) {
@@ -1017,10 +1065,6 @@ export function useWorkspaceController({
 
     setWorkspaceResolutionStatus("loading");
     void listWorkspaces().catch(() => {});
-
-    return () => {
-      contextGenerationRef.current += 1;
-    };
   }, [hasSession, sessionId, listWorkspaces, requestedWorkspaceId, requestedInvitationId]);
 
   useEffect(() => {
@@ -1075,8 +1119,8 @@ export function useWorkspaceController({
       onWorkspacePrimaryAction: workspacePrimaryAction.type === "leave" ? leaveWorkspace : deleteWorkspace,
     },
     acceptedPage: {
-      workspaceName,
-      onWorkspaceNameChange: setWorkspaceName,
+      workspaceName: workspaceNameDraft,
+      onWorkspaceNameChange: (draft) => setWorkspaceNames((current) => ({ ...current, draft })),
       isSavingWorkspace,
       isWorkspaceNameDirty,
       onSaveWorkspaceChanges: saveWorkspaceChanges,

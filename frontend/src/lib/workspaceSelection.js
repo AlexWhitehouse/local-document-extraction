@@ -1,5 +1,9 @@
 const UNTITLED_WORKSPACE_NAME = "Untitled workspace";
 
+export function getWorkspaceName(workspace) {
+  return String(workspace.name || UNTITLED_WORKSPACE_NAME);
+}
+
 export function getWorkspaceContextDisplay({
   hasApiAccess,
   workspaceId,
@@ -10,7 +14,7 @@ export function getWorkspaceContextDisplay({
 }) {
   const acceptedEntries = userWorkspaces.map((workspace) => ({
     id: String(workspace.id || ""),
-    name: String(workspace.name || UNTITLED_WORKSPACE_NAME),
+    name: getWorkspaceName(workspace),
     connected: String(workspace.id || "") === workspaceId,
     type: "workspace",
     role: String(workspace.role || ""),
@@ -78,9 +82,8 @@ export function getWorkspaceContextDisplay({
 export function selectAcceptedWorkspaceContext(workspace) {
   return {
     workspaceId: String(workspace.id || ""),
-    workspaceName: String(workspace.name || UNTITLED_WORKSPACE_NAME),
+    workspaceName: getWorkspaceName(workspace),
     selectedWorkspaceInvitationId: "",
-    apiKey: "",
   };
 }
 

@@ -148,6 +148,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
   const [isTourActive, setIsTourActive] = useState(false);
   const [isStoppingImpersonation, setIsStoppingImpersonation] = useState(false);
   const activePage = route.page;
+  const isAccountPage = ACCOUNT_PAGES.has(activePage);
 
   const sessionUserId = String(session?.user?.id || "").trim();
   const hasSession = Boolean(session?.user?.id);
@@ -215,6 +216,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     requestedInvitationId: route.invitationId,
     requestedInvitationEmail: invitationLink?.email || "",
     sessionUserEmail,
+    persistWorkspacePreference: !isAccountPage,
     onWorkspaceNavigation: (id, options = {}) =>
       navigate(appPath({ workspaceId: id, invitationId: options.invitationId }), options),
     beforeWorkspaceSelection: () => evaluation.confirmDiscard(),
@@ -591,13 +593,12 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     navigateDocument,
   ]);
 
-  const { dismissApiKey, dismissCreatedInvitation } = workspaceController.actions;
+  const { dismissCreatedInvitation } = workspaceController.actions;
   useEffect(() => {
     if (activePage === "workspace") return;
 
-    dismissApiKey();
     dismissCreatedInvitation();
-  }, [activePage, dismissApiKey, dismissCreatedInvitation]);
+  }, [activePage, dismissCreatedInvitation]);
 
   async function handleImpersonationStarted() {
     workspaceController.actions.clearSessionWorkspaceData();
@@ -706,7 +707,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     );
   }
 
-  const isAccountPage = ACCOUNT_PAGES.has(activePage);
   const workspaceUnavailable = !isAccountPage && !route.root && workspaceContext.unavailableRoute;
 
   const workspaceResolutionFailed = !isAccountPage && !route.root && workspaceContext.hasWorkspaceResolutionError;
