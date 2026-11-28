@@ -1,3 +1,4 @@
+import { MIN_ACCOUNT_PASSWORD_LENGTH } from "../../shared/accountPasswordPolicy";
 import { isJsonObject, parseJson, isString } from "../../shared/json";
 import { betterAuth } from "better-auth";
 import { createAuthMiddleware, APIError } from "better-auth/api";
@@ -132,7 +133,7 @@ export async function createLocalAuth({
     emailAndPassword: {
       enabled: emailPasswordEnabled,
       disableSignUp: false,
-      minPasswordLength: 8,
+      minPasswordLength: MIN_ACCOUNT_PASSWORD_LENGTH,
       requireEmailVerification,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,

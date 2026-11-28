@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { handleJobRetry, handleJobSearch, handleSearchCatalog } from "./jobSearchHttp";
-import { evaluateAccountPasswordPolicy } from "./lib/accountPasswordPolicy";
+import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy";
 import { errorResponse, HttpError, httpErrorResponse, routeNotFound } from "./lib/http";
 import { nowIso } from "./lib/ids";
 import { boundLocalApiBody } from "./localApiBodyLimit";
@@ -685,7 +685,7 @@ async function passwordPolicyFailure(request: Request, url: URL): Promise<Respon
   const body = await readJsonObject(request.clone());
   const password = body[passwordField];
 
-  if (!isString(password) || evaluateAccountPasswordPolicy(password).valid) return null;
+  if (!isString(password) || unmetAccountPasswordRequirements(password).length === 0) return null;
 
   return errorResponse(400, "password_policy_not_met", "Password must meet all complexity requirements.");
 }

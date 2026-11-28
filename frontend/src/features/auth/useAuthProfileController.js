@@ -1,3 +1,4 @@
+import { unmetAccountPasswordRequirements } from "../../../../shared/accountPasswordPolicy.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isString } from "../../../../shared/json.ts";
 import { createNotifier, defaultToast } from "../../lib/notify";
@@ -25,16 +26,6 @@ const MUST_ACT_TOAST = { persistent: true, id: "auth-must-act" };
 
 // The auth screen's feedback is about getting a session, so it goes once one starts.
 const AUTH_SCREEN_TOAST_IDS = [AUTH_FORM_TOAST_ID, SIGN_IN_REDIRECT_TOAST_ID, MUST_ACT_TOAST.id];
-
-export const ACCOUNT_PASSWORD_REQUIREMENTS = [
-  { label: "At least 8 characters", test: (password) => password.length >= 8 },
-  { label: "One uppercase letter", test: (password) => /[A-Z]/.test(password) },
-  { label: "One number", test: (password) => /[0-9]/.test(password) },
-  {
-    label: "One special character",
-    test: (password) => /[^A-Za-z0-9]/.test(password),
-  },
-];
 
 export function useAuthProfileController({
   authOptions = DEFAULT_RUNTIME_CONFIGURATION.auth,
@@ -114,9 +105,7 @@ export function useAuthProfileController({
   const profileIsDirty = profileDraftName.trim() !== currentProfileName;
   const canSaveProfile = profileDraftName.trim().length > 0;
 
-  const unmetAccountPasswordRequirements = ACCOUNT_PASSWORD_REQUIREMENTS.filter(
-    (requirement) => !requirement.test(authPassword),
-  );
+  const unmetRequirements = unmetAccountPasswordRequirements(authPassword);
 
   const shouldShowAccountPasswordRequirements = authMode === "signup" && (authPasswordTouched || signUpSubmitAttempted);
 
@@ -245,7 +234,7 @@ export function useAuthProfileController({
     const errors = compactErrors({
       name: authName.trim() ? "" : "Enter your name.",
       email: getEmailError(authEmail),
-      password: getSignUpPasswordError(authPassword, unmetAccountPasswordRequirements),
+      password: getSignUpPasswordError(authPassword, unmetRequirements),
       confirmPassword: getConfirmPasswordError(authPassword, authConfirmPassword),
     });
 
@@ -470,7 +459,7 @@ export function useAuthProfileController({
       fieldErrors,
       focusRequest,
       shouldShowPasswordRequirements: shouldShowAccountPasswordRequirements,
-      unmetPasswordRequirements: unmetAccountPasswordRequirements,
+      unmetPasswordRequirements: unmetRequirements,
       invitation: invitationLink ? { email: invitationLink.email } : null,
       verificationEmail,
       onSubmit: submitAuthForm,

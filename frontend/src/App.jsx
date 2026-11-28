@@ -8,7 +8,8 @@ import { templateImprovementRequest } from "./features/documents/templateImprove
 import { useAppNavigation } from "./lib/useAppNavigation";
 import { createAppRuntimeCore, createWorkspaceRequestLayer } from "./lib/appRuntime";
 import { AuthScreen } from "./features/auth/AuthScreen.jsx";
-import { ACCOUNT_PASSWORD_REQUIREMENTS, useAuthProfileController } from "./features/auth/useAuthProfileController.js";
+import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy.ts";
+import { useAuthProfileController } from "./features/auth/useAuthProfileController.js";
 import { ApplicationAdminPage } from "./features/admin/ApplicationAdminPage.jsx";
 import { AdminContextFooter, AdminContextList } from "./features/admin/AdminContextList.jsx";
 import { useApplicationAdminController } from "./features/admin/useApplicationAdminController.js";
@@ -1239,9 +1240,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
   }
 
   if (resetState.token) {
-    const unmetPasswordRequirements = ACCOUNT_PASSWORD_REQUIREMENTS.flatMap((requirement) =>
-      requirement.test(newPassword) ? [] : [requirement.label],
-    );
+    const unmetPasswordRequirements = unmetAccountPasswordRequirements(newPassword);
 
     const shouldShowPasswordRequirements = passwordTouched || submitAttempted;
 
@@ -1349,7 +1348,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
               {shouldShowPasswordRequirements && unmetPasswordRequirements.length > 0 ? (
                 <ul id="reset-password-requirements" className="auth-password-requirements">
                   {unmetPasswordRequirements.map((requirement) => (
-                    <li key={requirement}>{requirement}</li>
+                    <li key={requirement.id}>{requirement.label}</li>
                   ))}
                 </ul>
               ) : null}
