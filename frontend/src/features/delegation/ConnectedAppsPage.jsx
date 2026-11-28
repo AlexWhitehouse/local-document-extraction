@@ -1,12 +1,11 @@
 import React, { useMemo } from "react";
 import { createNotifier } from "../../lib/notify";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
-import { CopyIcon } from "../layout/Icons.jsx";
-import { Button, IconButton } from "../ui/Button.jsx";
+import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { confirmDialog } from "../ui/confirm.jsx";
+import { CompactCopyField } from "../ui/CopyField.jsx";
 import { DataTable } from "../ui/DataTable.jsx";
-import { TextInput } from "../ui/Field.jsx";
 import { PageHeader } from "../ui/PageHeader.jsx";
 import { Badge, Tag } from "../ui/Status.jsx";
 import { ListStatus } from "../ui/States.jsx";
@@ -160,16 +159,13 @@ function ConnectionAddress({ url, toast }) {
           <p>Add this address to an app that supports MCP, then sign in when it asks.</p>
         </div>
       </div>
-      <div className="workspace-key-input connected-apps-address">
-        <TextInput aria-label="Connection address" value={url} readOnly />
-        <IconButton
-          size="sm"
-          label="Copy connection address"
-          icon={CopyIcon}
-          className="workspace-key-copy-button"
-          onClick={() => void copyWithFeedback(toast, url, "Connection address")}
-        />
-      </div>
+      <CompactCopyField
+        className="connected-apps-address"
+        inputLabel="Connection address"
+        value={url}
+        copyLabel="Copy connection address"
+        onCopy={() => void copyWithFeedback(toast, url, "Connection address")}
+      />
     </section>
   );
 }

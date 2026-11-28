@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { CheckIcon, CopyIcon } from "../layout/Icons.jsx";
-import { Button } from "./Button.jsx";
-import "./CopyField.css";
+import { Button, IconButton } from "./Button.jsx";
+import { TextInput } from "./Field.jsx";
 
 const COPIED_DURATION_MS = 1500;
 
@@ -64,6 +64,18 @@ export function CopyField({
         <p id={hintId} className="ui-field-hint">
           {hint}
         </p>
+      ) : null}
+    </div>
+  );
+}
+
+// The caller owns the input's label and any feedback that depends on a successful copy.
+export function CompactCopyField({ id, inputLabel, describedBy, value, className, copyLabel = "Copy", onCopy }) {
+  return (
+    <div className={className ? `workspace-key-input ${className}` : "workspace-key-input"}>
+      <TextInput id={id} aria-label={inputLabel} value={value} readOnly aria-describedby={describedBy} />
+      {onCopy ? (
+        <IconButton size="sm" label={copyLabel} icon={CopyIcon} className="workspace-key-copy-button" onClick={onCopy} />
       ) : null}
     </div>
   );

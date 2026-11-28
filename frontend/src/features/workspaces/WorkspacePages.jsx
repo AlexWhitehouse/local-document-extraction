@@ -8,13 +8,15 @@ import { WorkspaceSourceStorage } from "./WorkspaceSourceStorage.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { ErrorState, ListStatus, Skeleton } from "../ui/States.jsx";
-import { CloseIcon, CopyIcon, EditIcon, LinkIcon, MailIcon, PlusIcon } from "../layout/Icons.jsx";
+import { CloseIcon, EditIcon, LinkIcon, MailIcon, PlusIcon } from "../layout/Icons.jsx";
 import { Button, IconButton } from "../ui/Button.jsx";
-import { CopyField } from "../ui/CopyField.jsx";
+import { CompactCopyField, CopyField } from "../ui/CopyField.jsx";
 import { Badge } from "../ui/Status.jsx";
 import { DataTable } from "../ui/DataTable.jsx";
 import { CheckboxField, Field, Select, TextInput } from "../ui/Field.jsx";
 import { Callout } from "../ui/Callout.jsx";
+// Load the bordered invite-link control's styles here to preserve their cascade order.
+import "../ui/CopyField.css";
 import "./WorkspacePages.css";
 
 const INVITE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -218,6 +220,10 @@ export function AcceptedWorkspacePage({
   const apiKeyInputId = useId();
   const apiKeyHintId = useId();
 
+  async function copyVisibleApiKey() {
+    if (await onCopyVisibleWorkspaceApiKey()) setCopiedApiKey(apiKey);
+  }
+
   return (
     <div className="studio-workspace-page">
       <div className="studio-workspace-settings">
@@ -276,25 +282,13 @@ export function AcceptedWorkspacePage({
                 Workspace API key
               </label>
               <div className="workspace-key-row">
-                <div className="workspace-key-input">
-                  <TextInput
-                    id={apiKeyInputId}
-                    value={apiKey}
-                    readOnly
-                    aria-describedby={!apiKey && workspaceApiKeyHint ? apiKeyHintId : undefined}
-                  />
-                  {apiKey ? (
-                    <IconButton
-                      size="sm"
-                      label="Copy API key"
-                      icon={CopyIcon}
-                      className="workspace-key-copy-button"
-                      onClick={async () => {
-                        if (await onCopyVisibleWorkspaceApiKey()) setCopiedApiKey(apiKey);
-                      }}
-                    />
-                  ) : null}
-                </div>
+                <CompactCopyField
+                  id={apiKeyInputId}
+                  value={apiKey}
+                  describedBy={!apiKey && workspaceApiKeyHint ? apiKeyHintId : undefined}
+                  copyLabel="Copy API key"
+                  onCopy={apiKey ? copyVisibleApiKey : undefined}
+                />
                 <Button
                   variant="secondary"
                   pending={isIssuingApiKey}

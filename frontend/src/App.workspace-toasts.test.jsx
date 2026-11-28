@@ -243,7 +243,12 @@ describe("Workspace action toast feedback", () => {
 
     render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
 
-    await user.click(await screen.findByRole("button", { name: "Rotate API key" }));
+    const rotate = await screen.findByRole("button", { name: "Rotate API key" });
+    const input = screen.getByRole("textbox", { name: "Workspace API key" });
+
+    expect(workspaceApiKeyMarkup(input)).toMatchInlineSnapshot(`"<div class="ui-field workspace-key-field"><label for="workspace-api-key" class="ui-field-label">Workspace API key</label><div class="workspace-key-row"><div class="workspace-key-input"><input id="workspace-api-key" readonly="" type="text" value="" aria-describedby="workspace-api-key-hint"></div><button type="button" class="secondary">Rotate API key</button></div><p id="workspace-api-key-hint" class="ui-field-hint">Keys are shown once. Rotate to get a new one.</p></div>"`);
+    expect(screen.queryByRole("button", { name: "Copy API key" })).toBeNull();
+    await user.click(rotate);
     expect(await screen.findByRole("alertdialog", { name: "Rotate the API key?" })).toBeTruthy();
     await confirmInDialog(user, "Rotate key");
 
@@ -251,7 +256,9 @@ describe("Workspace action toast feedback", () => {
       expect(toastMock.success).toHaveBeenCalledWith("API key rotated", expect.anything());
     });
     expect(writeText).not.toHaveBeenCalled();
-    expect(screen.getByDisplayValue(rotatedKey)).toBeTruthy();
+    expect(input.value).toBe(rotatedKey);
+    expect(screen.getByRole("button", { name: "Copy API key" })).toBeTruthy();
+    expect(workspaceApiKeyMarkup(input)).toMatchInlineSnapshot(`"<div class="ui-field workspace-key-field"><label for="workspace-api-key" class="ui-field-label">Workspace API key</label><div class="workspace-key-row"><div class="workspace-key-input"><input id="workspace-api-key" readonly="" type="text" value="rotated-secret-key"><button type="button" aria-label="Copy API key" title="Copy API key" class="icon-button icon-button-sm workspace-key-copy-button"><svg aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><rect x="9" y="9" width="11" height="11"></rect><path d="M15 5V4H4v11h1"></path></svg></button></div><button type="button" class="secondary">Rotate API key</button></div></div>"`);
     expect(screen.getByText("This key won't be shown again. Copy it now.")).toBeTruthy();
     expect(toastMock.success).not.toHaveBeenCalledWith(expect.stringContaining(rotatedKey), expect.anything());
   });
@@ -2182,6 +2189,14 @@ function installClipboard() {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 
   return writeText;
+}
+
+function workspaceApiKeyMarkup(input) {
+  const markup = input.closest(".workspace-key-field").outerHTML.replaceAll(input.id, "workspace-api-key");
+  const hintId = input.getAttribute("aria-describedby");
+
+  // React's generated IDs vary with test order. Preserve the references in the snapshot.
+  return hintId ? markup.replaceAll(hintId, "workspace-api-key-hint") : markup;
 }
 
 function stubObjectUrls(url) {

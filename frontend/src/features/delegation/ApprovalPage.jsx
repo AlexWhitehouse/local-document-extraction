@@ -2,9 +2,9 @@ import React, { useEffect, useMemo, useState } from "react";
 import { isString } from "../../../../shared/json.ts";
 import { createNotifier } from "../../lib/notify";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
-import { CopyIcon } from "../layout/Icons.jsx";
-import { Button, IconButton } from "../ui/Button.jsx";
+import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
+import { CompactCopyField } from "../ui/CopyField.jsx";
 import { Field, TextInput } from "../ui/Field.jsx";
 import { Badge } from "../ui/Status.jsx";
 import { ErrorState, LoadingState } from "../ui/States.jsx";
@@ -273,18 +273,14 @@ function OneTimeApiKey({ apiKey, toast }) {
       <label htmlFor="approval-api-key" className="ui-field-label">
         New workspace API key
       </label>
-      <div className="workspace-key-input">
-        <TextInput id="approval-api-key" value={apiKey} readOnly />
-        <IconButton
-          size="sm"
-          label="Copy API key"
-          icon={CopyIcon}
-          className="workspace-key-copy-button"
-          onClick={async () => {
-            if (await copyWithFeedback(toast, apiKey, "API key")) setCopied(true);
-          }}
-        />
-      </div>
+      <CompactCopyField
+        id="approval-api-key"
+        value={apiKey}
+        copyLabel="Copy API key"
+        onCopy={async () => {
+          if (await copyWithFeedback(toast, apiKey, "API key")) setCopied(true);
+        }}
+      />
       {copied ? null : (
         <Callout tone="warning" role="status">
           This key won&apos;t be shown again. Copy it now.
