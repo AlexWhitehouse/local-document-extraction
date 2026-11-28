@@ -83,6 +83,12 @@ All 20 installer tests passed with 141 assertions. They verified that the instal
 
 Typechecks now use `bun check` instead of `tsc`. Both checkers checked the same 230 backend, 23 e2e and 53 scripts files. They reported identical diagnostics for injected errors. The root typecheck went from about 27 seconds to about 1 second.
 
+## Bun 1.4.5 qualification (2026-11-28)
+
+Bun 1.4.5 qualification passed on macOS arm64 on 2026-11-28. Root runtime and root/backend `bun-types` pins all used 1.4.5. On macOS, Bun uses the system SQLite, which reports 3.54.0. On Linux, Bun 1.4.5 bundles SQLite 3.54.1. Frozen installation, typechecks, lint, build, 19 tooling tests, 1,018 backend tests, the runtime smoke test and all 1,542 frontend tests passed.
+
+Bun 1.4.4 changed one tested behaviour. When an inbound live update message exceeds `maxPayloadLength`, the server now sends a 1009 (Message Too Big) close frame. Before, it dropped the connection, and clients saw 1006. The live update server test now expects 1009. Browser journeys, the frontend coverage gate and installer tests were not run locally. This is local macOS evidence. Linux qualification remains a CI responsibility.
+
 ## v1.0.0 candidate verification (2026-10-02)
 
 The final automatic-processing candidate passed `bun run ci` on macOS arm64 with Bun 1.4.2. Typechecks, lint, 533 backend tests, the runtime smoke test, 480 frontend tests, coverage, and build passed. Three browser-evidence checks and all 13 Chromium journeys passed.
