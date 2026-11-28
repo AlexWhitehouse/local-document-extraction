@@ -1,7 +1,7 @@
 import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { getModelPreparationSnapshot } from "./consumer/modelGateway";
+import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./consumer/modelGateway";
 import { getPdfPageOperationsSnapshot } from "./lib/pdfPageOperations";
 import { closePdfInspection, getPdfInspectionSnapshot } from "./lib/sourceFilePageCount";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
@@ -52,13 +52,15 @@ const {
   extractionAdaptiveConcurrency,
   extractionMaximumConcurrency,
   localCpuLimitRatio,
-  localMemoryLimitRatio,
+  memoryLimits,
   memoryPressureLargeSubmissionBytes,
   localDiskReserveBytes,
   sourceRetentionSweepIntervalMs,
   failedSourceRetentionMs,
   shutdownTimeoutMs,
 } = configuration;
+
+initializeModelPreparationBudget(memoryLimits.preparationMaxBytes);
 
 const LONG_RUNNING_SUBMISSION_PATHS = ["/v1/templates/generate", "/v1/templates/assist", "/v1/evaluations/run"];
 
@@ -211,10 +213,11 @@ const localResourceController = createLocalResourceController({
   getQueueSnapshot: localExtractionQueue.snapshot,
   initialPermits: extractionMaxConcurrency,
   maximumPermits: extractionMaximumConcurrency,
-  memoryLimitRatio: localMemoryLimitRatio,
+  memoryLimitRatio: memoryLimits.memoryLimitRatio,
   memoryPressureLargeSubmissionBytes,
   setPermits: localExtractionQueue.setMaxConcurrent,
   stateDirectory,
+  totalMemoryBytes: memoryLimits.totalMemoryBytes,
 });
 
 const removeMemoryPressureListener = registerLocalMemoryPressureListener({

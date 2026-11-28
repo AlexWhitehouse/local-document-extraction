@@ -228,8 +228,7 @@ export function readLocalConfiguration({
     modelConcurrencyEnv: env.GO_MODEL_CONCURRENCY ?? env.EXTRACTION_MAX_CONCURRENCY ?? "96",
   };
 
-  const { memoryLimitRatio: localMemoryLimitRatio, preparationMaxBytes: modelPreparationMaxBytes } =
-    readLocalMemoryLimits(env, totalMemoryBytes);
+  const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
   const sourceStorage = readSourceStorageConfiguration(text, boolean, secret);
@@ -252,8 +251,7 @@ export function readLocalConfiguration({
     submissionMaxReservedBytes,
     extractionAdaptiveConcurrency: boolean("EXTRACTION_ADAPTIVE_CONCURRENCY", true),
     localCpuLimitRatio: ratio("LOCAL_CPU_LIMIT_RATIO", 0.85),
-    localMemoryLimitRatio,
-    modelPreparationMaxBytes,
+    memoryLimits,
     memoryPressureLargeSubmissionBytes: integer("MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES", 4 * 1024 * 1024),
     localDiskReserveBytes: integer("LOCAL_DISK_RESERVE_BYTES", 1024 * 1024 * 1024, 0),
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
@@ -426,8 +424,8 @@ export function parseS3SourceStorageLocation(
 }
 
 export function readLocalMemoryLimits(
-  env: { LOCAL_MEMORY_LIMIT_RATIO?: string; MODEL_PREPARATION_MAX_BYTES?: string },
-  totalMemoryBytes: number,
+  env: Environment = process.env,
+  totalMemoryBytes = totalmem(),
 ) {
   if (!Number.isSafeInteger(totalMemoryBytes) || totalMemoryBytes < 1)
     throw new Error("System memory must be a positive integer byte count.");

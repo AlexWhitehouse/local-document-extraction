@@ -761,6 +761,45 @@ describe("model gateway configuration", () => {
     expect(getModelGatewayRouteLabel(legacyConfig)).toBe("litellm.example");
     expect(() => getModelGatewayRouteLabel(createEnv({ gateway_url: "not a url" }))).toThrow();
   });
+
+  it.each([
+    { source: "standalone memory settings", initialize: false, maxBytes: 1024 ** 2 },
+    { source: "the installation snapshot", initialize: true, maxBytes: 2 * 1024 ** 2 },
+  ])("uses $source for the process-wide preparation budget", async ({ initialize, maxBytes }) => {
+    const script = `
+      import { readLocalConfiguration } from "../localConfiguration";
+      import {
+        getModelPreparationSnapshot, initializeModelPreparationBudget, withDocumentProcessingMemory,
+      } from "./modelGateway";
+
+      if (${initialize}) {
+        const configuration = readLocalConfiguration({
+          environment: { MODEL_PREPARATION_MAX_BYTES: "${maxBytes}" },
+          totalMemoryBytes: 1024 ** 3,
+        });
+        initializeModelPreparationBudget(configuration.memoryLimits.preparationMaxBytes);
+      }
+
+      const snapshot = await withDocumentProcessingMemory(7, new AbortController().signal, async () =>
+        getModelPreparationSnapshot()
+      );
+      console.log(JSON.stringify(snapshot));
+    `;
+
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", script], {
+      cwd: import.meta.dir,
+      env: { PORT: "invalid", MODEL_PREPARATION_MAX_BYTES: String(1024 ** 2) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+
+    expect(code, stderr).toBe(0);
+    expect(parseJson(stdout)).toEqual({ maxBytes, reservedBytes: 7, waiting: 0 });
+  });
 });
 
 it("releases unused derivative capacity before the model call and releases the remainder on failure", async () => {

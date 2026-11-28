@@ -69,6 +69,7 @@ export function createLocalResourceController({
   setPermits,
   sourceInventoryIntervalMs = 15 * 60_000,
   stateDirectory,
+  totalMemoryBytes = totalmem(),
 }: {
   adaptive?: boolean;
   cpuLimitRatio?: number;
@@ -88,6 +89,7 @@ export function createLocalResourceController({
    */
   sourceInventoryIntervalMs?: number;
   stateDirectory: string;
+  totalMemoryBytes?: number;
 }) {
   const cores = Math.max(1, cpus().length);
   const normalizedInitialPermits = positiveInteger(initialPermits, 16);
@@ -101,7 +103,6 @@ export function createLocalResourceController({
 
   const normalizedLargeSubmissionBytes = positiveInteger(memoryPressureLargeSubmissionBytes, 4 * 1024 * 1024);
 
-  const totalMemoryBytes = totalmem();
   let currentPermits = normalizedInitialPermits;
   let timer: ReturnType<typeof setInterval> | null = null;
   let sampling: Promise<void> | null = null;

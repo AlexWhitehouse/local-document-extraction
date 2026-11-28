@@ -15,7 +15,7 @@ import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
 import { createByteBudget } from "../lib/byteBudget";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
-import { localMemoryLimits } from "../localMemoryLimits";
+import { readLocalMemoryLimits } from "../localConfiguration";
 import { readModelCallUsage, type ModelCallObserver } from "./modelUsage";
 
 export class RetryableError extends Error {
@@ -60,9 +60,20 @@ export type ModelRequest = { model: string; messages: ModelMessage[]; response_f
 
 const sequentialModelCallTails = new Map<string, Promise<void>>();
 
-const preparationBudget = createByteBudget(localMemoryLimits.preparationMaxBytes);
+let preparationBudget: ReturnType<typeof createByteBudget> | undefined;
 
-export const getModelPreparationSnapshot = preparationBudget.snapshot;
+export function initializeModelPreparationBudget(maxBytes: number) {
+  if (preparationBudget) throw new Error("Model preparation budget is already initialized");
+  preparationBudget = createByteBudget(maxBytes);
+}
+
+function getModelPreparationBudget() {
+  return preparationBudget ??= createByteBudget(readLocalMemoryLimits().preparationMaxBytes);
+}
+
+export function getModelPreparationSnapshot() {
+  return getModelPreparationBudget().snapshot();
+}
 
 export function getExtractionModelName(configuration: ModelGatewayConfiguration): string {
   if (!configuration.model_name) throw new ModelGatewayRequestError("Workspace model is not configured");
@@ -116,13 +127,15 @@ export async function withPreparedModelSourceFactory<T>(
     Math.max(1024 * 1024, rendered ? MAX_RENDERED_PDF_BYTES * 3 + sourceSize + 16 * 1024 * 1024 : sourceSize * 4) +
     additionalContextCharacters * 6;
 
-  if (reservation > localMemoryLimits.preparationMaxBytes)
+  const budget = getModelPreparationBudget();
+
+  if (reservation > budget.maxBytes)
     throw new ModelGatewayRequestError("Source exceeds the local model preparation budget");
 
   return scheduleModelCall(
     configuration,
     () =>
-      preparationBudget.run(
+      budget.run(
         reservation,
         async (lease) => {
           if (signal?.aborted) throw new ExtractionCancelledError("Model preparation cancelled");
@@ -165,14 +178,16 @@ export async function withDocumentProcessingMemory<T>(
   signal: AbortSignal,
   work: (lease: { shrinkTo(bytes: number): void }) => Promise<T>,
 ): Promise<T> {
+  const budget = getModelPreparationBudget();
+
   if (
     !Number.isSafeInteger(reservationBytes) ||
     reservationBytes < 0 ||
-    reservationBytes > localMemoryLimits.preparationMaxBytes
+    reservationBytes > budget.maxBytes
   )
     throw new ModelGatewayRequestError("Document processing exceeds the local model preparation budget");
 
-  return preparationBudget.run(
+  return budget.run(
     reservationBytes,
     async (lease) => {
       signal.throwIfAborted();
@@ -191,11 +206,12 @@ export async function withModelTextAdmission<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   const reservation = Math.max(1024 * 1024, characters * 6);
+  const budget = getModelPreparationBudget();
 
   return scheduleModelCall(
     configuration,
     () =>
-      preparationBudget.run(
+      budget.run(
         reservation,
         async () => {
           if (signal.aborted) throw new ExtractionCancelledError("Model request cancelled");
