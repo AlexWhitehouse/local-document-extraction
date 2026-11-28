@@ -187,6 +187,25 @@ test("an event that cannot be serialized is dropped with a warning instead of th
   expect(appended).toEqual([]);
 });
 
+test("a throwing logger cannot fail the operation that recorded an event", async () => {
+  const analytics = createLocalProductAnalytics({
+    append: async () => {
+      throw new Error("disk unavailable");
+    },
+    logger: {
+      warn: () => {
+        throw new Error("logger unavailable");
+      },
+    },
+    now: () => new Date(Number.NaN),
+    stateDirectory: "/unused",
+  });
+
+  const event = { type: "template_created", workspaceId: "w", templateId: "t", templateVersion: 1, status: "active", fieldCount: 1 } as const;
+  expect(() => analytics.record(event)).not.toThrow();
+  await expect(analytics.flush()).resolves.toBeUndefined();
+});
+
 test("analytics batches bursts and flushes events arriving during a write", async () => {
   const batches: string[] = [];
   let release!: () => void;

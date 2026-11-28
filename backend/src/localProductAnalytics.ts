@@ -92,6 +92,14 @@ export function createLocalProductAnalytics({
   let dropped = 0;
   let writing: Promise<void> | null = null;
 
+  const warn: LocalProductAnalyticsLogger["warn"] = (message, detail) => {
+    try {
+      logger.warn(message, detail);
+    } catch {
+      // A failing logger cannot change the product outcome that emitted the event.
+    }
+  };
+
   const drain = () => {
     if (writing) return writing;
     writing = Promise.resolve()
@@ -112,12 +120,12 @@ export function createLocalProductAnalytics({
           try {
             await append(first.path, content);
           } catch (error) {
-            logger.warn("Local product analytics write failed", error);
+            warn("Local product analytics write failed", error);
           }
         }
 
         if (dropped) {
-          logger.warn("Local product analytics buffer full", { droppedEvents: dropped });
+          warn("Local product analytics buffer full", { droppedEvents: dropped });
           dropped = 0;
         }
       })
@@ -144,7 +152,7 @@ export function createLocalProductAnalytics({
         path = join(stateDirectory, "analytics", `${occurredAt.toISOString().slice(0, 10)}.jsonl`);
         line = `${JSON.stringify(serializeEvent(event, occurredAt))}\n`;
       } catch (error) {
-        logger.warn("Local product analytics emission failed", error);
+        warn("Local product analytics emission failed", error);
 
         return;
       }
