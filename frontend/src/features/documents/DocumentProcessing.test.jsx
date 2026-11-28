@@ -179,6 +179,20 @@ describe("Automatic document processing UI", () => {
     expect(onSelectDocument).toHaveBeenCalledWith("child_1");
   });
 
+  it("shows a retry when the packet preview is not a PNG", async () => {
+    const loadPagePreview = vi
+      .fn()
+      .mockResolvedValueOnce(new Blob(["%PDF"], { type: "application/pdf" }))
+      .mockResolvedValueOnce(new Blob(["png"], { type: "image/png" }));
+
+    render(<PacketPage packet={packet} loadPagePreview={loadPagePreview} />);
+
+    expect(await screen.findByText("Page preview is unavailable.")).toBeTruthy();
+    expect(screen.queryByAltText("Original page 1")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByAltText("Original page 1")).toBeTruthy();
+  });
+
   it("shows packet children as tabs and renders the active child document", async () => {
     const onSelectDocument = vi.fn();
 

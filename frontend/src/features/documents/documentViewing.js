@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { createPreviewRequest } from "./previewRequest.js";
 
 const DOCUMENT_LAYOUTS = Object.freeze(["results", "side-by-side"]);
 
@@ -71,26 +72,17 @@ export function useDocumentOriginal({ documentId, enabled, loadOriginal }) {
 
   useEffect(() => {
     if (!key) return undefined;
-    const controller = new AbortController();
-    let url = "";
+
+    const preview = createPreviewRequest({
+      readBlob: ({ blob }) => blob,
+      onReady: (url, blob) => setState({ key, status: "ready", url, mimeType: blob.type }),
+      onError: (error) => setState({ key, status: originalAvailability(error), url: "", mimeType: "" }),
+    });
+
     setState({ key, status: "loading", url: "", mimeType: "" });
-    loadOriginal(documentId, { signal: controller.signal }).then(
-      ({ blob }) => {
-        if (controller.signal.aborted) return;
-        url = URL.createObjectURL(blob);
-        setState({ key, status: "ready", url, mimeType: blob.type });
-      },
-      (error) => {
-        if (controller.signal.aborted) return;
-        setState({ key, status: originalAvailability(error), url: "", mimeType: "" });
-      },
-    );
+    loadOriginal(documentId, { signal: preview.signal }).then(preview.resolve, preview.reject);
 
-    return () => {
-      controller.abort();
-
-      if (url) URL.revokeObjectURL(url);
-    };
+    return preview.cleanup;
   }, [documentId, key, loadOriginal]);
 
   const retry = useCallback(() => setAttempt((value) => value + 1), []);
