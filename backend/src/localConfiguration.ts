@@ -338,7 +338,7 @@ const S3_LOCATION_ENVIRONMENT = {
   prefix: "SOURCE_STORAGE_S3_PREFIX",
 } as const;
 
-export const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
+const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
 
 /** Where originals live; credentials are separate so that rotating them keeps the location. */
 export type S3SourceStorageLocation = Pick<

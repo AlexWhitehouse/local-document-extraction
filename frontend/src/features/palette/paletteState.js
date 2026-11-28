@@ -73,7 +73,7 @@ export function paletteShortcutLabel() {
     : { text: "Ctrl K", keys: ["Ctrl", "K"], aria: "Control+K", ask: ["Ctrl", "↵"] };
 }
 
-export function isPaletteShortcut(event) {
+function isPaletteShortcut(event) {
   return (
     (event.metaKey || event.ctrlKey) &&
     !event.altKey &&

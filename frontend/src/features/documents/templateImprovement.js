@@ -2,7 +2,7 @@
 
 const WEAK_STATUSES = new Set(["not_found", "invalid_type", "unreadable", "error"]);
 
-export const LOW_CONFIDENCE = 0.6;
+const LOW_CONFIDENCE = 0.6;
 
 /** Fields the template may extract poorly: not found, invalid, unreadable or failed, or below 0.6 confidence. */
 export function weakResultFields(results) {

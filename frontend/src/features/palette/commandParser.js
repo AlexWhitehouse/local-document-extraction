@@ -1812,7 +1812,7 @@ function parseAmount(text, unitIfMissing = null) {
  * @param {string} text
  * @returns {CostCondition | null}
  */
-export function parseCostCondition(text) {
+function parseCostCondition(text) {
   const key = phraseKey(text).replace(/^(?:is|are|was|were|of) /, "");
   const between = /^between (.+?) (?:and|to|-|–) (.+)$/.exec(key);
 

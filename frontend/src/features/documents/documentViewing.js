@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-export const DOCUMENT_LAYOUTS = Object.freeze(["results", "side-by-side"]);
+const DOCUMENT_LAYOUTS = Object.freeze(["results", "side-by-side"]);
 
 const DEFAULT_LAYOUT = "results";
 
@@ -52,7 +52,7 @@ export function useDocumentViewingPreference({ userId, readOnly = false }) {
 }
 
 /** Maps retrieval failures to the Document pane's availability states. */
-export function originalAvailability(error) {
+function originalAvailability(error) {
   if (error?.code === "source_not_retained") return "not_retained";
 
   if (error?.code === "source_missing") return "missing";

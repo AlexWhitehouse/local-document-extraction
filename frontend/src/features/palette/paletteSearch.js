@@ -8,9 +8,9 @@ import { NO_MODEL_MESSAGE } from "./paletteState.js";
 
 export const RESULT_PAGE_SIZE = 50;
 
-export const DOCUMENT_MATCH_LIMIT = 4;
+const DOCUMENT_MATCH_LIMIT = 4;
 
-export const ACTIONS = [
+const ACTIONS = [
   { action: "upload", label: "Upload documents…", hint: "Choose files and a template", keywords: "add files pdf scan" },
   { action: "find_documents", label: "Find documents", hint: "Search by field, status or date", keywords: "search look show list" },
   { action: "edit_template", label: "Edit template…", hint: "Describe a change for the assistant", keywords: "change update field" },
@@ -26,7 +26,7 @@ export const ACTIONS = [
 const SUGGESTED_ACTIONS = ["upload", "find_documents", "edit_template", "retry", "create_template"];
 
 // Command pages, in sidebar order, with the app page each opens.
-export const PAGES = [
+const PAGES = [
   { page: "workspace", appPage: "workspace", label: "Workspace", hint: "Members, API keys and model" },
   { page: "templates", appPage: "templates", label: "Templates" },
   { page: "documents", appPage: "documents", label: "Documents" },
