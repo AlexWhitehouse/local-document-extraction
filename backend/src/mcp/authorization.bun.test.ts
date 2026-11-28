@@ -14,6 +14,7 @@ import { actorCanReadCosts } from "../localActor";
 import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
+import { createLocalSourceFileStore } from "../localSourceFileStore";
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
 import { ensureLocalStateDirectories } from "../localRuntime";
 
@@ -337,6 +338,41 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   const audit = JSON.stringify(app.database.query("SELECT * FROM mcp_security_activity").all());
   expect(audit).not.toContain(secret);
   expect(audit).not.toContain(token.access_token);
+});
+
+test("Document deletion approval erases the Document and commits the job_id receipt", async () => {
+  const app = await fixture();
+  const token = await app.connect("workspace:read documents:delete");
+  const jobId = "job_approved_deletion";
+  const { stateDirectory, workspace: { id: workspaceId } } = app;
+  const files = createLocalSourceFileStore({ stateDirectory });
+  const sourceFileKey = await files.write({ workspaceId, jobId, mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) });
+  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+
+  try {
+    store.createQueuedExtractionJob({ jobId, templateId: null, templateVersion: null,
+      sourceFileKey, sourceMimeType: "image/png", sourceName: "approved.png",
+      sourceFilePageCount: 1, submittedAt: new Date().toISOString() });
+
+    const proposal = await output(await app.mcp(token.access_token, "request_action_approval", {
+      operation_id: "delete-document-once", request: { action: "document.delete", document_id: jobId },
+    }));
+
+    const approvalId = z.string().parse(proposal.request_id);
+    const path = `/v1/mcp/approvals/${approvalId}`;
+    const receipt = { deleted: true, job_id: jobId };
+    expect(store.getExtractionJob(jobId)).not.toBeNull();
+    expect(store.getMcpOperationReceipt(approvalId)).toBeNull();
+
+    const approval = await app.request(path, { decision: "approve" }, app.cookie);
+    expect(approval.status, await approval.clone().text()).toBe(200);
+    expect(await approval.json()).toMatchObject({ status: "completed", result: receipt });
+    expect(store.getExtractionJob(jobId)).toBeNull();
+    expect(store.getMcpOperationReceipt(approvalId)).toEqual(receipt);
+    await expect(files.read(sourceFileKey)).resolves.toBeNull();
+  } finally {
+    store.close();
+  }
 });
 
 test("member approval preflight returns control errors and preserves successful approval retries", async () => {

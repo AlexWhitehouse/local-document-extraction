@@ -13,6 +13,7 @@ import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
+  handleDocumentDeletion,
   handleLocalDocumentSubmission,
   handleLocalJobExport,
   handleLocalJobRead,
@@ -462,9 +463,14 @@ export function createLocalApplication({
     if ((request.method === "GET" || request.method === "DELETE") && jobMatch) {
       if (!product) return productStoreUnavailable();
 
+      // A collection DELETE enters the same missing-job path with an empty ID.
+      const jobId = jobMatch[1] ? decodeURIComponent(jobMatch[1]) : "";
+
+      if (request.method === "DELETE") return handleDocumentDeletion({ product, jobId, request });
+
       return handleLocalJobRead({
         product,
-        jobId: jobMatch[1] ? decodeURIComponent(jobMatch[1]) : "",
+        jobId,
         jobCursorSecret,
         jobPageSize: localJobPageSize,
         request,

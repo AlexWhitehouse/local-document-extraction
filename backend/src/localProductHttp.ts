@@ -608,6 +608,70 @@ export function handleLocalDocumentSubmission({
   );
 }
 
+export function handleDocumentDeletion({
+  product,
+  jobId,
+  request,
+}: {
+  product: ProductServices;
+  jobId: string;
+  request: Request;
+}): Promise<Response> {
+  const { operations, sourceFileStore } = product;
+
+  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
+    const workspaceId = workspace.id;
+    let documentDeletionStarted = false;
+
+    try {
+      await operations.beginDocumentDeletion({ workspaceId, jobId });
+      documentDeletionStarted = true;
+      assertAuthorized();
+
+      const deleted = commitDelegatedProductMutation(product.delegation, productStore, () => {
+        const removed = productStore.deleteExtractionJob({ jobId });
+
+        if (!removed && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
+
+        return removed;
+      });
+
+      // A remote original is handed to durable object cleanup before the deletion intent clears;
+      // without object cleanup configured, the intent stays for the sweep to retry.
+      const releasedRemote = !deleted?.retained_object_key || Boolean(product.sourceObjects);
+
+      if (deleted?.retained_object_key) product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
+
+      if (
+        deleted &&
+        releasedRemote &&
+        (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
+      ) {
+        productStore.markSourceFileCleaned({
+          jobId,
+          sourceFileKey: deleted.source_file_key,
+          cleanedAt: nowIso(),
+          retainedObjectKey: deleted.retained_object_key,
+        });
+      }
+
+      operations.completeDocumentDeletion({ workspaceId, jobId });
+      documentDeletionStarted = false;
+
+      return deleted
+        ? Response.json({ deleted: true, job_id: deleted.job_id })
+        : errorResponse(404, "not_found", "Job not found");
+    } catch (error) {
+      if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
+
+      if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
+
+      if (error instanceof HttpError) return httpErrorResponse(error);
+      throw error;
+    }
+  });
+}
+
 export function handleLocalJobRead({
   product,
   jobId,
@@ -621,53 +685,10 @@ export function handleLocalJobRead({
   jobPageSize: number;
   request: Request;
 }): Promise<Response> {
-  const { operations, sourceFileStore } = product;
-
-  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
+  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace }) => {
     const workspaceId = workspace.id;
-    let documentDeletionStarted = false;
 
     try {
-      if (request.method === "DELETE") {
-        await operations.beginDocumentDeletion({ workspaceId, jobId });
-        documentDeletionStarted = true;
-        assertAuthorized();
-
-        const deleted = commitDelegatedProductMutation(product.delegation, productStore, () => {
-          const removed = productStore.deleteExtractionJob({ jobId });
-
-          if (!removed && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
-
-          return removed;
-        });
-
-        // A remote original is handed to durable object cleanup before the deletion intent clears;
-        // without object cleanup configured, the intent stays for the sweep to retry.
-        const releasedRemote = !deleted?.retained_object_key || Boolean(product.sourceObjects);
-
-        if (deleted?.retained_object_key) product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
-
-        if (
-          deleted &&
-          releasedRemote &&
-          (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
-        ) {
-          productStore.markSourceFileCleaned({
-            jobId,
-            sourceFileKey: deleted.source_file_key,
-            cleanedAt: nowIso(),
-            retainedObjectKey: deleted.retained_object_key,
-          });
-        }
-
-        operations.completeDocumentDeletion({ workspaceId, jobId });
-        documentDeletionStarted = false;
-
-        return deleted
-          ? Response.json({ deleted: true, job_id: deleted.job_id })
-          : errorResponse(404, "not_found", "Job not found");
-      }
-
       if (jobId === "counts") {
         return Response.json(productStore.getExtractionJobCounts(), { headers: { "cache-control": "no-store" } });
       }
@@ -779,8 +800,6 @@ export function handleLocalJobRead({
         { headers },
       );
     } catch (error) {
-      if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
-
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
 
       if (error instanceof HttpError) return httpErrorResponse(error);

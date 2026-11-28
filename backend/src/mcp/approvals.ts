@@ -4,7 +4,7 @@ import { HttpError } from "../lib/http";
 import { nowIso } from "../lib/ids";
 import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
 import { evaluateWorkspaceMemberAction } from "../../../shared/workspaceMemberPolicy";
-import { handleLocalJobRead } from "../localProductHttp";
+import { handleDocumentDeletion } from "../localProductHttp";
 import type { ProductServices } from "../localProductHttpAccess";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { handleWorkspaceModelConfiguration } from "../workspaceModelConfigurationHttp";
@@ -349,8 +349,17 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
       return { result: { deleted: true, workspace_id: workspaceId } };
     }
 
-    case "document.delete": return { result: await approvalResponse(await handleLocalJobRead({ product: target, jobId: action.document_id,
-      jobCursorSecret: new Uint8Array(32), jobPageSize: 25, request: new Request(context.url(`/v1/jobs/${encodeURIComponent(action.document_id)}`), { method: "DELETE", signal: context.signal }) })) };
+    case "document.delete": {
+      const request = new Request(context.url(`/v1/jobs/${encodeURIComponent(action.document_id)}`), {
+        method: "DELETE",
+        signal: context.signal,
+      });
+
+      const response = await handleDocumentDeletion({ product: target, jobId: action.document_id, request });
+
+      return { result: await approvalResponse(response) };
+    }
+
     case "packet.delete": return { result: await approvalResponse(await handleDocumentProcessingRequest({ product: target,
       request: new Request(context.url(`/v1/packets/${encodeURIComponent(action.packet_id)}`), { method: "DELETE", signal: context.signal }), scheduleQueuedJob: context.runtime.scheduleQueuedJob })) };
     case "gateway.clear":
