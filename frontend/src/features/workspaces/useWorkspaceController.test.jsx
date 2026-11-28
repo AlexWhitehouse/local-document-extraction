@@ -347,7 +347,7 @@ describe("invitation emails", () => {
     expires_at: "2026-01-08T00:00:00.000Z",
   };
 
-  function renderOwner(handle) {
+  function renderOwner(handle, availableWorkspaces = [workspaces[0]]) {
     const showActionToast = vi.fn();
 
     const coreRequest = vi.fn(async (path, options = {}) => {
@@ -355,7 +355,7 @@ describe("invitation emails", () => {
 
       if (handled !== undefined) return handled;
 
-      if (path === "/workspaces") return { workspaces: [workspaces[0]] };
+      if (path === "/workspaces") return { workspaces: availableWorkspaces };
 
       if (path === "/workspaces/workspace_a/invitations") return { invitations: [pending] };
 
@@ -449,5 +449,112 @@ describe("invitation emails", () => {
         listCalls + 1,
       ),
     );
+  });
+
+  it.each(["success", "failure"])("applies a delayed invitation list %s after switching Workspace", async (outcome) => {
+    const response = deferred();
+    const secondInvitation = { ...pending, id: "inv_2", email: "lin@example.com" };
+
+    const { result } = renderOwner((path) => {
+      if (path === "/workspaces/workspace_a/invitations") return response.promise;
+
+      if (path === "/workspaces/workspace_b/invitations") return { invitations: [secondInvitation] };
+    }, workspaces);
+
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([secondInvitation]));
+
+    const error = new Error("List failed");
+    await act(async () => {
+      if (outcome === "success") response.resolve({ invitations: [pending] });
+      else response.reject(error);
+    });
+
+    expect(result.current.context.workspaceId).toBe("workspace_b");
+    expect(result.current.acceptedPage.workspaceInvitations).toEqual(outcome === "success" ? [pending] : []);
+    expect(result.current.acceptedPage.workspaceInvitationsStatus).toBe(outcome === "success" ? "ready" : "error");
+    expect(result.current.acceptedPage.workspaceInvitationsError).toBe(outcome === "success" ? null : error);
+  });
+
+  it("applies a delayed create and refreshes the originating invitation list after switching Workspace", async () => {
+    const response = deferred();
+    const refreshed = { ...pending, expired: false };
+
+    const { result, coreRequest, showActionToast } = renderOwner((path, options) => {
+      if (path === "/workspaces/workspace_a/invitations" && options.method === "POST") return response.promise;
+
+      if (path === "/workspaces/workspace_a/invitations") return { invitations: [refreshed] };
+    }, workspaces);
+
+    await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([refreshed]));
+    act(() => result.current.acceptedPage.onInviteEmailChange(pending.email));
+    let creating;
+    act(() => {
+      creating = result.current.acceptedPage.onInviteUser();
+    });
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    expect(result.current.acceptedPage.workspaceInvitations).toEqual([]);
+    expect(result.current.acceptedPage.isInvitingUser).toBe(true);
+    act(() => result.current.acceptedPage.onInviteEmailChange("lin@example.com"));
+    coreRequest.mockClear();
+
+    await act(async () => {
+      response.resolve({ ...refreshed, email_delivery: { status: "failed" } });
+      await creating;
+    });
+
+    expect(result.current.context.workspaceId).toBe("workspace_b");
+    expect(result.current.acceptedPage.inviteEmail).toBe("");
+    expect(result.current.acceptedPage.isInvitingUser).toBe(false);
+    expect(result.current.acceptedPage.createdInvitation).toEqual({
+      email: pending.email,
+      inviteUrl: pending.invite_url,
+      delivery: "failed",
+    });
+    expect(showActionToast).toHaveBeenCalledWith("workspaceInvitation.create", "warning", {
+      targetEmail: pending.email,
+      delivery: "failed",
+    });
+    await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([refreshed]));
+    expect(coreRequest).toHaveBeenCalledWith("/workspaces/workspace_a/invitations", expect.objectContaining({ method: "GET" }));
+  });
+
+  it.each([false, true])("applies a delayed resend only when the Workspace ID matches (returned: %s)", async (returned) => {
+    const response = deferred();
+    const otherRow = { ...pending, email: "lin@example.com" };
+
+    const { result, showActionToast } = renderOwner((path) => {
+      if (path === "/workspaces/workspace_a/invitations/inv_1") return response.promise;
+
+      if (path === "/workspaces/workspace_b/invitations") return { invitations: [otherRow] };
+    }, workspaces);
+
+    await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([pending]));
+    let resending;
+    act(() => {
+      resending = result.current.acceptedPage.onResendWorkspaceInvitation(pending);
+    });
+    act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
+    await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([otherRow]));
+
+    if (returned) {
+      act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[0]));
+      await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([pending]));
+    }
+
+    expect(result.current.acceptedPage.resendingInvitationId).toBe(pending.id);
+    const renewed = { ...pending, expired: false, email_resends_remaining: 2 };
+    await act(async () => {
+      response.resolve({ ...renewed, email_delivery: { status: "sent" } });
+      await resending;
+    });
+
+    expect(result.current.acceptedPage.workspaceInvitations).toEqual([returned ? renewed : otherRow]);
+    expect(result.current.acceptedPage.resendingInvitationId).toBe("");
+    expect(showActionToast).toHaveBeenCalledWith("workspaceInvitation.resend", "success", {
+      targetEmail: pending.email,
+      delivery: "sent",
+    });
   });
 });

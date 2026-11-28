@@ -1,5 +1,16 @@
 import { isNumber, isString } from "../../../../shared/json.ts";
 
+const INVITE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// Returns the message for the first problem with an invite email, or "" when it is usable.
+export function validateInviteEmail(value) {
+  const email = String(value || "").trim();
+
+  if (!email) return "Enter an email address.";
+
+  return INVITE_EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
+}
+
 // What a pending invitation's row can offer for its email at `now`. `resendBlockedUntil` is the
 // time (ms) the cooldown ends, so the row can re-render then. Older servers send none of these
 // fields; their rows offer neither the link nor Resend.

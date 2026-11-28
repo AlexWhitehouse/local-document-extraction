@@ -914,7 +914,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
       refreshDocumentList: documentController.contextList.onRetryDocumentList,
       maxSourceFileBytes,
       uploadDocumentEntries: documentController.actions.uploadEntries,
-      workspaceController,
+      refreshWorkspaceInvitations: workspaceController.actions.refreshWorkspaceInvitations,
       evaluation,
       modelReady: workspaceModel.ready,
     };

@@ -97,7 +97,7 @@ function makeContext(overrides = {}) {
     },
     maxSourceFileBytes: 10 * 1024 * 1024,
     uploadDocumentEntries: vi.fn(),
-    workspaceController: { acceptedPage: { onRetryWorkspaceInvitations: vi.fn() } },
+    refreshWorkspaceInvitations: vi.fn(),
     evaluation: { state: { candidates: [], setup: null, error: "" }, api: vi.fn(), start: vi.fn() },
     modelReady: true,
     ...overrides,
@@ -399,7 +399,7 @@ describe("upload flow", () => {
 describe("invite flow", () => {
   it("validates the email inline, then sends the invitation with the chosen role", async () => {
     const context = makeContext();
-    context.request.mockResolvedValue({ id: "invitation" });
+    context.request.mockResolvedValue({ id: "invitation", email_delivery: { status: "failed" } });
     const props = flowProps(context, { action: "invite", args: { email: "sam@", role: "admin" } });
     render(<InviteFlow {...props} />);
     expect(screen.getByRole("radio", { name: "Admin" }).getAttribute("aria-checked")).toBe("true");
@@ -415,7 +415,7 @@ describe("invite flow", () => {
       body: JSON.stringify({ email: "sam@example.com", role: "admin" }),
     });
     expect(context.notify).toHaveBeenCalledWith("workspaceInvitation.create", "success", { targetEmail: "sam@example.com" });
-    expect(context.workspaceController.acceptedPage.onRetryWorkspaceInvitations).toHaveBeenCalled();
+    expect(context.refreshWorkspaceInvitations).toHaveBeenCalled();
   });
 
   it("shows failures inline and explains when the role can't invite", async () => {

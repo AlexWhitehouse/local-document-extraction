@@ -133,7 +133,6 @@ function createContext(overrides = {}) {
     documentCount: 2,
     applyDocumentSearchFilter: vi.fn(),
     refreshDocumentList: vi.fn(),
-    workspaceController: {},
     evaluation: {},
     modelReady: true,
     ...overrides,

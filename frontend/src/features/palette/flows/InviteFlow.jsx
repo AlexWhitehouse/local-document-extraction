@@ -6,24 +6,15 @@ import { Callout } from "../../ui/Callout.jsx";
 import { Field, TextInput } from "../../ui/Field.jsx";
 import { Segmented } from "../../ui/Tabs.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction.js";
+import { validateInviteEmail } from "../../workspaces/invitationEmail.js";
+import { createWorkspaceRequestAdapter } from "../../workspaces/workspaceRequestAdapter.js";
 import { FlowStep } from "./flowParts.jsx";
 import { useFinish, useFlowBack } from "./useFlowBack.js";
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const ROLES = [
   { value: "member", label: "Member" },
   { value: "admin", label: "Admin" },
 ];
-
-// The same checks and wording as the invite form on the Workspaces page.
-function emailProblem(value) {
-  const email = value.trim();
-
-  if (!email) return "Enter an email address.";
-
-  return EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
-}
 
 /** Invite member: email and role, sent as a workspace invitation. Only owners and admins can invite. */
 export function InviteFlow({ interpretation, context, onFinish, onBack, registerBack }) {
@@ -40,7 +31,7 @@ export function InviteFlow({ interpretation, context, onFinish, onBack, register
   useEffect(() => emailRef.current?.focus(), []);
 
   const [sending, send] = useAsyncAction(async () => {
-    const problem = emailProblem(email);
+    const problem = validateInviteEmail(email);
     setEmailError(problem);
     setError("");
 
@@ -53,10 +44,10 @@ export function InviteFlow({ interpretation, context, onFinish, onBack, register
     const address = email.trim();
 
     try {
-      await context.request(`/workspaces/${encodeURIComponent(context.workspaceId)}/invitations`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: address, role }),
+      await createWorkspaceRequestAdapter({ request: context.request }).createWorkspaceInvitation({
+        workspaceId: context.workspaceId,
+        email: address,
+        role,
       });
     } catch (failure) {
       setError(describeError(failure, "Couldn't send the invitation. Try again."));
@@ -65,7 +56,7 @@ export function InviteFlow({ interpretation, context, onFinish, onBack, register
     }
 
     context.notify("workspaceInvitation.create", "success", { targetEmail: address });
-    void context.workspaceController?.acceptedPage?.onRetryWorkspaceInvitations?.();
+    void context.refreshWorkspaceInvitations?.();
     finish();
   });
 
@@ -122,7 +113,7 @@ export function InviteFlow({ interpretation, context, onFinish, onBack, register
               setEmail(event.target.value);
               setEmailError("");
             }}
-            onBlur={() => setEmailError(emailProblem(email))}
+            onBlur={() => setEmailError(validateInviteEmail(email))}
           />
         </Field>
         <div className="palette-flow-control">

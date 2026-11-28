@@ -5,7 +5,8 @@ import { createWorkspaceRequestLayer } from "../../lib/appRuntime";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { useAsyncAction } from "../ui/useAsyncAction";
-import { createWorkspaceRequestAdapter, readResendRetryAfter } from "./workspaceRequestAdapter";
+import { createWorkspaceRequestAdapter } from "./workspaceRequestAdapter";
+import { useWorkspaceInvitations } from "./useWorkspaceInvitations";
 import {
   getWorkspaceContextDisplay,
   getWorkspaceMemberPermissions,
@@ -73,20 +74,11 @@ export function useWorkspaceController({
   };
   const [selectedWorkspaceInvitationId, setSelectedWorkspaceInvitationId] = useState("");
   const [workspaceUsers, setWorkspaceUsers] = useState([]);
-  const [workspaceInvitations, setWorkspaceInvitations] = useState([]);
   const [workspaceUserActionTarget, setWorkspaceUserActionTarget] = useState(null);
   const [isAcceptingWorkspaceInvitation, setIsAcceptingWorkspaceInvitation] = useState(false);
   const [isDecliningWorkspaceInvitation, setIsDecliningWorkspaceInvitation] = useState(false);
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState("member");
-  const [isInvitingUser, setIsInvitingUser] = useState(false);
-  // The invitation just created, so its link stays on screen to share: { email, inviteUrl, delivery }.
-  const [createdInvitation, setCreatedInvitation] = useState(null);
-  const [resendingInvitationId, setResendingInvitationId] = useState("");
   const [workspaceUsersStatus, setWorkspaceUsersStatus] = useState("loading");
   const [workspaceUsersError, setWorkspaceUsersError] = useState(null);
-  const [workspaceInvitationsStatus, setWorkspaceInvitationsStatus] = useState("loading");
-  const [workspaceInvitationsError, setWorkspaceInvitationsError] = useState(null);
 
   const isRecoveringForbiddenWorkspaceRef = useRef(false);
   const workspaceUsersRequestRef = useRef(0);
@@ -185,7 +177,24 @@ export function useWorkspaceController({
   const memberPermissions = getWorkspaceMemberPermissions(workspaceMemberRole);
 
   const canListWorkspaceUsers = memberPermissions.canListUsers;
-  const canManageWorkspaceInvitations = memberPermissions.canManage;
+
+  const {
+    acceptedPage: invitationsPage,
+    clearInvitationRows,
+    clearWorkspaceInvitations,
+    dismissCreatedInvitation,
+    listWorkspaceInvitations,
+    refreshWorkspaceInvitations,
+  } = useWorkspaceInvitations({
+    workspaceId: normalizedWorkspaceId,
+    workspaceIdRef,
+    hasSessionRef,
+    canManageWorkspaceInvitations: memberPermissions.canManage,
+    workspaceRequestsRef,
+    request,
+    showActionToast,
+    toast,
+  });
 
   const isWorkspaceNameDirty = Boolean(normalizedWorkspaceId) && workspaceNameDraft.trim() !== workspaceName.trim();
   const dismissApiKey = useCallback(() => setApiKey(""), []);
@@ -217,10 +226,7 @@ export function useWorkspaceController({
     setWorkspaceUsers([]);
     setWorkspaceUsersStatus(isSwitchingAcceptedWorkspace ? "loading" : "idle");
     setWorkspaceUsersError(null);
-    setWorkspaceInvitationsStatus("idle");
-    setWorkspaceInvitationsError(null);
-    setWorkspaceInvitations([]);
-    setCreatedInvitation(null);
+    clearWorkspaceInvitations();
   }
 
   // Applies only the keys present in the update, so an invitation selection
@@ -607,31 +613,6 @@ export function useWorkspaceController({
     [canListWorkspaceUsers],
   );
 
-  const listWorkspaceInvitations = useCallback(
-    async (targetWorkspaceId) => {
-      if (!hasSessionRef.current || !targetWorkspaceId || !canManageWorkspaceInvitations) {
-        setWorkspaceInvitations([]);
-        setWorkspaceInvitationsStatus("idle");
-        setWorkspaceInvitationsError(null);
-
-        return;
-      }
-
-      setWorkspaceInvitationsStatus("loading");
-      setWorkspaceInvitationsError(null);
-
-      try {
-        setWorkspaceInvitations(await workspaceRequestsRef.current.listWorkspaceInvitations(targetWorkspaceId));
-        setWorkspaceInvitationsStatus("ready");
-      } catch (error) {
-        setWorkspaceInvitations([]);
-        setWorkspaceInvitationsError(error);
-        setWorkspaceInvitationsStatus("error");
-      }
-    },
-    [canManageWorkspaceInvitations],
-  );
-
   // Resolves to true when the member action succeeded, so the modal knows whether to close.
   // With `inline`, failures throw so the caller's confirmation dialog can show them instead.
   async function applyWorkspaceUserAction(targetUser, action, { inline = false } = {}) {
@@ -672,142 +653,6 @@ export function useWorkspaceController({
 
       return false;
     }
-  }
-
-  async function inviteUser() {
-    if (!normalizedWorkspaceId) {
-      return;
-    }
-
-    // The form validates the email before calling this, so only server failures reach the catch.
-    const email = inviteEmail.trim();
-
-    if (!email) return;
-
-    setIsInvitingUser(true);
-
-    try {
-      const { invitation, delivery } = await workspaceRequests.createWorkspaceInvitation({
-        workspaceId: normalizedWorkspaceId,
-        email,
-        role: inviteRole,
-      });
-
-      const invitedEmail = String(invitation.email || email);
-      const inviteUrl = String(invitation.invite_url || "");
-
-      notifyInvitationDelivery("workspaceInvitation.create", delivery, invitedEmail);
-      setCreatedInvitation(inviteUrl ? { email: invitedEmail, inviteUrl, delivery } : null);
-      setInviteEmail("");
-      void listWorkspaceInvitations(normalizedWorkspaceId);
-    } catch (error) {
-      showActionToast("workspaceInvitation.create", "failure", { targetEmail: email, error });
-    } finally {
-      setIsInvitingUser(false);
-    }
-  }
-
-  // A failed or skipped email is a warning: the invitation exists, but the inviter has to share its link.
-  function notifyInvitationDelivery(action, delivery, email) {
-    const outcome = delivery === "failed" || delivery === "rate_limited" ? "warning" : "success";
-
-    showActionToast(action, outcome, { targetEmail: email, delivery });
-  }
-
-  const copyInvitationLink = (inviteUrl) => copyWithFeedback(toast, inviteUrl, "Invite link");
-
-  function updateWorkspaceInvitation(invitationId, changes) {
-    setWorkspaceInvitations((previous) =>
-      previous.map((invitation) => (invitation.id === invitationId ? { ...invitation, ...changes } : invitation)),
-    );
-  }
-
-  async function resendWorkspaceInvitation(invitation) {
-    const invitationId = String(invitation.id || "").trim();
-
-    if (!normalizedWorkspaceId || !invitationId || resendingInvitationId) {
-      return;
-    }
-
-    const email = String(invitation.email || "").trim();
-    const targetWorkspaceId = normalizedWorkspaceId;
-    const isCurrent = () => workspaceIdRef.current.trim() === targetWorkspaceId;
-
-    setResendingInvitationId(invitationId);
-
-    try {
-      const { invitation: refreshed, delivery } = await workspaceRequests.resendWorkspaceInvitation({
-        workspaceId: targetWorkspaceId,
-        invitationId,
-      });
-
-      // The row updates in place with the renewed expiry and resend allowance.
-      if (isCurrent()) updateWorkspaceInvitation(invitationId, refreshed);
-      notifyInvitationDelivery("workspaceInvitation.resend", delivery, email);
-    } catch (error) {
-      if (error.code !== "invitation_email_rate_limited") {
-        showActionToast("workspaceInvitation.resend", "failure", { targetEmail: email, error });
-
-        // The invitation was cancelled, accepted or replaced elsewhere; show the current list.
-        if (isCurrent() && (error.status === 404 || error.status === 409)) void listWorkspaceInvitations(targetWorkspaceId);
-
-        return;
-      }
-
-      const retryAfterSeconds = readResendRetryAfter(error);
-
-      // The row explains the wait until it passes, so the refusal isn't repeated on the next click.
-      if (isCurrent() && retryAfterSeconds === null) {
-        updateWorkspaceInvitation(invitationId, { email_resends_remaining: 0, email_resend_available_at: null });
-      } else if (isCurrent() && retryAfterSeconds !== undefined) {
-        updateWorkspaceInvitation(invitationId, {
-          email_resend_available_at: new Date(Date.now() + retryAfterSeconds * 1000).toISOString(),
-        });
-      }
-
-      // A known wait is the whole reason; without one, the mapped error explains the refusal.
-      const failure = { targetEmail: email, retryAfterSeconds };
-
-      if (retryAfterSeconds === undefined) failure.error = error;
-
-      showActionToast("workspaceInvitation.resend", "failure", failure);
-    } finally {
-      setResendingInvitationId("");
-    }
-  }
-
-  async function cancelWorkspaceInvitation(invitation) {
-    const invitationId = String(invitation.id || "").trim();
-
-    if (!normalizedWorkspaceId || !invitationId) {
-      return;
-    }
-
-    const invitationEmail = String(invitation.email || "this invitation").trim();
-
-    const cancelled = await confirmDialog({
-      title: `Cancel the invitation for ${invitationEmail}?`,
-      body: "They won't be able to accept it. This can't be undone.",
-      confirmLabel: "Cancel invitation",
-      cancelLabel: "Keep invitation",
-      pendingLabel: "Cancelling…",
-      action: () =>
-        request(
-          `/workspaces/${encodeURIComponent(normalizedWorkspaceId)}/invitations/${encodeURIComponent(invitationId)}`,
-          { method: "DELETE" },
-          true,
-          false,
-        ),
-    });
-
-    if (!cancelled) {
-      return;
-    }
-
-    await listWorkspaceInvitations(normalizedWorkspaceId);
-    // A cancelled invitation's link no longer works, so it stops being offered for sharing.
-    setCreatedInvitation((current) => (current?.email === invitation.email ? null : current));
-    showActionToast("workspaceInvitation.cancel", "success", { targetEmail: invitationEmail });
   }
 
   function isActionablePendingInvitation(invitation) {
@@ -1044,8 +889,6 @@ export function useWorkspaceController({
     window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
   }
 
-  const dismissCreatedInvitation = useCallback(() => setCreatedInvitation(null), []);
-
   useEffect(() => {
     dismissApiKey();
   }, [dismissApiKey, hasSession, sessionId]);
@@ -1086,14 +929,14 @@ export function useWorkspaceController({
     if (!hasSession || !targetWorkspaceId) {
       setWorkspaceUsers([]);
       setWorkspaceUsersStatus("idle");
-      setWorkspaceInvitations([]);
+      clearInvitationRows();
 
       return;
     }
 
     void listWorkspaceUsers(targetWorkspaceId);
     void listWorkspaceInvitations(targetWorkspaceId);
-  }, [hasSession, listWorkspaceInvitations, listWorkspaceUsers, workspaceId]);
+  }, [clearInvitationRows, hasSession, listWorkspaceInvitations, listWorkspaceUsers, workspaceId]);
 
   return {
     context: {
@@ -1145,30 +988,14 @@ export function useWorkspaceController({
       workspaceApiKeyActionLabel: selectedWorkspaceHasApiKey ? "Rotate API key" : "Generate API key",
       workspaceApiKeyPendingLabel: selectedWorkspaceHasApiKey ? "Rotating…" : "Generating…",
       onRefreshApiKey: refreshApiKey,
-      inviteEmail,
-      onInviteEmailChange: setInviteEmail,
-      isInvitingUser,
-      inviteRole,
-      onInviteRoleChange: setInviteRole,
       hasApiAccess,
-      onInviteUser: inviteUser,
       workspaceUsersStatus,
       workspaceUsersError,
       onRetryWorkspaceUsers: () => listWorkspaceUsers(normalizedWorkspaceId),
       workspaceUsers,
       canShowWorkspaceUserAction: (user) => getWorkspaceUserActions(user).length > 0,
       onSelectWorkspaceUserActionTarget: setWorkspaceUserActionTarget,
-      canManageWorkspaceInvitations,
-      workspaceInvitations,
-      workspaceInvitationsStatus,
-      workspaceInvitationsError,
-      onRetryWorkspaceInvitations: () => listWorkspaceInvitations(normalizedWorkspaceId),
-      onCancelWorkspaceInvitation: cancelWorkspaceInvitation,
-      createdInvitation,
-      onDismissCreatedInvitation: dismissCreatedInvitation,
-      onCopyInvitationLink: copyInvitationLink,
-      resendingInvitationId,
-      onResendWorkspaceInvitation: resendWorkspaceInvitation,
+      ...invitationsPage,
     },
     invitationPage: {
       invitation: selectedWorkspaceInvitation,
@@ -1189,6 +1016,7 @@ export function useWorkspaceController({
       refreshSelectedWorkspaceContext,
       dismissApiKey,
       dismissCreatedInvitation,
+      refreshWorkspaceInvitations,
     },
   };
 }

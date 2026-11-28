@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import { formatRoleLabel } from "../../lib/workspaceSelection";
 import { pluralize } from "../../lib/text";
-import { getInvitationEmailState, nextResendOpening } from "./invitationEmail";
+import { getInvitationEmailState, nextResendOpening, validateInviteEmail } from "./invitationEmail";
 import { WorkspaceModelConfiguration } from "./WorkspaceModelConfiguration.jsx";
 import { WorkspaceDocumentProcessingSettings } from "./WorkspaceDocumentProcessingSettings.jsx";
 import { WorkspaceSourceStorage } from "./WorkspaceSourceStorage.jsx";
@@ -18,17 +18,6 @@ import { Callout } from "../ui/Callout.jsx";
 // Load the bordered invite-link control's styles here to preserve their cascade order.
 import "../ui/CopyField.css";
 import "./WorkspacePages.css";
-
-const INVITE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// Returns the message for the first problem with an invite email, or "" when it is usable.
-function validateInviteEmail(value) {
-  const email = String(value || "").trim();
-
-  if (!email) return "Enter an email address.";
-
-  return INVITE_EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
-}
 
 export function WorkspaceInvitationPage({
   invitation,
