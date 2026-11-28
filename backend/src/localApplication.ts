@@ -124,11 +124,12 @@ export function createLocalApplication({
   let localWorkspaceDeletion = workspaceDeletion ?? null;
 
   if (stateDirectory && workspaceControl) {
+    // The fetch handler has no shutdown hook. Inject an owned registry for idle stores and background cost updates.
     const registry =
       productStoreRegistry ??
       (productStoreFactory
         ? createEphemeralLocalWorkspaceProductStoreRegistry({ stateDirectory, createStore: productStoreFactory })
-        : createLocalWorkspaceProductStoreRegistry({ stateDirectory }));
+        : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
 
     const operations = workspaceProductOperations ?? createLocalWorkspaceProductOperations();
     const files = sourceFileStore ?? createLocalSourceFileStore({ stateDirectory });
@@ -144,7 +145,7 @@ export function createLocalApplication({
 
     if (auth) {
       product = {
-              auth,
+        auth,
         access: createLocalWorkspaceProductDataAccess({ registry, operations }),
         operations,
         sourceFileStore: files,

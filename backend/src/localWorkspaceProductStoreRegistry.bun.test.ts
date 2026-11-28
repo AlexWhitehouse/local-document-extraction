@@ -60,6 +60,42 @@ test("the Workspace product-store registry reuses one owner and evicts only idle
   }
 });
 
+test("a registry without idle retention shares active leases and closes on final release", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-lease-registry-"));
+  const workspaceId = "workspace_lease";
+
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false });
+
+  try {
+    expect(registry.acquire({ workspaceId, mode: "existing" })).toBeNull();
+
+    const first = registry.acquire({ workspaceId })!;
+    const concurrent = registry.acquire({ workspaceId, mode: "existing" })!;
+    expect(concurrent.store).toBe(first.store);
+
+    first.release();
+    expect(registry.diagnostics()).toMatchObject({ activeLeases: 1, openStores: 1 });
+    expect(concurrent.store.diagnostics().foreignKeys).toBe(true);
+
+    concurrent.release();
+    expect(registry.diagnostics()).toMatchObject({ activeLeases: 0, openStores: 0 });
+
+    const reopened = registry.acquire({ workspaceId, mode: "existing" })!;
+    expect(reopened.store).not.toBe(first.store);
+
+    const invalidation = registry.invalidate({ workspaceId });
+    expect(registry.diagnostics()).toMatchObject({ activeLeases: 1, openStores: 1 });
+
+    reopened.release();
+    await invalidation;
+    expect(registry.diagnostics()).toMatchObject({ activeLeases: 0, openStores: 0 });
+    expect(() => registry.acquire({ workspaceId })).toThrow(LocalWorkspaceProductStoreRegistryError);
+  } finally {
+    registry.closeAll();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("registry invalidation waits for leases, closes once, and prevents reopening", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-store-invalidation-"));
   let closed = 0;

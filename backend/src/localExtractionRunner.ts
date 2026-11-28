@@ -78,7 +78,7 @@ export function createLocalExtractionRunner({
           },
           openStore: productStoreOpener,
         })
-      : createLocalWorkspaceProductStoreRegistry({ stateDirectory }));
+      : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
 
   const productDataAccess = createLocalWorkspaceProductDataAccess({
     registry: localProductStoreRegistry,
