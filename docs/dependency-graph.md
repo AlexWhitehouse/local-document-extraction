@@ -27,6 +27,8 @@ Edges stay within the repository. The graph omits third-party and standard-libra
 
 `bun run lint:architecture` checks the JS and TypeScript graph without writing a graph file or starting Go. The root lint command includes it. Runtime cycles include literal dynamic imports and re-exports. Production modules must also remain acyclic when explicit type dependencies are included. Type edges participate in the production layer checks. Shared contracts must be usable in both runtimes. Production modules can import their own runtime and shared production contracts. This also keeps test adapters, benchmarks and development scripts out of the production graph. Backend and frontend code communicate through protocol boundaries or shared contracts. Test adapters can import either side for integration coverage.
 
+Every runtime export from production code must have an importer in another module. Tests, e2e support, scripts and tools count as importers, and a namespace import or dynamic import counts for every name in the target. A value used only inside its own module stays private, so a module's export list is its interface. Exported types are exempt because they describe that interface, including names that appear in exported signatures. When the check reports an unused export, remove `export` if the module still uses the value, or delete it.
+
 ## Boundaries outside the import graph
 
 | Boundary | Where to inspect it |

@@ -34,3 +34,40 @@ test("production imports stay within their runtime or shared production contract
     await rm(fixture, { recursive: true, force: true });
   }
 });
+
+test("production value exports need an importer outside their module", async () => {
+  const fixture = await mkdtemp(join(tmpdir(), "architecture-exports-"));
+  const script = "scripts/generateDependencyGraph.ts";
+
+  try {
+    for (const directory of ["frontend/src", "shared", "scripts"]) {
+      await mkdir(join(fixture, directory), { recursive: true });
+    }
+
+    await copyFile(join(import.meta.dir, "generateDependencyGraph.ts"), join(fixture, script));
+    await symlink(join(dirname(import.meta.dir), "node_modules"), join(fixture, "node_modules"));
+    const rules = join(fixture, "shared/rules.ts");
+    await writeFile(
+      rules,
+      [
+        "export type Rule = string;",
+        "export const used = 1;",
+        "export function testedOnly(): Rule { return local(); }",
+        "export function local(): Rule { return 'x'; }",
+      ].join("\n"),
+    );
+    await writeFile(join(fixture, "shared/rules.test.ts"), 'import { testedOnly } from "./rules"; testedOnly();');
+    await writeFile(join(fixture, "frontend/src/page.ts"), 'import { used } from "../../shared/rules"; export default used;');
+    await writeFile(join(fixture, "frontend/src/main.ts"), 'void import("./page");');
+    const check = () => spawnSync(process.execPath, [script, "--check"], { cwd: fixture, encoding: "utf8" });
+
+    const rejected = check();
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr.trim().split("\n")).toEqual(["Unused export: shared/rules.ts:4 local"]);
+
+    await writeFile(rules, (await Bun.file(rules).text()).replace("export function local", "function local"));
+    expect(check().status).toBe(0);
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
