@@ -13,10 +13,10 @@ import type { ModelCallObserver, ModelCallUsage } from "./consumer/modelUsage";
 import { newId } from "./lib/ids";
 
 /** Minimal accounting records, without request/response content or credentials. */
-export function initializeModelCostSchema(database: Database): void {
-  database
-    .transaction(() => {
-      if (database.query("SELECT 1 FROM product_schema_version WHERE version=12").get()) return;
+export const MODEL_COST_SCHEMA_MIGRATIONS: ReadonlyArray<[number, (database: Database) => void]> = [
+  [
+    12,
+    (database) => {
       database.exec(`
       CREATE TABLE model_call_costs (
         id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, packet_id TEXT,
@@ -38,12 +38,9 @@ export function initializeModelCostSchema(database: Database): void {
       INSERT INTO model_call_costs(id,owner_id,packet_id,stage,started_at,finished_at)
         SELECT 'legacy-split-' || id,id,id,'split',created_at,updated_at FROM document_packets WHERE assessment_rounds > 0;
     `);
-      database
-        .query("INSERT INTO product_schema_version(version,applied_at) VALUES (12,?)")
-        .run(new Date().toISOString());
-    })
-    .immediate();
-}
+    },
+  ],
+];
 
 type Aggregate = { stage: ProcessingCostStage; amount: number; reported: number; unreported: number };
 

@@ -10,7 +10,7 @@ import { type SQLQueryBindings, Database, constants as sqliteConstants } from "b
 
 import {
   createDocumentProcessingStore,
-  initializeDocumentProcessingSchema,
+  DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS,
   reconcileFinishedDocumentPackets,
   settleParentDocumentPacket,
   type DocumentProcessingStore,
@@ -20,8 +20,8 @@ import type {
   DocumentProcessingJobs,
   LocalWorkspaceExtractionJobSummary,
 } from "./documentProcessingJobs";
-import { createModelCostStore, initializeModelCostSchema } from "./localModelCosts";
-import { initializeWorkspaceCostSchema } from "./workspaceCostSchema";
+import { createModelCostStore, MODEL_COST_SCHEMA_MIGRATIONS } from "./localModelCosts";
+import { WORKSPACE_COST_SCHEMA_MIGRATIONS } from "./workspaceCostSchema";
 import { createWorkspaceCostStore } from "./workspaceCosts";
 import { createWorkspaceModelCostSchema, createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import {
@@ -1810,9 +1810,7 @@ function initializeProductSchema(database: Database): void {
   database.exec(PRODUCT_SCHEMA);
   ensureProductSchemaColumns(database);
   migrateProductSchema(database);
-  initializeDocumentProcessingSchema(database);
-  initializeModelCostSchema(database);
-  initializeWorkspaceCostSchema(database);
+  migrateFeatureSchemas(database);
   database.exec(DOCUMENT_PROCESSING_SETTINGS_SCHEMA.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
   migrateLateProductSchema(database);
 }
@@ -1876,9 +1874,23 @@ const LATE_PRODUCT_MIGRATIONS: Array<[version: number, migrate: (database: Datab
   ],
 ];
 
-// Versions 11 to 14 are recorded by the document processing, model cost and Workspace cost
-// initializers. A new versioned step must be listed here, or opening skips it.
-const FEATURE_SCHEMA_VERSIONS = [11, 12, 13, 14];
+const FEATURE_SCHEMA_MIGRATIONS = [
+  ...DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS,
+  ...MODEL_COST_SCHEMA_MIGRATIONS,
+  ...WORKSPACE_COST_SCHEMA_MIGRATIONS,
+];
+
+function migrateFeatureSchemas(database: Database): void {
+  for (const [version, migrate] of FEATURE_SCHEMA_MIGRATIONS) {
+    database.transaction(() => {
+      if (database.query("SELECT 1 FROM product_schema_version WHERE version = ?").get(version)) return;
+      migrate(database);
+      database
+        .query("INSERT INTO product_schema_version(version, applied_at) VALUES (?, ?)")
+        .run(version, new Date().toISOString());
+    }).immediate();
+  }
+}
 
 function migrateLateProductSchema(database: Database): void {
   database
@@ -2179,7 +2191,7 @@ const PRODUCT_MIGRATIONS: Array<[version: number, sql: string]> = [
 
 const KNOWN_PRODUCT_SCHEMA_VERSIONS = [
   ...PRODUCT_MIGRATIONS.map(([version]) => version),
-  ...FEATURE_SCHEMA_VERSIONS,
+  ...FEATURE_SCHEMA_MIGRATIONS.map(([version]) => version),
   ...LATE_PRODUCT_MIGRATIONS.map(([version]) => version),
 ];
 

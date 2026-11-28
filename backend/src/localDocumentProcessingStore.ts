@@ -139,13 +139,10 @@ type PacketRow = Pick<
 
 export type DocumentProcessingStore = ReturnType<typeof createDocumentProcessingStore>;
 
-export function initializeDocumentProcessingSchema(database: Database): void {
-  database
-    .transaction(() => {
-      const applied = database.query("SELECT 1 FROM product_schema_version WHERE version = 11").get();
-
-      if (applied) return;
-
+export const DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS: ReadonlyArray<[number, (database: Database) => void]> = [
+  [
+    11,
+    (database) => {
       // Preserve rowids used by the external-content search index, and reinstall every
       // existing index/trigger after relaxing the binding and status constraints.
       const schema = database
@@ -226,12 +223,9 @@ export function initializeDocumentProcessingSchema(database: Database): void {
       );
       CREATE INDEX idx_document_packet_children_parent ON document_packet_children(packet_id,position);
     `);
-      database
-        .query("INSERT INTO product_schema_version(version,applied_at) VALUES (11,?)")
-        .run(new Date().toISOString());
-    })
-    .immediate();
-}
+    },
+  ],
+];
 
 type DocumentProcessingDependencies = {
   jobs: DocumentProcessingJobs;

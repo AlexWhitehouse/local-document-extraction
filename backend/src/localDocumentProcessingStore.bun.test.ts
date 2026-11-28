@@ -111,9 +111,19 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
   queued(h.store, "legacy", "invoice");
   h.store.close();
   const db = new Database(h.path);
+
+  const readMigrations = (database: Database) =>
+    database
+      .query<{ version: number; applied_at: string }, []>(
+        "SELECT version, applied_at FROM product_schema_version ORDER BY version",
+      )
+      .all();
+
+  const freshVersions = readMigrations(db).map(({ version }) => version);
+  expect(freshVersions).toEqual(Array.from({ length: 19 }, (_, index) => index + 1));
   const rowid = db.query("SELECT rowid FROM jobs WHERE id='legacy'").get();
-  // Recreate the previous nonnullable jobs schema and remove only migration 11.
-  // All existing template/source/search/count data remain genuine populated data.
+  // Recreate the previous nonnullable jobs schema and remove later feature tables.
+  // Preserve the populated Template, Source, search and count data.
   db.transaction(() => {
     // Remove the later dashboard migration before recreating a v10 database;
     // its triggers intentionally depend on the routing tables introduced in v11.
@@ -132,9 +142,10 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
       "cost_buckets",
       "cost_dirty",
       "cost_backfill",
+      "model_call_costs",
     ])
       db.exec(`DROP TABLE ${table}`);
-    db.exec("DELETE FROM product_schema_version WHERE version=13");
+    db.exec("DELETE FROM product_schema_version WHERE version BETWEEN 12 AND 14");
 
     const schema = db
       .query<{ sql: string }, SQLQueryBindings[]>("SELECT sql FROM sqlite_master WHERE name='jobs'")
@@ -190,6 +201,8 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
   expect(store.getProcessingSource("legacy")?.source_file_key).toBe("legacy/source.pdf");
   const after = new Database(h.path);
   expect(after.query("SELECT rowid FROM jobs WHERE id='legacy'").get()).toEqual(rowid);
+  const upgradedMigrations = readMigrations(after);
+  expect(upgradedMigrations.map(({ version }) => version)).toEqual(freshVersions);
   after.close();
   queued(store);
   store.holdDocumentRouting({ jobId: "job_auto", reason: "No match", updatedAt: at });
@@ -200,6 +213,9 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
   store.deleteExtractionJob({ jobId: "legacy" });
   expect(store.getExtractionJobCounts().total).toBe(1);
   expect(h.reopen().listExtractionJobs({ search: "Acme" })).toHaveLength(1);
+  const reopened = new Database(h.path);
+  expect(readMigrations(reopened)).toEqual(upgradedMigrations);
+  reopened.close();
 });
 
 test("routing binds only the assessed metadata, tags and exact field version, and keeps its budget across restart", async () => {
