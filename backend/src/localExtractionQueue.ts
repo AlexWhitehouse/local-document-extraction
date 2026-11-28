@@ -157,6 +157,7 @@ export function createLocalExtractionQueue({
   getWorkspaceMaxConcurrent = () => Number.MAX_SAFE_INTEGER,
   onWorkspaceIdle,
   onCapacityAvailable,
+  trackTransientWork,
 }: {
   maxBuffered?: number;
   maxConcurrent?: number;
@@ -168,6 +169,7 @@ export function createLocalExtractionQueue({
   getWorkspaceMaxConcurrent?: (workspaceId: string) => number;
   onWorkspaceIdle?: (workspaceId: string) => void | Promise<void>;
   onCapacityAvailable?: () => void | Promise<void>;
+  trackTransientWork?: (work: Promise<void>) => Promise<void>;
 } = {}): LocalExtractionQueue {
   let currentMaxConcurrent = Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : 16;
 
@@ -354,8 +356,10 @@ export function createLocalExtractionQueue({
 
       activeByWorkspace.set(workspaceId, workspaceActive + 1);
       void (async () => {
-        if (isTransient(job)) await Promise.resolve().then(() => job.run());
-        else await Promise.all(Array.from(handlers, (handler) => handler(job, capacity)));
+        if (isTransient(job)) {
+          const work = Promise.resolve().then(() => job.run());
+          await (trackTransientWork?.(work) ?? work);
+        } else await Promise.all(Array.from(handlers, (handler) => handler(job, capacity)));
       })()
         .catch((error) => {
           if (isTransient(job)) job.discard();

@@ -1,6 +1,8 @@
 import { createCanvas, loadImage } from "@napi-rs/canvas";
-import { renderPdfPages } from "./lib/pdfPageOperations";
-import { expect, test } from "bun:test";
+import { createPdfPageOperations, renderPdfPages } from "./lib/pdfPageOperations";
+import { PdfSourceFileCapacityError } from "./lib/pdfProcessPool";
+import { createPdfSourceFilePageCounter } from "./lib/sourceFilePageCount";
+import { expect, spyOn, test } from "bun:test";
 import { chmod, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,6 +14,7 @@ import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
+import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { parseJson, isJsonObject, isNumber, isJsonArray, isString } from "../../shared/json";
 
@@ -21,7 +24,12 @@ const processorConfiguration = readLocalConfiguration({
 
 const goTest = test;
 
-async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result", rendered = false, brokenObservers = false) {
+async function fixture(
+  mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
+  rendered = false,
+  brokenObservers = false,
+  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback"> = {},
+) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-test-"));
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
@@ -87,7 +95,7 @@ async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
-  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe });
+  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
@@ -113,6 +121,102 @@ async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_
     close: async () => { await processor.close(); await gateway.stop(true); store.close(); await rm(stateDirectory, { recursive: true, force: true }); },
   };
 }
+
+goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
+  const backgroundWork = createLocalRuntimeBackgroundWork();
+  const f = await fixture("success", false, false, { trackCallback: backgroundWork.track });
+  const pages = createPdfPageOperations();
+  const inspection = createPdfSourceFilePageCounter();
+  const callbackStarted = Promise.withResolvers<void>();
+  const releaseCallback = Promise.withResolvers<void>();
+  const bridgeStopped = Promise.withResolvers<void>();
+  let callbackUsedPool = false;
+  let poolsClosing: Promise<void> | undefined;
+  let expire: (() => void) | undefined;
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    const resolveSource = f.sourceFiles.resolveProcessingSource;
+
+    if (!resolveSource) throw new Error("Expected a processing Source resolver");
+
+    f.sourceFiles.resolveProcessingSource = async (key) => {
+      const source = await resolveSource(key);
+      callbackStarted.resolve();
+      await releaseCallback.promise;
+      await pages.preview(source.path, 1);
+      callbackUsedPool = true;
+
+      return source;
+    };
+
+    const job = await f.submit(false, false, false);
+    const source = f.original();
+    await pages.preview(source, 1);
+    await inspection.count(source);
+    // Closing Go disconnects the run while the private callback is still blocked.
+    const run = f.runner.run(job).catch(() => {});
+    await callbackStarted.promise;
+
+    const shutdown = createLocalRuntimeShutdown({
+      backgroundWork,
+      closeAdmission: async () => {},
+      closeAuth: () => {},
+      closePdfPools: async () => {
+        poolsClosing = Promise.all([pages.close(), inspection.close()]).then(() => {});
+        await poolsClosing;
+      },
+      closeProductStores: () => {},
+      closeQueue: async () => {
+        await f.processor.close();
+        await run;
+        bridgeStopped.resolve();
+      },
+      flushAnalytics: async () => {},
+      forceAfterMs: 250,
+      scheduleTimeout: (handler, delayMs) => {
+        expect(delayMs).toBe(250);
+        expire = handler;
+
+        return undefined;
+      },
+      stopRecurringWork: () => {},
+      stopServer: () => {},
+    });
+
+    const completed = shutdown.request();
+    await bridgeStopped.promise;
+    await Bun.sleep(0);
+    expect(backgroundWork.activeCount()).toBe(1);
+    expect(poolsClosing).toBeUndefined();
+
+    if (until === "the deadline") {
+      expire?.();
+      await completed;
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("Forcing Local Bun Runtime shutdown (outstanding background operations: 1).");
+      expect(backgroundWork.activeCount()).toBe(1);
+    } else {
+      releaseCallback.resolve();
+      await completed;
+      expect(callbackUsedPool).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(0);
+    }
+
+    expect(poolsClosing).toBeDefined();
+    await poolsClosing;
+    expect(pages.diagnostics().idle).toBe(0);
+    expect(inspection.diagnostics().idle).toBe(0);
+    await expect(pages.preview(source, 1)).rejects.toBeInstanceOf(PdfSourceFileCapacityError);
+    await expect(inspection.count(source)).rejects.toBeInstanceOf(PdfSourceFileCapacityError);
+  } finally {
+    warn.mockRestore();
+    releaseCallback.resolve();
+    await backgroundWork.join();
+    await Promise.all([pages.close(), inspection.close()]);
+    await f.close();
+  }
+});
 
 goTest("Go completes smart splitting, smart template selection, extraction, accounting and cleanup", async () => {
   const f = await fixture("success");

@@ -15,7 +15,7 @@ import type { LocalConfiguration } from "./localConfiguration";
  */
 export async function startGoProcessor(
   { binary, modelConcurrency }: LocalConfiguration["goProcessor"],
-  options: GoProcessingOptions,
+  options: GoProcessingOptions & { trackCallback?: (work: Promise<Response>) => Promise<Response> },
 ) {
   if (!(await Bun.file(binary).exists())) throw new Error(`Go processor missing at ${binary}. Run bun run build before starting the application.`);
 
@@ -25,7 +25,7 @@ export async function startGoProcessor(
 
   const bridge = Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 34 * 1024 * 1024,
-    fetch: async (request) => {
+    fetch: (request) => {
       const supplied = Buffer.from(request.headers.get("authorization") ?? "");
       const expected = Buffer.from(`Bearer ${token}`);
 
@@ -35,23 +35,9 @@ export async function startGoProcessor(
 
       if (!session || request.method !== "POST") return new Response(null, { status: 404 });
 
-      try {
-        const body: JsonValue = parseJson(await request.text());
+      const work = handleCallback(request, session, parts.join("/"));
 
-        // Go defers reacquiring its permit to the call that next needs it.
-        if (request.headers.get("x-resume-capacity") === "1") await session("capacity/resume", null);
-        const result = await session(parts.join("/"), body);
-
-        return Response.json(result);
-      } catch (error) {
-        return Response.json({
-          message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",
-          retryable: error instanceof RetryableError,
-          code: error instanceof HttpError ? error.code : undefined,
-          retry_after_ms: error instanceof RetryableError ? error.retryAfterMs ?? 0 : 0,
-          status: error instanceof RetryableError ? error.status ?? 0 : 0,
-        }, { status: 409 });
-      }
+      return options.trackCallback?.(work) ?? work;
     },
   });
 
@@ -202,4 +188,28 @@ export async function startGoProcessor(
       try { await child.exited; } finally { runConnections.destroy(); clearTimeout(timeout); await bridge.stop(true); await rm(current.cacheDirectory, { recursive: true, force: true }); }
     },
   };
+}
+
+async function handleCallback(
+  request: Request,
+  session: ReturnType<typeof createGoProcessingSession>,
+  operation: string,
+): Promise<Response> {
+  try {
+    const body: JsonValue = parseJson(await request.text());
+
+    // Go defers reacquiring its permit to the call that next needs it.
+    if (request.headers.get("x-resume-capacity") === "1") await session("capacity/resume", null);
+    const result = await session(operation, body);
+
+    return Response.json(result);
+  } catch (error) {
+    return Response.json({
+      message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",
+      retryable: error instanceof RetryableError,
+      code: error instanceof HttpError ? error.code : undefined,
+      retry_after_ms: error instanceof RetryableError ? error.retryAfterMs ?? 0 : 0,
+      status: error instanceof RetryableError ? error.status ?? 0 : 0,
+    }, { status: 409 });
+  }
 }

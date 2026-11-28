@@ -171,6 +171,11 @@ test("the shutdown deadline releases every stalled draining barrier", async () =
     closeAuth: () => {
       events.push("auth:closed");
     },
+    closePdfPools: () => {
+      events.push("pdf:closing");
+
+      return stalled.promise;
+    },
     closeProductStores: () => {
       events.push("stores:closed");
     },
@@ -200,7 +205,7 @@ test("the shutdown deadline releases every stalled draining barrier", async () =
   await drainMicrotasks();
 
   expect(settled).toBe(true);
-  expect(events).toEqual(["server:graceful", "server:forced", "analytics:flushed", "auth:closed", "stores:closed"]);
+  expect(events).toEqual(["server:graceful", "server:forced", "pdf:closing", "analytics:flushed", "auth:closed", "stores:closed"]);
   await completed;
 });
 

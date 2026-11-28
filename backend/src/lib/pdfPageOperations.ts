@@ -252,6 +252,8 @@ export const MAX_RENDERED_PDF_BYTES = PDF_PAGE_OPERATION_LIMITS.totalArtifactByt
 
 export const getPdfPageOperationsSnapshot = operations.diagnostics;
 
+export const closePdfPageOperations = operations.close;
+
 export async function materializePdfPages(
   source: PdfInput,
   pages: number[],
