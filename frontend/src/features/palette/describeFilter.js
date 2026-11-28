@@ -1,10 +1,5 @@
-import {
-  groupMembers,
-  isConditionGroup,
-  isCostTerm,
-  isIsoDate,
-  SEARCH_JOB_STATUSES,
-} from "../../../../shared/documentSearch.ts";
+import { groupMembers, isConditionGroup, isCostTerm, isIsoDate } from "../../../../shared/documentSearch.ts";
+import { JOB_STATUSES } from "../../../../shared/documentStatuses.ts";
 import { statusLabel } from "../../lib/status.js";
 import { formatDay, formatRange } from "./paletteCalendar.js";
 import { utcToday } from "./utcToday.js";
@@ -18,7 +13,7 @@ import { utcToday } from "./utcToday.js";
  * @typedef {import("../../../../shared/documentSearch.ts").SearchCondition} SearchCondition
  */
 
-const STATUS_LABELS = new Map(SEARCH_JOB_STATUSES.map((status) => [status, statusLabel(status).toLowerCase()]));
+const STATUS_LABELS = new Map(JOB_STATUSES.map((status) => [status, statusLabel(status).toLowerCase()]));
 
 const OPERATOR_WORDS = {
   text: { contains: "contains", starts_with: "starts with", ends_with: "ends with", is: "is", is_not: "is not" },
