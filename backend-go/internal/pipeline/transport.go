@@ -52,6 +52,9 @@ type usageEnvelope struct {
 	Currency      json.RawMessage `json:"currency,omitempty"`
 }
 
+// The response headers Bun uses for accounting. See testdata/usage_receipt.json.
+var usageHeaderNames = [...]string{"x-request-id", "x-requesty-request-id", "x-litellm-call-id", "x-litellm-response-cost"}
+
 type GatewayFailure struct {
 	Message      string `json:"message"`
 	Retryable    bool   `json:"retryable"`
@@ -501,17 +504,17 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	var accounting usageEnvelope
 	headers := map[string]string{}
 	successful := false
-	status := 0
 	defer func() {
+		receipt := map[string]any{"id": receiptID, "body": accounting, "headers": headers}
 		if successful {
-			cache.receipt = map[string]any{"id": receiptID, "body": accounting, "headers": headers}
+			cache.receipt = receipt
 			return
 		}
 		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		// A failed accounting callback must not turn a successful model result into
-		// another paid call. The durable pending receipt remains explicitly unknown.
-		_ = b.Call(finishCtx, "call/finish", map[string]any{"id": receiptID, "body": accounting, "headers": headers, "success": successful, "status": status}, nil)
+		// Failure accounting is best effort. If the callback fails, the durable
+		// pending receipt remains unknown and the original provider error is preserved.
+		_ = b.Call(finishCtx, "call/finish", receipt, nil)
 	}()
 	timeout := time.Duration(task.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
@@ -567,8 +570,7 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	if err != nil {
 		return nil, &GatewayFailure{Message: "Model gateway request failed or timed out", Retryable: true}
 	}
-	status = response.StatusCode
-	for _, name := range []string{"x-request-id", "x-requesty-request-id", "x-litellm-call-id", "x-litellm-response-cost"} {
+	for _, name := range usageHeaderNames {
 		if value := response.Header.Get(name); value != "" {
 			headers[name] = value
 		}

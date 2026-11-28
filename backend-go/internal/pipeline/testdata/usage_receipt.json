@@ -1,0 +1,102 @@
+{
+  "description": "Provider responses and the receipt payloads Go sends to Bun. For non-2xx responses both transports account from headers without reading the body.",
+  "body_fields": ["id", "usage", "cost_breakdown", "currency"],
+  "header_names": ["x-request-id", "x-requesty-request-id", "x-litellm-call-id", "x-litellm-response-cost"],
+  "cases": [
+    {
+      "name": "body cost, request identity and token details",
+      "status": 200,
+      "body": {
+        "id": "body-id",
+        "usage": { "cost": 0, "prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": { "cached_tokens": 30 } },
+        "cost_breakdown": { "total_cost": 2 },
+        "currency": "USD",
+        "choices": [{ "message": { "content": "private extraction result" } }],
+        "metadata": { "customer": "private customer" }
+      },
+      "headers": {
+        "X-Request-ID": "request-id",
+        "x-requesty-request-id": "requesty-id",
+        "x-litellm-call-id": "litellm-id",
+        "x-litellm-response-cost": "3",
+        "authorization": "Bearer private-token",
+        "set-cookie": "session=private",
+        "x-provider-debug": "private trace"
+      },
+      "projected": {
+        "id": "receipt",
+        "body": {
+          "id": "body-id",
+          "usage": { "cost": 0, "prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": { "cached_tokens": 30 } },
+          "cost_breakdown": { "total_cost": 2 },
+          "currency": "USD"
+        },
+        "headers": {
+          "x-request-id": "request-id",
+          "x-requesty-request-id": "requesty-id",
+          "x-litellm-call-id": "litellm-id",
+          "x-litellm-response-cost": "3"
+        }
+      }
+    },
+    {
+      "name": "breakdown total and request ID fallback",
+      "status": 200,
+      "body": {
+        "id": 123,
+        "usage": { "cost": "0.01", "input_tokens": 50, "output_tokens": 10, "input_tokens_details": { "cached_tokens": 5 } },
+        "cost_breakdown": { "total_cost": 0.03, "cache_read_cost": 0.01, "currency": "USD" }
+      },
+      "headers": { "x-request-id": "request-id", "x-requesty-request-id": "requesty-id", "x-litellm-response-cost": "0.05" },
+      "projected": {
+        "id": "receipt",
+        "body": {
+          "id": 123,
+          "usage": { "cost": "0.01", "input_tokens": 50, "output_tokens": 10, "input_tokens_details": { "cached_tokens": 5 } },
+          "cost_breakdown": { "total_cost": 0.03, "cache_read_cost": 0.01, "currency": "USD" }
+        },
+        "headers": { "x-request-id": "request-id", "x-requesty-request-id": "requesty-id", "x-litellm-response-cost": "0.05" }
+      }
+    },
+    {
+      "name": "top-level foreign currency and Requesty ID fallback",
+      "status": 200,
+      "body": { "usage": { "cost": 1, "input_tokens": 5 }, "currency": "EUR" },
+      "headers": { "x-request-id": "", "x-requesty-request-id": "requesty-id", "x-litellm-call-id": "litellm-id", "x-litellm-response-cost": "2" },
+      "projected": {
+        "id": "receipt",
+        "body": { "usage": { "cost": 1, "input_tokens": 5 }, "currency": "EUR" },
+        "headers": { "x-requesty-request-id": "requesty-id", "x-litellm-call-id": "litellm-id", "x-litellm-response-cost": "2" }
+      }
+    },
+    {
+      "name": "LiteLLM cost and call ID header fallbacks",
+      "status": 200,
+      "body": { "id": null, "usage": { "cost": -1 }, "output_text": "private extraction result" },
+      "headers": { "x-litellm-response-cost": "2.85e-05", "x-litellm-call-id": "litellm-id" },
+      "projected": {
+        "id": "receipt",
+        "body": { "id": null, "usage": { "cost": -1 } },
+        "headers": { "x-litellm-response-cost": "2.85e-05", "x-litellm-call-id": "litellm-id" }
+      }
+    },
+    {
+      "name": "failed request with billing headers and a private body",
+      "status": 503,
+      "body": { "id": "private-body-id", "usage": { "cost": 90 }, "error": "private error detail" },
+      "headers": { "x-litellm-response-cost": "0.002", "x-request-id": "failed-request-id", "retry-after": "12", "set-cookie": "session=private" },
+      "projected": {
+        "id": "receipt",
+        "body": {},
+        "headers": { "x-litellm-response-cost": "0.002", "x-request-id": "failed-request-id" }
+      }
+    },
+    {
+      "name": "failed request with no accounting headers",
+      "status": 403,
+      "body": { "error": "private rejection detail" },
+      "headers": { "x-provider-debug": "private trace" },
+      "projected": { "id": "receipt", "body": {}, "headers": {} }
+    }
+  ]
+}

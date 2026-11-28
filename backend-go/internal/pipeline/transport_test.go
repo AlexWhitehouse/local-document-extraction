@@ -6,9 +6,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -93,5 +99,104 @@ func TestRetryAfter(t *testing.T) {
 		if got := retryAfterAt(c.Header, fixture.Now); got != want {
 			t.Errorf("retryAfterAt(%q) = %d, want %d", c.Header, got, want)
 		}
+	}
+}
+
+func TestUsageReceiptContract(t *testing.T) {
+	var fixture struct {
+		BodyFields  []string `json:"body_fields"`
+		HeaderNames []string `json:"header_names"`
+		Cases       []struct {
+			Name      string            `json:"name"`
+			Status    int               `json:"status"`
+			Body      json.RawMessage   `json:"body"`
+			Headers   map[string]string `json:"headers"`
+			Projected map[string]any    `json:"projected"`
+		} `json:"cases"`
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "usage_receipt.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	var fields []string
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[usageEnvelope]()) {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		fields = append(fields, name)
+	}
+	slices.Sort(fields)
+	slices.Sort(fixture.BodyFields)
+	if !slices.Equal(fields, fixture.BodyFields) {
+		t.Errorf("receipt body fields = %v, want %v", fields, fixture.BodyFields)
+	}
+	gotHeaders := slices.Sorted(slices.Values(usageHeaderNames[:]))
+	slices.Sort(fixture.HeaderNames)
+	if !slices.Equal(gotHeaders, fixture.HeaderNames) {
+		t.Errorf("receipt header names = %v, want %v", gotHeaders, fixture.HeaderNames)
+	}
+
+	for _, c := range fixture.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "source.png")
+			if err := os.WriteFile(source, []byte("source"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			wantOperation := "/extract/complete-with-usage"
+			if c.Status < 200 || c.Status >= 300 {
+				wantOperation = "/call/finish"
+			}
+			var receiptCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/next":
+					_ = json.NewEncoder(w).Encode(map[string]any{"stage": "extract", "task": ModelTask{
+						URL: "http://" + r.Host + "/provider", Source: source, Mime: "image/png",
+					}})
+				case "/provider":
+					_, _ = io.Copy(io.Discard, r.Body)
+					for name, value := range c.Headers {
+						w.Header().Set(name, value)
+					}
+					w.WriteHeader(c.Status)
+					_, _ = w.Write(c.Body)
+				case "/call/start":
+					_, _ = io.WriteString(w, `{"id":"receipt"}`)
+				case "/call/finish", "/extract/complete-with-usage":
+					receiptCalls.Add(1)
+					if r.URL.Path != wantOperation {
+						t.Errorf("receipt operation = %s, want %s", r.URL.Path, wantOperation)
+					}
+					var payload map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Error(err)
+						return
+					}
+					var receipt any = payload
+					if r.URL.Path == "/extract/complete-with-usage" {
+						receipt = payload["receipt"]
+					}
+					if !reflect.DeepEqual(receipt, c.Projected) {
+						t.Errorf("receipt = %#v, want %#v", receipt, c.Projected)
+					}
+				case "/failure":
+					if wantOperation != "/call/finish" {
+						t.Error("successful provider response reached the failure callback")
+					}
+				default:
+					t.Errorf("unexpected operation %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			engine := &Engine{Transport: NewTransport(nil, nil, 1, 1<<20, 1<<20)}
+			if err := engine.Run(t.Context(), RunRequest{Bridge: server.URL, Workspace: "workspace", Directory: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			if got := receiptCalls.Load(); got != 1 {
+				t.Errorf("receipt calls = %d, want 1", got)
+			}
+		})
 	}
 }
