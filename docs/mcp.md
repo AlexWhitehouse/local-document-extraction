@@ -107,5 +107,5 @@ Local automated evidence lives in `backend/src/mcp/authorization.bun.test.ts`, `
 - **403 / insufficient scope:** reconnect with the capability and check current Workspace membership/role. New scopes do not override roles.
 - **Approval changed/expired:** read the latest target and request a new approval with a new operation key.
 - **Unknown operation outcome:** inspect current product state; retry the same operation/status lookup for receipt recovery. Never silently repeat a sensitive action under a new key.
-- **Array/TEXT migration warnings:** Better Auth 1.7.7 can report these for its OAuth fields on repeated SQLite initialization. The repeated migration check completes successfully; these messages alone do not mean initialization failed.
+- **Array/TEXT migration warnings:** Better Auth 1.7 can report these for its OAuth fields on repeated SQLite initialization. The repeated migration check completes successfully; these messages alone do not mean initialization failed.
 - **429 / 503:** honor Retry-After and slow polling; check existing runtime admission and resource limits.
