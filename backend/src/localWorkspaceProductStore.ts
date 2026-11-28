@@ -1,4 +1,4 @@
-import { insertSubmittedSourceFile } from "./localSourceFileRecord";
+import { insertSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import { parseJson, type JsonValue } from "../../shared/json";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
@@ -41,7 +41,7 @@ import {
 import type { FieldDefinition } from "./lib/types";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
 import { newId } from "./lib/ids";
-import { listDocumentEntries, searchCandidates, type DocumentListQuery } from "./localDocumentListing";
+import { documentMetadataCondition, listDocumentEntries, type DocumentListQuery } from "./localDocumentListing";
 import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
 import type { StoredWorkspaceModelConfiguration } from "./workspaceModelConfiguration";
 
@@ -417,7 +417,7 @@ function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
 }
 
 const JOB_SUMMARY_SELECT = `SELECT j.id AS job_id, j.status, j.source_name, j.source_mime_type,
-    s.page_count AS source_file_page_count, (s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL)) AS source_retained,
+    s.page_count AS source_file_page_count, (${RETAINED_SOURCE_AVAILABLE_SQL}) AS source_retained,
     j.template_id, j.template_version,
     j.model_name, j.model_configuration_revision, j.error_code, j.error_message, j.created_at, j.updated_at, j.completed_at,
     j.current_attempt, j.completed_attempt, j.last_failed_attempt
@@ -946,7 +946,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         parameters.push(cursor.updatedAt, cursor.documentId);
       }
 
-      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const where = ` WHERE ${clauses.join(" AND ")}`;
 
       return database
         .query<LocalEvaluationDocumentSummary, SQLQueryBindings[]>(
@@ -1424,8 +1424,8 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
       database
         .query<LocalRetainedSourceFile, SQLQueryBindings[]>(
           `SELECT key AS source_file_key, retained_key AS retained_object_key, mime_type AS source_mime_type, name AS source_name
-       FROM source_files
-       WHERE job_id = ? AND retained = 1 AND (retained_key IS NOT NULL OR deleted_at IS NULL)
+       FROM source_files s
+       WHERE s.job_id = ? AND ${RETAINED_SOURCE_AVAILABLE_SQL}
        LIMIT 1`,
         )
         .get(jobId),
@@ -1625,46 +1625,13 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .map((row) => row.model_name),
     listDocumentEntries: (input) => listDocumentEntries(database, input),
     listExtractionJobs: (input = {}) => {
-      const search = (input.search ?? "").trim().toLowerCase();
-      const clauses: string[] = [];
-      const parameters: Array<string | number> = [];
-
-      if (search) {
-        const candidates = searchCandidates(database, "job_search", search);
-
-        if (candidates.kind === "none") return [];
-
-        if (candidates.kind === "rows") {
-          clauses.push("j.rowid IN (SELECT value FROM json_each(?))");
-          parameters.push(JSON.stringify(candidates.rowids));
-        }
-
-        const pattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-        clauses.push(`(LOWER(COALESCE(j.source_name, '')) LIKE ? ESCAPE '\\'
-            OR LOWER(j.id) LIKE ? ESCAPE '\\'
-            OR LOWER(j.template_id) LIKE ? ESCAPE '\\'
-            OR LOWER(j.status) LIKE ? ESCAPE '\\')`);
-        parameters.push(pattern, pattern, pattern, pattern);
-      }
+      const metadata = documentMetadataCondition(database, "j", input);
+      const clauses = [metadata.sql];
+      const parameters = [...metadata.parameters];
 
       if (input.status) {
         clauses.push("j.status = ?");
         parameters.push(input.status);
-      }
-
-      if (input.dateFrom) {
-        clauses.push("j.created_at >= ?");
-        parameters.push(`${input.dateFrom}T00:00:00.000Z`);
-      }
-
-      if (input.dateTo) {
-        clauses.push("j.created_at <= ?");
-        parameters.push(`${input.dateTo}T23:59:59.999Z`);
-      }
-
-      if (input.model) {
-        clauses.push("j.model_name = ?");
-        parameters.push(input.model);
       }
 
       if (input.cursor) {
@@ -1672,7 +1639,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         parameters.push(input.cursor.createdAt, input.cursor.jobId);
       }
 
-      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const where = ` WHERE ${clauses.join(" AND ")}`;
       // The limit is interpolated, so only a positive safe integer may reach the SQL text.
       const limit = Number.isSafeInteger(input.limit) && input.limit! > 0 ? ` LIMIT ${input.limit}` : "";
 
@@ -1790,7 +1757,7 @@ const RETAINED_ORIGINALS_SELECT = `SELECT * FROM (
     s.retained_key AS retained_object_key, CASE WHEN s.retained_key IS NULL THEN s.key END AS source_file_key,
     s.mime_type, s.name, COALESCE(j.status, p.status) IN ('completed', 'failed') AS settled
   FROM source_files s LEFT JOIN jobs j ON j.id = s.job_id LEFT JOIN document_packets p ON p.id = s.job_id
-  WHERE s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL) AND (j.id IS NOT NULL OR p.id IS NOT NULL)
+  WHERE ${RETAINED_SOURCE_AVAILABLE_SQL} AND (j.id IS NOT NULL OR p.id IS NOT NULL)
   UNION ALL
   SELECT 'evaluation_document', id, retained_object_key, CASE WHEN retained_object_key IS NULL THEN source_file_key END,
     source_mime_type, COALESCE(source_name, name), 1

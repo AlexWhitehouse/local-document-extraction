@@ -1,4 +1,4 @@
-import { insertSubmittedSourceFile, type SubmittedSourceFile } from "./localSourceFileRecord";
+import { insertSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, type SubmittedSourceFile } from "./localSourceFileRecord";
 import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { newId } from "./lib/ids";
 import type {
@@ -377,7 +377,7 @@ export function createDocumentProcessingStore(
     const retained = new Set(
       database
         .query<{ job_id: string }, SQLQueryBindings[]>(
-          "SELECT job_id FROM source_files WHERE job_id IN (SELECT value FROM json_each(?)) AND retained=1 AND (deleted_at IS NULL OR retained_key IS NOT NULL)",
+          `SELECT s.job_id FROM source_files s WHERE s.job_id IN (SELECT value FROM json_each(?)) AND ${RETAINED_SOURCE_AVAILABLE_SQL}`,
         )
         .all(ids)
         .map((row) => row.job_id),
