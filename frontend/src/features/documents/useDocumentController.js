@@ -754,7 +754,7 @@ export function useDocumentController({
   }
 
   useEffect(() => {
-    if (!hasApiAccess || !selectedDocumentId.trim() || shouldUseLiveUpdates) {
+    if (!scopeKey || !selectedDocumentId.trim() || shouldUseLiveUpdates) {
       return;
     }
 
@@ -805,7 +805,7 @@ export function useDocumentController({
         window.clearTimeout(timeoutId);
       }
     };
-  }, [hasApiAccess, reconciliation, selectedDocumentId, selectedDocument?.status, shouldUseLiveUpdates]);
+  }, [scopeKey, reconciliation, selectedDocumentId, selectedDocument?.status, shouldUseLiveUpdates]);
 
   return {
     navigation: {

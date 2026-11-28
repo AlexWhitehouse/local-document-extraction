@@ -203,17 +203,85 @@ describe("Workspace live updates with Document reconciliation", () => {
     expect(timer).toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
   });
 
-  it("does not poll selected live Extraction jobs while live updates are active", async () => {
-    installWebSocketStub();
-    const timeoutSpy = vi.spyOn(window, "setTimeout");
+  it("polls a selected processing Document during the initial handshake and stops when the socket opens", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
     const job = processingJob();
     const request = vi.fn(async (path) => (path === "/jobs/job_processing_1" ? job : jobList([job])));
+
+    renderController({ request, initialWorkspace: seeded(job) });
+    await act(async () => {});
+    request.mockClear();
+
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(request).toHaveBeenCalledExactlyOnceWith("/jobs/job_processing_1", { method: "GET" });
+    request.mockClear();
+
+    act(() => sockets[0].onopen());
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps polling a processing Document after the reconnect attempt starts", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const job = processingJob();
+    let details = job;
+    const request = vi.fn(async (path) => (path === "/jobs/job_processing_1" ? details : jobList([job])));
     const { controller } = renderController({ request, initialWorkspace: seeded(job) });
 
-    await waitFor(() => {
-      expect(controller().documentPage.selectedDocument?.status).toBe("processing");
+    await act(async () => {
+      sockets[0].onopen();
     });
-    expect(timeoutSpy.mock.calls.some(([, delay]) => delay >= 5000)).toBe(false);
+    act(() => sockets[0].onclose());
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(sockets).toHaveLength(2);
+    request.mockClear();
+    details = completedUpdate("2026-05-06T12:02:00.000Z");
+
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(request).toHaveBeenCalledWith("/jobs/job_processing_1", { method: "GET" });
+    expect(controller().documentPage.selectedDocument.status).toBe("completed");
+  });
+
+  it.each([
+    { change: "session", workspaceId: "ws_1", sessionId: "user_2" },
+    { change: "Workspace", workspaceId: "ws_2", sessionId: "user_1" },
+  ])("ignores an outstanding Document poll after a $change change", async ({ workspaceId, sessionId }) => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const job = processingJob();
+    const request = vi.fn(async (path) => (path === "/jobs/job_processing_1" ? job : jobList([job])));
+    const onController = vi.fn();
+    const props = { request, onController };
+
+    const { rerender } = render(
+      <DocumentControllerHarness {...props} workspaceId="ws_1" initialWorkspace={seeded(job)} />,
+    );
+
+    await act(async () => {});
+    const { promise, resolve } = Promise.withResolvers();
+    request.mockClear();
+    request.mockReturnValueOnce(promise);
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(request).toHaveBeenCalledExactlyOnceWith("/jobs/job_processing_1", { method: "GET" });
+
+    await act(async () => {
+      rerender(<DocumentControllerHarness {...props} workspaceId={workspaceId} sessionId={sessionId} />);
+    });
+    expect(sockets).toHaveLength(2);
+    act(() => {
+      sockets[1].onopen();
+      sockets[0].onopen();
+    });
+    request.mockClear();
+    await act(async () => {
+      resolve(completedUpdate("2026-05-06T12:02:00.000Z"));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(10000));
+
+    expect(request).not.toHaveBeenCalled();
+    expect(onController.mock.lastCall[0].documentPage.selectedDocument.status).toBe("processing");
   });
 
   it("backs off and retries fallback polling after a transient detail failure", async () => {
