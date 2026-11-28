@@ -23,6 +23,20 @@ const networkGlobals = ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"].m
   message: "Use the request function from the Workspace or app transport (lib/appRuntime.js).",
 }));
 
+const productErrorEnvelope = {
+  selector:
+    "CallExpression[callee.object.name='Response'][callee.property.name='json'] > ObjectExpression > Property[key.name='error']",
+  message: "Render product API errors with errorResponse or httpErrorResponse from lib/http.ts.",
+};
+
+// The product store registry and the control database own SQLite connections and their lifetimes.
+const sqliteConnection = {
+  selector: "NewExpression[callee.name='Database']",
+  message: "Open Workspace data through the product store registry or the control database owner.",
+};
+
+const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
+
 const unusedVariables = {
   argsIgnorePattern: "^_",
   caughtErrors: "none",
@@ -123,20 +137,19 @@ export default tseslint.config(
     files: ["backend/src/**/*.ts"],
     ignores: [
       "backend/src/**/*.test.ts",
+      "backend/src/testing/**",
+      "backend/src/testSupport/**",
       "backend/src/lib/http.ts",
       "backend/src/mcp/server.ts",
       "backend/src/mcp/authorization.ts",
     ],
     rules: {
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector:
-            "CallExpression[callee.object.name='Response'][callee.property.name='json'] > ObjectExpression > Property[key.name='error']",
-          message: "Render product API errors with errorResponse or httpErrorResponse from lib/http.ts.",
-        },
-      ],
+      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection],
     },
+  },
+  {
+    files: sqliteOwners,
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope] },
   },
   {
     files: ["backend/**/*.test.ts"],

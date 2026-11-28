@@ -39,7 +39,7 @@
 
 Follow the enforced anti-slop policy in `docs/agents/anti-slop.md`. `bun run lint` checks both existing ESLint rules and the vendored anti-slop rules.
 
-`bun run lint` also enforces architecture rules. Production modules must not form import cycles, cross runtime layers or export values that no other module imports. See `docs/dependency-graph.md` and ADR 0002. Environment reads, product API errors, spreadsheet generation and browser network access each have one owner. See `docs/adr/0003-lint-enforced-ownership.md`.
+`bun run lint` also enforces architecture rules. Production modules must not form import cycles, cross runtime layers or export values that no other module imports. See `docs/dependency-graph.md` and ADR 0002. Environment reads, product API errors, spreadsheet generation, SQLite connections and browser network access each have one owner. See `docs/adr/0003-lint-enforced-ownership.md`.
 
 ### UI guidelines
 
