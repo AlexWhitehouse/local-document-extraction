@@ -555,9 +555,10 @@ test("OAuth requires the client's exact registered callback and PKCE after open 
       [invalidField]: invalidField === "redirect_uri" ? "https://other-client.example/callback" : verifier,
     });
 
-    expect(response.status).toBe(invalidField === "redirect_uri" ? 400 : 401);
+    // RFC 7636 section 4.6: a failed PKCE check is invalid_grant, like a redirect mismatch.
+    expect(response.status).toBe(400);
     const error = await response.json();
-    expect(error).toMatchObject({ error: invalidField === "redirect_uri" ? "invalid_grant" : "invalid_request" });
+    expect(error).toMatchObject({ error: "invalid_grant" });
     expect(error).not.toHaveProperty("access_token");
   }
 

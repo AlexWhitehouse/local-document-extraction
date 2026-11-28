@@ -143,7 +143,7 @@ export async function parseLocalMultipartSubmission({
       return;
     }
 
-    state.document = { mimeType: info.mimeType, name: info.filename, size: 0 };
+    state.document = { mimeType: info.mimeType, name: info.filename ?? "", size: 0 };
     stream.on("data", (chunk: Buffer) => {
       state.document!.size += chunk.byteLength;
     });
