@@ -2,7 +2,7 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject, type JsonValue } from "../../shared/json";
-import { HttpError, toHttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import {
   parseS3SourceStorageLocation,
   type S3SourceStorageConfiguration,
@@ -160,10 +160,7 @@ export function createWorkspaceSourceStorageHttp({
         const allowed = test ? ["POST"] : ["GET", "PUT", "DELETE"];
 
         if (!allowed.includes(request.method))
-          return Response.json(
-            { error: { code: "method_not_allowed", message: "Method not allowed" } },
-            { status: 405, headers: { ...noStore, allow: allowed.join(", ") } },
-          );
+          return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: allowed.join(", ") });
         const current = destinations.current(workspaceId);
 
         if (request.method === "GET") return represent(workspaceId, current);
@@ -221,7 +218,7 @@ export function createWorkspaceSourceStorageHttp({
 
         if (!(error instanceof HttpError)) console.error("Workspace storage request failed", error);
 
-        return httpErrorResponse(toHttpError(error));
+        return httpErrorResponse(toHttpError(error), noStore);
       }
     },
   };
@@ -241,13 +238,6 @@ function probeFailureResponse(failure: ProbeFailure): Response {
   return Response.json(
     { error: { code: "source_storage_test_failed", message: failure.message, stage: failure.stage } },
     { status: 422, headers: noStore },
-  );
-}
-
-function httpErrorResponse(error: HttpError): Response {
-  return Response.json(
-    { error: { code: error.code, message: error.message } },
-    { status: error.status, headers: noStore },
   );
 }
 

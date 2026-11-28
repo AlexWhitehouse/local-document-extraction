@@ -17,7 +17,7 @@ import {
 } from "../../shared/evaluationEvidence";
 import { assistTemplate, ASSISTANCE_LIMITS, suggestTemplateRequests } from "./consumer/templateAssistance";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
@@ -408,21 +408,27 @@ export async function handleTemplateSuggestions({
         );
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
-          return fail(499, "template_suggestions_cancelled", "Suggestions were cancelled or reached their deadline.");
+          return errorResponse(
+            499,
+            "template_suggestions_cancelled",
+            "Suggestions were cancelled or reached their deadline.",
+            noStore,
+          );
 
-        if (error instanceof HttpError) return fail(error.status, error.code, error.message);
+        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
         if (error instanceof LocalWorkspaceOperationError)
-          return fail(
+          return errorResponse(
             409,
             "template_assistance_evidence_unavailable",
             "The selected Workspace or job is being deleted.",
+            noStore,
           );
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-          return fail(502, "template_suggestions_failed", "The configured model could not suggest requests.");
+          return errorResponse(502, "template_suggestions_failed", "The configured model could not suggest requests.", noStore);
 
-        return fail(500, "template_suggestions_failed", "Suggestions failed.");
+        return errorResponse(500, "template_suggestions_failed", "Suggestions failed.", noStore);
       } finally {
         jobOperation?.release();
       }
@@ -656,29 +662,37 @@ export async function handleTemplateAssistance({
         );
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
-          return fail(
+          return errorResponse(
             499,
             "template_assistance_cancelled",
             "Template assistance was cancelled or reached its deadline. Your draft is unchanged.",
+            noStore,
           );
 
-        if (error instanceof HttpError) return fail(error.status, error.code, error.message);
+        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
         if (error instanceof LocalWorkspaceOperationError)
-          return fail(
+          return errorResponse(
             409,
             "template_assistance_evidence_unavailable",
             "The selected Workspace or job is being deleted. Retry or explicitly remove that evidence.",
+            noStore,
           );
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-          return fail(
+          return errorResponse(
             502,
             "template_assistance_failed",
             "The configured model could not complete assistance. Check Workspace model configuration or try again; your draft is unchanged.",
+            noStore,
           );
 
-        return fail(500, "template_assistance_failed", "Template assistance failed. Retry; your draft is unchanged.");
+        return errorResponse(
+          500,
+          "template_assistance_failed",
+          "Template assistance failed. Retry; your draft is unchanged.",
+          noStore,
+        );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
         jobOperation?.release();
@@ -690,8 +704,4 @@ export async function handleTemplateAssistance({
   response.headers.set("cache-control", "no-store");
 
   return response;
-}
-
-function fail(status: number, code: string, message: string) {
-  return Response.json({ error: { code, message } }, { status, headers: noStore });
 }

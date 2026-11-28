@@ -15,7 +15,7 @@ import type { LocalMailSink } from "./localMailSink";
 import { createLocalAuthRateLimitStorage } from "./localAuthRateLimit";
 import { LOCAL_AUTH_CLIENT_ADDRESS_HEADER, localAuthRequestHeaders } from "./localAuthClientAddress";
 import { createMcpProviderPolicy, type McpAuthorization, type McpConfiguration } from "./mcp/authorization";
-import { HttpError } from "./lib/http";
+import { HttpError, httpErrorResponse } from "./lib/http";
 
 type LocalAuthLogger = {
   error(message: string, cause: unknown): void;
@@ -333,7 +333,7 @@ export async function createLocalAuth({
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
 
-          return Response.json({ error: { code: error.code, message: error.message } }, { status: error.status });
+          return httpErrorResponse(error);
         }
       }, { resource: mcpPolicy.resource, requiredScopes: ["workspace:read"] })(request),
     };

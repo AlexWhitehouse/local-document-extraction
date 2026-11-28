@@ -1,13 +1,11 @@
 import { parseJson, type JsonValue } from "../../shared/json";
-import { HttpError, toHttpError } from "./lib/http";
+import { errorResponse, HttpError } from "./lib/http";
 import type { LocalAuth } from "./localAuth";
 import { commitDelegatedProductMutation, authorizeWorkspaceUser, type DelegatedProductAccess } from "./localActor";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import {
-  LocalWorkspaceProductDataAccessError,
-  type LocalWorkspaceProductDataAccess,
-} from "./localWorkspaceProductDataAccess";
+import { workspaceSettingsErrorResponse } from "./localProductHttpAccess";
+import type { LocalWorkspaceProductDataAccess } from "./localWorkspaceProductDataAccess";
 import { buildChatCompletionsUrl, readRunResultContent } from "./consumer/modelGateway";
 import {
   createWorkspaceCredentialVault,
@@ -54,10 +52,7 @@ export async function handleWorkspaceModelConfiguration(input: {
     const allowed = input.test ? ["POST"] : ["GET", "PUT", "DELETE"];
 
     if (!allowed.includes(request.method))
-      return Response.json(
-        { error: { code: "method_not_allowed", message: "Method not allowed" } },
-        { status: 405, headers: { ...noStore, allow: allowed.join(", ") } },
-      );
+      return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: allowed.join(", ") });
 
     return await input.access.run(
       { workspaceId, mode: request.method === "PUT" ? "create" : "existing" },
@@ -173,21 +168,7 @@ export async function handleWorkspaceModelConfiguration(input: {
       },
     );
   } catch (error) {
-    const safe =
-      error instanceof LocalWorkspaceProductDataAccessError
-        ? error.code === "unexpected"
-          ? toHttpError(error.cause)
-          : new HttpError(
-              503,
-              "workspace_product_store_unavailable",
-              "Workspace product storage is temporarily unavailable.",
-            )
-        : toHttpError(error);
-
-    return Response.json(
-      { error: { code: safe.code, message: safe.message } },
-      { status: safe.status, headers: noStore },
-    );
+    return workspaceSettingsErrorResponse(error);
   }
 }
 

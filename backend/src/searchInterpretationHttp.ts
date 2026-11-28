@@ -2,7 +2,7 @@ import { isJsonArray, isJsonObject, isString, parseJson, type JsonValue } from "
 import { SEARCH_LIMITS, isIsoDate } from "../../shared/documentSearch";
 import { interpretCommand, type InterpretationSegment } from "./consumer/searchInterpretation";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import {
   workspaceModelForRole,
@@ -128,25 +128,26 @@ export async function handleSearchInterpretation({
 
       return Response.json({ interpretation }, { headers: noStore });
     } catch (error) {
-      if (cancelled.aborted) return fail(499, "request_cancelled", "The request was cancelled.");
+      if (cancelled.aborted) return errorResponse(499, "request_cancelled", "The request was cancelled.", noStore);
 
       if (deadline.aborted || error instanceof ExtractionCancelledError)
-        return fail(502, "search_interpretation_failed", "The configured model didn't respond in time. Try again.");
+        return errorResponse(
+          502,
+          "search_interpretation_failed",
+          "The configured model didn't respond in time. Try again.",
+          noStore,
+        );
 
-      if (error instanceof HttpError) return fail(error.status, error.code, error.message);
+      if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
       if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-        return fail(502, "search_interpretation_failed", "The configured model couldn't interpret this request.");
+        return errorResponse(502, "search_interpretation_failed", "The configured model couldn't interpret this request.", noStore);
 
-      return fail(500, "search_interpretation_failed", "The request couldn't be interpreted.");
+      return errorResponse(500, "search_interpretation_failed", "The request couldn't be interpreted.", noStore);
     }
   });
 
   response.headers.set("cache-control", "no-store");
 
   return response;
-}
-
-function fail(status: number, code: string, message: string) {
-  return Response.json({ error: { code, message } }, { status, headers: noStore });
 }

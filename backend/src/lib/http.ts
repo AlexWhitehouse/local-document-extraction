@@ -29,8 +29,8 @@ export function errorResponse(status: number, code: string, message: string, hea
   return Response.json({ error: { code, message } }, { status, headers });
 }
 
-export function httpErrorResponse(error: HttpError): Response {
-  return errorResponse(error.status, error.code, error.message);
+export function httpErrorResponse(error: HttpError, headers?: HeadersInit): Response {
+  return errorResponse(error.status, error.code, error.message, headers);
 }
 
 export const routeNotFound = () => errorResponse(404, "not_found", "Route not found");
