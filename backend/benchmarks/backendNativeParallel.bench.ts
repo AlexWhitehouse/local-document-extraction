@@ -1,5 +1,7 @@
 import { performance } from "node:perf_hooks";
 
+import { backendTestCommand } from "../scripts/runBackendTests";
+
 const workerCounts = [2, 4];
 
 const results = [];
@@ -39,16 +41,7 @@ async function measureLane(workers: number): Promise<{
   const startedAt = performance.now();
 
   const child = Bun.spawn(
-    [
-      process.execPath,
-      "test",
-      "--isolate",
-      `--parallel=${workers}`,
-      "--max-concurrency=1",
-      "--retry=0",
-      "--no-orphans",
-      "--path-ignore-patterns=**/localRuntimeSmoke.bun.test.ts",
-    ],
+    backendTestCommand({ smoke: "exclude", args: [`--parallel=${workers}`] }),
     {
       cwd: new URL("..", import.meta.url).pathname,
       stderr: "pipe",

@@ -131,18 +131,18 @@ With the default `LOCAL_ANALYTICS_ENABLED=true`, `.local/analytics/YYYY-MM-DD.js
 
 ## Tests
 
-From the repository root, `bun run test` runs backend and frontend suites. Run these backend-only commands from `backend/`:
+From the repository root, `bun run test` runs tooling, builds the Go binaries, and runs backend and frontend tests. Run `bun run build:go` from the root before using the backend-only commands below from `backend/`.
 
 | Command | Use it to |
 | --- | --- |
-| `bun run test` | Run the whole backend suite, then the full-app smoke test. |
+| `bun run test` | Run the backend suites with two workers, then run the full-app smoke test on its own. |
 | `bun run test:agent [file] [-t name]` | Run tests with quiet output: only failures and the summary are shown. |
 | `bun run test:target <filter>` | Run matching tests, stopping at the first failure. |
-| `bun run test:bun:changed` | Run tests affected by changes since `HEAD` (or `BUN_CHANGED_BASE`). |
-| `bun run test:evidence` | Run the full suite serially in a fixed order, writing JUnit, timings, and coverage to `.scratch/ci/backend/`. This is the CI lane. |
-| `bun run test:bun:flake` | Rerun the suite in random orders to find flaky tests. Reproduce a run with the command it prints, for example `BUN_TEST_SEED=90909 BUN_TEST_RERUNS=20 bun run test:bun:flake`. |
+| `bun run test:bun:changed` | Run tests affected by changes since `HEAD` (or `BUN_CHANGED_BASE`), excluding the smoke test. |
+| `bun run test:evidence` | Run the full suite, including the smoke test, with automatic parallelism and a fixed randomization seed. This CI lane writes JUnit, timings, and coverage to `.scratch/ci/backend/` by default. |
+| `bun run test:bun:flake` | Rerun tests, excluding the smoke test, in random orders to find flakes. Reproduce a run with the command it prints, for example `BUN_TEST_SEED=90909 BUN_TEST_RERUNS=20 bun run test:bun:flake`. |
 
-From the root, `bun run check:agent` runs typecheck, lint, backend tests, and frontend tests concurrently. It reports every result.
+From the root, `bun run check:agent` builds the Go binaries, then runs typecheck, lint, backend tests, and frontend tests concurrently. It reports every check result.
 
 The backend coverage floor is in `backend/coverage-baseline.json`. Raise it manually when coverage improves. No process updates it automatically.
 

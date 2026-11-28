@@ -13,6 +13,7 @@ import {
   type CoverageBaseline,
   type LcovSummary,
 } from "./backendTestEvidence";
+import { backendTestCommand } from "./runBackendTests";
 
 const backendDirectory = resolve(import.meta.dir, "..");
 
@@ -123,26 +124,23 @@ async function runEvidenceTests() {
 
   try {
     const child = Bun.spawn(
-      [
-        process.execPath,
-        "--no-env-file",
-        "test",
-        "--isolate",
-        "--parallel",
-        "--max-concurrency=1",
-        "--retry=0",
-        "--no-orphans",
-        "--randomize",
-        `--seed=${deterministicSeed}`,
-        "--coverage",
-        "--coverage-reporter=text",
-        "--coverage-reporter=lcov",
-        `--coverage-dir=${coverageDirectory}`,
-        "--reporter=junit",
-        `--reporter-outfile=${junit.name}`,
-        `--timings=${timings.name}`,
-        "--update-timings",
-      ],
+      backendTestCommand({
+        smoke: "include",
+        noEnvFile: true,
+        args: [
+          "--parallel",
+          "--randomize",
+          `--seed=${deterministicSeed}`,
+          "--coverage",
+          "--coverage-reporter=text",
+          "--coverage-reporter=lcov",
+          `--coverage-dir=${coverageDirectory}`,
+          "--reporter=junit",
+          `--reporter-outfile=${junit.name}`,
+          `--timings=${timings.name}`,
+          "--update-timings",
+        ],
+      }),
       {
         cwd: backendDirectory,
         env: sanitizedTestEnvironment({

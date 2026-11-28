@@ -100,7 +100,12 @@ describe("backend test evidence", () => {
     }
 
     try {
-      for (const file of ["backend/scripts/runBackendTestEvidence.ts", "backend/scripts/backendTestEvidence.ts", "shared/json.ts"]) {
+      for (const file of [
+        "backend/scripts/runBackendTestEvidence.ts",
+        "backend/scripts/backendTestEvidence.ts",
+        "backend/scripts/runBackendTests.ts",
+        "shared/json.ts",
+      ]) {
         const destination = join(fixture, file);
         await mkdir(dirname(destination), { recursive: true });
         await copyFile(resolve(import.meta.dir, "../../..", file), destination);

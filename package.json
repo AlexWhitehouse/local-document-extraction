@@ -12,7 +12,7 @@
     "benchmark:bun-runtime": "bun run --cwd backend benchmark:bun-runtime",
     "benchmark:loopback-saturation": "bun run --cwd backend benchmark:loopback-saturation",
     "build": "bun run build:go && bun run --cwd frontend build",
-    "check:agent": "bun backend/scripts/runAgentChecks.ts",
+    "check:agent": "bun run build:go && bun backend/scripts/runAgentChecks.ts",
     "ci": "bun run ci:quality && bun run test:e2e",
     "ci:quality": "bun run test:tooling && bun run typecheck && bun run lint && bun run build && bun run --cwd backend test:evidence && bun run --cwd frontend test:coverage",
     "dev": "bun run build:go && bun --watch backend/src/server.ts",
