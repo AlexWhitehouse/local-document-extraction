@@ -5,9 +5,9 @@ import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { Dropzone } from "../ui/Dropzone.jsx";
 import { Badge } from "../ui/Status.jsx";
-import { LoadingState } from "../ui/States.jsx";
+import { ErrorState, LoadingState } from "../ui/States.jsx";
 import { useAsyncAction } from "../ui/useAsyncAction";
-import { DelegatedCard, DelegatedLoadFailure, ImpersonationNotice } from "./DelegatedCard.jsx";
+import { DelegatedCard, ImpersonationNotice } from "./DelegatedCard.jsx";
 import { clientName, formatDateTime } from "./delegationFormat.js";
 import { useDelegatedResource } from "./useDelegatedResource.js";
 
@@ -54,7 +54,12 @@ export function UploadPage({ requests, uploadId, isImpersonating, toast }) {
             This link doesn&apos;t exist, belongs to another account, or its app was disconnected.
           </Callout>
         ) : (
-          <DelegatedLoadFailure error={upload.error} fallback="Couldn't load this upload link." onRetry={upload.reload} />
+          <ErrorState
+            variant="panel"
+            error={upload.error}
+            fallback="Couldn't load this upload link."
+            onRetry={upload.reload}
+          />
         )}
       </DelegatedCard>
     );

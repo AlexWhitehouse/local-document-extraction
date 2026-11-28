@@ -4,9 +4,9 @@ import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { CheckboxField, Field, Select } from "../ui/Field.jsx";
 import { Badge } from "../ui/Status.jsx";
-import { LoadingState } from "../ui/States.jsx";
+import { ErrorState, LoadingState } from "../ui/States.jsx";
 import { useAsyncAction } from "../ui/useAsyncAction";
-import { DelegatedCard, DelegatedLoadFailure, DelegatedSignedInAs, ImpersonationNotice } from "./DelegatedCard.jsx";
+import { DelegatedCard, DelegatedSignedInAs, ImpersonationNotice } from "./DelegatedCard.jsx";
 import { callbackDestination, clientHost, clientName, provenanceLabel, scopeDescriptors } from "./delegationFormat.js";
 import { consentRedirectTarget } from "./delegationRequests.js";
 import { useDelegatedResource } from "./useDelegatedResource.js";
@@ -43,7 +43,7 @@ export function ConsentPage({ requests, oauthQuery, account, isImpersonating, to
   if (consent.status === "error") {
     return (
       <DelegatedCard eyebrow="Connect app" title="Connect app">
-        <DelegatedLoadFailure error={consent.error} fallback="Couldn't load this request." onRetry={consent.reload} />
+        <ErrorState variant="panel" error={consent.error} fallback="Couldn't load this request." onRetry={consent.reload} />
       </DelegatedCard>
     );
   }

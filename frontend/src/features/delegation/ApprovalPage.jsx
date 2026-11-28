@@ -7,9 +7,9 @@ import { Button, IconButton } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { Field, TextInput } from "../ui/Field.jsx";
 import { Badge } from "../ui/Status.jsx";
-import { LoadingState } from "../ui/States.jsx";
+import { ErrorState, LoadingState } from "../ui/States.jsx";
 import { useAsyncAction } from "../ui/useAsyncAction";
-import { DelegatedCard, DelegatedLoadFailure, ImpersonationNotice } from "./DelegatedCard.jsx";
+import { DelegatedCard, ImpersonationNotice } from "./DelegatedCard.jsx";
 import { approvalGatewayUrl, clientName, formatDateTime, parameterRows } from "./delegationFormat.js";
 import { useDelegatedResource } from "./useDelegatedResource.js";
 
@@ -74,7 +74,12 @@ export function ApprovalPage({ requests, approvalId, isImpersonating, toast }) {
             This request doesn&apos;t exist, belongs to another account, or its app was disconnected.
           </Callout>
         ) : (
-          <DelegatedLoadFailure error={approval.error} fallback="Couldn't load this request." onRetry={approval.reload} />
+          <ErrorState
+            variant="panel"
+            error={approval.error}
+            fallback="Couldn't load this request."
+            onRetry={approval.reload}
+          />
         )}
       </DelegatedCard>
     );

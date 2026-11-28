@@ -300,7 +300,10 @@ describe("MCP connect: consent", () => {
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
 
-    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    const panel = await screen.findByRole("alert");
+    expect(panel.className).toBe("ui-state ui-state-panel ui-error-state");
+    expect(within(panel).getByText("Couldn't load this request.")).toBeTruthy();
+    await user.click(within(panel).getByRole("button", { name: "Try again" }));
 
     expect(await screen.findByRole("heading", { name: "Connect Claude" })).toBeTruthy();
   });
@@ -565,6 +568,22 @@ describe("Connected apps", () => {
     expect(await screen.findByText("Claude")).toBeTruthy();
     expect(screen.queryByText(/No apps are connected/)).toBeNull();
   });
+});
+
+it.each([
+  ["/mcp/approvals/ap_1", "Couldn't load this request."],
+  ["/mcp/uploads/up_1", "Couldn't load this upload link."],
+])("shows a retry panel when %s cannot load", async (path, fallback) => {
+  const apiPath = `/v1${path}`;
+  routes[`GET ${apiPath}`] = () => failure("internal", 500);
+  const user = userEvent.setup();
+  renderAt(path);
+
+  const panel = await screen.findByRole("alert");
+  expect(panel.className).toBe("ui-state ui-state-panel ui-error-state");
+  expect(within(panel).getByText(fallback)).toBeTruthy();
+  await user.click(within(panel).getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(requestsTo("GET", apiPath)).toHaveLength(2));
 });
 
 describe("Approval requests", () => {
