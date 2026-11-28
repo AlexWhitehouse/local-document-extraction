@@ -1,5 +1,9 @@
 const UNTITLED_WORKSPACE_NAME = "Untitled workspace";
 
+export function getWorkspaceName(workspace) {
+  return String(workspace.name || UNTITLED_WORKSPACE_NAME);
+}
+
 export function getWorkspaceContextDisplay({
   hasApiAccess,
   workspaceId,
@@ -10,7 +14,7 @@ export function getWorkspaceContextDisplay({
 }) {
   const acceptedEntries = userWorkspaces.map((workspace) => ({
     id: String(workspace.id || ""),
-    name: String(workspace.name || UNTITLED_WORKSPACE_NAME),
+    name: getWorkspaceName(workspace),
     connected: String(workspace.id || "") === workspaceId,
     type: "workspace",
     role: String(workspace.role || ""),
@@ -78,9 +82,8 @@ export function getWorkspaceContextDisplay({
 export function selectAcceptedWorkspaceContext(workspace) {
   return {
     workspaceId: String(workspace.id || ""),
-    workspaceName: String(workspace.name || UNTITLED_WORKSPACE_NAME),
+    workspaceName: getWorkspaceName(workspace),
     selectedWorkspaceInvitationId: "",
-    apiKey: "",
   };
 }
 
@@ -119,40 +122,7 @@ export function getWorkspaceMemberPermissions(role) {
   return {
     canListUsers: canManage || normalizedRole === "member",
     canManage,
-    isOwner: normalizedRole === "owner",
   };
-}
-
-export function canShowWorkspaceUserAction(permissions, targetRole) {
-  const role = String(targetRole || "")
-    .trim()
-    .toLowerCase();
-
-  return role === "owner" ? permissions.isOwner : permissions.canManage;
-}
-
-export function getWorkspaceUserActions(permissions, targetRole) {
-  const role = String(targetRole || "")
-    .trim()
-    .toLowerCase();
-
-  if (role === "owner") {
-    return permissions.isOwner ? ["make_admin"] : [];
-  }
-
-  if (role === "admin") {
-    if (permissions.isOwner) return ["remove_user", "make_member", "make_owner"];
-
-    return permissions.canManage ? ["remove_user", "make_owner"] : [];
-  }
-
-  if (role === "member") {
-    if (permissions.isOwner) return ["remove_user", "make_admin", "make_owner"];
-
-    if (permissions.canManage) return ["remove_user"];
-  }
-
-  return [];
 }
 
 export function formatRoleLabel(value) {

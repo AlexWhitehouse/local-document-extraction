@@ -27,7 +27,6 @@ var ErrInvalid = errors.New("PDF could not be opened")
 var ErrEncrypted = errors.New("PDF is encrypted")
 
 type Library struct {
-	initLibrary      func()
 	loadDocument     func(data unsafe.Pointer, size uintptr, password unsafe.Pointer) uintptr
 	lastError        func() uint32
 	securityRevision func(document uintptr) int32
@@ -62,6 +61,7 @@ type Library struct {
 	formInfo []byte
 	// FPDF_FILEWRITE version 1 for saves: an int version, then WriteBlock.
 	fileWrite []byte
+	save      *saveBuffer
 }
 
 // Open loads the shared library once per worker process.
@@ -76,9 +76,10 @@ func Open(path string) (library *Library, err error) {
 			library, err = nil, fmt.Errorf("incompatible PDFium library: %v", recovered)
 		}
 	}()
-	l := &Library{}
+	l := &Library{save: &saveBuffer{}}
+	var initLibrary func()
 	bind := func(target any, name string) { purego.RegisterLibFunc(target, handle, name) }
-	bind(&l.initLibrary, "FPDF_InitLibrary")
+	bind(&initLibrary, "FPDF_InitLibrary")
 	bind(&l.loadDocument, "FPDF_LoadMemDocument64")
 	bind(&l.lastError, "FPDF_GetLastError")
 	bind(&l.securityRevision, "FPDF_GetSecurityHandlerRevision")
@@ -118,8 +119,8 @@ func Open(path string) (library *Library, err error) {
 		return nil, err
 	}
 	binary.NativeEndian.PutUint32(l.fileWrite, 1)
-	binary.NativeEndian.PutUint64(l.fileWrite[8:], uint64(purego.NewCallback(writeBlock)))
-	l.initLibrary()
+	binary.NativeEndian.PutUint64(l.fileWrite[8:], uint64(purego.NewCallback(l.save.writeBlock)))
+	initLibrary()
 	return l, nil
 }
 
@@ -327,19 +328,19 @@ func scanlines(pixels []byte, w, h, stride int) *Raster {
 	return &Raster{Width: w, Height: h, Gray: gray, Rows: rows}
 }
 
-// The worker is single-threaded, so one sink serves the only save in progress.
-var saved struct {
+// PDFium calls the library's writer synchronously during a save.
+type saveBuffer struct {
 	data     []byte
 	limit    int
 	exceeded bool
 }
 
-func writeBlock(_ uintptr, data unsafe.Pointer, size uintptr) uintptr {
-	if size > uintptr(saved.limit-len(saved.data)) {
-		saved.exceeded = true
+func (s *saveBuffer) writeBlock(_ uintptr, data unsafe.Pointer, size uintptr) uintptr {
+	if size > uintptr(s.limit-len(s.data)) {
+		s.exceeded = true
 		return 0
 	}
-	saved.data = append(saved.data, unsafe.Slice((*byte)(data), size)...)
+	s.data = append(s.data, unsafe.Slice((*byte)(data), size)...)
 	return 1
 }
 
@@ -359,16 +360,17 @@ func (d *Document) Subset(pages []int, limit int) ([]byte, error) {
 	if l.importPages(subset, d.handle, unsafe.Pointer(&indices[0]), uintptr(len(indices)), 0) == 0 {
 		return nil, ErrInvalid
 	}
-	saved.data, saved.limit, saved.exceeded = make([]byte, 0, 1<<16), limit, false
-	defer func() { saved.data = nil }()
+	save := l.save
+	*save = saveBuffer{data: make([]byte, 0, 1<<16), limit: limit}
+	defer func() { *save = saveBuffer{} }()
 	const noIncremental = 2
 	ok := l.saveAsCopy(subset, unsafe.Pointer(&l.fileWrite[0]), noIncremental) != 0
 	// PDFium can report success after WriteBlock refused data.
-	if saved.exceeded {
+	if save.exceeded {
 		return nil, ErrLimit
 	}
 	if !ok {
 		return nil, ErrInvalid
 	}
-	return saved.data, nil
+	return save.data, nil
 }

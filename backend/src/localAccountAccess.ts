@@ -1,11 +1,15 @@
 import type { Database } from "bun:sqlite";
 
+import { hasAvailableWorkspaceInvitation, normalizeInvitationEmail } from "./workspaceInvitationQueries";
+
 /** Installation access is independent of the account-management admin role. */
 export function createLocalAccountAccess(database: Database, {
   signupEnabled = true,
   adminEmails = [],
 }: { signupEnabled?: boolean; adminEmails?: string[] } = {}) {
   const configuredEmails = new Set(adminEmails.map((email) => email.trim().toLowerCase()));
+
+  const isConfiguredAdminEmail = (email: string) => configuredEmails.has(email.trim().toLowerCase());
 
   const hasTable = (name: string) => Boolean(database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
 
@@ -14,15 +18,15 @@ export function createLocalAccountAccess(database: Database, {
   const isInstallationAdmin = (userId: string) => {
     const user = account(userId);
 
-    return Boolean(user && (user.role === "admin" || configuredEmails.has(user.email.trim().toLowerCase())));
+    return Boolean(user && (user.role === "admin" || isConfiguredAdminEmail(user.email)));
   };
 
-  const hasPendingInvitation = (email: string) => hasTable("workspace_invitations") && Boolean(database.query(
-    "SELECT 1 FROM workspace_invitations WHERE email = ? AND status = 'pending' AND expires_at > ? LIMIT 1",
-  ).get(email.trim().toLowerCase(), new Date().toISOString()));
+  const hasPendingInvitation = (email: string) =>
+    hasTable("workspace_invitations") && hasAvailableWorkspaceInvitation(database, normalizeInvitationEmail(email));
 
   return {
-    canRegister: (email: string) => signupEnabled || configuredEmails.has(email.trim().toLowerCase()) || hasPendingInvitation(email),
+    isConfiguredAdminEmail,
+    canRegister: (email: string) => signupEnabled || isConfiguredAdminEmail(email) || hasPendingInvitation(email),
     canCreateWorkspaces: (userId: string) => signupEnabled || isInstallationAdmin(userId),
     qualifies: (userId: string) => {
       if (signupEnabled || isInstallationAdmin(userId)) return true;

@@ -91,7 +91,7 @@ function RowDetail({ item, filter }) {
   return item.sub ? <span className="palette-row-sub">{item.sub}</span> : null;
 }
 
-export function PaletteOption({ item, listboxId, highlighted, filter, onActivate, onHighlight }) {
+function PaletteOption({ item, listboxId, highlighted, filter, onActivate, onHighlight }) {
   const RowIcon = ROW_ICONS[item.kind] || PlayIcon;
   const hint = item.kind === "ask" ? null : ["document", "template"].includes(item.kind) ? "Open" : null;
 
@@ -136,7 +136,7 @@ export function PaletteOption({ item, listboxId, highlighted, filter, onActivate
 }
 
 // Options grouped under small headings. The listbox itself belongs to the palette.
-export function OptionGroups({ items, listboxId, highlightIndex, filter, onActivate, onHighlight }) {
+function OptionGroups({ items, listboxId, highlightIndex, filter, onActivate, onHighlight }) {
   const groups = [];
 
   items.forEach((item, index) => {

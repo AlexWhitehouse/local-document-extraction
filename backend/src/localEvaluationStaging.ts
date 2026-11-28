@@ -1,0 +1,92 @@
+import { randomUUID } from "node:crypto";
+import type { Dirent } from "node:fs";
+import { readdir, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
+import { ensurePrivateStateDirectory } from "./localStatePaths";
+
+type EvaluationStagingPurpose = "evaluation" | "evaluation-document";
+
+export function evaluationStagingDirectory(stateDirectory: string, purpose: EvaluationStagingPurpose): string {
+  return resolve(stateDirectory, "temporary", purpose === "evaluation" ? "evaluations" : "evaluation-documents");
+}
+
+export function newTemporaryUploadPath(directory: string): string {
+  return join(directory, `${randomUUID()}.upload`);
+}
+
+type SweepOptions = {
+  readDirectory?: (directory: string) => Promise<Dirent[]>;
+  remove?: (path: string) => Promise<void>;
+  tolerateUnreadableDirectory?: boolean;
+};
+
+/** Tracks temporary Sources for one Evaluation staging directory. */
+export function createEvaluationStaging(stateDirectory: string, purpose: EvaluationStagingPurpose) {
+  const directory = evaluationStagingDirectory(stateDirectory, purpose);
+  const owned = new Set<string>();
+  let uploading = 0;
+
+  async function duringUpload<T>(upload: () => Promise<T>): Promise<T> {
+    uploading += 1;
+
+    try {
+      return await upload();
+    } finally {
+      uploading -= 1;
+    }
+  }
+
+  return {
+    async initialize() {
+      await ensurePrivateStateDirectory(stateDirectory, { recursive: true });
+      await ensurePrivateStateDirectory(join(stateDirectory, "temporary"), { recursive: true });
+      await ensurePrivateStateDirectory(directory);
+    },
+    stageUpload<T extends { source: { temporaryPath: string } }>(parse: () => Promise<T>): Promise<T> {
+      return duringUpload(async () => {
+        const upload = await parse();
+        // The parser can create its file before it reports the path to the owner.
+        owned.add(upload.source.temporaryPath);
+
+        return upload;
+      });
+    },
+    reserve() {
+      const path = newTemporaryUploadPath(directory);
+      owned.add(path);
+
+      return path;
+    },
+    duringUpload,
+    release(path: string) {
+      owned.delete(path);
+    },
+    async sweep({
+      readDirectory = (directory) => readdir(directory, { withFileTypes: true }),
+      remove = (path) => rm(path, { force: true }),
+      tolerateUnreadableDirectory = false,
+    }: SweepOptions = {}) {
+      if (uploading) return;
+
+      let entries: Dirent[];
+
+      try {
+        entries = await readDirectory(directory);
+      } catch (error) {
+        if (tolerateUnreadableDirectory) return;
+        throw error;
+      }
+
+      for (const entry of entries) {
+        // Directory reads and removals can yield to a new upload that has not registered its file yet.
+        if (uploading) return;
+
+        if (!entry.isFile() || !/^[a-f0-9-]{36}\.upload$/.test(entry.name)) continue;
+        const path = join(directory, entry.name);
+
+        if (!owned.has(path)) await remove(path).catch(() => {});
+      }
+    },
+  };
+}

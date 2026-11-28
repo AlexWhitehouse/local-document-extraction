@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -139,6 +139,38 @@ test("expired and cancelled invitations grant neither registration nor session a
       expect((await f.signup(email)).status).toBe(403);
     }
   } finally {
+    f.database.close();
+  }
+});
+
+test("account access and the recipient inbox stop seeing a pending invitation at its exact expiry", async () => {
+  const f = await fixture();
+
+  try {
+    const email = " \t INVITED@example.org ";
+    const invitation = f.control.createInvitation({ workspaceId: f.workspace.id, inviterUserId: f.admin.id, email });
+    const user = (await readUserResponse(await f.signup("invited@example.org"))).user;
+    const access = createLocalAccountAccess(f.database, { signupEnabled: false });
+    const expiry = Date.parse(invitation.expires_at);
+    const inbox = () => f.control.listPendingInvitations({ email });
+
+    setSystemTime(new Date(expiry - 1));
+    expect(access.canRegister(email)).toBe(true);
+    expect(access.qualifies(user.id)).toBe(true);
+    expect(inbox()).toEqual([expect.objectContaining({ id: invitation.id, email: "invited@example.org", expired: false })]);
+
+    setSystemTime(new Date(expiry));
+    expect(access.canRegister(email)).toBe(false);
+    expect(access.qualifies(user.id)).toBe(false);
+    expect(inbox()).toEqual([]);
+    expect(f.control.listAcceptedWorkspaces({ userId: user.id })).toEqual([]);
+    expect(f.control.listWorkspaceInvitations({ workspaceId: f.workspace.id, userId: f.admin.id })).toEqual([
+      expect.objectContaining({ id: invitation.id, status: "pending", expired: true }),
+    ]);
+    expect(() => f.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email }))
+      .toThrow(expect.objectContaining({ code: "forbidden" }));
+  } finally {
+    setSystemTime();
     f.database.close();
   }
 });
@@ -293,6 +325,24 @@ test("open-mode access checks need no account or workspace queries", () => {
     expect(access.canRegister("anyone@example.org")).toBe(true);
     expect(access.canCreateWorkspaces("unknown-user")).toBe(true);
     expect(access.qualifies("unknown-user")).toBe(true);
+  } finally {
+    database.close();
+  }
+});
+
+test("direct invite-only access treats a blank configured entry as a match for blank emails", () => {
+  const database = new Database(":memory:");
+
+  try {
+    database.exec("CREATE TABLE user (id TEXT PRIMARY KEY, email TEXT NOT NULL, role TEXT)");
+    database.query("INSERT INTO user (id, email, role) VALUES (?, ?, ?)").run("blank-email", " ", "user");
+    const access = createLocalAccountAccess(database, { signupEnabled: false, adminEmails: [" \t "] });
+
+    expect(access.canRegister("")).toBe(true);
+    expect(access.canRegister(" \n ")).toBe(true);
+    expect(access.canCreateWorkspaces("blank-email")).toBe(true);
+    expect(access.qualifies("blank-email")).toBe(true);
+    expect(access.canRegister("unknown@example.org")).toBe(false);
   } finally {
     database.close();
   }

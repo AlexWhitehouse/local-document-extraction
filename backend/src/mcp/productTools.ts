@@ -13,7 +13,7 @@ import { parseCostRange } from "../../../shared/workspaceCosts";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { approvalResponse, assertMcpApprovalAccess } from "./approvals";
 
-export async function mutateMcpProduct(context: McpToolContext, scope: McpScope, action: string,
+async function mutateMcpProduct(context: McpToolContext, scope: McpScope, action: string,
   key: string, input: JsonObject, work: (store: LocalWorkspaceProductStoreHandle) => JsonObject): Promise<JsonObject> {
   context.assert(scope);
   const operation = context.operations.prepare(context.actor, action, key, input, false);

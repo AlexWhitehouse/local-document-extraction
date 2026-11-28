@@ -92,13 +92,3 @@ func (b *byteBudget) grantLocked() {
 }
 
 func (b *byteBudget) Used() int64 { b.mu.Lock(); defer b.mu.Unlock(); return b.used }
-
-type preparationCache struct {
-	receipt       map[string]any
-	sharedKeys    []string
-	published     map[int]string
-	handedOff     bool
-	responseBytes int64
-	paths         map[string][]string
-	bytes         int64
-}

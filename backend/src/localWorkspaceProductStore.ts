@@ -1,5 +1,7 @@
-import { insertSubmittedSourceFile } from "./localSourceFileRecord";
+import { insertSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import { parseJson, type JsonValue } from "../../shared/json";
+import { JOB_STATUSES, type JobStatus } from "../../shared/documentStatuses";
+import { createEvaluationDocumentStore, type EvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createMcpProductReceipts } from "./mcp/operations";
 import {
   prepareExistingWorkspaceProductDatabaseFile,
@@ -10,7 +12,7 @@ import { type SQLQueryBindings, Database, constants as sqliteConstants } from "b
 
 import {
   createDocumentProcessingStore,
-  initializeDocumentProcessingSchema,
+  DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS,
   reconcileFinishedDocumentPackets,
   settleParentDocumentPacket,
   type DocumentProcessingStore,
@@ -20,8 +22,8 @@ import type {
   DocumentProcessingJobs,
   LocalWorkspaceExtractionJobSummary,
 } from "./documentProcessingJobs";
-import { createModelCostStore, initializeModelCostSchema } from "./localModelCosts";
-import { initializeWorkspaceCostSchema } from "./workspaceCostSchema";
+import { createModelCostStore, MODEL_COST_SCHEMA_MIGRATIONS } from "./localModelCosts";
+import { WORKSPACE_COST_SCHEMA_MIGRATIONS } from "./workspaceCostSchema";
 import { createWorkspaceCostStore } from "./workspaceCosts";
 import { createWorkspaceModelCostSchema, createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import {
@@ -41,7 +43,7 @@ import {
 import type { FieldDefinition } from "./lib/types";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
 import { newId } from "./lib/ids";
-import { listDocumentEntries, searchCandidates, type DocumentListQuery } from "./localDocumentListing";
+import { documentMetadataCondition, listDocumentEntries, type DocumentListQuery } from "./localDocumentListing";
 import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
 import type { StoredWorkspaceModelConfiguration } from "./workspaceModelConfiguration";
 
@@ -136,97 +138,15 @@ export type LocalRetainedOriginal = {
   settled: boolean;
 };
 
-/** A Saved Evaluation document: Workspace-owned, independent of any Extraction job. */
-export type LocalEvaluationDocument = {
-  id: string;
-  name: string;
-  source_name: string | null;
-  source_mime_type: string;
-  source_byte_size: number;
-  source_page_count: number | null;
-  /** Local original; null when the original is held in remote object storage. */
-  source_file_key: string | null;
-  retained_object_key: string | null;
-  reference_json: string;
-  /** Field names, types and verification only, so listings never parse whole Expected answer sets. */
-  reference_fields_json: string;
-  revision: number;
-  created_at: string;
-  updated_at: string;
-  created_by_user_id: string;
-  created_by_name: string;
-  updated_by_user_id: string;
-  updated_by_name: string;
-};
-
-export type LocalEvaluationDocumentSummary = Omit<LocalEvaluationDocument, "reference_json">;
-
-export type LocalEvaluationDocumentSource = Pick<
-  LocalEvaluationDocument,
-  "id" | "source_file_key" | "retained_object_key" | "source_mime_type" | "source_name" | "source_byte_size"
->;
-
-/** Minimal idempotency record: no document or reference content, and never expired. */
-export type LocalEvaluationDocumentSaveReceipt = {
-  operation_id: string;
-  digest: string;
-  document_id: string;
-  outcome: "saved" | "deleted";
-};
-
-export type LocalEvaluationDocumentDeletionIntent = {
-  document_id: string;
-  source_file_key: string | null;
-  retained_object_key: string | null;
-};
-
-type EvaluationDocumentAuthor = { userId: string; name: string };
-
 export type LocalWorkspaceProductStore = DocumentProcessingStore &
   DocumentProcessingJobs &
+  EvaluationDocumentStore &
   ReturnType<typeof createMcpProductReceipts> &
   ReturnType<typeof createModelCostStore> &
   ReturnType<typeof createWorkspaceCostStore> &
   ReturnType<typeof createWorkspaceModelCostStore> &
   ReturnType<typeof createWorkspaceDocumentProcessingSettingsStore> & {
     close(): void;
-    /** Commits a complete save and its receipt together; an existing receipt wins and nothing is inserted. */
-    insertEvaluationDocument(input: {
-      document: Omit<
-        LocalEvaluationDocument,
-        "revision" | "updated_at" | "updated_by_user_id" | "updated_by_name" | "created_by_user_id" | "created_by_name"
-      >;
-      author: EvaluationDocumentAuthor;
-      operationId: string;
-      digest: string;
-    }):
-      | { inserted: true; document: LocalEvaluationDocument }
-      | { inserted: false; receipt: LocalEvaluationDocumentSaveReceipt };
-    /** Compare-and-swap on revision; a rename leaves the Expected answer set untouched. */
-    updateEvaluationDocument(input: {
-      documentId: string;
-      expectedRevision: number;
-      name?: string;
-      reference?: { json: string; fieldsJson: string };
-      author: EvaluationDocumentAuthor;
-      updatedAt: string;
-    }): { status: "updated" | "conflict"; document: LocalEvaluationDocument } | { status: "not_found" };
-    /** Logical deletion: removes the entry, records source cleanup intent and marks its receipts deleted. */
-    deleteEvaluationDocument(input: {
-      documentId: string;
-      deletedAt: string;
-    }): LocalEvaluationDocumentDeletionIntent | null;
-    getEvaluationDocument(documentId: string): LocalEvaluationDocument | null;
-    getEvaluationDocumentSource(documentId: string): LocalEvaluationDocumentSource | null;
-    getEvaluationDocumentSaveReceipt(operationId: string): LocalEvaluationDocumentSaveReceipt | null;
-    listEvaluationDocuments(input: {
-      cursor?: { updatedAt: string; documentId: string } | null;
-      search?: string;
-      limit: number;
-    }): LocalEvaluationDocumentSummary[];
-    listEvaluationDocumentDeletionIntents(input: { limit: number }): LocalEvaluationDocumentDeletionIntent[];
-    completeEvaluationDocumentDeletionIntent(documentId: string): void;
-    hasEvaluationDocumentDeletionIntent(documentId: string): boolean;
     getModelConfiguration(): StoredWorkspaceModelConfiguration | null;
     putModelConfiguration(input: {
       expectedRevision: number | null;
@@ -347,7 +267,6 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
     getExtractionJobExports(jobIds: string[]): LocalWorkspaceExtractionJobExport[];
     getTemplateAssistantEvidence(jobId: string, maximumBytes: number): LocalWorkspaceExtractionJobExport | null;
     listTemplates(): LocalWorkspaceTemplate[];
-    countExtractionJobs(): number;
     getExtractionJobCounts(): {
       total: number;
       status_counts: Record<LocalWorkspaceExtractionJobSummary["status"], number>;
@@ -418,18 +337,12 @@ function openProtectedProductStore(path: string): LocalWorkspaceProductStore {
 }
 
 const JOB_SUMMARY_SELECT = `SELECT j.id AS job_id, j.status, j.source_name, j.source_mime_type,
-    s.page_count AS source_file_page_count, (s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL)) AS source_retained,
+    s.page_count AS source_file_page_count, (${RETAINED_SOURCE_AVAILABLE_SQL}) AS source_retained,
     j.template_id, j.template_version,
     j.model_name, j.model_configuration_revision, j.error_code, j.error_message, j.created_at, j.updated_at, j.completed_at,
     j.current_attempt, j.completed_attempt, j.last_failed_attempt
   FROM jobs j
   JOIN source_files s ON s.job_id = j.id`;
-
-const EVALUATION_DOCUMENT_SUMMARY_SELECT = `SELECT id, name, source_name, source_mime_type, source_byte_size, source_page_count,
-    source_file_key, retained_object_key, reference_fields_json, revision, created_at, updated_at,
-    created_by_user_id, created_by_name, updated_by_user_id, updated_by_name`;
-
-const EVALUATION_DOCUMENT_SELECT = `${EVALUATION_DOCUMENT_SUMMARY_SELECT}, reference_json FROM evaluation_documents`;
 
 const MAX_ERROR_MESSAGE_LENGTH = 2000;
 
@@ -689,18 +602,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
     }
   };
 
-  const readEvaluationDocument = (documentId: string) =>
-    database
-      .query<LocalEvaluationDocument, SQLQueryBindings[]>(`${EVALUATION_DOCUMENT_SELECT} WHERE id = ?`)
-      .get(documentId);
-
-  const readSaveReceipt = (operationId: string) =>
-    database
-      .query<LocalEvaluationDocumentSaveReceipt, SQLQueryBindings[]>(
-        "SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts WHERE operation_id = ?",
-      )
-      .get(operationId);
-
   const jobs: DocumentProcessingJobs = {
     createQueuedExtractionJob: (input) => {
       database.transaction(() => {
@@ -813,6 +714,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
   const store: LocalWorkspaceProductStore = {
     ...jobs,
     ...createMcpProductReceipts(database),
+    ...createEvaluationDocumentStore(database),
     batch: (operation) => database.transaction(operation).immediate(),
     ...processing,
     ...modelCosts,
@@ -823,151 +725,6 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
       workspaceCosts.closeCostUpdates();
       database.close();
     },
-    insertEvaluationDocument: ({ document, author, operationId, digest }) =>
-      database
-        .transaction(() => {
-          // Concurrent retries of one operation race here; only the first commit creates an entry.
-          const receipt = readSaveReceipt(operationId);
-
-          if (receipt) return { inserted: false as const, receipt };
-          database
-            .query(
-              `INSERT INTO evaluation_documents (id, name, source_name, source_mime_type, source_byte_size, source_page_count,
-           source_file_key, retained_object_key, reference_json, reference_fields_json, revision, created_at, updated_at,
-           created_by_user_id, created_by_name, updated_by_user_id, updated_by_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              document.id,
-              document.name,
-              document.source_name,
-              document.source_mime_type,
-              document.source_byte_size,
-              document.source_page_count,
-              document.source_file_key,
-              document.retained_object_key,
-              document.reference_json,
-              document.reference_fields_json,
-              document.created_at,
-              document.created_at,
-              author.userId,
-              author.name,
-              author.userId,
-              author.name,
-            );
-          database
-            .query(
-              "INSERT INTO evaluation_document_save_receipts (operation_id, digest, document_id, outcome, created_at) VALUES (?, ?, ?, 'saved', ?)",
-            )
-            .run(operationId, digest, document.id, document.created_at);
-
-          return { inserted: true as const, document: readEvaluationDocument(document.id)! };
-        })
-        .immediate(),
-    updateEvaluationDocument: (input) =>
-      database
-        .transaction(() => {
-          const assignments = [
-            "revision = revision + 1",
-            "updated_at = ?",
-            "updated_by_user_id = ?",
-            "updated_by_name = ?",
-          ];
-
-          const parameters: Array<string | number> = [input.updatedAt, input.author.userId, input.author.name];
-
-          if (input.name !== undefined) {
-            assignments.push("name = ?");
-            parameters.push(input.name);
-          }
-
-          if (input.reference) {
-            assignments.push("reference_json = ?", "reference_fields_json = ?");
-            parameters.push(input.reference.json, input.reference.fieldsJson);
-          }
-
-          const updated =
-            database
-              .query(`UPDATE evaluation_documents SET ${assignments.join(", ")} WHERE id = ? AND revision = ?`)
-              .run(...parameters, input.documentId, input.expectedRevision).changes > 0;
-
-          const document = readEvaluationDocument(input.documentId);
-
-          if (!document) return { status: "not_found" as const };
-
-          return { status: updated ? ("updated" as const) : ("conflict" as const), document };
-        })
-        .immediate(),
-    deleteEvaluationDocument: ({ documentId, deletedAt }) =>
-      database
-        .transaction(() => {
-          const source = database
-            .query<Omit<LocalEvaluationDocumentDeletionIntent, "document_id">, SQLQueryBindings[]>(
-              "SELECT source_file_key, retained_object_key FROM evaluation_documents WHERE id = ?",
-            )
-            .get(documentId);
-
-          if (!source) return null;
-          database
-            .query(
-              "INSERT OR REPLACE INTO evaluation_document_deletion_intents (document_id, source_file_key, retained_object_key, created_at) VALUES (?, ?, ?, ?)",
-            )
-            .run(documentId, source.source_file_key, source.retained_object_key, deletedAt);
-          // A replayed save of this entry must not recreate it.
-          database
-            .query("UPDATE evaluation_document_save_receipts SET outcome = 'deleted' WHERE document_id = ?")
-            .run(documentId);
-          database.query("DELETE FROM evaluation_documents WHERE id = ?").run(documentId);
-
-          return { document_id: documentId, ...source };
-        })
-        .immediate(),
-    getEvaluationDocument: readEvaluationDocument,
-    getEvaluationDocumentSource: (documentId) =>
-      database
-        .query<LocalEvaluationDocumentSource, SQLQueryBindings[]>(
-          `SELECT id, source_file_key, retained_object_key, source_mime_type, source_name, source_byte_size
-       FROM evaluation_documents WHERE id = ?`,
-        )
-        .get(documentId),
-    getEvaluationDocumentSaveReceipt: readSaveReceipt,
-    listEvaluationDocuments: ({ cursor, search, limit }) => {
-      const clauses: string[] = [];
-      const parameters: Array<string | number> = [];
-      const term = (search ?? "").trim().toLowerCase();
-
-      if (term) {
-        const pattern = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-        clauses.push("(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(source_name, '')) LIKE ? ESCAPE '\\')");
-        parameters.push(pattern, pattern);
-      }
-
-      if (cursor) {
-        clauses.push("(updated_at, id) < (?, ?)");
-        parameters.push(cursor.updatedAt, cursor.documentId);
-      }
-
-      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
-
-      return database
-        .query<LocalEvaluationDocumentSummary, SQLQueryBindings[]>(
-          `${EVALUATION_DOCUMENT_SUMMARY_SELECT} FROM evaluation_documents${where} ORDER BY updated_at DESC, id DESC LIMIT ?`,
-        )
-        .all(...parameters, limit);
-    },
-    listEvaluationDocumentDeletionIntents: ({ limit }) =>
-      database
-        .query<LocalEvaluationDocumentDeletionIntent, SQLQueryBindings[]>(
-          "SELECT document_id, source_file_key, retained_object_key FROM evaluation_document_deletion_intents ORDER BY created_at, document_id LIMIT ?",
-        )
-        .all(limit),
-    completeEvaluationDocumentDeletionIntent: (documentId) => {
-      database.query("DELETE FROM evaluation_document_deletion_intents WHERE document_id = ?").run(documentId);
-    },
-    hasEvaluationDocumentDeletionIntent: (documentId) =>
-      Boolean(
-        database.query("SELECT 1 FROM evaluation_document_deletion_intents WHERE document_id = ?").get(documentId),
-      ),
     getModelConfiguration: readModelConfiguration,
     putModelConfiguration: (input) =>
       database
@@ -1429,8 +1186,8 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
       database
         .query<LocalRetainedSourceFile, SQLQueryBindings[]>(
           `SELECT key AS source_file_key, retained_key AS retained_object_key, mime_type AS source_mime_type, name AS source_name
-       FROM source_files
-       WHERE job_id = ? AND retained = 1 AND (retained_key IS NOT NULL OR deleted_at IS NULL)
+       FROM source_files s
+       WHERE s.job_id = ? AND ${RETAINED_SOURCE_AVAILABLE_SQL}
        LIMIT 1`,
         )
         .get(jobId),
@@ -1597,14 +1354,12 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .all()
         .map((template) => ({ ...template, tags: tagsByTemplate.get(template.id) ?? [] }));
     },
-    countExtractionJobs: () =>
-      database.query<{ count: number }, SQLQueryBindings[]>("SELECT count FROM job_totals WHERE singleton = 1").get()!
-        .count,
     getExtractionJobCounts: () => {
-      const status_counts = { queued: 0, processing: 0, completed: 0, failed: 0, awaiting_template: 0 };
+      // SAFETY: The entries include every JobStatus exactly once, in response property order.
+      const status_counts = Object.fromEntries(JOB_STATUSES.map((status) => [status, 0])) as Record<JobStatus, number>;
 
       const rows = database
-        .query<{ status: keyof typeof status_counts; count: number }, SQLQueryBindings[]>(
+        .query<{ status: JobStatus; count: number }, SQLQueryBindings[]>(
           "SELECT status, count FROM job_status_totals",
         )
         .all();
@@ -1630,46 +1385,13 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         .map((row) => row.model_name),
     listDocumentEntries: (input) => listDocumentEntries(database, input),
     listExtractionJobs: (input = {}) => {
-      const search = (input.search ?? "").trim().toLowerCase();
-      const clauses: string[] = [];
-      const parameters: Array<string | number> = [];
-
-      if (search) {
-        const candidates = searchCandidates(database, "job_search", search);
-
-        if (candidates.kind === "none") return [];
-
-        if (candidates.kind === "rows") {
-          clauses.push("j.rowid IN (SELECT value FROM json_each(?))");
-          parameters.push(JSON.stringify(candidates.rowids));
-        }
-
-        const pattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-        clauses.push(`(LOWER(COALESCE(j.source_name, '')) LIKE ? ESCAPE '\\'
-            OR LOWER(j.id) LIKE ? ESCAPE '\\'
-            OR LOWER(j.template_id) LIKE ? ESCAPE '\\'
-            OR LOWER(j.status) LIKE ? ESCAPE '\\')`);
-        parameters.push(pattern, pattern, pattern, pattern);
-      }
+      const metadata = documentMetadataCondition(database, "j", input);
+      const clauses = [metadata.sql];
+      const parameters = [...metadata.parameters];
 
       if (input.status) {
         clauses.push("j.status = ?");
         parameters.push(input.status);
-      }
-
-      if (input.dateFrom) {
-        clauses.push("j.created_at >= ?");
-        parameters.push(`${input.dateFrom}T00:00:00.000Z`);
-      }
-
-      if (input.dateTo) {
-        clauses.push("j.created_at <= ?");
-        parameters.push(`${input.dateTo}T23:59:59.999Z`);
-      }
-
-      if (input.model) {
-        clauses.push("j.model_name = ?");
-        parameters.push(input.model);
       }
 
       if (input.cursor) {
@@ -1677,7 +1399,7 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
         parameters.push(input.cursor.createdAt, input.cursor.jobId);
       }
 
-      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+      const where = ` WHERE ${clauses.join(" AND ")}`;
       // The limit is interpolated, so only a positive safe integer may reach the SQL text.
       const limit = Number.isSafeInteger(input.limit) && input.limit! > 0 ? ` LIMIT ${input.limit}` : "";
 
@@ -1795,7 +1517,7 @@ const RETAINED_ORIGINALS_SELECT = `SELECT * FROM (
     s.retained_key AS retained_object_key, CASE WHEN s.retained_key IS NULL THEN s.key END AS source_file_key,
     s.mime_type, s.name, COALESCE(j.status, p.status) IN ('completed', 'failed') AS settled
   FROM source_files s LEFT JOIN jobs j ON j.id = s.job_id LEFT JOIN document_packets p ON p.id = s.job_id
-  WHERE s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL) AND (j.id IS NOT NULL OR p.id IS NOT NULL)
+  WHERE ${RETAINED_SOURCE_AVAILABLE_SQL} AND (j.id IS NOT NULL OR p.id IS NOT NULL)
   UNION ALL
   SELECT 'evaluation_document', id, retained_object_key, CASE WHEN retained_object_key IS NULL THEN source_file_key END,
     source_mime_type, COALESCE(source_name, name), 1
@@ -1852,9 +1574,7 @@ function initializeProductSchema(database: Database): void {
   database.exec(PRODUCT_SCHEMA);
   ensureProductSchemaColumns(database);
   migrateProductSchema(database);
-  initializeDocumentProcessingSchema(database);
-  initializeModelCostSchema(database);
-  initializeWorkspaceCostSchema(database);
+  migrateFeatureSchemas(database);
   database.exec(DOCUMENT_PROCESSING_SETTINGS_SCHEMA.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "));
   migrateLateProductSchema(database);
 }
@@ -1906,11 +1626,35 @@ const LATE_PRODUCT_MIGRATIONS: Array<[version: number, migrate: (database: Datab
   [17, migrateJobFieldValueIndex],
   // Search interpretation spend, which belongs to the Workspace rather than a Document.
   [18, createWorkspaceModelCostSchema],
+  // The status counts from version 5 give the job total. Drop the separate counter from version 4.
+  [
+    19,
+    (database) =>
+      database.exec(`
+      DROP TRIGGER IF EXISTS jobs_count_insert;
+      DROP TRIGGER IF EXISTS jobs_count_delete;
+      DROP TABLE IF EXISTS job_totals;
+    `),
+  ],
 ];
 
-// Versions 11 to 14 are recorded by the document processing, model cost and Workspace cost
-// initializers. A new versioned step must be listed here, or opening skips it.
-const FEATURE_SCHEMA_VERSIONS = [11, 12, 13, 14];
+const FEATURE_SCHEMA_MIGRATIONS = [
+  ...DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS,
+  ...MODEL_COST_SCHEMA_MIGRATIONS,
+  ...WORKSPACE_COST_SCHEMA_MIGRATIONS,
+];
+
+function migrateFeatureSchemas(database: Database): void {
+  for (const [version, migrate] of FEATURE_SCHEMA_MIGRATIONS) {
+    database.transaction(() => {
+      if (database.query("SELECT 1 FROM product_schema_version WHERE version = ?").get(version)) return;
+      migrate(database);
+      database
+        .query("INSERT INTO product_schema_version(version, applied_at) VALUES (?, ?)")
+        .run(version, new Date().toISOString());
+    }).immediate();
+  }
+}
 
 function migrateLateProductSchema(database: Database): void {
   database
@@ -2211,7 +1955,7 @@ const PRODUCT_MIGRATIONS: Array<[version: number, sql: string]> = [
 
 const KNOWN_PRODUCT_SCHEMA_VERSIONS = [
   ...PRODUCT_MIGRATIONS.map(([version]) => version),
-  ...FEATURE_SCHEMA_VERSIONS,
+  ...FEATURE_SCHEMA_MIGRATIONS.map(([version]) => version),
   ...LATE_PRODUCT_MIGRATIONS.map(([version]) => version),
 ];
 

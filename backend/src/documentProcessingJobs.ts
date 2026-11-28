@@ -1,5 +1,7 @@
 import type { ProcessingCosts } from "../../shared/processingCosts";
+import type { JobStatus } from "../../shared/documentStatuses";
 import type { SubmittedSourceFile } from "./localSourceFileRecord";
+import type { WorkspaceModelSnapshot } from "./workspaceModelConfiguration";
 
 export type RoutingCandidate = {
   id: string;
@@ -20,7 +22,7 @@ export type DocumentRouting = {
   source_pages: number[] | null;
   candidates: RoutingCandidate[];
   evidence: string[];
-  configuration_snapshot: unknown;
+  configuration_snapshot: WorkspaceModelSnapshot | null;
 };
 
 type LocalWorkspaceSubmissionTemplate = {
@@ -50,7 +52,7 @@ export type LocalWorkspaceExtractionJobSummary = Partial<
 > & {
   costs?: ProcessingCosts;
   job_id: string;
-  status: "queued" | "processing" | "completed" | "failed" | "awaiting_template";
+  status: JobStatus;
   source_name: string | null;
   source_mime_type: string;
   source_file_page_count: number | null;

@@ -23,11 +23,13 @@ import {
 } from "./installerConfiguration";
 import { collectSourceStorageSettings, probeS3SourceStorage } from "./sourceStorageSetup";
 import {
+  checkInstallationPrerequisites,
   privateDirectory,
   runApplicationCommand,
   runningInstallation,
   startInstallation,
   stopInstallation,
+  UPGRADE_INCOMPLETE_FILE,
   withManagementLock,
   writePrivateFile,
   type Installation,
@@ -97,6 +99,7 @@ async function install() {
 
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
   const releases = join(root, "releases");
+  const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
     if (await runningInstallation(root))
@@ -205,8 +208,7 @@ async function install() {
         await configuration.close();
       }
 
-      runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
-      runApplicationCommand(installation, "scripts/nativeSmoke.ts");
+      checkInstallationPrerequisites(installation);
       let backup: string | undefined;
 
       if ((await readdir(state)).length) {
@@ -217,7 +219,7 @@ async function install() {
         console.log(`Pre-migration backup: ${backup}`);
       }
 
-      await writePrivateFile(join(root, "upgrade-incomplete.json"), `${JSON.stringify({ release, backup, state })}\n`);
+      await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
       migrationStarted = true;
       runApplicationCommand(installation, "backend/src/migrate.ts");
       const running = await startInstallation(installation);
@@ -230,7 +232,7 @@ async function install() {
       const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(root, "manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
       await writePrivateFile(join(root, "installation.json"), `${JSON.stringify(installation, null, 2)}\n`);
       await writePrivateFile(join(root, "document-extraction"), launcher, 0o700);
-      await rm(join(root, "upgrade-incomplete.json"), { force: true });
+      await rm(upgradeMarker, { force: true });
       complete = true;
       console.log(
         `\nInstallation verified${values.get("--no-start") === "true" ? " (stopped)" : `: ${running.origin}`}\nLauncher: ${join(root, "document-extraction")}\nConfig: ${installation.configFile}\nState: ${state}\nFor local account verification: ${shellQuote(join(root, "document-extraction"))} mail\nOptional PATH for this shell: export PATH=${shellQuote(root)}:"$PATH"`,
@@ -239,7 +241,7 @@ async function install() {
       if (!complete && migrationStarted) {
         await stopInstallation(root).catch(() => undefined);
         console.error(
-          `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${join(root, "upgrade-incomplete.json")} and the private backup before recovery. Retry the installation after resolving the error.`,
+          `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
         );
       } else if (!complete) await rm(release, { recursive: true, force: true });
     }

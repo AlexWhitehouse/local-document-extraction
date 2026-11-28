@@ -1,7 +1,24 @@
+export function createLocalRuntimeBackgroundWork() {
+  const pending = new Set<Promise<unknown>>();
+
+  return {
+    track<T>(work: Promise<T>): Promise<T> {
+      const tracked = work.finally(() => pending.delete(tracked));
+      pending.add(tracked);
+
+      return tracked;
+    },
+    activeCount: () => pending.size,
+    join: () => Promise.allSettled(pending),
+  };
+}
+
 export function createLocalRuntimeShutdown({
+  backgroundWork,
   cancelTimeout = (timer) => clearTimeout(timer),
   closeAdmission,
   closeAuth,
+  closePdfPools,
   closeProductStores,
   closeQueue,
   flushAnalytics,
@@ -15,9 +32,11 @@ export function createLocalRuntimeShutdown({
   stopRecurringWork,
   stopServer,
 }: {
+  backgroundWork?: ReturnType<typeof createLocalRuntimeBackgroundWork>;
   cancelTimeout?: (timer: ReturnType<typeof setTimeout> | number | undefined) => void;
   closeAdmission: () => Promise<void>;
   closeAuth: () => void | Promise<void>;
+  closePdfPools?: () => Promise<void>;
   closeProductStores: () => void | Promise<void>;
   closeQueue: () => Promise<void>;
   flushAnalytics: () => Promise<void>;
@@ -32,6 +51,7 @@ export function createLocalRuntimeShutdown({
   let forced = false;
   const drainingBarriersReleased = Promise.withResolvers<void>();
   const serverStopped = Promise.withResolvers<void>();
+  const untilForced = <T>(work: Promise<T>) => Promise.race([work, drainingBarriersReleased.promise]);
 
   const requestServerStop = (force: boolean) => {
     void callBoundary(() => stopServer(force)).then(serverStopped.resolve, serverStopped.reject);
@@ -40,6 +60,11 @@ export function createLocalRuntimeShutdown({
   const forceServerStop = () => {
     if (finished || forced || !completion) return;
     forced = true;
+
+    if (backgroundWork) {
+      console.warn(`Forcing Local Bun Runtime shutdown (outstanding background operations: ${backgroundWork.activeCount()}).`);
+    }
+
     requestServerStop(true);
     drainingBarriersReleased.resolve();
   };
@@ -61,11 +86,27 @@ export function createLocalRuntimeShutdown({
 
       requestServerStop(false);
       completion = (async () => {
-        const settled = await Promise.allSettled(
-          barriers.map((barrier) => Promise.race([barrier, drainingBarriersReleased.promise])),
-        );
+        const settled = await Promise.allSettled(barriers.map(untilForced));
 
         const failures: unknown[] = settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+
+        // A force-stopped listener can leave callbacks running after its stop promise settles.
+        // Join once the queue and listeners have stopped admitting work.
+        if (backgroundWork && !forced) {
+          const joined = await untilForced(backgroundWork.join());
+
+          for (const result of joined ?? []) {
+            if (result.status === "rejected") failures.push(result.reason);
+          }
+        }
+
+        if (closePdfPools) {
+          try {
+            await untilForced(callBoundary(closePdfPools));
+          } catch (error) {
+            failures.push(error);
+          }
+        }
 
         for (const cleanup of [flushAnalytics, closeAuth, closeProductStores]) {
           try {

@@ -14,7 +14,7 @@ import {
   type SearchCatalog,
 } from "../../shared/documentSearch";
 import { formatUsd, type ProcessingCosts } from "../../shared/processingCosts";
-import { errorResponse, HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { nowIso } from "./lib/ids";
 import { parseJsonBody } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
@@ -28,7 +28,7 @@ const noStore = { "cache-control": "private, no-store" };
 const RETRY_LIMIT = 500;
 
 /** The Workspace's search catalogue, with whether a model can interpret requests and what the caller may search by. */
-export function buildSearchCatalog(
+function buildSearchCatalog(
   store: Pick<LocalWorkspaceProductStoreHandle, "getSearchCatalog" | "getModelConfiguration">,
   capabilities: SearchCapabilities,
 ): SearchCatalog {
@@ -236,7 +236,7 @@ export function handleJobSearch({
       if (error instanceof SearchContractError)
         return errorResponse(400, "invalid_search_filter", error.message, noStore);
 
-      if (error instanceof HttpError) return errorResponse(error.status, error.code, error.message, noStore);
+      if (error instanceof HttpError) return httpErrorResponse(error, noStore);
       throw error;
     }
   });
@@ -295,7 +295,7 @@ export function handleJobRetry({
 
       return Response.json({ retried: retried.map((job) => job.job_id), skipped }, { headers: noStore });
     } catch (error) {
-      if (error instanceof HttpError) return errorResponse(error.status, error.code, error.message, noStore);
+      if (error instanceof HttpError) return httpErrorResponse(error, noStore);
       throw error;
     }
   });

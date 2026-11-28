@@ -1,11 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  canShowWorkspaceUserAction,
   getWorkspaceContextDisplay,
   getWorkspaceMemberPermissions,
   getWorkspacePrimaryAction,
-  getWorkspaceUserActions,
   resolveAcceptedWorkspace,
   selectAcceptedWorkspaceContext,
 } from "./workspaceSelection.js";
@@ -204,26 +202,12 @@ describe("Workspace roles", () => {
   });
 
   it.each([
-    ["owner", { canListUsers: true, canManage: true, isOwner: true }],
-    ["admin", { canListUsers: true, canManage: true, isOwner: false }],
-    ["member", { canListUsers: true, canManage: false, isOwner: false }],
-    ["", { canListUsers: false, canManage: false, isOwner: false }],
+    ["owner", { canListUsers: true, canManage: true }],
+    ["admin", { canListUsers: true, canManage: true }],
+    ["member", { canListUsers: true, canManage: false }],
+    ["", { canListUsers: false, canManage: false }],
   ])("derives Workspace user-management permissions for %j", (role, permissions) => {
     expect(getWorkspaceMemberPermissions(role)).toEqual(permissions);
-  });
-
-  it.each([
-    ["owner", "owner", ["make_admin"]],
-    ["owner", "admin", ["remove_user", "make_member", "make_owner"]],
-    ["owner", "member", ["remove_user", "make_admin", "make_owner"]],
-    ["admin", "owner", []],
-    ["admin", "admin", ["remove_user", "make_owner"]],
-    ["admin", "member", ["remove_user"]],
-    ["member", "member", []],
-  ])("offers a %s these actions for a %s", (viewerRole, targetRole, actions) => {
-    const permissions = getWorkspaceMemberPermissions(viewerRole);
-    expect(getWorkspaceUserActions(permissions, targetRole)).toEqual(actions);
-    expect(canShowWorkspaceUserAction(permissions, targetRole)).toBe(actions.length > 0);
   });
 });
 
@@ -233,12 +217,11 @@ describe("accepted Workspace resolution", () => {
     { id: "workspace_stored", name: "Backend Workspace" },
   ];
 
-  it("clears pending invitation selection and API key material for an accepted Workspace", () => {
+  it("clears pending invitation selection for an accepted Workspace", () => {
     expect(selectAcceptedWorkspaceContext({ id: "workspace_alpha", name: "Alpha Workspace" })).toEqual({
       workspaceId: "workspace_alpha",
       workspaceName: "Alpha Workspace",
       selectedWorkspaceInvitationId: "",
-      apiKey: "",
     });
   });
 

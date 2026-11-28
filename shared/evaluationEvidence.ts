@@ -16,7 +16,7 @@ export const EVALUATION_EVIDENCE_LIMITS = Object.freeze({
   labelCharacters: 300,
 });
 
-export const SCORED_EVIDENCE_TYPES = ["string", "number", "boolean", "date", "array<object>"] as const;
+const SCORED_EVIDENCE_TYPES = ["string", "number", "boolean", "date", "array<object>"] as const;
 
 type ScoredType = (typeof SCORED_EVIDENCE_TYPES)[number];
 
@@ -90,7 +90,7 @@ const counts = ({ matched, total }: Accuracy): Accuracy => ({ matched, total });
 const cap = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 /** Long answers keep their opening text; non-scalar answers become capped JSON text. */
-export function evidenceValue(value: JsonValue | undefined): Scalar {
+function evidenceValue(value: JsonValue | undefined): Scalar {
   if (value === undefined || value === null || isNumber(value) || isBoolean(value)) return value ?? null;
 
   return cap(isString(value) ? value : JSON.stringify(value), EVALUATION_EVIDENCE_LIMITS.valueCharacters);

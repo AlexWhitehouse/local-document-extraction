@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 
@@ -188,7 +189,7 @@ function packet(store: LocalWorkspaceProductStore) {
     sourceFilePageCount: 10,
     submittedAt: uploaded,
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: testModelSnapshot });
 }
 
 test("split children retain resolved template names when costs were projected before materialization", () => {
@@ -406,7 +407,7 @@ test("bulk packet deletion retains history with linear accounting writes", () =>
     sourceFilePageCount: pages.length,
     submittedAt: uploaded,
   });
-  f.store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: {} });
+  f.store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: testModelSnapshot });
   charge(f.store, "packet", 0.8, "split");
 
   const planned = f.store.acceptDocumentPacketPlan({

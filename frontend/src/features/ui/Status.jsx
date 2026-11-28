@@ -1,5 +1,4 @@
 import React from "react";
-import { isBusyStatus, statusLabel, statusTone } from "../../lib/status";
 import "./Status.css";
 
 // Tones: neutral | info | success | warning | danger. Text always accompanies colour.
@@ -18,15 +17,6 @@ export function StatusDot({ tone = "neutral", label, pulse = false, srOnlyLabel 
       <span className="ui-status-dot-mark" aria-hidden="true" />
       <span className={srOnlyLabel ? "sr-only" : "ui-status-dot-label"}>{label}</span>
     </span>
-  );
-}
-
-// A raw backend status, labelled and toned consistently.
-export function StatusBadge({ status, className }) {
-  return (
-    <Badge tone={statusTone(status)} busy={isBusyStatus(status)} className={className}>
-      {statusLabel(status)}
-    </Badge>
   );
 }
 

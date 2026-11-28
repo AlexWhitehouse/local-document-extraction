@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -77,7 +78,7 @@ async function fixture() {
     });
 
     if (!count) continue;
-    store.claimPacketRound({ packetId, updatedAt: at(55), configurationSnapshot: { internal: "private snapshot" } });
+    store.claimPacketRound({ packetId, updatedAt: at(55), configurationSnapshot: { ...testModelSnapshot, model_name: "private/snapshot" } });
 
     const packet = store.acceptDocumentPacketPlan({
       packetId,
@@ -153,7 +154,7 @@ test("50 visible entries include whole packets, with document totals independent
   expect(first.total).toBe(103);
   expect(first.status_counts.completed).toBe(103);
   expect(first.has_more).toBe(true);
-  expect(JSON.stringify(first)).not.toContain("private snapshot");
+  expect(JSON.stringify(first)).not.toContain("private/snapshot");
 
   for (const packet of first.packets) {
     expect(packet).not.toHaveProperty("child_slots");
@@ -283,7 +284,7 @@ test("grouped search narrows Documents and packets through indexed metadata with
   addDocument(store, "northwind_doc", "Northwind receipt.pdf", at(57));
   addPacket(store, "northwind_packet", "Northwind bundle.pdf", at(58));
   addPacket(store, "contoso", "Contoso.pdf", at(59), "northwind_tpl");
-  store.claimPacketRound({ packetId: "contoso", updatedAt: at(59), configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "contoso", updatedAt: at(59), configurationSnapshot: testModelSnapshot });
 
   const [child] = store.acceptDocumentPacketPlan({
     packetId: "contoso",
@@ -302,7 +303,7 @@ test("grouped search narrows Documents and packets through indexed metadata with
     updatedAt: at(59),
   });
   addPacket(store, "held", "Held.pdf", at(40));
-  store.claimPacketRound({ packetId: "held", updatedAt: at(40), configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "held", updatedAt: at(40), configurationSnapshot: testModelSnapshot });
   store.holdDocumentPacket({ packetId: "held", reason: "Uncertain", updatedAt: at(40) });
 
   const entries = (search: string) => store.listDocumentEntries({ search, limit: 100 }).map((entry) => entry.entry_id);

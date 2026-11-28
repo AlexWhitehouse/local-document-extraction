@@ -1,7 +1,7 @@
 import type { LocalAuth } from "./localAuth";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { localRequestOriginFailure } from "./localRequestOrigin";
-import { bearerApiKey } from "./lib/http";
+import { bearerApiKey, errorResponse } from "./lib/http";
 
 type LocalLiveUpdateUpgradeServer = {
   upgrade(request: Request, options: { data: { workspaceId: string; isAuthorized: () => boolean } }): boolean;
@@ -22,34 +22,25 @@ export async function upgradeLocalLiveUpdate({
   const match = url.pathname.match(/^\/v1\/workspaces\/([^/]+)\/live$/);
 
   if (!match) {
-    return Response.json({ error: { code: "not_found", message: "Route not found" } }, { status: 404 });
+    return errorResponse(404, "not_found", "Route not found");
   }
 
   if (request.method !== "GET") {
-    return Response.json(
-      { error: { code: "method_not_allowed", message: "Workspace live updates require GET" } },
-      { status: 405 },
-    );
+    return errorResponse(405, "method_not_allowed", "Workspace live updates require GET");
   }
 
   if (bearerApiKey(request)) {
-    return Response.json(
-      { error: { code: "unsupported_auth_mode", message: "Workspace API keys cannot open live updates" } },
-      { status: 403 },
-    );
+    return errorResponse(403, "unsupported_auth_mode", "Workspace API keys cannot open live updates");
   }
 
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-    return Response.json(
-      { error: { code: "invalid_websocket_upgrade", message: "Expected WebSocket upgrade" } },
-      { status: 400 },
-    );
+    return errorResponse(400, "invalid_websocket_upgrade", "Expected WebSocket upgrade");
   }
 
   const session = await auth.getSession(request);
 
   if (!session) {
-    return Response.json({ error: { code: "unauthorized", message: "Authentication required" } }, { status: 401 });
+    return errorResponse(401, "unauthorized", "Authentication required");
   }
 
   const originFailure = localRequestOriginFailure(request, auth);
@@ -59,10 +50,7 @@ export async function upgradeLocalLiveUpdate({
   const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id });
 
   if (!workspace) {
-    return Response.json(
-      { error: { code: "forbidden", message: "You do not have access to this workspace" } },
-      { status: 403 },
-    );
+    return errorResponse(403, "forbidden", "You do not have access to this workspace");
   }
 
   const isAuthorized = () =>
@@ -73,8 +61,5 @@ export async function upgradeLocalLiveUpdate({
     return undefined;
   }
 
-  return Response.json(
-    { error: { code: "websocket_upgrade_failed", message: "WebSocket upgrade failed" } },
-    { status: 500 },
-  );
+  return errorResponse(500, "websocket_upgrade_failed", "WebSocket upgrade failed");
 }

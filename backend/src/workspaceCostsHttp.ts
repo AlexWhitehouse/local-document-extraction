@@ -1,4 +1,4 @@
-import { HttpError, toHttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import type { LocalAuth } from "./localAuth";
 import { authorizeWorkspaceUser, canReadCosts, type DelegatedProductAccess } from "./localActor";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
@@ -27,10 +27,7 @@ export async function handleWorkspaceCosts(input: {
       throw new HttpError(403, "forbidden", "Costs are visible to Workspace owners and admins.");
 
     if (input.request.method !== "GET")
-      return Response.json(
-        { error: { code: "method_not_allowed", message: "Use GET." } },
-        { status: 405, headers: { ...headers, allow: "GET" } },
-      );
+      return errorResponse(405, "method_not_allowed", "Use GET.", { ...headers, allow: "GET" });
     const params = new URL(input.request.url).searchParams;
     const range = input.documentId ? null : parseCostRange(params.get("start"), params.get("end"), params.get("unit"));
 
@@ -63,22 +60,15 @@ export async function handleWorkspaceCosts(input: {
     });
   } catch (error) {
     if (error instanceof LocalWorkspaceProductDataAccessError)
-      return Response.json(
-        {
-          error: {
-            code: "workspace_product_store_unavailable",
-            message: "Workspace cost history is temporarily unavailable.",
-          },
-        },
-        { status: 503, headers },
+      return errorResponse(
+        503,
+        "workspace_product_store_unavailable",
+        "Workspace cost history is temporarily unavailable.",
+        headers,
       );
 
-    const failure =
-      error instanceof RangeError ? new HttpError(400, "invalid_cost_query", error.message) : toHttpError(error);
+    if (error instanceof RangeError) return errorResponse(400, "invalid_cost_query", error.message, headers);
 
-    return Response.json(
-      { error: { code: failure.code, message: failure.message } },
-      { status: failure.status, headers },
-    );
+    return httpErrorResponse(toHttpError(error), headers);
   }
 }

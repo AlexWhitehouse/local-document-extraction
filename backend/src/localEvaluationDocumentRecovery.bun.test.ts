@@ -62,10 +62,12 @@ async function harness({
   provider = "s3",
   manifestOverride = {},
   sourceFileOverride = {},
+  maxConcurrentReads,
 }: {
   provider?: "s3" | "local";
   manifestOverride?: Partial<LocalSourceObjectManifest>;
   sourceFileOverride?: Partial<LocalSourceFileStore>;
+  maxConcurrentReads?: number;
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
@@ -119,7 +121,7 @@ async function harness({
 
   const sourceObjects =
     provider === "s3"
-      ? createLocalRetainedSourceObjects({ manifest, installation: configuration, namespace, createStore: () => store })
+      ? createLocalRetainedSourceObjects({ manifest, installation: configuration, namespace, createStore: () => store, maxConcurrentReads })
       : undefined;
 
   const sourceStorage: LocalSourceStorageConfiguration =
@@ -308,13 +310,39 @@ test("an S3 library save puts one object in the library namespace before commit 
 });
 
 test("a missing S3 library object is reported separately from an outage", async () => {
-  const h = await harness();
+  const h = await harness({ maxConcurrentReads: 1 });
   const id = await h.saved();
+  const path = `/${id}/source`;
+  const key = h.product((store) => store.getEvaluationDocumentSource(id))!.retained_object_key!;
+  const object = h.s3.objects.get(key)!;
+  h.s3.state.down = true;
+  const unavailable = await h.call(path);
+  expect(unavailable.status).toBe(503);
+  expect(unavailable.headers.get("retry-after")).toBe("5");
+  expect(unavailable.headers.get("x-error-code")).toBe("source_unavailable");
+  h.s3.state.down = false;
   h.s3.objects.clear();
-  const missing = await h.call(`/${id}/source`);
+  const missing = await h.call(path);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
+  h.s3.objects.set(key, object);
+  expect((await h.call(path, { method: "HEAD" })).status).toBe(200);
   expect((await h.call(`/${id}`)).status).toBe(200);
+});
+
+test("cancelling a library download releases the read slot, and HEAD leaves it free", async () => {
+  const h = await harness({ maxConcurrentReads: 1 });
+  const path = `/${await h.saved()}/source`;
+  const download = await h.call(path);
+  expect(download.status).toBe(200);
+  expect((await h.call(path, { method: "HEAD" })).status).toBe(503);
+  await download.body!.cancel();
+
+  const head = await h.call(path, { method: "HEAD" });
+  expect(head.status).toBe(200);
+  expect(head.headers.get("content-length")).toBe("4");
+  expect(head.body).toBeNull();
+  expect((await h.call(path, { method: "HEAD" })).status).toBe(200);
 });
 
 test("a storage outage during save keeps nothing selectable and leaves only recoverable cleanup", async () => {

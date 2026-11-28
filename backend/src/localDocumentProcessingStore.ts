@@ -1,4 +1,4 @@
-import { insertSubmittedSourceFile, type SubmittedSourceFile } from "./localSourceFileRecord";
+import { insertSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, type SubmittedSourceFile } from "./localSourceFileRecord";
 import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { newId } from "./lib/ids";
 import type {
@@ -10,9 +10,12 @@ import type {
 import type { createModelCostStore } from "./localModelCosts";
 import type { createCostProjection } from "./workspaceCostProjection";
 import type { WorkspaceDocumentProcessingSettings } from "./workspaceDocumentProcessing";
-import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessment";
+import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessmentContract";
 import type { ProcessingCosts } from "../../shared/processingCosts";
+import type { PacketStatus } from "../../shared/documentStatuses";
+import { isBoolean, isJsonArray, isJsonObject, isNumber, isString, parseJson, type JsonValue } from "../../shared/json";
 import { finishedPacketStatus } from "./documentPacketCompletion";
+import type { WorkspaceModelSnapshot } from "./workspaceModelConfiguration";
 
 export type ProcessingSource = {
   source_file_key: string;
@@ -41,8 +44,7 @@ export type PacketChildSlot = {
 export type DocumentPacket = {
   costs?: ProcessingCosts;
   packet_id: string;
-  status:
-    "queued" | "processing" | "awaiting_review" | "materializing" | "processing_children" | "completed" | "failed";
+  status: PacketStatus;
   stage: "analysis" | "review" | "materialization" | "extraction" | "finished";
   source_name: string | null;
   source_mime_type: string;
@@ -67,7 +69,7 @@ export type DocumentPacket = {
   reason: string | null;
   evidence: string[];
   assessment_rounds: number;
-  configuration_snapshot: unknown;
+  configuration_snapshot: WorkspaceModelSnapshot | null;
   error_code: string | null;
   error_message: string | null;
   outcome: "no_documents" | null;
@@ -87,7 +89,7 @@ type PacketInput = SubmittedSourceFile & {
 
 type RoundInput = {
   updatedAt: string;
-  configurationSnapshot: unknown;
+  configurationSnapshot: WorkspaceModelSnapshot;
 };
 
 type AssessmentInput = {
@@ -139,13 +141,10 @@ type PacketRow = Pick<
 
 export type DocumentProcessingStore = ReturnType<typeof createDocumentProcessingStore>;
 
-export function initializeDocumentProcessingSchema(database: Database): void {
-  database
-    .transaction(() => {
-      const applied = database.query("SELECT 1 FROM product_schema_version WHERE version = 11").get();
-
-      if (applied) return;
-
+export const DOCUMENT_PROCESSING_SCHEMA_MIGRATIONS: ReadonlyArray<[number, (database: Database) => void]> = [
+  [
+    11,
+    (database) => {
       // Preserve rowids used by the external-content search index, and reinstall every
       // existing index/trigger after relaxing the binding and status constraints.
       const schema = database
@@ -226,18 +225,104 @@ export function initializeDocumentProcessingSchema(database: Database): void {
       );
       CREATE INDEX idx_document_packet_children_parent ON document_packet_children(packet_id,position);
     `);
-      database
-        .query("INSERT INTO product_schema_version(version,applied_at) VALUES (11,?)")
-        .run(new Date().toISOString());
-    })
-    .immediate();
-}
+    },
+  ],
+];
 
 type DocumentProcessingDependencies = {
   jobs: DocumentProcessingJobs;
   modelCosts: Pick<ReturnType<typeof createModelCostStore>, "getPacketCostsBatch">;
   workspaceCosts: Pick<ReturnType<typeof createCostProjection>, "retainDeletedCostPacket">;
 };
+
+function decodeColumn<T extends JsonValue>(raw: string, column: string, isValue: (value: JsonValue) => value is T): T {
+  let value: JsonValue;
+
+  try {
+    value = parseJson(raw);
+  } catch {
+    throw new Error(`Invalid persisted JSON in ${column}: malformed JSON`);
+  }
+
+  if (!isValue(value)) throw new Error(`Invalid persisted JSON in ${column}: unexpected shape`);
+
+  return value;
+}
+
+function isStringList(value: JsonValue | undefined): value is string[] {
+  return isJsonArray(value) && value.every(isString);
+}
+
+function isInteger(value: JsonValue | undefined): value is number {
+  return isNumber(value) && Number.isSafeInteger(value);
+}
+
+function isPageList(value: JsonValue | undefined): value is number[] {
+  return isJsonArray(value) && value.every(isInteger);
+}
+
+function isPageGroups(value: JsonValue): value is number[][] {
+  return isJsonArray(value) && value.every(isPageList);
+}
+
+function isRoutingCandidates(value: JsonValue): value is RoutingCandidate[] {
+  return (
+    isJsonArray(value) &&
+    value.every(
+      (candidate) =>
+        isJsonObject(candidate) &&
+        isString(candidate.id) &&
+        isString(candidate.name) &&
+        (candidate.description === null || isString(candidate.description)) &&
+        isInteger(candidate.template_version) &&
+        isStringList(candidate.tags),
+    )
+  );
+}
+
+function isProcessingPolicy(value: JsonValue): value is WorkspaceDocumentProcessingSettings {
+  return isJsonObject(value) && isBoolean(value.enable_smart_splitting) && isBoolean(value.exclude_blank_pages);
+}
+
+function isPacketExclusions(value: JsonValue): value is PacketExclusion[] {
+  return (
+    isJsonArray(value) &&
+    value.every(
+      (exclusion) =>
+        isJsonObject(exclusion) &&
+        isInteger(exclusion.page) &&
+        isString(exclusion.reason) &&
+        (exclusion.verified_blank === undefined || isBoolean(exclusion.verified_blank)),
+    )
+  );
+}
+
+function isModelSnapshot(value: JsonValue): value is WorkspaceModelSnapshot {
+  return (
+    isJsonObject(value) &&
+    isInteger(value.revision) &&
+    isString(value.model_name) &&
+    isString(value.gateway_url) &&
+    isBoolean(value.supports_pdf_input) &&
+    isBoolean(value.supports_structured_output) &&
+    isBoolean(value.sequential_calls)
+  );
+}
+
+function decodeRouting(row: RoutingRow): DocumentRouting {
+  return {
+    ...row,
+    template_tags: decodeColumn(row.template_tags, "document_routing.template_tags", isStringList),
+    source_pages:
+      row.source_pages === null ? null : decodeColumn(row.source_pages, "document_routing.source_pages", isPageList),
+    candidates: decodeColumn(row.candidates, "document_routing.candidates", isRoutingCandidates),
+    evidence: decodeColumn(row.evidence, "document_routing.evidence", isStringList),
+    configuration_snapshot:
+      row.configuration_snapshot === null
+        ? null
+        : decodeColumn(row.configuration_snapshot, "document_routing.configuration_snapshot", isModelSnapshot),
+  };
+}
 
 export function createDocumentProcessingStore(
   database: Database,
@@ -248,7 +333,7 @@ export function createDocumentProcessingStore(
       .query<RoutingRow, SQLQueryBindings[]>("SELECT * FROM document_routing WHERE job_id = ?")
       .get(jobId);
 
-    return row ? parseRouting(row) : null;
+    return row ? decodeRouting(row) : null;
   };
 
   const getRoutings = (jobIds: readonly string[]): Map<string, DocumentRouting> => {
@@ -261,7 +346,7 @@ export function createDocumentProcessingStore(
         "SELECT * FROM document_routing WHERE job_id IN (SELECT value FROM json_each(?))",
       )
       .all(JSON.stringify(jobIds))) {
-      routings.set(row.job_id, parseRouting(row));
+      routings.set(row.job_id, decodeRouting(row));
     }
 
     return routings;
@@ -332,7 +417,13 @@ export function createDocumentProcessingStore(
       )
       .get(packetId, jobId);
 
-    return row && { ...row, template_tags: JSON.parse(row.template_tags), pages: JSON.parse(row.pages) };
+    return (
+      row && {
+        ...row,
+        template_tags: decodeColumn(row.template_tags, "document_packets.template_tags", isStringList),
+        pages: decodeColumn(row.pages, "document_packet_children.pages", isPageList),
+      }
+    );
   };
 
   /** Hydrate a page of packets with a fixed number of queries, whatever the page or packet size.
@@ -363,7 +454,7 @@ export function createDocumentProcessingStore(
         "SELECT packet_id,job_id,pages,state,source_file_key,retained_object_key FROM document_packet_children WHERE packet_id IN (SELECT value FROM json_each(?)) ORDER BY packet_id,position",
       )
       .all(ids)) {
-      const parsed = { ...slot, pages: JSON.parse(pages) };
+      const parsed = { ...slot, pages: decodeColumn(pages, "document_packet_children.pages", isPageList) };
       const slots = slotsByPacket.get(packet_id);
 
       if (slots) slots.push(parsed);
@@ -377,7 +468,7 @@ export function createDocumentProcessingStore(
     const retained = new Set(
       database
         .query<{ job_id: string }, SQLQueryBindings[]>(
-          "SELECT job_id FROM source_files WHERE job_id IN (SELECT value FROM json_each(?)) AND retained=1 AND (deleted_at IS NULL OR retained_key IS NOT NULL)",
+          `SELECT s.job_id FROM source_files s WHERE s.job_id IN (SELECT value FROM json_each(?)) AND ${RETAINED_SOURCE_AVAILABLE_SQL}`,
         )
         .all(ids)
         .map((row) => row.job_id),
@@ -409,14 +500,14 @@ export function createDocumentProcessingStore(
         source_retained: retained.has(row.id),
         template_id: row.template_id,
         template_version: row.template_version,
-        template_tags: JSON.parse(row.template_tags),
-        selected_pages: JSON.parse(row.selected_pages),
-        processing_policy: JSON.parse(row.processing_policy),
+        template_tags: decodeColumn(row.template_tags, "document_packets.template_tags", isStringList),
+        selected_pages: decodeColumn(row.selected_pages, "document_packets.selected_pages", isPageList),
+        processing_policy: decodeColumn(row.processing_policy, "document_packets.processing_policy", isProcessingPolicy),
         plan_revision: row.plan_revision,
         plan_accepted: Boolean(row.plan_accepted),
         plan: {
-          groups: JSON.parse(row.groups_json).map((pages: number[]) => ({ pages })),
-          exclusions: JSON.parse(row.exclusions_json),
+          groups: decodeColumn(row.groups_json, "document_packets.groups_json", isPageGroups).map((pages) => ({ pages })),
+          exclusions: decodeColumn(row.exclusions_json, "document_packets.exclusions_json", isPacketExclusions),
         },
         children: slots.flatMap((slot) => {
           const job = summaries.get(slot.job_id);
@@ -426,9 +517,12 @@ export function createDocumentProcessingStore(
         child_slots: slots,
         costs: costs.get(row.id)!,
         reason: row.reason,
-        evidence: JSON.parse(row.evidence),
+        evidence: decodeColumn(row.evidence, "document_packets.evidence", isStringList),
         assessment_rounds: row.assessment_rounds,
-        configuration_snapshot: parse(row.configuration_snapshot),
+        configuration_snapshot:
+          row.configuration_snapshot === null
+            ? null
+            : decodeColumn(row.configuration_snapshot, "document_packets.configuration_snapshot", isModelSnapshot),
         error_code: row.error_code,
         error_message: row.error_message,
         outcome: row.outcome,
@@ -921,7 +1015,7 @@ export function createDocumentProcessingStore(
  * Persist completion of a packet that is extracting its children once its last remaining
  * child finishes. Call it in the same transaction as the child's lifecycle change.
  */
-export function settleDocumentPacket(database: Database, packetId: string, updatedAt: string): boolean {
+function settleDocumentPacket(database: Database, packetId: string, updatedAt: string): boolean {
   // One row per distinct outcome keeps the result small for large packets.
   const outcomes = database
     .query<{ status: string | null; deleted: number }, SQLQueryBindings[]>(
@@ -965,19 +1059,4 @@ export function reconcileFinishedDocumentPackets(database: Database, updatedAt: 
     .all()) {
     settleDocumentPacket(database, id, updatedAt);
   }
-}
-
-function parseRouting(row: RoutingRow): DocumentRouting {
-  return {
-    ...row,
-    template_tags: JSON.parse(row.template_tags),
-    source_pages: row.source_pages ? JSON.parse(row.source_pages) : null,
-    candidates: JSON.parse(row.candidates),
-    evidence: JSON.parse(row.evidence),
-    configuration_snapshot: parse(row.configuration_snapshot),
-  };
-}
-
-function parse(value: string | null) {
-  return value ? JSON.parse(value) : null;
 }

@@ -8,8 +8,8 @@ import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
-import { createConfiguredTestProductStore } from "./testing/workspaceModelFixture";
-import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessment";
+import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/workspaceModelFixture";
+import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalRetainedSourceObjects, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
@@ -280,7 +280,7 @@ test("uncertainty stops after initial plus two rounds, preserves source, and nev
   const f = await fixture();
   f.template("tpl_invoice");
   const source = await f.addJob("job_auto");
-  f.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: { model_name: "old/model" } });
+  f.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: { ...testModelSnapshot, model_name: "old/model" } });
   f.store.recordRoutingAssessment({
     jobId: "job_auto",
     round: 1,
@@ -507,7 +507,7 @@ test("committed partial fan-out resumes without reassessment or recreating delet
   const f = await fixture();
   f.template("tpl_invoice");
   await f.addPacket("pkt_resume", { templateId: "tpl_invoice" });
-  f.store.claimPacketRound({ packetId: "pkt_resume", updatedAt: at, configurationSnapshot: {} });
+  f.store.claimPacketRound({ packetId: "pkt_resume", updatedAt: at, configurationSnapshot: testModelSnapshot });
 
   const packet = f.store.acceptDocumentPacketPlan({
     packetId: "pkt_resume",

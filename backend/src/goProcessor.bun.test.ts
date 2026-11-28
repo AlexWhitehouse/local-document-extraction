@@ -1,24 +1,35 @@
 import { createCanvas, loadImage } from "@napi-rs/canvas";
-import { renderPdfPages } from "./lib/pdfPageOperations";
-import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createPdfPageOperations, renderPdfPages } from "./lib/pdfPageOperations";
+import { PdfSourceFileCapacityError } from "./lib/pdfProcessPool";
+import { createPdfSourceFilePageCounter } from "./lib/sourceFilePageCount";
+import { expect, spyOn, test } from "bun:test";
+import { chmod, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { Database } from "bun:sqlite";
-import { defaultGoProcessorBinary, startGoProcessor } from "./goProcessor";
+import { startGoProcessor } from "./goProcessor";
+import { readLocalConfiguration } from "./localConfiguration";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
+import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { parseJson, isJsonObject, isNumber, isJsonArray, isString } from "../../shared/json";
 
-const binary = process.env.GO_PROCESSOR_TEST_BINARY || defaultGoProcessorBinary;
+const processorConfiguration = readLocalConfiguration({
+  environment: { GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_TEST_BINARY },
+}).goProcessor;
 
 const goTest = test;
 
-async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result", rendered = false, brokenObservers = false) {
+async function fixture(
+  mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
+  rendered = false,
+  brokenObservers = false,
+  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback"> = {},
+) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-test-"));
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
@@ -84,7 +95,7 @@ async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
-  const processor = await startGoProcessor(binary!, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe });
+  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
@@ -110,6 +121,102 @@ async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_
     close: async () => { await processor.close(); await gateway.stop(true); store.close(); await rm(stateDirectory, { recursive: true, force: true }); },
   };
 }
+
+goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
+  const backgroundWork = createLocalRuntimeBackgroundWork();
+  const f = await fixture("success", false, false, { trackCallback: backgroundWork.track });
+  const pages = createPdfPageOperations();
+  const inspection = createPdfSourceFilePageCounter();
+  const callbackStarted = Promise.withResolvers<void>();
+  const releaseCallback = Promise.withResolvers<void>();
+  const bridgeStopped = Promise.withResolvers<void>();
+  let callbackUsedPool = false;
+  let poolsClosing: Promise<void> | undefined;
+  let expire: (() => void) | undefined;
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+
+  try {
+    const resolveSource = f.sourceFiles.resolveProcessingSource;
+
+    if (!resolveSource) throw new Error("Expected a processing Source resolver");
+
+    f.sourceFiles.resolveProcessingSource = async (key) => {
+      const source = await resolveSource(key);
+      callbackStarted.resolve();
+      await releaseCallback.promise;
+      await pages.preview(source.path, 1);
+      callbackUsedPool = true;
+
+      return source;
+    };
+
+    const job = await f.submit(false, false, false);
+    const source = f.original();
+    await pages.preview(source, 1);
+    await inspection.count(source);
+    // Closing Go disconnects the run while the private callback is still blocked.
+    const run = f.runner.run(job).catch(() => {});
+    await callbackStarted.promise;
+
+    const shutdown = createLocalRuntimeShutdown({
+      backgroundWork,
+      closeAdmission: async () => {},
+      closeAuth: () => {},
+      closePdfPools: async () => {
+        poolsClosing = Promise.all([pages.close(), inspection.close()]).then(() => {});
+        await poolsClosing;
+      },
+      closeProductStores: () => {},
+      closeQueue: async () => {
+        await f.processor.close();
+        await run;
+        bridgeStopped.resolve();
+      },
+      flushAnalytics: async () => {},
+      forceAfterMs: 250,
+      scheduleTimeout: (handler, delayMs) => {
+        expect(delayMs).toBe(250);
+        expire = handler;
+
+        return undefined;
+      },
+      stopRecurringWork: () => {},
+      stopServer: () => {},
+    });
+
+    const completed = shutdown.request();
+    await bridgeStopped.promise;
+    await Bun.sleep(0);
+    expect(backgroundWork.activeCount()).toBe(1);
+    expect(poolsClosing).toBeUndefined();
+
+    if (until === "the deadline") {
+      expire?.();
+      await completed;
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("Forcing Local Bun Runtime shutdown (outstanding background operations: 1).");
+      expect(backgroundWork.activeCount()).toBe(1);
+    } else {
+      releaseCallback.resolve();
+      await completed;
+      expect(callbackUsedPool).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(0);
+    }
+
+    expect(poolsClosing).toBeDefined();
+    await poolsClosing;
+    expect(pages.diagnostics().idle).toBe(0);
+    expect(inspection.diagnostics().idle).toBe(0);
+    await expect(pages.preview(source, 1)).rejects.toBeInstanceOf(PdfSourceFileCapacityError);
+    await expect(inspection.count(source)).rejects.toBeInstanceOf(PdfSourceFileCapacityError);
+  } finally {
+    warn.mockRestore();
+    releaseCallback.resolve();
+    await backgroundWork.join();
+    await Promise.all([pages.close(), inspection.close()]);
+    await f.close();
+  }
+});
 
 goTest("Go completes smart splitting, smart template selection, extraction, accounting and cleanup", async () => {
   const f = await fixture("success");
@@ -376,11 +483,83 @@ goTest("invalid extraction output records usage before scheduling its existing d
 }, 15000);
 
 
+// Out-of-range values fail installation configuration before the processor starts.
+test.each([
+  { model: undefined, extraction: undefined, forwarded: "96", starts: true },
+  { model: "", extraction: undefined, forwarded: "96", starts: true },
+  { model: "3", extraction: undefined, forwarded: "3", starts: true },
+  { model: "+12", extraction: undefined, forwarded: "12", starts: true },
+  { model: undefined, extraction: "", forwarded: "96", starts: true },
+  { model: undefined, extraction: "5", forwarded: "5", starts: true },
+  { model: "3", extraction: "5", forwarded: "3", starts: true, relaunch: true },
+  { model: "", extraction: "5", forwarded: "5", starts: true },
+])("Go processor starts=$starts and receives '$forwarded' with model=$model and extraction=$extraction", async ({
+  model, extraction, forwarded, starts, relaunch,
+}) => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-capacity-"));
+  const wrapper = join(stateDirectory, "record-capacity");
+  const recorded = join(stateDirectory, "temporary", "submissions", "model-concurrency");
+
+  const configuration = readLocalConfiguration({
+    environment: {
+      GO_PROCESSOR_BINARY: wrapper,
+      GO_MODEL_CONCURRENCY: model,
+      EXTRACTION_MAX_CONCURRENCY: extraction,
+      EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000",
+    },
+  });
+
+  let processor: Awaited<ReturnType<typeof startGoProcessor>> | undefined;
+
+  try {
+    await Bun.write(wrapper, `#!/bin/sh
+printf '%s' "$GO_MODEL_CONCURRENCY" > "$GO_PROCESSOR_PAGE_CACHE/../model-concurrency"
+exec "$(dirname "$0")/processor"
+`);
+    await chmod(wrapper, 0o700);
+    await symlink(resolve(processorConfiguration.binary), join(stateDirectory, "processor"));
+
+    const starting = startGoProcessor(configuration.goProcessor, {
+      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+    });
+
+    if (starts) {
+      processor = await starting;
+    } else {
+      await expect(starting).rejects.toThrow("Go processor exited before readiness");
+    }
+
+    expect(await Bun.file(recorded).text()).toBe(forwarded);
+
+    if (relaunch && processor) {
+      const { pid } = await processor.diagnostics();
+
+      if (!isNumber(pid)) throw new Error("Missing processor PID");
+      await rm(recorded);
+      process.kill(pid, "SIGKILL");
+      const deadline = Date.now() + 2000;
+      let replacementPid;
+
+      do {
+        await Bun.sleep(10);
+        replacementPid = (await processor.diagnostics()).pid;
+      } while (replacementPid === pid && Date.now() < deadline);
+
+      expect(replacementPid).not.toBe(pid);
+      expect(await Bun.file(recorded).text()).toBe(forwarded);
+    }
+  } finally {
+    await processor?.close();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("a missing processor fails startup clearly without selecting another engine", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "missing-go-processor-"));
 
   try {
-    await expect(startGoProcessor(join(stateDirectory, "missing-binary"), {
+    await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
       stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");

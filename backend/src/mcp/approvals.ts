@@ -3,7 +3,8 @@ import { z } from "zod";
 import { HttpError } from "../lib/http";
 import { nowIso } from "../lib/ids";
 import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
-import { handleLocalJobRead } from "../localProductHttp";
+import { evaluateWorkspaceMemberAction } from "../../../shared/workspaceMemberPolicy";
+import { handleDocumentDeletion } from "../localProductHttp";
 import type { ProductServices } from "../localProductHttpAccess";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { handleWorkspaceModelConfiguration } from "../workspaceModelConfigurationHttp";
@@ -40,6 +41,8 @@ const actionSchema = z.discriminatedUnion("action", [
 
 type Action = z.infer<typeof actionSchema>;
 
+type ApprovalPhase = "preflight" | "existing";
+
 const policies: Record<Action["action"], { scope: McpScope; title: string; description: string }> = {
   "workspace.rename": { scope: "workspace:settings", title: "Rename workspace", description: "Everyone in this workspace will see the new name." },
   "workspace.retention": { scope: "workspace:settings", title: "Change original retention", description: "This changes whether originals of future documents are retained." },
@@ -69,9 +72,12 @@ export function mcpActionScope(request: JsonObject): McpScope | null {
   return parsed.success ? policies[parsed.data.action].scope : null;
 }
 
-function assertAction(context: McpToolContext, action: Action): void {
+function assertAction(context: McpToolContext, action: Action, phase: ApprovalPhase = "existing"): void {
   if (!context.authorization.configuration.sensitiveActions) throw new HttpError(403, "mcp_sensitive_actions_disabled", "This installation has not enabled delegated actions that require approval.");
   const workspace = context.authorization.grants.authorize(context.actor, context.product.workspaceControl, policies[action.action].scope);
+
+  // A new member request gets the control policy's error. Existing approvals keep their access and replay semantics.
+  if (phase === "preflight" && "user_id" in action) return;
 
   if (action.action.startsWith("workspace.") || action.action.startsWith("gateway.")) {
     if (workspace.role === "member") throw new HttpError(403, "forbidden", "Only workspace owners and admins can request this action.");
@@ -82,12 +88,12 @@ function assertAction(context: McpToolContext, action: Action): void {
   }
 }
 
-async function snapshot(context: McpToolContext, action: Action): Promise<{ revision: string; targets: Array<{ id: string; label: string }> }> {
-  return context.withStore(policies[action.action].scope, (store) => snapshotInStore(context, action, store));
+async function snapshot(context: McpToolContext, action: Action, phase: ApprovalPhase = "existing"): Promise<{ revision: string; targets: Array<{ id: string; label: string }> }> {
+  return context.withStore(policies[action.action].scope, (store) => snapshotInStore(context, action, store, phase));
 }
 
-function snapshotInStore(context: McpToolContext, action: Action, store?: LocalWorkspaceProductStoreHandle) {
-  assertAction(context, action);
+function snapshotInStore(context: McpToolContext, action: Action, store?: LocalWorkspaceProductStoreHandle, phase: ApprovalPhase = "existing") {
+  assertAction(context, action, phase);
   const { actor, product } = context;
   const workspace = product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: actor.workspaceId, userId: actor.userId });
 
@@ -139,14 +145,27 @@ function snapshotInStore(context: McpToolContext, action: Action, store?: LocalW
   } else if (action.action === "workspace.processing") {
     state = toolResult(store!.getDocumentProcessingSettings());
   } else {
-    if (workspace.role !== "member") state.members = toolResult({ members: product.workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: actor.userId }) });
+    const members = product.workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: actor.userId });
 
     if ("user_id" in action) {
-      const member = product.workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: actor.userId }).find((member) => member.user_id === action.user_id);
+      const member = members.find((member) => member.user_id === action.user_id);
+
+      if (phase === "preflight") {
+        const decision = evaluateWorkspaceMemberAction({
+          action: action.action === "workspace.member" ? action.change : "make_owner",
+          actorRole: workspace.role,
+          targetRole: member?.role ?? null,
+          isSelf: actor.userId === action.user_id,
+        });
+
+        if ("code" in decision) throw new HttpError(decision.code === "not_found" ? 404 : 403, decision.code, decision.message);
+      }
 
       if (!member) throw new HttpError(404, "not_found", "Member not found.");
       targets.push({ id: member.user_id, label: `${member.name} (${member.email})` });
     }
+
+    state.members = toolResult({ members });
 
     if (action.action === "workspace.cancel_invitation") {
       const invitation = product.workspaceControl.listWorkspaceInvitations({ workspaceId: workspace.id, userId: actor.userId }).find((invitation) => invitation.id === action.invitation_id);
@@ -183,7 +202,7 @@ export function registerMcpApprovalTools(server: McpServer, context: McpToolCont
           approval_url: context.url(`/mcp/approvals/${previous.id}`), expires_at: previous.expires_at };
       }
 
-      const current = await snapshot(context, request);
+      const current = await snapshot(context, request, "preflight");
       context.assert(scope);
 
       const operation = context.operations.prepare(context.actor, request.action, operation_id,
@@ -330,8 +349,17 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
       return { result: { deleted: true, workspace_id: workspaceId } };
     }
 
-    case "document.delete": return { result: await approvalResponse(await handleLocalJobRead({ product: target, jobId: action.document_id,
-      jobCursorSecret: new Uint8Array(32), jobPageSize: 25, request: new Request(context.url(`/v1/jobs/${encodeURIComponent(action.document_id)}`), { method: "DELETE", signal: context.signal }) })) };
+    case "document.delete": {
+      const request = new Request(context.url(`/v1/jobs/${encodeURIComponent(action.document_id)}`), {
+        method: "DELETE",
+        signal: context.signal,
+      });
+
+      const response = await handleDocumentDeletion({ product: target, jobId: action.document_id, request });
+
+      return { result: await approvalResponse(response) };
+    }
+
     case "packet.delete": return { result: await approvalResponse(await handleDocumentProcessingRequest({ product: target,
       request: new Request(context.url(`/v1/packets/${encodeURIComponent(action.packet_id)}`), { method: "DELETE", signal: context.signal }), scheduleQueuedJob: context.runtime.scheduleQueuedJob })) };
     case "gateway.clear":

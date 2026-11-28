@@ -1,4 +1,5 @@
 import { isJsonArray, isJsonObject, isNumber, isString, type JsonObject, type JsonValue } from "./json";
+import { JOB_STATUSES, type JobStatus } from "./documentStatuses";
 
 /**
  * Contract shared by the document search route, the interpretation route and the command palette.
@@ -26,19 +27,11 @@ export const SEARCH_LIMITS = Object.freeze({
   notes: 10,
 });
 
-export const SEARCH_JOB_STATUSES = ["queued", "processing", "completed", "failed", "awaiting_template"] as const;
-
-export type SearchJobStatus = (typeof SEARCH_JOB_STATUSES)[number];
-
 /** Scalar search types. Tables, objects and arrays are not indexed in this version. */
-export const SEARCH_VALUE_TYPES = ["text", "number", "date", "boolean"] as const;
-
-export type SearchValueType = (typeof SEARCH_VALUE_TYPES)[number];
+export type SearchValueType = "text" | "number" | "date" | "boolean";
 
 /** How a stored result is held: a usable value, not found, failed validation, or an empty string. */
-export const SEARCH_VALUE_STATES = ["value", "missing", "invalid", "empty"] as const;
-
-export type SearchValueState = (typeof SEARCH_VALUE_STATES)[number];
+export type SearchValueState = "value" | "missing" | "invalid" | "empty";
 
 export function searchValueType(dataType: string): SearchValueType | null {
   if (dataType === "string") return "text";
@@ -154,7 +147,7 @@ export function usesCost(filter: DocumentSearchFilter | null | undefined): boole
 export type DocumentSearchFilter = {
   /** Plain words: document name, document ID, and extracted text values. */
   text?: string;
-  statuses?: SearchJobStatus[];
+  statuses?: JobStatus[];
   template_ids?: string[];
   /** Upload date range in UTC days, inclusive. */
   uploaded_from?: string;
@@ -242,11 +235,11 @@ function readStringList<T extends string>(
   return items;
 }
 
-export function isSearchJobStatus(value: string): value is SearchJobStatus {
-  return SEARCH_JOB_STATUSES.some((status) => status === value);
+function isSearchJobStatus(value: string): value is JobStatus {
+  return JOB_STATUSES.some((status) => status === value);
 }
 
-export function isSearchOperator(value: string): value is SearchOperator {
+function isSearchOperator(value: string): value is SearchOperator {
   return [...STATE_OPERATORS, ...TEXT_OPERATORS, ...COMPARISON_OPERATORS, ...BOOLEAN_OPERATORS].some(
     (operator) => operator === value,
   );

@@ -145,7 +145,7 @@ test("the local Fetch application delegates email/password sign-up to Better Aut
   }
 });
 
-test("the local Fetch application applies the Account password policy before Better Auth", async () => {
+test("the local Fetch application rejects sign-up passwords that fail the Account password policy", async () => {
   const database = new Database(":memory:");
 
   const auth = await createLocalAuth({

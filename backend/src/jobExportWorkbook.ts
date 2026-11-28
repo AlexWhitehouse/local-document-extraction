@@ -1,7 +1,9 @@
 import { parseJson, isString, isNumber, isBoolean } from "../../shared/json";
+import { readObjectSchemaBlock } from "../../shared/templateMarkers";
 import { isTemplateDataType, type TemplateDataType } from "../../shared/templateVocabulary";
 import ExcelJS from "exceljs";
 
+import { exportFilename } from "./jobExportFormats";
 import type { FieldDefinition } from "./lib/types";
 import type {
   LocalWorkspaceExtractionJobExport as StoredExtractionJobExport,
@@ -32,10 +34,6 @@ function isBigInt(value: WorkbookValue): value is bigint {
 }
 
 const EXCEL_MAX_SHEET_NAME_LENGTH = 31;
-
-const OBJECT_SCHEMA_START = "[[OBJECT_SCHEMA]]";
-
-const OBJECT_SCHEMA_END = "[[/OBJECT_SCHEMA]]";
 
 const TABLE_DATA_TYPE = "array<object>";
 
@@ -493,14 +491,9 @@ function readTableAnswer(answer: WorkbookValue): TableAnswer {
 }
 
 function readObjectSchemaColumns(description: string): ExportColumn[] {
-  const start = description.indexOf(OBJECT_SCHEMA_START);
-  const end = description.indexOf(OBJECT_SCHEMA_END);
+  const rawJson = readObjectSchemaBlock(description);
 
-  if (start < 0 || end <= start) {
-    return [];
-  }
-
-  const rawJson = description.slice(start + OBJECT_SCHEMA_START.length, end).trim();
+  if (rawJson === undefined) return [];
 
   try {
     const schema = parseJson(rawJson);
@@ -705,20 +698,6 @@ function uniqueSheetName(label: string, usedNames: Set<string>): string {
 
 function replaceControlCharacters(value: string): string {
   return [...value].map((character) => (character.charCodeAt(0) < 32 ? " " : character)).join("");
-}
-
-export function exportFilename(workspaceName: string, generatedAt: Date, extension = "xlsx"): string {
-  const workspaceSlug =
-    workspaceName
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "workspace";
-
-  const timestamp = generatedAt.toISOString().slice(0, 16).replace("T", "-").replace(":", "");
-
-  return `${workspaceSlug}-job-export-${timestamp}.${extension}`;
 }
 
 function pathKey(path: string[]): string {

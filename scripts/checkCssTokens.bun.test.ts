@@ -45,4 +45,13 @@ describe("findCssTokenViolations", () => {
     const css = [":root { --a: #000; }", ".x { color: #111; }"].join("\n");
     expect(findCssTokenViolations("d.css", css).map((v) => v.line)).toEqual([2]);
   });
+
+  test("flags !important and doubled class selectors", () => {
+    const css = [".a { color: var(--text-1) !important; }", ".b.b { color: var(--text-1); }", ".c.cd { color: var(--text-1); }"].join("\n");
+
+    expect(findCssTokenViolations("c.css", css).map((v) => v.message.split(":")[0])).toEqual([
+      "!important",
+      "doubled class selector",
+    ]);
+  });
 });

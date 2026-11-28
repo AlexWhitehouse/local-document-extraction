@@ -1,6 +1,15 @@
 import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
 import { createWorkspaceCredentialVault, type WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 
+export const testModelSnapshot = {
+  gateway_url: "http://127.0.0.1:1/v1",
+  sequential_calls: false,
+  model_name: "test/model",
+  supports_pdf_input: true,
+  supports_structured_output: true,
+  revision: 1,
+};
+
 /** Explicit dummy configuration for existing extraction tests. Never used by production bootstrap. */
 export function configureTestWorkspace(input: {
   stateDirectory: string;

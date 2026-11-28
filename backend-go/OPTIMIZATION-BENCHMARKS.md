@@ -1,6 +1,6 @@
 # Rendering overlap, renderer evaluation and Go data handoffs
 
-> Historical experiment record. ADR-0022 makes Go mandatory and removes the intake/result prototypes and Bun engine. Commands referring to those paths describe the measured revision, not the current runtime.
+> Historical experiment record. Revision `14abab4` archives the results, including the experimental intake and result settings, and contains the renderer comparison script.
 
 
 Work remains on `feat/go-backend-architecture`. The production change overlaps
@@ -108,8 +108,8 @@ still records usage and follows the existing retry behavior.
 The file-backed result design was removed. Its extra filesystem operations and
 SQLite JSON access did not help. The prepared-row implementation recovers the
 large-answer regression but establishes no material win; the 64-field comparison
-also fails to establish a win. **`GO_INTAKE=0` and `GO_RESULTS=0` remain defaults.**
-Both prototypes are available explicitly for further evaluation. Merely moving
+also fails to establish a win. The recorded default runs used
+`GO_INTAKE=0` and `GO_RESULTS=0`. Merely moving
 these operations to Go did not remove the measured bottleneck.
 
 Bun still owns the public API and authoritative SQLite transactions. This work
@@ -158,13 +158,13 @@ tests verify barrier ordering, failure handling and process-crash recovery.
 A supervisor race found during review was also fixed: concurrent requests now
 share one restart, including cleanup of the previous process's private directories.
 
-[Raw results and implementation hashes](benchmarks/results/optimization) audit
-**18 runs, 63,193 completed Documents and 77,013 simulated model calls**. Expected
+The archived evidence covers **18 runs, 63,193 completed Documents and 77,013 simulated model calls**. Expected
 stage counts match exactly, all 699,871 expected result rows and their answers are verified in SQLite, all accepted work drains, and there are zero failed
 Documents, invalid model requests or client network errors. Saturation rejects
 6,966 upload attempts; these are not accepted work or completed Documents.
 Earlier experimental records are explicitly separate from final Source-barrier
 runs. No paid model calls were made.
+[Raw results and implementation hashes](https://github.com/AlexWhitehouse/local-document-extraction/tree/14abab4/backend-go/benchmarks/results/optimization)
 
 Root typecheck, lint and build pass, together with 613 backend tests, the smoke test, 598 frontend tests, Go race tests/vet and 19 dedicated Go integration/group-commit tests. These cover
 pixel equality and cancellation, parser compatibility, typed result persistence
@@ -172,19 +172,24 @@ and rollback, publication barriers, concurrent processor restart and existing
 split/Template/extraction/accounting/recovery contracts. See ADR-0021 for the
 execution and durability decisions.
 
+Run the rendered workload on the current processor from the repository root.
+
 ```sh
 bun run build:go
-GO_PROCESSOR_BINARY=$PWD/.scratch/go-backend/document-extraction \
-GO_MODEL_CONCURRENCY=96 GO_INTAKE=0 GO_RESULTS=0 \
+GO_MODEL_CONCURRENCY=96 \
 LOOPBACK_BENCH_MODES=rendered-pages LOOPBACK_BENCH_SCENARIOS=split-automatic \
 LOOPBACK_BENCH_RUNNER_CONCURRENCY=96 LOOPBACK_BENCH_BACKLOG=192 \
 LOOPBACK_BENCH_SUBMITTERS=24 LOOPBACK_BENCH_DURATION_SECONDS=40 \
 LOOPBACK_BENCH_WARMUP_SECONDS=10 bun run benchmark:loopback-saturation
 ```
 
-For the matched serial baseline also set `GO_PDF_OVERLAP=0` and
-`GO_PDF_WORKER_DOCUMENTS=32`. Go intake/results experiments use their respective
-flags set to `1`; `LOOPBACK_BENCH_RESULT_FIELDS=64` tests many extracted fields.
-The renderer comparison is `bun backend/benchmarks/pdfRendererComparison.bench.ts
-.scratch/renderer-comparison` with the two optional CLI tools installed. It makes
-no network/model calls and does not change the production rasterizer.
+At revision `14abab4`, use `GO_PDF_OVERLAP=0` and
+`GO_PDF_WORKER_DOCUMENTS=32` for the historical serial baseline. The intake
+and result experiments used the prototype flags `GO_INTAKE=1` and
+`GO_RESULTS=1`, respectively.
+`LOOPBACK_BENCH_RESULT_FIELDS=64` tests many extracted fields.
+
+Run the historical renderer comparison from revision `14abab4` with
+`bun backend/benchmarks/pdfRendererComparison.bench.ts .scratch/renderer-comparison`.
+Install `mutool` and `pdftoppm` to include the two optional renderers. The
+comparison runs locally without model calls.

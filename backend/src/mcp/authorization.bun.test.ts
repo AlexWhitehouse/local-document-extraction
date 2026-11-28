@@ -14,6 +14,7 @@ import { actorCanReadCosts } from "../localActor";
 import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
+import { createLocalSourceFileStore } from "../localSourceFileStore";
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
 import { ensureLocalStateDirectories } from "../localRuntime";
 
@@ -161,7 +162,7 @@ test("MCP discovery challenges have no workspace data and bearer tokens cannot b
 
 const toolResponse = z.object({ result: z.object({ structuredContent: z.record(z.string(), z.json()).optional(), isError: z.boolean().optional() }) });
 
-async function output(response: Response) {
+async function readToolResult(response: Response) {
   expect(response.status).toBe(200);
   const text = await response.text();
 
@@ -169,10 +170,14 @@ async function output(response: Response) {
     ? text.split("\n").filter((line) => line.startsWith("data: ")).at(-1)!.slice(6)
     : text;
 
-  const parsed = toolResponse.parse(parseJson(payload));
-  expect(parsed.result.isError, payload).not.toBe(true);
+  return toolResponse.parse(parseJson(payload)).result;
+}
 
-  return parsed.result.structuredContent!;
+async function output(response: Response) {
+  const result = await readToolResult(response);
+  expect(result.isError, JSON.stringify(result)).not.toBe(true);
+
+  return result.structuredContent!;
 }
 
 test("scopes are enforced on direct calls and a reduced grant cannot replay prior results", async () => {
@@ -333,6 +338,108 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   const audit = JSON.stringify(app.database.query("SELECT * FROM mcp_security_activity").all());
   expect(audit).not.toContain(secret);
   expect(audit).not.toContain(token.access_token);
+});
+
+test("Document deletion approval erases the Document and commits the job_id receipt", async () => {
+  const app = await fixture();
+  const token = await app.connect("workspace:read documents:delete");
+  const jobId = "job_approved_deletion";
+  const { stateDirectory, workspace: { id: workspaceId } } = app;
+  const files = createLocalSourceFileStore({ stateDirectory });
+  const sourceFileKey = await files.write({ workspaceId, jobId, mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) });
+  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+
+  try {
+    store.createQueuedExtractionJob({ jobId, templateId: null, templateVersion: null,
+      sourceFileKey, sourceMimeType: "image/png", sourceName: "approved.png",
+      sourceFilePageCount: 1, submittedAt: new Date().toISOString() });
+
+    const proposal = await output(await app.mcp(token.access_token, "request_action_approval", {
+      operation_id: "delete-document-once", request: { action: "document.delete", document_id: jobId },
+    }));
+
+    const approvalId = z.string().parse(proposal.request_id);
+    const path = `/v1/mcp/approvals/${approvalId}`;
+    const receipt = { deleted: true, job_id: jobId };
+    expect(store.getExtractionJob(jobId)).not.toBeNull();
+    expect(store.getMcpOperationReceipt(approvalId)).toBeNull();
+
+    const approval = await app.request(path, { decision: "approve" }, app.cookie);
+    expect(approval.status, await approval.clone().text()).toBe(200);
+    expect(await approval.json()).toMatchObject({ status: "completed", result: receipt });
+    expect(store.getExtractionJob(jobId)).toBeNull();
+    expect(store.getMcpOperationReceipt(approvalId)).toEqual(receipt);
+    await expect(files.read(sourceFileKey)).resolves.toBeNull();
+  } finally {
+    store.close();
+  }
+});
+
+test("member approval preflight returns control errors and preserves successful approval retries", async () => {
+  const app = await fixture();
+  const { access_token } = await app.connect("workspace:read workspace:members workspace:ownership");
+  const workspaceId = app.workspace.id;
+  const actorUserId = app.userId;
+
+  async function addMember(name: string, role: "admin" | "member") {
+    const email = `${role}@example.com`;
+    const signup = await app.request("/api/auth/sign-up/email", { name, email, password: "StrongPass1!" });
+    expect(signup.status).toBe(200);
+    const { user } = z.object({ user: z.object({ id: z.string() }) }).parse(await signup.json());
+    const invitation = app.control.createInvitation({ workspaceId, inviterUserId: actorUserId, email, role });
+    app.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email });
+
+    return user.id;
+  }
+
+  const newOwner = await addMember("New owner", "admin");
+  const member = await addMember("Ordinary member", "member");
+
+  const requestApproval = (operationId: string, targetUserId: string, action: string) => app.mcp(access_token, "request_action_approval", {
+    operation_id: operationId,
+    request: action === "make_owner"
+      ? { action: "workspace.transfer_ownership", user_id: targetUserId }
+      : { action: "workspace.member", user_id: targetUserId, change: action },
+  });
+
+  async function expectRefusal(operationId: string, targetUserId: string, action: string, code: string, message: string) {
+    const result = await readToolResult(await requestApproval(operationId, targetUserId, action));
+    expect(result).toMatchObject({ isError: true, structuredContent: { error: { code, message } } });
+    expect(app.database.query("SELECT 1 FROM mcp_operations WHERE idempotency_key = ?").get(operationId)).toBeNull();
+  }
+
+  const forbidden = "Workspace member action is not permitted";
+  await expectRefusal("remove-myself", actorUserId, "remove_user", "forbidden", forbidden);
+  await expectRefusal("promote-missing", "missing", "make_admin", "not_found", "Workspace member not found");
+
+  const transfer = await output(await requestApproval("transfer-to-admin", newOwner, "make_owner"));
+  const transferred = await app.request(`/v1/mcp/approvals/${transfer.request_id}`, { decision: "approve" }, app.cookie);
+  expect(transferred.status).toBe(200);
+  expect(await transferred.json()).toMatchObject({ status: "completed", result: { role: "owner" } });
+
+  const ownerAction = (targetUserId: string, action: string) => app.control.applyWorkspaceMemberAction({ workspaceId, actorUserId: newOwner, targetUserId, action });
+  ownerAction(member, "make_admin");
+  await expectRefusal("remove-peer-admin", member, "remove_user", "forbidden", forbidden);
+  ownerAction(member, "make_member");
+  await expectRefusal("promote-as-admin", member, "make_admin", "forbidden", forbidden);
+  await expectRefusal("transfer-as-admin", member, "make_owner", "forbidden", forbidden);
+
+  const stale = await output(await requestApproval("remove-stale-member", member, "remove_user"));
+  ownerAction(member, "make_admin");
+  expect((await app.request(`/v1/mcp/approvals/${stale.request_id}`, { decision: "approve" }, app.cookie)).status).toBe(409);
+  ownerAction(member, "make_member");
+
+  const proposal = await output(await requestApproval("remove-member", member, "remove_user"));
+  const removed = await app.request(`/v1/mcp/approvals/${proposal.request_id}`, { decision: "approve" }, app.cookie);
+  expect(removed.status).toBe(200);
+  expect(await removed.json()).toMatchObject({ status: "completed", result: { role: null } });
+  expect(await output(await requestApproval("remove-member", member, "remove_user"))).toMatchObject({ status: "completed", request_id: proposal.request_id });
+
+  ownerAction(actorUserId, "make_member");
+  await expectRefusal("remove-as-member", newOwner, "remove_user", "forbidden", forbidden);
+  expect(await output(await app.mcp(access_token, "list_members"))).toMatchObject({ members: expect.arrayContaining([
+    expect.objectContaining({ user_id: actorUserId, role: "member" }),
+  ]) });
 });
 
 test("approval details and repeated decisions require current grant, scope and workspace authority", async () => {

@@ -105,14 +105,17 @@ test("accepting an in-app invitation grants Workspace membership and clears the 
 
     const invitationBody = await readTextFieldsResponse(invitation, "id");
 
-    const accepted = await application(
-      new Request(`http://127.0.0.1:8787/v1/invitations/${invitationBody.id}/accept`, {
+    const accept = (invitationId: string, cookie: string) => application(
+      new Request(`http://127.0.0.1:8787/v1/invitations/${invitationId}/accept`, {
         method: "POST",
-        headers: { cookie: invitee.cookie },
+        headers: { cookie },
       }),
     );
 
-    expect(accepted.status).toBe(200);
+    expect((await accept("missing", invitee.cookie)).status).toBe(404);
+    expect((await accept(invitationBody.id, owner.cookie)).status).toBe(403);
+    expect((await accept(invitationBody.id, invitee.cookie)).status).toBe(200);
+    expect((await accept(invitationBody.id, invitee.cookie)).status).toBe(404);
 
     const context = await application(
       new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/context`, {

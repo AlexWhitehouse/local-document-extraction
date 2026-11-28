@@ -12,10 +12,9 @@ import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
 import { MAX_RENDERED_PDF_BYTES, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
 import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
-import { createByteBudget } from "../lib/byteBudget";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
-import { localMemoryLimits } from "../localMemoryLimits";
+import { getModelPreparationBudget } from "./modelPreparationBudget";
 import { readModelCallUsage, type ModelCallObserver } from "./modelUsage";
 
 export class RetryableError extends Error {
@@ -59,10 +58,6 @@ export type ModelMessage = { role: "system" | "user" | "assistant"; content: str
 export type ModelRequest = { model: string; messages: ModelMessage[]; response_format?: JsonObject };
 
 const sequentialModelCallTails = new Map<string, Promise<void>>();
-
-const preparationBudget = createByteBudget(localMemoryLimits.preparationMaxBytes);
-
-export const getModelPreparationSnapshot = preparationBudget.snapshot;
 
 export function getExtractionModelName(configuration: ModelGatewayConfiguration): string {
   if (!configuration.model_name) throw new ModelGatewayRequestError("Workspace model is not configured");
@@ -116,13 +111,15 @@ export async function withPreparedModelSourceFactory<T>(
     Math.max(1024 * 1024, rendered ? MAX_RENDERED_PDF_BYTES * 3 + sourceSize + 16 * 1024 * 1024 : sourceSize * 4) +
     additionalContextCharacters * 6;
 
-  if (reservation > localMemoryLimits.preparationMaxBytes)
+  const budget = getModelPreparationBudget();
+
+  if (reservation > budget.maxBytes)
     throw new ModelGatewayRequestError("Source exceeds the local model preparation budget");
 
   return scheduleModelCall(
     configuration,
     () =>
-      preparationBudget.run(
+      budget.run(
         reservation,
         async (lease) => {
           if (signal?.aborted) throw new ExtractionCancelledError("Model preparation cancelled");
@@ -165,14 +162,16 @@ export async function withDocumentProcessingMemory<T>(
   signal: AbortSignal,
   work: (lease: { shrinkTo(bytes: number): void }) => Promise<T>,
 ): Promise<T> {
+  const budget = getModelPreparationBudget();
+
   if (
     !Number.isSafeInteger(reservationBytes) ||
     reservationBytes < 0 ||
-    reservationBytes > localMemoryLimits.preparationMaxBytes
+    reservationBytes > budget.maxBytes
   )
     throw new ModelGatewayRequestError("Document processing exceeds the local model preparation budget");
 
-  return preparationBudget.run(
+  return budget.run(
     reservationBytes,
     async (lease) => {
       signal.throwIfAborted();
@@ -191,11 +190,12 @@ export async function withModelTextAdmission<T>(
   work: () => Promise<T>,
 ): Promise<T> {
   const reservation = Math.max(1024 * 1024, characters * 6);
+  const budget = getModelPreparationBudget();
 
   return scheduleModelCall(
     configuration,
     () =>
-      preparationBudget.run(
+      budget.run(
         reservation,
         async () => {
           if (signal.aborted) throw new ExtractionCancelledError("Model request cancelled");
@@ -552,18 +552,111 @@ function waitForModelTurn(previous: Promise<void>, signal?: AbortSignal): Promis
   });
 }
 
-function retryAfterDelayMs(value: string | null, now = Date.now()): number | null {
+const MAX_RETRY_AFTER_SECONDS = 365 * 24 * 60 * 60;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const MONTH = MONTHS.join("|");
+
+const TIME = "(\\d{2}):(\\d{2}):(\\d{2})";
+
+type DateParts = [weekday: string, year: string, month: string, day: string, hour: string, minute: string, second: string];
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * The three HTTP-date forms of RFC 9110 §5.6.7, in UTC. Like Go's round trip through each layout,
+ * the weekday must match, asctime days are space-padded, and two-digit years pivot at 69.
+ */
+const HTTP_DATES: Array<{ pattern: RegExp; parts: (match: string[]) => DateParts }> = [
+  {
+    pattern: new RegExp(`^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\\d{2}) (${MONTH}) (\\d{4}) ${TIME} GMT$`),
+    parts: ([, weekday = "", day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+      weekday,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
+  },
+  {
+    pattern: new RegExp(
+      `^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\\d{2})-(${MONTH})-(\\d{2}) ${TIME} GMT$`,
+    ),
+    parts: ([, weekday = "", day = "", month = "", year = "", hour = "", minute = "", second = ""]) => [
+      weekday.slice(0, 3),
+      String(Number(year) + (Number(year) >= 69 ? 1900 : 2000)),
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
+  },
+  {
+    pattern: new RegExp(`^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (${MONTH}) ( [1-9]|[12]\\d|3[01]) ${TIME} (\\d{4})$`),
+    parts: ([, weekday = "", month = "", day = "", hour = "", minute = "", second = "", year = ""]) => [
+      weekday,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ],
+  },
+];
+
+function parseHttpDate(value: string): number | null {
+  for (const { pattern, parts } of HTTP_DATES) {
+    const match = pattern.exec(value);
+
+    if (!match) continue;
+
+    const [weekday, ...fields] = parts(match);
+
+    const [year, month, day, hour, minute, second] = fields.map((part, index) =>
+      index === 1 ? MONTHS.indexOf(part) : Number(part),
+    );
+
+    const time = Date.UTC(year ?? 0, month ?? 0, day, hour, minute, second);
+    const date = new Date(time);
+
+    const valid =
+      date.getUTCDate() === day &&
+      WEEKDAYS[date.getUTCDay()] === weekday &&
+      (hour ?? 0) < 24 &&
+      (minute ?? 0) < 60 &&
+      (second ?? 0) < 60;
+
+    return valid ? time : null;
+  }
+
+  return null;
+}
+
+/**
+ * RFC 9110 delay-seconds or an HTTP-date, at most a year ahead; null when the header gives no
+ * usable hint. backend-go/internal/pipeline/testdata/retry_after.json is shared with Go.
+ */
+export function retryAfterDelayMs(value: string | null, now = Date.now()): number | null {
   const normalized = value?.trim();
 
   if (!normalized) return null;
 
   if (/^\d+$/.test(normalized)) {
-    return Math.max(0, Number(normalized) * 1_000);
+    const seconds = Number(normalized);
+
+    return seconds <= MAX_RETRY_AFTER_SECONDS ? seconds * 1_000 : null;
   }
 
-  const retryAt = Date.parse(normalized);
+  const retryAt = parseHttpDate(normalized);
 
-  return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : null;
+  if (retryAt === null || retryAt - now > MAX_RETRY_AFTER_SECONDS * 1_000) return null;
+
+  return Math.max(0, retryAt - now);
 }
 
 function buildPrompt(fields: FieldDefinition[], sourceMimeType: string, pdfRenderedAsImages: boolean): string {

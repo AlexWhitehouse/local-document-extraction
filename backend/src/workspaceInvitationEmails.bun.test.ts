@@ -1,11 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalAuth } from "./localAuth";
 import { createLocalApplication } from "./localApplication";
-import { createLocalWorkspaceControl } from "./localWorkspaceControl";
+import { createLocalWorkspaceControl, invitationEmailResendPolicy } from "./localWorkspaceControl";
 import { createLocalMailSink, type LocalMailMessage, type LocalMailSink } from "./localMailSink";
 import { createCloudflareMailSink } from "./cloudflareMailSink";
 import { createWorkspaceInvitationEmails, InvitationEmailRateLimitError } from "./workspaceInvitationEmails";
@@ -14,6 +14,42 @@ import { renderWorkspaceInvitationEmail } from "./lib/email/accountEmails";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 
 const origin = "http://localhost:8787";
+
+test("only resends use the three-resend quota, including failed resends", () => {
+  const attemptedAt = "2026-07-10T12:00:00.000Z";
+  const now = Date.parse(attemptedAt);
+  const creation = { trigger: "create", outcome: "captured", attempted_at: attemptedAt } as const;
+  const failedResend = { trigger: "resend", outcome: "failed", attempted_at: attemptedAt } as const;
+
+  expect(invitationEmailResendPolicy([creation, failedResend, failedResend], now).remainingResends).toBe(1);
+  expect(invitationEmailResendPolicy([creation, failedResend, failedResend, failedResend], now)).toEqual({
+    remainingResends: 0,
+    availableAt: null,
+  });
+});
+
+test("the cooldown ends exactly ten minutes after the latest attempt", () => {
+  const attempts = [
+    { trigger: "resend", outcome: "failed", attempted_at: "2026-07-10T12:00:00.000Z" },
+    { trigger: "create", outcome: "captured", attempted_at: "2026-07-10T11:00:00.000Z" },
+  ] as const;
+
+  const cooldownEnd = Date.parse("2026-07-10T12:10:00.000Z");
+
+  expect(invitationEmailResendPolicy(attempts, cooldownEnd - 1)).toEqual({ remainingResends: 2, availableAt: cooldownEnd });
+  expect(invitationEmailResendPolicy(attempts, cooldownEnd)).toEqual({ remainingResends: 2, availableAt: null });
+});
+
+test("rate-limited attempts neither use a resend nor extend the cooldown", () => {
+  const attemptedAt = "2026-07-10T12:10:00.000Z";
+
+  const attempts = [
+    { trigger: "create", outcome: "captured", attempted_at: "2026-07-10T12:00:00.000Z" },
+    { trigger: "resend", outcome: "rate_limited", attempted_at: attemptedAt },
+  ] as const;
+
+  expect(invitationEmailResendPolicy(attempts, Date.parse(attemptedAt))).toEqual({ remainingResends: 3, availableAt: null });
+});
 
 async function fixture(mailSink?: LocalMailSink, provider: "local" | "cloudflare" = "local") {
   const database = new Database(":memory:");
@@ -75,19 +111,31 @@ test("Cloudflare failure retains the invitation and reports failed", async () =>
 
 test("Workspace cap skips create mail and returns 429 on resend without refreshing expiry", async () => {
   const app = await fixture();
+  const now = Date.now();
 
   try {
+    setSystemTime(new Date(now));
+
     for (let index = 0; index < 20; index++) await app.emails.create({ ...app.value, email: `person${index}@example.com` });
+
+    const attemptedAt = new Date(now - 24 * 60 * 60 * 1000 + 1).toISOString();
+    app.database.query("UPDATE workspace_invitation_email_attempts SET attempted_at = ?").run(attemptedAt);
     const invitation = await app.emails.create(app.value);
     expect(invitation.email_delivery.status).toBe("rate_limited");
     expect(app.messages).toHaveLength(20);
     const response = await app.request(`/${invitation.id}`, { action: "resend" });
     expect(response.status).toBe(429);
-    expect(response.headers.get("Retry-After")).toBeString();
-    expect(await response.json()).toMatchObject({ error: { code: "invitation_email_rate_limited", retry_after_seconds: expect.any(Number) } });
+    expect(response.headers.get("Retry-After")).toBe("1");
+    expect(await response.json()).toEqual({ error: { code: "invitation_email_rate_limited", message: "Invitation email limit reached", retry_after_seconds: 1 } });
     expect(app.database.query<{ expires_at: string }, [string]>("SELECT expires_at FROM workspace_invitations WHERE id = ?").get(invitation.id)?.expires_at).toBe(invitation.expires_at);
     expect(app.database.query<{ count: number }, []>("SELECT count(*) AS count FROM workspace_invitation_email_attempts").get()?.count).toBe(22);
-  } finally { app.database.close(); }
+
+    setSystemTime(new Date(now + 1));
+    expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
+  } finally {
+    setSystemTime();
+    app.database.close();
+  }
 });
 
 test("resends enforce cooldown and maximum, include expired pending invitations, and refresh expiry", async () => {
@@ -196,7 +244,7 @@ test("existing control databases gain the attempts table on repeated initializat
     createLocalWorkspaceControl(app.database, { baseURL: origin });
     const upgraded = createLocalWorkspaceControl(app.database, { baseURL: origin });
     expect(upgraded.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId })[0]).toMatchObject({ id: invitation.id, email_last_sent_at: null, email_resends_remaining: 3 });
-    expect(upgraded.invitationEmailAttempts(invitation.id, app.value.workspaceId, app.value.inviterUserId)).toEqual([]);
+    expect(upgraded.invitationEmailAttempts(invitation.id, app.value.workspaceId, app.value.inviterUserId, 0)).toEqual([]);
   } finally { app.database.close(); }
 });
 
@@ -236,7 +284,7 @@ test("actor quota spans Workspaces and expires after 24 hours", async () => {
     expect(response.status).toBe(429);
     expect(await response.json()).toMatchObject({ error: { retry_after_seconds: expect.any(Number) } });
     expect(response.headers.get("Retry-After")).toBeString();
-    expect(app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, app.value.inviterUserId).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
+    expect(app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, app.value.inviterUserId, 0).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
     app.database.exec("UPDATE workspace_invitation_email_attempts SET attempted_at = '2000-01-01T00:00:00.000Z'");
     expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
   } finally { app.database.close(); }
@@ -248,10 +296,13 @@ test("attempt lookup retains invitation history but bounds Workspace and actor h
   try {
     const own = await app.emails.create(app.value);
     const other = await app.emails.create({ ...app.value, email: "other@example.com" });
-    app.database.exec("UPDATE workspace_invitation_email_attempts SET attempted_at = '2000-01-01T00:00:00.000Z'");
-    const attempts = app.control.invitationEmailAttempts(own.id, app.value.workspaceId, app.value.inviterUserId);
+    const cutoff = Date.parse("2000-01-01T00:00:00.000Z");
+    app.database.query("UPDATE workspace_invitation_email_attempts SET attempted_at = ?").run(new Date(cutoff).toISOString());
+
+    const attempts = app.control.invitationEmailAttempts(own.id, app.value.workspaceId, app.value.inviterUserId, cutoff);
     expect(attempts.map((attempt) => attempt.invitation_id)).toEqual([own.id]);
-    expect(attempts.some((attempt) => attempt.invitation_id === other.id)).toBe(false);
+    const earlierAttempts = app.control.invitationEmailAttempts(own.id, app.value.workspaceId, app.value.inviterUserId, cutoff - 1);
+    expect(earlierAttempts.map((attempt) => attempt.invitation_id)).toContain(other.id);
   } finally { app.database.close(); }
 });
 

@@ -219,8 +219,19 @@ export function readLocalConfiguration({
   if (extractionMaxConcurrency > extractionMaximumConcurrency)
     throw new Error("EXTRACTION_MAX_CONCURRENCY must not exceed EXTRACTION_MAX_CONCURRENCY_LIMIT.");
 
-  const { memoryLimitRatio: localMemoryLimitRatio, preparationMaxBytes: modelPreparationMaxBytes } =
-    readLocalMemoryLimits(env, totalMemoryBytes);
+  // Provider calls are independent of local permits. An explicit GO_MODEL_CONCURRENCY also bounds
+  // the jobs suspended on provider waits; otherwise the queue suspends up to the local permits.
+  const goModelConcurrency = text("GO_MODEL_CONCURRENCY");
+  const explicitLocalConcurrency = text("EXTRACTION_MAX_CONCURRENCY") === undefined ? undefined : extractionMaxConcurrency;
+  const modelConcurrency = providerConcurrency(goModelConcurrency, explicitLocalConcurrency);
+  const extractionMaxWaiting = goModelConcurrency === undefined ? extractionMaxConcurrency : modelConcurrency;
+
+  const goProcessor = {
+    binary: env.GO_PROCESSOR_BINARY || resolve(repositoryRoot, "backend-go/bin/document-extraction"),
+    modelConcurrency,
+  };
+
+  const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
   const sourceStorage = readSourceStorageConfiguration(text, boolean, secret);
@@ -235,14 +246,15 @@ export function readLocalConfiguration({
     extractionRetryDelayMs: integer("EXTRACTION_RETRY_DELAY_MS", 1000, 1, 2147483647),
     extractionMaxConcurrency,
     extractionMaximumConcurrency,
+    extractionMaxWaiting,
+    goProcessor,
     extractionMaxBuffered: integer("EXTRACTION_MAX_BUFFERED", 10000),
     extractionReconcileIntervalMs: integer("EXTRACTION_RECONCILE_INTERVAL_MS", 60000, 1, 2147483647),
     submissionMaxConcurrency: integer("SUBMISSION_MAX_CONCURRENCY", 24),
     submissionMaxReservedBytes,
     extractionAdaptiveConcurrency: boolean("EXTRACTION_ADAPTIVE_CONCURRENCY", true),
     localCpuLimitRatio: ratio("LOCAL_CPU_LIMIT_RATIO", 0.85),
-    localMemoryLimitRatio,
-    modelPreparationMaxBytes,
+    memoryLimits,
     memoryPressureLargeSubmissionBytes: integer("MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES", 4 * 1024 * 1024),
     localDiskReserveBytes: integer("LOCAL_DISK_RESERVE_BYTES", 1024 * 1024 * 1024, 0),
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
@@ -271,6 +283,20 @@ export function readLocalConfiguration({
 }
 
 export type LocalConfiguration = ReturnType<typeof readLocalConfiguration>;
+
+/** The Go processor accepts 1 to 4096 simultaneous model calls; see backend-go/cmd/document-extraction. */
+function providerConcurrency(goModelConcurrency: string | undefined, explicitLocalConcurrency: number | undefined): number {
+  const value = goModelConcurrency === undefined ? (explicitLocalConcurrency ?? 96) : /^\+?\d+$/.test(goModelConcurrency) ? Number(goModelConcurrency) : Number.NaN;
+
+  if (!Number.isSafeInteger(value) || value < 1 || value > 4096)
+    throw new Error(
+      goModelConcurrency === undefined
+        ? "EXTRACTION_MAX_CONCURRENCY must be at most 4096 unless GO_MODEL_CONCURRENCY is set."
+        : "GO_MODEL_CONCURRENCY must be an integer from 1 to 4096.",
+    );
+
+  return value;
+}
 
 /**
  * Source file retention is distinct from processing cleanup: FAILED_SOURCE_RETENTION_MS and
@@ -338,7 +364,7 @@ const S3_LOCATION_ENVIRONMENT = {
   prefix: "SOURCE_STORAGE_S3_PREFIX",
 } as const;
 
-export const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
+const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
 
 /** Where originals live; credentials are separate so that rotating them keeps the location. */
 export type S3SourceStorageLocation = Pick<
@@ -411,8 +437,8 @@ export function parseS3SourceStorageLocation(
 }
 
 export function readLocalMemoryLimits(
-  env: { LOCAL_MEMORY_LIMIT_RATIO?: string; MODEL_PREPARATION_MAX_BYTES?: string },
-  totalMemoryBytes: number,
+  env: Environment = process.env,
+  totalMemoryBytes = totalmem(),
 ) {
   if (!Number.isSafeInteger(totalMemoryBytes) || totalMemoryBytes < 1)
     throw new Error("System memory must be a positive integer byte count.");

@@ -94,7 +94,8 @@ describe("evaluation evidence from candidate results", () => {
     const evaluation = evaluationWith({ documents: ["doc", "doc2"] });
     const candidate = evaluation.state.candidates[0];
     const collected = await collectEvaluationEvidence(evaluation, candidate, "Candidate 1: Invoice", "doc2");
-    expect(evaluation.readDetail).toHaveBeenCalledWith("doc2-a");
+    expect(evaluation.readDetail.mock.calls).toEqual([["doc-a"], ["doc2-a"]]);
+    expect(evaluation.detail).not.toHaveBeenCalled();
     expect(collected.fieldNames).toEqual(["Total"]);
     expect(collected.evidence.accuracy).toEqual({ matched: 2, total: 4 });
     expect(collected.evidence.documents.map((document) => document.name)).toEqual(["doc.pdf", "doc2.pdf"]);

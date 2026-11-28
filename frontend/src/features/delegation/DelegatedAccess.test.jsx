@@ -300,7 +300,10 @@ describe("MCP connect: consent", () => {
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
 
-    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    const panel = await screen.findByRole("alert");
+    expect(panel.className).toBe("ui-state ui-state-panel ui-error-state");
+    expect(within(panel).getByText("Couldn't load this request.")).toBeTruthy();
+    await user.click(within(panel).getByRole("button", { name: "Try again" }));
 
     expect(await screen.findByRole("heading", { name: "Connect Claude" })).toBeTruthy();
   });
@@ -490,6 +493,21 @@ describe("Connected apps", () => {
     expect(window.location.pathname).toBe("/connected-apps");
   });
 
+  it("copies the connection address from its labelled control", async () => {
+    routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText");
+
+    renderAt("/connected-apps");
+
+    const address = await screen.findByRole("textbox", { name: "Connection address" });
+
+    expect(address.closest(".workspace-key-input").outerHTML).toMatchInlineSnapshot(`"<div class="workspace-key-input connected-apps-address"><input aria-label="Connection address" readonly="" type="text" value="https://studio.example/mcp"><button type="button" aria-label="Copy connection address" title="Copy connection address" class="icon-button icon-button-sm workspace-key-copy-button"><svg aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><rect x="9" y="9" width="11" height="11"></rect><path d="M15 5V4H4v11h1"></path></svg></button></div>"`);
+    await user.click(screen.getByRole("button", { name: "Copy connection address" }));
+    expect(writeText).toHaveBeenCalledWith("https://studio.example/mcp");
+    expect(toast.success).toHaveBeenCalledWith("Connection address copied", expect.anything());
+  });
+
   it("disconnects one app after confirmation and reloads the list", async () => {
     let listed = 0;
     routes["GET /v1/mcp/connections"] = () =>
@@ -567,6 +585,22 @@ describe("Connected apps", () => {
   });
 });
 
+it.each([
+  ["/mcp/approvals/ap_1", "Couldn't load this request."],
+  ["/mcp/uploads/up_1", "Couldn't load this upload link."],
+])("shows a retry panel when %s cannot load", async (path, fallback) => {
+  const apiPath = `/v1${path}`;
+  routes[`GET ${apiPath}`] = () => failure("internal", 500);
+  const user = userEvent.setup();
+  renderAt(path);
+
+  const panel = await screen.findByRole("alert");
+  expect(panel.className).toBe("ui-state ui-state-panel ui-error-state");
+  expect(within(panel).getByText(fallback)).toBeTruthy();
+  await user.click(within(panel).getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(requestsTo("GET", apiPath)).toHaveLength(2));
+});
+
 describe("Approval requests", () => {
   const APPROVAL = {
     id: "ap_1",
@@ -586,6 +620,8 @@ describe("Approval requests", () => {
     routes["POST /v1/mcp/approvals/ap_1"] = () =>
       respond({ ...APPROVAL, status: "completed", result: { api_key: "wk_new_secret" } });
     const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("Clipboard blocked"));
+
     renderAt("/mcp/approvals/ap_1");
 
     expect(await screen.findByRole("heading", { name: "Rotate API key" })).toBeTruthy();
@@ -596,11 +632,25 @@ describe("Approval requests", () => {
 
     await user.click(screen.getByRole("button", { name: "Approve" }));
 
-    expect(await screen.findByLabelText("New workspace API key")).toHaveProperty("value", "wk_new_secret");
+    const input = await screen.findByRole("textbox", { name: "New workspace API key" });
+
+    expect(input.value).toBe("wk_new_secret");
+    expect(input.closest(".delegated-key").outerHTML).toMatchInlineSnapshot(`"<div class="ui-field delegated-key"><label for="approval-api-key" class="ui-field-label">New workspace API key</label><div class="workspace-key-input"><input id="approval-api-key" readonly="" type="text" value="wk_new_secret"><button type="button" aria-label="Copy API key" title="Copy API key" class="icon-button icon-button-sm workspace-key-copy-button"><svg aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"><rect x="9" y="9" width="11" height="11"></rect><path d="M15 5V4H4v11h1"></path></svg></button></div><div class="ui-callout ui-tone-warning" role="status"><div class="ui-callout-body"><div>This key won't be shown again. Copy it now.</div></div></div></div>"`);
     expect(screen.getByText("This key won't be shown again. Copy it now.")).toBeTruthy();
     expect(JSON.parse(requestsTo("POST", "/v1/mcp/approvals/ap_1")[0][1].body)).toEqual({ decision: "approve" });
     expect(toast.success).toHaveBeenCalledWith("Action approved: Rotate API key", expect.anything());
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+    const copy = screen.getByRole("button", { name: "Copy API key" });
+
+    await user.click(copy);
+    expect(toast.error).toHaveBeenCalledWith("Couldn't copy. Select the text and copy it manually.", expect.anything());
+    expect(screen.getByText("This key won't be shown again. Copy it now.")).toBeTruthy();
+
+    await user.click(copy);
+    expect(writeText).toHaveBeenNthCalledWith(2, "wk_new_secret");
+    expect(toast.success).toHaveBeenCalledWith("API key copied", expect.anything());
+    expect(screen.queryByText("This key won't be shown again. Copy it now.")).toBeNull();
   });
 
   it("denies a request", async () => {

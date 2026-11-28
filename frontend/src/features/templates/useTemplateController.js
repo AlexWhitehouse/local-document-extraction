@@ -1,9 +1,9 @@
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../../../shared/templateTags.ts";
 import { useTemplateAssistant } from "./useTemplateAssistant.js";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { useTemplateGeneration } from "./useTemplateGeneration.js";
+import { useTemplateJsonDraft } from "./useTemplateJsonDraft.js";
 import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
-import { copyWithFeedback } from "../../lib/copyWithFeedback";
 import { describeError } from "../../lib/describeError";
 import { defaultToast } from "../../lib/notify";
 import { useUnsavedGuard } from "../../lib/unsavedChanges.js";
@@ -11,7 +11,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   EMPTY_FIELD,
-  describeJsonSyntaxError,
   hydrateFieldFromTemplate,
   serializeTemplatePayload,
   validateTemplateJsonPayload,
@@ -122,7 +121,6 @@ export function useTemplateController({
   const [routeLoad, setRouteLoad] = useState({ id: "", status: "idle" });
   const navigationRef = useRef(onTemplateNavigation);
   navigationRef.current = onTemplateNavigation;
-  const [isJsonDraftDirty, setIsJsonDraftDirty] = useState(false);
 
   const [templates, setTemplates] = useState(
     Array.isArray(initialWorkspace.templates) ? initialWorkspace.templates : [],
@@ -154,11 +152,6 @@ export function useTemplateController({
 
   const [isSavingTemplate, setIsSavingTemplate] = useState(false);
   const [isDeletingTemplate, setIsDeletingTemplate] = useState(false);
-  const [showTemplateJsonModal, setShowTemplateJsonModal] = useState(false);
-  const [templateJsonDraft, setTemplateJsonDraft] = useState("");
-  const [templateJsonError, setTemplateJsonError] = useState("");
-  const [templateJsonDiagnostics, setTemplateJsonDiagnostics] = useState([]);
-  const [templateJsonCopied, setTemplateJsonCopied] = useState(false);
   const [showDraftTemplateNav, setShowDraftTemplateNav] = useState(false);
   const draftRevisionRef = useRef(0);
   const [draftRevision, setDraftRevision] = useState(0);
@@ -190,25 +183,18 @@ export function useTemplateController({
 
   const isEditingTemplate = Boolean(updateTemplateId.trim());
 
-  const buildTemplateJsonPayloadFromEditor = useCallback(() => {
-    return validateTemplateJsonPayload(
-      {
-        name: templateName,
-        description: templateDescription,
-        tags: templateTags,
-        fields: templateFields,
-      },
-      { includeObjectSchema: true },
-    );
-  }, [templateDescription, templateFields, templateName, templateTags]);
+  const editorDraft = useMemo(
+    () => ({ name: templateName, description: templateDescription, tags: templateTags, fields: templateFields }),
+    [templateName, templateDescription, templateTags, templateFields],
+  );
 
   const templateDraftSnapshot = useMemo(() => {
     try {
-      return serializeTemplatePayload(buildTemplateJsonPayloadFromEditor());
+      return serializeTemplatePayload(validateTemplateJsonPayload(editorDraft, { includeObjectSchema: true }));
     } catch {
       return null;
     }
-  }, [buildTemplateJsonPayloadFromEditor]);
+  }, [editorDraft]);
 
   const isEditedTemplateDirty =
     !isEditingTemplate || !loadedTemplateSnapshot || templateDraftSnapshot !== loadedTemplateSnapshot;
@@ -278,6 +264,20 @@ export function useTemplateController({
 
   assistantRef.current = assistant;
   const cancelAssistant = assistant.cancel;
+
+  const saveBlocked = isSavingTemplate || isManagingTags || templateGeneration.modal.isOpen;
+
+  const jsonDraft = useTemplateJsonDraft({
+    editorDraft,
+    touchDraft,
+    saveJsonPayload,
+    saveBlocked,
+    isSavingTemplate,
+    hasApiAccess,
+    toast,
+  });
+
+  const resetJsonDraft = jsonDraft.reset;
 
   // "Improve template" from a document: opens the assistant once its Template is the open draft.
   // The request stays in memory only; leaving for another Template drops it.
@@ -353,7 +353,6 @@ export function useTemplateController({
     saveRequestRef.current += 1;
     setRouteLoad({ id: "", status: "idle" });
     setDraftIntent(null);
-    setIsJsonDraftDirty(false);
     tagListRequestRef.current?.abort();
     tagMutationRef.current?.abort();
     tagListRequestRef.current = null;
@@ -379,13 +378,9 @@ export function useTemplateController({
     setTemplateVersion(null);
     setIsSavingTemplate(false);
     setIsDeletingTemplate(false);
-    setShowTemplateJsonModal(false);
-    setTemplateJsonDraft("");
-    setTemplateJsonError("");
-    setTemplateJsonDiagnostics([]);
-    setTemplateJsonCopied(false);
+    resetJsonDraft();
     setShowDraftTemplateNav(false);
-  }, [cancelGeneration, cancelAssistant, touchDraft]);
+  }, [cancelGeneration, cancelAssistant, resetJsonDraft, touchDraft]);
 
   useEffect(() => {
     requestRef.current = request;
@@ -441,12 +436,6 @@ export function useTemplateController({
       if (isCurrent()) setIsLoadingTags(false);
     }
   }, []);
-
-  function buildSavePayload(payload) {
-    if (!updateTemplateId || !loadedTemplateSnapshot) return payload;
-
-    return diffTemplatePayload(JSON.parse(loadedTemplateSnapshot), payload);
-  }
 
   async function mutateTemplateTag(tag, name) {
     if (!hasApiAccess || isSavingTemplate || templateGeneration.modal.isOpen || tagMutationRef.current) return false;
@@ -522,34 +511,18 @@ export function useTemplateController({
     return mutateTemplateTag(tag);
   }
 
-  // `draft` saves a draft that was just set and isn't in this render's state yet, e.g. applied assistant changes.
-  // Resolves to the saved version, or null when nothing was saved.
-  async function saveTemplate(draft = { name: templateName, description: templateDescription, fields: templateFields }) {
-    if (isSavingTemplate || isManagingTags || templateGeneration.modal.isOpen) {
-      return null;
-    }
-
-    touchDraft();
+  async function persistTemplate(payload, { onNoChange, onSuccess, onFailure }) {
     const targetTemplateId = updateTemplateId.trim();
-    let payload;
-
-    try {
-      payload = validateTemplateJsonPayload({ ...draft, tags: templateTags });
-    } catch (error) {
-      const issues = error.diagnostics || diagnoseTemplateDraft(draft);
-
-      setValidationFocus({ issue: issues[0], nonce: draftRevisionRef.current });
-      showActionToast("template.save", "validation", { reason: "draft" });
-
-      return null;
-    }
-
     const generation = generationRef.current;
     const saveRequest = ++saveRequestRef.current;
     const isCurrent = () => generation === generationRef.current && saveRequest === saveRequestRef.current;
-    const savePayload = buildSavePayload(payload);
 
-    if (!Object.keys(savePayload).length) return templateVersion;
+    const savePayload =
+      updateTemplateId && loadedTemplateSnapshot
+        ? diffTemplatePayload(JSON.parse(loadedTemplateSnapshot), payload)
+        : payload;
+
+    if (!Object.keys(savePayload).length) return onNoChange();
     setIsSavingTemplate(true);
 
     try {
@@ -573,21 +546,12 @@ export function useTemplateController({
       setHasNewDraftEdits(false);
       setTemplateVersion(version);
 
-      if (!targetTemplateId) {
-        setUpdateTemplateId(data.template_id);
-        setSelectedUploadTemplateId(data.template_id);
-        setShowDraftTemplateNav(false);
-        navigationRef.current?.(data.template_id, { replace: true, force: true });
-      }
-
-      showActionToast("template.save", "success", {
-        targetName: (!targetTemplateId && data?.name) || payload.name,
-      });
+      onSuccess(data, targetTemplateId);
       await Promise.all([listTemplates(), listTemplateTags()]);
 
       return version;
     } catch (error) {
-      if (isCurrent()) showActionToast("template.save", "failure", { error });
+      if (isCurrent()) onFailure(error);
 
       return null;
     } finally {
@@ -595,153 +559,71 @@ export function useTemplateController({
     }
   }
 
-  function openTemplateJsonModal() {
+  // `draft` saves a draft that was just set and isn't in this render's state yet, e.g. applied assistant changes.
+  // Resolves to the saved or current version, or null if the save could not complete.
+  function saveTemplate(draft = { name: templateName, description: templateDescription, fields: templateFields }) {
+    if (saveBlocked) return Promise.resolve(null);
+
     touchDraft();
-    setTemplateJsonCopied(false);
-
-    try {
-      setTemplateJsonDraft(JSON.stringify(buildTemplateJsonPayloadFromEditor(), null, 2));
-      setTemplateJsonError("");
-      setTemplateJsonDiagnostics([]);
-    } catch (error) {
-      setTemplateJsonDraft(
-        JSON.stringify(
-          {
-            name: templateName,
-            description: templateDescription,
-            tags: templateTags,
-            fields: templateFields,
-          },
-          null,
-          2,
-        ),
-      );
-      setTemplateJsonError(error.message);
-      setTemplateJsonDiagnostics(error.diagnostics || []);
-    }
-
-    setShowTemplateJsonModal(true);
-    setIsJsonDraftDirty(false);
-  }
-
-  function closeTemplateJsonModal() {
-    if (isSavingTemplate || isManagingTags || templateGeneration.modal.isOpen) {
-      return;
-    }
-
-    setShowTemplateJsonModal(false);
-    setTemplateJsonError("");
-    setTemplateJsonDiagnostics([]);
-    setTemplateJsonCopied(false);
-  }
-
-  async function copyTemplateJson() {
-    // copyWithFeedback owns the only message; the button's check mark is the in-place cue.
-    const copied = await copyWithFeedback(toast, templateJsonDraft, "Template JSON");
-
-    setTemplateJsonCopied(copied);
-
-    if (copied) window.setTimeout(() => setTemplateJsonCopied(false), 1600);
-  }
-
-  async function saveTemplateJsonDraft() {
-    touchDraft();
-
-    if (isSavingTemplate || isManagingTags || templateGeneration.modal.isOpen) {
-      return;
-    }
-
-    let parsed;
-
-    try {
-      parsed = JSON.parse(templateJsonDraft);
-    } catch (error) {
-      // Errors inside the open modal are inline only; no toast repeats them.
-      setTemplateJsonError(describeJsonSyntaxError(error, templateJsonDraft));
-
-      return;
-    }
-
     let payload;
 
     try {
-      payload = validateTemplateJsonPayload({
-        ...parsed,
-        tags: parsed?.tags === undefined ? templateTags : parsed.tags,
-      });
+      payload = validateTemplateJsonPayload({ ...draft, tags: templateTags });
     } catch (error) {
-      setTemplateJsonError(error.message);
-      setTemplateJsonDiagnostics(error.diagnostics || []);
+      const issues = error.diagnostics || diagnoseTemplateDraft(draft);
 
-      return;
+      setValidationFocus({ issue: issues[0], nonce: draftRevisionRef.current });
+      showActionToast("template.save", "validation", { reason: "draft" });
+
+      return Promise.resolve(null);
     }
 
-    const targetTemplateId = updateTemplateId.trim();
-    const generation = generationRef.current;
-    const saveRequest = ++saveRequestRef.current;
-    const isCurrent = () => generation === generationRef.current && saveRequest === saveRequestRef.current;
-    const savePayload = buildSavePayload(payload);
+    return persistTemplate(payload, {
+      onNoChange: () => templateVersion,
+      onSuccess: (data, targetTemplateId) => {
+        if (!targetTemplateId) {
+          setShowDraftTemplateNav(false);
+          selectSavedTemplate(data.template_id);
+        }
 
-    if (!Object.keys(savePayload).length) {
+        showActionToast("template.save", "success", {
+          targetName: (!targetTemplateId && data?.name) || payload.name,
+        });
+      },
+      onFailure: (error) => showActionToast("template.save", "failure", { error }),
+    });
+  }
+
+  function selectSavedTemplate(templateId) {
+    setUpdateTemplateId(templateId);
+    setSelectedUploadTemplateId(templateId);
+    navigationRef.current?.(templateId, { replace: true, force: true });
+  }
+
+  function saveJsonPayload(payload, { onSaved, onFailure }) {
+    const applyPayload = () => {
       setTemplateName(payload.name);
       setTemplateDescription(payload.description || "");
       setTemplateTags(payload.tags);
       setTemplateFields(payload.fields.map(hydrateFieldFromTemplate));
-      setTemplateJsonDraft(JSON.stringify(payload, null, 2));
-      setShowTemplateJsonModal(false);
-      setTemplateJsonError("");
-      setTemplateJsonDiagnostics([]);
+    };
 
-      return;
-    }
+    return persistTemplate(payload, {
+      onNoChange: () => {
+        applyPayload();
+        onSaved();
+      },
+      onSuccess: (data) => {
+        applyPayload();
+        setShowDraftTemplateNav(false);
 
-    setIsSavingTemplate(true);
+        if (data?.template_id) selectSavedTemplate(data.template_id);
 
-    try {
-      const data = await request(
-        targetTemplateId ? `/templates/${encodeURIComponent(targetTemplateId)}` : "/templates",
-        {
-          method: targetTemplateId ? "PATCH" : "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(savePayload),
-        },
-      );
-
-      if (!isCurrent()) return;
-      setTemplateName(payload.name);
-      setTemplateDescription(payload.description || "");
-      setTemplateTags(payload.tags);
-      setTemplateFields(payload.fields.map(hydrateFieldFromTemplate));
-      setLoadedTemplateSnapshot(serializeTemplatePayload(payload));
-      setHasNewDraftEdits(false);
-      setTemplateVersion(
-        data.version ??
-          data.template_version ??
-          (targetTemplateId && templateVersion ? templateVersion + (savePayload.fields ? 1 : 0) : 1),
-      );
-      setShowDraftTemplateNav(false);
-
-      if (data?.template_id) {
-        setUpdateTemplateId(data.template_id);
-        setSelectedUploadTemplateId(data.template_id);
-        navigationRef.current?.(data.template_id, { replace: true, force: true });
-      }
-
-      setTemplateJsonDraft(JSON.stringify(payload, null, 2));
-      setTemplateJsonError("");
-      setTemplateJsonDiagnostics([]);
-      setShowTemplateJsonModal(false);
-      showActionToast("template.save", "success", {
-        targetName: payload.name,
-      });
-      await Promise.all([listTemplates(), listTemplateTags()]);
-    } catch (error) {
-      if (!isCurrent()) return;
-      setTemplateJsonError(describeError(error, "Couldn't save the template. Try again."));
-      setTemplateJsonDiagnostics(error.diagnostics || []);
-    } finally {
-      if (isCurrent()) setIsSavingTemplate(false);
-    }
+        onSaved();
+        showActionToast("template.save", "success", { targetName: payload.name });
+      },
+      onFailure,
+    });
   }
 
   async function deleteTemplate() {
@@ -833,8 +715,7 @@ export function useTemplateController({
   async function loadTemplateForEditing(templateIdOverride = "") {
     saveRequestRef.current += 1;
     setIsSavingTemplate(false);
-    setShowTemplateJsonModal(false);
-    setIsJsonDraftDirty(false);
+    jsonDraft.hide();
     touchDraft();
     cancelAssistant();
     cancelGeneration();
@@ -898,8 +779,7 @@ export function useTemplateController({
   function startNewTemplateDraft({ empty = false } = {}) {
     saveRequestRef.current += 1;
     setIsSavingTemplate(false);
-    setShowTemplateJsonModal(false);
-    setIsJsonDraftDirty(false);
+    jsonDraft.hide();
     touchDraft();
     cancelAssistant();
     setValidationFocus(null);
@@ -943,7 +823,7 @@ export function useTemplateController({
   }, [hasApiAccess, listTemplates, listTemplateTags, workspaceId, sessionId, clearWorkspaceScopedTemplates]);
 
   const hasUnsavedChanges =
-    (isEditingTemplate ? isEditedTemplateDirty : hasNewDraftEdits) || (showTemplateJsonModal && isJsonDraftDirty);
+    (isEditingTemplate ? isEditedTemplateDirty : hasNewDraftEdits) || (jsonDraft.modal.isOpen && jsonDraft.modal.isDirty);
 
   draftIntentContextRef.current = { hasUnsavedChanges, showActionToast };
 
@@ -954,10 +834,7 @@ export function useTemplateController({
     cancelAssistant();
     cancelGeneration();
     setIsSavingTemplate(false);
-    setShowTemplateJsonModal(false);
-    setIsJsonDraftDirty(false);
-    setTemplateJsonError("");
-    setTemplateJsonDiagnostics([]);
+    jsonDraft.discard();
     setValidationFocus(null);
     setHasNewDraftEdits(false);
 
@@ -1130,34 +1007,14 @@ export function useTemplateController({
       showActionToast,
     },
     generationModal: templateGeneration.modal,
-    jsonModal: {
-      isOpen: showTemplateJsonModal,
-      isDirty: isJsonDraftDirty,
-      draft: templateJsonDraft,
-      error: templateJsonError,
-      diagnostics: templateJsonDiagnostics,
-      copied: templateJsonCopied,
-      isSavingTemplate,
-      hasApiAccess,
-      onDraftChange: (value) => {
-        touchDraft();
-        setIsJsonDraftDirty(true);
-        setTemplateJsonDraft(value);
-        setTemplateJsonError("");
-        setTemplateJsonDiagnostics([]);
-        setTemplateJsonCopied(false);
-      },
-      onSave: saveTemplateJsonDraft,
-      onClose: closeTemplateJsonModal,
-      onCopy: copyTemplateJson,
-    },
+    jsonModal: jsonDraft.modal,
     toolbar: {
       isDeletingTemplate,
       selectedTemplateId: updateTemplateId,
       onCreateTemplate: createTemplate,
       onAutoGenerateTemplate: autoGenerateTemplate,
       onDeleteTemplate: deleteTemplate,
-      onOpenJsonModal: openTemplateJsonModal,
+      onOpenJsonModal: jsonDraft.open,
     },
     actions: {
       clearWorkspaceScopedTemplates,

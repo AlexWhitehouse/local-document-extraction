@@ -14,7 +14,7 @@ test("the local live update hub isolates Workspace broadcasts and strips private
   const privateJob = {
     job_id: "job_invoice",
     parent_packet_id: "packet_invoices",
-    status: "completed",
+    status: "completed" as const,
     source_name: "private-invoice.png",
     source_mime_type: "image/png",
     source_file_page_count: null,

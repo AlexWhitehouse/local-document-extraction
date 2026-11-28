@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildModelResponseFormat } from "../src/consumer/modelGateway";
-import { validateDocumentClassification, validateSplitPlan } from "../src/consumer/documentAssessment";
+import { validateDocumentClassification, validateSplitPlan } from "../src/consumer/documentAssessmentContract";
 import { readPersistedTiming, resultFailures } from "./loopbackGatewaySaturation.bench";
 import {
   benchmarkModelName,

@@ -1,5 +1,6 @@
 import { fetchFixture } from "./testing/fetchFixture";
 import { fixtureRequestInit, textRequestBody } from "./testing/requestFixture";
+import { readObjectResponse } from "./testing/responseFixture";
 import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -326,7 +327,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect(await (await request("GET")).json()).toMatchObject({ configured: true, credential_status: "unavailable" });
   expect(await (await request("GET", undefined, { cookie: "member" })).json()).toEqual({ configured: true });
   const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  expect(lease.store.countExtractionJobs()).toBe(0);
+  expect(lease.store.getExtractionJobCounts().total).toBe(0);
   lease.release();
   expect(readdirSync(stateDirectory)).not.toContain("source-files");
   const { credential: _credential, ...preserve } = draft;
@@ -443,7 +444,12 @@ test("connection test classifies gateway failures without exposing upstream mess
 
   for (const content of ["invalid-json", "{}", '{"choices":[{"message":{"content":" "}}]}']) {
     response = new Response(content);
-    expect((await testWorkspaceModelConnection(draft, draft.credential)).status).toBe(502);
+    const result = await testWorkspaceModelConnection(draft, draft.credential);
+    expect(result.status).toBe(502);
+    expect((await readObjectResponse(result)).error).toMatchObject({
+      code: "model_gateway_test_invalid_response",
+      model_role: "extraction",
+    });
   }
 
   spy.mockImplementation(

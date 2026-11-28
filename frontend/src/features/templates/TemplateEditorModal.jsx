@@ -1,6 +1,6 @@
 import React, { useMemo, useRef, useState } from "react";
 import "./TemplateEditorModal.css";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { focusDiagnostic } from "./focusDiagnostic.js";
 import { TemplateProblems } from "./TemplateDiagnostics.jsx";
 import { issueMessage, templateIssues } from "./issueMessages.js";

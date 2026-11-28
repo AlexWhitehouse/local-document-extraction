@@ -10,8 +10,7 @@ import {
   isNumber,
 } from "../../shared/json";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
-import { readdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   runExtraction,
@@ -22,17 +21,17 @@ import {
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import type { ModelCallUsage } from "./consumer/modelUsage";
 import { costAmount, type CostAmount } from "../../shared/processingCosts";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata, validateTemplatePayload } from "./lib/validation";
 import type { FieldDefinition } from "./lib/types";
 import { countPdfSourceFilePages } from "./lib/sourceFilePageCount";
 import type { LocalAuth } from "./localAuth";
+import { createEvaluationStaging } from "./localEvaluationStaging";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import type { LocalExtractionQueue } from "./localExtractionQueue";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
-import { ensurePrivateStateDirectory } from "./localStatePaths";
 import {
   configurationMissing,
   createWorkspaceCredentialVault,
@@ -247,8 +246,7 @@ export function createLocalEvaluations({
   actionIdleMs?: number;
   deletionPollMs?: number;
 }) {
-  const directory = join(stateDirectory, "temporary", "evaluations");
-  const owned = new Set<string>();
+  const staging = createEvaluationStaging(stateDirectory, "evaluation");
   const outstanding = new Set<string>();
   const submissions = new Set<string>();
   const abandonments = new Set<() => void>();
@@ -273,28 +271,11 @@ export function createLocalEvaluations({
     }
   };
 
-  let uploading = 0;
   let closed = false;
 
-  const initialize = async () => {
-    await ensurePrivateStateDirectory(stateDirectory, { recursive: true });
-    await ensurePrivateStateDirectory(join(stateDirectory, "temporary"), { recursive: true });
-    await ensurePrivateStateDirectory(directory);
-  };
-
   const sweep = async () => {
-    await initialize();
-
-    if (uploading) return;
-
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      // An upload that started during the listing has not registered its file yet.
-      if (uploading) return;
-      const path = join(directory, entry.name);
-
-      if (entry.isFile() && /^[a-f0-9-]{36}\.upload$/.test(entry.name) && !owned.has(path))
-        await remove(path).catch(() => {});
-    }
+    await staging.initialize();
+    await staging.sweep({ remove });
   };
 
   const ready = sweep();
@@ -325,19 +306,8 @@ export function createLocalEvaluations({
 
   const fail = (cause: unknown) =>
     cause instanceof HttpError
-      ? Response.json(
-          { error: { code: cause.code, message: cause.message } },
-          { status: cause.status, headers: cause.status === 503 ? { "retry-after": "5" } : {} },
-        )
-      : Response.json(
-          {
-            error: {
-              code: "evaluation_failed",
-              message: "Evaluation could not be started. Check the document and try again.",
-            },
-          },
-          { status: 400 },
-        );
+      ? httpErrorResponse(cause, cause.status === 503 ? { "retry-after": "5" } : {})
+      : errorResponse(400, "evaluation_failed", "Evaluation could not be started. Check the document and try again.");
 
   return {
     sweep,
@@ -497,22 +467,16 @@ export function createLocalEvaluations({
         if (saved) {
           parsed = await readJson(request, EVALUATION_METADATA_BYTES);
         } else {
-          uploading++;
-          let upload;
-
-          try {
-            upload = await parseLocalMultipartSubmission({
+          const upload = await staging.stageUpload(() =>
+            parseLocalMultipartSubmission({
               request: new Request(request, { signal }),
               stateDirectory,
               purpose: "evaluation",
               maxSourceFileBytes: maxBytes,
-            });
-            path = upload.source.temporaryPath;
-            owned.add(path);
-          } finally {
-            uploading--;
-          }
+            }),
+          );
 
+          path = upload.source.temporaryPath;
           mimeType = upload.source.mimeType;
 
           try {
@@ -575,23 +539,16 @@ export function createLocalEvaluations({
             throw new HttpError(503, "source_unavailable", "Saved Evaluation documents are unavailable.");
 
           if (deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
-          path = join(directory, randomUUID() + ".upload");
-          owned.add(path);
-          uploading++;
+          const destinationPath = staging.reserve();
+          path = destinationPath;
           let copied: Awaited<ReturnType<EvaluationDocumentSourceAccess["copyToTemporary"]>>;
 
           try {
-            copied = await libraryDocuments.copyToTemporary({
-              workspaceId,
-              documentId,
-              destinationPath: path,
-              maxBytes,
-              signal,
-            });
+            copied = await staging.duringUpload(() =>
+              libraryDocuments.copyToTemporary({ workspaceId, documentId, destinationPath, maxBytes, signal }),
+            );
           } catch {
             copied = { ok: false, reason: "unavailable" };
-          } finally {
-            uploading--;
           }
 
           if (!copied.ok)
@@ -694,7 +651,7 @@ export function createLocalEvaluations({
             /* Disconnected streams and failed deletion are settled independently. */
           }
 
-          owned.delete(sourcePath);
+          staging.release(sourcePath);
           submissions.delete(submissionKey!);
           send({ type: "cleanup", status: cleaned ? "complete" : "pending" });
           clearTimeout(timeout);
@@ -984,7 +941,7 @@ export function createLocalEvaluations({
 
         if (path && !transferred) {
           await remove(path).catch(() => {});
-          owned.delete(path);
+          staging.release(path);
         }
       }
     },

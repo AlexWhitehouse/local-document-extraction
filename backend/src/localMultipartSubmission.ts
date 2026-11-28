@@ -1,8 +1,7 @@
 import { readableFromWeb } from "./localWebStream";
 import { createWriteStream } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import Busboy from "busboy";
@@ -14,19 +13,18 @@ import {
 } from "./localDocumentBodyLimit";
 import { HttpError } from "./lib/http";
 import { validateExtractSubmissionMetadata, validateSourceFileMetadata } from "./lib/validation";
+import { evaluationStagingDirectory, newTemporaryUploadPath } from "./localEvaluationStaging";
 
 /** Name, operation id and an Expected answer set of at most 1 MiB, within the Evaluation request overhead. */
 export const LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES = 1024 * 1024 + 4096;
 
 type Purpose = "extraction" | "template-generation" | "template-assistance" | "evaluation" | "evaluation-document" | "mcp-upload";
 
-const TEMPORARY_DIRECTORIES: Record<Purpose, string> = {
+const TEMPORARY_DIRECTORIES = {
   "mcp-upload": "mcp-uploads",
   extraction: "submissions",
   "template-generation": "submissions",
   "template-assistance": "submissions",
-  evaluation: "evaluations",
-  "evaluation-document": "evaluation-documents",
 };
 
 const ALLOWED_FIELDS: Record<Purpose, string[]> = {
@@ -81,8 +79,9 @@ export async function parseLocalMultipartSubmission({
 
   if (!request.body) throw new HttpError(400, "invalid_document", "document is required");
 
-  // A library save keeps its own upload apart from temporary Evaluation working files.
-  const temporaryDirectory = resolve(stateDirectory, "temporary", TEMPORARY_DIRECTORIES[purpose]);
+  const temporaryDirectory = purpose === "evaluation" || purpose === "evaluation-document"
+    ? evaluationStagingDirectory(stateDirectory, purpose)
+    : resolve(stateDirectory, "temporary", TEMPORARY_DIRECTORIES[purpose]);
 
   const metadataBytes =
     purpose === "template-assistance"
@@ -94,7 +93,7 @@ export async function parseLocalMultipartSubmission({
           : 0;
 
   await mkdir(temporaryDirectory, { recursive: true });
-  const temporaryPath = join(temporaryDirectory, `${randomUUID()}.upload`);
+  const temporaryPath = newTemporaryUploadPath(temporaryDirectory);
   const fields = new Map<string, string>();
 
   type UploadState = {

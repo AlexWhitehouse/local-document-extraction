@@ -1,32 +1,23 @@
 import React, { useEffect, useId, useState } from "react";
 import { formatRoleLabel } from "../../lib/workspaceSelection";
 import { pluralize } from "../../lib/text";
-import { getInvitationEmailState, nextResendOpening } from "./invitationEmail";
+import { getInvitationEmailState, nextResendOpening, validateInviteEmail } from "./invitationEmail";
 import { WorkspaceModelConfiguration } from "./WorkspaceModelConfiguration.jsx";
 import { WorkspaceDocumentProcessingSettings } from "./WorkspaceDocumentProcessingSettings.jsx";
 import { WorkspaceSourceStorage } from "./WorkspaceSourceStorage.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { ErrorState, ListStatus, Skeleton } from "../ui/States.jsx";
-import { CloseIcon, CopyIcon, EditIcon, LinkIcon, MailIcon, PlusIcon } from "../layout/Icons.jsx";
+import { CloseIcon, EditIcon, LinkIcon, MailIcon, PlusIcon } from "../layout/Icons.jsx";
 import { Button, IconButton } from "../ui/Button.jsx";
-import { CopyField } from "../ui/CopyField.jsx";
+import { CompactCopyField, CopyField } from "../ui/CopyField.jsx";
 import { Badge } from "../ui/Status.jsx";
 import { DataTable } from "../ui/DataTable.jsx";
 import { CheckboxField, Field, Select, TextInput } from "../ui/Field.jsx";
 import { Callout } from "../ui/Callout.jsx";
+// Load the bordered invite-link control's styles here to preserve their cascade order.
+import "../ui/CopyField.css";
 import "./WorkspacePages.css";
-
-const INVITE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// Returns the message for the first problem with an invite email, or "" when it is usable.
-function validateInviteEmail(value) {
-  const email = String(value || "").trim();
-
-  if (!email) return "Enter an email address.";
-
-  return INVITE_EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
-}
 
 export function WorkspaceInvitationPage({
   invitation,
@@ -198,7 +189,6 @@ export function AcceptedWorkspacePage({
   onRetryWorkspaceUsers,
   workspaceUsers,
   canShowWorkspaceUserAction,
-  sessionUserId,
   onSelectWorkspaceUserActionTarget,
   canManageWorkspaceInvitations,
   workspaceInvitations,
@@ -218,6 +208,10 @@ export function AcceptedWorkspacePage({
   const showApiKeyCallout = Boolean(apiKey) && copiedApiKey !== apiKey;
   const apiKeyInputId = useId();
   const apiKeyHintId = useId();
+
+  async function copyVisibleApiKey() {
+    if (await onCopyVisibleWorkspaceApiKey()) setCopiedApiKey(apiKey);
+  }
 
   return (
     <div className="studio-workspace-page">
@@ -277,25 +271,13 @@ export function AcceptedWorkspacePage({
                 Workspace API key
               </label>
               <div className="workspace-key-row">
-                <div className="workspace-key-input">
-                  <TextInput
-                    id={apiKeyInputId}
-                    value={apiKey}
-                    readOnly
-                    aria-describedby={!apiKey && workspaceApiKeyHint ? apiKeyHintId : undefined}
-                  />
-                  {apiKey ? (
-                    <IconButton
-                      size="sm"
-                      label="Copy API key"
-                      icon={CopyIcon}
-                      className="workspace-key-copy-button"
-                      onClick={async () => {
-                        if (await onCopyVisibleWorkspaceApiKey()) setCopiedApiKey(apiKey);
-                      }}
-                    />
-                  ) : null}
-                </div>
+                <CompactCopyField
+                  id={apiKeyInputId}
+                  value={apiKey}
+                  describedBy={!apiKey && workspaceApiKeyHint ? apiKeyHintId : undefined}
+                  copyLabel="Copy API key"
+                  onCopy={apiKey ? copyVisibleApiKey : undefined}
+                />
                 <Button
                   variant="secondary"
                   pending={isIssuingApiKey}
@@ -403,7 +385,7 @@ export function AcceptedWorkspacePage({
                     <span>{formatRoleLabel(user.role)}</span>
                     {user.created_at ? <small>Joined {formatJoinedAt(user.created_at)}</small> : null}
                   </div>
-                  {canShowWorkspaceUserAction(user) && String(user.user_id || "").trim() !== sessionUserId ? (
+                  {canShowWorkspaceUserAction(user) ? (
                     <IconButton
                       size="sm"
                       label={`Edit ${String(user.name || user.email || "user")}`}

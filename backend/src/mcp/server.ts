@@ -266,7 +266,7 @@ function registerReadTools(server: McpServer, context: McpToolContext) {
 
   registerMcpTool(server, context, "list_template_tags", "templates:read", "Read a bounded page of workspace template tags.", z.object({ offset: z.number().int().min(0).default(0) }).strict(), ({ offset }) => withStore("templates:read", (store) => toolResult({ tags: store.listTemplateTags().slice(offset, offset + 50) })));
 
-  registerMcpTool(server, context, "list_members", "workspace:members", "Read workspace members when your current owner or admin role permits it.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), ({ offset, limit }) => {
+  registerMcpTool(server, context, "list_members", "workspace:members", "Read the members of a Workspace you belong to.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), ({ offset, limit }) => {
     const members = product.workspaceControl.listWorkspaceUsers({ workspaceId: actor.workspaceId, userId: actor.userId });
 
     return toolResult({ members: members.slice(offset, offset + limit), next_offset: members.length > offset + limit ? offset + limit : null });

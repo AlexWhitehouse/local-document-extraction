@@ -128,16 +128,11 @@ function createContext(overrides = {}) {
     refreshCatalog: vi.fn(async () => catalog),
     today: "2026-10-13",
     templateController: { templates: catalog.templates },
-    documentController: {
-      statusCounts: { queued: 0, processing: 0, completed: 1, failed: 1 },
-      toolbar: { documentCount: 2 },
-      contextList: {
-        documents: jobs,
-        onRetryDocumentList: vi.fn(),
-      },
-      actions: { applySearchFilter: vi.fn() },
-    },
-    workspaceController: {},
+    recentDocuments: jobs,
+    documentStatusCounts: { queued: 0, processing: 0, completed: 1, failed: 1 },
+    documentCount: 2,
+    applyDocumentSearchFilter: vi.fn(),
+    refreshDocumentList: vi.fn(),
     evaluation: {},
     modelReady: true,
     ...overrides,
@@ -432,6 +427,7 @@ describe("CommandPalette", () => {
     await user.click(screen.getByRole("button", { name: "Delete 2 documents" }));
     await waitFor(() => expect(context.notify).toHaveBeenCalledWith("document.bulkDelete", "success", { removed: 2 }));
     expect(context.request).toHaveBeenCalledWith("/jobs/job-1", { method: "DELETE" });
+    expect(context.refreshDocumentList).toHaveBeenCalledOnce();
     await paletteClosed();
   });
 
@@ -464,7 +460,7 @@ describe("CommandPalette", () => {
     await user.click(await screen.findByRole("button", { name: "Open in Documents" }));
 
     expect(searches[0].filter).toMatchObject({ text: "hnh", uploaded_from: "2026-10-01" });
-    expect(context.documentController.actions.applySearchFilter).toHaveBeenCalledWith({
+    expect(context.applyDocumentSearchFilter).toHaveBeenCalledWith({
       filter: { text: "hnh", uploaded_from: "2026-10-01" },
       summary: "uploaded since 1 Oct · text “hnh”",
     });
@@ -480,7 +476,11 @@ describe("CommandPalette", () => {
     expect(context.navigate).toHaveBeenCalledWith("/workspaces/w1/costs");
   });
 
-  it("searches again when documents change while results are open", async () => {
+  it.each([
+    ["a recent row changes", { recentDocuments: [{ ...jobs[0], updated_at: "2026-10-13T14:00:00Z" }, jobs[1]] }],
+    ["status counts change", { documentStatusCounts: { queued: 0, processing: 0, completed: 2, failed: 0 } }],
+    ["the document total changes", { documentCount: 3 }],
+  ])("searches again when %s while results are open", async (_, changes) => {
     const context = createContext();
     const view = render(<CommandPalette context={context} onClose={() => {}} />);
     await user.type(input(), HNH);
@@ -488,12 +488,7 @@ describe("CommandPalette", () => {
     await screen.findByText("hnh-inv-20517.pdf");
     const before = context.request.mock.calls.filter(([path]) => path === "/jobs/search").length;
 
-    const changed = {
-      ...context,
-      documentController: { ...context.documentController, statusCounts: { completed: 2, failed: 0 } },
-    };
-
-    view.rerender(<CommandPalette context={changed} onClose={() => {}} />);
+    view.rerender(<CommandPalette context={{ ...context, ...changes }} onClose={() => {}} />);
     await waitFor(() =>
       expect(context.request.mock.calls.filter(([path]) => path === "/jobs/search").length).toBeGreaterThan(before),
     );
@@ -579,6 +574,7 @@ describe("CommandPalette bulk actions", () => {
     await waitFor(() => expect(context.notify).toHaveBeenCalledWith("document.retry", "success", { retried: 1, skipped: 0 }));
     const sent = context.request.mock.calls.find(([path]) => path === "/jobs/retry")[1];
     expect(JSON.parse(sent.body)).toEqual({ job_ids: ["job-2"] });
+    expect(context.refreshDocumentList).toHaveBeenCalledOnce();
   });
 
   it("holds the palette open while a delete runs, and reports documents already gone", async () => {
@@ -925,7 +921,7 @@ describe("CommandPalette review regressions", () => {
     // Cost criteria are only for people who may read costs.
     const context = await openInDocuments(filter, { catalog: { ...catalog, capabilities: { cost: true } } });
 
-    expect(context.documentController.actions.applySearchFilter).toHaveBeenCalledWith({
+    expect(context.applyDocumentSearchFilter).toHaveBeenCalledWith({
       filter,
       summary: expect.stringMatching(
         /^Invoice · Invoice › Invoice number starts with “hnh” or starts with “abc” · cost over \$0\.50 · .*failed.* · uploaded 1 Oct – 10 Oct$/i,
@@ -940,9 +936,13 @@ describe("CommandPalette in the app", () => {
   const response = (body, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+  const noModelCatalog = { ...catalog, interpretation: { available: false } };
+
+  let sessionId, catalogRequest;
+
   const createAuthClient = () => ({
     useSession: () => ({
-      data: { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: "session" } },
+      data: { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: sessionId } },
       isPending: false,
       refetch: vi.fn(),
     }),
@@ -952,6 +952,8 @@ describe("CommandPalette in the app", () => {
   });
 
   beforeEach(() => {
+    sessionId = "session";
+    catalogRequest = vi.fn(async () => response(catalog));
     localStorage.setItem("documentextraction.workspace.v1", JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }));
     vi.stubGlobal("WebSocket", undefined);
     globalThis.fetch = vi.fn(async (input) => {
@@ -965,7 +967,7 @@ describe("CommandPalette in the app", () => {
           ],
         });
 
-      if (path === "/v1/search/catalog") return response(catalog);
+      if (path === "/v1/search/catalog") return catalogRequest();
 
       if (path === "/v1/templates") return response({ templates: [] });
 
@@ -1003,14 +1005,83 @@ describe("CommandPalette in the app", () => {
     field.remove();
   });
 
-  async function openApp() {
-    window.history.replaceState(null, "", "/workspaces/a/documents");
-    render(<App createAuthClient={createAuthClient} notifications={{ error: vi.fn(), success: vi.fn() }} />);
+  async function readySearch() {
     const search = await screen.findByRole("button", { name: "Search" });
     await waitFor(() => expect(search.disabled).toBe(false));
 
     return search;
   }
+
+  function renderSearchApp() {
+    window.history.replaceState(null, "", "/workspaces/a/documents");
+
+    const props = { createAuthClient, notifications: { error: vi.fn(), success: vi.fn() } };
+    const view = render(<App {...props} />);
+
+    return () => view.rerender(<App {...props} />);
+  }
+
+  function openApp() {
+    renderSearchApp();
+
+    return readySearch();
+  }
+
+  function navigateWorkspace(workspaceId) {
+    act(() => {
+      window.history.pushState(null, "", `/workspaces/${workspaceId}/documents`);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+  }
+
+  it.each(["a Workspace round trip", "a session change"])("reuses a pending catalogue after %s with the same Workspace ID", async (scope) => {
+    const pending = deferred();
+    catalogRequest.mockImplementationOnce(() => pending.promise);
+    const rerender = renderSearchApp();
+    fireEvent.click(await readySearch());
+    expect(catalogRequest).toHaveBeenCalledTimes(1);
+
+    if (scope === "a Workspace round trip") {
+      navigateWorkspace("b");
+      await paletteClosed();
+      await readySearch();
+      navigateWorkspace("a");
+    } else {
+      sessionId = "next-session";
+      rerender();
+      await paletteClosed();
+    }
+
+    fireEvent.click(await readySearch());
+    expect(catalogRequest).toHaveBeenCalledTimes(1);
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+    expect(screen.queryByText(NO_MODEL_MESSAGE)).toBeNull();
+
+    await act(async () => pending.resolve(response(noModelCatalog)));
+
+    expect(await screen.findByText(NO_MODEL_MESSAGE)).toBeTruthy();
+  });
+
+  it("refreshes on reopening and keeps the previous catalogue if the refresh fails", async () => {
+    catalogRequest.mockResolvedValueOnce(response(noModelCatalog));
+    const search = await openApp();
+    fireEvent.click(search);
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+    await screen.findByText(NO_MODEL_MESSAGE);
+    fireEvent.keyDown(input(), { key: "k", metaKey: true });
+    await paletteClosed();
+
+    const pending = deferred();
+    catalogRequest.mockImplementationOnce(() => pending.promise);
+    fireEvent.click(search);
+    expect(catalogRequest).toHaveBeenCalledTimes(2);
+
+    await act(async () => pending.resolve(response({ error: "Unavailable" }, 500)));
+    fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
+
+    expect(screen.getByText(NO_MODEL_MESSAGE)).toBeTruthy();
+    expect(screen.queryByText(/Couldn't load your templates and fields/)).toBeNull();
+  });
 
   it("closes when the workspace changes, so nothing acts on the previous workspace", async () => {
     const user = userEvent.setup();

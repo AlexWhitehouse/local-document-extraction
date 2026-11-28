@@ -8,7 +8,7 @@ import {
   isBoolean,
 } from "../../shared/json";
 import { rm } from "node:fs/promises";
-import { diagnoseTemplateDraft, templateColumns } from "../../shared/templateAssistant";
+import { diagnoseTemplateDraft, templateColumns } from "../../shared/templateDiagnostics";
 import {
   EvaluationEvidenceError,
   evaluationFieldIds,
@@ -17,11 +17,12 @@ import {
 } from "../../shared/evaluationEvidence";
 import { assistTemplate, ASSISTANCE_LIMITS, suggestTemplateRequests } from "./consumer/templateAssistance";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { openRetainedSource } from "./localRetainedSourceRead";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
@@ -39,6 +40,30 @@ const object = isJsonObject;
 
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(value);
+
+function parseEvidenceCursor(raw: string) {
+  const message = "Invalid evidence page cursor";
+
+  if (raw.length > 512) throw invalid(message);
+  let value: JsonValue;
+
+  try {
+    value = parseJson(Buffer.from(raw, "base64url").toString());
+  } catch {
+    throw invalid(message);
+  }
+
+  if (
+    !object(value) ||
+    Object.keys(value).sort().join(",") !== "createdAt,jobId" ||
+    !identifier(value.jobId) ||
+    !isString(value.createdAt) ||
+    !Number.isFinite(Date.parse(value.createdAt))
+  )
+    throw invalid(message);
+
+  return { createdAt: value.createdAt, jobId: value.jobId };
+}
 
 function validateAssistanceDraft(draft: JsonValue | undefined) {
   if (!object(draft)) throw invalid("draft must be a Template draft object; incomplete fields are supported");
@@ -84,7 +109,7 @@ type SuggestionRequest = {
   evaluation?: EvaluationEvidence;
 };
 
-export function validateSuggestionRequest(value: JsonValue | undefined): SuggestionRequest {
+function validateSuggestionRequest(value: JsonValue | undefined): SuggestionRequest {
   if (
     !object(value) ||
     Object.keys(value).some((key) => !["draft", "jobId", "sampleName", "evaluation"].includes(key))
@@ -123,7 +148,7 @@ type AssistanceRequest = {
   evaluation?: EvaluationEvidence;
 };
 
-export function validateAssistanceRequest(raw: string): AssistanceRequest {
+function validateAssistanceRequest(raw: string): AssistanceRequest {
   let value: JsonValue;
 
   try {
@@ -251,70 +276,57 @@ async function retainedSource(
     );
 
   try {
-    if (source.retained_object_key) {
-      const objects = product.sourceObjects;
-      const release = objects?.acquireRead(source.retained_object_key);
+    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing" });
 
-      if (!objects || !release) throw new Error("Source unavailable");
-
-      try {
-        const remote = await objects.store.open(source.retained_object_key);
-        signal.throwIfAborted();
-        validateSourceFileMetadata(source.source_mime_type, remote.size, maximumBytes);
-
-        if (probe) return { mimeType: source.source_mime_type };
-        const reader = remote.stream().getReader();
-
-        const abort = () => {
-          void reader.cancel().catch(() => {});
-        };
-
-        signal.addEventListener("abort", abort, { once: true });
-
-        try {
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-
-          for (;;) {
-            signal.throwIfAborted();
-            const { done, value } = await reader.read();
-
-            if (done) break;
-            size += value.byteLength;
-
-            if (size > maximumBytes)
-              throw new HttpError(
-                400,
-                "source_file_too_large",
-                "The retained Source exceeds the current source size limit",
-              );
-            chunks.push(value);
-          }
-
-          signal.throwIfAborted();
-
-          if (size !== remote.size) throw new Error("Source changed while reading");
-
-          return { blob: new Blob([Buffer.concat(chunks)]), mimeType: source.source_mime_type };
-        } finally {
-          signal.removeEventListener("abort", abort);
-          await reader.cancel().catch(() => {});
-          reader.releaseLock();
-        }
-      } finally {
-        release();
-      }
+    if (!read.ok) {
+      if (read.reason === "missing") throw new SourceObjectMissingError();
+      throw read.cause ?? new Error("Source unavailable");
     }
 
-    const file = await product.sourceFileStore.open?.(source.source_file_key);
-    signal.throwIfAborted();
+    try {
+      signal.throwIfAborted();
+      validateSourceFileMetadata(source.source_mime_type, read.size, maximumBytes);
 
-    if (!file) throw new SourceObjectMissingError();
-    validateSourceFileMetadata(source.source_mime_type, file.size, maximumBytes);
+      if (probe) return { mimeType: source.source_mime_type };
 
-    if (probe) return { mimeType: source.source_mime_type };
+      if (read.file) return { blob: read.file, mimeType: source.source_mime_type };
+      const reader = read.stream().getReader();
 
-    return { blob: file, mimeType: source.source_mime_type };
+      const abort = () => {
+        void reader.cancel().catch(() => {});
+      };
+
+      signal.addEventListener("abort", abort, { once: true });
+
+      try {
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+
+        for (;;) {
+          signal.throwIfAborted();
+          const { done, value } = await reader.read();
+
+          if (done) break;
+          size += value.byteLength;
+
+          if (size > maximumBytes)
+            throw new HttpError(400, "source_file_too_large", "The retained Source exceeds the current source size limit");
+          chunks.push(value);
+        }
+
+        signal.throwIfAborted();
+
+        if (size !== read.size) throw new Error("Source changed while reading");
+
+        return { blob: new Blob([Buffer.concat(chunks)]), mimeType: source.source_mime_type };
+      } finally {
+        signal.removeEventListener("abort", abort);
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+    } finally {
+      read.release();
+    }
   } catch (error) {
     if (signal.aborted) throw new ExtractionCancelledError("Evidence loading cancelled");
 
@@ -408,21 +420,27 @@ export async function handleTemplateSuggestions({
         );
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
-          return fail(499, "template_suggestions_cancelled", "Suggestions were cancelled or reached their deadline.");
+          return errorResponse(
+            499,
+            "template_suggestions_cancelled",
+            "Suggestions were cancelled or reached their deadline.",
+            noStore,
+          );
 
-        if (error instanceof HttpError) return fail(error.status, error.code, error.message);
+        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
         if (error instanceof LocalWorkspaceOperationError)
-          return fail(
+          return errorResponse(
             409,
             "template_assistance_evidence_unavailable",
             "The selected Workspace or job is being deleted.",
+            noStore,
           );
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-          return fail(502, "template_suggestions_failed", "The configured model could not suggest requests.");
+          return errorResponse(502, "template_suggestions_failed", "The configured model could not suggest requests.", noStore);
 
-        return fail(500, "template_suggestions_failed", "Suggestions failed.");
+        return errorResponse(500, "template_suggestions_failed", "Suggestions failed.", noStore);
       } finally {
         jobOperation?.release();
       }
@@ -492,28 +510,8 @@ export async function handleTemplateAssistance({
 
           if (!Number.isInteger(limit) || limit < 1 || limit > 50)
             throw invalid("Evidence page limit must be between 1 and 50");
-          let cursor: { createdAt: string; jobId: string } | undefined;
           const rawCursor = params.get("cursor");
-
-          if (rawCursor) {
-            if (rawCursor.length > 512) throw invalid("Invalid evidence page cursor");
-
-            try {
-              cursor = JSON.parse(Buffer.from(rawCursor, "base64url").toString());
-            } catch {
-              throw invalid("Invalid evidence page cursor");
-            }
-
-            if (
-              !cursor ||
-              Object.keys(cursor).sort().join(",") !== "createdAt,jobId" ||
-              !identifier(cursor.jobId) ||
-              !isString(cursor.createdAt) ||
-              !Number.isFinite(Date.parse(cursor.createdAt))
-            )
-              throw invalid("Invalid evidence page cursor");
-          }
-
+          const cursor = rawCursor ? parseEvidenceCursor(rawCursor) : undefined;
           const jobs = store.listExtractionJobs({ status: "completed", limit: limit + 1, cursor });
           const hasMore = jobs.length > limit;
           const page = jobs.slice(0, limit);
@@ -656,29 +654,37 @@ export async function handleTemplateAssistance({
         );
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
-          return fail(
+          return errorResponse(
             499,
             "template_assistance_cancelled",
             "Template assistance was cancelled or reached its deadline. Your draft is unchanged.",
+            noStore,
           );
 
-        if (error instanceof HttpError) return fail(error.status, error.code, error.message);
+        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
         if (error instanceof LocalWorkspaceOperationError)
-          return fail(
+          return errorResponse(
             409,
             "template_assistance_evidence_unavailable",
             "The selected Workspace or job is being deleted. Retry or explicitly remove that evidence.",
+            noStore,
           );
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-          return fail(
+          return errorResponse(
             502,
             "template_assistance_failed",
             "The configured model could not complete assistance. Check Workspace model configuration or try again; your draft is unchanged.",
+            noStore,
           );
 
-        return fail(500, "template_assistance_failed", "Template assistance failed. Retry; your draft is unchanged.");
+        return errorResponse(
+          500,
+          "template_assistance_failed",
+          "Template assistance failed. Retry; your draft is unchanged.",
+          noStore,
+        );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
         jobOperation?.release();
@@ -690,8 +696,4 @@ export async function handleTemplateAssistance({
   response.headers.set("cache-control", "no-store");
 
   return response;
-}
-
-function fail(status: number, code: string, message: string) {
-  return Response.json({ error: { code, message } }, { status, headers: noStore });
 }

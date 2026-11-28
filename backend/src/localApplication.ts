@@ -3,7 +3,6 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { randomBytes } from "node:crypto";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { handleJobRetry, handleJobSearch, handleSearchCatalog } from "./jobSearchHttp";
-import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy";
 import { errorResponse, HttpError, httpErrorResponse, routeNotFound } from "./lib/http";
 import { nowIso } from "./lib/ids";
 import { boundLocalApiBody } from "./localApiBodyLimit";
@@ -14,6 +13,7 @@ import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
+  handleDocumentDeletion,
   handleLocalDocumentSubmission,
   handleLocalJobExport,
   handleLocalJobRead,
@@ -219,7 +219,7 @@ export function createLocalApplication({
       if (!auth)
         return errorResponse(503, "local_auth_unavailable", "Local authentication has not finished initializing.");
 
-      return (await passwordPolicyFailure(request, url)) ?? auth.handler(request);
+      return auth.handler(request);
     }
 
     if (request.method === "GET" && pathname === "/v1/health") {
@@ -463,9 +463,14 @@ export function createLocalApplication({
     if ((request.method === "GET" || request.method === "DELETE") && jobMatch) {
       if (!product) return productStoreUnavailable();
 
+      // A collection DELETE enters the same missing-job path with an empty ID.
+      const jobId = jobMatch[1] ? decodeURIComponent(jobMatch[1]) : "";
+
+      if (request.method === "DELETE") return handleDocumentDeletion({ product, jobId, request });
+
       return handleLocalJobRead({
         product,
-        jobId: jobMatch[1] ? decodeURIComponent(jobMatch[1]) : "",
+        jobId,
         jobCursorSecret,
         jobPageSize: localJobPageSize,
         request,
@@ -671,28 +676,6 @@ async function readJsonObject(request: Request): Promise<JsonObject> {
   }
 }
 
-/** Better Auth only enforces a minimum length; the product requires the full complexity policy. */
-async function passwordPolicyFailure(request: Request, url: URL): Promise<Response | null> {
-  if (request.method !== "POST") return null;
-  const path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
-
-  const passwordField =
-    path === "/api/auth/sign-up/email"
-      ? "password"
-      : ["/api/auth/reset-password", "/api/auth/change-password"].includes(path)
-        ? "newPassword"
-        : null;
-
-  if (!passwordField) return null;
-
-  const body = await readJsonObject(request.clone());
-  const password = body[passwordField];
-
-  if (!isString(password) || unmetAccountPasswordRequirements(password).length === 0) return null;
-
-  return errorResponse(400, "password_policy_not_met", "Password must meet all complexity requirements.");
-}
-
 const invalidName = () => errorResponse(400, "invalid_name", "name must be a non-empty string");
 
 const productStoreUnavailable = () =>
@@ -703,7 +686,8 @@ const productStoreUnavailable = () =>
   );
 
 function workspaceErrorResponse(cause: unknown): Response {
-  if (cause instanceof InvitationEmailRateLimitError) return Response.json({ error: { code: "invitation_email_rate_limited", message: cause.message, retry_after_seconds: cause.retryAfterSeconds } }, { status: 429, headers: cause.retryAfterSeconds === null ? {} : { "Retry-After": String(cause.retryAfterSeconds) } });
+  if (cause instanceof InvitationEmailRateLimitError)
+    return errorResponse(429, "invitation_email_rate_limited", cause.message, cause.retryAfterSeconds === null ? {} : { "Retry-After": String(cause.retryAfterSeconds) }, { retry_after_seconds: cause.retryAfterSeconds });
 
   if (!(cause instanceof LocalWorkspaceControlError))
     return errorResponse(500, "internal_error", "Unexpected server error");

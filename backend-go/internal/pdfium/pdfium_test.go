@@ -218,4 +218,17 @@ func TestSubsetCopiesSelectedPagesInOrder(t *testing.T) {
 	if _, err := document.Subset([]int{2}, 64); !errors.Is(err, ErrLimit) {
 		t.Fatalf("oversized subset returned %v", err)
 	}
+	retry, err := document.Subset([]int{2}, 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retriedSubset, err := library.OpenBytes(retry, 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retriedSubset.Close()
+	width, _, err := retriedSubset.PageSize(1)
+	if retriedSubset.PageCount() != 1 || width != 102 || err != nil {
+		t.Fatalf("subset after size rejection: %d pages, first width %g, error %v", retriedSubset.PageCount(), width, err)
+	}
 }

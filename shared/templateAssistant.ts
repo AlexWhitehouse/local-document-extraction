@@ -1,3 +1,4 @@
+import { failAssistantContract as fail } from "./templateAssistantContractError";
 import { isString, isNumber, isJsonArray, type JsonValue, type JsonObject } from "./json";
 import {
   diagnoseTemplateDraft,
@@ -7,6 +8,7 @@ import {
   type DraftRecord,
   type TemplateDiagnostic,
 } from "./templateDiagnostics";
+import { OBJECT_SCHEMA_START } from "./templateMarkers";
 import {
   COLUMN_DATA_TYPES,
   MAX_TEMPLATE_FIELDS,
@@ -22,8 +24,6 @@ import {
   type TemplateDataType,
   type TemplateTableDataType,
 } from "./templateVocabulary";
-
-export * from "./templateDiagnostics";
 
 export const ASSISTANT_LIMITS = Object.freeze({
   draftBytes: 65_536,
@@ -93,17 +93,6 @@ export type ProposalGroup = {
 };
 
 export type AssistantOutput = { explanation: string; observations: AssistantObservation[]; groups: ProposalGroup[] };
-
-export class AssistantContractError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "AssistantContractError";
-  }
-}
-
-function fail(message: string): never {
-  throw new AssistantContractError(message);
-}
 
 const own = (record: DraftRecord, property: string) => Object.prototype.hasOwnProperty.call(record, property);
 
@@ -614,7 +603,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
             })),
           };
 
-        if (/\[\[OBJECT_SCHEMA\]\]/.test(isString(original.description) ? original.description : ""))
+        if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
           next.description = own(op.set, "description")
             ? op.set.description
             : templateObjectMetadata(original).description;
@@ -668,7 +657,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
     const schema = templateObjectMetadata(original).schema;
     next.object_schema = { ...(isRecord(schema) ? schema : { mode: "table" }), columns: nextColumns };
 
-    if (/\[\[OBJECT_SCHEMA\]\]/.test(isString(original.description) ? original.description : ""))
+    if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
       next.description = templateObjectMetadata(next).description;
     updates.set(fieldIndex, next);
   }
@@ -897,7 +886,7 @@ function columnSchemaRows(target: string, before: JsonValue[], after: JsonValue[
   return rows;
 }
 
-export function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow[] {
+function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow[] {
   if (op.op === "set_template")
     return Object.entries(op.set).map(([key, value]) => ({
       target: "Template",
@@ -978,49 +967,6 @@ Operations:
 {op:"update_column",fieldIndex,expectName:string|null,columnIndex,expectHeading:string|null,set:{heading?,description?,data_type?}};
 {op:"remove_column",fieldIndex,expectName:string|null,columnIndex,expectHeading:string|null}.
 Every target index addresses the BASE draft, and expectName/expectHeading must exactly equal the raw base value (null only for missing values). after is a base index, -1 to prepend, or null to append. Do not supply ids or keys; identities derive from names/headings. object_schema is {mode?:"table",data_type?:${TABLE_DATA_TYPES.map((type) => JSON.stringify(type)).join("|")},columns:[{heading,description,data_type}]} or null to remove it. Field types: ${TEMPLATE_DATA_TYPES.join(", ")}. Column types: ${COLUMN_DATA_TYPES.join(", ")}. Plain instructions must never contain internal OBJECT_SCHEMA/OBJECT_TABLE_GUIDANCE markers. At most 20 groups, 25 operations per group, 100 operations total, ${MAX_TEMPLATE_FIELDS} resulting fields, ${MAX_TEMPLATE_OBJECT_COLUMNS} table columns and one table-shaped field. Metadata changes require the user's request. Table conversions and explicit schema addition/removal must be in the SAME atomic group. No overlapping writes, removed targets, schema replacement mixed with column edits, unknown dependencies or cycles. Independent edits go in independently selectable groups; only inseparable edits go together. Preserve unrelated raw values and order. Do not repair unrelated issues silently. If unsupported or ambiguous, explain the limitation and return no groups. Keep the response below 64 KiB.`;
-
-export const SUGGESTION_LIMITS = Object.freeze({
-  suggestions: 6,
-  labelCharacters: 80,
-  requestCharacters: 300,
-  reasonCharacters: 160,
-});
-
-export type RequestSuggestion = { label: string; request: string; reason: string };
-
-export const SUGGESTION_OUTPUT_CONTRACT = `Return exactly a JSON object {"suggestions":[{"label":string,"request":string,"reason":string}]} with 0 to ${SUGGESTION_LIMITS.suggestions} suggestions. Return an empty array when no grounded suggestions are available. No additional properties anywhere. label: a short, specific request the user could make about THIS draft (at most ${SUGGESTION_LIMITS.labelCharacters} characters). request: the full request text that will be sent if chosen (at most ${SUGGESTION_LIMITS.requestCharacters} characters). reason: why it is relevant, citing the draft field, column, problem or evidence it is based on (at most ${SUGGESTION_LIMITS.reasonCharacters} characters).`;
-
-const clipText = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
-
-/**
- * Suggested requests only prefill the user's request box; they never change the draft, so model output is
- * normalised rather than rejected: unknown properties are ignored, long labels and reasons are shortened, and
- * unusable or duplicate suggestions are dropped. Requests are never shortened because they are sent verbatim.
- */
-export function validateSuggestionOutput(value: JsonValue | undefined): RequestSuggestion[] {
-  if (!isRecord(value) || !isJsonArray(value.suggestions)) fail("Return a JSON object with a suggestions array");
-  const seen = new Set<string>();
-  const suggestions: RequestSuggestion[] = [];
-
-  for (const item of value.suggestions) {
-    if (!isRecord(item) || !isString(item.label) || !isString(item.request) || !isString(item.reason)) continue;
-    const label = clipText(item.label.trim(), SUGGESTION_LIMITS.labelCharacters);
-    const request = item.request.trim();
-    const reason = clipText(item.reason.trim(), SUGGESTION_LIMITS.reasonCharacters);
-
-    if (!label || !request || !reason || request.length > SUGGESTION_LIMITS.requestCharacters || seen.has(label))
-      continue;
-    seen.add(label);
-    suggestions.push({ label, request, reason });
-  }
-
-  if (value.suggestions.length && !suggestions.length)
-    fail(
-      `Each suggestion needs non-empty label, request and reason text, with requests of at most ${SUGGESTION_LIMITS.requestCharacters} characters`,
-    );
-
-  return suggestions.slice(0, SUGGESTION_LIMITS.suggestions);
-}
 
 function draftRecord(value: JsonValue | undefined): DraftRecord {
   return isRecord(value) ? value : {};

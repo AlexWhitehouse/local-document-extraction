@@ -141,6 +141,98 @@ describe("template request scope", () => {
   });
 });
 
+describe("template save settlement", () => {
+  function edit(result, editor) {
+    if (editor === "fields") {
+      act(() => result.current.templatePage.onTemplateNameChange("Renamed"));
+
+      return result.current.templatePage.onSaveTemplate;
+    }
+
+    act(() => result.current.toolbar.onOpenJsonModal());
+    const payload = JSON.parse(result.current.jsonModal.draft);
+    act(() => result.current.jsonModal.onDraftChange(JSON.stringify({ ...payload, name: "Renamed" })));
+
+    return result.current.jsonModal.onSave;
+  }
+
+  it.each(["fields", "JSON"])("settles a %s update before the list refresh completes", async (editor) => {
+    const refresh = deferred();
+    let saved = false;
+
+    const request = vi.fn(async (_path, options) => {
+      if (options.method === "PATCH") {
+        saved = true;
+
+        return { template_id: "invoice", name: "Response name" };
+      }
+
+      if (saved) return refresh.promise;
+
+      const savedTemplate = template("invoice");
+      savedTemplate.fields[0].description = "Amount due";
+
+      return savedTemplate;
+    });
+
+    const props = { ...propsFor(request), routeTemplateId: "invoice", onTemplateNavigation: vi.fn() };
+    const { result } = renderHook(useTemplateController, { initialProps: props });
+    await waitFor(() => expect(result.current.navigation.load.status).toBe("ready"));
+    const save = edit(result, editor);
+    let saving;
+    await act(async () => {
+      saving = save();
+    });
+
+    expect(request).toHaveBeenCalledWith(
+      "/templates/invoice",
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ name: "Renamed" }) }),
+    );
+    expect(result.current.templatePage.templateName).toBe("Renamed");
+    expect(result.current.templatePage.isEditedTemplateDirty).toBe(false);
+    expect(result.current.templatePage.isSavingTemplate).toBe(true);
+    expect(result.current.jsonModal.isOpen).toBe(false);
+    expect(props.showActionToast).toHaveBeenCalledWith("template.save", "success", { targetName: "Renamed" });
+
+    if (editor === "JSON") {
+      expect(props.onTemplateNavigation).toHaveBeenCalledWith("invoice", { replace: true, force: true });
+    } else {
+      expect(props.onTemplateNavigation).not.toHaveBeenCalled();
+    }
+
+    await act(async () => {
+      refresh.resolve({});
+      await saving;
+    });
+    expect(result.current.templatePage.isSavingTemplate).toBe(false);
+  });
+
+  it.each(["fields", "JSON"])("reports a %s save failure in its own editor", async (editor) => {
+    const failure = new Error("offline");
+
+    const request = vi.fn(async (_path, options) => {
+      if (options.method === "POST") throw failure;
+
+      return {};
+    });
+
+    const props = propsFor(request);
+    const { result } = renderHook(useTemplateController, { initialProps: props });
+    const save = edit(result, editor);
+    await act(save);
+
+    if (editor === "JSON") {
+      expect(result.current.jsonModal.isOpen).toBe(true);
+      expect(JSON.parse(result.current.jsonModal.draft).name).toBe("Renamed");
+      expect(result.current.jsonModal.error).toBe("Couldn't save the template. Try again.");
+      expect(props.showActionToast).not.toHaveBeenCalled();
+    } else {
+      expect(result.current.templatePage.templateName).toBe("Renamed");
+      expect(props.showActionToast).toHaveBeenCalledWith("template.save", "failure", { error: failure });
+    }
+  });
+});
+
 describe("template deletion", () => {
   afterEach(() => {
     vi.restoreAllMocks();

@@ -1,5 +1,6 @@
+import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { createCompletedDocumentCache } from "../../lib/completedDocumentCache";
-import { describeError } from "../../lib/describeError";
+import { createDocumentUploadRunner } from "./documentUploadRunner";
 
 const LIVE_STATUSES = new Set(["queued", "processing"]);
 
@@ -7,8 +8,6 @@ const TERMINAL_STATUSES = new Set(["completed", "failed"]);
 
 // Search pages match the palette's result pages; ID pages are the search route's largest.
 const SEARCH_PAGE_SIZE = 50;
-
-const SEARCH_IDS_PAGE_SIZE = 500;
 
 const normalizeId = (value) => String(value || "").trim();
 
@@ -65,13 +64,13 @@ export const EMPTY_DOCUMENT_SNAPSHOT = emptySnapshot();
 
 /**
  * Owns Document request lifetimes and the state accepted from them. A Workspace
- * change retires its reads and UI effects; a session change also stops unsent
- * batch entries. Every batch captures its original request adapter once.
+ * change retires its reads and UI effects. The upload runner uses the captured
+ * session and adapter to admit the remaining entries.
  */
 export function createDocumentReconciliation({
   cache = createCompletedDocumentCache(),
   initialWorkspace = {},
-  uploadConcurrency = 2,
+  uploadConcurrency,
   createPreview = (file) => (file.type.startsWith("image/") ? URL.createObjectURL(file) : null),
   revokePreview = (url) => URL.revokeObjectURL(url),
 } = {}) {
@@ -81,7 +80,7 @@ export function createDocumentReconciliation({
   let endedSessionId = null;
   let blockedScopeKey = null;
   let initialized = false;
-  let submissionRevision = 0;
+  const uploads = createDocumentUploadRunner(uploadConcurrency);
   const listeners = new Set();
   const modelOptions = new Map();
 
@@ -588,7 +587,7 @@ export function createDocumentReconciliation({
         data = await ctx.requests.searchDocuments({
           filter: search.filter,
           cursor,
-          limit: SEARCH_IDS_PAGE_SIZE,
+          limit: SEARCH_LIMITS.idsPageSize,
           idsOnly: true,
         });
       } catch (error) {
@@ -791,61 +790,27 @@ export function createDocumentReconciliation({
     const ctx = context;
 
     if (!ctx || !isCurrent(ctx) || snapshot.uploading) return;
-    const requests = ctx.requests;
-    const batchSession = ctx.session;
-    const batchRevision = submissionRevision;
-    const acceptsBatch = () => isCurrent(ctx) && batchRevision === submissionRevision;
-    publish(ctx, { uploading: true });
-    let queued = 0;
-    let failed = 0;
-    let nextEntry = 0;
 
-    const worker = async () => {
-      while (nextEntry < entries.length) {
-        if (!batchSession.active || batchRevision !== submissionRevision) break;
-        const entry = entries[nextEntry++];
+    return uploads.run({
+      requests: ctx.requests,
+      isSessionActive: () => ctx.session.active,
+      isCurrentContext: () => isCurrent(ctx),
+      templateId,
+      templateTags,
+      entries,
+      onStart: () => publish(ctx, { uploading: true }),
+      onProgress,
+      onEntryAccepted(entry, result, cleanupOnFailure) {
+        if (result.packet_id && !result.job_id) {
+          onPacket?.({ ...result, source_name: entry.file.name, source_mime_type: entry.file.type });
+        } else {
+          const preview = createPreview(entry.file);
 
-        if (acceptsBatch()) onProgress?.(entry.id, "processing", "");
-        let preview = null;
-
-        try {
-          const form = new FormData();
-
-          if (templateId) form.append("template_id", templateId);
-
-          if (templateTags?.length) form.append("template_tags", JSON.stringify(templateTags));
-
-          if (entry.pages?.length) form.append("pages", JSON.stringify(entry.pages));
-          form.append("document", entry.file);
-          form.append("options", JSON.stringify({ include_confidence: true, include_evidence: true }));
-          let result;
-
-          for (let attempt = 0; ; attempt++) {
-            try {
-              result = await requests.submitDocument(form);
-              break;
-            } catch (error) {
-              if (error.code !== "local_submission_capacity_unavailable" || attempt >= 2) throw error;
-              await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)));
-
-              if (!batchSession.active || batchRevision !== submissionRevision) return;
-            }
+          if (preview) {
+            cleanupOnFailure(() => revokePreview(preview));
+            ctx.previews.set(result.job_id, preview);
           }
 
-          queued += 1;
-
-          if (!acceptsBatch()) continue;
-
-          if (result.packet_id && !result.job_id) {
-            onPacket?.({ ...result, source_name: entry.file.name, source_mime_type: entry.file.type });
-            emit(ctx, "onCapacityChange");
-            onProgress?.(entry.id, "success", "");
-            continue;
-          }
-
-          preview = createPreview(entry.file);
-
-          if (preview) ctx.previews.set(result.job_id, preview);
           merge(
             ctx,
             {
@@ -861,29 +826,14 @@ export function createDocumentReconciliation({
           );
           publish(ctx, { selectedDocumentId: result.job_id });
           onDocument?.(result.job_id);
-          emit(ctx, "onCapacityChange");
-          onProgress?.(entry.id, "success", "");
-        } catch (error) {
-          failed += 1;
-
-          if (!acceptsBatch()) continue;
-
-          if (preview) revokePreview(preview);
-          onProgress?.(entry.id, "failed", describeError(error, "Couldn't queue this document. Try again."));
-
-          if (error.status === 403) emit(ctx, "onAccessDenied");
         }
-      }
-    };
 
-    try {
-      const concurrency = Math.max(1, Math.min(4, Math.trunc(uploadConcurrency) || 2));
-      await Promise.all(Array.from({ length: Math.min(entries.length, concurrency) }, worker));
-
-      if (acceptsBatch()) onComplete?.({ queued, failed });
-    } finally {
-      publish(ctx, { uploading: false });
-    }
+        emit(ctx, "onCapacityChange");
+      },
+      onAccessDenied: () => emit(ctx, "onAccessDenied"),
+      onComplete,
+      onFinish: () => publish(ctx, { uploading: false }),
+    });
   }
 
   async function deleteDocuments(ids, { onComplete } = {}) {
@@ -949,9 +899,7 @@ export function createDocumentReconciliation({
   }
 
   return {
-    cancelPendingSubmissions: () => {
-      submissionRevision += 1;
-    },
+    cancelPendingSubmissions: uploads.cancelPendingSubmissions,
     configure,
     clear,
     refresh,

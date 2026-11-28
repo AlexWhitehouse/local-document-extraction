@@ -26,7 +26,7 @@ const emptyDraft = () => ({
 });
 
 // Access keys are never returned, so an edit starts with them blank. The confirmation is asked again on every save.
-export const draftFrom = (override) =>
+const draftFrom = (override) =>
   override
     ? {
         ...emptyDraft(),

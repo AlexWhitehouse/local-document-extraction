@@ -1,8 +1,9 @@
 import { statusLabel } from "../../../lib/status.js";
+import { pluralize } from "../../../lib/text.js";
 import React, { useEffect, useState } from "react";
 import { allocateCost, COST_STAGES, COST_STAGE_IDS, emptyStageCosts } from "../../../../../shared/processingCosts.ts";
 import { ChartTip, FigureStrip, StageBar, StageLegend, StageTipRows } from "./costShared.jsx";
-import { costLabel, percent, plural, shortDate } from "./costFormat.js";
+import { costLabel, percent, shortDate } from "./costFormat.js";
 import { useChartTip } from "./costHooks.js";
 import { useCostResource } from "./useCostResource.js";
 import { CostResourceStatus } from "./CostResourceStatus.jsx";
@@ -111,7 +112,7 @@ function DocumentResults({ request, base, queryString, sort }) {
                     {item.name}
                     <small>
                       {shortDate(item.created_at)} {time(item.created_at)} ·{" "}
-                      {plural(item.documentCount, "document")}
+                      {pluralize(item.documentCount, "document")}
                     </small>
                   </span>
                   <strong>
@@ -217,7 +218,7 @@ function CostAnatomy({ item }) {
     <StageTipRows
       costs={part.costs}
       title={part.label}
-      meta={`${plural(part.pages, "page")} · ${percent((part.costs.total.amount || 0) / (total || 1))} of total${part.deleted ? " · deleted" : ""}`}
+      meta={`${pluralize(part.pages, "page")} · ${percent((part.costs.total.amount || 0) / (total || 1))} of total${part.deleted ? " · deleted" : ""}`}
     />
   );
 
@@ -252,8 +253,8 @@ function CostAnatomy({ item }) {
       <header className="cp-anatomy-head">
         <p className="studio-eyebrow">
           {multi
-            ? `${plural(item.children.length, "document")} · ${plural(item.pages, "page")}`
-            : `${example?.template ?? (item.excludedPages === item.pages ? "No documents to extract" : "Awaiting document boundaries")} · ${plural(item.pages, "page")}`}
+            ? `${pluralize(item.children.length, "document")} · ${pluralize(item.pages, "page")}`
+            : `${example?.template ?? (item.excludedPages === item.pages ? "No documents to extract" : "Awaiting document boundaries")} · ${pluralize(item.pages, "page")}`}
         </p>
         <h3 title={item.name}>
           {item.name}

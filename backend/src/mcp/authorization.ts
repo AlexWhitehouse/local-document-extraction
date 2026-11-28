@@ -13,7 +13,7 @@ import { isSecureMcpUrl, validateMcpConfiguration, type McpConfiguration } from 
 
 export type { McpConfiguration } from "./configuration";
 
-export type McpClient = { id: string; name: string; uri: string | null; provenance: "dynamic" };
+type McpClient = { id: string; name: string; uri: string | null; provenance: "dynamic" };
 
 export type McpAuthorization = {
   configuration: McpConfiguration;

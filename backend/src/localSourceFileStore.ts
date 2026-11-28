@@ -2,6 +2,7 @@ import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { publishSourceFile } from "./localSourcePublication";
 import { readPdfSourceView, writePdfSourceView, deletePdfSourceView, type LocalPdfSourceView } from "./localPdfSourceView";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
+import { evaluationStagingDirectory } from "./localEvaluationStaging";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 
@@ -50,7 +51,7 @@ export type LocalSourceFileStore = {
 export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }): LocalSourceFileStore {
   const rootDirectory = resolve(stateDirectory, "source-files");
   const temporaryDirectory = resolve(stateDirectory, "temporary", "submissions");
-  const libraryTemporaryDirectory = resolve(stateDirectory, "temporary", "evaluation-documents");
+  const libraryTemporaryDirectory = evaluationStagingDirectory(stateDirectory, "evaluation-document");
 
   const openSource = async (sourceFileKey: string): Promise<Blob | null> => {
     const path = pathForKey(rootDirectory, sourceFileKey);

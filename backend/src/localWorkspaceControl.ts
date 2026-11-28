@@ -1,9 +1,25 @@
-import { type SQLQueryBindings, Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
+import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
 import { createLocalAccountAccess } from "./localAccountAccess";
+import {
+  hasAvailableWorkspaceInvitation,
+  INVITATION_SELECT,
+  listAvailableWorkspaceInvitations,
+  normalizeInvitationEmail,
+  type WorkspaceInvitationRow,
+} from "./workspaceInvitationQueries";
 
 import { newId, nowIso } from "./lib/ids";
+
+const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const INVITATION_EMAIL_ATTEMPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+const INVITATION_EMAIL_RESEND_LIMIT = 3;
+
+const INVITATION_EMAIL_RESEND_COOLDOWN_MS = 10 * 60 * 1000;
 
 export type LocalWorkspace = {
   id: string;
@@ -13,7 +29,7 @@ export type LocalWorkspace = {
   /** The Workspace opted out of the installation's Source file retention default. */
   source_retention_disabled: boolean;
   has_api_key: boolean;
-  role: "owner" | "admin" | "member";
+  role: WorkspaceRole;
 };
 
 export type CreatedLocalWorkspace = {
@@ -26,20 +42,7 @@ export type CreatedLocalWorkspace = {
 
 export type LocalApiKeyWorkspace = Omit<LocalWorkspace, "role">;
 
-export type LocalWorkspaceInvitation = {
-  id: string;
-  workspace_id: string;
-  workspace_name: string;
-  email: string;
-  role: "admin" | "member";
-  status: "pending";
-  inviter_user_id: string;
-  inviter_name: string | null;
-  inviter_email: string;
-  inviter_display: string;
-  created_at: string;
-  updated_at: string;
-  expires_at: string;
+export type LocalWorkspaceInvitation = WorkspaceInvitationRow & {
   invite_url: string;
   expired: boolean;
   email_last_sent_at: string | null;
@@ -47,24 +50,18 @@ export type LocalWorkspaceInvitation = {
   email_resend_available_at: string | null;
 };
 
-type WorkspaceInvitationRow = Omit<LocalWorkspaceInvitation,
-  "invite_url" | "expired" | "email_last_sent_at" | "email_resends_remaining" | "email_resend_available_at"
->;
-
 export type LocalWorkspaceMember = {
   user_id: string;
   name: string;
   email: string;
-  role: "owner" | "admin" | "member";
+  role: WorkspaceRole;
 };
-
-export type LocalWorkspaceMemberAction = "remove_user" | "make_admin" | "make_member" | "make_owner";
 
 export type LocalWorkspaceMemberActionResult = {
   workspace_id: string;
   user_id: string;
-  action: LocalWorkspaceMemberAction;
-  role: "owner" | "admin" | "member" | null;
+  action: WorkspaceMemberAction;
+  role: WorkspaceRole | null;
 };
 
 export type LocalWorkspaceLeaveResult = {
@@ -94,7 +91,7 @@ export type InvitationEmailAttempt = {
 };
 
 export type LocalWorkspaceControl = {
-  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string): InvitationEmailAttempt[];
+  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string, recentCutoffMs: number): InvitationEmailAttempt[];
   recordInvitationEmailAttempt(input: InvitationEmailAttempt): void;
   refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): LocalWorkspaceInvitation;
   canCreateWorkspaces(userId: string): boolean;
@@ -164,9 +161,17 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
   const decorate = (invitation: WorkspaceInvitationRow) => invitationEmailFields(database, invitation, settings.baseURL ?? "http://127.0.0.1:8787");
 
   return {
-    invitationEmailAttempts: (invitationId, workspaceId, actorUserId) => database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? OR (workspace_id = ? AND attempted_at > ?) OR (actor_user_id = ? AND attempted_at > ?) ORDER BY attempted_at").all(invitationId, workspaceId, new Date(Date.now() - 86400000).toISOString(), actorUserId, new Date(Date.now() - 86400000).toISOString()),
+    invitationEmailAttempts: (invitationId, workspaceId, actorUserId, recentCutoffMs) => {
+      const cutoff = new Date(recentCutoffMs).toISOString();
+
+      return database.query<InvitationEmailAttempt, SQLQueryBindings[]>(`
+        SELECT * FROM workspace_invitation_email_attempts
+        WHERE invitation_id = ? OR (workspace_id = ? AND attempted_at > ?) OR (actor_user_id = ? AND attempted_at > ?)
+        ORDER BY attempted_at
+      `).all(invitationId, workspaceId, cutoff, actorUserId, cutoff);
+    },
     recordInvitationEmailAttempt: (input) => {
-      database.query("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < ? ORDER BY attempted_at LIMIT 500)").run(new Date(Date.now() - 7 * 86400000).toISOString());
+      database.query("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < ? ORDER BY attempted_at LIMIT 500)").run(new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString());
       database.query("INSERT INTO workspace_invitation_email_attempts (id, workspace_id, invitation_id, actor_user_id, trigger, outcome, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET outcome = excluded.outcome").run(input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
     },
     refreshInvitation: (input) => decorate(refreshInvitation(database, input)),
@@ -198,7 +203,7 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
           .query("SELECT 1 FROM workspace_product_bootstraps WHERE workspace_id = ? LIMIT 1")
           .get(input.workspaceId),
       ),
-    listPendingInvitations: (input) => listPendingInvitations(database, input).map(decorate),
+    listPendingInvitations: (input) => listAvailableWorkspaceInvitations(database, input.email).map(decorate),
     leaveWorkspace: (input) => leaveWorkspace(database, input, access.canCreateWorkspaces(input.userId)),
     listWorkspaceInvitations: (input) => listWorkspaceInvitations(database, input).map(decorate),
     listWorkspaceUsers: (input) => listWorkspaceUsers(database, input),
@@ -224,7 +229,7 @@ export function createLocalWorkspaceControl(database: Database, settings: { sign
         const user = database.query<{ email: string }, [string]>("SELECT email FROM user WHERE id = ?").get(input.userId);
 
         if (user) {
-          for (const invitation of listPendingInvitations(database, { email: user.email })) {
+          for (const invitation of listAvailableWorkspaceInvitations(database, user.email)) {
             acceptInvitation(database, { invitationId: invitation.id, userId: input.userId, userEmail: user.email });
           }
         }
@@ -275,7 +280,7 @@ function declineInvitation(
   if (!invitation || invitation.status !== "pending")
     throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-  if (normalizeEmail(invitation.email) !== normalizeEmail(input.userEmail))
+  if (normalizeInvitationEmail(invitation.email) !== normalizeInvitationEmail(input.userEmail))
     throw new LocalWorkspaceControlError("forbidden", "This invitation is for a different email address");
   database
     .query("UPDATE workspace_invitations SET status = 'cancelled', updated_at = ? WHERE id = ?")
@@ -305,7 +310,7 @@ function acceptInvitation(
   }
 
   if (
-    normalizeEmail(invitation.email) !== normalizeEmail(input.userEmail) ||
+    normalizeInvitationEmail(invitation.email) !== normalizeInvitationEmail(input.userEmail) ||
     Date.parse(invitation.expires_at) <= Date.now()
   ) {
     throw new LocalWorkspaceControlError("forbidden", "This invitation is not available");
@@ -341,7 +346,7 @@ function createInvitation(
   input: { workspaceId: string; inviterUserId: string; email: string; role?: string },
 ): WorkspaceInvitationRow {
   requireManager(database, input.workspaceId, input.inviterUserId, "Only owners/admins can invite users");
-  const email = normalizeEmail(input.email);
+  const email = normalizeInvitationEmail(input.email);
 
   if (!email) {
     throw new LocalWorkspaceControlError("not_found", "Invitation email is required");
@@ -354,11 +359,7 @@ function createInvitation(
     )
     .get(input.workspaceId, email);
 
-  const existingInvitation = database
-    .query(
-      "SELECT 1 FROM workspace_invitations WHERE workspace_id = ? AND email = ? AND status = 'pending' AND expires_at > ? LIMIT 1",
-    )
-    .get(input.workspaceId, email, nowIso());
+  const existingInvitation = hasAvailableWorkspaceInvitation(database, email, { workspaceId: input.workspaceId });
 
   if (existingMember || existingInvitation) {
     throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
@@ -368,7 +369,7 @@ function createInvitation(
 
   const id = newId("invite");
   const createdAt = nowIso();
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   const role = input.role === "admin" ? "admin" : "member";
   database
     .query(
@@ -380,14 +381,6 @@ function createInvitation(
   return database
     .query<WorkspaceInvitationRow, SQLQueryBindings[]>(INVITATION_SELECT + " WHERE i.id = ? LIMIT 1")
     .get(id)!;
-}
-
-function listPendingInvitations(database: Database, input: { email: string }): WorkspaceInvitationRow[] {
-  return database
-    .query<WorkspaceInvitationRow, SQLQueryBindings[]>(
-      INVITATION_SELECT + " WHERE i.email = ? AND i.status = 'pending' AND i.expires_at > ? ORDER BY i.updated_at DESC",
-    )
-    .all(normalizeEmail(input.email), nowIso());
 }
 
 function listWorkspaceInvitations(
@@ -485,66 +478,39 @@ function applyWorkspaceMemberAction(
   database: Database,
   input: { workspaceId: string; actorUserId: string; targetUserId: string; action: string },
 ): LocalWorkspaceMemberActionResult {
-  const action = input.action;
-
-  if (action !== "remove_user" && action !== "make_admin" && action !== "make_member" && action !== "make_owner") {
-    throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
-  }
-
   const apply = database.transaction((): LocalWorkspaceMemberActionResult => {
     const actor = getMembership(database, input.workspaceId, input.actorUserId);
+    const isSelf = input.actorUserId === input.targetUserId;
+    const target = actor && (isSelf ? actor : getMembership(database, input.workspaceId, input.targetUserId));
 
-    if (!actor || input.actorUserId === input.targetUserId) {
-      throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
-    }
+    const decision = evaluateWorkspaceMemberAction({
+      action: input.action,
+      actorRole: actor?.role ?? null,
+      targetRole: target?.role ?? null,
+      isSelf,
+    });
 
-    const target = getMembership(database, input.workspaceId, input.targetUserId);
+    if ("code" in decision) throw new LocalWorkspaceControlError(decision.code, decision.message);
 
-    if (!target) {
-      throw new LocalWorkspaceControlError("not_found", "Workspace member not found");
-    }
+    const { action, role } = decision;
 
-    if (
-      action === "remove_user" &&
-      target.role !== "owner" &&
-      (actor.role === "owner" || (actor.role === "admin" && target.role === "member"))
-    ) {
+    if (role === null) {
       database
         .query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
         .run(input.workspaceId, input.targetUserId);
+    } else {
+      if (action === "make_owner") {
+        database
+          .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
+          .run(input.workspaceId, input.actorUserId);
+      }
 
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: null };
+      database
+        .query("UPDATE workspace_memberships SET role = ? WHERE workspace_id = ? AND user_id = ?")
+        .run(role, input.workspaceId, input.targetUserId);
     }
 
-    if (action === "make_admin" && actor.role === "owner" && target.role === "member") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "admin" as const };
-    }
-
-    // Only the owner changes admin authority. Owners are demoted only by transferring ownership.
-    if (action === "make_member" && actor.role === "owner" && target.role === "admin") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "member" as const };
-    }
-
-    if (action === "make_owner" && actor.role === "owner" && target.role !== "owner") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.actorUserId);
-      database
-        .query("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "owner" as const };
-    }
-
-    throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
+    return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role };
   });
 
   return apply();
@@ -746,9 +712,9 @@ function getMembership(
   database: Database,
   workspaceId: string,
   userId: string,
-): { role: "owner" | "admin" | "member" } | null {
+): { role: WorkspaceRole } | null {
   return database
-    .query<{ role: "owner" | "admin" | "member" }, SQLQueryBindings[]>(
+    .query<{ role: WorkspaceRole }, SQLQueryBindings[]>(
       "SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? LIMIT 1",
     )
     .get(workspaceId, userId);
@@ -802,23 +768,10 @@ function normalizedUserName(value: string | null | undefined): string {
   return value?.trim() || "New";
 }
 
-function normalizeEmail(value: string): string {
-  return value.trim().toLowerCase();
-}
-
 const MEMBERSHIP_WORKSPACE_SELECT = `
   SELECT w.id, w.name, w.created_at, w.max_source_file_bytes, w.source_retention_disabled, w.api_key_hash IS NOT NULL AS has_api_key, m.role
   FROM workspaces w
   JOIN workspace_memberships m ON m.workspace_id = w.id`;
-
-const INVITATION_SELECT = `
-  SELECT i.id, i.workspace_id, w.name AS workspace_name, i.email, i.role, i.status,
-         i.invited_by_user_id AS inviter_user_id, u.name AS inviter_name, u.email AS inviter_email,
-         COALESCE(NULLIF(u.name, ''), u.email) AS inviter_display,
-         i.created_at, i.updated_at, i.expires_at
-  FROM workspace_invitations i
-  JOIN workspaces w ON w.id = i.workspace_id
-  JOIN user u ON u.id = i.invited_by_user_id`;
 
 const CONTROL_SCHEMA = `
   CREATE TABLE IF NOT EXISTS workspaces (
@@ -889,25 +842,58 @@ function refreshInvitation(database: Database, input: { workspaceId: string; inv
 
   if (!invitation) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-  const conflict = database.query("SELECT 1 FROM workspace_invitations WHERE workspace_id = ? AND email = ? AND status = 'pending' AND expires_at > ? AND id != ?").get(input.workspaceId, invitation.email, nowIso(), invitation.id);
+  const conflict = hasAvailableWorkspaceInvitation(database, invitation.email, {
+    workspaceId: input.workspaceId,
+    excludingInvitationId: invitation.id,
+  });
 
   if (conflict) throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
 
-  invitation.expires_at = new Date(Date.now() + 7 * 86400000).toISOString();
+  invitation.expires_at = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   invitation.updated_at = nowIso();
   database.query("UPDATE workspace_invitations SET expires_at = ?, updated_at = ? WHERE id = ?").run(invitation.expires_at, invitation.updated_at, invitation.id);
 
   return invitation;
 }
 
+export function invitationEmailResendPolicy(
+  attempts: readonly Pick<InvitationEmailAttempt, "trigger" | "outcome" | "attempted_at">[],
+  now: number,
+) {
+  let resends = 0;
+  let latestAttemptAt: string | undefined;
+
+  for (const attempt of attempts) {
+    if (attempt.outcome === "rate_limited") continue;
+
+    if (attempt.trigger === "resend") resends++;
+
+    if (latestAttemptAt === undefined || attempt.attempted_at > latestAttemptAt) {
+      latestAttemptAt = attempt.attempted_at;
+    }
+  }
+
+  const remainingResends = Math.max(0, INVITATION_EMAIL_RESEND_LIMIT - resends);
+  const cooldownEndsAt = latestAttemptAt === undefined ? null : Date.parse(latestAttemptAt) + INVITATION_EMAIL_RESEND_COOLDOWN_MS;
+  const availableAt = remainingResends > 0 && cooldownEndsAt !== null && cooldownEndsAt > now ? cooldownEndsAt : null;
+
+  return { remainingResends, availableAt };
+}
+
 function invitationEmailFields(database: Database, invitation: WorkspaceInvitationRow, baseURL: string): LocalWorkspaceInvitation {
-  const attempts = database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? AND outcome != 'rate_limited' ORDER BY attempted_at DESC").all(invitation.id);
-  const last = attempts[0];
+  const attempts = database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? ORDER BY attempted_at DESC").all(invitation.id);
   const successful = attempts.find((attempt) => attempt.outcome === "sent" || attempt.outcome === "captured");
-  const remaining = Math.max(0, 3 - attempts.filter((attempt) => attempt.trigger === "resend").length);
-  const available = last ? Date.parse(last.attempted_at) + 600000 : 0;
+  const now = Date.now();
+  const { remainingResends, availableAt } = invitationEmailResendPolicy(attempts, now);
   const url = new URL(`/invitations/${invitation.id}`, baseURL);
   url.searchParams.set("email", invitation.email);
 
-  return { ...invitation, invite_url: url.href, expired: Date.parse(invitation.expires_at) <= Date.now(), email_last_sent_at: successful?.attempted_at ?? null, email_resends_remaining: remaining, email_resend_available_at: remaining && available > Date.now() ? new Date(available).toISOString() : null };
+  return {
+    ...invitation,
+    invite_url: url.href,
+    expired: Date.parse(invitation.expires_at) <= now,
+    email_last_sent_at: successful?.attempted_at ?? null,
+    email_resends_remaining: remainingResends,
+    email_resend_available_at: availableAt === null ? null : new Date(availableAt).toISOString(),
+  };
 }

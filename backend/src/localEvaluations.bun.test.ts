@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations } from "./localEvaluations";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
+import { createLocalRuntimeBackgroundWork } from "./localRuntimeShutdown";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
@@ -464,7 +465,8 @@ test("duplicate submission is rejected before a second upload and does not relea
 test("real Bun streamed fetch disconnect discards queued candidates and cleans after active work", async () => {
   const gate = deferred();
   let calls = 0;
-  const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
+  const backgroundWork = createLocalRuntimeBackgroundWork();
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1, trackTransientWork: backgroundWork.track });
 
   const f = fixture({
     queue,
@@ -511,8 +513,10 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
     await until(() => calls === 1);
     controller.abort();
     await until(() => queue.snapshot().pending === 0);
+    expect(backgroundWork.activeCount()).toBe(1);
     gate.resolve();
     await queue.waitForIdle();
+    expect(backgroundWork.activeCount()).toBe(0);
     await until(() => f.files().length === 0);
     expect(calls).toBe(1);
   } finally {

@@ -4,6 +4,7 @@ import { parseJson, type JsonValue } from "../../../shared/json";
 import { fetchFixture, type FetchImplementation } from "../testing/fetchFixture";
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import { PDFDocument, StandardFonts } from "pdf-lib";
+import attachmentFixture from "../../../backend-go/internal/pipeline/testdata/model_gateway_attachments.json";
 
 import type { FieldDefinition } from "../lib/types";
 import {
@@ -220,34 +221,25 @@ describe("runExtraction", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("submits PDF Source files to Bedrock-compatible LiteLLM models as inline file content", async () => {
-    const env = createEnv();
-    const fetchMock = stubGatewayResponse(successfulGatewayPayload());
+  it.each(attachmentFixture.cases)(
+    "submits inline $mime_type Source content matching the Go transport",
+    async ({ mime_type, part }) => {
+      const env = createEnv();
+      const fetchMock = stubGatewayResponse(successfulGatewayPayload());
 
-    await runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "application/pdf");
+      await runExtraction(env, fields, Uint8Array.from(attachmentFixture.source_bytes).buffer, mime_type);
 
-    const request = readGatewayRequest(fetchMock);
-    expect(request.url).toBe("https://litellm.example/proxy/chat/completions");
-    expect(request.body).toMatchObject({
-      messages: [
-        expect.objectContaining({ role: "system", content: expect.any(String) }),
-        {
-          role: "user",
-          content: [
-            expect.objectContaining({ type: "text", text: expect.any(String) }),
-            {
-              type: "file",
-              file: {
-                file_data: "data:application/pdf;base64,AQID",
-                format: "application/pdf",
-              },
-            },
-          ],
-        },
-      ],
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
+      const request = readGatewayRequest(fetchMock);
+      expect(request.url).toBe("https://litellm.example/proxy/chat/completions");
+      expect(jsonPath(request.body, "messages", 0)).toMatchObject({ role: "system", content: expect.any(String) });
+      expect(jsonPath(request.body, "messages", 1, "role")).toBe("user");
+      expect(jsonPath(request.body, "messages", 1, "content")).toEqual([
+        expect.objectContaining({ type: "text", text: expect.any(String) }),
+        part,
+      ]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("renders PDF Source file pages as images when direct PDF input is disabled", async () => {
     const env = createEnv({
@@ -429,38 +421,12 @@ describe("runExtraction", () => {
             role: "user",
             content: [
               expect.any(Object),
-              { type: "file", file: { file_data: "data:application/pdf;base64,AQID", format: "application/pdf" } },
+              { type: "file" },
             ],
           },
         ],
       });
     }
-  });
-
-  it("submits image Source files to LiteLLM as inline image content", async () => {
-    const env = createEnv();
-    const fetchMock = stubGatewayResponse(successfulGatewayPayload());
-
-    await runExtraction(env, fields, new Uint8Array([4, 5, 6]).buffer, "image/png");
-
-    const request = readGatewayRequest(fetchMock);
-    expect(request.body).toMatchObject({
-      messages: [
-        expect.any(Object),
-        {
-          role: "user",
-          content: [
-            expect.objectContaining({ type: "text", text: expect.any(String) }),
-            {
-              type: "image_url",
-              image_url: {
-                url: "data:image/png;base64,BAUG",
-              },
-            },
-          ],
-        },
-      ],
-    });
   });
 
   it("parses OpenAI-style model responses into raw model field results", async () => {
@@ -761,10 +727,50 @@ describe("model gateway configuration", () => {
     expect(getModelGatewayRouteLabel(legacyConfig)).toBe("litellm.example");
     expect(() => getModelGatewayRouteLabel(createEnv({ gateway_url: "not a url" }))).toThrow();
   });
+
+  it.each([
+    { source: "standalone memory settings", initialize: false, maxBytes: 1024 ** 2 },
+    { source: "the installation snapshot", initialize: true, maxBytes: 2 * 1024 ** 2 },
+  ])("uses $source for the process-wide preparation budget", async ({ initialize, maxBytes }) => {
+    const script = `
+      import { readLocalConfiguration } from "../localConfiguration";
+      import { withDocumentProcessingMemory } from "./modelGateway";
+      import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./modelPreparationBudget";
+
+      if (${initialize}) {
+        const configuration = readLocalConfiguration({
+          environment: { MODEL_PREPARATION_MAX_BYTES: "${maxBytes}" },
+          totalMemoryBytes: 1024 ** 3,
+        });
+        initializeModelPreparationBudget(configuration.memoryLimits.preparationMaxBytes);
+      }
+
+      const snapshot = await withDocumentProcessingMemory(7, new AbortController().signal, async () =>
+        getModelPreparationSnapshot()
+      );
+      console.log(JSON.stringify(snapshot));
+    `;
+
+    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", script], {
+      cwd: import.meta.dir,
+      env: { PORT: "invalid", MODEL_PREPARATION_MAX_BYTES: String(1024 ** 2) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+
+    expect(code, stderr).toBe(0);
+    expect(parseJson(stdout)).toEqual({ maxBytes, reservedBytes: 7, waiting: 0 });
+  });
 });
 
 it("releases unused derivative capacity before the model call and releases the remainder on failure", async () => {
-  const { withPreparedModelSourceFactory, getModelPreparationSnapshot } = await import("./modelGateway");
+  const { withPreparedModelSourceFactory } = await import("./modelGateway");
+  const { getModelPreparationSnapshot } = await import("./modelPreparationBudget");
+
   const baseline = getModelPreparationSnapshot().reservedBytes;
   const upperBound = 32 * 1024 * 1024;
   await expect(

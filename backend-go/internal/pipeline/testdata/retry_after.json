@@ -1,0 +1,118 @@
+{
+  "description": "Retry-After parsing shared by the Bun and Go model transports. expected_ms is null when the header gives no usable hint. Delays over one year give no hint. RFC 850 two-digit years use a fixed pivot at 69 rather than the RFC's 50-year window.",
+  "now": "2026-11-28T12:00:00Z",
+  "cases": [
+    {
+      "header": "12",
+      "expected_ms": 12000
+    },
+    {
+      "header": " 12 ",
+      "expected_ms": 12000
+    },
+    {
+      "header": "0",
+      "expected_ms": 0
+    },
+    {
+      "header": "31536000",
+      "expected_ms": 31536000000
+    },
+    {
+      "header": "31536001",
+      "expected_ms": null
+    },
+    {
+      "header": "99999999999999999999",
+      "expected_ms": null
+    },
+    {
+      "header": "+12",
+      "expected_ms": null
+    },
+    {
+      "header": "-1",
+      "expected_ms": null
+    },
+    {
+      "header": "1.5",
+      "expected_ms": null
+    },
+    {
+      "header": "",
+      "expected_ms": null
+    },
+    {
+      "header": "bogus",
+      "expected_ms": null
+    },
+    {
+      "header": "Sat, 28 Nov 2026 12:01:00 GMT",
+      "expected_ms": 60000
+    },
+    {
+      "header": "Saturday, 28-Nov-26 12:01:00 GMT",
+      "expected_ms": 60000
+    },
+    {
+      "header": "Sat Nov 28 12:01:00 2026",
+      "expected_ms": 60000
+    },
+    {
+      "header": "Sun Nov  8 12:01:00 2026",
+      "expected_ms": 0
+    },
+    {
+      "header": "Sat, 28 Nov 2026 11:00:00 GMT",
+      "expected_ms": 0
+    },
+    {
+      "header": "Sat, 31 Nov 2026 12:01:00 GMT",
+      "expected_ms": null
+    },
+    {
+      "header": "Sat, 28 Nov 2026 24:01:00 GMT",
+      "expected_ms": null
+    },
+    {
+      "header": "2026-11-28T12:01:00Z",
+      "expected_ms": null
+    },
+    {
+      "header": "Sat, 28 Nov 2026 12:01:00 +0000",
+      "expected_ms": null
+    },
+    {
+      "header": "Saturday, 28-Nov-26 12:01:00 UTC",
+      "expected_ms": null
+    },
+    {
+      "header": "Tue Dec 8 12:01:00 2026",
+      "expected_ms": null
+    },
+    {
+      "header": "Tue Dec  8 12:01:00 2026",
+      "expected_ms": 864060000
+    },
+    {
+      "header": "Mon, 28 Nov 2026 12:01:00 GMT",
+      "expected_ms": null
+    },
+    {
+      "header": "Sun, 28 Nov 2027 12:00:00 GMT",
+      "expected_ms": 31536000000
+    },
+    {
+      "header": "Sun, 28 Nov 2027 12:00:01 GMT",
+      "expected_ms": null
+    },
+    {
+      "header": "Fri, 31 Dec 9999 23:59:59 GMT",
+      "expected_ms": null
+    },
+    {
+      "header": "Tue Dec 08 12:01:00 2026",
+      "expected_ms": null
+    }
+  ]
+}

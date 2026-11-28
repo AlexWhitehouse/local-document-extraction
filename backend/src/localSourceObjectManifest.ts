@@ -43,7 +43,7 @@ export type SourceObjectDestinationUsage = { originals: number; bytes: number; u
  * deletion is confirmed. It lives in the control database so cleanup survives removal of a
  * Workspace's product database. It holds only opaque IDs, phases and retry state.
  */
-export class SourceObjectDestinationError extends Error {}
+class SourceObjectDestinationError extends Error {}
 
 export type LocalSourceObjectManifest = {
   /** A stable random namespace that scopes this installation's objects within the bucket prefix. */

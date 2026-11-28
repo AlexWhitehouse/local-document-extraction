@@ -7,7 +7,8 @@ import { ModalDialog } from "../layout/ModalDialog.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { Skeleton } from "../ui/States.jsx";
-import { askLooksLikeQuestion, describeFilter, interpretLocally, lexCommand, mergeInterpretations } from "./commandParser.js";
+import { askLooksLikeQuestion, interpretLocally, lexCommand, mergeInterpretations } from "./commandParser.js";
+import { describeFilter } from "./describeFilter.js";
 import { FLOW_REGISTRY } from "./flows/index.js";
 import { PalettePills, PillLegend } from "./PalettePills.jsx";
 import { DocumentResults, InterpretationNotes, OptionList, TemplateResults } from "./PaletteResults.jsx";
@@ -301,7 +302,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
     };
   }, [context.request, mode, flow, trimmed]);
 
-  const documentController = context.documentController;
+  const { recentDocuments, documentStatusCounts, documentCount } = context;
 
   const editItems = useMemo(() => {
     const items = localMatches(text, {
@@ -309,9 +310,9 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
       templates,
       workspaces,
       workspaceId: context.workspaceId,
-      recentDocuments: documentController?.contextList?.documents || [],
+      recentDocuments: recentDocuments || [],
       documentMatches: documentMatches.query === trimmed ? documentMatches.jobs : [],
-      failedCount: documentController?.statusCounts?.failed || 0,
+      failedCount: documentStatusCounts?.failed || 0,
       interpretationAvailable,
       localComplete: Boolean(preview?.complete),
       askFirst: Boolean(preview?.askFirst),
@@ -325,7 +326,8 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
     context.workspaceId,
     templates,
     workspaces,
-    documentController,
+    recentDocuments,
+    documentStatusCounts,
     documentMatches,
     interpretationAvailable,
     preview,
@@ -334,7 +336,8 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
 
   // Results refresh when documents or templates change while they're shown.
   const templatesKey = templatesSignature(templates);
-  const refreshKey = useDebounced(`${documentsSignature(documentController)}#${templatesKey}`, REFRESH_DELAY_MS);
+  const documentsKey = documentsSignature(recentDocuments, documentStatusCounts, documentCount);
+  const refreshKey = useDebounced(`${documentsKey}#${templatesKey}`, REFRESH_DELAY_MS);
   const refreshCatalog = context.refreshCatalog;
   const firstTemplatesKey = useRef(templatesKey);
 
@@ -513,7 +516,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
   // The Documents list runs the same search, so it lists exactly these matches until it's cleared there.
   const openInDocuments = (filter) =>
     close(() => {
-      documentController?.actions?.applySearchFilter?.({
+      context.applyDocumentSearchFilter?.({
         filter,
         summary: describeFilter(filter, catalog, { today: context.today }),
       });

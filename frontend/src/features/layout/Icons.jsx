@@ -201,15 +201,6 @@ export function DownloadIcon(props) {
   );
 }
 
-export function TrashIcon(props) {
-  return (
-    <Icon {...props}>
-      <path d="M4 7h16M9 7V4h6v3" />
-      <path d="M6 7l1 13h10l1-13" />
-    </Icon>
-  );
-}
-
 export function WorkspaceIcon(props) {
   return (
     <Icon {...props}>

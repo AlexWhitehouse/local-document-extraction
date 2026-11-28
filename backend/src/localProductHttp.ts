@@ -21,7 +21,7 @@ import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { buildJobExportInWorker } from "./localJobExportWorker";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
-import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
+import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
   authorizeLocalProductRequest,
   withAuthorizedProductStore,
@@ -34,7 +34,7 @@ import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPub
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
-import type { WorkspaceSourceStorage, WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
+import { newOriginalRetentionBlocker, type WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { LocalWorkspaceOperationError } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
@@ -159,7 +159,7 @@ export function handleTemplateRequest({
         const updated = updateWorkspaceTemplate(store, templateId, patch);
 
         if (!updated) throw templateNotFound();
-        recordLocalProductAnalytics(productAnalytics, {
+        productAnalytics?.record({
           type: "template_updated",
           workspaceId: workspace.id,
           templateId: updated.template_id,
@@ -187,7 +187,7 @@ export function handleTemplateRequest({
 
         const created = createWorkspaceTemplate(store, payload);
 
-        recordLocalProductAnalytics(productAnalytics, {
+        productAnalytics?.record({
           type: "template_created",
           workspaceId: workspace.id,
           templateId: created.template_id,
@@ -287,7 +287,7 @@ export function handleLocalDocumentSubmission({
 
       // Captured once, when the server begins accepting the upload; later setting changes apply to later uploads.
       const storage = sourceStorage(workspaceId);
-      const sourceRetained = retainsNewOriginals(storage, workspace);
+      const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
 
       // The bucket is fixed with the decision: this upload finishes there even if the settings change meanwhile.
       const destination =
@@ -508,7 +508,7 @@ export function handleLocalDocumentSubmission({
           }
 
           if (template)
-            recordLocalProductAnalytics(productAnalytics, {
+            productAnalytics?.record({
               type: "document_submitted",
               workspaceId,
               templateId: template.template_id,
@@ -546,7 +546,7 @@ export function handleLocalDocumentSubmission({
                 if (failedJob) liveUpdateHub?.broadcastJob(workspaceId, failedJob);
 
                 if (template)
-                  recordLocalProductAnalytics(productAnalytics, {
+                  productAnalytics?.record({
                     type: "extraction_failed",
                     workspaceId,
                     templateId: template.template_id,
@@ -608,6 +608,70 @@ export function handleLocalDocumentSubmission({
   );
 }
 
+export function handleDocumentDeletion({
+  product,
+  jobId,
+  request,
+}: {
+  product: ProductServices;
+  jobId: string;
+  request: Request;
+}): Promise<Response> {
+  const { operations, sourceFileStore } = product;
+
+  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
+    const workspaceId = workspace.id;
+    let documentDeletionStarted = false;
+
+    try {
+      await operations.beginDocumentDeletion({ workspaceId, jobId });
+      documentDeletionStarted = true;
+      assertAuthorized();
+
+      const deleted = commitDelegatedProductMutation(product.delegation, productStore, () => {
+        const removed = productStore.deleteExtractionJob({ jobId });
+
+        if (!removed && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
+
+        return removed;
+      });
+
+      // A remote original is handed to durable object cleanup before the deletion intent clears;
+      // without object cleanup configured, the intent stays for the sweep to retry.
+      const releasedRemote = !deleted?.retained_object_key || Boolean(product.sourceObjects);
+
+      if (deleted?.retained_object_key) product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
+
+      if (
+        deleted &&
+        releasedRemote &&
+        (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
+      ) {
+        productStore.markSourceFileCleaned({
+          jobId,
+          sourceFileKey: deleted.source_file_key,
+          cleanedAt: nowIso(),
+          retainedObjectKey: deleted.retained_object_key,
+        });
+      }
+
+      operations.completeDocumentDeletion({ workspaceId, jobId });
+      documentDeletionStarted = false;
+
+      return deleted
+        ? Response.json({ deleted: true, job_id: deleted.job_id })
+        : errorResponse(404, "not_found", "Job not found");
+    } catch (error) {
+      if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
+
+      if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
+
+      if (error instanceof HttpError) return httpErrorResponse(error);
+      throw error;
+    }
+  });
+}
+
 export function handleLocalJobRead({
   product,
   jobId,
@@ -621,53 +685,10 @@ export function handleLocalJobRead({
   jobPageSize: number;
   request: Request;
 }): Promise<Response> {
-  const { operations, sourceFileStore } = product;
-
-  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
+  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace }) => {
     const workspaceId = workspace.id;
-    let documentDeletionStarted = false;
 
     try {
-      if (request.method === "DELETE") {
-        await operations.beginDocumentDeletion({ workspaceId, jobId });
-        documentDeletionStarted = true;
-        assertAuthorized();
-
-        const deleted = commitDelegatedProductMutation(product.delegation, productStore, () => {
-          const removed = productStore.deleteExtractionJob({ jobId });
-
-          if (!removed && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
-
-          return removed;
-        });
-
-        // A remote original is handed to durable object cleanup before the deletion intent clears;
-        // without object cleanup configured, the intent stays for the sweep to retry.
-        const releasedRemote = !deleted?.retained_object_key || Boolean(product.sourceObjects);
-
-        if (deleted?.retained_object_key) product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
-
-        if (
-          deleted &&
-          releasedRemote &&
-          (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
-        ) {
-          productStore.markSourceFileCleaned({
-            jobId,
-            sourceFileKey: deleted.source_file_key,
-            cleanedAt: nowIso(),
-            retainedObjectKey: deleted.retained_object_key,
-          });
-        }
-
-        operations.completeDocumentDeletion({ workspaceId, jobId });
-        documentDeletionStarted = false;
-
-        return deleted
-          ? Response.json({ deleted: true, job_id: deleted.job_id })
-          : errorResponse(404, "not_found", "Job not found");
-      }
-
       if (jobId === "counts") {
         return Response.json(productStore.getExtractionJobCounts(), { headers: { "cache-control": "no-store" } });
       }
@@ -779,8 +800,6 @@ export function handleLocalJobRead({
         { headers },
       );
     } catch (error) {
-      if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
-
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
 
       if (error instanceof HttpError) return httpErrorResponse(error);
@@ -865,10 +884,6 @@ export async function handleLocalJobExport(product: ProductServices, request: Re
     });
 }
 
-function retainsNewOriginals(storage: WorkspaceSourceStorage, workspace: AuthorizedWorkspace): boolean {
-  return storage.provider !== "none" && storage.originalRetentionEnabled && !workspace.source_retention_disabled;
-}
-
 export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageResolver, workspace: AuthorizedWorkspace) {
   const storage = sourceStorage(workspace.id);
 
@@ -878,7 +893,7 @@ export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageRes
     storage_location: storage.location,
     installation_retains_originals: storage.originalRetentionEnabled,
     source_retention_disabled: workspace.source_retention_disabled,
-    retains_new_originals: retainsNewOriginals(storage, workspace),
+    retains_new_originals: newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null,
   };
 }
 
@@ -1141,17 +1156,6 @@ async function deleteLocalSourceFileQuietly(
   } catch {
     // Document deletion retains durable cleanup intent until a later sweep.
     return false;
-  }
-}
-
-function recordLocalProductAnalytics(
-  productAnalytics: LocalProductAnalytics | undefined,
-  event: LocalWorkspaceProductAnalyticsEvent,
-): void {
-  try {
-    productAnalytics?.record(event);
-  } catch (error) {
-    console.warn("Local product analytics emission failed", error);
   }
 }
 

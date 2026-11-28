@@ -63,6 +63,6 @@ Settings:
 }
 ```
 
-Bun evidence: `backend-go/benchmarks/results/bun-saturation.json`
-
-Go evidence: `backend-go/benchmarks/results/go-saturation.json`
+Revision `14abab4` archives both saturation reports.
+[Bun](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/bun-saturation.json) ·
+[Go](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/go-saturation.json)

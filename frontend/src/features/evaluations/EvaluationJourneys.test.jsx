@@ -470,6 +470,36 @@ it("keeps the single-document Evaluation unchanged: no tabs or summary", async (
   expect(fetch.mock.calls.filter(([url]) => url === "/v1/evaluations/run")).toHaveLength(1);
 });
 
+it("reruns a candidate on the selected document and runs all candidates on the whole batch", async () => {
+  render(<Harness />);
+  await chooseFromLibrary(["Harbour invoice", "Northwind invoice"]);
+  await startModels();
+  fireEvent.click(screen.getByRole("button", { name: "Start and run" }));
+  await waitFor(() => expect(streams).toHaveLength(2));
+  const [first, second] = streams.map((stream) => stream.evaluation);
+  await act(async () => {
+    for (const stream of streams) stream.controller.close();
+  });
+
+  const nav = screen.getByRole("navigation", { name: "Documents in this evaluation" });
+  fireEvent.click(within(nav).getByRole("button", { name: "Next" }));
+  fireEvent.click(screen.getByRole("button", { name: "Run candidate 2" }));
+  await waitFor(() => expect(streams).toHaveLength(3));
+  expect(streams[2].evaluation.document_instance_id).toBe(second.document_instance_id);
+  expect(streams[2].evaluation.candidates).toEqual([second.candidates[1]]);
+  await act(async () => streams[2].controller.close());
+
+  fireEvent.click(screen.getByRole("button", { name: "Run all (2 candidates, 2 documents)" }));
+  await waitFor(() => expect(streams).toHaveLength(5));
+  expect(streams.slice(3).map(({ evaluation }) => [evaluation.document_instance_id, evaluation.candidates])).toEqual([
+    [first.document_instance_id, first.candidates],
+    [second.document_instance_id, second.candidates],
+  ]);
+  await act(async () => {
+    for (const stream of streams.slice(3)) stream.controller.close();
+  });
+});
+
 it("saves an upload from the results after running, retries a lost response with the same operation, and the Clear guard lists unsaved work", async () => {
   const operations = [];
   overrides["POST /evaluations/documents"] = (options) => {

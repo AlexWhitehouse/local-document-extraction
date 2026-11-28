@@ -165,6 +165,47 @@ test("local product analytics warnings do not fail the product operation that em
   ]);
 });
 
+test("an event that cannot be serialized is dropped with a warning instead of throwing", async () => {
+  const warnings: string[] = [];
+  const appended: string[] = [];
+
+  const analytics = createLocalProductAnalytics({
+    append: async (_path, content) => {
+      appended.push(content);
+    },
+    logger: { warn: (message) => warnings.push(message) },
+    now: () => new Date(Number.NaN),
+    stateDirectory: "/unused",
+  });
+
+  expect(() =>
+    analytics.record({ type: "template_created", workspaceId: "w", templateId: "t", templateVersion: 1, status: "active", fieldCount: 1 }),
+  ).not.toThrow();
+  await analytics.flush();
+
+  expect(warnings).toEqual(["Local product analytics emission failed"]);
+  expect(appended).toEqual([]);
+});
+
+test("a throwing logger cannot fail the operation that recorded an event", async () => {
+  const analytics = createLocalProductAnalytics({
+    append: async () => {
+      throw new Error("disk unavailable");
+    },
+    logger: {
+      warn: () => {
+        throw new Error("logger unavailable");
+      },
+    },
+    now: () => new Date(Number.NaN),
+    stateDirectory: "/unused",
+  });
+
+  const event = { type: "template_created", workspaceId: "w", templateId: "t", templateVersion: 1, status: "active", fieldCount: 1 } as const;
+  expect(() => analytics.record(event)).not.toThrow();
+  await expect(analytics.flush()).resolves.toBeUndefined();
+});
+
 test("analytics batches bursts and flushes events arriving during a write", async () => {
   const batches: string[] = [];
   let release!: () => void;

@@ -1,7 +1,6 @@
 import React from "react";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
-import { ErrorState } from "../ui/States.jsx";
 import "./delegation.css";
 
 // The focused card for pages an MCP client links to: consent, approvals and uploads.
@@ -39,11 +38,6 @@ export function DelegatedSignedInAs({ account, disabled, onSignOut }) {
       </Button>
     </p>
   );
-}
-
-// A load failure keeps the card frame and offers a retry.
-export function DelegatedLoadFailure({ error, fallback, onRetry }) {
-  return <ErrorState variant="panel" error={error} fallback={fallback} onRetry={onRetry} />;
 }
 
 // Impersonated sessions can look but never change delegated access on the user's behalf.

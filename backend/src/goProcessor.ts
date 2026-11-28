@@ -4,18 +4,19 @@ import { hasFilesystemErrorCode } from "./localStatePaths";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, mkdtemp, rm, readdir, statfs } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
 import { createGoProcessingSession, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
-
-export const defaultGoProcessorBinary = fileURLToPath(new URL("../../backend-go/bin/document-extraction", import.meta.url));
+import type { LocalConfiguration } from "./localConfiguration";
 
 /** A private authenticated callback listener keeps product stores owned by Bun.
  * No callback route is exposed by the public application server.
  */
-export async function startGoProcessor(binary: string, options: GoProcessingOptions) {
+export async function startGoProcessor(
+  { binary, modelConcurrency }: LocalConfiguration["goProcessor"],
+  options: GoProcessingOptions & { trackCallback?: (work: Promise<Response>) => Promise<Response> },
+) {
   if (!(await Bun.file(binary).exists())) throw new Error(`Go processor missing at ${binary}. Run bun run build before starting the application.`);
 
   const token = randomBytes(32).toString("hex");
@@ -24,7 +25,7 @@ export async function startGoProcessor(binary: string, options: GoProcessingOpti
 
   const bridge = Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 34 * 1024 * 1024,
-    fetch: async (request) => {
+    fetch: (request) => {
       const supplied = Buffer.from(request.headers.get("authorization") ?? "");
       const expected = Buffer.from(`Bearer ${token}`);
 
@@ -34,23 +35,9 @@ export async function startGoProcessor(binary: string, options: GoProcessingOpti
 
       if (!session || request.method !== "POST") return new Response(null, { status: 404 });
 
-      try {
-        const body: JsonValue = parseJson(await request.text());
+      const work = handleCallback(request, session, parts.join("/"));
 
-        // Go defers reacquiring its permit to the call that next needs it.
-        if (request.headers.get("x-resume-capacity") === "1") await session("capacity/resume", null);
-        const result = await session(parts.join("/"), body);
-
-        return Response.json(result);
-      } catch (error) {
-        return Response.json({
-          message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",
-          retryable: error instanceof RetryableError,
-          code: error instanceof HttpError ? error.code : undefined,
-          retry_after_ms: error instanceof RetryableError ? error.retryAfterMs ?? 0 : 0,
-          status: error instanceof RetryableError ? error.status ?? 0 : 0,
-        }, { status: 409 });
-      }
+      return options.trackCallback?.(work) ?? work;
     },
   });
 
@@ -72,7 +59,7 @@ export async function startGoProcessor(binary: string, options: GoProcessingOpti
         GO_RESPONSE_BUFFER_MIB: process.env.GO_RESPONSE_BUFFER_MIB ?? String(Math.max(64, Math.min(512, Math.floor(totalmem() / (16 * 1024 * 1024))))),
         GO_PREPARED_ARTIFACT_MIB: process.env.GO_PREPARED_ARTIFACT_MIB ?? String(artifactMiB),
         GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? String(Math.max(1, Math.min(cpus().length, Math.floor(totalmem() / (4 * 384 * 1024 * 1024))))),
-        GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? process.env.EXTRACTION_MAX_CONCURRENCY ?? "96",
+        GO_MODEL_CONCURRENCY: String(modelConcurrency),
       },
       stdin: "pipe", stdout: "pipe", stderr: "inherit",
     });
@@ -201,4 +188,28 @@ export async function startGoProcessor(binary: string, options: GoProcessingOpti
       try { await child.exited; } finally { runConnections.destroy(); clearTimeout(timeout); await bridge.stop(true); await rm(current.cacheDirectory, { recursive: true, force: true }); }
     },
   };
+}
+
+async function handleCallback(
+  request: Request,
+  session: ReturnType<typeof createGoProcessingSession>,
+  operation: string,
+): Promise<Response> {
+  try {
+    const body: JsonValue = parseJson(await request.text());
+
+    // Go defers reacquiring its permit to the call that next needs it.
+    if (request.headers.get("x-resume-capacity") === "1") await session("capacity/resume", null);
+    const result = await session(operation, body);
+
+    return Response.json(result);
+  } catch (error) {
+    return Response.json({
+      message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",
+      retryable: error instanceof RetryableError,
+      code: error instanceof HttpError ? error.code : undefined,
+      retry_after_ms: error instanceof RetryableError ? error.retryAfterMs ?? 0 : 0,
+      status: error instanceof RetryableError ? error.status ?? 0 : 0,
+    }, { status: 409 });
+  }
 }

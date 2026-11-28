@@ -4,6 +4,57 @@ import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 
+const nativeDialogGlobals = [
+  { name: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
+  { name: "alert", message: "Use a toast or an inline message." },
+  { name: "prompt", message: "Use a form in a ModalDialog." },
+];
+
+// Browser network access goes through the transports that own session, recovery and caching rules.
+const frontendTransports = [
+  "frontend/src/lib/appRuntime.js",
+  "frontend/src/lib/runtimeConfiguration.js",
+  "frontend/src/features/evaluations/useEvaluations.js",
+  "frontend/src/features/workspaces/useWorkspaceLiveUpdates.js",
+];
+
+const networkGlobals = ["fetch", "WebSocket", "XMLHttpRequest", "EventSource"].map((name) => ({
+  name,
+  message: "Use the request function from the Workspace or app transport (lib/appRuntime.js).",
+}));
+
+const productErrorEnvelope = {
+  selector:
+    "CallExpression[callee.object.name='Response'][callee.property.name='json'] > ObjectExpression > Property[key.name='error']",
+  message: "Render product API errors with errorResponse or httpErrorResponse from lib/http.ts.",
+};
+
+// The product store registry and the control database own SQLite connections and their lifetimes.
+const sqliteConnection = {
+  selector: "NewExpression[callee.name='Database']",
+  message: "Open Workspace data through the product store registry or the control database owner.",
+};
+
+const workbookDynamicImport = {
+  selector: "ImportExpression[source.value=/(^exceljs$|jobExportWorkbook)/]",
+  message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+};
+
+const errorProtocolOwners = ["backend/src/lib/http.ts", "backend/src/mcp/server.ts", "backend/src/mcp/authorization.ts"];
+
+const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
+
+const rawErrorMessages = ["", "ChainExpression > "].map((chain) => ({
+  selector: `JSXExpressionContainer > ${chain}MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]`,
+  message: "Don't render raw error messages; use describeError from lib/describeError.js.",
+}));
+
+// Copying gives the same feedback everywhere through one helper.
+const clipboardWrite = {
+  selector: "CallExpression[callee.object.property.name='clipboard'][callee.property.name=/^write(Text)?$/]",
+  message: "Copy through copyWithFeedback from lib/copyWithFeedback.js.",
+};
+
 const unusedVariables = {
   argsIgnorePattern: "^_",
   caughtErrors: "none",
@@ -57,6 +108,80 @@ export default tseslint.config(
     },
   },
   {
+    // ExcelJS is heavy; only the export worker loads the workbook builder.
+    files: ["backend/src/**/*.ts"],
+    ignores: [
+      "backend/src/**/*.test.ts",
+      "backend/src/jobExportWorker.ts",
+      "backend/src/jobExportWorkbook.ts",
+    ],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": [
+        "error",
+        {
+          paths: [{ name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
+          patterns: [
+            {
+              group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
+              allowTypeImports: true,
+              message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    // Installation configuration owns operator settings. The exceptions launch child processes
+    // with their own environment contracts or read retired names to migrate them.
+    files: ["backend/src/**/*.ts", "shared/**/*.ts"],
+    ignores: [
+      "**/*.test.ts",
+      "backend/src/localConfiguration.ts",
+      "backend/src/retireGlobalModelConfiguration.ts",
+      "backend/src/goProcessor.ts",
+      "backend/src/lib/pdfProcessPool.ts",
+    ],
+    rules: {
+      "no-restricted-properties": [
+        "error",
+        { object: "process", property: "env", message: "Read settings through localConfiguration.ts." },
+        { object: "Bun", property: "env", message: "Read settings through localConfiguration.ts." },
+      ],
+    },
+  },
+  {
+    // Shared contracts run in both the browser and Bun, so they use neither host's globals.
+    files: ["shared/**/*.ts"],
+    ignores: ["shared/**/*.test.ts"],
+    rules: {
+      "no-restricted-globals": [
+        "error",
+        ...["Bun", "process", "window", "document", "navigator", "localStorage", "sessionStorage"].map((name) => ({
+          name,
+          message: "Shared contracts are runtime-neutral; pass host values in from the caller.",
+        })),
+      ],
+    },
+  },
+  {
+    // Product API errors share one envelope; protocol owners render their own.
+    files: ["backend/src/**/*.ts"],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
+    rules: {
+      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport],
+    },
+  },
+  {
+    // The error envelope's owner and the JSON-RPC and OAuth protocol owners keep the other backend rules.
+    files: errorProtocolOwners,
+    rules: { "no-restricted-syntax": ["error", sqliteConnection, workbookDynamicImport] },
+  },
+  {
+    files: sqliteOwners,
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport] },
+  },
+  {
     files: ["backend/**/*.test.ts"],
     rules: {
       "@typescript-eslint/no-non-null-asserted-optional-chain": "off",
@@ -106,38 +231,43 @@ export default tseslint.config(
     files: ["frontend/src/**/*.{js,jsx}"],
     ignores: ["frontend/src/**/*.test.{js,jsx}", "frontend/src/test/**"],
     rules: {
-      "no-restricted-globals": [
-        "error",
-        { name: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
-        { name: "alert", message: "Use a toast or an inline message." },
-        { name: "prompt", message: "Use a form in a ModalDialog." },
-      ],
+      "no-restricted-globals": ["error", ...nativeDialogGlobals, ...networkGlobals],
       "no-restricted-properties": [
         "error",
         { object: "window", property: "confirm", message: "Use confirmDialog from features/ui/confirm.jsx." },
         { object: "window", property: "alert", message: "Use a toast or an inline message." },
         { object: "window", property: "prompt", message: "Use a form in a ModalDialog." },
+        ...["window", "globalThis", "self"].flatMap((object) =>
+          networkGlobals.map(({ name, message }) => ({ object, property: name, message })),
+        ),
       ],
       "no-restricted-imports": [
         "error",
         { name: "sonner", message: "Report outcomes through lib/notify.js so every toast uses the shared messages." },
       ],
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector: "JSXExpressionContainer > MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]",
-          message: "Don't render raw error messages; use describeError from lib/describeError.js.",
-        },
-        {
-          selector: "JSXExpressionContainer > ChainExpression > MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]",
-          message: "Don't render raw error messages; use describeError from lib/describeError.js.",
-        },
-      ],
+      "no-restricted-syntax": ["error", ...rawErrorMessages, clipboardWrite],
     },
   },
   {
+    files: ["frontend/src/lib/copyWithFeedback.js"],
+    rules: { "no-restricted-syntax": ["error", ...rawErrorMessages] },
+  },
+  {
+    files: frontendTransports,
+    rules: { "no-restricted-globals": ["error", ...nativeDialogGlobals] },
+  },
+  {
     // The toast library is wired up in exactly two places: the notifier and the root Toaster.
-    files: ["frontend/src/lib/notify.js", "frontend/src/App.jsx"],
+    files: ["frontend/src/lib/notify.js"],
     rules: { "no-restricted-imports": "off" },
+  },
+  {
+    files: ["frontend/src/App.jsx"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        { name: "sonner", allowImportNames: ["Toaster"], message: "App mounts only the Toaster; toasts go through lib/notify.js." },
+      ],
+    },
   },
 );

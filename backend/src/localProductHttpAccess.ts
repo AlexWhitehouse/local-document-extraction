@@ -1,4 +1,4 @@
-import { bearerApiKey, errorResponse, HttpError } from "./lib/http";
+import { bearerApiKey, errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import {
   actorCanReadCosts,
   authorizeWorkspaceActor,
@@ -121,13 +121,30 @@ export const unauthorized = () => errorResponse(401, "unauthorized", "Authentica
 
 export const forbidden = () => errorResponse(403, "forbidden", "You do not have access to this workspace");
 
+export function workspaceSettingsErrorResponse(cause: unknown): Response {
+  const headers = { "cache-control": "no-store" };
+
+  if (cause instanceof LocalWorkspaceProductDataAccessError) {
+    if (cause.code === "unexpected") return httpErrorResponse(toHttpError(cause.cause), headers);
+
+    return errorResponse(
+      503,
+      "workspace_product_store_unavailable",
+      "Workspace product storage is temporarily unavailable.",
+      headers,
+    );
+  }
+
+  return httpErrorResponse(toHttpError(cause), headers);
+}
+
 export function workspaceProductDataAccessErrorResponse(cause: unknown): Response {
-  if (cause instanceof HttpError) return errorResponse(cause.status, cause.code, cause.message);
+  if (cause instanceof HttpError) return httpErrorResponse(cause);
 
   if (!(cause instanceof LocalWorkspaceProductDataAccessError)) throw cause;
 
   if (cause.code === "unexpected" && cause.cause instanceof HttpError) {
-    return errorResponse(cause.cause.status, cause.cause.code, cause.cause.message);
+    return httpErrorResponse(cause.cause);
   }
 
   const retryable = { "cache-control": "no-store", "retry-after": "1" };

@@ -1,6 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { JsonValue } from "../../../shared/json";
 import { runExtraction, runViaModelGateway, type ModelGatewayConfiguration } from "./modelGateway";
-import type { ModelCallUsage } from "./modelUsage";
+import { readModelCallUsage, type ModelCallUsage } from "./modelUsage";
+
+const receiptFixture: { cases: Array<{
+  name: string;
+  status: number;
+  body: JsonValue;
+  headers: Record<string, string>;
+  projected: { body: JsonValue; headers: Record<string, string> };
+}> } = JSON.parse(readFileSync(join(import.meta.dir, "../../../backend-go/internal/pipeline/testdata/usage_receipt.json"), "utf8"));
 
 const cleanups: Array<() => void> = [];
 
@@ -38,6 +49,19 @@ function gateway(fetch: (request: Request) => Response | Promise<Response>) {
       return started;
     },
   };
+}
+
+for (const { name, status, body, headers, projected } of receiptFixture.cases) {
+  test(`Bun and Go produce the same usage receipt for ${name}`, async () => {
+    const g = gateway(() => Response.json(body, { status, headers }));
+    const result = runViaModelGateway(g.configuration, "{}");
+
+    if (status >= 200 && status < 300) expect(await result).toEqual(body);
+    else await expect(result).rejects.toThrow(`HTTP ${status}`);
+
+    expect(g.started).toBe(1);
+    expect(g.receipts).toEqual([readModelCallUsage(projected.body, new Headers(projected.headers))]);
+  });
 }
 
 test("records cost before invalid model content can cause an extraction retry", async () => {

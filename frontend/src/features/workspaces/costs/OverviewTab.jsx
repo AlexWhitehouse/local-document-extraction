@@ -4,7 +4,8 @@ import { ChartTip, FigureStrip, StageLegend, StageTipRows } from "./costShared.j
 import { Segmented } from "../../ui/Tabs.jsx";
 import { EmptyState } from "../../ui/States.jsx";
 import { DataTable } from "../../ui/DataTable.jsx";
-import { costLabel, niceMax, percent, plural, shortDate, usd, weightedQuantile } from "./costFormat.js";
+import { pluralize } from "../../../lib/text.js";
+import { costLabel, niceMax, percent, shortDate, usd, weightedQuantile } from "./costFormat.js";
 import { useChartTip, useWidth } from "./costHooks.js";
 
 const PAD = { left: 56, right: 12 };
@@ -43,7 +44,7 @@ export function OverviewTab({ data }) {
       chip: delta === null ? null : `${delta >= 0 ? "▲" : "▼"} ${percent(Math.abs(delta))}`,
       detail: delta === null ? "No complete earlier period to compare" : "vs previous period",
     },
-    { label: "Documents", value: metrics.documents.toLocaleString(), detail: plural(metrics.pages, "page") },
+    { label: "Documents", value: metrics.documents.toLocaleString(), detail: pluralize(metrics.pages, "page") },
     {
       label: "Per document",
       value: usd(metrics.fullyCostedDocuments ? metrics.fullyCostedAmount / metrics.fullyCostedDocuments : null),
@@ -60,7 +61,7 @@ export function OverviewTab({ data }) {
         { ...totals.total, amount: totals.total.amount === null ? null : totals.total.amount / buckets.length },
         "—",
       ),
-      detail: `Average over ${plural(buckets.length, range.unit)}`,
+      detail: `Average over ${pluralize(buckets.length, range.unit)}`,
     },
   ];
 
@@ -77,7 +78,7 @@ export function OverviewTab({ data }) {
 /** Model calls that turn palette requests into searches. Kept apart from document spend; absent when unused. */
 function SearchSpend({ searches }) {
   if (!searches?.calls) return null;
-  const requests = plural(searches.calls, "request");
+  const requests = pluralize(searches.calls, "request");
 
   return (
     <p className="cp-note cp-search-spend">
@@ -113,7 +114,7 @@ function SpendCharts({ buckets, unit, totals }) {
       <StageTipRows
         costs={bucket.costs}
         title={unit === "hour" ? `${shortDate(bucket.date)}, ${label(bucket)}` : label(bucket)}
-        meta={plural(bucket.documents, "document")}
+        meta={pluralize(bucket.documents, "document")}
       />
       {bucket.unit !== null ? <p className="cp-tip-foot">Average {usd(bucket.unit)} per document</p> : null}
       {bucket.partial ? <p className="cp-tip-foot">Includes calls without a reported cost.</p> : null}
@@ -130,7 +131,7 @@ function SpendCharts({ buckets, unit, totals }) {
         width={band}
         height={height}
         tabIndex={0}
-        aria-label={`${label(bucket)}: ${costLabel(bucket.costs.total, "cost unavailable")}, ${plural(bucket.documents, "document")}`}
+        aria-label={`${label(bucket)}: ${costLabel(bucket.costs.total, "cost unavailable")}, ${pluralize(bucket.documents, "document")}`}
         onMouseMove={(event) => show(event, tipFor(bucket))}
         onMouseLeave={hide}
         onFocus={(event) => show(event, tipFor(bucket))}
@@ -354,7 +355,7 @@ function CostSpread({ documents, sampled, population }) {
 
   const tipFor = (item) => (
     <>
-      <StageTipRows costs={item.costs} title={item.name} meta={`${item.template} · ${plural(item.pages, "page")}`} />
+      <StageTipRows costs={item.costs} title={item.name} meta={`${item.template} · ${pluralize(item.pages, "page")}`} />
       {metric === "page" ? <p className="cp-tip-foot">{usd(value(item))} per page</p> : null}
       {item.retried ? <p className="cp-tip-foot">Extraction was reassessed. The retries are included.</p> : null}
     </>

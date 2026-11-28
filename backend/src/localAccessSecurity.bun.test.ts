@@ -260,7 +260,7 @@ test("an expired invitation can be replaced while a live invitation still blocks
     const workspace = f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
     const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
     const old = f.control.createInvitation(input);
-    expect(() => f.control.createInvitation(input)).toThrow("pending invitation");
+    expect(() => f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
     f.database
       .query("UPDATE workspace_invitations SET expires_at = ? WHERE id = ?")
       .run("2000-01-01T00:00:00.000Z", old.id);
@@ -271,6 +271,31 @@ test("an expired invitation can be replaced while a live invitation still blocks
       replacement.id,
     ]);
     expect(() => f.control.createInvitation(input)).toThrow("pending invitation");
+  } finally {
+    f.database.close();
+  }
+});
+
+test("refresh allows the invitation itself and checks for conflicts only in its Workspace", async () => {
+  const f = await fixture();
+
+  try {
+    const owner = await f.account("owner@example.org");
+    const workspace = f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
+    const otherWorkspace = f.control.createWorkspace({ userId: owner.id, name: "Other invitations" });
+    const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
+    const invitation = f.control.createInvitation(input);
+    f.control.createInvitation({ ...input, workspaceId: otherWorkspace.workspace_id });
+    const refresh = () => f.control.refreshInvitation({ workspaceId: input.workspaceId, invitationId: invitation.id, userId: owner.id });
+
+    expect(refresh().id).toBe(invitation.id);
+
+    f.database.query("UPDATE workspace_invitations SET expires_at = ? WHERE id = ?")
+      .run("2000-01-01T00:00:00.000Z", invitation.id);
+    f.control.createInvitation(input);
+    f.database.query("UPDATE workspace_invitations SET status = 'pending' WHERE id = ?").run(invitation.id);
+
+    expect(refresh).toThrow(expect.objectContaining({ code: "invite_exists" }));
   } finally {
     f.database.close();
   }

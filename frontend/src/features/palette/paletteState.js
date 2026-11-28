@@ -73,7 +73,7 @@ export function paletteShortcutLabel() {
     : { text: "Ctrl K", keys: ["Ctrl", "K"], aria: "Control+K", ask: ["Ctrl", "↵"] };
 }
 
-export function isPaletteShortcut(event) {
+function isPaletteShortcut(event) {
   return (
     (event.metaKey || event.ctrlKey) &&
     !event.altKey &&
@@ -112,23 +112,14 @@ export function usePaletteShortcut({ enabled, onToggle }) {
   }, [enabled]);
 }
 
-// Today as a UTC day (YYYY-MM-DD). Upload dates are compared as UTC days, like the Documents filters.
-export function utcToday(now = new Date()) {
-  return now.toISOString().slice(0, 10);
-}
-
 // Changes whenever a document is added, removed or changes status, so open results can refresh.
-export function documentsSignature(documentController) {
-  const counts = documentController?.statusCounts || {};
-  const total = documentController?.toolbar?.documentCount ?? "";
-  const rows = documentController?.contextList?.documents || [];
-
+export function documentsSignature(rows, counts, total) {
   return [
-    total,
-    ...Object.keys(counts)
+    total ?? "",
+    ...Object.keys(counts || {})
       .sort()
       .map((status) => `${status}:${counts[status]}`),
-    ...rows.map((row) => `${row.job_id}:${row.status}:${row.updated_at || ""}`),
+    ...(rows || []).map((row) => `${row.job_id}:${row.status}:${row.updated_at || ""}`),
   ].join("|");
 }
 

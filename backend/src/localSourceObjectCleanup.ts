@@ -1,3 +1,4 @@
+import type { EvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import type { LocalSourceObjectManifest, SourceObjectManifestEntry } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
@@ -64,9 +65,8 @@ export function createLocalSourceObjectCleanup({
   heldDestinations?: () => ReadonlySet<string>;
   productStoreRegistry: {
     acquire(input: { workspaceId: string; mode: "existing" }): {
-      store: {
+      store: Pick<EvaluationDocumentStore, "getEvaluationDocumentSource"> & {
         getRetainedSourceFile(id: string): { retained_object_key: string | null } | null;
-        getEvaluationDocumentSource(id: string): { retained_object_key: string | null } | null;
       };
       release(): void;
     } | null;

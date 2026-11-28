@@ -25,12 +25,19 @@ export function bearerApiKey(request: Request): string | null {
   return value.slice(7).trim() || null;
 }
 
-export function errorResponse(status: number, code: string, message: string, headers?: HeadersInit): Response {
-  return Response.json({ error: { code, message } }, { status, headers });
+/** The product API error envelope. `details` adds documented fields after code and message. */
+export function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+  headers?: HeadersInit,
+  details?: Record<string, string | number | null>,
+): Response {
+  return Response.json({ error: { code, message, ...details } }, { status, headers });
 }
 
-export function httpErrorResponse(error: HttpError): Response {
-  return errorResponse(error.status, error.code, error.message);
+export function httpErrorResponse(error: HttpError, headers?: HeadersInit): Response {
+  return errorResponse(error.status, error.code, error.message, headers);
 }
 
 export const routeNotFound = () => errorResponse(404, "not_found", "Route not found");

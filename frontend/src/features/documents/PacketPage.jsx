@@ -6,6 +6,7 @@ import { formatPages, parsePageSelection, validateSplitPlan } from "./documentPr
 import { PACKET_STATUS_LABELS } from "./packetListing.js";
 import "./DocumentProcessing.css";
 import { ProcessingCost } from "./ProcessingCost.jsx";
+import { UploadTimestamp } from "./UploadTimestamp.jsx";
 import { Button, IconButton } from "../ui/Button.jsx";
 import { StatusDot } from "../ui/Status.jsx";
 import { Tabs } from "../ui/Tabs.jsx";
@@ -15,6 +16,7 @@ import { Field, TextInput } from "../ui/Field.jsx";
 import { ChevronLeftIcon, ChevronRightIcon } from "../layout/Icons.jsx";
 import { insertAt } from "../../lib/lists";
 import { createNotifier, defaultToast } from "../../lib/notify";
+import { createPreviewRequest } from "./previewRequest.js";
 
 const LIVE_CHILD_STATUSES = new Set(["queued", "processing"]);
 
@@ -130,7 +132,6 @@ export function PacketPage({
 function PacketSummary({ packet, documents }) {
   const exclusions = packet.plan?.exclusions || [];
   const pages = packet.selected_pages || [];
-  const date = new Date(packet.created_at);
 
   return (
     <div className="studio-document-summary">
@@ -155,17 +156,7 @@ function PacketSummary({ packet, documents }) {
         </span>
       ) : null}
       {packet.status === "completed" ? <ProcessingCost costs={packet.costs} kind="Packet" /> : null}
-      {Number.isNaN(date.getTime()) ? null : (
-        <time dateTime={date.toISOString()}>
-          {date.toLocaleString(undefined, {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
-        </time>
-      )}
+      <UploadTimestamp createdAt={packet.created_at} />
     </div>
   );
 }
@@ -554,27 +545,20 @@ function PacketPagePreview({ packetId, page, loadPreview }) {
   const [state, setState] = useState({ url: "", error: "" });
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    const controller = new AbortController();
-    let url = "";
-    setState({ url: "", error: "" });
-    loadPreview(packetId, page, { signal: controller.signal })
-      .then((blob) => {
-        if (controller.signal.aborted) return;
-
+    const preview = createPreviewRequest({
+      readBlob: (blob) => {
         if (blob.type !== "image/png") throw new Error("Page preview is unavailable.");
-        url = URL.createObjectURL(blob);
-        setState({ url, error: "" });
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted)
-          setState({ url: "", error: describeError(error, "Page preview is unavailable.") });
-      });
 
-    return () => {
-      controller.abort();
+        return blob;
+      },
+      onReady: (url) => setState({ url, error: "" }),
+      onError: (error) => setState({ url: "", error: describeError(error, "Page preview is unavailable.") }),
+    });
 
-      if (url) URL.revokeObjectURL(url);
-    };
+    setState({ url: "", error: "" });
+    loadPreview(packetId, page, { signal: preview.signal }).then(preview.resolve).catch(preview.reject);
+
+    return preview.cleanup;
   }, [packetId, page, loadPreview, retry]);
 
   return state.error ? (

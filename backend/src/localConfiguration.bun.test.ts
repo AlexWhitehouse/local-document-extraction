@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { homedir, tmpdir } from "node:os";
-import { publicLocalConfiguration, readLocalConfiguration } from "./localConfiguration";
+import { createByteBudget } from "./lib/byteBudget";
+import { publicLocalConfiguration, readLocalConfiguration, readLocalMemoryLimits } from "./localConfiguration";
 
 const read = (environment: Record<string, string | undefined> = {}) =>
   readLocalConfiguration({
@@ -224,4 +225,75 @@ test("Go local concurrency scales with CPU and response memory, independently of
   expect(small.extractionMaxConcurrency).toBe(8);
   const explicit = readLocalConfiguration({ environment: { ...environment, EXTRACTION_MAX_CONCURRENCY: "12" }, cpuCount: 6, totalMemoryBytes: 12 * 1024 ** 3 });
   expect(explicit.extractionMaxConcurrency).toBe(12);
+});
+
+test.each(["0", "abc", "1.5", "-1", "5000"])("invalid local processing permits fail configuration: %s", (value) => {
+  expect(() => read({ EXTRACTION_MAX_CONCURRENCY: value })).toThrow("EXTRACTION_MAX_CONCURRENCY");
+});
+
+test("an empty Go binary override uses the default and a nonempty path is passed through", () => {
+  const binary = "/tmp/document-extraction-config-test/backend-go/bin/document-extraction";
+
+  expect(read().goProcessor.binary).toBe(binary);
+  expect(read({ GO_PROCESSOR_BINARY: "" }).goProcessor.binary).toBe(binary);
+  expect(read({ GO_PROCESSOR_BINARY: "./custom processors/go" }).goProcessor.binary).toBe("./custom processors/go");
+});
+
+const GiB = 1024 ** 3;
+
+test("a 64 GiB host admits eight PDF preparation reservations within the shared allowance", async () => {
+  const { memoryLimits } = readLocalConfiguration({ environment: {}, totalMemoryBytes: 64 * GiB });
+
+  expect(memoryLimits.processLimitBytes).toBe(Math.floor(64 * GiB * 0.8));
+  expect(memoryLimits.preparationMaxBytes / GiB).toBeCloseTo(46.08);
+  const budget = createByteBudget(memoryLimits.preparationMaxBytes);
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let active = 0;
+
+  const calls = Array.from({ length: 8 }, () =>
+    budget.run(208 * 1024 ** 2, async () => {
+      if (++active === 8) started.resolve();
+      await gate.promise;
+    }),
+  );
+
+  try {
+    await started.promise;
+    expect(budget.snapshot()).toMatchObject({ reservedBytes: 8 * 208 * 1024 ** 2, waiting: 0 });
+  } finally {
+    gate.resolve();
+    await Promise.all(calls);
+  }
+
+  expect(budget.snapshot().reservedBytes).toBe(0);
+});
+
+test("the preparation allowance scales down with system RAM and the configured process ceiling", () => {
+  const limits = readLocalMemoryLimits({ LOCAL_MEMORY_LIMIT_RATIO: "0.5" }, 2 * GiB);
+
+  expect(limits.processLimitBytes).toBe(GiB);
+  expect(limits.preparationMaxBytes).toBe(Math.floor(GiB * 0.9));
+  const constrained = readLocalMemoryLimits({}, 256 * 1024 ** 2);
+
+  expect(constrained.preparationMaxBytes).toBeLessThan(256 * 1024 ** 2);
+});
+
+test("operators can lower the preparation budget but cannot remove process headroom", () => {
+  expect(readLocalMemoryLimits({ MODEL_PREPARATION_MAX_BYTES: String(GiB) }, 64 * GiB).preparationMaxBytes).toBe(GiB);
+  expect(() => readLocalMemoryLimits({ MODEL_PREPARATION_MAX_BYTES: String(50 * GiB) }, 64 * GiB)).toThrow(
+    "MODEL_PREPARATION_MAX_BYTES",
+  );
+
+  for (const value of ["0", "-1", "invalid", "Infinity", "1.5"]) {
+    expect(() => readLocalMemoryLimits({ MODEL_PREPARATION_MAX_BYTES: value }, 64 * GiB)).toThrow(
+      "MODEL_PREPARATION_MAX_BYTES",
+    );
+  }
+
+  for (const value of ["0", "-1", "invalid", "Infinity", "1.1"]) {
+    expect(() => readLocalMemoryLimits({ LOCAL_MEMORY_LIMIT_RATIO: value }, 64 * GiB)).toThrow(
+      "LOCAL_MEMORY_LIMIT_RATIO",
+    );
+  }
 });

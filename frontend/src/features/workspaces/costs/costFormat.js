@@ -16,8 +16,6 @@ export function costLabel(cost, unavailable = "Unavailable") {
 
 export const percent = (value) => `${Math.round(value * 100)}%`;
 
-export const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
-
 export function sumItemCosts(items) {
   return Object.fromEntries(
     [...COST_STAGES, { id: "total" }].map((stage) => [stage.id, sumCosts(items.map((item) => item.costs[stage.id]))]),
@@ -30,24 +28,6 @@ export function shortDate(date) {
     month: "short",
     timeZone: "UTC",
   });
-}
-
-export function median(values) {
-  if (!values.length) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = sorted.length >> 1;
-
-  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-export function quantile(values, q) {
-  const sorted = [...values].sort((a, b) => a - b);
-
-  if (!sorted.length) return 0;
-  const position = (sorted.length - 1) * q;
-  const low = Math.floor(position);
-
-  return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (position - low);
 }
 
 export function weightedQuantile(items, measure, q) {

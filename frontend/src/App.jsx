@@ -30,7 +30,7 @@ import { MainLayout } from "./features/layout/MainLayout.jsx";
 import { WorkspacePageHeader } from "./features/layout/WorkspacePageHeader.jsx";
 import { OnboardingTour } from "./features/onboarding/OnboardingTour.jsx";
 import { CommandPalette } from "./features/palette/CommandPalette.jsx";
-import { parseSearchCatalog, usePaletteShortcut, utcToday } from "./features/palette/paletteState.js";
+import { usePaletteHost } from "./features/palette/usePaletteHost.js";
 import { ProfileMenu } from "./features/profile/ProfileMenu.jsx";
 import { TemplateContextList } from "./features/templates/TemplateContextList.jsx";
 import { TemplateGenerationModal } from "./features/templates/TemplateGenerationModal.jsx";
@@ -147,6 +147,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
   const [isTourActive, setIsTourActive] = useState(false);
   const [isStoppingImpersonation, setIsStoppingImpersonation] = useState(false);
   const activePage = route.page;
+  const isAccountPage = ACCOUNT_PAGES.has(activePage);
 
   const sessionUserId = String(session?.user?.id || "").trim();
   const hasSession = Boolean(session?.user?.id);
@@ -214,6 +215,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     requestedInvitationId: route.invitationId,
     requestedInvitationEmail: invitationLink?.email || "",
     sessionUserEmail,
+    persistWorkspacePreference: !isAccountPage,
     onWorkspaceNavigation: (id, options = {}) =>
       navigate(appPath({ workspaceId: id, invitationId: options.invitationId }), options),
     beforeWorkspaceSelection: () => evaluation.confirmDiscard(),
@@ -357,94 +359,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     documentController.actions.clearWorkspaceScopedDocuments(options);
   }
 
-  // The command palette (⌘K / Ctrl+K and the sidebar Search button). Its catalogue of Templates
-  // and fields loads when it opens, and again on each open. A closing palette stays mounted while
-  // it animates out; each opening gets a new `key`, so ⌘K during that animation reopens it fresh.
-  const [palette, setPalette] = useState({ status: "closed", key: 0, workspaceId: "" });
-  // A closing palette keeps the context it was open with, so the fade-out never shows (or acts
-  // on) the workspace it is leaving behind.
-  const paletteContextRef = useRef(null);
-  const [paletteCatalog, setPaletteCatalog] = useState({ status: "idle", catalog: null, workspaceId: "" });
-  const catalogRequest = useRef(null);
-  const catalogWorkspaceRef = useRef(workspaceId);
-  catalogWorkspaceRef.current = workspaceId;
-  const workspaceRequest = documentRequests.request;
-
-  const loadCatalog = useCallback(() => {
-    if (catalogRequest.current?.workspaceId === workspaceId) return catalogRequest.current.promise;
-    const requestedFor = workspaceId;
-
-    setPaletteCatalog((current) =>
-      current.workspaceId === requestedFor && current.catalog
-        ? current
-        : { status: "loading", catalog: null, workspaceId: requestedFor },
-    );
-
-    const promise = workspaceRequest("/search/catalog", { method: "GET" })
-      .then((value) => {
-        const catalog = parseSearchCatalog(value);
-
-        if (catalogWorkspaceRef.current === requestedFor)
-          setPaletteCatalog({ status: "ready", catalog, workspaceId: requestedFor });
-
-        return catalog;
-      })
-      .catch(() => {
-        if (catalogWorkspaceRef.current === requestedFor)
-          setPaletteCatalog((current) =>
-            current.workspaceId === requestedFor && current.catalog
-              ? current
-              : { status: "error", catalog: null, workspaceId: requestedFor },
-          );
-
-        return null;
-      })
-      .finally(() => {
-        if (catalogRequest.current?.promise === promise) catalogRequest.current = null;
-      });
-
-    catalogRequest.current = { workspaceId: requestedFor, promise };
-
-    return promise;
-  }, [workspaceRequest, workspaceId]);
-
-  const canUsePalette = hasSession && hasWorkspaceApiAccess;
-  // The palette's results, targets and flows belong to one workspace: changing workspace closes it.
-  const isPaletteOpen = palette.status === "open" && palette.workspaceId === workspaceId && canUsePalette;
-
-  const togglePalette = useCallback(() => {
-    if (isPaletteOpen) {
-      setPalette((current) => ({ ...current, status: "closing" }));
-
-      return;
-    }
-
-    void loadCatalog();
-    setPalette((current) => ({ status: "open", key: current.key + 1, workspaceId }));
-  }, [isPaletteOpen, loadCatalog, workspaceId]);
-
-  const requestPaletteClose = useCallback(
-    () => setPalette((current) => (current.status === "open" ? { ...current, status: "closing" } : current)),
-    [],
-  );
-
-  // Only the palette that finished closing unmounts; one reopened since stays.
-  const closePalette = useCallback(
-    (key) => setPalette((current) => (current.key === key ? { ...current, status: "closed" } : current)),
-    [],
-  );
-
-  usePaletteShortcut({ enabled: canUsePalette, onToggle: togglePalette });
-
-  // Changing workspace, or losing access to it (a switch passes through that), closes it too.
-  useEffect(() => {
-    setPalette((current) =>
-      current.status === "open" && (!canUsePalette || current.workspaceId !== workspaceId)
-        ? { ...current, status: "closing" }
-        : current,
-    );
-  }, [canUsePalette, workspaceId]);
-
   const acceptedWorkspaces = useMemo(
     () =>
       workspaceContext.availableWorkspaces.flatMap((workspace) =>
@@ -452,6 +366,35 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
       ),
     [workspaceContext.availableWorkspaces],
   );
+
+  const { sidebarSearch, paletteModal } = usePaletteHost({
+    workspaceId,
+    canUsePalette: hasSession && hasWorkspaceApiAccess,
+    request: documentRequests.request,
+    context:
+      !isSessionPending && hasSession
+        ? {
+            workspaceName: workspaceToolbar.workspaceName,
+            role: workspaceContext.selectedWorkspaceRole,
+            workspaces: acceptedWorkspaces,
+            notify: showActionToast,
+            navigate,
+            confirmNavigation,
+            appPath,
+            templateController,
+            recentDocuments: documentController.contextList.documents,
+            documentStatusCounts: documentController.statusCounts,
+            documentCount: documentToolbar.documentCount,
+            applyDocumentSearchFilter: documentController.actions.applySearchFilter,
+            refreshDocumentList: documentController.contextList.onRetryDocumentList,
+            maxSourceFileBytes,
+            uploadDocumentEntries: documentController.actions.uploadEntries,
+            refreshWorkspaceInvitations: workspaceController.actions.refreshWorkspaceInvitations,
+            evaluation,
+            modelReady: workspaceModel.ready,
+          }
+        : null,
+  });
 
   function pagePath(page) {
     const target = { page, workspaceId: hasApiAccess ? workspaceId : route.workspaceId };
@@ -590,6 +533,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     navigateDocument,
   ]);
 
+  // A one-time key and invitation link are shown only on the Workspace page that produced them.
   const { dismissApiKey, dismissCreatedInvitation } = workspaceController.actions;
   useEffect(() => {
     if (activePage === "workspace") return;
@@ -705,7 +649,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     );
   }
 
-  const isAccountPage = ACCOUNT_PAGES.has(activePage);
   const workspaceUnavailable = !isAccountPage && !route.root && workspaceContext.unavailableRoute;
 
   const workspaceResolutionFailed = !isAccountPage && !route.root && workspaceContext.hasWorkspaceResolutionError;
@@ -887,31 +830,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         workspace: visiblePage === "workspace" || ACCOUNT_PAGES.has(visiblePage) ? "" : workspaceName,
       };
 
-  // A closing palette keeps the context it was open with (see paletteContextRef).
-  if (isPaletteOpen || !paletteContextRef.current)
-    paletteContextRef.current = {
-      workspaceId,
-      workspaceName,
-      role: workspaceContext.selectedWorkspaceRole,
-      workspaces: acceptedWorkspaces,
-      request: workspaceRequest,
-      notify: showActionToast,
-      navigate,
-      confirmNavigation,
-      appPath,
-      catalog: paletteCatalog.workspaceId === workspaceId ? paletteCatalog.catalog : null,
-      catalogStatus: paletteCatalog.workspaceId === workspaceId ? paletteCatalog.status : "loading",
-      refreshCatalog: loadCatalog,
-      today: utcToday(),
-      templateController,
-      documentController,
-      workspaceController,
-      evaluation,
-      modelReady: workspaceModel.ready,
-    };
-
-  const paletteContext = paletteContextRef.current;
-
   return (
     <>
       <DocumentTitle {...documentTitle} />
@@ -961,8 +879,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         onNavigate={handleSidebarNavigation}
         navigationHref={pagePath}
         onUploadDocument={documentToolbar.onUploadDocument}
-        onOpenSearch={togglePalette}
-        isSearchDisabled={!canUsePalette}
+        {...sidebarSearch}
         profileSlot={
           isImpersonating ? (
             <ProfileMenu ref={profileMenu.panelRef} {...profileMenuProps} />
@@ -1029,15 +946,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
             {activePage === "templates" ? <TemplateGenerationModal {...templateController.generationModal} /> : null}
             {activePage === "templates" ? <TemplateJsonModal {...templateController.jsonModal} /> : null}
             <DocumentUploadModal {...documentController.uploadModal} />
-            {palette.status !== "closed" ? (
-              <CommandPalette
-                key={palette.key}
-                context={paletteContext}
-                closing={!isPaletteOpen}
-                onRequestClose={requestPaletteClose}
-                onClose={() => closePalette(palette.key)}
-              />
-            ) : null}
+            {paletteModal ? <CommandPalette key={paletteModal.key} {...paletteModal.props} /> : null}
           </>
         }
       >

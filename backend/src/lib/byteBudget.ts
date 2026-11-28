@@ -11,6 +11,7 @@ export function createByteBudget(maxBytes: number) {
   };
 
   return {
+    maxBytes,
     snapshot: () => ({ maxBytes, reservedBytes: used, waiting: waiting.length }),
     async run<T>(
       bytes: number,

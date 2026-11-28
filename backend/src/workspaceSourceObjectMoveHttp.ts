@@ -1,4 +1,4 @@
-import { HttpError } from "./lib/http";
+import { errorResponse, HttpError } from "./lib/http";
 import type { S3SourceStorageLocation } from "./localConfiguration";
 import { INSTALLATION_DESTINATION_ID, type LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import {
@@ -238,10 +238,7 @@ export function createWorkspaceSourceObjectMoveHttp({
         return Response.json(describe(workspaceId), { headers: noStore });
       }
 
-      return Response.json(
-        { error: { code: "method_not_allowed", message: "Method not allowed" } },
-        { status: 405, headers: { ...noStore, allow: "GET, POST, DELETE" } },
-      );
+      return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: "GET, POST, DELETE" });
     },
   };
 }

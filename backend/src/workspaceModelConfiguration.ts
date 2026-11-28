@@ -47,6 +47,8 @@ export type StoredWorkspaceModelConfiguration = Omit<WorkspaceModelDraft, "crede
   updated_at: string;
 };
 
+export type WorkspaceModelSnapshot = WorkspaceGatewayModel & Pick<StoredWorkspaceModelConfiguration, "revision">;
+
 export function validateWorkspaceModelDraft(value: JsonValue | undefined): WorkspaceModelDraft {
   const invalid = () =>
     new HttpError(
@@ -151,7 +153,7 @@ export function workspaceModelForRole(
   };
 }
 
-export function configurationUnavailable(): HttpError {
+function configurationUnavailable(): HttpError {
   return new HttpError(
     503,
     "workspace_model_configuration_unavailable",

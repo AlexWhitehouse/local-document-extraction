@@ -1,8 +1,9 @@
-import { defaultGoProcessorBinary, startGoProcessor } from "./goProcessor";
+import { errorResponse } from "./lib/http";
+import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { getModelPreparationSnapshot } from "./consumer/modelGateway";
-import { getPdfPageOperationsSnapshot } from "./lib/pdfPageOperations";
+import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./consumer/modelPreparationBudget";
+import { closePdfPageOperations, getPdfPageOperationsSnapshot } from "./lib/pdfPageOperations";
 import { closePdfInspection, getPdfInspectionSnapshot } from "./lib/sourceFilePageCount";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectMover } from "./localSourceObjectMover";
@@ -26,7 +27,7 @@ import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
-import { createLocalRuntimeShutdown } from "./localRuntimeShutdown";
+import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalSourceFileRetention } from "./localSourceFileRetention";
 import { createLocalSubmissionAdmission } from "./localSubmissionAdmission";
@@ -52,13 +53,15 @@ const {
   extractionAdaptiveConcurrency,
   extractionMaximumConcurrency,
   localCpuLimitRatio,
-  localMemoryLimitRatio,
+  memoryLimits,
   memoryPressureLargeSubmissionBytes,
   localDiskReserveBytes,
   sourceRetentionSweepIntervalMs,
   failedSourceRetentionMs,
   shutdownTimeoutMs,
 } = configuration;
+
+initializeModelPreparationBudget(memoryLimits.preparationMaxBytes);
 
 const LONG_RUNNING_SUBMISSION_PATHS = ["/v1/templates/generate", "/v1/templates/assist", "/v1/evaluations/run"];
 
@@ -72,10 +75,7 @@ let runtimeReady = false;
 const server = Bun.serve<{ workspaceId: string }>({
   fetch: async (request, bunServer) => {
     if (!runtimeReady) {
-      return Response.json(
-        { error: { code: "runtime_starting", message: "Local Bun Runtime is starting" } },
-        { status: 503, headers: { "retry-after": "1" } },
-      );
+      return errorResponse(503, "runtime_starting", "Local Bun Runtime is starting", { "retry-after": "1" });
     }
 
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
@@ -165,13 +165,16 @@ const workspaceConcurrencyLimits = createLocalWorkspaceConcurrencyLimits({
   },
 });
 
+const backgroundWork = createLocalRuntimeBackgroundWork();
+
 const localExtractionQueue = createLocalExtractionQueue({
   maxBuffered: extractionMaxBuffered,
-  maxWaiting: Number(process.env.GO_MODEL_CONCURRENCY ?? extractionMaxConcurrency),
+  maxWaiting: configuration.extractionMaxWaiting,
   maxConcurrent: extractionMaxConcurrency,
   getWorkspaceMaxConcurrent: workspaceConcurrencyLimits.get,
   onWorkspaceIdle: (workspaceId) => refillExtraction(workspaceId),
   onCapacityAvailable: () => refillExtraction(),
+  trackTransientWork: backgroundWork.track,
 });
 
 // Workspaces that may hold queued, retrying or processing work, for periodic reconciliation.
@@ -211,10 +214,11 @@ const localResourceController = createLocalResourceController({
   getQueueSnapshot: localExtractionQueue.snapshot,
   initialPermits: extractionMaxConcurrency,
   maximumPermits: extractionMaximumConcurrency,
-  memoryLimitRatio: localMemoryLimitRatio,
+  memoryLimitRatio: memoryLimits.memoryLimitRatio,
   memoryPressureLargeSubmissionBytes,
   setPermits: localExtractionQueue.setMaxConcurrent,
   stateDirectory,
+  totalMemoryBytes: memoryLimits.totalMemoryBytes,
 });
 
 const removeMemoryPressureListener = registerLocalMemoryPressureListener({
@@ -313,7 +317,7 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
 
 await localWorkspaceDeletion.reconcileInterruptedDeletions();
 
-const goProcessor = await startGoProcessor(process.env.GO_PROCESSOR_BINARY || defaultGoProcessorBinary, {
+const goProcessor = await startGoProcessor(configuration.goProcessor, {
   productAnalytics: localProductAnalytics,
   stateDirectory,
   sourceFiles: localSourceFiles,
@@ -325,6 +329,7 @@ const goProcessor = await startGoProcessor(process.env.GO_PROCESSOR_BINARY || de
   observes: localLiveUpdateHub.observes,
   completed: () => localResourceController.recordCompletedJob(),
   outcome: localResourceController.recordGatewayOutcome,
+  trackCallback: backgroundWork.track,
 });
 
 const localExtractionRunner = createLocalExtractionRunner({
@@ -339,19 +344,10 @@ const localExtractionRunner = createLocalExtractionRunner({
 
 localExtractionQueue.subscribe((job, capacity) => localExtractionRunner.run(job, capacity));
 
-const backgroundWork = new Set<Promise<void>>();
-
-function trackBackgroundWork(work: Promise<void>): Promise<void> {
-  const tracked = work.finally(() => backgroundWork.delete(tracked));
-  backgroundWork.add(tracked);
-
-  return tracked;
-}
-
 function refillExtraction(workspaceId?: string): Promise<void> {
   if (!localExtractionQueue.snapshot().accepting) return Promise.resolve();
 
-  return trackBackgroundWork(localExtractionRunner.recover(workspaceId));
+  return backgroundWork.track(localExtractionRunner.recover(workspaceId));
 }
 
 await retireGlobalModelConfiguration(stateDirectory);
@@ -364,7 +360,7 @@ await localExtractionRunner.recover();
 localResourceController.start();
 
 const runRecurringWork = (description: string, work: () => Promise<void>) => {
-  void trackBackgroundWork(work().catch((error) => {
+  void backgroundWork.track(work().catch((error) => {
     console.error(`${description} failed`, error);
   }));
 };
@@ -484,14 +480,17 @@ runtimeReady = true;
 console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin })}`);
 
 const runtimeShutdown = createLocalRuntimeShutdown({
+  backgroundWork,
   closeAdmission: async () => {
     localEvaluations.close();
     const admissionClosed = localSubmissionAdmission.close();
     const requestsClosed = localRuntimeRequestDrain.close();
     await Promise.all([admissionClosed, requestsClosed]);
-    await closePdfInspection();
   },
   closeAuth: localAuth.close,
+  closePdfPools: async () => {
+    await Promise.all([closePdfPageOperations(), closePdfInspection()]);
+  },
   closeProductStores: localProductStoreRegistry.closeAll,
   closeQueue: async () => {
     await localExtractionQueue.close();
@@ -499,7 +498,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
   },
   flushAnalytics: () => localProductAnalytics?.flush() ?? Promise.resolve(),
   forceAfterMs: shutdownTimeoutMs,
-  stopRecurringWork: async () => {
+  stopRecurringWork: () => {
     clearInterval(extractionReconcileTimer);
     clearInterval(sourceRetentionTimer);
 
@@ -507,7 +506,6 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     clearInterval(sourceObjectMoveTimer);
     removeMemoryPressureListener();
     localResourceController.stop();
-    await Promise.all(backgroundWork);
   },
   stopServer: (force) => {
     if (force) localLiveUpdateHub.closeAll();

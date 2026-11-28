@@ -14,12 +14,11 @@ import { parseJson, type JsonValue, type JsonObject } from "../../../shared/json
 import type { EvaluationEvidence } from "../../../shared/evaluationEvidence";
 import {
   ASSISTANT_OUTPUT_CONTRACT,
-  SUGGESTION_OUTPUT_CONTRACT,
-  diagnoseTemplateDraft,
   validateAssistantOutput,
-  validateSuggestionOutput,
   type EvidenceContext,
 } from "../../../shared/templateAssistant";
+import { diagnoseTemplateDraft } from "../../../shared/templateDiagnostics";
+import { SUGGESTION_OUTPUT_CONTRACT, validateSuggestionOutput } from "../../../shared/templateRequestSuggestions";
 import {
   COLUMN_DATA_TYPES,
   MAX_TEMPLATE_FIELDS,

@@ -15,7 +15,7 @@ import {
   CLASSIFICATION_RULES, SPLIT_RULES, classificationSchema, splitSchema, candidateMetadata, feedback,
   validateDocumentClassification, validateSplitPlan, DocumentAssessmentValidationError,
   record, keys, explanation, evidence,
-} from "./consumer/documentAssessment";
+} from "./consumer/documentAssessmentContract";
 import { readModelCallUsage, type ModelCallObserver, type ModelCallUsage } from "./consumer/modelUsage";
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } from "./lib/pdfPageOperations";
@@ -53,6 +53,18 @@ export type GoProcessingOptions = {
   completed?(workspaceId: string): void;
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
+
+function decodeReceiptUsage(receipt: JsonObject): ModelCallUsage {
+  const headers = new Headers();
+
+  if (isJsonObject(receipt.headers)) {
+    for (const [name, value] of Object.entries(receipt.headers)) {
+      if (isString(value)) headers.set(name, value);
+    }
+  }
+
+  return readModelCallUsage(receipt.body, headers);
+}
 
 /** The adapter owns authoritative product mutations. Go owns execution and byte transport.
  * The lease and deletion signal span the entire run, just as in the Bun processor.
@@ -518,9 +530,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           try { options.completed?.(workspaceId); }
           catch { /* Diagnostics cannot change processing outcomes. */ }
 
-          try {
-            options.productAnalytics?.record({ type: "extraction_completed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "completed", attempt, sourceMimeType: claimed.source_mime_type, sourceByteSize, modelName: model.modelName, fieldCount: claimed.fields.length });
-          } catch { /* Analytics never changes a durable outcome. */ }
+          options.productAnalytics?.record({ type: "extraction_completed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "completed", attempt, sourceMimeType: claimed.source_mime_type, sourceByteSize, modelName: model.modelName, fieldCount: claimed.fields.length });
 
           await cleanup();
         }
@@ -542,15 +552,14 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
       case "call/finish": {
         if (!isString(payload.id)) throw new Error("Invalid accounting receipt");
-        const receipt = receipts.get(payload.id);
+        const id = payload.id;
+        const receiptObserver = receipts.get(id);
 
-        if (!receipt) throw new Error("Unknown accounting receipt");
-        const headers = new Headers();
+        if (!receiptObserver) throw new Error("Unknown accounting receipt");
+        const usage = decodeReceiptUsage(payload);
 
-        if (isJsonObject(payload.headers)) for (const [key, value] of Object.entries(payload.headers)) if (isString(value)) headers.set(key, value);
-        const receiptId = payload.id;
-        await write(() => receipt.finished(receiptId, readModelCallUsage(payload.body, headers)));
-        receipts.delete(payload.id);
+        await write(() => receiptObserver.finished(id, usage));
+        receipts.delete(id);
 
         return {};
       }
@@ -584,9 +593,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             const failed = store.failExtractionJob({ jobId: ownerId, attempt, failedAt: updatedAt, errorCode, errorMessage: message, ...model });
 
             if (failed) {
-              try {
-                options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: claimed.source_mime_type, errorCode, fieldCount: claimed.fields.length });
-              } catch { /* Analytics never changes a durable outcome. */ }
+              options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: claimed.source_mime_type, errorCode, fieldCount: claimed.fields.length });
             }
           }
         }
@@ -604,15 +611,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!operation.endsWith("-with-usage")) return execute(operation, body);
 
     if (!isJsonObject(body) || !isJsonObject(body.receipt) || !isString(body.receipt.id)) throw new Error("Invalid completion receipt");
-    const receipt = body.receipt;
     const id = body.receipt.id;
     const receiptObserver = receipts.get(id);
 
     if (!receiptObserver || pendingUsage) throw new Error("Unknown or overlapping completion receipt");
-    const headers = new Headers();
-
-    if (isJsonObject(receipt.headers)) for (const [key, value] of Object.entries(receipt.headers)) if (isString(value)) headers.set(key, value);
-    pendingUsage = { id, observer: receiptObserver, usage: readModelCallUsage(receipt.body, headers) };
+    pendingUsage = { id, observer: receiptObserver, usage: decodeReceiptUsage(body.receipt) };
 
     try { return await execute(operation.replace("-with-usage", ""), body.result ?? null); }
     finally {

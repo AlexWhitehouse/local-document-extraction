@@ -1,4 +1,5 @@
 import type { SQLQueryBindings, Database } from "bun:sqlite";
+import { JOB_STATUSES, PACKET_STATUSES } from "../../shared/documentStatuses";
 
 export type DocumentListQuery = {
   cursor?: { createdAt: string; jobId: string } | null;
@@ -9,20 +10,8 @@ export type DocumentListQuery = {
   limit: number;
 };
 
-const JOB_STATUSES = ["queued", "processing", "completed", "failed", "awaiting_template"];
-
-const PACKET_STATUSES = [
-  "queued",
-  "processing",
-  "awaiting_review",
-  "materializing",
-  "processing_children",
-  "completed",
-  "failed",
-];
-
 /** A trigram prefilter for a literal search. The literal LIKE remains authoritative. */
-export type SearchCandidates =
+type SearchCandidates =
   | { kind: "none" }
   | { kind: "rows"; rowids: number[] }
   // The index cannot narrow this search; read in date order with the literal match only.
@@ -36,7 +25,7 @@ const MAX_SEARCH_CANDIDATES = 1000;
  * for trigrams, or containing NUL, use only the literal path, as do broad terms, which should
  * read a page in date order rather than materialize and sort a huge list of row IDs.
  */
-export function searchCandidates(
+function searchCandidates(
   database: Database,
   index: "job_search" | "packet_search",
   search: string,
@@ -60,55 +49,67 @@ export function searchCandidates(
 
 type Condition = { sql: string; parameters: Array<string | number> };
 
+type DocumentMetadataFilter = Pick<DocumentListQuery, "search" | "dateFrom" | "dateTo" | "model">;
+
+/**
+ * The search, date and model filter on job (`j`) or packet (`p`) metadata. Flat job listing and
+ * grouped Document entries both use it; status, cursor and limit stay with each query.
+ */
+export function documentMetadataCondition(
+  database: Database,
+  alias: "j" | "p",
+  input: DocumentMetadataFilter,
+): Condition {
+  const search = (input.search || "").trim().toLowerCase();
+  const clauses: string[] = [];
+  const parameters: Array<string | number> = [];
+
+  if (search) {
+    const candidates = searchCandidates(database, alias === "j" ? "job_search" : "packet_search", search);
+
+    if (candidates.kind === "none") clauses.push("0");
+    else if (candidates.kind === "rows") {
+      clauses.push(`${alias}.rowid IN (SELECT value FROM json_each(?))`);
+      parameters.push(JSON.stringify(candidates.rowids));
+    }
+
+    const pattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
+    const fields = alias === "j" ? ["id", "source_name", "template_id", "status"] : ["id", "source_name", "status"];
+    clauses.push(
+      `(${fields.map((field) => `LOWER(COALESCE(${alias}.${field}, '')) LIKE ? ESCAPE '\\'`).join(" OR ")})`,
+    );
+    parameters.push(...fields.map(() => pattern));
+  }
+
+  if (input.dateFrom) {
+    clauses.push(`${alias}.created_at >= ?`);
+    parameters.push(`${input.dateFrom}T00:00:00.000Z`);
+  }
+
+  if (input.dateTo) {
+    clauses.push(`${alias}.created_at <= ?`);
+    parameters.push(`${input.dateTo}T23:59:59.999Z`);
+  }
+
+  if (input.model) {
+    // Packets have no model of their own; they match a model only through their children.
+    clauses.push(alias === "j" ? "j.model_name = ?" : "0");
+
+    if (alias === "j") parameters.push(input.model);
+  }
+
+  return { sql: clauses.join(" AND ") || "1", parameters };
+}
+
 /** Page upload entries before hydrating them; packet children never consume a slot. */
 export function listDocumentEntries(database: Database, input: DocumentListQuery) {
-  const search = (input.search || "").trim().toLowerCase();
-  const pattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
-
-  const conditions = (alias: "j" | "p", candidates: SearchCandidates | null): Condition => {
-    const clauses: string[] = [];
-    const parameters: Array<string | number> = [];
-
-    if (search && candidates) {
-      if (candidates.kind === "none") clauses.push("0");
-      else if (candidates.kind === "rows") {
-        clauses.push(`${alias}.rowid IN (SELECT value FROM json_each(?))`);
-        parameters.push(JSON.stringify(candidates.rowids));
-      }
-
-      const fields = alias === "j" ? ["id", "source_name", "template_id", "status"] : ["id", "source_name", "status"];
-      clauses.push(
-        `(${fields.map((field) => `LOWER(COALESCE(${alias}.${field}, '')) LIKE ? ESCAPE '\\'`).join(" OR ")})`,
-      );
-      parameters.push(...fields.map(() => pattern));
-    }
-
-    if (input.dateFrom) {
-      clauses.push(`${alias}.created_at >= ?`);
-      parameters.push(`${input.dateFrom}T00:00:00.000Z`);
-    }
-
-    if (input.dateTo) {
-      clauses.push(`${alias}.created_at <= ?`);
-      parameters.push(`${input.dateTo}T23:59:59.999Z`);
-    }
-
-    if (input.model) {
-      clauses.push(alias === "j" ? "j.model_name = ?" : "0");
-
-      if (alias === "j") parameters.push(input.model);
-    }
-
-    return { sql: clauses.join(" AND ") || "1", parameters };
-  };
-
-  const jobs = conditions("j", search ? searchCandidates(database, "job_search", search) : null),
-    packets = conditions("p", search ? searchCandidates(database, "packet_search", search) : null);
+  const jobs = documentMetadataCondition(database, "j", input),
+    packets = documentMetadataCondition(database, "p", input);
 
   const jobBoundary = boundary("j", "document:", input.cursor),
     packetBoundary = boundary("p", "packet:", input.cursor);
 
-  const filtered = Boolean(search || input.dateFrom || input.dateTo || input.model);
+  const filtered = Boolean((input.search || "").trim() || input.dateFrom || input.dateTo || input.model);
 
   // A packet matches by its own metadata or through any child Document. Collect matching
   // packet IDs first so indexed candidate lookups drive the query, not a scan of every packet.

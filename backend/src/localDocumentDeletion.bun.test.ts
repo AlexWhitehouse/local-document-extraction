@@ -1,4 +1,4 @@
-import { readUserResponse } from "./testing/responseFixture";
+import { readObjectResponse, readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -124,6 +124,17 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     });
 
     const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id }).api_key;
+    const collectionUrl = "http://127.0.0.1:8787/v1/jobs";
+
+    const anonymousCollectionDeletion = await application(new Request(collectionUrl, { method: "DELETE" }));
+    expect(anonymousCollectionDeletion.status).toBe(401);
+
+    const collectionDeletion = await application(
+      new Request(collectionUrl, { method: "DELETE", headers: { authorization: `Bearer ${apiKey}` } }),
+    );
+
+    expect(collectionDeletion.status).toBe(404);
+    expect(await readObjectResponse(collectionDeletion)).toEqual({ error: { code: "not_found", message: "Job not found" } });
 
     const apiKeyResponse = await application(
       new Request("http://127.0.0.1:8787/v1/jobs/job_api_key", {

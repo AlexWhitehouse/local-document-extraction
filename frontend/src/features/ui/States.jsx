@@ -31,7 +31,7 @@ export function EmptyState({ message, action, variant, colSpan }) {
   );
 }
 
-export function Spinner({ size = "md" }) {
+function Spinner({ size = "md" }) {
   return <span className={`ui-spinner ui-spinner-${size}`} aria-hidden="true" />;
 }
 

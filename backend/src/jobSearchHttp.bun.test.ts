@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -245,7 +246,7 @@ function seedCostWorkspace(store: LocalWorkspaceProductStore): string[] {
     sourceFilePageCount: 4,
     submittedAt: "2026-04-07T08:00:00.000Z",
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: "2026-04-07T08:00:00.000Z", configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "packet", updatedAt: "2026-04-07T08:00:00.000Z", configurationSnapshot: testModelSnapshot });
   charge(store, "packet", 0.08, "split");
 
   const planned = store.acceptDocumentPacketPlan({

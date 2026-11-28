@@ -141,6 +141,9 @@ describe("macOS/Linux release installer", () => {
     passed(listing);
     const entries = new Set(listing.output.trim().split("\n"));
 
+    expect(entries.has("./backend-go/internal/pdfwire/contract.json")).toBe(true);
+    expect(entries.has("./backend-go/internal/pipeline/usage_receipt.json")).toBe(true);
+
     for (const platform of ["linux", "darwin"]) {
       for (const architecture of ["x64", "arm64"]) {
         const directory = `./backend-go/bin/${platform}-${architecture}`;
@@ -148,6 +151,8 @@ describe("macOS/Linux release installer", () => {
         for (const binary of ["document-extraction", "document-extraction-pdf", platform === "linux" ? "libpdfium.so" : "libpdfium.dylib"]) {
           expect(entries.has(`${directory}/${binary}`)).toBe(true);
         }
+
+        expect(entries.has(`${directory}/pdfium-licenses/pdfium-binaries.txt`)).toBe(true);
       }
     }
   });

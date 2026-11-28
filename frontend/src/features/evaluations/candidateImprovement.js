@@ -91,9 +91,6 @@ export function failingFieldNames(state, document, candidate) {
   return documentFailures(document, candidate.result, scored).map((failure) => failure.field_name);
 }
 
-const loadDetail = async (evaluation, recordId) =>
-  evaluation.detail(recordId) || (await evaluation.readDetail(recordId));
-
 function originalFor(evaluation, document) {
   return {
     name: document.name,
@@ -135,7 +132,7 @@ export async function collectEvaluationEvidence(evaluation, candidate, label, pr
     const record = shownRecord(state.pairs[document.key]?.[candidate.id]);
 
     if (!record) continue;
-    const detail = await loadDetail(evaluation, record.recordId);
+    const detail = await evaluation.readDetail(record.recordId);
     const result = { ...record, raw: detail?.raw || [] };
     const scored = scoreResult(state, document, candidate.id, result);
     const accuracy = candidateAccuracy(scored.score);
@@ -226,8 +223,8 @@ export async function compareCandidates(evaluation, originalId, copyId, document
     if (!original || !copy) continue;
 
     const [originalDetail, copyDetail] = await Promise.all([
-      loadDetail(evaluation, original.recordId),
-      loadDetail(evaluation, copy.recordId),
+      evaluation.readDetail(original.recordId),
+      evaluation.readDetail(copy.recordId),
     ]);
 
     const beforeAccuracy = tally("before", document, originalId, { ...original, raw: originalDetail?.raw || [] });

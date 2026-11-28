@@ -23,7 +23,7 @@ function automaticTags(templates) {
 export function UploadFlow({ interpretation, context, onFinish, onBack, registerBack }) {
   const templates = context.catalog?.templates ?? [];
   const tags = automaticTags(context.templateController?.templates ?? []);
-  const maxSourceFileBytes = context.documentController?.uploadModal?.maxSourceFileBytes;
+  const { maxSourceFileBytes } = context;
   const requested = interpretation?.args?.template_id;
   // Until you choose, the default follows the catalogue, which may still be loading when the flow opens.
   const [chosenTemplateId, setTemplateId] = useState(null);
@@ -56,7 +56,7 @@ export function UploadFlow({ interpretation, context, onFinish, onBack, register
     const automatic = templateId === AUTOMATIC;
 
     // Files already queued by an earlier partial attempt are not sent again.
-    const outcome = await context.documentController.actions.uploadEntries({
+    const outcome = await context.uploadDocumentEntries({
       entries: waiting,
       templateId: automatic ? "" : templateId,
       templateTags: automatic ? tags : undefined,

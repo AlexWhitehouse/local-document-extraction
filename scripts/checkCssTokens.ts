@@ -3,7 +3,8 @@ import { relative, resolve } from "node:path";
 import { Glob } from "bun";
 
 // Design-token lint for frontend CSS. Colours, and z-index numbers, must come from
-// custom properties declared in :root. Exempt outside :root:
+// custom properties declared in :root, and cascade order wins over `!important` or
+// doubled classes (docs/agents/ui-guidelines.md). Exempt outside :root:
 //   - blocks whose selector is @media (forced-colors: ...)
 //   - any line carrying an explicit `/* token-exempt: <reason> */` comment
 export interface TokenViolation {
@@ -18,6 +19,8 @@ const PATTERNS: { pattern: RegExp; message: string }[] = [
   { pattern: /#[0-9a-fA-F]{3,8}\b/, message: "hex colour" },
   { pattern: /\b(?:rgba?|hsla?)\(/, message: "rgb/hsl colour function" },
   { pattern: /\bz-index\s*:\s*-?\d+/, message: "numeric z-index" },
+  { pattern: /!\s*important\b/i, message: "!important" },
+  { pattern: /(\.[A-Za-z][\w-]*)\1(?![\w-])/, message: "doubled class selector" },
 ];
 
 // Replace comment bodies with spaces so commented-out text is not scanned. Newlines are kept for line numbers.

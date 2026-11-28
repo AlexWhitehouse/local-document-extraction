@@ -5,7 +5,7 @@ import { withAuthorizedProductStore, type ProductServices } from "./localProduct
 import { handleRetainedSourceFileRead } from "./localSourceFileHttp";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { validateSplitPlan, DocumentAssessmentValidationError } from "./consumer/documentAssessment";
+import { validateSplitPlan, DocumentAssessmentValidationError } from "./consumer/documentAssessmentContract";
 import { renderPdfPagePreview, verifyPdfBlankPages, PdfPageSelectionError } from "./lib/pdfPageOperations";
 import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import {

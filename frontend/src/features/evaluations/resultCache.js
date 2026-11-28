@@ -8,7 +8,7 @@ const MiB = 1024 * 1024;
 const encoder = new TextEncoder(),
   decoder = new TextDecoder();
 
-export class ResultCacheError extends Error {
+class ResultCacheError extends Error {
   constructor(message, code, cause) {
     super(message);
     this.name = "ResultCacheError";

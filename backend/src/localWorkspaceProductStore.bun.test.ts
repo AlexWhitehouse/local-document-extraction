@@ -1,4 +1,5 @@
 import { TEMPLATE_DATA_TYPES } from "../../shared/templateVocabulary";
+import { JOB_STATUSES } from "../../shared/documentStatuses";
 import { parseJson } from "../../shared/json";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readTextFieldsResponse, readObjectResponse, readTemplateCreation } from "./testing/responseFixture";
@@ -51,6 +52,28 @@ test("Workspace storage round-trips every supported Template field type after re
     store.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
+});
+
+test("the current Workspace schema and status counters agree with the job status vocabulary", async () => {
+  await withProductStore(async (store, stateDirectory) => {
+    using database = new Database(join(stateDirectory, "data", "workspaces", "workspace_research.sqlite"), {
+      readonly: true,
+    });
+
+    const schema = database
+      .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'jobs'")
+      .get()?.sql;
+
+    const constraint = schema?.match(/CHECK\s*\(\s*status\s+IN\s*\(([^)]+)\)/i)?.[1];
+    const statuses = Array.from((constraint ?? "").matchAll(/'([^']+)'/g), ([, status]) => status);
+    const counterRows = database.query<{ status: string }, []>("SELECT status FROM job_status_totals ORDER BY status").all();
+
+    expect(statuses.sort()).toEqual([...JOB_STATUSES].sort());
+    expect(counterRows.map(({ status }) => status)).toEqual([...JOB_STATUSES].sort());
+    expect(JSON.stringify(store.getExtractionJobCounts())).toBe(
+      '{"total":0,"status_counts":{"queued":0,"processing":0,"completed":0,"failed":0,"awaiting_template":0}}',
+    );
+  });
 });
 
 test("starter Templates use unique generated IDs and remain idempotent after edits, restart, and deletion", async () => {
@@ -844,7 +867,7 @@ test("known oversized bodies use the same authenticated preflight for sessions a
 
     expect(scheduledJobs).toBe(0);
     const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
-    expect(store.countExtractionJobs()).toBe(0);
+    expect(store.getExtractionJobCounts().total).toBe(0);
     expect(store.listTemplates()).toEqual([]);
     store.close();
   } finally {

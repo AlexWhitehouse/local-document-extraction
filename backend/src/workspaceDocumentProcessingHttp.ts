@@ -1,11 +1,9 @@
-import { HttpError, toHttpError } from "./lib/http";
+import { errorResponse, HttpError } from "./lib/http";
 import type { LocalAuth } from "./localAuth";
 import { authorizeWorkspaceUser, type DelegatedProductAccess } from "./localActor";
+import { workspaceSettingsErrorResponse } from "./localProductHttpAccess";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
-import {
-  LocalWorkspaceProductDataAccessError,
-  type LocalWorkspaceProductDataAccess,
-} from "./localWorkspaceProductDataAccess";
+import type { LocalWorkspaceProductDataAccess } from "./localWorkspaceProductDataAccess";
 import {
   DEFAULT_DOCUMENT_PROCESSING_SETTINGS,
   validateDocumentProcessingSettings,
@@ -36,10 +34,7 @@ export async function handleWorkspaceDocumentProcessingSettings(input: {
     }
 
     if (request.method !== "GET" && request.method !== "PUT") {
-      return Response.json(
-        { error: { code: "method_not_allowed", message: "Method not allowed" } },
-        { status: 405, headers: { ...noStore, allow: "GET, PUT" } },
-      );
+      return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: "GET, PUT" });
     }
 
     const settings =
@@ -65,20 +60,6 @@ export async function handleWorkspaceDocumentProcessingSettings(input: {
       return Response.json(result, { headers: noStore });
     });
   } catch (error) {
-    const safe =
-      error instanceof LocalWorkspaceProductDataAccessError
-        ? error.code === "unexpected"
-          ? toHttpError(error.cause)
-          : new HttpError(
-              503,
-              "workspace_product_store_unavailable",
-              "Workspace product storage is temporarily unavailable.",
-            )
-        : toHttpError(error);
-
-    return Response.json(
-      { error: { code: safe.code, message: safe.message } },
-      { status: safe.status, headers: noStore },
-    );
+    return workspaceSettingsErrorResponse(error);
   }
 }

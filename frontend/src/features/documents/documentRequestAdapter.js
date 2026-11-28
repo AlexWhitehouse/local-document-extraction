@@ -1,6 +1,67 @@
 import { isJsonObject, isString } from "../../../../shared/json.ts";
 import { createByteBoundedCache } from "../../lib/byteBoundedCache";
 
+export function nonNegativeCount(value) {
+  const count = Number(value);
+
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+/** Reads one search page, leaving total and cursor fallback to the caller. */
+export async function requestDocumentSearch(request, filter, pagination, signal) {
+  const body = {
+    filter,
+    ...pagination,
+    cursor: pagination.cursor || undefined,
+    ids_only: pagination.ids_only ? true : undefined,
+  };
+
+  const options = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+
+  if (signal) options.signal = signal;
+
+  const result = await request("/jobs/search", options);
+
+  const page = {
+    total: result?.total,
+    total_capped: result?.total_capped === true,
+    next_cursor: isString(result?.next_cursor) ? result.next_cursor : null,
+    has_more: result?.has_more === true,
+  };
+
+  if (!body.ids_only) return { ...page, jobs: Array.isArray(result?.jobs) ? result.jobs : [] };
+
+  return {
+    ...page,
+    job_ids: Array.isArray(result?.job_ids) ? result.job_ids.filter(isString) : [],
+    statuses: isJsonObject(result?.statuses) ? result.statuses : {},
+  };
+}
+
+export async function requestDocumentExport(request, jobIds, format) {
+  const body = { job_ids: jobIds };
+
+  if (format !== undefined) body.format = format;
+
+  const result = await request("/jobs/export", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    responseType: "blob",
+  });
+
+  if (!result) return result;
+
+  const { blob, headers } = result;
+
+  return {
+    blob,
+    headers,
+    exportedCount: nonNegativeCount(headers?.get?.("x-exported-job-count")),
+    skippedCount: nonNegativeCount(headers?.get?.("x-skipped-job-count")),
+  };
+}
+
 export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
   // Reconciliation owns access-recovery effects, after checking the session and
   // Workspace that originated the request.
@@ -124,33 +185,12 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
      * and statuses. `total` stops counting at the search's count cap and then sets `total_capped`.
      */
     async searchDocuments({ filter, cursor = null, limit = 50, idsOnly = false }) {
-      const body = { filter, limit };
-
-      if (cursor) body.cursor = cursor;
-
-      if (idsOnly) body.ids_only = true;
-
-      const result = await documentRequest("/jobs/search", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-
-      const total = Number(result?.total);
-
-      const page = {
-        total: Number.isSafeInteger(total) && total >= 0 ? total : 0,
-        total_capped: result?.total_capped === true,
-        next_cursor: isString(result?.next_cursor) && result.next_cursor ? result.next_cursor : null,
-        has_more: result?.has_more === true,
-      };
-
-      if (!idsOnly) return { ...page, jobs: Array.isArray(result?.jobs) ? result.jobs : [] };
+      const page = await requestDocumentSearch(documentRequest, filter, { limit, cursor, ids_only: idsOnly });
 
       return {
         ...page,
-        job_ids: Array.isArray(result?.job_ids) ? result.job_ids.filter(isString) : [],
-        statuses: isJsonObject(result?.statuses) ? result.statuses : {},
+        total: nonNegativeCount(page.total),
+        next_cursor: page.next_cursor || null,
       };
     },
     /** Fetches a retained original into memory; errors carry `source_*` codes for availability messages. */
@@ -198,12 +238,7 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
         throw new Error("Select at least one job to export");
       }
 
-      const result = await documentRequest("/jobs/export", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ job_ids: jobIds }),
-        responseType: "blob",
-      });
+      const result = await requestDocumentExport(documentRequest, jobIds);
 
       if (!result?.blob) {
         throw new Error("Job export returned an invalid response");
@@ -212,8 +247,8 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
       return {
         blob: result.blob,
         filename: responseFilename(result.headers) || "job-export.xlsx",
-        exportedCount: responseCount(result.headers, "x-exported-job-count"),
-        skippedCount: responseCount(result.headers, "x-skipped-job-count"),
+        exportedCount: result.exportedCount,
+        skippedCount: result.skippedCount,
       };
     },
     async resolveTemplate(documentId, templateId) {
@@ -278,8 +313,7 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
   };
 }
 
-function responseFilename(headers) {
-  const contentDisposition = headers?.get?.("content-disposition") || "";
+export function extendedDownloadFilename(contentDisposition) {
   // RFC 6266: prefer the UTF-8 `filename*` form, which carries non-ASCII names.
   const extended = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
 
@@ -291,6 +325,15 @@ function responseFilename(headers) {
     }
   }
 
+  return null;
+}
+
+function responseFilename(headers) {
+  const contentDisposition = headers?.get?.("content-disposition") || "";
+  const extended = extendedDownloadFilename(contentDisposition);
+
+  if (extended !== null) return extended;
+
   const quoted = contentDisposition.match(/filename="([^"]+)"/i);
 
   if (quoted?.[1]) {
@@ -300,10 +343,4 @@ function responseFilename(headers) {
   const unquoted = contentDisposition.match(/filename=([^;]+)/i);
 
   return unquoted?.[1]?.trim() || "";
-}
-
-function responseCount(headers, name) {
-  const value = Number(headers?.get?.(name));
-
-  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }

@@ -1,6 +1,6 @@
 # Logical PDF sources and shared-page processing
 
-> Historical experiment record. ADR-0022 makes Go mandatory and removes the intake/result prototypes and Bun engine. Commands referring to those paths describe the measured revision, not the current runtime.
+> Historical experiment record. Revision `14abab4` archives the measurements and source hashes for the logical Source and shared-page experiments.
 
 
 This iteration preserves the separate split, child classification and child
@@ -125,12 +125,12 @@ the current processing contract; they do not establish real-model accuracy.
 
 ## Evidence and validation
 
-[Raw results and implementation hashes](benchmarks/results/source-views) contain
-15 audited capacity/profile runs: **34,430 completed Documents and 47,807 simulated
-model calls**, with exact expected stage counts, zero failed Documents, zero
+Across the 15 audited capacity and profiling runs, **34,430 Documents completed
+and 47,807 simulated model calls ran**, with exact expected stage counts, zero failed Documents, zero
 invalid model requests and zero client network errors. Under deliberate saturation,
 3,697 upload attempts receive admission backpressure and are not accepted work.
 All accepted work drains; rejected attempts are not counted as completed Documents.
+[Raw results and implementation hashes](https://github.com/AlexWhitehouse/local-document-extraction/tree/14abab4/backend-go/benchmarks/results/source-views)
 
 The full matrix, sixteen-page and large-response checks precede the final
 upload-release refinement. `matched-final`, `release-rendered`, `delayed-rendered`
@@ -147,11 +147,10 @@ cache eviction/expiry during active reads, pixel equality including all grayscal
 shades, killed-process recovery, switching to Bun, accounting on invalid output,
 and HTTP/2 upload release while the provider response remains blocked.
 
-Reproduce the matched rendered test:
+Run the rendered workload on the current processor from the repository root.
 
 ```sh
 bun run build:go
-GO_PROCESSOR_BINARY=$PWD/.scratch/go-backend/document-extraction \
 GO_MODEL_CONCURRENCY=96 \
 LOOPBACK_BENCH_MODES=rendered-pages LOOPBACK_BENCH_SCENARIOS=split-automatic \
 LOOPBACK_BENCH_RUNNER_CONCURRENCY=96 LOOPBACK_BENCH_BACKLOG=192 \

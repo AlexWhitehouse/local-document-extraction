@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { diagnoseTemplateDraft, groupIssuesByLocation } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft, groupIssuesByLocation } from "../../../../shared/templateDiagnostics.ts";
 import {
   COLUMN_DATA_TYPES,
   MAX_TEMPLATE_OBJECT_COLUMNS,

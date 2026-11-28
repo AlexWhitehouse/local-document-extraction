@@ -3,12 +3,8 @@ import { isString, type JsonValue } from "../../../shared/json";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { PDFDocument } from "pdf-lib";
 import { loadImage } from "@napi-rs/canvas";
-import {
-  classifyDocument,
-  assessDocumentSplit,
-  validateSplitPlan,
-  DOCUMENT_ASSESSMENT_LIMITS,
-} from "./documentAssessment";
+import { classifyDocument, assessDocumentSplit } from "./documentAssessment";
+import { validateSplitPlan, DOCUMENT_ASSESSMENT_LIMITS } from "./documentAssessmentContract";
 import { materializePdfPages } from "../lib/pdfPageOperations";
 
 const config = {
@@ -255,8 +251,8 @@ test("gateway failures propagate without switching model or resetting assessment
 });
 
 test("lazy PDF preparation waits for shared memory admission and cancellation does not materialize a source", async () => {
-  const { getModelPreparationSnapshot, withDocumentProcessingMemory, withPreparedModelSourceFactory } =
-    await import("./modelGateway");
+  const { withDocumentProcessingMemory, withPreparedModelSourceFactory } = await import("./modelGateway");
+  const { getModelPreparationSnapshot } = await import("./modelPreparationBudget");
 
   const before = getModelPreparationSnapshot();
   const controller = new AbortController();

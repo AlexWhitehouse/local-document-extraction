@@ -21,7 +21,7 @@ import { hydrateFieldFromTemplate, validateTemplateJsonPayload } from "../templa
 import { buildTemplateAssistantPatch, diffTemplatePayload } from "../templates/templatePatch.js";
 import { TemplateAssistant } from "../templates/TemplateAssistant.jsx";
 import { useTemplateAssistant } from "../templates/useTemplateAssistant.js";
-import { diagnoseTemplateDraft } from "../../../../shared/templateAssistant.ts";
+import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { templateLabel } from "./evaluationFormat.js";
 import { TemplateVersionDialog } from "./TemplateVersionDialog.jsx";
 import { CandidateTrial } from "./CandidateTrial.jsx";
@@ -43,7 +43,7 @@ import { Dropzone } from "../ui/Dropzone.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { CloseIcon, ExternalIcon } from "../layout/Icons.jsx";
 import { AcceptAnswersDialog } from "./AcceptAnswers.jsx";
-import { planAcceptAnswers } from "./acceptAnswers.js";
+import { useAcceptAnswers } from "./useAcceptAnswers.js";
 import { extractionModelAvailability } from "./extractionModel.js";
 import { confirmDialog } from "../ui/confirm.jsx";
 
@@ -72,8 +72,6 @@ export function EvaluationsPage({
   const [filter, setFilter] = useState("all");
   // The document whose unverified fields are flagged after a blocked save.
   const [missingFor, setMissingFor] = useState(null);
-  // The open "Accept all answers" confirmation: the candidate and one plan per document.
-  const [accepting, setAccepting] = useState(null);
   // "Test changes": an edited copy of a candidate, run on the original's documents and compared with it.
   const [trial, setTrial] = useState(null);
   // The candidate the assistant panel works on, and the request it opens with.
@@ -94,7 +92,6 @@ export function EvaluationsPage({
     setDialog(null);
     setView(null);
     setFilter("all");
-    setAccepting(null);
   }, [state.id]);
   // Setup can start and run in one step; run once the new candidates are in state.
   useEffect(() => {
@@ -169,6 +166,8 @@ export function EvaluationsPage({
         };
       })
     : [];
+
+  const acceptAnswers = useAcceptAnswers({ evaluation, document, viewCandidates, shown, labelFor, notify });
 
   const visibleKey = viewCandidates
     .flatMap((c) =>
@@ -574,57 +573,6 @@ export function EvaluationsPage({
     if (undo) notify("evaluation.discardChanges", "success", { undo });
   };
 
-  // Plans "Accept all answers" for the open document, or for every document with a result from the candidate.
-  const openAcceptAnswers = async (candidate, everyDocument) => {
-    const owner = lifetime.current;
-
-    if (!everyDocument) {
-      const plan = planAcceptAnswers({ document, candidate, candidates: viewCandidates, alignments: state.alignments });
-
-      setAccepting({ candidate, everyDocument, plans: [{ document, plan }] });
-
-      return;
-    }
-
-    const plans = [];
-
-    for (const current of state.documents) {
-      const pairs = state.pairs[current.key] || {};
-      const record = shown(pairs[candidate.id]);
-
-      if (!record || (record === pairs[candidate.id].result && pairs[candidate.id].detail === "unavailable")) continue;
-      let detail;
-
-      try {
-        detail = await evaluation.loadDetail(record.recordId);
-      } catch {
-        continue;
-      }
-
-      if (!detail) continue;
-      const candidates = state.candidates.map((c) => ({ ...c, result: shown(pairs[c.id]) }));
-
-      plans.push({
-        document: current,
-        plan: planAcceptAnswers({
-          document: current,
-          candidate: { ...candidate, result: { ...record, raw: detail.raw } },
-          candidates,
-          alignments: state.alignments,
-        }),
-      });
-    }
-
-    if (owner === lifetime.current) setAccepting({ candidate, everyDocument, plans });
-  };
-
-  const acceptAnswers = (candidate, changes) => {
-    const undo = evaluation.acceptReferences(changes);
-
-    if (undo)
-      notify("evaluation.acceptAnswers", "success", { count: changes.length, targetName: labelFor(candidate), undo });
-  };
-
   // Promotes a model candidate to the workspace extraction model. Only owners and admins see it.
   const extractionFor = (candidate) => {
     if (state.mode !== "models" || !modelConfiguration?.canManage) return null;
@@ -699,12 +647,12 @@ export function EvaluationsPage({
         label: "Accept all answers…",
         disabled: !candidate.result,
         hint: candidate.result ? undefined : "Run this candidate on this document first.",
-        onClick: () => void openAcceptAnswers(candidate, false),
+        onClick: () => void acceptAnswers.open(candidate, false),
       },
       batch && {
         label: "Accept answers for every document…",
         disabled: !Object.values(state.pairs).some((byCandidate) => shown(byCandidate[candidate.id])),
-        onClick: () => void openAcceptAnswers(candidate, true),
+        onClick: () => void acceptAnswers.open(candidate, true),
       },
       extractionAction(candidate),
       {
@@ -1133,15 +1081,7 @@ export function EvaluationsPage({
           onClose={() => setDialog(null)}
         />
       )}
-      {accepting && (
-        <AcceptAnswersDialog
-          candidateLabel={labelFor(accepting.candidate)}
-          plans={accepting.plans}
-          everyDocument={accepting.everyDocument}
-          onAccept={(changes) => acceptAnswers(accepting.candidate, changes)}
-          onClose={() => setAccepting(null)}
-        />
-      )}
+      {acceptAnswers.dialog && <AcceptAnswersDialog {...acceptAnswers.dialog} />}
       {preview && <DocumentPreview evaluation={evaluation} document={preview} onClose={() => setPreview(null)} />}
     </section>
       {assistantCandidate ? (

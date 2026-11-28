@@ -2,13 +2,16 @@ package pipeline
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,7 +29,7 @@ func TestStreamingModelBodyPreservesSourceAndLength(t *testing.T) {
 				t.Fatal(err)
 			}
 			task := ModelTask{Prefix: `{"messages":[{"role":"user","content":[{"type":"text","text":"quoted \\\" field"},`, Suffix: `]}]}`}
-			stream, length := streamBody(context.Background(), task, parts)
+			stream, length := streamBody(task, parts)
 			defer stream.Close()
 			body, err := io.ReadAll(stream)
 			if err != nil {
@@ -46,6 +49,52 @@ func TestStreamingModelBodyPreservesSourceAndLength(t *testing.T) {
 	}
 }
 
+func TestModelGatewayAttachmentContract(t *testing.T) {
+	var fixture struct {
+		SourceBytes []byte `json:"source_bytes"`
+		Cases       []struct {
+			MimeType string         `json:"mime_type"`
+			Part     map[string]any `json:"part"`
+		} `json:"cases"`
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "model_gateway_attachments.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(source, fixture.SourceBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range fixture.Cases {
+		t.Run(c.MimeType, func(t *testing.T) {
+			parts, err := partsFor([]string{source}, c.MimeType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, length := streamBody(ModelTask{Prefix: "[", Suffix: "]"}, parts)
+			defer stream.Close()
+			body, err := io.ReadAll(stream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if int64(len(body)) != length {
+				t.Fatalf("content length %d != %d", len(body), length)
+			}
+			var got []map[string]any
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := []map[string]any{c.Part}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("content parts = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
 func TestClosingStreamingBodyUnblocksProducer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "source")
 	if err := os.WriteFile(path, make([]byte, 1<<20), 0600); err != nil {
@@ -55,7 +104,7 @@ func TestClosingStreamingBodyUnblocksProducer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _ := streamBody(context.Background(), ModelTask{Prefix: "[", Suffix: "]"}, parts)
+	r, _ := streamBody(ModelTask{Prefix: "[", Suffix: "]"}, parts)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -71,14 +120,109 @@ type failingWriter struct{}
 func (*failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestRetryAfter(t *testing.T) {
-	if retryAfter("12") != 12000 {
-		t.Fatal("seconds not honored")
+	var fixture struct {
+		Now   time.Time `json:"now"`
+		Cases []struct {
+			Header     string `json:"header"`
+			ExpectedMS *int64 `json:"expected_ms"`
+		} `json:"cases"`
 	}
-	if retryAfter("-1") != 0 || retryAfter("bogus") != 0 {
-		t.Fatal("invalid retry")
+	data, err := os.ReadFile(filepath.Join("testdata", "retry_after.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	future := time.Now().Add(time.Minute).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
-	if delay := retryAfter(future); delay < 58000 || delay > 60000 {
-		t.Fatalf("HTTP date %d", delay)
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range fixture.Cases {
+		want := int64(0)
+		if c.ExpectedMS != nil {
+			want = *c.ExpectedMS
+		}
+		if got := retryAfterAt(c.Header, fixture.Now); got != want {
+			t.Errorf("retryAfterAt(%q) = %d, want %d", c.Header, got, want)
+		}
+	}
+}
+
+func TestUsageReceiptContract(t *testing.T) {
+	var fixture struct {
+		Cases []struct {
+			Name      string            `json:"name"`
+			Status    int               `json:"status"`
+			Body      json.RawMessage   `json:"body"`
+			Headers   map[string]string `json:"headers"`
+			Projected map[string]any    `json:"projected"`
+		} `json:"cases"`
+	}
+	data, err := os.ReadFile(filepath.Join("testdata", "usage_receipt.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range fixture.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "source.png")
+			if err := os.WriteFile(source, []byte("source"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			wantOperation := "/extract/complete-with-usage"
+			if c.Status < 200 || c.Status >= 300 {
+				wantOperation = "/call/finish"
+			}
+			var receiptCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/next":
+					_ = json.NewEncoder(w).Encode(map[string]any{"stage": "extract", "task": ModelTask{
+						URL: "http://" + r.Host + "/provider", Source: source, Mime: "image/png",
+					}})
+				case "/provider":
+					_, _ = io.Copy(io.Discard, r.Body)
+					for name, value := range c.Headers {
+						w.Header().Set(name, value)
+					}
+					w.WriteHeader(c.Status)
+					_, _ = w.Write(c.Body)
+				case "/call/start":
+					_, _ = io.WriteString(w, `{"id":"receipt"}`)
+				case "/call/finish", "/extract/complete-with-usage":
+					receiptCalls.Add(1)
+					if r.URL.Path != wantOperation {
+						t.Errorf("receipt operation = %s, want %s", r.URL.Path, wantOperation)
+					}
+					var payload map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Error(err)
+						return
+					}
+					var receipt any = payload
+					if r.URL.Path == "/extract/complete-with-usage" {
+						receipt = payload["receipt"]
+					}
+					if !reflect.DeepEqual(receipt, c.Projected) {
+						t.Errorf("receipt = %#v, want %#v", receipt, c.Projected)
+					}
+				case "/failure":
+					if wantOperation != "/call/finish" {
+						t.Error("successful provider response reached the failure callback")
+					}
+				default:
+					t.Errorf("unexpected operation %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			engine := NewEngine(NewTransport(nil, nil, 1, 1<<20, 1<<20))
+			if err := engine.Run(t.Context(), RunRequest{Bridge: server.URL, Workspace: "workspace", Directory: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			if got := receiptCalls.Load(); got != 1 {
+				t.Errorf("receipt calls = %d, want 1", got)
+			}
+		})
 	}
 }

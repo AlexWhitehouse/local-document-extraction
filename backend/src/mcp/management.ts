@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { LocalAuth, LocalSession } from "../localAuth";
 import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { localRequestOriginFailure } from "../localRequestOrigin";
-import { HttpError } from "../lib/http";
+import { errorResponse, HttpError, httpErrorResponse } from "../lib/http";
 import { boundLocalApiBody } from "../localApiBodyLimit";
 import { MCP_SCOPES, MCP_SCOPE_DESCRIPTIONS } from "./scopes";
 import type { McpAuthorization } from "./authorization";
@@ -125,9 +125,9 @@ export function createMcpManagement(input: {
       if (action) return action;
       throw new HttpError(404, "not_found", "Page not found.");
     } catch (error) {
-      if (error instanceof HttpError) return Response.json({ error: { code: error.code, message: error.message } }, { status: error.status });
+      if (error instanceof HttpError) return httpErrorResponse(error);
 
-      return Response.json({ error: { code: "mcp_request_failed", message: "The request could not be completed. Try again." } }, { status: 400 });
+      return errorResponse(400, "mcp_request_failed", "The request could not be completed. Try again.");
     }
   };
 }

@@ -1,0 +1,12 @@
+{
+  "body": {
+    "requestId": "id",
+    "usage": "usage",
+    "costBreakdown": "cost_breakdown",
+    "currency": "currency"
+  },
+  "headers": {
+    "requestIds": ["x-request-id", "x-requesty-request-id", "x-litellm-call-id"],
+    "cost": "x-litellm-response-cost"
+  }
+}

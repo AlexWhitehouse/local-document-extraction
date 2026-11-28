@@ -32,7 +32,10 @@ afterEach(async () => {
 
 const LATER = 60 * 60_000;
 
-async function s3Harness({ failLink = false } = {}) {
+async function s3Harness({ failLink = false, maxConcurrentReads }: {
+  failLink?: boolean;
+  maxConcurrentReads?: number;
+} = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
   const stateDirectory = await mkdtemp(join(tmpdir(), "retained-source-objects-"));
@@ -106,6 +109,7 @@ async function s3Harness({ failLink = false } = {}) {
       installation: configuration,
       namespace,
       createStore: () => store,
+      maxConcurrentReads,
     }),
     scheduleQueuedJob: async () => {},
   });
@@ -258,18 +262,40 @@ test("a storage outage rejects the upload without accepting a job and leaves onl
 });
 
 test("retrieval reports a confirmed missing object separately from an unreachable store", async () => {
-  const harness = await s3Harness();
+  const harness = await s3Harness({ maxConcurrentReads: 1 });
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
+  const key = harness.retained(jobId)!.retained_object_key!;
+  const object = harness.s3.objects.get(key)!;
   harness.s3.state.down = true;
   const unavailable = await harness.call(`/jobs/${jobId}/source`);
   expect(unavailable.status).toBe(503);
+  expect(unavailable.headers.get("retry-after")).toBe("5");
   expect(await unavailable.json()).toMatchObject({ error: { code: "source_unavailable" } });
   harness.s3.state.down = false;
   harness.s3.objects.clear();
   const missing = await harness.call(`/jobs/${jobId}/source`);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
+  harness.s3.objects.set(key, object);
+  expect((await harness.call(`/jobs/${jobId}/source`, { method: "HEAD" })).status).toBe(200);
   expect((await harness.call(`/jobs/${jobId}`)).status).toBe(200);
+});
+
+test("cancelling an original download releases the read slot, and HEAD leaves it free", async () => {
+  const harness = await s3Harness({ maxConcurrentReads: 1 });
+  const original = await pdfBytes();
+  const { job_id: jobId } = await readJobAdmission(await harness.submit(original));
+  const path = `/jobs/${jobId}/source`;
+  const download = await harness.call(path);
+  expect(download.status).toBe(200);
+  expect((await harness.call(path, { method: "HEAD" })).status).toBe(503);
+  await download.body!.cancel();
+
+  const head = await harness.call(path, { method: "HEAD" });
+  expect(head.status).toBe(200);
+  expect(head.headers.get("content-length")).toBe(String(original.byteLength));
+  expect(head.body).toBeNull();
+  expect((await harness.call(path, { method: "HEAD" })).status).toBe(200);
 });
 
 test("Document deletion hands the S3 original to background cleanup that retries until removal is confirmed", async () => {

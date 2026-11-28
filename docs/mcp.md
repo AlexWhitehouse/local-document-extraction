@@ -59,7 +59,7 @@ Each account may have at most 100 active grants. Every tool independently checks
 | `templates:delete` | Approval for template or tag deletion |
 | `workspace:settings` | Read settings; approve name, retention and processing changes |
 | `workspace:costs` | `get_workspace_costs`, `list_document_costs`, `get_document_costs`; current owner/admin only |
-| `workspace:members` | List members; approve permitted member changes |
+| `workspace:members` | List members with any current Workspace role; approve permitted member changes |
 | `workspace:invitations` | List invitations; approve creation/cancellation |
 | `workspace:ownership`, `workspace:delete`, `workspace:api-key` | Owner-only transfer, deletion and API-key rotation approvals |
 | `workspace:model-gateway` | `get_model_gateway`; approve configuration save/clear or a connection test; current owner/admin only |
@@ -67,7 +67,9 @@ Each account may have at most 100 active grants. Every tool independently checks
 
 Template fields use the existing schema (`name`, `data_type`, `description`). Creating/updating a Template with `tags` creates or assigns the corresponding tags. Edits require `expected_version` and `expected_updated_at` from `get_template`; accepted Documents retain their pinned version. Generated/assisted drafts are proposals: saving is a separate explicit call. Assistance using existing results additionally needs `documents:read`; original evidence needs `sources:read`. Browser Evaluation state is not accepted.
 
-Approvals accept the typed action names advertised by `request_action_approval`: `workspace.rename`, `workspace.retention`, `workspace.processing`, `workspace.invite`, `workspace.cancel_invitation`, `workspace.member`, `workspace.transfer_ownership`, `workspace.rotate_api_key`, `workspace.delete`, `template.delete`, `tag.delete`, `document.delete`, `packet.delete`, and `gateway.save/clear/test`. Member changes preserve domain role rules and the last accepted Workspace constraint. A packet deletion approves its exact set of children; there is no arbitrary bulk-delete endpoint.
+Approvals accept the typed action names advertised by `request_action_approval`: `workspace.rename`, `workspace.retention`, `workspace.processing`, `workspace.invite`, `workspace.cancel_invitation`, `workspace.member`, `workspace.transfer_ownership`, `workspace.rotate_api_key`, `workspace.delete`, `template.delete`, `tag.delete`, `document.delete`, `packet.delete`, and `gateway.save/clear/test`. A packet deletion approves its exact set of children; there is no arbitrary bulk-delete endpoint.
+
+Admins can request removal of ordinary members. Owners can also request removal or demotion of admins, promotion of ordinary members to admin, or ownership transfer to any other member or admin. Transferring ownership makes the previous owner an admin. Member actions on your own account are unavailable. The approval request checks eligibility before creating a link, and execution checks it again inside the membership transaction.
 
 Account/profile management, Application admin operations, Evaluation history, remote attachments and general HTTP proxying are outside this catalog.
 

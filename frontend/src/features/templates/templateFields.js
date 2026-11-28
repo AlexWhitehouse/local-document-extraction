@@ -165,7 +165,7 @@ export function sanitizeFieldName(value) {
   return String(value || "").replace(/[^a-zA-Z0-9 ]+/g, "");
 }
 
-export function normalizeObjectSchema(schema) {
+function normalizeObjectSchema(schema) {
   const rawColumns = Array.isArray(schema?.columns) ? schema.columns : [];
 
   const columns = rawColumns.map((column) => ({

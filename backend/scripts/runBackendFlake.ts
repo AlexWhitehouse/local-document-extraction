@@ -2,6 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 
 import { discoverSensitiveValues, sanitizeArtifact, sanitizedTestEnvironment } from "./backendTestEvidence";
+import { backendTestCommand } from "./runBackendTests";
 
 const backendDirectory = resolve(import.meta.dir, "..");
 
@@ -22,21 +23,11 @@ console.log(`Backend flake seed: ${seed}`);
 console.log(`Reproduce: ${reproduction}`);
 
 const child = Bun.spawn(
-  [
-    process.execPath,
-    "--no-env-file",
-    "test",
-    "--only-failures",
-    "--isolate",
-    "--parallel=2",
-    "--max-concurrency=1",
-    "--retry=0",
-    "--no-orphans",
-    "--randomize",
-    `--seed=${seed}`,
-    `--rerun-each=${reruns}`,
-    "--path-ignore-patterns=**/localRuntimeSmoke.bun.test.ts",
-  ],
+  backendTestCommand({
+    smoke: "exclude",
+    noEnvFile: true,
+    args: ["--only-failures", "--parallel=2", "--randomize", `--seed=${seed}`, `--rerun-each=${reruns}`],
+  }),
   {
     cwd: backendDirectory,
     env: sanitizedTestEnvironment(),

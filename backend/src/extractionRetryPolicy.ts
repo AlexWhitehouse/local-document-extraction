@@ -2,7 +2,7 @@
  * authoritative; each caller separately bounds its overall operation lifetime. */
 export const EXTRACTION_MAX_ATTEMPTS = 3;
 
-export const EXTRACTION_MAX_RETRY_DELAY_MS = 60000;
+const EXTRACTION_MAX_RETRY_DELAY_MS = 60000;
 
 export function extractionRetryDelay(
   attempt: number,

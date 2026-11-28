@@ -1,4 +1,4 @@
-import { locationKey } from "../../../../shared/templateAssistant.ts";
+import { locationKey } from "../../../../shared/templateDiagnostics.ts";
 
 export function focusDiagnostic(root, location) {
   const key = locationKey(location);

@@ -26,10 +26,10 @@ export function useWorkspaceLiveUpdates({
     [apiBase, normalizedWorkspaceId, sessionId, canOpenLiveUpdates],
   );
 
-  const [outage, setOutage] = useState(null);
-  // A reconnect attempt ends the polling window. The outage stays visible until a socket opens.
-  const liveUpdatesPaused = outage?.scope === scope;
-  const waitingToReconnect = liveUpdatesPaused && outage.waitingToReconnect;
+  const [connection, setConnection] = useState(null);
+  const connectionStatus = connection?.scope === scope ? connection.status : "connecting";
+  const waitingToReconnect = connectionStatus === "waiting";
+  const liveUpdatesPaused = waitingToReconnect || connectionStatus === "reconnecting";
   const lifetimeRef = useRef(null);
   const documentSubscriber = useRef(null);
   const callbacks = useRef(null);
@@ -127,18 +127,18 @@ export function useWorkspaceLiveUpdates({
 
     socket.onopen = () => {
       if (!isCurrent()) return;
-      setOutage(null);
+      setConnection({ scope, status: "open" });
       void callbacks.current.onModelConfigurationInvalidation?.();
     };
 
     const scheduleReconnect = () => {
       if (!isCurrent()) return;
       active = false;
-      setOutage({ scope, waitingToReconnect: true });
+      setConnection({ scope, status: "waiting" });
       lifetime.reconnectTimer = window.setTimeout(() => {
         if (lifetimeRef.current !== lifetime) return;
         lifetime.reconnectTimer = null;
-        setOutage({ scope, waitingToReconnect: false });
+        setConnection({ scope, status: "reconnecting" });
         void documentSubscriber.current?.refresh();
       }, RECONNECT_DELAY_MS);
     };
@@ -182,7 +182,7 @@ export function useWorkspaceLiveUpdates({
     scheduleCapacityRefresh,
     resetCapacityRefresh,
     revalidateAccess,
-    shouldUseLiveUpdates: canOpenLiveUpdates && !waitingToReconnect,
+    shouldUseLiveUpdates: connectionStatus === "open",
     liveUpdatesPaused,
   };
 }
