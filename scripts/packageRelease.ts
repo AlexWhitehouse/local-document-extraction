@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
-import { installPdfium } from "./pdfium";
+import { installPdfium, pdfiumTargets } from "./pdfium";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -111,19 +111,17 @@ try {
     await copyFile(source, join(staging, file));
   }
 
-  for (const platform of ["linux", "darwin"]) {
-    for (const [architecture, goarch] of [["x64", "amd64"], ["arm64", "arm64"]] as const) {
-      const directory = join(staging, "backend-go", "bin", `${platform}-${architecture}`);
-      await mkdir(directory, { recursive: true });
+  for (const { platform, architecture } of pdfiumTargets) {
+    const directory = join(staging, "backend-go", "bin", `${platform}-${architecture}`);
+    await mkdir(directory, { recursive: true });
 
-      buildGoBinaries(
-        join(root, "backend-go"),
-        directory,
-        (output) => `Could not build ${output} for ${platform}-${architecture}`,
-        { GOOS: platform, GOARCH: goarch },
-      );
-      await installPdfium(platform, architecture, directory, join(root, "backend-go", "bin", ".cache"));
-    }
+    buildGoBinaries(
+      join(root, "backend-go"),
+      directory,
+      (output) => `Could not build ${output} for ${platform}-${architecture}`,
+      { GOOS: platform, GOARCH: architecture === "x64" ? "amd64" : architecture },
+    );
+    await installPdfium(platform, architecture, directory, join(root, "backend-go", "bin", ".cache"));
   }
 
   const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();

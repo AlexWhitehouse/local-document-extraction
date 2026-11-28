@@ -151,6 +151,8 @@ describe("macOS/Linux release installer", () => {
         for (const binary of ["document-extraction", "document-extraction-pdf", platform === "linux" ? "libpdfium.so" : "libpdfium.dylib"]) {
           expect(entries.has(`${directory}/${binary}`)).toBe(true);
         }
+
+        expect(entries.has(`${directory}/pdfium-licenses/pdfium-binaries.txt`)).toBe(true);
       }
     }
   });

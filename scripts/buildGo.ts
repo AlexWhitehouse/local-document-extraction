@@ -1,7 +1,7 @@
 import { copyFile, cp, mkdir, chmod } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
-import { installPdfium, pdfiumLibraryName } from "./pdfium";
+import { installPdfium, pdfiumLibraryName, PDFIUM_LICENSES_DIRECTORY } from "./pdfium";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -16,7 +16,7 @@ await mkdir(bin, { recursive: true });
 if (await Bun.file(join(packaged, goBinaries[0].output)).exists()) {
   for (const file of files) await copyFile(join(packaged, file), join(bin, file));
 
-  await cp(join(packaged, "pdfium-licenses"), join(bin, "pdfium-licenses"), { recursive: true });
+  await cp(join(packaged, PDFIUM_LICENSES_DIRECTORY), join(bin, PDFIUM_LICENSES_DIRECTORY), { recursive: true });
 
   for (const { output } of goBinaries) await chmod(join(bin, output), 0o755);
 } else {
