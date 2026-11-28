@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { EvaluationsPage } from "./EvaluationsPage.jsx";
@@ -108,12 +108,12 @@ function setup({
     remove: vi.fn(async () => null),
     setReference: vi.fn(),
     acceptReferences: vi.fn(() => undo),
-    loadDetail: vi.fn(async (id) => details[id] || null),
+    readDetail: vi.fn(async (id) => details[id] || null),
     detail: (id) => details[id] || null,
     hydrate: vi.fn(),
   };
 
-  render(
+  const page = () => (
     <EvaluationsPage
       evaluation={evaluation}
       templates={[]}
@@ -121,10 +121,12 @@ function setup({
       maxSourceFileBytes={1000}
       toast={toast}
       {...props}
-    />,
+    />
   );
 
-  return { evaluation, toast, undo };
+  const { rerender } = render(page());
+
+  return { evaluation, toast, undo, rerender: () => rerender(page()) };
 }
 
 const openMenu = (index) => fireEvent.click(screen.getByRole("button", { name: `Candidate ${index} options` }));
@@ -135,6 +137,7 @@ it("accepts all answers from a candidate, keeps a differing verified answer unle
   fireEvent.click(screen.getByRole("button", { name: "Accept all answers…" }));
 
   const dialog = screen.getByRole("dialog", { name: "Accept answers from “beta”?" });
+  expect(evaluation.readDetail).not.toHaveBeenCalled();
   expect(within(dialog).getByText(/for “invoice.pdf”/)).toBeTruthy();
   expect(within(dialog).getByText("2 answers").parentElement.textContent).toBe("2 answers to set");
   expect(within(dialog).getByText("1 verified answer").parentElement.textContent).toBe("1 verified answer differs · kept");
@@ -172,22 +175,35 @@ it("counts matching verified answers and writes nothing when cancelled", () => {
   expect(evaluation.acceptReferences).not.toHaveBeenCalled();
 });
 
-it("accepts a candidate's answers for every document in one update", async () => {
+it("reads documents in order, skips missing or corrupt results, and accepts answers in one update", async () => {
   const { evaluation, toast } = setup({
     documents: [
       evaluationDocument("doc", "invoice.pdf", { "total:number": { verified: true, value: 10 } }),
+      evaluationDocument("missing", "missing.pdf"),
+      evaluationDocument("corrupt", "corrupt.pdf"),
+      evaluationDocument("unavailable", "unavailable.pdf"),
       evaluationDocument("doc2", "receipt.pdf"),
     ],
   });
 
+  const first = Promise.withResolvers();
+  evaluation.state.pairs.unavailable.b.detail = "unavailable";
+  evaluation.readDetail
+    .mockReturnValueOnce(first.promise)
+    .mockRejectedValueOnce(Object.assign(new Error("Missing result"), { code: "missing" }))
+    .mockRejectedValueOnce(Object.assign(new Error("Corrupt result"), { code: "corrupt" }));
   openMenu(2);
   fireEvent.click(screen.getByRole("button", { name: "Accept answers for every document…" }));
+  expect(evaluation.readDetail.mock.calls).toEqual([["b-0"]]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  first.resolve({ raw: raw(12, "Harbour") });
   const dialog = await screen.findByRole("dialog", { name: "Accept answers from “beta”?" });
-  expect(evaluation.loadDetail).toHaveBeenCalledWith("b-1");
+  expect(evaluation.readDetail.mock.calls).toEqual([["b-0"], ["b-1"], ["b-2"], ["b-4"]]);
   expect(within(dialog).getByText(/for 2 documents from/)).toBeTruthy();
   expect(within(dialog).getByText("invoice.pdf · Total")).toBeTruthy();
   fireEvent.click(within(dialog).getByRole("button", { name: "Accept 5 answers" }));
 
+  expect(evaluation.acceptReferences).toHaveBeenCalledTimes(1);
   const [changes] = evaluation.acceptReferences.mock.calls[0];
   expect(changes.map((change) => `${change.docKey} ${change.identity}`)).toEqual([
     "doc supplier:string",
@@ -197,6 +213,25 @@ it("accepts a candidate's answers for every document in one update", async () =>
     "doc2 po:string",
   ]);
   expect(toast.success).toHaveBeenCalledWith("5 expected answers accepted from beta", expect.anything());
+});
+
+it("drops an accept dialog when the Evaluation changes during a batch read", async () => {
+  const { evaluation, rerender } = setup({
+    documents: [evaluationDocument("doc1", "invoice.pdf"), evaluationDocument("doc2", "receipt.pdf")],
+  });
+
+  const pending = Promise.withResolvers();
+  evaluation.readDetail.mockReturnValueOnce(pending.promise);
+  openMenu(2);
+  fireEvent.click(screen.getByRole("button", { name: "Accept answers for every document…" }));
+  expect(evaluation.readDetail).toHaveBeenCalledWith("b-0");
+
+  evaluation.state = { ...evaluation.state, id: "next" };
+  rerender();
+  await act(async () => pending.resolve({ raw: raw(12, "Harbour") }));
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(evaluation.acceptReferences).not.toHaveBeenCalled();
 });
 
 it("offers the best model for extraction and saves only the extraction model with its tested settings", async () => {

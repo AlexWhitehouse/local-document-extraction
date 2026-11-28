@@ -729,6 +729,9 @@ export function useEvaluations({
       }
   };
 
+  // Reads one result's details without displacing the open document's decrypted details.
+  const readDetail = (recordId) => cacheRef.current.load(recordId, { keep: false });
+
   // Reads the cached details of the given pairs before dropPairs deletes them, so an undo can write them back.
   // A record that can't be read is left out; it stays unavailable, as any cold record does.
   const snapshotDetails = (pairList) =>
@@ -737,7 +740,7 @@ export function useEvaluations({
         .flatMap((pair) => [pair.result, pair.previous])
         .filter(Boolean)
         .map((record) =>
-          cacheRef.current.load(record.recordId, { keep: false }).then(
+          readDetail(record.recordId).then(
             (detail) => [record.recordId, detail],
             () => null,
           ),
@@ -914,8 +917,7 @@ export function useEvaluations({
 
       return copy.id;
     },
-    // Reads one result's details without displacing the open document's decrypted details.
-    readDetail: (recordId) => cacheRef.current.load(recordId, { keep: false }),
+    readDetail,
     // Removes the candidate and its results at once. Resolves to an undo function, or null when nothing was removed.
     // The result details are read before their cache records are deleted, so undo can write them back.
     async remove(candidateId) {
@@ -1258,8 +1260,6 @@ export function useEvaluations({
             restore(references, definitions, change.from, from);
         });
     },
-    // Reads one result's details without displacing the details on screen.
-    loadDetail: (recordId) => cacheRef.current.peek(recordId) || cacheRef.current.load(recordId, { keep: false }),
     // Links a renamed Template field to one of this document's saved answers of the same type, or unlinks it.
     // Links are temporary comparison settings: they are never saved with the answer set.
     linkField(docKey, fieldIdentityValue, savedIdentity) {
