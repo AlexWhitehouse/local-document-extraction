@@ -39,7 +39,3 @@ export function confirmDialog(options) {
     root.render(<ConfirmDialog {...options} onSettle={settle} />);
   });
 }
-
-export function useConfirm() {
-  return confirmDialog;
-}
