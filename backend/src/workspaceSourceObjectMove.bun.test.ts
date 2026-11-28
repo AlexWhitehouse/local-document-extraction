@@ -560,7 +560,8 @@ test("deleting a Document, packet or library entry mid-move leaves no orphaned c
   product
     .query(
       `INSERT INTO document_packets (id, status, source_file_key, source_mime_type, source_name, source_file_page_count, template_tags, selected_pages, processing_policy, created_at, updated_at)
-       VALUES ('pkt_a', 'completed', ?, 'application/pdf', 'packet.pdf', 2, '[]', '[]', '{}', ?, ?)`,
+       VALUES ('pkt_a', 'completed', ?, 'application/pdf', 'packet.pdf', 2, '[]', '[]',
+         '{"enable_smart_splitting":true,"exclude_blank_pages":false}', ?, ?)`,
     )
     .run(`workspaces/${WORKSPACE_ID}/jobs/pkt_a/source.pdf`, at, at);
   product

@@ -47,6 +47,8 @@ export type StoredWorkspaceModelConfiguration = Omit<WorkspaceModelDraft, "crede
   updated_at: string;
 };
 
+export type WorkspaceModelSnapshot = WorkspaceGatewayModel & Pick<StoredWorkspaceModelConfiguration, "revision">;
+
 export function validateWorkspaceModelDraft(value: JsonValue | undefined): WorkspaceModelDraft {
   const invalid = () =>
     new HttpError(

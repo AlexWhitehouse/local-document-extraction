@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 
@@ -92,7 +93,7 @@ function packet(
 }
 
 const round = (store: LocalWorkspaceProductStore, packetId = "packet") =>
-  store.claimPacketRound({ packetId, updatedAt: at, configurationSnapshot: { revision: 1, model: "classification" } })!;
+  store.claimPacketRound({ packetId, updatedAt: at, configurationSnapshot: testModelSnapshot })!;
 
 const accept = (store: LocalWorkspaceProductStore, packetId = "packet", expectedRound = 1) =>
   store.acceptDocumentPacketPlan({
@@ -218,12 +219,166 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
   reopened.close();
 });
 
+test("processing JSON written by the store decodes after reopening, including unset and assessed values", async () => {
+  const h = await harness();
+  queued(h.store);
+  const processingPolicy = { enable_smart_splitting: true, exclude_blank_pages: true };
+  packet(h.store, "packet", { processingPolicy });
+  h.reopen();
+  expect(h.store.getDocumentRouting("job_auto")).toMatchObject({
+    template_tags: ["finance"],
+    source_pages: null,
+    candidates: [],
+    evidence: [],
+    configuration_snapshot: null,
+  });
+  expect(h.store.getDocumentPacket("packet")).toMatchObject({
+    plan: { groups: [], exclusions: [] },
+    evidence: [],
+    configuration_snapshot: null,
+    child_slots: [],
+  });
+
+  h.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: testModelSnapshot });
+  h.store.recordRoutingAssessment({
+    jobId: "job_auto",
+    round: 1,
+    reason: "Invoice header",
+    evidence: ["Invoice number"],
+    updatedAt: at,
+  });
+  round(h.store);
+  const groups = [[1]];
+  const exclusions = [blank(2)];
+
+  const assessment = {
+    packetId: "packet",
+    round: 1,
+    reason: "One document",
+    evidence: ["Page 2 is empty"],
+    groups,
+    exclusions,
+    updatedAt: at,
+  };
+
+  h.store.recordPacketAssessment({
+    ...assessment,
+    exclusions: [{ page: 2, reason: "Awaiting blank verification" }],
+  });
+  expect(h.reopen().getDocumentPacket("packet")?.plan.exclusions).toEqual([
+    { page: 2, reason: "Awaiting blank verification" },
+  ]);
+  h.store.recordPacketAssessment(assessment);
+
+  const accepted = h.store.acceptDocumentPacketPlan({
+    packetId: "packet",
+    revision: 1,
+    expectedRound: 1,
+    groups,
+    exclusions,
+    updatedAt: at,
+  })!;
+
+  const jobId = accepted.child_slots[0]!.job_id;
+  h.reopen();
+  expect(h.store.getDocumentRouting("job_auto")).toMatchObject({
+    candidates: [{ id: "invoice", name: "Invoice", description: "Payment due", template_version: 1, tags: ["finance"] }],
+    evidence: ["Invoice number"],
+    configuration_snapshot: testModelSnapshot,
+  });
+  expect(h.store.getDocumentPacket("packet")).toMatchObject({
+    template_tags: ["finance"],
+    selected_pages: [1, 2],
+    processing_policy: processingPolicy,
+    plan: { groups: [{ pages: [1] }], exclusions },
+    evidence: assessment.evidence,
+    configuration_snapshot: testModelSnapshot,
+    child_slots: [{ job_id: jobId, pages: [1] }],
+  });
+  expect(h.store.getDocumentPacketChild("packet", jobId)).toMatchObject({ pages: [1], template_tags: ["finance"] });
+  h.store.materializePacketChild({
+    packetId: "packet",
+    jobId,
+    sourceFileKey: "child/source.pdf",
+    sourceFilePageCount: 1,
+    updatedAt: at,
+  });
+  expect(h.reopen().getExtractionJobSummary(jobId)).toMatchObject({ source_pages: [1], parent_packet_id: "packet" });
+});
+
+test("snapshots from the original Bun processor still decode from routing and packet rows", async () => {
+  const h = await harness();
+  queued(h.store);
+  packet(h.store);
+
+  // The v11 Bun processor wrote the revision first. Go writes it last.
+  const oldSnapshot = JSON.stringify({
+    revision: 3,
+    model_name: "old/model",
+    gateway_url: "http://127.0.0.1:1/v1",
+    supports_pdf_input: false,
+    supports_structured_output: true,
+    sequential_calls: true,
+  });
+
+  using db = new Database(h.path);
+  db.query("UPDATE document_routing SET configuration_snapshot=? WHERE job_id='job_auto'").run(oldSnapshot);
+  db.query("UPDATE document_packets SET configuration_snapshot=? WHERE id='packet'").run(oldSnapshot);
+  h.reopen();
+  expect(JSON.stringify(h.store.getDocumentRouting("job_auto")?.configuration_snapshot)).toBe(oldSnapshot);
+  expect(JSON.stringify(h.store.getDocumentPacket("packet")?.configuration_snapshot)).toBe(oldSnapshot);
+});
+
+test.each([
+  ["template_tags", "[1]"],
+  ["source_pages", '["1"]'],
+  ["candidates", '[{"id":"invoice","name":"Invoice","description":null,"template_version":1,"tags":[false]}]'],
+  ["evidence", '["Invoice",null]'],
+  ["configuration_snapshot", ""],
+])("routing rejects invalid persisted %s from single and batch reads", async (column, raw) => {
+  const h = await harness();
+  queued(h.store);
+  using db = new Database(h.path);
+  db.query(`UPDATE document_routing SET ${column}=? WHERE job_id='job_auto'`).run(raw);
+  const message = `Invalid persisted JSON in document_routing.${column}`;
+  expect(() => h.store.getDocumentRouting("job_auto")).toThrow(message);
+  expect(() => h.store.getExtractionJobSummaries(["job_auto"])).toThrow(message);
+});
+
+test.each([
+  ["template_tags", '"finance"'],
+  ["selected_pages", "[1,false]"],
+  ["processing_policy", '{"enable_smart_splitting":true,"exclude_blank_pages":0}'],
+  ["groups_json", '[[1],["2"]]'],
+  ["exclusions_json", '[{"page":2,"reason":"Blank","verified_blank":"true"}]'],
+  ["evidence", "[false]"],
+  ["configuration_snapshot", JSON.stringify({ ...testModelSnapshot, supports_pdf_input: "true" })],
+])("packet rejects invalid persisted %s", async (column, raw) => {
+  const h = await harness();
+  packet(h.store);
+  using db = new Database(h.path);
+  db.query(`UPDATE document_packets SET ${column}=? WHERE id='packet'`).run(raw);
+  expect(() => h.store.getDocumentPacket("packet")).toThrow(`Invalid persisted JSON in document_packets.${column}`);
+});
+
+test("packet child pages are validated in both the slot list and the single-child read", async () => {
+  const h = await harness();
+  packet(h.store);
+  round(h.store);
+  const jobId = accept(h.store)!.child_slots[0]!.job_id;
+  using db = new Database(h.path);
+  db.query("UPDATE document_packet_children SET pages=? WHERE job_id=?").run("[1", jobId);
+  const message = "Invalid persisted JSON in document_packet_children.pages";
+  expect(() => h.store.getDocumentPacket("packet")).toThrow(message);
+  expect(() => h.store.getDocumentPacketChild("packet", jobId)).toThrow(message);
+});
+
 test("routing binds only the assessed metadata, tags and exact field version, and keeps its budget across restart", async () => {
   const h = await harness();
   queued(h.store);
 
   const claim = () =>
-    h.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: { revision: 1 } })!;
+    h.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: testModelSnapshot })!;
 
   expect(claim().candidates[0]).toMatchObject({ id: "invoice", template_version: 1 });
   h.store.updateTemplate({
@@ -260,7 +415,7 @@ test("routing binds only the assessed metadata, tags and exact field version, an
 test("tag removal prevents an automatic bind, while manual resolution is single-winner and may choose another authorized template", async () => {
   const h = await harness();
   queued(h.store);
-  h.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: {} });
+  h.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: testModelSnapshot });
   h.store.updateTemplate({ templateId: "invoice", tags: [], updatedAt: at });
   expect(
     h.store.bindDocumentTemplate({ jobId: "job_auto", templateId: "invoice", expectedRound: 1, updatedAt: at }),

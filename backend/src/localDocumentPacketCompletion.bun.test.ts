@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -60,7 +61,7 @@ function extractingPacket(store: LocalWorkspaceProductStore, pages = 3, finish =
     sourceFilePageCount: pages,
     submittedAt: at(0),
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: at(1), configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "packet", updatedAt: at(1), configurationSnapshot: testModelSnapshot });
 
   const accepted = store.acceptDocumentPacketPlan({
     packetId: "packet",

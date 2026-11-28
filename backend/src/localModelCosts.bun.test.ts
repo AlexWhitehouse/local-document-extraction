@@ -1,3 +1,4 @@
+import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -82,7 +83,7 @@ function addPacket(store: LocalWorkspaceProductStore, pages = [2, 3, 4, 7, 8]) {
     sourceFilePageCount: 10,
     submittedAt: at,
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: at, configurationSnapshot: {} });
+  store.claimPacketRound({ packetId: "packet", updatedAt: at, configurationSnapshot: testModelSnapshot });
 }
 
 test("accounts for retries once, preserves zero, and survives interrupted calls and restart", async () => {
