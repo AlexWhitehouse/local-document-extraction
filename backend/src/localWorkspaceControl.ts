@@ -1,6 +1,7 @@
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
+import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
 import { createLocalAccountAccess } from "./localAccountAccess";
 
 import { newId, nowIso } from "./lib/ids";
@@ -21,7 +22,7 @@ export type LocalWorkspace = {
   /** The Workspace opted out of the installation's Source file retention default. */
   source_retention_disabled: boolean;
   has_api_key: boolean;
-  role: "owner" | "admin" | "member";
+  role: WorkspaceRole;
 };
 
 export type CreatedLocalWorkspace = {
@@ -63,16 +64,14 @@ export type LocalWorkspaceMember = {
   user_id: string;
   name: string;
   email: string;
-  role: "owner" | "admin" | "member";
+  role: WorkspaceRole;
 };
-
-export type LocalWorkspaceMemberAction = "remove_user" | "make_admin" | "make_member" | "make_owner";
 
 export type LocalWorkspaceMemberActionResult = {
   workspace_id: string;
   user_id: string;
-  action: LocalWorkspaceMemberAction;
-  role: "owner" | "admin" | "member" | null;
+  action: WorkspaceMemberAction;
+  role: WorkspaceRole | null;
 };
 
 export type LocalWorkspaceLeaveResult = {
@@ -501,66 +500,39 @@ function applyWorkspaceMemberAction(
   database: Database,
   input: { workspaceId: string; actorUserId: string; targetUserId: string; action: string },
 ): LocalWorkspaceMemberActionResult {
-  const action = input.action;
-
-  if (action !== "remove_user" && action !== "make_admin" && action !== "make_member" && action !== "make_owner") {
-    throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
-  }
-
   const apply = database.transaction((): LocalWorkspaceMemberActionResult => {
     const actor = getMembership(database, input.workspaceId, input.actorUserId);
+    const isSelf = input.actorUserId === input.targetUserId;
+    const target = actor && (isSelf ? actor : getMembership(database, input.workspaceId, input.targetUserId));
 
-    if (!actor || input.actorUserId === input.targetUserId) {
-      throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
-    }
+    const decision = evaluateWorkspaceMemberAction({
+      action: input.action,
+      actorRole: actor?.role ?? null,
+      targetRole: target?.role ?? null,
+      isSelf,
+    });
 
-    const target = getMembership(database, input.workspaceId, input.targetUserId);
+    if ("code" in decision) throw new LocalWorkspaceControlError(decision.code, decision.message);
 
-    if (!target) {
-      throw new LocalWorkspaceControlError("not_found", "Workspace member not found");
-    }
+    const { action, role } = decision;
 
-    if (
-      action === "remove_user" &&
-      target.role !== "owner" &&
-      (actor.role === "owner" || (actor.role === "admin" && target.role === "member"))
-    ) {
+    if (role === null) {
       database
         .query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
         .run(input.workspaceId, input.targetUserId);
+    } else {
+      if (action === "make_owner") {
+        database
+          .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
+          .run(input.workspaceId, input.actorUserId);
+      }
 
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: null };
+      database
+        .query("UPDATE workspace_memberships SET role = ? WHERE workspace_id = ? AND user_id = ?")
+        .run(role, input.workspaceId, input.targetUserId);
     }
 
-    if (action === "make_admin" && actor.role === "owner" && target.role === "member") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "admin" as const };
-    }
-
-    // Only the owner changes admin authority. Owners are demoted only by transferring ownership.
-    if (action === "make_member" && actor.role === "owner" && target.role === "admin") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "member" as const };
-    }
-
-    if (action === "make_owner" && actor.role === "owner" && target.role !== "owner") {
-      database
-        .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.actorUserId);
-      database
-        .query("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
-
-      return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role: "owner" as const };
-    }
-
-    throw new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted");
+    return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role };
   });
 
   return apply();
@@ -762,9 +734,9 @@ function getMembership(
   database: Database,
   workspaceId: string,
   userId: string,
-): { role: "owner" | "admin" | "member" } | null {
+): { role: WorkspaceRole } | null {
   return database
-    .query<{ role: "owner" | "admin" | "member" }, SQLQueryBindings[]>(
+    .query<{ role: WorkspaceRole }, SQLQueryBindings[]>(
       "SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? LIMIT 1",
     )
     .get(workspaceId, userId);

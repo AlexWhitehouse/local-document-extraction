@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { evaluateWorkspaceMemberAction, WORKSPACE_MEMBER_ACTIONS } from "../../../../shared/workspaceMemberPolicy.ts";
 import { createWorkspaceRequestLayer } from "../../lib/appRuntime";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { useAsyncAction } from "../ui/useAsyncAction";
 import { createWorkspaceRequestAdapter, readResendRetryAfter } from "./workspaceRequestAdapter";
 import {
-  canShowWorkspaceUserAction,
   getWorkspaceContextDisplay,
   getWorkspaceMemberPermissions,
   getWorkspaceName,
   getWorkspacePrimaryAction,
-  getWorkspaceUserActions,
   resolveAcceptedWorkspace,
   selectAcceptedWorkspaceContext,
 } from "../../lib/workspaceSelection";
@@ -182,7 +181,8 @@ export function useWorkspaceController({
   const canLeaveWorkspace = canCreateWorkspaces || userWorkspaces.length > 1;
   const workspacePrimaryAction = getWorkspacePrimaryAction(selectedWorkspaceRole, { canLeave: canLeaveWorkspace });
 
-  const memberPermissions = getWorkspaceMemberPermissions(isWorkspaceInvitationSelected ? "" : selectedWorkspaceRole);
+  const workspaceMemberRole = isWorkspaceInvitationSelected ? "" : selectedWorkspaceRole.trim().toLowerCase();
+  const memberPermissions = getWorkspaceMemberPermissions(workspaceMemberRole);
 
   const canListWorkspaceUsers = memberPermissions.canListUsers;
   const canManageWorkspaceInvitations = memberPermissions.canManage;
@@ -194,6 +194,19 @@ export function useWorkspaceController({
     return (
       generation === contextGenerationRef.current && hasSessionRef.current && targetWorkspaceId === workspaceIdRef.current
     );
+  }
+
+  const currentActionTarget = workspaceUserActionTarget && workspaceUsers.find((user) => user.user_id === workspaceUserActionTarget.user_id);
+
+  function getWorkspaceUserActions(user) {
+    if (!user) return [];
+
+    const targetRole = String(user.role || "").trim().toLowerCase();
+    const isSelf = String(user.user_id || "").trim() === sessionUserId;
+
+    return WORKSPACE_MEMBER_ACTIONS.filter((action) => !("code" in evaluateWorkspaceMemberAction({
+      action, actorRole: workspaceMemberRole || null, targetRole: targetRole || null, isSelf,
+    })));
   }
 
   function clearWorkspaceScopedData({ isSwitchingAcceptedWorkspace = false, sessionEnded = false } = {}) {
@@ -1143,8 +1156,7 @@ export function useWorkspaceController({
       workspaceUsersError,
       onRetryWorkspaceUsers: () => listWorkspaceUsers(normalizedWorkspaceId),
       workspaceUsers,
-      canShowWorkspaceUserAction: (user) => canShowWorkspaceUserAction(memberPermissions, user.role),
-      sessionUserId,
+      canShowWorkspaceUserAction: (user) => getWorkspaceUserActions(user).length > 0,
       onSelectWorkspaceUserActionTarget: setWorkspaceUserActionTarget,
       canManageWorkspaceInvitations,
       workspaceInvitations,
@@ -1166,10 +1178,8 @@ export function useWorkspaceController({
       onDeclineInvitation: declineSelectedWorkspaceInvitation,
     },
     userActionModal: {
-      target: workspaceUserActionTarget,
-      options: workspaceUserActionTarget
-        ? getWorkspaceUserActions(memberPermissions, workspaceUserActionTarget.role)
-        : [],
+      target: currentActionTarget ?? workspaceUserActionTarget,
+      options: getWorkspaceUserActions(currentActionTarget),
       onClose: () => setWorkspaceUserActionTarget(null),
       onApplyAction: (action, options) => runApplyWorkspaceUserAction(workspaceUserActionTarget, action, options),
     },

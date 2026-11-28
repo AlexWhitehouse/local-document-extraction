@@ -1183,6 +1183,39 @@ describe("Workspace action toast feedback", () => {
   });
 
   describe("Workspace member actions", () => {
+    it.each([
+      ["owner", ["Grace Hopper", "Alan Turing"]],
+      ["admin", ["Grace Hopper"]],
+      ["member", []],
+    ])("shows only the edit controls allowed for the %s role", async (role, editableNames) => {
+      routeFetch((url, method) => {
+        if (url.endsWith("/workspaces")) return workspaceList(workspace({ role }));
+
+        if (url.endsWith("/workspaces/ws_1/users") && method === "GET") {
+          return jsonResponse({ users: [
+            workspaceMember({ user_id: "user_1", name: "Your account", role }),
+            workspaceMember(),
+            workspaceMember({ user_id: "user_3", name: "Alan Turing", role: "admin" }),
+            ...(role === "owner" ? [] : [workspaceMember({ user_id: "user_4", name: "Katherine Johnson", role: "owner" })]),
+          ] });
+        }
+      });
+
+      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+
+      const members = within(await screen.findByRole("region", { name: "Members list" }));
+      const editButtons = members.queryAllByRole("button", { name: /^Edit / });
+      expect(editButtons.map((button) => button.getAttribute("aria-label"))).toEqual(editableNames.map((name) => `Edit ${name}`));
+
+      if (role === "admin") {
+        await userEvent.setup().click(members.getByRole("button", { name: "Edit Grace Hopper" }));
+
+        const dialog = within(await screen.findByRole("dialog", { name: "Manage user" }));
+        expect(dialog.getByRole("button", { name: "Remove user" }).disabled).toBe(false);
+        expect(dialog.queryByRole("button", { name: /Make / })).toBeNull();
+      }
+    });
+
     function routeMemberAction(response) {
       routeFetch((url, method) => {
         if (url.endsWith("/workspaces/ws_1/users") && method === "GET") {

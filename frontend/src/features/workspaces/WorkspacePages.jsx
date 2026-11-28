@@ -198,7 +198,6 @@ export function AcceptedWorkspacePage({
   onRetryWorkspaceUsers,
   workspaceUsers,
   canShowWorkspaceUserAction,
-  sessionUserId,
   onSelectWorkspaceUserActionTarget,
   canManageWorkspaceInvitations,
   workspaceInvitations,
@@ -403,7 +402,7 @@ export function AcceptedWorkspacePage({
                     <span>{formatRoleLabel(user.role)}</span>
                     {user.created_at ? <small>Joined {formatJoinedAt(user.created_at)}</small> : null}
                   </div>
-                  {canShowWorkspaceUserAction(user) && String(user.user_id || "").trim() !== sessionUserId ? (
+                  {canShowWorkspaceUserAction(user) ? (
                     <IconButton
                       size="sm"
                       label={`Edit ${String(user.name || user.email || "user")}`}

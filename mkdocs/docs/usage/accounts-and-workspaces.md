@@ -19,10 +19,10 @@ A Workspace holds templates, documents, jobs, members, API keys, and model setti
 | Role | Permissions |
 | --- | --- |
 | Member | Use templates, documents, and Evaluations. View model configuration status. Leave the Workspace. |
-| Admin | All member permissions. Invite users, manage invitations, remove members, rename the Workspace, rotate its API key, and configure its model. |
-| Owner | All admin permissions. Promote members to admin or owner, make admins members, remove admins, and delete the Workspace. Owners cannot leave their Workspace. |
+| Admin | All member permissions. Invite users, manage invitations, remove ordinary members, rename the Workspace, rotate its API key, and configure its model. |
+| Owner | All admin permissions. Promote ordinary members to admin, make admins members, remove admins, transfer ownership to a member or admin, and delete the Workspace. Owners cannot leave their Workspace. |
 
-To change an owner's role, the owner transfers ownership with **Make owner**. The previous owner becomes an admin. Role changes apply to the member's open tabs without a reload.
+All Workspace roles can view the members list. The list offers actions for other members based on your role and theirs. To change an owner's role, the owner transfers ownership with **Make owner**. The previous owner becomes an admin. Role changes apply to the member's open tabs without a reload.
 
 Invitations appear in the app when the invited user signs in. The app does not email invitations.
 

@@ -122,40 +122,7 @@ export function getWorkspaceMemberPermissions(role) {
   return {
     canListUsers: canManage || normalizedRole === "member",
     canManage,
-    isOwner: normalizedRole === "owner",
   };
-}
-
-export function canShowWorkspaceUserAction(permissions, targetRole) {
-  const role = String(targetRole || "")
-    .trim()
-    .toLowerCase();
-
-  return role === "owner" ? permissions.isOwner : permissions.canManage;
-}
-
-export function getWorkspaceUserActions(permissions, targetRole) {
-  const role = String(targetRole || "")
-    .trim()
-    .toLowerCase();
-
-  if (role === "owner") {
-    return permissions.isOwner ? ["make_admin"] : [];
-  }
-
-  if (role === "admin") {
-    if (permissions.isOwner) return ["remove_user", "make_member", "make_owner"];
-
-    return permissions.canManage ? ["remove_user", "make_owner"] : [];
-  }
-
-  if (role === "member") {
-    if (permissions.isOwner) return ["remove_user", "make_admin", "make_owner"];
-
-    if (permissions.canManage) return ["remove_user"];
-  }
-
-  return [];
 }
 
 export function formatRoleLabel(value) {

@@ -2,6 +2,7 @@ import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
+import { evaluateWorkspaceMemberAction, WORKSPACE_MEMBER_ACTIONS, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
 import { createLocalApplication } from "./localApplication";
 import { createLocalAuth } from "./localAuth";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
@@ -9,6 +10,98 @@ import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { createLocalWorkspaceControl, LocalWorkspaceControlError } from "./localWorkspaceControl";
 
 const origin = "http://127.0.0.1:8787";
+
+const memberRoleCases: Array<[
+  actorRole: WorkspaceRole | null,
+  targetRole: WorkspaceRole | null,
+  isSelf: boolean,
+  allowed: Partial<Record<WorkspaceMemberAction, WorkspaceRole | null>> | "not_found",
+]> = [
+  ["owner", "owner", false, {}],
+  ["owner", "admin", false, { remove_user: null, make_member: "member", make_owner: "owner" }],
+  ["owner", "member", false, { remove_user: null, make_admin: "admin", make_owner: "owner" }],
+  ["owner", null, false, "not_found"],
+  ["admin", "owner", false, {}],
+  ["admin", "admin", false, {}],
+  ["admin", "member", false, { remove_user: null }],
+  ["admin", null, false, "not_found"],
+  ["member", "owner", false, {}],
+  ["member", "admin", false, {}],
+  ["member", "member", false, {}],
+  ["member", null, false, "not_found"],
+  [null, "owner", false, {}],
+  [null, "admin", false, {}],
+  [null, "member", false, {}],
+  [null, null, false, {}],
+  ["owner", "owner", true, {}],
+  ["admin", "admin", true, {}],
+  ["member", "member", true, {}],
+  [null, null, true, {}],
+];
+
+const forbidden = { code: "forbidden", message: "Workspace member action is not permitted" } as const;
+
+test.each(memberRoleCases)("member policy for actor %j, target %j, self %j", (actorRole, targetRole, isSelf, allowed) => {
+  for (const action of WORKSPACE_MEMBER_ACTIONS) {
+    const decision = evaluateWorkspaceMemberAction({ action, actorRole, targetRole, isSelf });
+
+    if (allowed === "not_found") {
+      expect(decision).toEqual({ code: "not_found", message: "Workspace member not found" });
+    } else {
+      const role = allowed[action];
+      expect(decision).toEqual(role === undefined ? forbidden : { action, role });
+    }
+  }
+});
+
+test("the member transaction matches the shared decision across role, ownership and self-action cases", async () => {
+  const database = new Database(":memory:");
+
+  try {
+    const auth = await createLocalAuth({
+      requireEmailVerification: true,
+      baseURL: origin,
+      database,
+      mailSink: { capture: async () => undefined },
+      secret: "01234567890123456789012345678901",
+    });
+
+    const control = createLocalWorkspaceControl(database);
+    const actor = await createUser(auth, "Ada Lovelace", "ada@example.com");
+    const target = await createUser(auth, "Grace Hopper", "grace@example.com");
+    const workspaceId = control.createWorkspace({ userId: actor.id }).workspace_id;
+
+    function setRole(userId: string, role: WorkspaceRole | null) {
+      if (role === null) {
+        database.query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?").run(workspaceId, userId);
+      } else {
+        database.query(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role`).run(workspaceId, userId, role, "2026-01-01");
+      }
+    }
+
+    for (const [actorRole, targetRole, isSelf] of memberRoleCases) {
+      for (const action of [...WORKSPACE_MEMBER_ACTIONS, "unknown"]) {
+        setRole(actor.id, actorRole);
+        setRole(target.id, targetRole);
+
+        const targetUserId = isSelf ? actor.id : target.id;
+        const decision = evaluateWorkspaceMemberAction({ action, actorRole, targetRole, isSelf });
+        const apply = () => control.applyWorkspaceMemberAction({ workspaceId, actorUserId: actor.id, targetUserId, action });
+
+        if (action === "unknown") expect(decision).toEqual(forbidden);
+
+        if ("code" in decision) {
+          expect(apply).toThrow(expect.objectContaining(decision));
+        } else {
+          expect(apply()).toEqual({ workspace_id: workspaceId, user_id: targetUserId, ...decision });
+        }
+      }
+    }
+  } finally {
+    database.close();
+  }
+});
 
 test("Workspace control atomically removes, promotes, and transfers ownership under member policy", async () => {
   const database = new Database(":memory:");

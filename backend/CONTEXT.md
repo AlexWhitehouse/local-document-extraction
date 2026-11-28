@@ -586,8 +586,8 @@ The **Go document processor** executes Document processing stages through a priv
 - Current workspace members and pending **Workspace invitations** are separate access-management lists.
 - Accepting a **Workspace invitation** creates **Workspace membership** and moves the user into **Accepted workspace context**.
 - Declining a **Workspace invitation** makes it non-actionable and removes it from the invitee's workspace list.
-- A **Workspace member action** may remove a member, make a member an admin, make an admin a member, or transfer workspace ownership to a member.
-- Only the owner makes a member an admin or an admin a member. An owner is never demoted directly: transferring ownership makes the previous owner an admin. Nobody applies a **Workspace member action** to themselves; unpermitted actions return `403 forbidden` and an unknown target returns `404 not_found`.
+- Admins can remove ordinary members. The owner can also remove admins, make an ordinary member an admin, make an admin a member, or transfer ownership to either role. Transferring ownership makes the previous owner an admin.
+- Every accepted **Workspace member** can view the member list. A **Workspace member action** on one's own account returns `403 forbidden`, as do other ineligible actions on existing targets. A recognized action from an accepted member against an unknown target returns `404 not_found`.
 - **Leave Workspace** removes a non-owner member's **Workspace membership** without deleting the **Workspace**.
 - In open mode, **Leave Workspace** creates a **Replacement personal Workspace** when it removes the user's last accepted **Workspace**. In invite-only mode, non-installation-admins cannot leave their last Workspace; only installation admins can create Workspaces.
 - A **Pending workspace invitation context** is locked until the **Workspace invitation** is accepted or declined.
