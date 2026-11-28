@@ -117,7 +117,7 @@ flowchart LR
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `GO_PROCESSOR_BINARY` | `backend-go/bin/document-extraction` | Override the processor binary path. |
-| `GO_MODEL_CONCURRENCY` | `EXTRACTION_MAX_CONCURRENCY`, or 96 | Maximum concurrent model HTTP calls. |
+| `GO_MODEL_CONCURRENCY` | `EXTRACTION_MAX_CONCURRENCY`, or 96 | Maximum concurrent model HTTP calls, from 1 to 4096. The Bun installation configuration resolves this value before launching the processor. |
 | `GO_PDF_WORKERS` | CPUs, capped by one quarter of RAM at 384 MiB/worker | Concurrent rendering processes. |
 | `GO_PDF_WORKER_DOCUMENTS` | 128 | PDFium worker operation recycling threshold; the RSS threshold still applies. |
 | `GO_PDF_WORKER_BINARY` | `document-extraction-pdf` beside the processor | Override the PDFium worker binary. |
