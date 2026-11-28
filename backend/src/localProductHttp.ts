@@ -34,7 +34,7 @@ import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPub
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
-import type { WorkspaceSourceStorage, WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
+import { newOriginalRetentionBlocker, type WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { LocalWorkspaceOperationError } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
@@ -287,7 +287,7 @@ export function handleLocalDocumentSubmission({
 
       // Captured once, when the server begins accepting the upload; later setting changes apply to later uploads.
       const storage = sourceStorage(workspaceId);
-      const sourceRetained = retainsNewOriginals(storage, workspace);
+      const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
 
       // The bucket is fixed with the decision: this upload finishes there even if the settings change meanwhile.
       const destination =
@@ -884,10 +884,6 @@ export async function handleLocalJobExport(product: ProductServices, request: Re
     });
 }
 
-function retainsNewOriginals(storage: WorkspaceSourceStorage, workspace: AuthorizedWorkspace): boolean {
-  return storage.provider !== "none" && storage.originalRetentionEnabled && !workspace.source_retention_disabled;
-}
-
 export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageResolver, workspace: AuthorizedWorkspace) {
   const storage = sourceStorage(workspace.id);
 
@@ -897,7 +893,7 @@ export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageRes
     storage_location: storage.location,
     installation_retains_originals: storage.originalRetentionEnabled,
     source_retention_disabled: workspace.source_retention_disabled,
-    retains_new_originals: retainsNewOriginals(storage, workspace),
+    retains_new_originals: newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null,
   };
 }
 

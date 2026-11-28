@@ -89,6 +89,17 @@ export function workspaceSourceStorageResolver(
         };
 }
 
+/** The first condition that prevents a new original from being retained at the effective destination. */
+export function newOriginalRetentionBlocker(storage: WorkspaceSourceStorage, workspaceOptedOut: boolean) {
+  if (storage.provider === "none") return "storage_unconfigured";
+
+  if (!storage.originalRetentionEnabled) return "retention_disabled";
+
+  if (workspaceOptedOut) return "workspace_opted_out";
+
+  return null;
+}
+
 type DestinationRow = {
   id: string;
   workspace_id: string;

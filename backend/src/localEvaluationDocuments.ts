@@ -46,6 +46,7 @@ import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPub
 import type { HeldRetainedObjectDestination, LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { openRetainedSource } from "./localRetainedSourceRead";
 import {
+  newOriginalRetentionBlocker,
   workspaceSourceStorageResolver,
   type LocalSourceStorageDestinations,
   type WorkspaceSourceStorage,
@@ -57,8 +58,6 @@ export type LocalEvaluationDocumentsSnapshot = {
   orphansReclaimed: number;
   lastCompletedAt: string | null;
 };
-
-type SaveUnavailableReason = "storage_unconfigured" | "retention_disabled" | "workspace_opted_out";
 
 /** Longer than any save can take, so an in-flight save's original is never treated as abandoned. */
 const ORPHAN_GRACE_MS = 15 * 60_000;
@@ -789,20 +788,11 @@ function summary(document: LocalEvaluationDocumentSummary) {
   };
 }
 
-type SaveStatusResult = { save_available: boolean; reason: SaveUnavailableReason | null };
-
 function saveStatus(
   sourceStorage: WorkspaceSourceStorage,
   workspace: Pick<LocalWorkspace, "source_retention_disabled">,
-): SaveStatusResult {
-  const reason: SaveUnavailableReason | null =
-    sourceStorage.provider === "none"
-      ? "storage_unconfigured"
-      : !sourceStorage.originalRetentionEnabled
-        ? "retention_disabled"
-        : workspace.source_retention_disabled
-          ? "workspace_opted_out"
-          : null;
+) {
+  const reason = newOriginalRetentionBlocker(sourceStorage, workspace.source_retention_disabled);
 
   return { save_available: reason === null, reason };
 }
