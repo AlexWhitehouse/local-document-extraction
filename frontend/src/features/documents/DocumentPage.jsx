@@ -7,6 +7,7 @@ import { PacketPage } from "./PacketPage.jsx";
 import { formatPages } from "./documentProcessing.js";
 import { isSingleDocumentPacket, singlePacketDocument } from "./packetListing.js";
 import { ProcessingCost } from "./ProcessingCost.jsx";
+import { UploadTimestamp } from "./UploadTimestamp.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Segmented, Tabs } from "../ui/Tabs.jsx";
 import { StatusDot } from "../ui/Status.jsx";
@@ -157,17 +158,6 @@ function DocumentDetail({
   const average = confidences.length ? confidences.reduce((sum, value) => sum + value, 0) / confidences.length : null;
 
   const status = String(selectedDocument.status || "queued");
-  const date = new Date(selectedDocument.created_at);
-
-  const dateLabel = Number.isNaN(date.getTime())
-    ? ""
-    : date.toLocaleString(undefined, {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
 
   // A Document without a retained original shows results only; the Account preference is kept.
   const canViewOriginal =
@@ -212,7 +202,7 @@ function DocumentDetail({
         ) : null}
         {status === "completed" ? <ProcessingCost costs={selectedDocument.costs} /> : null}
         {selectedDocument.source_pages ? <span>Pages {formatPages(selectedDocument.source_pages)}</span> : null}
-        {dateLabel ? <time dateTime={date.toISOString()}>{dateLabel}</time> : null}
+        <UploadTimestamp createdAt={selectedDocument.created_at} />
         {canViewOriginal ? (
           <DocumentLayoutToggle layout={layout} onChange={onViewingLayoutChange} />
         ) : sourceStorageConfigured ? (

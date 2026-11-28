@@ -6,6 +6,7 @@ import { formatPages, parsePageSelection, validateSplitPlan } from "./documentPr
 import { PACKET_STATUS_LABELS } from "./packetListing.js";
 import "./DocumentProcessing.css";
 import { ProcessingCost } from "./ProcessingCost.jsx";
+import { UploadTimestamp } from "./UploadTimestamp.jsx";
 import { Button, IconButton } from "../ui/Button.jsx";
 import { StatusDot } from "../ui/Status.jsx";
 import { Tabs } from "../ui/Tabs.jsx";
@@ -130,7 +131,6 @@ export function PacketPage({
 function PacketSummary({ packet, documents }) {
   const exclusions = packet.plan?.exclusions || [];
   const pages = packet.selected_pages || [];
-  const date = new Date(packet.created_at);
 
   return (
     <div className="studio-document-summary">
@@ -155,17 +155,7 @@ function PacketSummary({ packet, documents }) {
         </span>
       ) : null}
       {packet.status === "completed" ? <ProcessingCost costs={packet.costs} kind="Packet" /> : null}
-      {Number.isNaN(date.getTime()) ? null : (
-        <time dateTime={date.toISOString()}>
-          {date.toLocaleString(undefined, {
-            day: "2-digit",
-            month: "short",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })}
-        </time>
-      )}
+      <UploadTimestamp createdAt={packet.created_at} />
     </div>
   );
 }
