@@ -41,7 +41,7 @@ export type ReferenceFieldSummary = {
   verified: boolean;
 };
 
-export const MAX_REFERENCE_BYTES = 1024 * 1024;
+const MAX_REFERENCE_BYTES = 1024 * 1024;
 
 export const MAX_REFERENCE_DEFINITIONS = 500;
 

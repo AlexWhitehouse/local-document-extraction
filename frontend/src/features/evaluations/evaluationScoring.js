@@ -8,10 +8,8 @@ import {
 import { isJsonObject } from "../../../../shared/json.ts";
 import { hydrateFieldFromTemplate } from "../templates/templateFields.js";
 
-export { blankCell, fieldIdentity };
-
 // Drafts can carry the chosen input order. Saved expected values and row keys use storedScalarValue.
-export function scalarValue(value, type, exact = false, dateOrder) {
+function scalarValue(value, type, exact = false, dateOrder) {
   return type === "date" && dateOrder ? calendarDateValue(value, dateOrder) : storedScalarValue(value, type, exact);
 }
 

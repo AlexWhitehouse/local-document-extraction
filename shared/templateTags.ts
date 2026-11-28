@@ -1,8 +1,8 @@
 import { isString, isJsonArray, type JsonValue } from "./json";
 
-export const MAX_TEMPLATE_TAGS = 50;
+const MAX_TEMPLATE_TAGS = 50;
 
-export const MAX_TEMPLATE_TAG_NAME_LENGTH = 64;
+const MAX_TEMPLATE_TAG_NAME_LENGTH = 64;
 
 /** Tags are Workspace metadata with a canonical, case-insensitive name. */
 export function normalizeTemplateTagName(input: JsonValue | undefined): string {

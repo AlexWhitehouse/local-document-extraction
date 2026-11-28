@@ -121,7 +121,7 @@ export function summaryCompatibility(summary, fields) {
   return referenceCompatibility({ references, definitions }, fields);
 }
 
-export const SAVE_UNAVAILABLE = {
+const SAVE_UNAVAILABLE = {
   storage_unconfigured:
     "Saving needs somewhere to keep original documents. An owner or admin can set this up from the Workspaces page.",
   retention_disabled:

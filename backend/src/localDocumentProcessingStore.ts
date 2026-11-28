@@ -921,7 +921,7 @@ export function createDocumentProcessingStore(
  * Persist completion of a packet that is extracting its children once its last remaining
  * child finishes. Call it in the same transaction as the child's lifecycle change.
  */
-export function settleDocumentPacket(database: Database, packetId: string, updatedAt: string): boolean {
+function settleDocumentPacket(database: Database, packetId: string, updatedAt: string): boolean {
   // One row per distinct outcome keeps the result small for large packets.
   const outcomes = database
     .query<{ status: string | null; deleted: number }, SQLQueryBindings[]>(

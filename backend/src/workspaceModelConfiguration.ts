@@ -151,7 +151,7 @@ export function workspaceModelForRole(
   };
 }
 
-export function configurationUnavailable(): HttpError {
+function configurationUnavailable(): HttpError {
   return new HttpError(
     503,
     "workspace_model_configuration_unavailable",

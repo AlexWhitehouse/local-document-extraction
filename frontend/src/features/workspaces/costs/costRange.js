@@ -14,8 +14,6 @@ const date = (time) => new Date(time).toISOString().slice(0, 10);
 
 export const todayUTC = () => date(Date.now());
 
-export const addDays = (value, days) => date(Date.parse(value) + days * DAY);
-
 export function validCustomRange(from, to, today = todayUTC()) {
   return (
     /^\d{4}-\d{2}-\d{2}$/.test(from) &&

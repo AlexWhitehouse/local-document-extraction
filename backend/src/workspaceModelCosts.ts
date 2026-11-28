@@ -24,7 +24,7 @@ export function createWorkspaceModelCostSchema(database: Database): void {
 }
 
 /** Records each call before transport, then its usage once, like Document model call receipts. */
-export function createWorkspaceModelCostObserver(
+function createWorkspaceModelCostObserver(
   database: Database,
   input: { purpose: WorkspaceModelCostPurpose; model: string; configurationRevision: number; now(): string },
 ): ModelCallObserver {

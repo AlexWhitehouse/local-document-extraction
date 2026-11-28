@@ -95,7 +95,7 @@ export type ProposalGroup = {
 
 export type AssistantOutput = { explanation: string; observations: AssistantObservation[]; groups: ProposalGroup[] };
 
-export class AssistantContractError extends Error {
+class AssistantContractError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "AssistantContractError";
@@ -898,7 +898,7 @@ function columnSchemaRows(target: string, before: JsonValue[], after: JsonValue[
   return rows;
 }
 
-export function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow[] {
+function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow[] {
   if (op.op === "set_template")
     return Object.entries(op.set).map(([key, value]) => ({
       target: "Template",

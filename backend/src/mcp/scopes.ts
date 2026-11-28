@@ -22,7 +22,3 @@ export const MCP_SCOPE_DESCRIPTIONS = [
 export type McpScope = (typeof MCP_SCOPE_DESCRIPTIONS)[number]["id"];
 
 export const MCP_SCOPES = MCP_SCOPE_DESCRIPTIONS.map((scope) => scope.id);
-
-export function isMcpScope(value: string): value is McpScope {
-  return MCP_SCOPES.some((scope) => scope === value);
-}

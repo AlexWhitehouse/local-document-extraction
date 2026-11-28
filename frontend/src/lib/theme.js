@@ -5,9 +5,9 @@ const THEME_STORAGE_KEY = "studio.theme";
 
 const LIGHT_QUERY = "(prefers-color-scheme: light)";
 
-export const THEME_PREFERENCES = ["system", "light", "dark"];
+const THEME_PREFERENCES = ["system", "light", "dark"];
 
-export const DEFAULT_THEME_PREFERENCE = "dark";
+const DEFAULT_THEME_PREFERENCE = "dark";
 
 export function readThemePreference() {
   // Reading window.localStorage itself can throw (blocked site data), so it stays inside the try.

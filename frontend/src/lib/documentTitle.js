@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 
-export const APP_NAME = "Studio";
+const APP_NAME = "Studio";
 
 // "{item} · {page} · {workspace} — Studio", leaving out any part that is missing.
 export function formatDocumentTitle({ item = "", page = "", workspace = "" } = {}) {

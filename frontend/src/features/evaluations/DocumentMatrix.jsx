@@ -65,7 +65,7 @@ export function FieldFilters({ value, onChange, editing = false }) {
 }
 
 // The candidate column head for one document's comparison.
-export function CandidateHead({
+function CandidateHead({
   candidate,
   menuCandidate = candidate,
   index,

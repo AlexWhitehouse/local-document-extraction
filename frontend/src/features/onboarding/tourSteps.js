@@ -1,7 +1,7 @@
 import { getDataTypeLabel, validateTemplateJsonPayload } from "../templates/templateFields.js";
 
 // Steps describe UI intent; completion comes from the live feature controllers.
-export const TOUR_STEPS = [
+const TOUR_STEPS = [
   {
     id: "create-workspace",
     title: "A space for your documents",

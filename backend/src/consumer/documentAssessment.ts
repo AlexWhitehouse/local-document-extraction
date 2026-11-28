@@ -36,7 +36,7 @@ export const DOCUMENT_ASSESSMENT_LIMITS = Object.freeze({
   feedbackBytes: 16 * 1024,
 });
 
-export class DocumentAssessmentLimitError extends Error {
+class DocumentAssessmentLimitError extends Error {
   code = "document_assessment_limit_exceeded" as const;
 }
 
