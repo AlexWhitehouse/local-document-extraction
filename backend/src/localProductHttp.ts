@@ -30,7 +30,8 @@ import {
   type ProductServices,
 } from "./localProductHttpAccess";
 import { commitProductWrite } from "./localProductWriteBatch";
-import type { RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
+import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
+import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
 import type { LocalSourceFileStore } from "./localSourceFileStore";
 import type { WorkspaceSourceStorage, WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
@@ -877,10 +878,6 @@ export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageRes
 
 class SourceStorageUnavailableError extends Error {}
 
-/**
- * Saves a retained original to object storage before its job is accepted. The manifest entry is
- * recorded first so a crash or late write can always be found and cleaned up.
- */
 async function publishRetainedOriginal({
   product,
   destination,
@@ -889,14 +886,13 @@ async function publishRetainedOriginal({
   sourceFileKey,
   sourceMimeType,
   signal,
-  ownerKind = "job",
+  ownerKind,
 }: {
   product: ProductServices;
-  /** Resolved and held when the upload started; null when no bucket was available then. */
-  destination: RetainedObjectDestination | null;
+  destination: HeldRetainedObjectDestination | null;
   workspaceId: string;
   jobId: string;
-  ownerKind?: "job" | "packet";
+  ownerKind: "job" | "packet";
   sourceFileKey: string;
   sourceMimeType: string;
   signal: AbortSignal;
@@ -910,28 +906,25 @@ async function publishRetainedOriginal({
   }
 
   const objectKey = destination.keyFor({ workspaceId, jobId, mimeType: sourceMimeType, ownerKind });
-  objects.manifest.prepare({
+
+  return publishLocalRetainedSourceObject({
+    destination,
+    manifest: objects.manifest,
     objectKey,
-    destinationId: destination.id,
     workspaceId,
     ownerKind,
     ownerId: jobId,
-    byteSize: file.size,
+    file,
+    mimeType: sourceMimeType,
+    signal,
+    onUploadFailure: async ({ error }) => {
+      await deleteLocalSourceFileQuietly(product.sourceFileStore, sourceFileKey);
+
+      if (signal.aborted) throw error;
+      console.warn("Retained original could not be saved to object storage", error);
+      throw new SourceStorageUnavailableError("The original could not be saved");
+    },
   });
-
-  try {
-    await destination.store.put({ key: objectKey, file, mimeType: sourceMimeType });
-    signal.throwIfAborted();
-  } catch (error) {
-    objects.manifest.markDeleting({ objectKey });
-    await deleteLocalSourceFileQuietly(product.sourceFileStore, sourceFileKey);
-
-    if (signal.aborted) throw error;
-    console.warn("Retained original could not be saved to object storage", error);
-    throw new SourceStorageUnavailableError("The original could not be saved");
-  }
-
-  return objectKey;
 }
 
 function ensureStarterTemplate(

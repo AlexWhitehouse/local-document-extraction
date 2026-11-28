@@ -333,6 +333,30 @@ test("a storage outage during save keeps nothing selectable and leaves only reco
   expect((await h.save("op_outage")).status).toBe(201);
 });
 
+test("manifest preparation failures preserve each API's error mapping and prevent the PUT", async () => {
+  const h = await harness({
+    manifestOverride: {
+      prepare: () => {
+        throw new Error("control database I/O error");
+      },
+    },
+  });
+
+  const library = await h.save("op_manifest_unavailable");
+  expect(library.status).toBe(503);
+  expect(await library.json()).toMatchObject({ error: { code: "source_unavailable" } });
+  expect(library.headers.get("retry-after")).toBe("5");
+  expect(h.product((store) => store.getEvaluationDocumentSaveReceipt("op_manifest_unavailable"))).toBeNull();
+  expect(await h.uploads()).toEqual([]);
+
+  const submission = await h.submitJob();
+  expect(submission.status).toBe(500);
+  expect(await submission.json()).toMatchObject({ error: { code: "document_submission_failed" } });
+  expect(h.product((store) => store.listExtractionJobs({ limit: 10 }))).toEqual([]);
+  expect(h.s3.state.puts).toBe(0);
+  expect(h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
+});
+
 test("recovery links a committed library object whose link was lost and releases uploads no entry references", async () => {
   let failLink = true;
 
