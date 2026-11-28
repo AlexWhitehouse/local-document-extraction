@@ -1,12 +1,13 @@
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { renderPdfPages } from "./lib/pdfPageOperations";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { Database } from "bun:sqlite";
-import { defaultGoProcessorBinary, startGoProcessor } from "./goProcessor";
+import { startGoProcessor } from "./goProcessor";
+import { readLocalConfiguration } from "./localConfiguration";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
@@ -14,7 +15,9 @@ import { createLocalExtractionRunner } from "./localExtractionRunner";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { parseJson, isJsonObject, isNumber, isJsonArray, isString } from "../../shared/json";
 
-const binary = process.env.GO_PROCESSOR_TEST_BINARY || defaultGoProcessorBinary;
+const processorConfiguration = readLocalConfiguration({
+  environment: { GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_TEST_BINARY },
+}).goProcessor;
 
 const goTest = test;
 
@@ -84,7 +87,7 @@ async function fixture(mode: "success" | "retry" | "reject" | "no_match" | "bad_
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
-  const processor = await startGoProcessor(binary!, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe });
+  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe });
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
@@ -376,11 +379,87 @@ goTest("invalid extraction output records usage before scheduling its existing d
 }, 15000);
 
 
+test.each([
+  { model: undefined, extraction: undefined, forwarded: "96", starts: true },
+  { model: "", extraction: undefined, forwarded: "", starts: true },
+  { model: "0", extraction: undefined, forwarded: "0", starts: false },
+  { model: "abc", extraction: undefined, forwarded: "abc", starts: false },
+  { model: "1.5", extraction: undefined, forwarded: "1.5", starts: false },
+  { model: "-1", extraction: undefined, forwarded: "-1", starts: false },
+  { model: "5000", extraction: undefined, forwarded: "5000", starts: false },
+  { model: "3", extraction: undefined, forwarded: "3", starts: true },
+  { model: undefined, extraction: "", forwarded: "", starts: true },
+  { model: undefined, extraction: "5", forwarded: "5", starts: true },
+  { model: "3", extraction: "5", forwarded: "3", starts: true, relaunch: true },
+  { model: "", extraction: "5", forwarded: "", starts: true },
+  { model: undefined, extraction: "5000", forwarded: "5000", starts: false },
+])("Go processor starts=$starts and receives '$forwarded' with model=$model and extraction=$extraction", async ({
+  model, extraction, forwarded, starts, relaunch,
+}) => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-capacity-"));
+  const wrapper = join(stateDirectory, "record-capacity");
+  const recorded = join(stateDirectory, "temporary", "submissions", "model-concurrency");
+
+  const configuration = readLocalConfiguration({
+    environment: {
+      GO_PROCESSOR_BINARY: wrapper,
+      GO_MODEL_CONCURRENCY: model,
+      EXTRACTION_MAX_CONCURRENCY: extraction,
+      EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000",
+    },
+  });
+
+  let processor: Awaited<ReturnType<typeof startGoProcessor>> | undefined;
+
+  try {
+    await Bun.write(wrapper, `#!/bin/sh
+printf '%s' "$GO_MODEL_CONCURRENCY" > "$GO_PROCESSOR_PAGE_CACHE/../model-concurrency"
+exec "$(dirname "$0")/processor"
+`);
+    await chmod(wrapper, 0o700);
+    await symlink(resolve(processorConfiguration.binary), join(stateDirectory, "processor"));
+
+    const starting = startGoProcessor(configuration.goProcessor, {
+      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+    });
+
+    if (starts) {
+      processor = await starting;
+    } else {
+      await expect(starting).rejects.toThrow("Go processor exited before readiness");
+    }
+
+    expect(await Bun.file(recorded).text()).toBe(forwarded);
+
+    if (relaunch && processor) {
+      const { pid } = await processor.diagnostics();
+
+      if (!isNumber(pid)) throw new Error("Missing processor PID");
+      await rm(recorded);
+      process.kill(pid, "SIGKILL");
+      const deadline = Date.now() + 2000;
+      let replacementPid;
+
+      do {
+        await Bun.sleep(10);
+        replacementPid = (await processor.diagnostics()).pid;
+      } while (replacementPid === pid && Date.now() < deadline);
+
+      expect(replacementPid).not.toBe(pid);
+      expect(await Bun.file(recorded).text()).toBe(forwarded);
+    }
+  } finally {
+    await processor?.close();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
 test("a missing processor fails startup clearly without selecting another engine", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "missing-go-processor-"));
 
   try {
-    await expect(startGoProcessor(join(stateDirectory, "missing-binary"), {
+    await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
       stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");

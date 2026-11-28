@@ -219,6 +219,15 @@ export function readLocalConfiguration({
   if (extractionMaxConcurrency > extractionMaximumConcurrency)
     throw new Error("EXTRACTION_MAX_CONCURRENCY must not exceed EXTRACTION_MAX_CONCURRENCY_LIMIT.");
 
+  const extractionMaxWaiting = normalizeExtractionMaxWaiting(Number(env.GO_MODEL_CONCURRENCY ?? extractionMaxConcurrency));
+
+  const goProcessor = {
+    binary: env.GO_PROCESSOR_BINARY || resolve(repositoryRoot, "backend-go/bin/document-extraction"),
+    // Preserve the Go environment contract, including empty values and Go's own
+    // validation of supplied values. Derived local permits only feed the queue.
+    modelConcurrencyEnv: env.GO_MODEL_CONCURRENCY ?? env.EXTRACTION_MAX_CONCURRENCY ?? "96",
+  };
+
   const { memoryLimitRatio: localMemoryLimitRatio, preparationMaxBytes: modelPreparationMaxBytes } =
     readLocalMemoryLimits(env, totalMemoryBytes);
 
@@ -235,6 +244,8 @@ export function readLocalConfiguration({
     extractionRetryDelayMs: integer("EXTRACTION_RETRY_DELAY_MS", 1000, 1, 2147483647),
     extractionMaxConcurrency,
     extractionMaximumConcurrency,
+    extractionMaxWaiting,
+    goProcessor,
     extractionMaxBuffered: integer("EXTRACTION_MAX_BUFFERED", 10000),
     extractionReconcileIntervalMs: integer("EXTRACTION_RECONCILE_INTERVAL_MS", 60000, 1, 2147483647),
     submissionMaxConcurrency: integer("SUBMISSION_MAX_CONCURRENCY", 24),
@@ -271,6 +282,10 @@ export function readLocalConfiguration({
 }
 
 export type LocalConfiguration = ReturnType<typeof readLocalConfiguration>;
+
+export function normalizeExtractionMaxWaiting(value = 1_500): number {
+  return Number.isSafeInteger(value) && value > 0 ? value : 1_500;
+}
 
 /**
  * Source file retention is distinct from processing cleanup: FAILED_SOURCE_RETENTION_MS and

@@ -1,3 +1,5 @@
+import { normalizeExtractionMaxWaiting } from "./localConfiguration";
+
 export type LocalQueuedExtractionJob = {
   job_id: string;
   workspace_id: string;
@@ -149,7 +151,7 @@ const nextStage = (queue: WorkspaceQueue, previousPacket: boolean | undefined): 
 export function createLocalExtractionQueue({
   maxBuffered = 10_000,
   maxConcurrent = 16,
-  maxWaiting = 1_500,
+  maxWaiting,
   now = Date.now,
   scheduleTimer = (handler, delayMs) => setTimeout(handler, delayMs),
   cancelTimer = (timer) => clearTimeout(timer),
@@ -189,7 +191,7 @@ export function createLocalExtractionQueue({
   let inFlight = 0;
   let drainConcurrency = currentMaxConcurrent;
   const resumptions: Array<() => void> = [];
-  const waitingLimit = Number.isSafeInteger(maxWaiting) && maxWaiting > 0 ? maxWaiting : 1_500;
+  const waitingLimit = normalizeExtractionMaxWaiting(maxWaiting);
   let pending = 0;
   let overflowed = false;
   const activeByWorkspace = new Map<string, number>();

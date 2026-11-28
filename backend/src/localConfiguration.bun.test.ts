@@ -225,3 +225,15 @@ test("Go local concurrency scales with CPU and response memory, independently of
   const explicit = readLocalConfiguration({ environment: { ...environment, EXTRACTION_MAX_CONCURRENCY: "12" }, cpuCount: 6, totalMemoryBytes: 12 * 1024 ** 3 });
   expect(explicit.extractionMaxConcurrency).toBe(12);
 });
+
+test.each(["0", "abc", "1.5", "-1", "5000"])("invalid local processing permits fail configuration: %s", (value) => {
+  expect(() => read({ EXTRACTION_MAX_CONCURRENCY: value })).toThrow("EXTRACTION_MAX_CONCURRENCY");
+});
+
+test("an empty Go binary override uses the default and a nonempty path is passed through", () => {
+  const binary = "/tmp/document-extraction-config-test/backend-go/bin/document-extraction";
+
+  expect(read().goProcessor.binary).toBe(binary);
+  expect(read({ GO_PROCESSOR_BINARY: "" }).goProcessor.binary).toBe(binary);
+  expect(read({ GO_PROCESSOR_BINARY: "./custom processors/go" }).goProcessor.binary).toBe("./custom processors/go");
+});

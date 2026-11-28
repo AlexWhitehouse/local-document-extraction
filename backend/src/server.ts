@@ -1,4 +1,4 @@
-import { defaultGoProcessorBinary, startGoProcessor } from "./goProcessor";
+import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
 import { getModelPreparationSnapshot } from "./consumer/modelGateway";
@@ -167,7 +167,7 @@ const workspaceConcurrencyLimits = createLocalWorkspaceConcurrencyLimits({
 
 const localExtractionQueue = createLocalExtractionQueue({
   maxBuffered: extractionMaxBuffered,
-  maxWaiting: Number(process.env.GO_MODEL_CONCURRENCY ?? extractionMaxConcurrency),
+  maxWaiting: configuration.extractionMaxWaiting,
   maxConcurrent: extractionMaxConcurrency,
   getWorkspaceMaxConcurrent: workspaceConcurrencyLimits.get,
   onWorkspaceIdle: (workspaceId) => refillExtraction(workspaceId),
@@ -313,7 +313,7 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
 
 await localWorkspaceDeletion.reconcileInterruptedDeletions();
 
-const goProcessor = await startGoProcessor(process.env.GO_PROCESSOR_BINARY || defaultGoProcessorBinary, {
+const goProcessor = await startGoProcessor(configuration.goProcessor, {
   productAnalytics: localProductAnalytics,
   stateDirectory,
   sourceFiles: localSourceFiles,

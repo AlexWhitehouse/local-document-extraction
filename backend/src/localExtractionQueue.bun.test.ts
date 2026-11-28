@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { createLocalExtractionQueue } from "./localExtractionQueue";
+import { readLocalConfiguration } from "./localConfiguration";
 
 test("the local extraction queue notifies asynchronous handlers without delaying submission scheduling", async () => {
   const queue = createLocalExtractionQueue();
@@ -348,6 +349,44 @@ test("packet backlog and extraction alternate without starving either stage or r
   await queue.waitForIdle();
   expect(order).toEqual(["packet_1", "child_1", "packet_2", "child_2", "packet_3", "child_3"]);
   await queue.close();
+});
+
+test.each([
+  { environment: {}, waiting: 8 },
+  { environment: { GO_MODEL_CONCURRENCY: "" }, waiting: 1_500 },
+  { environment: { GO_MODEL_CONCURRENCY: "0" }, waiting: 1_500 },
+  { environment: { GO_MODEL_CONCURRENCY: "abc" }, waiting: 1_500 },
+  { environment: { GO_MODEL_CONCURRENCY: "1.5" }, waiting: 1_500 },
+  { environment: { GO_MODEL_CONCURRENCY: "-1" }, waiting: 1_500 },
+  { environment: { GO_MODEL_CONCURRENCY: "5000" }, waiting: 5_000 },
+  { environment: { GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "" }, waiting: 8 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5" }, waiting: 5 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "" }, waiting: 1_500 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "5000", EXTRACTION_MAX_CONCURRENCY_LIMIT: "5000" }, waiting: 5_000 },
+])("the installation's queue admits up to $waiting suspended jobs with $environment", async ({ environment, waiting }) => {
+  const configuration = readLocalConfiguration({ environment, cpuCount: 1, totalMemoryBytes: 1024 ** 3 });
+
+  const queue = createLocalExtractionQueue({
+    maxConcurrent: configuration.extractionMaxConcurrency,
+    maxWaiting: configuration.extractionMaxWaiting,
+  });
+
+  const release = Promise.withResolvers<void>();
+
+  queue.subscribe(async (_, capacity) => {
+    capacity.suspend();
+    await release.promise;
+  });
+
+  try {
+    for (let index = 0; index <= waiting; index++) await queue.schedule(job(`waiting_${index}`, "workspace_a"));
+    expect(queue.snapshot()).toMatchObject({ active: 0, waiting, pending: 1 });
+  } finally {
+    release.resolve();
+    await queue.close();
+  }
 });
 
 test("provider waits release local permits but retain job ownership and shutdown waits", async () => {

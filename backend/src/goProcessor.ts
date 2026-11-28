@@ -4,18 +4,19 @@ import { hasFilesystemErrorCode } from "./localStatePaths";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, mkdtemp, rm, readdir, statfs } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
 import { createGoProcessingSession, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
-
-export const defaultGoProcessorBinary = fileURLToPath(new URL("../../backend-go/bin/document-extraction", import.meta.url));
+import type { LocalConfiguration } from "./localConfiguration";
 
 /** A private authenticated callback listener keeps product stores owned by Bun.
  * No callback route is exposed by the public application server.
  */
-export async function startGoProcessor(binary: string, options: GoProcessingOptions) {
+export async function startGoProcessor(
+  { binary, modelConcurrencyEnv }: LocalConfiguration["goProcessor"],
+  options: GoProcessingOptions,
+) {
   if (!(await Bun.file(binary).exists())) throw new Error(`Go processor missing at ${binary}. Run bun run build before starting the application.`);
 
   const token = randomBytes(32).toString("hex");
@@ -72,7 +73,7 @@ export async function startGoProcessor(binary: string, options: GoProcessingOpti
         GO_RESPONSE_BUFFER_MIB: process.env.GO_RESPONSE_BUFFER_MIB ?? String(Math.max(64, Math.min(512, Math.floor(totalmem() / (16 * 1024 * 1024))))),
         GO_PREPARED_ARTIFACT_MIB: process.env.GO_PREPARED_ARTIFACT_MIB ?? String(artifactMiB),
         GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? String(Math.max(1, Math.min(cpus().length, Math.floor(totalmem() / (4 * 384 * 1024 * 1024))))),
-        GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? process.env.EXTRACTION_MAX_CONCURRENCY ?? "96",
+        GO_MODEL_CONCURRENCY: modelConcurrencyEnv,
       },
       stdin: "pipe", stdout: "pipe", stderr: "inherit",
     });
