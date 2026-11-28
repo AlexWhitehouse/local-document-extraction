@@ -217,7 +217,7 @@ func TestUsageReceiptContract(t *testing.T) {
 				}
 			}))
 			t.Cleanup(server.Close)
-			engine := &Engine{Transport: NewTransport(nil, nil, 1, 1<<20, 1<<20)}
+			engine := NewEngine(NewTransport(nil, nil, 1, 1<<20, 1<<20))
 			if err := engine.Run(t.Context(), RunRequest{Bridge: server.URL, Workspace: "workspace", Directory: t.TempDir()}); err != nil {
 				t.Fatal(err)
 			}

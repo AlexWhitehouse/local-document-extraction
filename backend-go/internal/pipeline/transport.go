@@ -98,21 +98,7 @@ func (t *Transport) turn(ctx context.Context, workspace string, b *Bridge) (func
 		}
 		t.mu.Unlock()
 	}
-	err := b.Wait(ctx, func() bool {
-		select {
-		case turn.slot <- struct{}{}:
-			return true
-		default:
-			return false
-		}
-	}, func() error {
-		select {
-		case turn.slot <- struct{}{}:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
+	err := b.waitForSlot(ctx, turn.slot)
 	if err != nil {
 		releaseRef()
 		return nil, err
@@ -463,21 +449,7 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		}
 		defer release()
 	}
-	err = b.Wait(ctx, func() bool {
-		select {
-		case t.slots <- struct{}{}:
-			return true
-		default:
-			return false
-		}
-	}, func() error {
-		select {
-		case t.slots <- struct{}{}:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
+	err = b.waitForSlot(ctx, t.slots)
 	if err != nil {
 		return nil, err
 	}

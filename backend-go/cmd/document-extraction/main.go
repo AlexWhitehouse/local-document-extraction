@@ -67,9 +67,10 @@ func main() {
 	if cacheDirectory == "" {
 		cacheMiB = 0
 	}
-	engine := &pipeline.Engine{Transport: pipeline.NewTransport(pool, renderer, positive("GO_MODEL_CONCURRENCY", 96), int64(artifactMiB-cacheMiB)<<20, int64(responseMiB)<<20)}
+	transport := pipeline.NewTransport(pool, renderer, positive("GO_MODEL_CONCURRENCY", 96), int64(artifactMiB-cacheMiB)<<20, int64(responseMiB)<<20)
+	engine := pipeline.NewEngine(transport)
 	if cacheMiB > 0 {
-		engine.Transport.EnablePageCache(cacheDirectory, int64(cacheMiB)<<20)
+		transport.EnablePageCache(cacheDirectory, int64(cacheMiB)<<20)
 		defer os.RemoveAll(cacheDirectory)
 	}
 	mux := http.NewServeMux()
@@ -88,7 +89,7 @@ func main() {
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"renderer": renderer.Stats(), "page_cache": engine.Transport.PageCacheStats(), "render_operations": renderer.Operations.Load(), "materialize_operations": pool.Operations.Load(), "response_buffer_bytes": engine.Transport.Responses.Used(), "prepared_artifact_bytes": engine.Transport.Artifacts.Used(), "model_in_flight": engine.Transport.InFlight.Load(), "uploading": engine.Transport.Uploading.Load(), "pid": os.Getpid(), "active": engine.Active.Load(), "completed": engine.Completed.Load(), "failed": engine.Failed.Load(), "pdf_operations": pool.Operations.Load() + renderer.Operations.Load(), "pdf_process_starts": pool.Starts.Load() + renderer.Starts.Load()})
+		json.NewEncoder(w).Encode(map[string]any{"renderer": renderer.Stats(), "page_cache": transport.PageCacheStats(), "render_operations": renderer.Operations.Load(), "materialize_operations": pool.Operations.Load(), "response_buffer_bytes": transport.Responses.Used(), "prepared_artifact_bytes": transport.Artifacts.Used(), "model_in_flight": transport.InFlight.Load(), "uploading": transport.Uploading.Load(), "pid": os.Getpid(), "active": engine.Active.Load(), "completed": engine.Completed.Load(), "failed": engine.Failed.Load(), "pdf_operations": pool.Operations.Load() + renderer.Operations.Load(), "pdf_process_starts": pool.Starts.Load() + renderer.Starts.Load()})
 	})
 	root, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
@@ -98,7 +99,7 @@ func main() {
 		for {
 			select {
 			case now := <-ticker.C:
-				engine.Transport.PrunePages(now)
+				transport.PrunePages(now)
 			case <-root.Done():
 				return
 			}
