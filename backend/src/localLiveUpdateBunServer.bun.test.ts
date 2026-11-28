@@ -82,9 +82,9 @@ test("the Bun server keeps a bounded receive-only Workspace socket and delivers 
     const oversizedInbound = await openSocket(server.port!);
     const oversizedClose = closed(oversizedInbound);
     oversizedInbound.send("x".repeat(LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY.maxPayloadLength + 1));
-    // Bun 1.4 enforces maxPayloadLength by terminating the connection; the
-    // browser-facing client observes the runtime close as 1006, not a 1009 frame.
-    await expect(oversizedClose).resolves.toBe(1006);
+    // Since Bun 1.4.4, maxPayloadLength sends a 1009 (Message Too Big) close frame
+    // instead of dropping the connection, which clients observed as 1006.
+    await expect(oversizedClose).resolves.toBe(1009);
     await waitFor(() => hub.diagnostics().connections.open === 0);
     expect(hub.diagnostics().connections).toMatchObject({ open: 0, opened: 3, closed: 3 });
     expect(server.pendingWebSockets).toBe(0);

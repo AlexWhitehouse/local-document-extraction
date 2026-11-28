@@ -39,7 +39,7 @@ This command compares published packages without installing or updating them. Re
 
 ## New releases have to wait three days
 
-`bunfig.toml` rejects package versions published less than three days (259,200 seconds) earlier. This delay gives the community time to identify malicious releases. The only permanent exception is `bun-types`. Its version must match the repository's Bun version exactly.
+`bunfig.toml` rejects package versions published less than three days earlier (`minimumReleaseAge = "3d"`). This delay gives the community time to identify malicious releases. The only permanent exception is `bun-types`. Its version must match the repository's Bun version exactly.
 
 For an urgent security fix, `--minimum-release-age=0` can bypass the delay for that change. The change still requires a package diff, production audit, focused tests, and the complete checks. Do not add broad or transitive exceptions for routine upgrades.
 
