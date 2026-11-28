@@ -99,9 +99,7 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 		}
 		paths = append(paths, path)
 		bytes += page.bytes
-		page.lastUsed = time.Now()
-		element.Value = page
-		c.order.MoveToFront(element)
+		c.touch(element, page)
 	}
 	c.hits.Add(uint64(len(keys)))
 	return paths, bytes, nil
@@ -115,10 +113,7 @@ func (c *pageCache) put(keys, paths []string) {
 	defer c.mu.Unlock()
 	for i, key := range keys {
 		if element := c.entries[key]; element != nil {
-			page := element.Value.(cachedPage)
-			page.lastUsed = time.Now()
-			element.Value = page
-			c.order.MoveToFront(element)
+			c.touch(element, element.Value.(cachedPage))
 			continue
 		}
 		info, err := os.Stat(paths[i])
@@ -127,13 +122,9 @@ func (c *pageCache) put(keys, paths []string) {
 		}
 		for c.bytes+info.Size() > c.limit {
 			oldest := c.order.Back()
-			page := oldest.Value.(cachedPage)
-			if os.Remove(page.path) != nil {
+			if !c.removeEntry(oldest) {
 				return
 			}
-			c.bytes -= page.bytes
-			delete(c.entries, page.key)
-			c.order.Remove(oldest)
 		}
 		file, err := os.CreateTemp(c.directory, "page-")
 		if err != nil {
@@ -150,21 +141,31 @@ func (c *pageCache) put(keys, paths []string) {
 	}
 }
 
+// The caller holds c.mu when updating recency or deleting entries.
+func (c *pageCache) touch(element *list.Element, page cachedPage) {
+	page.lastUsed = time.Now()
+	element.Value = page
+	c.order.MoveToFront(element)
+}
+
+func (c *pageCache) removeEntry(element *list.Element) bool {
+	page := element.Value.(cachedPage)
+	if os.Remove(page.path) != nil {
+		return false
+	}
+	c.bytes -= page.bytes
+	delete(c.entries, page.key)
+	c.order.Remove(element)
+	return true
+}
+
 func (c *pageCache) remove(keys []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, key := range keys {
-		element := c.entries[key]
-		if element == nil {
-			continue
+		if element := c.entries[key]; element != nil {
+			c.removeEntry(element)
 		}
-		page := element.Value.(cachedPage)
-		if os.Remove(page.path) != nil {
-			continue
-		}
-		c.bytes -= page.bytes
-		delete(c.entries, key)
-		c.order.Remove(element)
 	}
 }
 
@@ -182,11 +183,7 @@ func (t *Transport) PrunePages(now time.Time) {
 			break
 		}
 		previous := element.Prev()
-		if os.Remove(page.path) == nil {
-			c.bytes -= page.bytes
-			delete(c.entries, page.key)
-			c.order.Remove(element)
-		}
+		c.removeEntry(element)
 		element = previous
 	}
 }
