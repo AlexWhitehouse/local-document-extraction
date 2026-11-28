@@ -10,6 +10,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -392,6 +393,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
 
     for (const options of [
       ["--install-dir", "/"],
+      ["--install-dir", "/home"],
       ["--config-dir", process.env.HOME!],
       ["--state-dir", tmpdir()],
       ["--config-dir", alias],
@@ -401,6 +403,18 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
       const result = await install(options);
       expect(result.code).not.toBe(0);
       expect(result.output).toMatch(/dedicated|non-overlapping/);
+    }
+
+    if (process.platform === "darwin") {
+      const dataVolumeAlias = join("/System/Volumes/Data", await realpath(root));
+      const aliasStats = await stat(dataVolumeAlias).catch(() => null);
+      const rootStats = await stat(root);
+
+      if (aliasStats?.dev === rootStats.dev && aliasStats.ino === rootStats.ino) {
+        const result = await install(["--state-dir", join(dataVolumeAlias, "nested-state")]);
+        expect(result.output).toContain("non-overlapping");
+        expect(result.code).not.toBe(0);
+      }
     }
 
     expect((await stat(process.env.HOME!)).mode).toBe(homeMode);
