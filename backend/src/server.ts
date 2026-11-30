@@ -16,6 +16,7 @@ import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
+import { scheduledInstallationExport } from "./localScheduledExport";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
@@ -598,59 +599,61 @@ const managedNetworkAddress = configuration.machineAddress;
 
 const managesNetworkPostgres = managedNetworkAddress && configuration.managedServices.includes("postgres");
 
+const recurringTasks = [
+  ...(managesNetworkPostgres ? [{
+    name: "managed-postgres-access",
+    intervalMs: 1_000,
+    run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.serviceStateDirectory, () =>
+      reloadManagedPostgres(configuration.serviceStateDirectory),
+    ),
+  }] : []),
+  ...(managedNetworkAddress && configuration.managedServices.length ? [{
+    name: "managed-service-certificates",
+    intervalMs: 24 * 60 * 60_000,
+    run: async () => {
+      const renewed = await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
+        "127.0.0.1", configuration.host, managedNetworkAddress,
+      ]);
+
+      if (renewed.includes("postgres")) reloadManagedPostgres(configuration.serviceStateDirectory);
+    },
+  }] : []),
+  { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
+  { name: "source-staging", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFiles.sweepStaging },
+  { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
+  { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
+  { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+  { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
+    deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
+  { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
+  {
+    name: "stale-machines",
+    intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
+    run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
+  },
+  { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
+    await maintenancePostgres.db.run(
+      `WITH expired AS (
+         SELECT id FROM "session" WHERE "expiresAt" <= clock_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED
+       ) DELETE FROM "session" WHERE id IN (SELECT id FROM expired)`,
+    );
+    await maintenancePostgres.db.run(
+      `WITH expired AS (
+         SELECT ctid FROM scheduled_task_items WHERE claim_expires_at <= clock_timestamp()
+         LIMIT 1000 FOR UPDATE SKIP LOCKED
+       ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
+    );
+    await application.maintainMcp(runItem);
+  } },
+].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));
+
 const scheduledTasks = await startLocalScheduledTasks({
   db: maintenancePostgres.db,
   machineId,
   leaseMs: coordination.leaseMs,
   renewalMs: coordination.renewalMs,
   pollMs: coordination.taskPollMs,
-  tasks: [
-    ...(managesNetworkPostgres ? [{
-      name: "managed-postgres-access",
-      intervalMs: 1_000,
-      run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.serviceStateDirectory, () =>
-        reloadManagedPostgres(configuration.serviceStateDirectory),
-      ),
-    }] : []),
-    ...(managedNetworkAddress && configuration.managedServices.length ? [{
-      name: "managed-service-certificates",
-      intervalMs: 24 * 60 * 60_000,
-      run: async () => {
-        const renewed = await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
-          "127.0.0.1", configuration.host, managedNetworkAddress,
-        ]);
-
-        if (renewed.includes("postgres")) reloadManagedPostgres(configuration.serviceStateDirectory);
-      },
-    }] : []),
-    { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
-    { name: "source-staging", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFiles.sweepStaging },
-    { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
-    { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
-    { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
-    { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
-      deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
-    { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
-    {
-      name: "stale-machines",
-      intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
-      run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
-    },
-    { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
-      await maintenancePostgres.db.run(
-        `WITH expired AS (
-           SELECT id FROM "session" WHERE "expiresAt" <= clock_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED
-         ) DELETE FROM "session" WHERE id IN (SELECT id FROM expired)`,
-      );
-      await maintenancePostgres.db.run(
-        `WITH expired AS (
-           SELECT ctid FROM scheduled_task_items WHERE claim_expires_at <= clock_timestamp()
-           LIMIT 1000 FOR UPDATE SKIP LOCKED
-         ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
-      );
-      await application.maintainMcp(runItem);
-    } },
-  ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs })),
+  tasks: [...recurringTasks, scheduledInstallationExport(maintenancePostgres.db, configuration.serviceBinaryDirectory)],
 });
 
 let reconciling: Promise<void> | undefined;

@@ -383,6 +383,7 @@ describe("macOS/Linux release installer", () => {
           ["Google sign-in? [y/N]: ", "\n"],
           ["with Cloudflare? [y/N]: ", "\n"],
           ["Keep original documents? [y/N]: ", "\n"],
+          ["Schedule daily exports to a local folder? [y/N]: ", "\n"],
           ["Recovery kit output path (Enter for ", "\n"],
           ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
           ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
@@ -395,7 +396,7 @@ describe("macOS/Linux release installer", () => {
       );
 
       passed(result);
-      expect(result.answered).toBe(8);
+      expect(result.answered).toBe(9);
       const running = JSON.parse(await readFile(join(installRoot, "running.json"), "utf8"));
       const health = await fetch(`${running.origin}/v1/health`);
       const details = await health.json();
@@ -630,6 +631,12 @@ describe("macOS/Linux release installer", () => {
           ["From name [Document Extraction]: ", "Installer Test\n"],
           ["email and password? [Y/n]: ", "y\n"],
           ["Keep original documents? [y/N]: ", "y\n"],
+          ["Schedule daily exports to a local folder? [y/N]: ", "y\n"],
+          ["Start time on this machine (HH:MM) [02:00]: ", "\n"],
+          ["Export folder [", "\n"],
+          ["Archives to keep [7]: ", "\n"],
+          ["Archive passphrase (hidden): ", "installer-schedule-passphrase\n"],
+          ["Repeat the passphrase (hidden): ", "installer-schedule-passphrase\n"],
           ["Recovery kit output path (Enter for ", "\n"],
           ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
           ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
@@ -642,9 +649,11 @@ describe("macOS/Linux release installer", () => {
       );
 
       passed(result);
-      expect(result.answered).toBe(17);
+      expect(result.answered).toBe(23);
       expect(result.output).not.toContain(googleSecret);
       expect(result.output).not.toContain(emailToken);
+      expect(result.output).not.toContain("installer-schedule-passphrase");
+      expect(result.output).toContain("Scheduled exports enabled.");
       const savedPath = join(configRoot, "config.env");
       const saved = await readFile(savedPath, "utf8");
       expect((await stat(savedPath)).mode & 0o777).toBe(0o600);
@@ -880,7 +889,9 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     expect((await command([launcher, "status"])).code).toBe(3);
 
     const exported = join(temporary, "installer-snapshot.dxa");
+    const automaticFolder = join(temporary, "automatic exports");
     const passphrase = "synthetic-export-passphrase";
+    let scheduledArchive: string;
 
     const terminalOptions = {
       cwd: repository,
@@ -899,6 +910,65 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
       passed(result);
       expect(result.output).not.toContain(passphrase);
       expect((await stat(exported)).mode & 0o777).toBe(0o600);
+
+      const scheduled = await inTerminal([launcher, "export", "schedule"], [
+        ["Export interval in hours (24 for daily) [24]: ", "\n"],
+        ["Start time on this machine (HH:MM) [02:00]: ", "\n"],
+        ["Destination (1 for local folder, 2 for S3-compatible bucket) [1]: ", "\n"],
+        ["Export folder [", automaticFolder + "\n"],
+        ["Archives to keep [7]: ", "\n"],
+        ["Archive passphrase (hidden): ", passphrase + "\n"],
+        ["Repeat the passphrase (hidden): ", passphrase + "\n"],
+      ], terminalOptions);
+
+      passed(scheduled);
+      expect(scheduled.output).not.toContain(passphrase);
+      const { db, close } = createPostgresMaintenanceDatabase(new URL(parseConfigurationValues(original).DOCUMENT_EXTRACTION_POSTGRES_URL!));
+
+      try {
+        const schedule = await db.get<{ encrypted_passphrase: string }>("SELECT encrypted_passphrase FROM installation_export_schedule");
+
+        if (!schedule) throw new Error("The launcher did not save the schedule.");
+        expect(schedule.encrypted_passphrase).not.toContain(passphrase);
+
+        await db.run(`UPDATE installation_export_schedule SET configured_at = clock_timestamp() - interval '3 days',
+          encrypted_passphrase = 'invalid'`);
+        await db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp() WHERE name = 'installation-export'");
+        const failedDeadline = Date.now() + 15_000;
+
+        while (!await db.get("SELECT 1 FROM installation_export_schedule WHERE last_run_failed")) {
+          if (Date.now() >= failedDeadline) throw new Error("The export worker did not record the failure.");
+          await Bun.sleep(100);
+        }
+
+        for (const diagnostic of ["status", "doctor"]) {
+          const health = await command([launcher, diagnostic]);
+          passed(health);
+          expect(health.output).toContain("scheduled export is overdue");
+          expect(health.output).toContain("last scheduled export run failed");
+        }
+
+        await db.run("UPDATE installation_export_schedule SET encrypted_passphrase = $1", schedule.encrypted_passphrase);
+        await db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp() WHERE name = 'installation-export'");
+        const deadline = Date.now() + 15_000;
+
+        while (!await db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL AND NOT last_run_failed")) {
+          if (Date.now() >= deadline) throw new Error("The scheduled archive did not complete.");
+          await Bun.sleep(100);
+        }
+
+        const health = await command([launcher, "status"]);
+        passed(health);
+        expect(health.output).toContain("Scheduled exports: last successful export");
+        expect(health.output).not.toContain("scheduled export is overdue");
+        expect(health.output).not.toContain("last scheduled export run failed");
+        const saved = (await readdir(automaticFolder)).filter((name) => name.endsWith(".dxa"));
+        expect(saved).toHaveLength(1);
+        scheduledArchive = join(automaticFolder, saved[0]!);
+        expect((await stat(scheduledArchive)).mode & 0o777).toBe(0o600);
+      } finally {
+        await close();
+      }
     } finally {
       passed(await command([launcher, "stop"]));
     }
@@ -910,7 +980,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
 
     const restore = [
       "bash", installerScript, "--archive", archive, "--sha256", checksum,
-      "--restore", exported, "--install-dir", restoredRoot, "--state-dir", restoredState, "--config-dir", restoredConfigDirectory,
+      "--restore", scheduledArchive, "--install-dir", restoredRoot, "--state-dir", restoredState, "--config-dir", restoredConfigDirectory,
     ];
 
     const rejected = await inTerminal([...restore, "--non-interactive"], [

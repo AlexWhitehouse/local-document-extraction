@@ -406,6 +406,19 @@ bash install.sh --restore backup.dxa
 
 Enter the archive passphrase and choose on-machine or hosted services. The installer checks PostgreSQL row counts and installation bucket objects before starting. Keep the existing public URL if browsers should continue to send their saved session cookies.
 
+### Schedule automatic exports
+
+Run `document-extraction export schedule` to choose an interval, start time and destination. The defaults are daily at 02:00 in the setup machine's time zone and seven retained archives. Other intervals repeat after the chosen number of hours. Interactive setup also offers daily exports to a local folder when you choose **On this machine**.
+
+- **Local folder.** To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
+- **S3-compatible bucket.** Create a backup bucket with a different name from the installation bucket. The backup credentials need to list, write, read and delete objects under the backup prefix. Each export worker needs access to the endpoint.
+
+The command verifies the destination before saving it. Keep the passphrase somewhere outside the installation, such as a password manager. The schedule stores it encrypted with the installation's `MODEL_CREDENTIAL_KEY`. Restore a scheduled `.dxa` file with `install.sh --restore` and its passphrase. Set up automatic exports again after a restore.
+
+One eligible machine runs each export while the app is online. The installer supplies PostgreSQL transfer tools on machines with managed PostgreSQL, and `export schedule` installs them on the machine where you configure the schedule. On a machine using remote PostgreSQL, a manual `export --output FILE` also installs the tools. Machines without `pg_dump` skip the task.
+
+After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. It keeps the archive it just saved. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
+
 ### Recover an installation from its existing services
 
 Interactive setup writes a recovery kit using a passphrase you choose. Make another kit after changing service credentials or after unattended setup.

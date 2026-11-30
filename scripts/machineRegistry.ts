@@ -3,6 +3,7 @@ import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnec
 import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
 import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
 import { waitForMachineAdmission } from "./machineJoinTransport";
+import { reportExportSchedule } from "./scheduledInstallationExport";
 
 const { postgresUrl, machineId, managedServices } = readLocalConfiguration();
 
@@ -37,6 +38,10 @@ try {
       const state = machine.update_required ? "update this machine" : machine.draining ? "draining" : "registered";
       console.log(`${machine.operator_name ?? machine.id}  ${machine.address}  ${machine.release}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
     }
+
+    await reportExportSchedule(connection.db);
+  } else if (command === "export-health") {
+    await reportExportSchedule(connection.db);
   } else if (command === "remove" && argument && !rest.length) {
     if (!await removeMachine(parseMachineIdentity(argument).id)) throw new Error("No machine has that ID.");
     console.log(`Removed machine ${argument}.`);

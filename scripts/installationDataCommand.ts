@@ -7,6 +7,7 @@ import { createSetupTerminal } from "./installerConfiguration";
 import { installationDataBinaries } from "./installationDataBinaries";
 import { exportInstallationData } from "./installationExport";
 import { askArchivePassphrase, writeInstallationRecoveryKit } from "./installationRecovery";
+import { configureExportSchedule } from "./scheduledExportSetup";
 import type { Installation } from "./manageInstallation";
 
 export async function installationDataCommand(installation: Installation, command: string, args: string[], moveId?: string) {
@@ -15,10 +16,12 @@ export async function installationDataCommand(installation: Installation, comman
 
   if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
 
-  if ((command === "export" && (args.length !== 2 || args[0] !== "--output" || !args[1])) ||
+  const schedule = command === "export" && args.length === 1 && args[0] === "schedule";
+
+  if ((command === "export" && !schedule && (args.length !== 2 || args[0] !== "--output" || !args[1])) ||
       (command === "recovery-kit" && args.length)) {
     throw new Error(command === "export"
-      ? "Usage: document-extraction export --output FILE"
+      ? "Usage: document-extraction export --output FILE | export schedule"
       : "Usage: document-extraction recovery-kit");
   }
 
@@ -34,7 +37,9 @@ export async function installationDataCommand(installation: Installation, comman
   process.on("SIGTERM", abort);
 
   try {
-    if (command === "export") {
+    if (schedule) {
+      await configureExportSchedule(configuration, terminal, `${installation.root}-exports`, () => installationDataBinaries(installation));
+    } else if (command === "export") {
       const passphrase = await askArchivePassphrase(terminal, true);
       const binaries = await installationDataBinaries(installation);
       terminal.close();

@@ -329,6 +329,10 @@ export function readLocalConfiguration({
   const machineStaleAfterMs = integer("DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS", 600_000, 3_000, 2_147_483_647);
 
   const serviceStateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory);
+
+  const serviceBinaryDirectory = resolve(repositoryRoot,
+    text("DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR") ?? resolve(serviceStateDirectory, "services/bin"));
+
   const serviceCaFile = text("DOCUMENT_EXTRACTION_SERVICE_CA_FILE") ?? servicesCaFile(serviceStateDirectory);
 
   if (objectStorage?.endpoint?.startsWith("https://") && (joinedManagedObjects || managedServices.includes("objects")))
@@ -355,6 +359,7 @@ export function readLocalConfiguration({
     joinedManagedPostgres,
     joinedManagedObjects,
     serviceCaFile,
+    serviceBinaryDirectory,
     metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),
