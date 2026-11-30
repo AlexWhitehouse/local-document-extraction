@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { managedServiceProcess } from "./managedServiceProcesses";
 import {
   checkInstallationPrerequisites,
+  hasSystemErrorCode,
   privateDirectory,
   runApplicationCommand,
   runServiceCommand,
@@ -93,6 +94,19 @@ async function install() {
   const existingConfig = await lstat(join(configDirectory, "config.env")).catch(() => null);
 
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
+
+  for (const marker of ["data/better-auth-secret", "secrets/model-gateway.key"]) {
+    const legacySecret = await lstat(join(state, marker)).catch((error) => {
+      if (!hasSystemErrorCode(error, "ENOENT")) throw error;
+    });
+
+    if (legacySecret) {
+      throw new Error(
+        "This state directory belongs to an older installation that cannot be upgraded. Run a fresh install with new directories for --state-dir, --config-dir, and --install-dir.",
+      );
+    }
+  }
+
   const releases = join(root, "releases");
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);

@@ -130,6 +130,37 @@ afterAll(async () => {
 }, 40_000);
 
 describe("macOS/Linux release installer", () => {
+  for (const directory of ["data", "secrets"]) {
+    test(`refuses legacy state with a per-machine secret in ${directory} before changing the installation`, async () => {
+      const legacy = await mkdtemp(join(temporary, "legacy-"));
+
+      try {
+        const legacyState = join(legacy, "state");
+        const legacyConfig = join(legacy, "config");
+        const legacyRoot = join(legacy, "app");
+        const marker = join(legacyState, directory, directory === "data" ? "better-auth-secret" : "model-gateway.key");
+        const envFile = join(legacyConfig, "config.env");
+        const original = "PORT=8787\n";
+        await mkdir(join(legacyState, directory), { recursive: true });
+        await mkdir(legacyConfig);
+        await mkdir(legacyRoot);
+        await writeFile(marker, "legacy secret");
+        await writeFile(envFile, original, { mode: 0o640 });
+
+        const result = await install(["--state-dir", legacyState, "--config-dir", legacyConfig, "--install-dir", legacyRoot]);
+
+        expect(result.code).toBe(1);
+        expect(result.output).toContain("Run a fresh install with new directories for --state-dir, --config-dir, and --install-dir.");
+        expect(await readdir(legacyRoot)).toEqual([]);
+        expect(await readFile(marker, "utf8")).toBe("legacy secret");
+        expect(await readFile(envFile, "utf8")).toBe(original);
+        expect((await stat(envFile)).mode & 0o777).toBe(0o640);
+      } finally {
+        await rm(legacy, { recursive: true, force: true });
+      }
+    });
+  }
+
   test("the release matches the checkout and includes every supported native platform", async () => {
     const metadataResult = await command(["tar", "-xOf", archive, "./release.json"]);
     passed(metadataResult);
