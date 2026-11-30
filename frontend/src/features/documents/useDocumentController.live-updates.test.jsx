@@ -880,6 +880,25 @@ describe("Workspace live updates with Document reconciliation", () => {
     }
   });
 
+  it("revalidates over HTTP when the server restores its PostgreSQL listener", async () => {
+    const WebSocketStub = installWebSocketStub();
+    const request = vi.fn(async () => jobList([]));
+    const onModelConfigurationInvalidation = vi.fn();
+
+    renderController({ request, onModelConfigurationInvalidation });
+    await act(async () => WebSocketStub.instances[0].onopen());
+    request.mockClear();
+    onModelConfigurationInvalidation.mockClear();
+
+    await act(async () => {
+      WebSocketStub.instances[0].onmessage(liveMessage({ type: "workspace_live_revalidate" }));
+    });
+
+    expect(request).toHaveBeenCalledWith("/jobs", { method: "GET" });
+    expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(1);
+    expect(WebSocketStub.instances).toHaveLength(1);
+  });
+
   it("does not restore a locally deleted Document when a stale lifecycle message arrives", async () => {
     const WebSocketStub = installWebSocketStub();
     const job = processingJob({ job_id: "job_deleted_1", template_version: 1 });

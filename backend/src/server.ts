@@ -1,3 +1,5 @@
+import { startInstallationEvents } from "./installationEvents";
+import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import type { RunScheduledItem } from "./scheduledTaskItem";
@@ -23,7 +25,7 @@ import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMove
 import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 import { createLocalApplication } from "./localApplication";
 import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
-import { readInstallationConfiguration } from "./localInstallationSettings";
+import { loadInstallationConfiguration, readInstallationConfiguration } from "./localInstallationSettings";
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { localDocumentRequestBodyLimit, localDocumentServerBodyLimit } from "./localDocumentBodyLimit";
@@ -79,7 +81,6 @@ const {
   localDiskReserveBytes,
   postgresUrl,
   sourceRetentionSweepIntervalMs,
-  failedSourceRetentionMs,
   shutdownTimeoutMs,
 } = configuration;
 
@@ -375,9 +376,16 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   }),
 });
 
+let failedSourceRetentionMs = configuration.failedSourceRetentionMs;
+
+const reloadInstallationSettings = async () => {
+  const settings = await loadInstallationConfiguration(applicationPostgres);
+  failedSourceRetentionMs = settings.failedSourceRetentionMs;
+};
+
 const localSourceFileRetention = createLocalSourceFileRetention({
   listCleanupWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "source-cleanup"),
-  failedSourceRetentionMs,
+  failedSourceRetentionMs: () => failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),
   sourceFileStore: localSourceFiles,
@@ -405,10 +413,6 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   productStoreRegistry: localProductStoreRegistry,
   sourceObjectManifest,
   sourceStorageDestinations,
-  onWorkspaceAccessRevoked: (event) => {
-    workspaceConcurrencyLimits.invalidate(event.workspaceId);
-    localLiveUpdateHub.broadcastWorkspaceContextInvalidation(event);
-  },
 });
 
 const deletionWorker = startLocalDeletionWorker({
@@ -432,8 +436,8 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   timeoutMs: configuration.modelGatewayRequestTimeoutMs,
   retryDelayMs: extractionRetryDelayMs,
   schedule: scheduleExtraction,
-  notify: localLiveUpdateHub.broadcastJob,
-  observes: localLiveUpdateHub.observes,
+  notify: () => {},
+  observes: () => false,
   completed: () => localResourceController.recordCompletedJob(),
   outcome: localResourceController.recordGatewayOutcome,
   trackCallback: backgroundWork.track,
@@ -466,7 +470,6 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
   sourceStorageDestinations,
   sourceObjects: retainedSourceObjects,
   stateDirectory,
-  liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
 });
 
@@ -518,14 +521,8 @@ const application = createLocalApplication({
 
     return { ...snapshot, retainedObjects: await sourceObjectCleanup.snapshot() };
   },
-  liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
   maxJsonRequestBytes,
-  onWorkspaceModelConfigurationChanged: (workspaceId) => {
-    workspaceConcurrencyLimits.invalidate(workspaceId);
-    localExtractionQueue.recheckWorkspaceLimits();
-    localExtractionRunner.notify();
-  },
   productAnalytics: localProductAnalytics,
   scheduleQueuedJob: scheduleExtraction,
   sourceFileStore: localSourceFiles,
@@ -554,6 +551,7 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+    { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(
         `WITH expired AS (
@@ -569,6 +567,88 @@ const scheduledTasks = await startLocalScheduledTasks({
       await application.maintainMcp(runItem);
     } },
   ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs })),
+});
+
+const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
+  async subscribed() {
+    workspaceConcurrencyLimits.clear();
+    localExtractionQueue.recheckWorkspaceLimits();
+    localExtractionRunner.renewActiveClaims();
+    await Promise.all([reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate()]);
+  },
+  async event(event) {
+    const occurredAt = new Date().toISOString();
+
+    switch (event.kind) {
+      case "settings":
+        return reloadInstallationSettings();
+      case "model":
+      case "workspace":
+        workspaceConcurrencyLimits.invalidate(event.workspaceId);
+        localExtractionQueue.recheckWorkspaceLimits();
+        localExtractionRunner.notify();
+        await Promise.all([
+          localProductStoreRegistry.refresh(event.workspaceId),
+          localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
+            workspaceId: event.workspaceId,
+            reason: event.kind === "model" ? "model_configuration_changed" : "workspace_membership_changed",
+            occurredAt,
+          }),
+        ]);
+
+        return;
+      case "deletion": {
+        const aborted = localExtractionRunner.abort(event);
+        localWorkspaceProductOperations.abort(event);
+        deletionWorker.wake();
+
+        if (event.documentId) return aborted;
+        workspaceConcurrencyLimits.invalidate(event.workspaceId);
+        await Promise.all([
+          aborted,
+          localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
+            workspaceId: event.workspaceId, reason: "workspace_access", occurredAt,
+          }),
+        ]);
+
+        return;
+      }
+
+      case "job": {
+        localExtractionRunner.notify();
+
+        if (!localLiveUpdateHub.observes(event.workspaceId)) return;
+        const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
+
+        if (!lease) return;
+
+        try {
+          const job = await lease.store.getExtractionJobSummary(event.jobId);
+
+          if (job) await localLiveUpdateHub.broadcastJob(event.workspaceId, job);
+          else await localLiveUpdateHub.revalidateJobs(event.workspaceId);
+        } finally {
+          lease.release();
+        }
+
+        return;
+      }
+
+      case "evaluation": {
+        if (!localLiveUpdateHub.observes(event.workspaceId)) return;
+        const document = await evaluationStoreFor(event.workspaceId).getEvaluationDocument(event.documentId);
+
+        await localLiveUpdateHub.broadcastEvaluationDocument(event.workspaceId, {
+          documentId: event.documentId, revision: document?.revision ?? null, deleted: !document, occurredAt,
+        });
+
+        return;
+      }
+
+      case "relocation":
+        return;
+    }
+  },
 });
 
 const runtimeFetch = createLocalRuntimeFetchHandler({
@@ -619,6 +699,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
   },
   closeAuth: async () => {
     clearInterval(machineHeartbeat);
+    await installationEvents.close();
 
     try {
       await metricsServer?.stop(true);

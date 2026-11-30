@@ -326,6 +326,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     onWorkspaceCapacityRefresh: refreshSelectedWorkspaceContext,
     onWorkspaceAccessRevalidation: recoverForbiddenWorkspaceAccess,
     onModelConfigurationInvalidation: workspaceModel.invalidate,
+    onEvaluationLibraryRevalidation: evaluation.revalidateLibrary,
     onEvaluationDocumentChanged: evaluation.documentChanged,
   });
 

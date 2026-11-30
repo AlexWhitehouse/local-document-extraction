@@ -1,0 +1,135 @@
+import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { openPostgresListener, type PostgresDatabase } from "./postgresConnection";
+
+export const eventChannels = {
+  job: "de_job_lifecycle",
+  workspace: "de_workspace_context",
+  model: "de_model_configuration",
+  evaluation: "de_evaluation_document",
+  deletion: "de_deletion_abort",
+  relocation: "de_relocation",
+  settings: "de_installation_settings",
+} as const;
+
+type EventIds = {
+  job: { workspaceId: string; jobId: string };
+  workspace: { workspaceId: string };
+  model: { workspaceId: string };
+  evaluation: { workspaceId: string; documentId: string };
+  deletion: { workspaceId: string; documentId?: string };
+  relocation: { machineId: string };
+  settings: { installationId: string };
+};
+
+type EventKind = keyof EventIds;
+
+export type InstallationEvent = { [Kind in EventKind]: { kind: Kind } & EventIds[Kind] }[EventKind];
+
+export type InstallationEventPublisher = (event: InstallationEvent) => Promise<void>;
+
+export type InstallationEventSubscriber = {
+  event(event: InstallationEvent): void | Promise<void>;
+  subscribed(): void | Promise<void>;
+};
+
+export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">): InstallationEventPublisher {
+  return async ({ kind, ...ids }) => {
+    await transaction.run("SELECT pg_notify($1, $2)", eventChannels[kind], JSON.stringify(ids));
+  };
+}
+
+function parseEvent(channel: string, payload: string): InstallationEvent | undefined {
+  let ids;
+
+  try {
+    ids = parseJson(payload);
+  } catch {
+    return;
+  }
+
+  if (!isJsonObject(ids)) return;
+  const { workspaceId, jobId, documentId, machineId, installationId } = ids;
+
+  if (channel === eventChannels.relocation && isString(machineId)) return { kind: "relocation", machineId };
+
+  if (channel === eventChannels.settings && isString(installationId)) return { kind: "settings", installationId };
+
+  if (!isString(workspaceId)) return;
+
+  switch (channel) {
+    case eventChannels.job:
+      if (isString(jobId)) return { kind: "job", workspaceId, jobId };
+      break;
+    case eventChannels.workspace:
+      return { kind: "workspace", workspaceId };
+    case eventChannels.model:
+      return { kind: "model", workspaceId };
+    case eventChannels.evaluation:
+      if (isString(documentId)) return { kind: "evaluation", workspaceId, documentId };
+      break;
+    case eventChannels.deletion:
+      if (documentId === undefined) return { kind: "deletion", workspaceId };
+
+      if (isString(documentId)) return { kind: "deletion", workspaceId, documentId };
+  }
+}
+
+export function startInstallationEvents(
+  url: URL, secret: string, machineId: string, subscriber: InstallationEventSubscriber,
+) {
+  const stop = new AbortController();
+  let listener: Awaited<ReturnType<typeof openPostgresListener>> | undefined;
+  let pending = Promise.resolve();
+
+  const dispatch = (work: () => void | Promise<void>) => {
+    pending = pending.then(() => {
+      if (!stop.signal.aborted) return work();
+    }).catch((error) => console.warn("Installation event handling failed", error));
+  };
+
+  const run = async () => {
+    while (!stop.signal.aborted) {
+      try {
+        listener = await openPostgresListener(url, secret, machineId, Object.values(eventChannels), (channel, payload) => {
+          const event = parseEvent(channel, payload);
+
+          if (event) dispatch(() => subscriber.event(event));
+        });
+
+        if (stop.signal.aborted) break;
+
+        dispatch(subscriber.subscribed);
+        await listener.disconnected;
+      } catch {
+        if (!stop.signal.aborted) console.warn("Could not subscribe to PostgreSQL installation events.");
+      } finally {
+        await listener?.close();
+        listener = undefined;
+      }
+
+      if (!stop.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const wake = () => {
+            clearTimeout(timer);
+            stop.signal.removeEventListener("abort", wake);
+            resolve();
+          };
+
+          const timer = setTimeout(wake, 500);
+          stop.signal.addEventListener("abort", wake, { once: true });
+        });
+      }
+    }
+  };
+
+  const done = run();
+
+  return {
+    async close() {
+      stop.abort();
+      await listener?.close();
+      await done;
+      await pending;
+    },
+  };
+}

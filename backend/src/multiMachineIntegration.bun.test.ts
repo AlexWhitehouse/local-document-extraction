@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { betterAuth } from "better-auth";
 import { PDFDocument } from "pdf-lib";
+import { z } from "zod";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
@@ -22,6 +23,8 @@ const root = resolve(import.meta.dir, "../..");
 const entry = join(root, "backend/src/server.ts");
 
 const owner = "lease-owner@example.test";
+
+const authOrigin = "http://localhost:8787";
 
 const workspace = "workspace_leases";
 
@@ -48,7 +51,41 @@ async function until<T>(read: () => Promise<T | null | false>, description: stri
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
+const liveEnvelope = z.object({
+  events: z.array(z.object({
+    type: z.string(),
+    job: z.object({ job_id: z.string(), status: z.string() }).optional(),
+  })),
+});
+
+type LiveEvent = z.infer<typeof liveEnvelope>["events"][number];
+
+async function openLive(url: string, cookie: string) {
+  // SAFETY: Bun supports request headers on its WebSocket constructor. The DOM declaration omits this overload.
+  const BunWebSocket = WebSocket as typeof WebSocket & (new (url: string, options: Bun.WebSocketOptions) => WebSocket);
+
+  const socket = new BunWebSocket(url.replace("http:", "ws:") + `/v1/workspaces/${workspace}/live`, {
+    headers: { cookie, origin: url },
+  });
+
+  const events: LiveEvent[] = [];
+  const opened = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<CloseEvent>();
+  socket.onopen = () => opened.resolve();
+  socket.onerror = () => opened.reject(new Error("Could not open Workspace live updates"));
+  socket.onclose = (event) => closed.resolve(event);
+  socket.onmessage = ({ data }) => events.push(...liveEnvelope.parse(parseJson(data)).events);
+  await opened.promise;
+
+  return {
+    events,
+    closed: closed.promise,
+    waitFor: (matches: (event: LiveEvent) => boolean, description: string) =>
+      until(async () => events.find(matches) ?? null, description),
+  };
+}
+
+async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } = {}) {
   const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
@@ -111,6 +148,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
     DOCUMENT_EXTRACTION_RELEASE: "multi-machine-test",
     MODEL_CREDENTIAL_KEY: modelCredentialKey.toString("hex"),
     BETTER_AUTH_SECRET: auth.secret,
+    MCP_ENABLED: String(mcp),
     EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
     EXTRACTION_MAX_CONCURRENCY: "2",
     TEST_WORK_LEASE_MS: String(leaseMs),
@@ -141,18 +179,26 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
     `);
     // Result writes use the restricted role. Keep the audit insert inside its fixture trigger.
     await db.run("ALTER FUNCTION test_result_commit() SECURITY DEFINER");
-    const accounts = betterAuth({ database: app, secret: auth.secret, baseURL: "http://localhost:8787", emailAndPassword: { enabled: true } });
+    const accounts = betterAuth({ database: app, secret: auth.secret, baseURL: authOrigin, emailAndPassword: { enabled: true } });
 
-    const signedUp = await accounts.handler(new Request("http://localhost:8787/api/auth/sign-up/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Lease Owner", email: owner, password: "Test-password-123" }),
-    }));
+    async function signUp(email: string) {
+      const signedUp = await accounts.handler(new Request(authOrigin + "/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: email, email, password: "Test-password-123" }),
+      }));
 
-    const cookie = signedUp.headers.get("set-cookie")?.split(";")[0];
-    const user = await db.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', owner);
+      const cookie = signedUp.headers.get("set-cookie")?.split(";")[0];
+      const user = await db.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', email);
 
-    if (!cookie || !user) throw new Error("Could not create the integration account.");
+      if (!cookie || !user) throw new Error("Could not create the integration account.");
+
+      return { cookie, id: user.id };
+    }
+
+    const user = await signUp(owner);
+
+    if (mcp) await db.run('UPDATE "user" SET "emailVerified" = true WHERE id = $1', user.id);
 
     for (const id of [workspace, "workspace_spare"]) {
       await db.run(`
@@ -251,7 +297,13 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
         children.delete(child);
       }
 
-      return { url, id, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage };
+      function pause() {
+        process.kill(child.pid, "SIGSTOP");
+
+        return () => process.kill(child.pid, "SIGCONT");
+      }
+
+      return { url, id, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage, pause };
     }
 
     async function submit(url: string) {
@@ -280,7 +332,13 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
     }, "a completed job");
 
     return {
-      db, pg, machines, start, submit, job, completed, cookie, close,
+      db, pg, machines, start, submit, job, completed, cookie: user.cookie, signUp, close,
+      listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
+      ),
+      terminateListener: (pid: number) => postgresDatabase(app).get<{ terminated: boolean }>(
+        "SELECT pg_terminate_backend($1) AS terminated", pid,
+      ),
       api: { authorization: `Bearer ${apiKey}` },
       waitForCall: (index: number) => until(async () => calls[index] ?? null, `gateway call ${index + 1}`),
       callCount: () => calls.length,
@@ -448,12 +506,14 @@ integration("private metrics expose the same runnable queue across two machines 
 
 integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
   const f = await fixture();
-  const names = ["evaluation-library", "expired-rows", "original-moves", "retained-objects", "source-retention", "source-staging"];
+  const names = ["evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {
+    await f.db.run("INSERT INTO request_rate_limits VALUES ('auth', 'expired', 3, clock_timestamp() - interval '1 second')");
     const a = await f.start("a");
     await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
+    await until(async () => !await f.db.get("SELECT 1 FROM request_rate_limits WHERE bucket_key = 'expired'"), "rate-limit row expiry");
     const b = await f.start("b");
     await a.stop("SIGKILL");
 
@@ -547,10 +607,11 @@ integration("Document deletion waits for a live lease and resumes after the hold
   const f = await fixture();
 
   try {
-    const a = await f.start("a");
+    const a = await f.start("a", { TEST_WORK_LEASE_MS: "4000" });
     const id = await f.submit(a.url);
     const held = await f.waitForCall(0);
     const b = await f.start("b");
+    a.pause();
     const response = await fetch(b.url + `/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
     expect(response.status).toBe(202);
     expect((await fetch(b.url + `/v1/jobs/${id}`, { headers: f.api })).status).toBe(404);
@@ -561,6 +622,205 @@ integration("Document deletion waits for a live lease and resumes after the hold
     held.resolve("deleted");
     expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
     expect(await f.commits()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a job submitted through A and completed on B updates A's Workspace socket", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    await f.machines.drain(a.id);
+    await until(() => f.listener(a.id), "A's PostgreSQL listener");
+    const live = await openLive(a.url, f.cookie);
+    const id = await f.submit(a.url);
+    const gateway = await f.waitForCall(0);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    gateway.resolve("completed on B");
+
+    await live.waitFor((event) => event.type === "extraction_job_lifecycle" &&
+      event.job?.job_id === id && event.job.status === "completed", "A's completed-job update");
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("revoking Workspace membership on A closes the member's sockets on A and B", async () => {
+  const f = await fixture();
+
+  try {
+    const member = await f.signUp("removed-member@example.test");
+    await f.db.run("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'member', $3)",
+      workspace, member.id, new Date().toISOString());
+    const a = await f.start("a");
+    const b = await f.start("b");
+    await Promise.all([until(() => f.listener(a.id), "A's listener"), until(() => f.listener(b.id), "B's listener")]);
+    const sockets = await Promise.all([openLive(a.url, member.cookie), openLive(b.url, member.cookie)]);
+
+    const response = await fetch(a.url + `/v1/workspaces/${workspace}/users/${member.id}`, {
+      method: "POST",
+      headers: { cookie: f.cookie, origin: a.url, "content-type": "application/json" },
+      body: JSON.stringify({ action: "remove_user" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect((await Promise.all(sockets.map((live) => live.closed))).map((event) => event.code)).toEqual([1008, 1008]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("deleting a Workspace on A cancels B's running job before its next lease renewal", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await f.machines.drain(a.id);
+    const b = await f.start("b", { TEST_WORK_LEASE_MS: "20000", TEST_WORK_RENEWAL_MS: "15000" });
+    await until(() => f.listener(b.id), "B's PostgreSQL listener");
+    const id = await f.submit(a.url);
+    await f.waitForCall(0);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id, status: "processing" });
+
+    const response = await fetch(a.url + `/v1/workspaces/${workspace}`, {
+      method: "DELETE", headers: { cookie: f.cookie, origin: a.url },
+    });
+
+    expect(response.status).toBe(200);
+    await until(async () => !await f.job(id), "Workspace erasure after B releases its running job");
+    expect(await f.commits()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    await f.machines.drain(a.id);
+    const listener = await until(() => f.listener(a.id), "A's PostgreSQL listener");
+    const live = await openLive(a.url, f.cookie);
+    const id = await f.submit(a.url);
+    const gateway = await f.waitForCall(0);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
+    live.events.length = 0;
+
+    // Hold A between disconnection and retry so B commits while A cannot LISTEN.
+    const resume = a.pause();
+
+    try {
+      expect(await f.terminateListener(listener.pid)).toEqual({ terminated: true });
+      await until(async () => !await f.listener(a.id), "the terminated listener to disconnect");
+      gateway.resolve("completed during the gap");
+      await f.completed(id);
+    } finally {
+      resume();
+    }
+
+    await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
+    expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
+    const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
+    expect(recovered.status).toBe(200);
+    expect(await recovered.json()).toMatchObject({ job_id: id, status: "completed" });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+async function mcpToken(url: string, cookie: string) {
+  const callback = "https://client.example/callback";
+  const resource = authOrigin + "/mcp";
+  const scope = "workspace:read";
+  const publicHeaders = { origin: authOrigin, host: new URL(authOrigin).host };
+  const headers = { ...publicHeaders, cookie };
+  const jsonHeaders = { ...headers, "content-type": "application/json" };
+
+  const registered = await fetch(url + "/api/auth/oauth2/register", {
+    method: "POST", headers: { ...publicHeaders, "content-type": "application/json" },
+    body: JSON.stringify({ client_name: "Rate limit test", redirect_uris: [callback],
+      token_endpoint_auth_method: "none", grant_types: ["authorization_code"], response_types: ["code"] }),
+  });
+
+  expect(registered.status, await registered.clone().text()).toBe(201);
+  const { client_id } = z.object({ client_id: z.string() }).parse(await registered.json());
+  const verifier = randomBytes(32).toString("base64url");
+
+  const query = new URLSearchParams({
+    client_id, redirect_uri: callback, response_type: "code", scope, state: "multi-machine-test",
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256", resource,
+  });
+
+  const authorization = await fetch(url + `/api/auth/oauth2/authorize?${query}`, { headers, redirect: "manual" });
+  expect(authorization.status).toBe(302);
+  const oauthQuery = new URL(authorization.headers.get("location")!, authOrigin).search.slice(1);
+
+  const consent = await fetch(url + "/v1/mcp/consent", {
+    method: "POST", headers: jsonHeaders,
+    body: JSON.stringify({ oauth_query: oauthQuery, accept: true, workspace_id: workspace, scopes: [scope] }),
+  });
+
+  expect(consent.status, await consent.clone().text()).toBe(200);
+  const { redirect_uri } = z.object({ redirect_uri: z.string() }).parse(await consent.json());
+  const code = new URL(redirect_uri).searchParams.get("code");
+  expect(code).not.toBeNull();
+
+  const issued = await fetch(url + "/api/auth/oauth2/token", {
+    method: "POST", headers: { ...headers, "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", client_id, code: code!, code_verifier: verifier,
+      redirect_uri: callback, resource }),
+  });
+
+  expect(issued.status, await issued.clone().text()).toBe(200);
+
+  return z.object({ access_token: z.string() }).parse(await issued.json()).access_token;
+}
+
+integration("auth and MCP attempts consume shared rate limits on A and B", async () => {
+  const f = await fixture({ mcp: true });
+
+  try {
+    const overrides = { BETTER_AUTH_URL: authOrigin, AUTH_TRUSTED_IP_HEADERS: "x-real-ip" };
+    const a = await f.start("a", overrides);
+    const b = await f.start("b", overrides);
+
+    const signIn = (url: string) => fetch(url + "/api/auth/sign-in/email", {
+      method: "POST", headers: { "content-type": "application/json", origin: authOrigin, "x-real-ip": "192.0.2.10" },
+      body: JSON.stringify({ email: owner, password: "wrong-password" }),
+    });
+
+    for (const url of [a.url, b.url, a.url]) {
+      const response = await signIn(url);
+      expect(response.status).toBe(401);
+      await response.text();
+    }
+
+    expect((await signIn(b.url)).status).toBe(429);
+
+    const token = await mcpToken(a.url, f.cookie);
+
+    const call = (url: string) => fetch(url + "/mcp", {
+      method: "POST", headers: {
+        authorization: `Bearer ${token}`, host: new URL(authOrigin).host,
+        "content-type": "application/json", accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+
+    for (let i = 0; i < 120; i += 1) {
+      const response = await call(i % 2 ? b.url : a.url);
+      expect(response.status, await response.text()).toBe(200);
+    }
+
+    const limited = await call(b.url);
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: "mcp_rate_limited" });
   } finally {
     await f.close();
   }

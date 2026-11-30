@@ -36,6 +36,7 @@ type LocalLiveUpdateEvent =
       occurred_at: string;
     }
   | { type: "extraction_job_lifecycle"; job: LocalLiveUpdateJob }
+  | { type: "workspace_live_revalidate" | "extraction_jobs_revalidate" }
   | {
       type: "evaluation_document_changed";
       document_id: string;
@@ -149,10 +150,16 @@ export function createLocalLiveUpdateHub() {
     }) => {
       return deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt });
     },
+    revalidate: async () => {
+      await Promise.all(Array.from(socketsByWorkspace.keys(), (workspaceId) =>
+        deliver(workspaceId, { type: "workspace_live_revalidate" }),
+      ));
+    },
+    revalidateJobs: (workspaceId: string) => deliver(workspaceId, { type: "extraction_jobs_revalidate" }),
     /** Lets producers skip building events nobody can receive. */
     observes: (workspaceId: string) => Boolean(socketsByWorkspace.get(workspaceId)?.size),
     broadcastJob: (workspaceId: string, job: LocalLiveUpdateJob) => {
-      deliver(workspaceId, {
+      return deliver(workspaceId, {
         type: "extraction_job_lifecycle",
         job: {
           job_id: job.job_id,
@@ -176,7 +183,7 @@ export function createLocalLiveUpdateHub() {
       workspaceId: string,
       change: { documentId: string; revision: number | null; deleted: boolean; occurredAt: string },
     ) => {
-      deliver(workspaceId, {
+      return deliver(workspaceId, {
         type: "evaluation_document_changed",
         document_id: change.documentId,
         revision: change.revision,

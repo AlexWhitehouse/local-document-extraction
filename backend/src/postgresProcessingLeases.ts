@@ -117,6 +117,8 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
           const rows = await tx.all<ProcessingLease>(
             `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
              WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+             AND NOT deletion_requested
+             AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
              AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
                AND (claim_token = ANY($4::uuid[]) OR NOT EXISTS (
                  SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
