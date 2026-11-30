@@ -1,9 +1,9 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase } from "./postgresConnection";
 
 export type DocumentDeletion = { workspace_id: string; id: string; packet: boolean };
 
 type DeletionClaim = { workspace_id: string; claim_token: string } &
-  ({ kind: "workspace" } | (DocumentDeletion & { kind: "document" }));
+  ({ kind: "workspace"; cleanup_phase: PostgresWorkspaceCleanupPhase } | (DocumentDeletion & { kind: "document" }));
 
 const processingScopes = [
   { table: "document_packets", filter: "AND d.packet AND j.id = d.id" },
@@ -78,14 +78,6 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
         );
       });
     },
-    async owns(claim: DeletionClaim) {
-      const table = claim.kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";
-
-      return Boolean(await db.get(
-        `SELECT 1 FROM ${table} WHERE workspace_id = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()`,
-        claim.workspace_id, claim.claim_token,
-      ));
-    },
     renew(claim: DeletionClaim) {
       const table = claim.kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";
 
@@ -100,11 +92,14 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
         ) > 0;
       });
     },
-    completeWorkspace(claim: DeletionClaim) {
-      return db.run(
-        "DELETE FROM workspace_deletion_intents WHERE workspace_id = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()",
-        claim.workspace_id, claim.claim_token,
-      );
+    completeWorkspace(claim: Extract<DeletionClaim, { kind: "workspace" }>, signal: AbortSignal) {
+      return db.transaction(async (tx) => {
+        const phase = await lockPostgresWorkspaceDeletionLease(tx, claim.workspace_id, { claimToken: claim.claim_token, signal });
+
+        if (phase !== "database") throw new Error("Workspace Source erasure has not finished");
+
+        await tx.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", claim.workspace_id);
+      });
     },
     retry(claim: DeletionClaim, delay: number) {
       const table = claim.kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";

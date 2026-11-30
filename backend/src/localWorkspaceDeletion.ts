@@ -4,11 +4,14 @@ import type { LocalSourceStorageDestinations } from "./localSourceStorageDestina
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import {
+  lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
+} from "./postgresConnection";
 import { nowIso } from "./lib/ids";
 
 export type LocalWorkspaceDeletion = {
   deleteWorkspace(input: { workspaceId: string; userId: string; assertAuthorized?: () => Promise<void>; commit?: (work: () => Promise<void>) => Promise<void> }): Promise<void>;
-  eraseRevokedWorkspace(workspaceId: string, assertLease?: () => Promise<void>): Promise<boolean>;
+  eraseRevokedWorkspace(workspaceId: string, lease?: PostgresWorkspaceDeletionLease): Promise<boolean>;
   reconcileInterruptedDeletions(): Promise<void>;
 };
 
@@ -40,8 +43,8 @@ export function createLocalWorkspaceDeletion({
   /** Runs once the Workspace's product data and Source files have been erased. */
   onWorkspaceErased?: (workspaceId: string) => void;
   now?: () => number;
-  eraseWorkspaceData?: (workspaceId: string, assertLease?: () => Promise<void>) => Promise<void>;
-  durable?: { wake(): void };
+  eraseWorkspaceData?: (workspaceId: string, lease?: PostgresWorkspaceDeletionLease) => Promise<void>;
+  durable?: { database: PostgresDatabase; wake(): void };
 }): LocalWorkspaceDeletion {
   const erasing = new Set<string>();
   const retries = new Map<string, { attempts: number; nextAttemptAt: number }>();
@@ -50,21 +53,68 @@ export function createLocalWorkspaceDeletion({
   const announceAccessRevoked = (workspaceId: string) =>
     onWorkspaceAccessRevoked?.({ workspaceId, reason: "workspace_access", occurredAt: nowIso() });
 
-  const eraseRevokedWorkspace = async (workspaceId: string, assertLease?: () => Promise<void>) => {
+  async function prepareSourceDeletion(workspaceId: string) {
+    // Originals remain recoverable from the manifest after the product data goes.
+    await sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
+    await sourceStorageDestinations?.retireWorkspace(workspaceId);
+  }
+
+  async function eraseDurableSources(database: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
+    const scoped = database.forWorkspace(workspaceId);
+
+    const withLease = <T>(work: (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => Promise<T>) =>
+      scoped.transaction(async (tx) => work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease)));
+
+    const setPhase = (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => db.run(
+      "UPDATE workspace_deletion_intents SET cleanup_phase = $2 WHERE workspace_id = $1", workspaceId, phase,
+    );
+
+    const phase = await withLease(async (db, current) => {
+      let next = current;
+
+      if (current === "prepare") {
+        await prepareSourceDeletion(workspaceId);
+        next = "retained_objects";
+      }
+
+      if (next === "retained_objects" && !await hasPendingSourceObjects?.(workspaceId)) next = "working_objects";
+
+      if (next !== current) await setPhase(db, next);
+
+      return next;
+    });
+
+    if (phase === "retained_objects") return false;
+
+    if (phase === "working_objects") {
+      // Listing may take time. Fence each idempotent delete, then persist the
+      // completed phase so a successor can go straight to the database batches.
+      await sourceFileStore.eraseWorkspace(workspaceId, (erase) => withLease(() => erase()));
+      await withLease(async (db) => { await setPhase(db, "database"); });
+    }
+
+    return true;
+  }
+
+  const eraseRevokedWorkspace = async (workspaceId: string, lease?: PostgresWorkspaceDeletionLease) => {
     erasing.add(workspaceId);
 
     try {
-      await assertLease?.();
+      lease?.signal?.throwIfAborted();
       await productStoreRegistry?.invalidate({ workspaceId });
-      // Originals already have manifest entries, so they remain recoverable after the product DB goes.
-      await sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
-      await sourceStorageDestinations?.retireWorkspace(workspaceId);
 
-      if (await hasPendingSourceObjects?.(workspaceId)) return false;
+      if (durable) {
+        if (!lease) throw new Error("Workspace erasure requires a deletion lease");
 
-      await assertLease?.();
-      await sourceFileStore.eraseWorkspace(workspaceId);
-      await eraseWorkspaceData?.(workspaceId, assertLease);
+        if (!await eraseDurableSources(durable.database, workspaceId, lease)) return false;
+      } else {
+        await prepareSourceDeletion(workspaceId);
+
+        if (await hasPendingSourceObjects?.(workspaceId)) return false;
+        await sourceFileStore.eraseWorkspace(workspaceId);
+      }
+
+      await eraseWorkspaceData?.(workspaceId, lease);
 
       if (!durable) await workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
       workspaceProductOperations?.completeDeletion({ workspaceId });
@@ -145,6 +195,12 @@ export function createLocalWorkspaceDeletion({
       }
     },
     reconcileInterruptedDeletions() {
+      if (durable) {
+        durable.wake();
+
+        return Promise.resolve();
+      }
+
       activeSweep ??= sweep().finally(() => { activeSweep = null; });
 
       return activeSweep;

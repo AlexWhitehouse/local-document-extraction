@@ -6,6 +6,8 @@ export type LocalEvaluationDocumentDirectory = {
   modifiedAtMs: number;
 };
 
+export type EraseWorkspaceSource = (erase: () => Promise<void>) => Promise<void>;
+
 export type LocalSourceFileStore = {
   newJobKey?(input: { workspaceId: string; jobId: string; extension: string }): string;
   /** Records a working reference whose bytes are already being published as an installation original. */
@@ -13,7 +15,7 @@ export type LocalSourceFileStore = {
   staging?: SourceStaging;
   delete(sourceFileKey: string): Promise<void>;
   resolveProcessingSource?(sourceFileKey: string, directory: string): Promise<{ path: string; pages?: number[]; identity: string }>;
-  eraseWorkspace(workspaceId: string): Promise<void>;
+  eraseWorkspace(workspaceId: string, run?: EraseWorkspaceSource): Promise<void>;
   /** Moves a library save's own upload into its Saved Evaluation document directory. */
   promoteEvaluationDocument?(input: {
     workspaceId: string;

@@ -13,7 +13,7 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -762,6 +762,52 @@ integration("failed processing renewals cancel the Go model request before takeo
   }
 }, 15_000);
 
+integration("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
+  const f = await fixture();
+  const blocker = await f.pg.pool.connect();
+  const first = crypto.randomUUID();
+  const second = crypto.randomUUID();
+  let erasing: Promise<void> | undefined;
+
+  try {
+    await f.machines.register({ id: first, address: "first", release: "multi-machine-test" });
+    await f.machines.register({ id: second, address: "second", release: "multi-machine-test" });
+    await f.db.run("CREATE TABLE test_workspace_erasure (workspace_id text)");
+    await f.db.run("INSERT INTO test_workspace_erasure VALUES ($1)", workspace);
+    await f.db.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, '')", workspace);
+    await blocker.query("BEGIN; LOCK TABLE test_workspace_erasure IN SHARE MODE");
+    const jobs = createPostgresDeletionJobs(f.db, first, 500);
+    const replacement = createPostgresDeletionJobs(f.db, second, 10_000);
+    const claim = await jobs.claim("workspace");
+
+    if (!claim) throw new Error("Could not claim Workspace erasure");
+    const lease = { claimToken: claim.claim_token };
+    erasing = erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], lease);
+    void erasing.catch(() => {});
+    await until(() => f.db.get(
+      "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1",
+      '%DELETE FROM "test_workspace_erasure"%',
+    ), "Workspace erasure to block on the table");
+    await until(() => f.db.get(
+      "SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1 AND lease_expires_at <= clock_timestamp()", workspace,
+    ), "first deletion lease expiry");
+    expect(await replacement.claim("workspace")).toBeNull();
+    await blocker.query("COMMIT");
+    await erasing;
+    expect(await replacement.claim("workspace")).toMatchObject({ workspace_id: workspace });
+    expect(await f.db.get("SELECT 1 FROM test_workspace_erasure")).toBeNull();
+    await f.db.run("INSERT INTO test_workspace_erasure VALUES ($1)", workspace);
+    await expect(erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], lease))
+      .rejects.toThrow("Workspace deletion lease expired or was transferred");
+    expect(await f.db.get("SELECT 1 FROM test_workspace_erasure")).not.toBeNull();
+  } finally {
+    await blocker.query("ROLLBACK");
+    blocker.release();
+    await erasing?.catch(() => {});
+    await f.close();
+  }
+});
+
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
@@ -781,14 +827,19 @@ integration("a leased Workspace deletion resumes on a different machine after in
 
     expect(requested.status).toBe(200);
 
-    const intent = () => f.db.get<{ claimed_by: string; claim_token: string }>(
-      "SELECT claimed_by, claim_token FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    const intent = () => f.db.get<{ claimed_by: string; cleanup_phase: string }>(
+      "SELECT claimed_by, cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
     );
 
-    await until(async () => (await intent())?.claimed_by === a.id, "first Workspace erasure claim");
+    await until(async () => {
+      const current = await intent();
+
+      return current?.claimed_by === a.id && current.cleanup_phase === "database";
+    }, "first Workspace erasure claim to persist completion of Source cleanup");
     await a.stop("SIGKILL");
     const b = await f.start("b");
     await until(async () => (await intent())?.claimed_by === b.id, "Workspace erasure takeover");
+    expect(await intent()).toMatchObject({ cleanup_phase: "database" });
     await lock.query("COMMIT");
     await until(async () => !await intent(), "Workspace erasure completion");
     expect(await f.db.get("SELECT 1 FROM workspace_model_configuration WHERE workspace_id = $1", workspace)).toBeNull();

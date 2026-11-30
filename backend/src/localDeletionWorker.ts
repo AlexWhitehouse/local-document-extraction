@@ -25,17 +25,13 @@ export function startLocalDeletionWorker({
   let wakeup: ReturnType<typeof setTimeout> | undefined;
 
   async function run(claim: Claim, signal: AbortSignal) {
-    const assertLease = async () => {
-      signal.throwIfAborted();
-
-      if (!await jobs.owns(claim)) throw new Error("Deletion lease expired or was transferred");
-    };
-
     if (claim.kind === "workspace") {
-      await assertLease();
-      await workspaceControl.revokeWorkspaceForDeletion({ workspaceId: claim.workspace_id });
+      const workspaceId = claim.workspace_id;
+      const lease = { claimToken: claim.claim_token, signal };
 
-      if (await workspaceDeletion.eraseRevokedWorkspace(claim.workspace_id, assertLease)) await jobs.completeWorkspace(claim);
+      if (claim.cleanup_phase === "prepare") await workspaceControl.revokeWorkspaceForDeletion({ workspaceId, lease });
+
+      if (await workspaceDeletion.eraseRevokedWorkspace(workspaceId, lease)) await jobs.completeWorkspace(claim, signal);
       else await jobs.retry(claim, 5_000);
 
       return;
@@ -44,7 +40,7 @@ export function startLocalDeletionWorker({
     const scoped = registry.acquire({ workspaceId: claim.workspace_id, mode: "existing" });
 
     try {
-      await assertLease();
+      signal.throwIfAborted();
       const deleted = await scoped?.store.finishDocumentDeletion({ id: claim.id, packet: claim.packet, claimToken: claim.claim_token });
 
       if (deleted) onDocumentDeleted();

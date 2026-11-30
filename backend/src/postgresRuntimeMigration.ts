@@ -89,3 +89,14 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
     `);
   },
 };
+
+export const postgresWorkspaceErasureMigration: PostgresMigration = {
+  version: 13,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE workspace_deletion_intents
+        ADD COLUMN cleanup_phase text NOT NULL DEFAULT 'prepare'
+          CHECK (cleanup_phase IN ('prepare', 'retained_objects', 'working_objects', 'database'));
+    `);
+  },
+};

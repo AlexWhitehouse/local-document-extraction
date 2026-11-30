@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceDeletionLease } from "./postgresConnection";
 import { createHash } from "node:crypto";
 
 import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
@@ -129,7 +129,7 @@ export type LocalWorkspaceControl = {
   completeStarterTemplateBootstrap(input: { workspaceId: string }): Promise<void>;
   createWorkspace(input: { userId: string; name?: string }): Promise<CreatedLocalWorkspace>;
   deleteWorkspace(input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void>;
-  revokeWorkspaceForDeletion(input: { workspaceId: string }): Promise<boolean>;
+  revokeWorkspaceForDeletion(input: { workspaceId: string; lease?: PostgresWorkspaceDeletionLease }): Promise<boolean>;
   getAcceptedWorkspaceContext(input: { workspaceId: string; userId: string }): Promise<LocalWorkspace | null>;
   hasPendingStarterTemplateBootstrap(input: { workspaceId: string }): Promise<boolean>;
   listPendingInvitations(input: { email: string }): Promise<LocalWorkspaceInvitation[]>;
@@ -236,7 +236,11 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
       return await createWorkspace(database, input);
     },
     deleteWorkspace: (input) => changeWorkspaceControl(scoped(input), (connection) => deleteWorkspace(connection, input)),
-    revokeWorkspaceForDeletion: (input) => changeWorkspaceControl(scoped(input), (connection) => revokeWorkspaceForDeletion(connection, input)),
+    revokeWorkspaceForDeletion: (input) => changeWorkspaceControl(scoped(input), async (connection) => {
+      if (input.lease) await lockPostgresWorkspaceDeletionLease(connection, input.workspaceId, input.lease);
+
+      return revokeWorkspaceForDeletion(connection, input);
+    }),
     getAcceptedWorkspaceContext: (input) => getAcceptedWorkspaceContext(scoped(input), input),
     hasPendingStarterTemplateBootstrap: async (input) =>
       Boolean(

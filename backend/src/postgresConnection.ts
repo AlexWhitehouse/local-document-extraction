@@ -453,12 +453,40 @@ export async function listEvaluationCleanupWorkspaces(ownerUrl: URL): Promise<st
   }
 }
 
+export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: AbortSignal };
+
+export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
+
+/** Call inside the transaction that will use the deletion lease. */
+export async function lockPostgresWorkspaceDeletionLease(db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
+  lease.signal?.throwIfAborted();
+  // Let PostgreSQL release the guard even if the worker dies during a blocked
+  // query. Bound the server statement below the client query timeout as well.
+  await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
+
+  const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
+    `WITH locked AS MATERIALIZED (
+      SELECT cleanup_phase, lease_expires_at FROM workspace_deletion_intents
+      WHERE workspace_id = $1 AND claim_token = $2 FOR UPDATE
+    )
+    SELECT cleanup_phase FROM locked WHERE lease_expires_at > clock_timestamp()`,
+    workspaceId, lease.claimToken,
+  );
+
+  if (!locked) throw new Error("Workspace deletion lease expired or was transferred");
+  lease.signal?.throwIfAborted();
+
+  return locked.cleanup_phase;
+}
+
 /** Removes a deleted Workspace's MCP grants and their OAuth provider references atomically. */
-export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string) {
+export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string, lease?: PostgresWorkspaceDeletionLease) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
   try {
     await transaction(pool, async (client) => {
+      if (lease) await lockPostgresWorkspaceDeletionLease(postgresDatabase(client), workspaceId, lease);
+
       // Delete the provider's grant references before deleting the IDs they use.
       for (const table of ['"oauthRefreshToken"', '"oauthAccessToken"', '"oauthConsent"']) {
         await client.query(`DELETE FROM ${table}
@@ -474,8 +502,9 @@ export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId
 }
 
 /** Tables are supplied in dependent-first order by the migrations that own them. */
-export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], assertLease?: () => Promise<void>) {
+export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], lease?: PostgresWorkspaceDeletionLease) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
+  const db = postgresDatabase(pool);
   const batchSize = 1000;
 
   try {
@@ -486,19 +515,21 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
       let deleted = 0;
       let affected = false;
 
+      const eraseBatch = (db: PostgresDatabase) => db.run(`
+        WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
+        DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
+      `, workspaceId, batchSize);
+
       do {
-        await assertLease?.();
+        deleted = lease ? await db.transaction(async (tx) => {
+          await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease);
 
-        const result = await pool.query(`
-          WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
-          DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
-        `, [workspaceId, batchSize]);
-
-        deleted = result.rowCount ?? 0;
+          return eraseBatch(tx);
+        }) : await eraseBatch(db);
         affected ||= deleted > 0;
       } while (deleted === batchSize);
 
-      if (affected || assertLease) await pool.query(`VACUUM ${name}`);
+      if (affected || lease) await pool.query(`VACUUM ${name}`);
     }
   } finally {
     await pool.end();
