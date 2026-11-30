@@ -49,7 +49,7 @@ Press Enter to accept each default. Google and Cloudflare default to off. The in
 
 The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and verifies a conditional write, read and delete of a temporary S3 object before it saves remote settings. During setup, `migrate` provisions the shared PostgreSQL schema. PostgreSQL stores accounts, Workspace access, installation settings, captured mail, analytics and Workspace product data, including Templates, extraction jobs, results and the Evaluation library. Working Sources and staged uploads use the installation bucket.
 
-To change machine settings later, edit `config.env`. Use `document-extraction config set NAME=value` for installation-wide settings, then restart each app process. For document storage, use `storage configure`. [Configuration](configuration.md)
+To change machine settings later, edit `config.env`. Use `document-extraction config set NAME=value` for installation-wide settings. Use `storage configure` to change original document storage policy on running machines. [Configuration](configuration.md)
 
 ### Installer options
 
@@ -116,7 +116,7 @@ The installer prints the full launcher path. At the default location, start the 
 | `config set NAME=value` | Save installation settings in PostgreSQL. Restart each app process to apply them. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
 | `update --finish-postgres-upgrade` | Delete retained PostgreSQL data and binaries after confirmation. |
-| `storage configure` | Change whether the installation keeps new originals. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
+| `storage configure` | Change whether to keep new originals and allow Workspace buckets across the installation. Running machines apply changes automatically. See [Keep original documents](configuration.md#keep-original-documents). |
 
 To use `document-extraction start` without the full path, add the launcher folder to `PATH`:
 

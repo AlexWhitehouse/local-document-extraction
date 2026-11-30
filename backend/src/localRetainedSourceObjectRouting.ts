@@ -55,7 +55,7 @@ export function createLocalRetainedSourceObjects({
   installation,
   installationObjectStore,
   namespace,
-  overridesEnabled = true,
+  overridesEnabled = () => true,
   createStore = (configuration) => createS3SourceObjectStore(configuration),
   maxConcurrentReads = DEFAULT_MAX_CONCURRENT_READS,
 }: {
@@ -66,7 +66,7 @@ export function createLocalRetainedSourceObjects({
   installationObjectStore?: SourceObjectStore;
   namespace: string;
   /** False when the operator turned Workspace storage off: new uploads ignore saved Workspace buckets. */
-  overridesEnabled?: boolean;
+  overridesEnabled?: () => boolean;
   createStore?: SourceObjectStoreFactory;
   maxConcurrentReads?: number;
 }): LocalRetainedSourceObjects & {
@@ -135,7 +135,7 @@ export function createLocalRetainedSourceObjects({
     storeFor,
     heldDestinations: () => new Set(holds.keys()),
     destinationFor: async (workspaceId) => {
-      const own = overridesEnabled ? await destinations?.current(workspaceId) : null;
+      const own = overridesEnabled() ? await destinations?.current(workspaceId) : null;
       const chosen = own ? target(own.id, own.location.prefix, workspaceId) : await destinationById(INSTALLATION_DESTINATION_ID);
 
       return chosen && { ...chosen, release: increment(holds, chosen.id) };

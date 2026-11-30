@@ -46,7 +46,7 @@ export function migratePostgresInstallation(
     postgresServiceCaRotationMigration,
     postgresMachineRegistrationMigration,
     postgresScheduledExportMigration,
-    ...postgresRollingMigrations,
+    ...postgresRollingMigrations(environment),
     ...extraMigrations,
   ], target);
 }

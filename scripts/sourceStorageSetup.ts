@@ -1,10 +1,6 @@
-import { parseConfigurationValues } from "../backend/src/localConfigurationFile";
-
-import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-
-import { createSetupTerminal, renderInstallerConfiguration, setupQuestions, type SetupPrompt } from "./installerConfiguration";
-import { parseInstallation, writePrivateFile } from "./manageInstallation";
+import { machineConfigurationEnvironment } from "../backend/src/localConfiguration";
+import { readInstallationConfiguration, setInstallationSettings } from "../backend/src/localInstallationSettings";
+import { createSetupTerminal, setupQuestions, type SetupPrompt } from "./installerConfiguration";
 
 export async function collectSourceRetentionSetting(prompt: SetupPrompt, current = false) {
   return {
@@ -12,24 +8,24 @@ export async function collectSourceRetentionSetting(prompt: SetupPrompt, current
   };
 }
 
-export async function configureSourceStorage(configFile: string, prompt: SetupPrompt) {
-  const contents = await readFile(configFile, "utf8");
-  const current = parseConfigurationValues(contents).SOURCE_ORIGINAL_RETENTION_ENABLED === "true";
-  const settings = await collectSourceRetentionSetting(prompt, current);
-  await writePrivateFile(configFile, renderInstallerConfiguration(contents, settings));
-  prompt.say("Original document retention saved. Start the application to apply it: document-extraction start");
+export async function configureSourceStorage(prompt: SetupPrompt, environment = machineConfigurationEnvironment()) {
+  const { sourceStorage } = await readInstallationConfiguration(environment);
+  const { SOURCE_ORIGINAL_RETENTION_ENABLED } = await collectSourceRetentionSetting(prompt, sourceStorage.originalRetentionEnabled);
+  const overrides = await setupQuestions(prompt).yesNo("Allow Workspace buckets?", sourceStorage.workspaceOverridesEnabled);
+
+  await setInstallationSettings([
+    `SOURCE_ORIGINAL_RETENTION_ENABLED=${SOURCE_ORIGINAL_RETENTION_ENABLED}`,
+    `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=${overrides}`,
+  ], environment);
+  prompt.say("Original document storage settings saved for this installation.");
 }
 
 if (import.meta.main) {
   try {
-    const [rootArgument] = process.argv.slice(2);
-
-    if (!rootArgument) throw new Error("Use: document-extraction storage configure");
-    const installation = parseInstallation(await readFile(join(resolve(rootArgument), "installation.json"), "utf8"));
     const terminal = createSetupTerminal();
 
     try {
-      await configureSourceStorage(installation.configFile, terminal);
+      await configureSourceStorage(terminal);
     } finally {
       terminal.close();
     }

@@ -4,6 +4,12 @@ import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared
 import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
 import { createApplicationPostgresPool, postgresDatabase, transaction, type PostgresMigration } from "./postgresConnection";
 
+const liveSettings = new Set([
+  "FAILED_SOURCE_RETENTION_MS",
+  "SOURCE_ORIGINAL_RETENTION_ENABLED",
+  "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED",
+]);
+
 const names = new Set([
   "AUTH_EMAIL_PASSWORD_ENABLED",
   "AUTH_GOOGLE_ENABLED",
@@ -17,7 +23,6 @@ const names = new Set([
   "EMAIL_FROM_ADDRESS",
   "EMAIL_FROM_NAME",
   "EMAIL_PROVIDER",
-  "FAILED_SOURCE_RETENTION_MS",
   "GOOGLE_CLIENT_ID",
   "GOOGLE_CLIENT_SECRET",
   "LOCAL_ANALYTICS_ENABLED",
@@ -25,6 +30,7 @@ const names = new Set([
   "MAX_SOURCE_FILE_BYTES",
   "MCP_ENABLED",
   "MCP_SENSITIVE_ACTIONS_ENABLED",
+  ...liveSettings,
 ]);
 
 export function isInstallationSetting(name: string) {
@@ -157,4 +163,6 @@ export async function setInstallationSettings(assignments: readonly string[], ma
   } finally {
     await database.end();
   }
+
+  return { restartRequired: Object.keys(changes).some((name) => !liveSettings.has(name)) };
 }

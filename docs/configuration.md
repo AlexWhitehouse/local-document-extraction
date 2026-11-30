@@ -9,14 +9,14 @@ The default settings provide a private app on your machine, with email and passw
 
 ## How settings work
 
-The app loads machine configuration and installation settings at startup. Changes to `FAILED_SOURCE_RETENTION_MS` take effect on running machines. **Restart each app process after changing other settings.**
+The app loads machine configuration and installation settings at startup. Changes to `FAILED_SOURCE_RETENTION_MS` and [original document storage policy](#keep-original-documents) take effect on running machines. **Restart each app process after changing other settings.**
 
 | Setup | Settings file |
 | --- | --- |
 | Installer | `config.env` holds machine settings, connection details and the installation secrets. The installer's [setup questions](setup.md#first-time-setup-questions) seed PostgreSQL with installation-wide settings. |
 | Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. The first `bun run migrate` seeds PostgreSQL with installation settings. |
 
-Use `document-extraction config set NAME=value` for sign-in providers, sign-up rules, email, upload limits, MCP and analytics. You can supply several assignments in one command. From a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value`.
+Use `document-extraction config set NAME=value` for sign-in providers, sign-up rules, email, upload limits, MCP, analytics and original document storage policy. You can supply several assignments in one command. From a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value`.
 
 Use these rules for all settings:
 
@@ -181,7 +181,9 @@ If you use a reverse proxy, raise its upload limit too.
 
 The installation bucket stores working Sources and uploads. By default, the app keeps extraction results, deletes working files after successful processing, and keeps failed working files for seven days. Set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` to let users view and download originals after processing. The setting affects new uploads. Existing originals remain until their Document or Workspace is deleted.
 
-On an installed app, run `document-extraction stop`, `document-extraction storage configure` and `document-extraction start`. For a source checkout, set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` in `.env`.
+On an installed app, run `document-extraction storage configure` to change retention and whether to allow Workspace buckets. Both settings are shared in PostgreSQL and apply to new uploads on every machine without a restart. You can also change either setting with `config set`, including from a [source checkout](#how-settings-work).
+
+On first install or when upgrading from machine-local storage policy, migration seeds any missing values from the configuration of the machine running it. Run that migration from the machine whose policy you want to keep. After migration, PostgreSQL supplies both values and machines ignore copies in `config.env`, `.env` or the shell environment.
 
 Setup provisions RustFS or accepts an existing S3-compatible installation bucket. Configure it with the [installation data settings](#installation-data-and-secrets). The bucket needs versioning and Object Lock disabled, and the runtime needs permissions to list the bucket and read, write and delete objects. Credentials can rotate. Keep the endpoint, bucket, prefix and addressing style fixed while using this installation.
 
@@ -317,8 +319,8 @@ Some limits are fixed in the code rather than configurable:
 | `LOCAL_DISK_RESERVE_BYTES` | 1 GiB (`1073741824`) | Free disk space to keep; uploads are refused below it. `0` turns this off. |
 | `SOURCE_RETENTION_SWEEP_INTERVAL_MS` | 1 hour (`3600000`) | How often uploaded files that are not kept as originals are cleaned up. |
 | `FAILED_SOURCE_RETENTION_MS` | 7 days (`604800000`) | How long to keep the uploaded file of a failed job when originals are not kept. `0` removes it at the next cleanup. |
-| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
-| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
+| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Installation-wide. Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
+| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Installation-wide. Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
 | `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` | 2 minutes (`120000`) | How long to let active requests, uploads and processing finish after `SIGTERM`. Set the platform's termination grace period above this value. [Drain on scale-in](setup.md#drain-on-scale-in) |
 | `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to the installation database. |
 

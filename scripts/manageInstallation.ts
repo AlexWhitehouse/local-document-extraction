@@ -493,13 +493,7 @@ async function manage() {
       throw new Error("Usage: document-extraction storage configure");
     }
 
-    await withManagementLock(root, async () => {
-      // Checks run against a stopped application so dependencies cannot change before restart.
-      if (await runningInstallation(root))
-        throw new Error("Stop the application before configuring storage: document-extraction stop");
-
-      runApplicationCommand(installation, "scripts/sourceStorageSetup.ts", [root]);
-    });
+    runApplicationCommand(installation, "scripts/sourceStorageSetup.ts");
 
     return;
   }

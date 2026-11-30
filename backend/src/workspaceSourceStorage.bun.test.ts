@@ -114,7 +114,7 @@ async function harness({
     destinations,
     installation: installationBucket ? installation : undefined,
     namespace: await manifest.namespace(),
-    overridesEnabled,
+    overridesEnabled: () => overridesEnabled,
     createStore: (configuration) => {
       createdStores.push(`${configuration.bucket}:${configuration.accessKeyId}`);
 
@@ -147,7 +147,7 @@ async function harness({
       destinations,
       manifest,
       installationProvider: sourceStorage.provider,
-      overridesEnabled,
+      overridesEnabled: () => overridesEnabled,
       resolveAddresses,
       probe,
     }),
@@ -754,7 +754,7 @@ test("with Workspace storage turned off, saved buckets serve existing originals 
       secretAccessKey: "installation-secret",
     },
     namespace: await h.manifest.namespace(),
-    overridesEnabled: false,
+    overridesEnabled: () => false,
   });
 
   expect((await disabled.destinationFor(WORKSPACE_ID))?.id).toBe(INSTALLATION_DESTINATION_ID);
