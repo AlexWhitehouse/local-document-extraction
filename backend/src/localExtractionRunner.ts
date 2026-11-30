@@ -22,7 +22,14 @@ export function createLocalExtractionRunner({
 
   type Claim = Awaited<ReturnType<typeof leases.claim>>[number];
 
-  type ActiveClaim = { job: Claim; controller: AbortController; running: boolean; release?: Promise<void> };
+  type ActiveClaim = {
+    job: Claim;
+    controller: AbortController;
+    running: boolean;
+    deadline: number;
+    timeout?: ReturnType<typeof setTimeout>;
+    release?: Promise<void>;
+  };
 
   const active = new Map<string, ActiveClaim>();
   let claiming: Promise<void> | undefined;
@@ -38,9 +45,25 @@ export function createLocalExtractionRunner({
     const token = entry.job.claim_token;
 
     if (active.get(token) !== entry) return entry.release;
+    clearTimeout(entry.timeout);
     entry.release ??= leases.release(entry.job).finally(() => { active.delete(token); });
 
     return entry.release;
+  }
+
+  function loseLease(entry: ActiveClaim) {
+    entry.controller.abort(new Error("Processing lease expired or was transferred"));
+
+    if (!entry.running) void release(entry)?.catch((error) => console.warn("Extraction lease release failed", error));
+  }
+
+  function armDeadline(entry: ActiveClaim, deadline: number) {
+    clearTimeout(entry.timeout);
+    const remaining = deadline - performance.now();
+    entry.deadline = deadline;
+
+    if (remaining <= 0) loseLease(entry);
+    else entry.timeout = setTimeout(() => loseLease(entry), Math.floor(remaining));
   }
 
   const claim = async () => {
@@ -73,11 +96,13 @@ export function createLocalExtractionRunner({
 
     await Promise.all(jobs.map(async (job) => {
       if (active.has(job.claim_token)) return;
-      const entry = { job, controller: new AbortController(), running: false };
+      const entry = { job, controller: new AbortController(), running: false, deadline: job.lease_deadline_ms };
       active.set(job.claim_token, entry);
       const discard = async () => { await release(entry); };
 
-      if (!accepting || await queue.schedule(job, discard) !== "accepted") await discard();
+      armDeadline(entry, job.lease_deadline_ms);
+
+      if (!accepting || entry.controller.signal.aborted || await queue.schedule(job, discard) !== "accepted") await discard();
     }));
   };
 
@@ -104,7 +129,7 @@ export function createLocalExtractionRunner({
     entry.running = true;
 
     try {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || performance.now() >= entry.deadline) return;
       await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
         if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
       });
@@ -123,13 +148,19 @@ export function createLocalExtractionRunner({
     if (renewing || !active.size) return;
     const tokens: string[] = [];
 
-    for (const [token, entry] of active) if (!entry.release) tokens.push(token);
+    for (const [token, entry] of active) if (!entry.release && !entry.controller.signal.aborted) tokens.push(token);
 
     if (!tokens.length) return;
 
     renewing = leases.renew(tokens).then((renewed) => {
       for (const token of tokens) {
-        if (!renewed.has(token)) active.get(token)?.controller.abort(new Error("Processing lease expired or was transferred"));
+        const entry = active.get(token);
+
+        if (!entry || entry.release || entry.controller.signal.aborted) continue;
+        const deadline = renewed.get(token);
+
+        if (deadline === undefined || performance.now() >= entry.deadline) loseLease(entry);
+        else armDeadline(entry, deadline);
       }
     }).catch((error) => console.warn("Extraction lease renewal failed", error)).finally(() => { renewing = undefined; });
   }

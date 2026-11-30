@@ -103,6 +103,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } =
   const machines = createPostgresMachineRegistry(db);
   const children = new Set<Bun.Subprocess>();
   const calls: Array<ReturnType<typeof Promise.withResolvers<string>>> = [];
+  const cancellations = new Map<number, number>();
 
   const gateway = Bun.serve({
     hostname: "127.0.0.1",
@@ -110,6 +111,8 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } =
     async fetch(request) {
       await request.arrayBuffer();
       const call = Promise.withResolvers<string>();
+      const index = calls.length;
+      request.signal.addEventListener("abort", () => { cancellations.set(index, performance.now()); }, { once: true });
       calls.push(call);
       const answer = await call.promise;
 
@@ -344,6 +347,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } =
       ),
       api: { authorization: `Bearer ${apiKey}` },
       waitForCall: (index: number) => until(async () => calls[index] ?? null, `gateway call ${index + 1}`),
+      waitForCancellation: (index: number) => until(async () => cancellations.get(index) ?? null, `gateway cancellation ${index + 1}`, 3_000),
       callCount: () => calls.length,
       commits: () => db.all<{ value: string }>("SELECT value FROM test_result_commits ORDER BY value"),
     };
@@ -666,6 +670,38 @@ integration("sequential claim release and renewal take the processing row before
     await f.close();
   }
 });
+
+integration("failed processing renewals cancel the Go model request before takeover", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    await f.db.run(`
+      CREATE FUNCTION fail_processing_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.claim_token = OLD.claim_token AND NEW.lease_expires_at > OLD.lease_expires_at THEN
+          RAISE EXCEPTION 'injected processing renewal failure';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fail_processing_renewal BEFORE UPDATE ON jobs
+        FOR EACH ROW EXECUTE FUNCTION fail_processing_renewal();
+    `);
+    const a = await f.start("a");
+    const id = await f.submit(a.url);
+    await f.waitForCall(0);
+    const started = performance.now();
+
+    const lease = await f.db.get<{ remaining: number }>(
+      "SELECT EXTRACT(epoch FROM (lease_expires_at - clock_timestamp()))::double precision * 1000 AS remaining FROM jobs WHERE id = $1", id,
+    );
+
+    if (!lease) throw new Error("Missing initial processing lease");
+    const cancelled = await f.waitForCancellation(0);
+    expect(cancelled - started).toBeLessThan(lease.remaining);
+  } finally {
+    await f.close();
+  }
+}, 15_000);
 
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();

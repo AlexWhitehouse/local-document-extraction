@@ -1,9 +1,15 @@
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { PostgresDatabase } from "./postgresConnection";
 
-export type ProcessingLease = { claim_token: string };
+type ProcessingLease = { claim_token: string };
 
-type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease;
+type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease & { lease_deadline_ms: number };
+
+type LeaseTiming = { remaining_ms: number };
+
+function remainingLeaseTime(expires: string) {
+  return `EXTRACT(epoch FROM (${expires} - clock_timestamp()))::double precision * 1000 AS remaining_ms`;
+}
 
 const leaseTables = ["document_packets", "jobs"] as const;
 
@@ -59,13 +65,21 @@ export async function readPostgresScalingQueue(db: PostgresDatabase) {
 }
 
 export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number) {
+  const safetyMarginMs = Math.min(1_000, leaseMs / 4);
+
+  // Charge the entire request and commit round trip against the database's
+  // remaining duration. Machine wall-clock offsets cannot extend this deadline.
+  const localDeadline = (startedAt: number, { remaining_ms }: LeaseTiming) => startedAt + remaining_ms - safetyMarginMs;
+
   return {
     async claim(kind: "job" | "packet", limit: number): Promise<ClaimedJob[]> {
       const packets = kind === "packet";
       const table = packets ? "document_packets" : "jobs";
       const attempt = packets ? "1" : "j.current_attempt + CASE WHEN j.status = 'processing' THEN 0 ELSE 1 END";
 
-      const rows = await db.all<ClaimedJob>(
+      const startedAt = performance.now();
+
+      const rows = await db.all<LocalQueuedExtractionJob & ProcessingLease & LeaseTiming>(
         `WITH candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
              COALESCE(j.next_retry_at, j.created_at) AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
@@ -92,15 +106,19 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
          FROM candidates c WHERE (j.workspace_id, j.id) = (c.workspace_id, c.id)
            AND (NOT c.serial OR c.token IN (SELECT claim_token FROM slots))
          RETURNING j.workspace_id, j.id AS job_id, j.template_id, j.template_version, j.created_at AS enqueued_at,
-           ${attempt} AS attempt, j.claim_token`,
+           ${attempt} AS attempt, j.claim_token, ${remainingLeaseTime("j.lease_expires_at")}`,
         machineId, leaseMs, limit,
       );
 
-      if (packets) for (const job of rows) job.kind = "packet";
+      return rows.map(({ remaining_ms, ...job }) => {
+        if (packets) job.kind = "packet";
 
-      return rows;
+        return { ...job, lease_deadline_ms: localDeadline(startedAt, { remaining_ms }) };
+      });
     },
     renew(tokens: readonly string[]) {
+      const startedAt = performance.now();
+
       return db.transaction(async (tx) => {
         await tx.run("SET LOCAL synchronous_commit = off");
 
@@ -129,7 +147,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
           for (const { claim_token } of rows) locked.push(claim_token);
         }
 
-        if (!locked.length) return new Set<string>();
+        if (!locked.length) return new Map<string, number>();
         await tx.all(
           `SELECT workspace_id FROM workspace_processing_slots
            WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[]) ORDER BY workspace_id FOR UPDATE`,
@@ -148,7 +166,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
           RETURNING claim_token
         )`).join(", ");
 
-        const renewed = await tx.all<ProcessingLease>(
+        const renewed = await tx.all<ProcessingLease & LeaseTiming>(
           `WITH measured AS MATERIALIZED (SELECT clock_timestamp() AS at WHERE EXISTS (SELECT 1 FROM machines WHERE id = $1)),
             deadline AS (SELECT at, at + $2 * interval '1 millisecond' AS expires FROM measured),
             ${renewals}, renewed AS (
@@ -158,10 +176,11 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
               WHERE s.claimed_by = $1 AND s.lease_expires_at > deadline.at
                 AND s.claim_token IN (SELECT claim_token FROM renewed)
             )
-            SELECT claim_token FROM renewed`, machineId, leaseMs, locked,
+            SELECT claim_token, ${remainingLeaseTime("deadline.expires")} FROM renewed CROSS JOIN deadline`,
+          machineId, leaseMs, locked,
         );
 
-        return new Set(renewed.map(({ claim_token }) => claim_token));
+        return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
     async release(job: ClaimedJob) {

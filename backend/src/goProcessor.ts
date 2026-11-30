@@ -136,14 +136,16 @@ export async function startGoProcessor(
 
   return {
     run: async (context: GoProcessingContext) => {
+      context.signal.throwIfAborted();
       const service = await processForRun();
       const { origin } = service;
       const id = randomBytes(24).toString("hex");
       await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
       const directory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-`));
-      sessions.set(id, createGoProcessingSession(context, options, directory));
 
       try {
+        context.signal.throwIfAborted();
+        sessions.set(id, createGoProcessingSession(context, options, directory));
         // Long-lived control requests must not consume Bun fetch's shared 256-request
         // allowance. Model traffic is separately bounded by the Go transport.
         await new Promise<void>((resolve, reject) => {
