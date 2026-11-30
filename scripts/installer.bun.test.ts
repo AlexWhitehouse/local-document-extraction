@@ -378,7 +378,8 @@ describe("macOS/Linux release installer", () => {
         }
 
         const stopped = await status();
-        expect(stopped).toMatchObject({ code: 3, output: expect.stringContaining("PostgreSQL: stopped") });
+        expect(stopped.code).toBe(3);
+        expect(stopped.output).toContain("PostgreSQL: stopped");
         expect(stopped.output).toContain("RustFS: stopped");
         passed(await command([installedLauncher, "start"]));
         passed(await command([installedLauncher, "doctor"]));
