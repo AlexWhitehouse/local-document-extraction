@@ -36,7 +36,7 @@ export async function snapshotObjectReferences(db: PostgresDatabase, prefix: str
       phase = 'linked'
       OR EXISTS (SELECT 1 FROM source_files WHERE retained_key = m.object_key)
       OR EXISTS (SELECT 1 FROM evaluation_documents WHERE retained_object_key = m.object_key)
-      OR EXISTS (SELECT 1 FROM document_packet_children WHERE retained_object_key = m.object_key)
+      OR EXISTS (SELECT 1 FROM document_packet_children WHERE retained_object_key = m.object_key AND state = 'materialized')
     )
   `);
 

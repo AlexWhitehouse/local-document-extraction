@@ -9,6 +9,7 @@ import { parseConfigurationValues, renderInstallerConfiguration } from "./localC
 import { checkS3Bucket, ensureS3Bucket } from "./s3Client";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { createPostgresDocumentPacketStore } from "./postgresDocumentPackets";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
@@ -75,10 +76,14 @@ integration("online export retains its snapshot across deletion and restores pro
   const objectPrefix = source.objectStorage.prefix + namespace + "/";
   const sourceKey = "workspaces/ws_export/working/jobs/doc/attempt/source.pdf";
   const libraryKey = "workspaces/ws_export/working/jobs/library/attempt/source.pdf";
+  const packetKey = "workspaces/ws_export/working/packets/packet/attempt/source.pdf";
+  const childKey = "workspaces/ws_export/working/jobs/child/attempt/source.pdf";
+  const retainedChild = objectPrefix + "workspaces/ws_export/jobs/child/reserved.pdf";
 
   const objects = new Map([
     [objectPrefix + sourceKey, new Blob([Buffer.alloc(16 * 1024 * 1024, 29)])],
     [objectPrefix + libraryKey, new Blob(["evaluation-source"])],
+    [objectPrefix + packetKey, new Blob(["packet-source"])],
     [objectPrefix + "workspaces/ws_export/staging/probe/orphan", new Blob(["orphan"])],
   ]);
 
@@ -121,6 +126,21 @@ integration("online export retains its snapshot across deletion and restores pro
       source_mime_type, created_at, updated_at) VALUES ($1, 'doc', 'tpl', 1, 'completed', $2, 'application/pdf', $3, $3)`, workspace, sourceKey, now);
     await src.db.run(`INSERT INTO job_results (workspace_id, job_id, field_id, status, answer_json, created_at, updated_at)
       VALUES ($1, 'doc', 'total', 'answered', '42', $2, $2)`, workspace, now);
+    await src.db.run("INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at) VALUES ($1, $2, 'packet', 'application/pdf', $3)", workspace, packetKey, now);
+    await src.db.run(`INSERT INTO document_packets (workspace_id, id, status, source_file_key, source_mime_type, source_file_page_count,
+        template_id, template_version, template_tags, selected_pages, processing_policy, groups_json, plan_accepted, created_at, updated_at)
+      VALUES ($1, 'packet', 'materializing', $2, 'application/pdf', 1, 'tpl', 1, '[]', '[1]', 'split', '[[1]]', 1, $3, $3)`,
+    workspace, packetKey, now);
+    await src.db.run("INSERT INTO document_packet_children (workspace_id, packet_id, job_id, position, pages) VALUES ($1, 'packet', 'child', 0, '[1]')", workspace);
+    const packetStore = createPostgresDocumentPacketStore(bindPostgresWorkspace(sourceApp, workspace));
+    const reservation = { packetId: "packet", jobId: "child", sourceFileKey: childKey, updatedAt: now };
+    expect(await packetStore.reservePacketChildSource({
+      ...reservation, expectedSourceFileKey: null, retainedObjectKey: retainedChild,
+      uploads: [
+        { objectKey: objectPrefix + childKey, destinationId: "installation", byteSize: 12 },
+        { objectKey: retainedChild, destinationId: "installation", byteSize: 12 },
+      ],
+    })).toBe(true);
     await src.db.run(`INSERT INTO evaluation_documents (
       workspace_id, id, name, source_mime_type, source_byte_size, source_file_key, reference_json, reference_fields_json, revision,
       created_at, updated_at, created_by_user_id, created_by_name, updated_by_user_id, updated_by_name
@@ -166,9 +186,25 @@ integration("online export retains its snapshot across deletion and restores pro
     const remoteTarget = servicesConfiguration(targetState, { ...targetSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" });
 
     await withPreparedInstallationExport(path, "archive fixture", async (archive) => {
-      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + sourceKey].sort());
+      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + packetKey, objectPrefix + sourceKey].sort());
       await restoreInstallationData(archive, remoteTarget, binaries, dst.db);
     });
+    const restoredPackets = createPostgresDocumentPacketStore(bindPostgresWorkspace(targetApp, workspace));
+    expect(await restoredPackets.getDocumentPacketChild("packet", "child")).toMatchObject({
+      status: "materializing", state: "reserved", source_file_key: childKey, retained_object_key: retainedChild, pages: [1],
+    });
+    const restoredStore = installationObjectStore(target.objectStorage);
+    expect((await restoredStore.open(objectPrefix + packetKey)).size).toBe(13);
+    const retriedKey = childKey.replace("/attempt/", "/retry/");
+    expect(await restoredPackets.reservePacketChildSource({
+      ...reservation, expectedSourceFileKey: childKey, sourceFileKey: retriedKey, retainedObjectKey: null,
+      uploads: [{ objectKey: objectPrefix + retriedKey, destinationId: "installation", byteSize: 12 }],
+    })).toBe(true);
+    await restoredStore.put({ key: objectPrefix + retriedKey, file: new Blob(["derived file"]), mimeType: "application/pdf" });
+    expect(await restoredPackets.materializePacketChild({
+      ...reservation, sourceFileKey: retriedKey, sourceFilePageCount: 1, workingObjectKey: objectPrefix + retriedKey,
+    })).not.toBeNull();
+    expect(await restoredPackets.finishPacketMaterialization({ packetId: "packet", updatedAt: now })).toBe(true);
     expect(await dst.db.get("SELECT name FROM workspaces WHERE id = $1", workspace)).toEqual({ name: "Export Workspace" });
     expect(await dst.db.get("SELECT name FROM templates WHERE id = 'tpl'")).toEqual({ name: "Invoice" });
     expect(await dst.db.get("SELECT status FROM jobs WHERE id = 'doc'")).toEqual({ status: "completed" });
