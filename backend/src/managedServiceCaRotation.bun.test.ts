@@ -149,21 +149,17 @@ test("a machine missing the trust update blocks rotation and abort restores the 
     expect(await readFile(peerConfiguration.serviceCaFile, "utf8")).toBe(`${replacement.trimEnd()}\n${original}`);
 
     const syncPeer = createServicesTrustSync(admin, peerConfiguration, peer);
-    const waiting = Promise.withResolvers<void>();
-    const phases: string[] = [];
-
-    const abort = rotateServicesCa(admin, configuration, true, (status) => {
-      phases.push(status.phase);
-
-      if (status.waiting?.length) waiting.resolve();
-    });
-
-    await Promise.race([waiting.promise, abort]);
+    await expect(rotateServicesCa(admin, configuration, true, (status) => {
+      if (status.waiting?.length) {
+        expect(status).toMatchObject({ phase: "abort", waiting: [{ id: peer }] });
+        throw new Error("Stop before the other machine restores trust");
+      }
+    })).rejects.toThrow("Stop before the other machine restores trust");
     await Promise.all([syncPeer(), syncPeer()]);
-    await abort;
 
-    expect(phases.slice(0, -1).every((phase) => phase === "abort")).toBe(true);
-    expect(phases.at(-1)).toBe("aborted");
+    const phases: string[] = [];
+    await rotateServicesCa(admin, configuration, true, ({ phase }) => { phases.push(phase); });
+    expect(phases).toEqual(["abort", "aborted"]);
     expect(await readFile(peerConfiguration.serviceCaFile, "utf8")).toBe(original);
     expect(await readFile(configuration.serviceCaFile, "utf8")).toBe(original);
     expect(await readReplacementServicesCa(state)).toBeNull();
