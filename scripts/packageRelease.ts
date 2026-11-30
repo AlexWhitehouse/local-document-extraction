@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
 import { installPdfium, pdfiumTargets } from "./pdfium";
-import { packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
+import { MANAGED_POSTGRES_MAJOR, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -129,7 +129,7 @@ try {
   }
 
   const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
-  await writeFile(join(staging, "release.json"), `${JSON.stringify({ version, revision, dirty }, null, 2)}\n`);
+  await writeFile(join(staging, "release.json"), `${JSON.stringify({ version, revision, dirty, postgresMajor: MANAGED_POSTGRES_MAJOR }, null, 2)}\n`);
   await mkdir(output, { recursive: true });
 
   const checksums = await packageManagedServices({
