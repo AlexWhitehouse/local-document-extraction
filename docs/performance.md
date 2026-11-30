@@ -81,6 +81,49 @@ The working Source upload uses a single conditional PUT. The processor reuses th
 
 Repeating the same run with `LOOPBACK_BENCH_KEEP_ORIGINALS=true` measured 33.58 inline upload admissions/s and 32.97 jobs/s. The rendered-pages run measured 30.74 upload admissions/s and 29.50 jobs/s. Both kept all 64 permits and drained every accepted job. The earlier #114 probe with separate local working files and RustFS originals reported about 27.75 upload admissions/s and an extraction pause. These are separate runs on the same host.
 
+### RustFS write and cleanup investigation
+
+The standalone probe used a 1,052,228-byte PDF and two rounds of 64 writes and reads per variant. Each PUT used a fresh job-like key. Bun's native client and production signer used one PUT each. Presigned requests removed signing from the timed path and isolated the conditional header's cost. Reproduce with `bun --no-env-file --env-file=.local/services/config.env backend/benchmarks/sourceStorage.bench.ts <fixture.pdf> 64 2`.
+
+| Concurrency | Native PUT/s | Signed conditional PUT/s | Presigned PUT/s | Presigned conditional PUT/s | GET/s across variants |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16–28 | 30–31 | 21–24 | 31–43 | 730–1,012 |
+| 8 | 51–61 | 56–60 | 53–66 | 60 | 1,928–2,667 |
+| 64 | 50–54 | 52–63 | 48–55 | 50–60 | 1,903–3,631 |
+
+Sustained raw deletion was 23.7 objects/s at concurrency 32. An isolated RustFS process with the same binary and 64 requests in flight measured 32–64 PUTs/s and 24–26 deletes/s on default strict durability. Experimental strict group commit measured 49–60 PUTs/s and 25 deletes/s. Relaxed durability reached 219–272 PUTs/s and 374–491 deletes/s on disposable data. The managed launcher directs RustFS to one local data volume and uses strict durability. On macOS, RustFS's strict path synchronizes data and publication metadata through the filesystem. Relaxed mode can lose acknowledged objects after sudden power loss on a single host. [RustFS 1.0.7 durability modes](https://github.com/rustfs/rustfs/blob/1.0.7/docs/operations/durability-modes.md)
+
+The instrumented inline benchmark measured median wall times of 62 ms for multipart processing, 1 ms for PDF inspection, 3.59 s for Source publication and 1.77 s awaiting deletion on Go completion. The CPU profile was led by native SQLite calls under the product write batch. The main limit was the contended durable I/O path. The presigned comparisons showed little difference from native or signed PUT at saturation. Explicit-Template jobs use the inspected scratch file and each writes a single Source. PDF view publication is on the separate packet-splitting path.
+
+The Go callback now wakes the durable retention sweep and releases the extraction permit after committing the result. That sweep uses product write batching for cleanup claims and acknowledgments, and groups up to 16 Sources into each S3 multi-object delete. New PDF views put the page manifest and its backing bytes in one immutable object. The installation acknowledges uploads after conditional PUT and metadata commit.
+
+An independent Linux x64 run of revision `40a1a26` on eight CPUs with ext4 also reproduced the regression. Across two pairs, RustFS reached 36–40 versus 82–83 local jobs/s for inline PDFs, and 34–39 versus 54–56 local jobs/s for rendered pages. The real 1 MiB PDF reached 110 PUTs/s and 70.6 deletes/s at concurrency 64. Conditional and unconditional PUT throughput was equivalent. The run reported 4,778 block-device flushes for 500 serial PUTs, versus 13 flushes for 500 GETs.
+
+A loopback HTTP trace counted successful app requests through shutdown. It observed no HEAD requests and one startup bucket list per run. In the explicit scenario, 59 connections carried 439 requests before the change, and 38 carried 311 afterward. Both reused connections. The app issued no object GET for explicit-Template jobs with a warm scratch copy.
+
+| Per upload | Object PUTs before → after | Object GETs before → after | Keys erased before → after | Delete HTTP requests before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit Template, one job | 1 → 1 | 0 → 0 | 1 → 1 | 1 → 0.073 |
+| Two-child split | 5 → 3 | 6 → 4 | 5 → 3 | 5 → 0.199 |
+
+The explicit trace erased 289 keys in 20 multi-object requests and one single delete. The split trace erased 633 keys in 42 multi-object requests. S3 acknowledgments remained on the admission path before job publication. Moving those acknowledgments after publication would allow a job to outlive its input.
+
+The short comparisons used 12 seconds of offered load and a 3-second warm-up with the same fixtures, gateway delay and concurrency on each side. Each before/after pair started within 41 seconds, with order reversed in later pairs to reduce the effect of concurrent activity. The first two pairs isolated deferred deletion. The third pair used the final batching and PDF view format.
+
+| Mode | Pair 1 jobs/s | Pair 2 jobs/s | Pair 3 jobs/s |
+| --- | ---: | ---: | ---: |
+| Inline PDF | 9.52 → 24.46 | 10.00 → 25.43 | 9.39 → 24.20 |
+| Rendered pages | 11.82 → 35.10 | 11.52 → 33.43 | 11.60 → 25.75 |
+
+The 60-second runs measured the cleanup tail separately and waited for all working Source records and delete intents to clear. Each reported rate including drain uses the complete load and cleanup duration, including warm-up. The previous 60-second RustFS runs cleaned up within the job drain.
+
+| Mode | Steady jobs/s, prior RustFS → batched cleanup | Upload admissions/s, prior → batched | Extra cleanup after job drain | Jobs/s including drain, prior → batched |
+| --- | ---: | ---: | ---: | ---: |
+| Inline PDF | 13.36 → 33.87 | 18.68 → 34.64 | 111.73 s | 14.35 → 11.97 |
+| Rendered pages | 18.34 → 37.66 | 18.46 → 37.22 | 98.84 s | 18.35 → 14.31 |
+
+The fixed-window completion rate improved, while physical erasure accumulated a backlog under strict RustFS. All 4,408 jobs completed and their working objects were erased. Two calls in flight with batches of 16 keys measured 19.06–20.78 deletes/s against 17.74–19.81 for a single call, so the runtime keeps one batch in flight. The 15% budget remains unmet. The raw strict PUT ceiling is below the 205.71 inline jobs/s required by the budget even before erasure.
+
 
 Revision `9491794` records a 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM. It used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB. Eight inspectors and four page-operation workers used a five-second idle timeout.
 

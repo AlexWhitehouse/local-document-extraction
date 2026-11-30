@@ -15,7 +15,7 @@ Physical keys begin with `<prefix><installation namespace>/workspaces/<workspace
 
 | Relative to the Workspace prefix | Contents |
 | --- | --- |
-| `working/jobs/<jobId>/<attemptUUID>/source.<ext>` | Working job or packet Source. A PDF view uses `source.view` for its immutable page list and `source.backing` for its child-owned backing PDF. |
+| `working/jobs/<jobId>/<attemptUUID>/source.<ext>` | Working job or packet Source. A PDF view uses `source.pdfview`, which holds a JSON page list followed by a newline and the child-owned PDF bytes. The earlier `source.view` and `source.backing` pair remains readable. |
 | `staging/<purpose>/<uuid>` | In-flight multipart, template sample, Evaluation and MCP upload bytes. |
 | `jobs/<jobId>/<uuid>.<ext>` | Retained job or child original. |
 | `packets/<packetId>/<uuid>.<ext>` | Retained packet original. |
@@ -23,14 +23,14 @@ Physical keys begin with `<prefix><installation namespace>/workspaces/<workspace
 
 Each attempt uses a fresh UUID. The installation's signed PUT sends `If-None-Match: *` so an existing object key cannot be overwritten. A PDF view's backing is independent of the parent packet. The working `source.retained` reference has no corresponding object and is resolved through its retained-original key. [Moving originals](0030-moving-retained-originals.md) writes fresh destination keys and retires the old keys through the manifest.
 
-`installationSourceFiles.ts` implements the working and staging interface, including `resolveProcessingSource`, `createPdfView`, `eraseWorkspace` and `sweepStaging`. `s3SourceObjectStore.ts` implements `put`, `bytes`, `open`, paginated `list` and `delete`. `s3Client.ts` owns S3 client creation and signing.
+`installationSourceFiles.ts` implements the working and staging interface, including `resolveProcessingSource`, `createPdfView`, `deleteBatch`, `eraseWorkspace` and `sweepStaging`. `s3SourceObjectStore.ts` implements `put`, `bytes`, `open`, paginated `list`, `delete` and `deleteMany`. `s3Client.ts` owns S3 client creation and signing.
 
-An installation export should follow working and staging references in its metadata snapshot and retained references in the manifest. A referenced page view also needs its sibling backing object. A `source.retained` working reference is covered by the manifest entry. Originals in Workspace buckets can be exported by reference. A full bucket relocation can copy objects by key and reconcile additions and deletions at cutover because object contents are immutable.
+An installation export should follow working and staging references in its metadata snapshot and retained references in the manifest. A legacy `source.view` also needs its sibling backing object. A `source.retained` working reference is covered by the manifest entry. Originals in Workspace buckets can be exported by reference. A full bucket relocation can copy objects by key and reconcile additions and deletions at cutover because object contents are immutable.
 
 ## Scratch and deletion
 
 - Each machine caches up to 512 MiB of reusable Source data under `scratch/source-cache`. Least-recently-used files are evicted first. Go and PDF workers use private active files or hard links under `scratch/active`. Removing the reusable cache preserves active links and the next cache miss fetches from the bucket.
-- Successful processing releases its working object. Failed work keeps its Source for the configured recovery window. Background retention retries interrupted cleanup. Deleting a PDF view removes both its manifest and its backing object.
+- Successful processing wakes the background retention sweep after committing the result. The sweep claims cleanup durably and uses S3 multi-object delete for groups of up to 16 Sources. Single-key retries handle failed or partial batches. Shutdown stops taking new batches. Terminal rows and cleanup intents let a later sweep resume after interruption. Failed work keeps its Source for the configured recovery window. Cleanup also removes a legacy PDF view's separate backing object.
 - Staging objects are released when their request or MCP upload settles or expires. A sweep reclaims staging objects older than 24 hours, including interrupted requests.
 - Document deletion persists a working-file cleanup intent and marks retained originals for asynchronous manifest cleanup. Workspace hard erase removes its working and staging prefixes and marks all of its retained originals for manifest cleanup, including originals in Workspace buckets. Object deletion is idempotent.
 - Setup verifies that the installation bucket has no versioning or Object Lock. Runtime credentials need permission to list the bucket and read, write and delete objects. Operators can rotate credentials while keeping the bucket location fixed.

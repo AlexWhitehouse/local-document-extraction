@@ -170,6 +170,7 @@ type ModeResult = {
     peakPending: number;
   };
   serverTiming: PersistedTiming;
+  sourceCleanupElapsedMs: number;
   stateDirectory: string;
 };
 
@@ -391,6 +392,7 @@ async function runMode({
     });
 
     const gatewayReport = await readGatewayReport(gateway.origin);
+    const sourceCleanupElapsedMs = await waitForWorkingSourceCleanup(stateDirectory, workspace.workspaceId, settings.drainTimeoutSeconds * 1_000);
     await stopCapturedChild(app.process, 30_000);
     await app.flushLogs(modeDirectory);
     app = null;
@@ -463,6 +465,7 @@ async function runMode({
         peakPending: max(observations.map((sample) => sample.health.diagnostics.extractionQueue.pending)),
       },
       serverTiming,
+      sourceCleanupElapsedMs,
       stateDirectory,
     };
   } catch (error) {
@@ -1379,6 +1382,26 @@ async function sampleProcess(pid: number): Promise<ProcessSample | null> {
   }
 }
 
+async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: string, timeoutMs: number) {
+  const started = performance.now();
+  const database = new Database(workspaceProductDatabasePath({ stateDirectory, workspaceId }), { readonly: true });
+
+  try {
+    const pending = database.query<{ count: number }, []>(`SELECT
+      (SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL) +
+      (SELECT COUNT(*) FROM source_file_deletion_intents) AS count`);
+
+    while (performance.now() - started < timeoutMs) {
+      if (pending.get()?.count === 0) return performance.now() - started;
+      await Bun.sleep(250);
+    }
+
+    throw new Error(`Working Source cleanup did not drain (${pending.get()?.count ?? "unknown"} pending records)`);
+  } finally {
+    database.close();
+  }
+}
+
 export function readPersistedTiming({
   loadStartedAt,
   loadStoppedAt,
@@ -1516,6 +1539,14 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
     ),
     "",
     "Uploads/s counts fully completed submissions in the steady window. A split upload completes at its last child's persisted completion timestamp; upload latency starts at persisted acceptance and includes assessment, materialization, routing, and all child extractions. Jobs/s counts extracted Documents, so splitting can increase jobs per upload. Warm-up and drain completions are excluded from both rates; latency percentiles include all completed work. Full job latency and completion-span figures remain in `result.json`. Process-tree RSS includes PDF subprocesses; it sums resident pages, so shared pages can be counted more than once. CPU samples from ps are process-lifetime averages; short-lived children between samples may be missed.",
+    "",
+    "| Mode / scenario | Cleanup after job drain | Jobs/s including warm-up, job drain and Source cleanup |",
+    "| --- | ---: | ---: |",
+    ...evidence.results.map((result) => {
+      const elapsedSeconds = (result.loadElapsedMs + result.drainElapsedMs + result.sourceCleanupElapsedMs) / 1_000;
+
+      return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
+    }),
     "",
     `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. Each model call delays ${evidence.settings.gatewayLatencyMs} ms. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
     "",

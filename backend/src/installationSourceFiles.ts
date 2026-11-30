@@ -66,6 +66,32 @@ export function createInstallationSourceFiles({
     }
   };
 
+  const deleteBatch = async (keys: string[]) => {
+    if (keys.length < 2) return Promise.allSettled(keys.map(remove));
+    const objectsToDelete: string[] = [];
+
+    try {
+      for (const key of keys) {
+        if (key.endsWith("/source.retained")) continue;
+        objectsToDelete.push(qualified(key));
+
+        if (key.endsWith("/source.view")) objectsToDelete.push(qualified(backingKey(key)));
+      }
+    } catch {
+      return Promise.allSettled(keys.map(remove));
+    }
+
+    const removed = await objects.deleteMany(objectsToDelete).catch(() => false);
+
+    if (!removed) return Promise.allSettled(keys.map(remove));
+
+    return Promise.allSettled(keys.map(async (key) => {
+      await cache.remove(cacheEntry(key));
+
+      if (key.endsWith("/source.view")) await cache.remove(cacheEntry(backingKey(key)));
+    }));
+  };
+
   const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
     const object = qualified(key);
 
@@ -96,14 +122,31 @@ export function createInstallationSourceFiles({
 
   const resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]> = async (key, directory) => {
     const path = join(directory, `source-${crypto.randomUUID()}`);
-    const view = key.endsWith("/source.view") ? await readView(await bytes(key)) : null;
+
+    if (key.endsWith("/source.pdfview")) {
+      const packed = unpackPdfView(await bytes(key));
+
+      if (!packed) return { path, identity: key };
+      await writeFile(path, packed.pdf, { mode: 0o600 });
+
+      return { path, ...packed.view };
+    }
+
+    const view = await readLegacyView(key);
     await fileFor(view ? backingKey(key) : key, path);
 
     return view ? { path, ...view } : { path, identity: key };
   };
 
+  const readLegacyView = async (key: string) => {
+    if (!key.endsWith("/source.view")) return null;
+    const value = await bytes(key);
+
+    return value && readView(value);
+  };
+
   const open = async (key: string): Promise<Blob | null> => {
-    if (!key.endsWith("/source.view")) {
+    if (!key.endsWith("/source.view") && !key.endsWith("/source.pdfview")) {
       const value = await bytes(key);
 
       return value && new Blob([value]);
@@ -124,7 +167,7 @@ export function createInstallationSourceFiles({
   };
 
   const newJobKey = ({ workspaceId, jobId, extension }: { workspaceId: string; jobId: string; extension: string }) =>
-    `workspaces/${identifier(workspaceId)}/working/jobs/${identifier(jobId)}/${crypto.randomUUID()}/source.${identifier(extension)}`;
+    `workspaces/${identifier(workspaceId)}/working/jobs/${identifier(jobId)}/${crypto.randomUUID()}/source.${identifier(extension === "view" ? "pdfview" : extension)}`;
 
   async function erasePrefix(relative: string) {
     for await (const item of objects.list(prefix + relative)) {
@@ -165,30 +208,28 @@ export function createInstallationSourceFiles({
     async createPdfView({ workspaceId, jobId, sourceFileKey, pages, destinationKey }) {
       if (!sourceFileKey.startsWith(`workspaces/${workspaceId}/`)) throw new Error("Source view must stay within its Workspace");
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: "view" });
-      const previous = sourceFileKey.endsWith("/source.view") ? await readView(await bytes(sourceFileKey)) : null;
+
+      if (!key.endsWith("/source.pdfview")) throw new Error("A new PDF view requires a packed Source key");
+      const packed = sourceFileKey.endsWith("/source.pdfview") ? unpackPdfView(await bytes(sourceFileKey)) : null;
+      const legacy = await readLegacyView(sourceFileKey);
+      const previous = packed?.view ?? legacy;
       const selected = validatePdfPageSelection(pages, previous?.pages.length ?? 10_000);
-      const backing = await bytes(previous ? backingKey(sourceFileKey) : sourceFileKey);
+      const backing = packed?.pdf ?? await bytes(legacy ? backingKey(sourceFileKey) : sourceFileKey);
 
       if (!backing) throw new Error("Source view backing PDF is missing");
 
-      try {
-        await writeSource(backingKey(key), new Blob([backing]), "application/pdf");
+      const manifest = {
+        version: 1,
+        identity: previous?.identity ?? sourceFileKey,
+        pages: previous ? selected.map((page) => previous.pages[page - 1]!) : selected,
+      };
 
-        const manifest = {
-          version: 1,
-          identity: previous?.identity ?? sourceFileKey,
-          pages: previous ? selected.map((page) => previous.pages[page - 1]!) : selected,
-        };
-
-        await writeSource(key, new Blob([JSON.stringify(manifest)]), "application/json");
-      } catch (error) {
-        if (!(error instanceof SourceObjectExistsError)) await remove(key).catch(() => {});
-        throw error;
-      }
+      await writeSource(key, new Blob([JSON.stringify(manifest), "\n", backing]), "application/octet-stream");
 
       return key;
     },
     delete: remove,
+    deleteBatch,
     async eraseWorkspace(workspaceId) {
       const workspace = `workspaces/${identifier(workspaceId)}/`;
       await erasePrefix(workspace + "working/");
@@ -236,11 +277,21 @@ function backingKey(viewKey: string): string {
   return viewKey.replace(/source\.view$/, "source.backing");
 }
 
-function readView(bytes: ArrayBuffer | null) {
-  if (!bytes) return null;
+function readView(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>) {
   const value = parseJson(new TextDecoder().decode(bytes));
 
   if (!isJsonObject(value) || value.version !== 1 || !isString(value.identity)) throw new Error("Invalid PDF Source view");
 
   return { identity: value.identity, pages: validatePdfPageSelection(value.pages, 10_000) };
+}
+
+function unpackPdfView(bytes: ArrayBuffer | null) {
+  if (!bytes) return null;
+  const file = new Uint8Array(bytes);
+  // Up to 10,000 page numbers and an opaque Source identity fit in 128 KiB.
+  const end = file.subarray(0, 128 * 1024).indexOf(0x0a);
+
+  if (end < 0 || end === file.length - 1) throw new Error("Invalid packed PDF Source view");
+
+  return { view: readView(file.subarray(0, end)), pdf: file.subarray(end + 1) };
 }

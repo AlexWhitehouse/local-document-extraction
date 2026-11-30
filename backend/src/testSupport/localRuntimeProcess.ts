@@ -1,4 +1,4 @@
-import { developmentServicePaths } from "../../../scripts/developmentConfiguration";
+import { testServiceConfigurationFile } from "../testing/installationObjectStorage";
 import { testInstallationSecrets } from "../testing/installationSecrets";
 import { isJsonObject, parseJson } from "../../../shared/json";
 
@@ -34,7 +34,7 @@ export async function startLocalRuntimeSmokeProcess({
     rejectOrigin = reject;
   });
 
-  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${developmentServicePaths().configFile}`, "src/server.ts"], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, "src/server.ts"], {
     cwd: backendDirectory,
     env: {
       ...testInstallationSecrets,

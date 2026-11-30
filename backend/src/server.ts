@@ -313,6 +313,7 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
 });
 
 const localSourceFileRetention = createLocalSourceFileRetention({
+  deleteBatchSize: 16,
   failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ workspaceId, jobId }) => sourceObjectManifest.markJobDeleting({ workspaceId, jobId }),
@@ -320,6 +321,23 @@ const localSourceFileRetention = createLocalSourceFileRetention({
   stateDirectory,
   workspaceControl: localAuth.workspaceControl,
 });
+
+let sourceCleanupWake: ReturnType<typeof setTimeout> | undefined;
+
+let sourceCleanupWork: Promise<void> | undefined;
+
+function scheduleSourceCleanup() {
+  if (sourceCleanupWake || !localExtractionQueue.snapshot().accepting) return;
+
+  sourceCleanupWake = setTimeout(() => {
+    sourceCleanupWake = undefined;
+    const work = localSourceFileRetention.run({ followUp: true });
+
+    if (work === sourceCleanupWork) return;
+    sourceCleanupWork = work;
+    runRecurringWork("Working Source cleanup", () => work);
+  }, 100);
+}
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   sourceFileStore: localSourceFiles,
@@ -349,6 +367,7 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   notify: localLiveUpdateHub.broadcastJob,
   observes: localLiveUpdateHub.observes,
   completed: () => localResourceController.recordCompletedJob(),
+  scheduleSourceCleanup,
   outcome: localResourceController.recordGatewayOutcome,
   trackCallback: backgroundWork.track,
 });
@@ -380,11 +399,11 @@ await localExtractionRunner.recover();
 
 localResourceController.start();
 
-const runRecurringWork = (description: string, work: () => Promise<void>) => {
+function runRecurringWork(description: string, work: () => Promise<void>) {
   void backgroundWork.track(work().catch((error) => {
     console.error(`${description} failed`, error);
   }));
-};
+}
 
 const localEvaluationDocuments = createLocalEvaluationDocuments({
   auth: localAuth.auth,
@@ -524,6 +543,8 @@ const runtimeShutdown = createLocalRuntimeShutdown({
   flushAnalytics: () => localProductAnalytics?.flush() ?? Promise.resolve(),
   forceAfterMs: shutdownTimeoutMs,
   stopRecurringWork: () => {
+    clearTimeout(sourceCleanupWake);
+    localSourceFileRetention.stop();
     clearInterval(extractionReconcileTimer);
     clearInterval(sourceRetentionTimer);
 

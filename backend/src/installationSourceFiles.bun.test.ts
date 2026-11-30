@@ -134,16 +134,33 @@ test("page views own their backing PDF, and an existing installation key cannot 
     })).rejects.toBeInstanceOf(SourceObjectExistsError);
     expect(await f.sources.read(parent)).toEqual(bytes);
     const view = await f.sources.createPdfView({ workspaceId: f.workspaceId, jobId: "child", sourceFileKey: parent, pages: [2] });
+    const physical = `${testObjectStorage().prefix}${f.namespace}/${view}`;
+    const keys: string[] = [];
+
+    for await (const item of f.sources.objects.list(physical.slice(0, physical.lastIndexOf("/") + 1))) keys.push(item.key);
+    expect(keys).toEqual([physical]);
     await f.sources.delete(parent);
     const selected = await f.sources.read(view);
 
     if (!selected) throw new Error("View missing after parent deletion");
     const document = await PDFDocument.load(selected);
     expect(document.getPages().map((page) => page.getWidth())).toEqual([300]);
-    await f.sources.delete(view);
+    const legacy = view.replace(/source\.pdfview$/, "source.view");
+    const backing = legacy.replace(/source\.view$/, "source.backing");
+    const prefix = physical.slice(0, -view.length);
+    await f.sources.objects.put({ key: prefix + backing, file: new Blob([Uint8Array.from(bytes)]), mimeType: "application/pdf" });
+    await f.sources.objects.put({ key: prefix + legacy, file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [1] })]), mimeType: "application/json" });
+    const legacyPdf = await f.sources.read(legacy);
+
+    if (!legacyPdf) throw new Error("Legacy view missing");
+    expect((await PDFDocument.load(legacyPdf)).getPages().map((page) => page.getWidth())).toEqual([200]);
+    await expect(f.sources.deleteBatch?.([view, legacy])).resolves.toEqual([
+      { status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined },
+    ]);
     await f.sources.delete(view);
     expect(await f.sources.read(view)).toBeNull();
-    expect(await f.sources.read(view.replace(/source\.view$/, "source.backing"))).toBeNull();
+    expect(await f.sources.read(legacy)).toBeNull();
+    expect(await f.sources.read(backing)).toBeNull();
   } finally {
     await f.cleanup();
   }

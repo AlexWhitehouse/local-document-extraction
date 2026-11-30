@@ -1,6 +1,6 @@
 # Logical PDF sources and shared rendered pages
 
-Status: implemented for locally stored split children in the Go processor.
+Implemented for split children in the Go processor.
 
 This revises ADR-0016's requirement for an independent physical PDF per child.
 A child still owns exactly its accepted page selection and receives independent
@@ -8,13 +8,12 @@ classification and extraction calls. Prompts, schemas, page resolution, split
 validation, blank verification, accounting and reassessment limits are unchanged.
 No combined packet extraction or lossy image substitution is introduced.
 
-A local child Source file may be a versioned `source.view` manifest plus a sibling
-`source.backing.pdf` hard link to the immutable packet bytes. The manifest records
-physical pages and source identity. It is written, synced, and renamed before
-child publication; its directory is synced before the SQLite commit. The existing
-reserved-slot cleanup intent covers both files. A crash can retry a reserved child
-without changing its identity. An accepted child remains readable after packet
-source cleanup because the filesystem link independently owns those bytes.
+A working child Source uses one immutable installation-bucket `source.pdfview`
+object. The manifest records the physical pages and source identity, followed by
+the backing PDF bytes in the same object. The reserved slot records its key
+before publication. The child remains readable after its parent Source is cleaned
+up. Earlier installation objects stored the manifest and backing separately and
+remain readable. [Source object layout](0013-retained-source-files.md)
 
 The Source file store resolves a view for Go into a backing path and page selection.
 For downloads, previews, Template assistance, the Bun reference processor, or other

@@ -52,6 +52,8 @@ export type GoProcessingOptions = {
   /** When false, job summaries are not built for notify; completion is still reported. */
   observes?(workspaceId: string): boolean;
   completed?(workspaceId: string): void;
+  /** Terminal rows remain discoverable by the durable Source retention sweep. */
+  scheduleSourceCleanup?(): void;
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
 
@@ -230,6 +232,12 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const cleanup = async () => {
+    if (options.scheduleSourceCleanup) {
+      options.scheduleSourceCleanup();
+
+      return;
+    }
+
     const source = store.getProcessingSource(ownerId);
 
     if (!source || (source.source_retained && !source.retained_object_key)) return;
