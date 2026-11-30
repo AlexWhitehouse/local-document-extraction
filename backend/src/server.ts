@@ -591,19 +591,23 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
         ]);
 
         return;
-      case "deletion":
-        localExtractionRunner.abort(event);
+      case "deletion": {
+        const aborted = localExtractionRunner.abort(event);
         localWorkspaceProductOperations.abort(event);
         deletionWorker.wake();
 
-        if (!event.documentId) {
-          workspaceConcurrencyLimits.invalidate(event.workspaceId);
-          await localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
+        if (event.documentId) return aborted;
+        workspaceConcurrencyLimits.invalidate(event.workspaceId);
+        await Promise.all([
+          aborted,
+          localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
             workspaceId: event.workspaceId, reason: "workspace_access", occurredAt,
-          });
-        }
+          }),
+        ]);
 
         return;
+      }
+
       case "job": {
         localExtractionRunner.notify();
 

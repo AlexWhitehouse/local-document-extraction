@@ -22,7 +22,7 @@ export function createLocalExtractionRunner({
 
   type Claim = Awaited<ReturnType<typeof leases.claim>>[number];
 
-  const active = new Map<string, { job: Claim; controller: AbortController }>();
+  const active = new Map<string, { job: Claim; controller: AbortController; running: boolean }>();
   let claiming: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
@@ -63,7 +63,7 @@ export function createLocalExtractionRunner({
     for (const job of jobs) {
       if (!accepting || !queue.snapshot().accepting) await leases.release(job);
       else {
-        active.set(job.claim_token, { job, controller: new AbortController() });
+        active.set(job.claim_token, { job, controller: new AbortController(), running: false });
         await queue.schedule(job);
       }
     }
@@ -86,9 +86,11 @@ export function createLocalExtractionRunner({
   const unsubscribe = queue.subscribe(async (job, capacity) => {
     if (!job.claim_token) throw new Error("Extraction requires a processing lease");
     const claimed = { ...job, claim_token: job.claim_token };
-    const controller = active.get(claimed.claim_token)?.controller;
+    const entry = active.get(claimed.claim_token);
 
-    if (!controller) return;
+    if (!entry) return;
+    const { controller } = entry;
+    entry.running = true;
 
     try {
       if (controller.signal.aborted) return;
@@ -125,10 +127,21 @@ export function createLocalExtractionRunner({
     notify,
     wake,
     renewActiveClaims,
-    abort({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) {
-      for (const { job, controller } of active.values()) {
-        if (job.workspace_id === workspaceId && (!documentId || documentId === job.job_id)) controller.abort();
+    async abort({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) {
+      const releases: Promise<void>[] = [];
+
+      for (const [token, { job, controller, running }] of active) {
+        if (job.workspace_id !== workspaceId || (documentId && documentId !== job.job_id)) continue;
+        controller.abort();
+
+        // Running work releases its lease when it stops. Work still in the queue can release now.
+        if (!running) {
+          active.delete(token);
+          releases.push(leases.release(job));
+        }
       }
+
+      await Promise.all(releases);
     },
     mayHaveBacklog: () => filledCapacity,
     async stopClaiming() {
