@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +15,7 @@ import type { InstallationReleaseTarget } from "./installationRelease";
 import type { RollingPostgresMigration } from "./postgresMigrationCompatibility";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
+import { hasFilesystemErrorCode } from "./localStatePaths";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
@@ -22,6 +23,7 @@ import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./post
 import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
+import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
@@ -346,7 +348,12 @@ async function fixture({
         return () => process.kill(child.pid, "SIGCONT");
       }
 
-      return { url, id, exitCode: () => child.exitCode, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, signal, stop, leave, manage, pause };
+      const cachedSources = () => readdir(join(state, SOURCE_CACHE_DIRECTORY)).catch((error) => {
+        if (hasFilesystemErrorCode(error, "ENOENT")) return [];
+        throw error;
+      });
+
+      return { url, id, cachedSources, exitCode: () => child.exitCode, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, signal, stop, leave, manage, pause };
     }
 
     function uploadRequest(url: string) {
@@ -1320,6 +1327,68 @@ integration("Document deletion waits for a live lease and resumes after the hold
   }
 }, 25_000);
 
+integration("Workspace deletion clears another machine's Source cache and startup clears entries left offline", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await until(() => f.listener(a.id), "A's PostgreSQL listener");
+    const first = await f.submit(a.url);
+    await f.waitForCall(0);
+    expect(await a.cachedSources()).toHaveLength(1);
+    await f.machines.drain(a.id);
+
+    const offline = await f.start("offline");
+    const second = await f.submit(offline.url);
+    await f.waitForCall(1);
+    const offlineEntries = await offline.cachedSources();
+    expect(offlineEntries).toHaveLength(1);
+    await offline.stop("SIGKILL");
+
+    const b = await f.start("b");
+
+    const response = await fetch(b.url + `/v1/workspaces/${workspace}`, {
+      method: "DELETE", headers: { cookie: f.cookie, origin: b.url },
+    });
+
+    expect(response.status).toBe(200);
+    await until(async () => !await f.db.get(
+      "SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    ), "Workspace erasure", 18_000);
+    expect(await f.job(first)).toBeNull();
+    expect(await f.job(second)).toBeNull();
+    await until(async () => (await a.cachedSources()).length === 0, "A's Source cache erasure");
+    expect(await offline.cachedSources()).toEqual(offlineEntries);
+
+    const restarted = await f.start("offline");
+    expect(await restarted.cachedSources()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 35_000);
+
+integration("Document deletion clears the Source cache of a different machine", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await until(() => f.listener(a.id), "A's PostgreSQL listener");
+    const id = await f.submit(a.url);
+    await f.waitForCall(0);
+    expect(await a.cachedSources()).toHaveLength(1);
+    await f.machines.drain(a.id);
+
+    const b = await f.start("b");
+    const response = await fetch(b.url + `/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+    expect(response.ok).toBe(true);
+    await until(async () => !await f.job(id), "Document erasure");
+    await until(async () => (await a.cachedSources()).length === 0, "A's Source cache erasure");
+    expect(await f.commits()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
 integration("a job submitted through A and completed on B updates A's Workspace socket", async () => {
   const f = await fixture();
 
@@ -1402,6 +1471,7 @@ integration("LISTEN loss and reconnection tell an open socket to recover a misse
     const id = await f.submit(a.url);
     const gateway = await f.waitForCall(0);
     expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    expect(await a.cachedSources()).toHaveLength(1);
     await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
     live.events.length = 0;
 
@@ -1418,6 +1488,7 @@ integration("LISTEN loss and reconnection tell an open socket to recover a misse
     }
 
     await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
+    await until(async () => (await a.cachedSources()).length === 0, "A's Source cache reset after reconnecting");
     expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
     const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
     expect(recovered.status).toBe(200);
