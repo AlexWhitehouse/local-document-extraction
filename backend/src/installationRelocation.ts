@@ -1,7 +1,7 @@
-import { readFile, writeFile, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { servicesCaFile } from "./managedServiceTrustPath";
-import { ensurePrivateStateDirectory } from "./localStatePaths";
+import { ensurePrivateStateDirectory, hasFilesystemErrorCode } from "./localStatePaths";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
 import { dataConfigurationValues, renderDataConfiguration, writePrivateFile } from "./localConfigurationFile";
@@ -38,9 +38,9 @@ export async function installationMachineId(configFile?: string, configuredId?: 
   }
 
   try {
-    await writeFile(machineIdentity(configFile), id + "\n", { mode: 0o600, flag: "wx" });
+    await writePrivateFile(machineIdentity(configFile), id + "\n", { replaceExisting: false });
   } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+    if (!hasFilesystemErrorCode(error, "EEXIST")) throw error;
   }
 
   return await readInstallationMachineId(configFile);

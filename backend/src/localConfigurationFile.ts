@@ -1,7 +1,9 @@
 import { constants } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
+import { link, open, rename, rm } from "node:fs/promises";
 
-export async function writePrivateFile(path: string, contents: string, mode = 0o600) {
+export async function writePrivateFile(
+  path: string, contents: string, { mode = 0o600, replaceExisting = true }: { mode?: number; replaceExisting?: boolean } = {},
+) {
   const temporary = `${path}.${crypto.randomUUID()}.tmp`;
 
   try {
@@ -18,8 +20,9 @@ export async function writePrivateFile(path: string, contents: string, mode = 0o
       await descriptor.close();
     }
 
-    // Replacing a destination symlink changes the link itself, never its target.
-    await rename(temporary, path);
+    // Rename replaces the destination itself. Link publishes only to an unused path.
+    if (replaceExisting) await rename(temporary, path);
+    else await link(temporary, path);
   } finally {
     await rm(temporary, { force: true });
   }

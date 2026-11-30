@@ -107,14 +107,22 @@ test("relocation authenticates the machine and key, stages the new configuration
   }
 });
 
-test("machine identity persists across starts and a configured identity replaces it", async () => {
+test("concurrent starts read a complete machine identity and a configured identity replaces it", async () => {
   const state = await mkdtemp(join(tmpdir(), "relocation-machine-id-"));
 
   try {
-    const configFile = join(state, "config.env");
-    const [first, second] = await Promise.all([installationMachineId(configFile), installationMachineId(configFile)]);
-    expect(first).toBe(second);
+    const pairs = await Promise.all(Array.from({ length: 64 }, (_, index) => {
+      const configFile = join(state, `config-${index}.env`);
 
+      return Promise.allSettled([installationMachineId(configFile), installationMachineId(configFile)]);
+    }));
+
+    for (const [first, second] of pairs) {
+      expect(first.status).toBe("fulfilled");
+      expect(second).toEqual(first);
+    }
+
+    const configFile = join(state, "config-0.env");
     const configured = crypto.randomUUID();
     expect(await installationMachineId(configFile, configured)).toBe(configured);
     expect(await readInstallationMachineId(configFile)).toBe(configured);
