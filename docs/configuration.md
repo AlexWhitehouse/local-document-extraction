@@ -63,10 +63,11 @@ By default, the app accepts connections only from its own machine. To allow acce
 
 | Setting | Purpose |
 | --- | --- |
-| `HOST` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. |
-| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Local private address or hostname for inter-machine traffic. `add-machine` configures it and uses it for managed services and the join listener. |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. `HOST` is also accepted when no listen address is set. |
+| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Private address or hostname advertised in the machine registry. `add-machine` configures it and uses it for managed services and the join listener. |
 | `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port used while an online join is available. The default is 8788. |
-| `DOCUMENT_EXTRACTION_MACHINE_ID` | Machine registry ID set by the installer. Use separate state and configuration directories for each machine. |
+| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. The installer assigns one for normal installs. A provisioned machine can use a Pod name or instance ID, or let the runtime generate a UUID. |
+| `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Time since the last heartbeat after which a machine is eligible for cleanup. Defaults to 10 minutes (`600000`). |
 
 When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
 
@@ -222,7 +223,7 @@ The same page shows how many originals each bucket holds. Owners and admins can 
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | Address the app listens on. Keep the default for personal use. |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` or `HOST` | Loopback for personal use. All interfaces for remote provisioning with a public URL. | Address the app listens on. `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` takes precedence. |
 | `PORT` | `8787` | Port the app listens on. |
 | `BETTER_AUTH_URL` | The app's own local address | The address people open in their browser. Used in email links and Google sign-in. Must be just an origin: no path, query, or login details. |
 | `DOCUMENT_EXTRACTION_STATE_DIR` | `.local/` in a source checkout | Where data is stored. The installer manages this for you. Use an absolute path. |

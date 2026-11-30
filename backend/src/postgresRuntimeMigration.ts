@@ -197,3 +197,12 @@ export const postgresProcessingInterruptionsMigration: PostgresMigration = {
     await access.protectWorkspaceTable("processing_attempt_interruptions");
   },
 };
+
+export const postgresMachineRegistrationMigration: PostgresMigration = {
+  version: 22,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE machines ADD COLUMN operator_name text, ADD COLUMN hosts_managed_services boolean;
+    `);
+  },
+};

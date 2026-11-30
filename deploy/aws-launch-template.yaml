@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Parameters:
+  ApplicationRelease:
+    Type: String
+    AllowedPattern: 'v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?'
+  AmiId:
+    Type: AWS::EC2::Image::Id
+  InstanceType:
+    Type: String
+    Default: m7g.large
+  InstanceProfileName:
+    Type: String
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+  TargetGroupArn:
+    Type: String
+  ProvisioningParameter:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_./-]+'
+Resources:
+  AppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !Ref InstanceProfileName
+        SecurityGroupIds: [!Ref SecurityGroupId]
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            umask 077
+            id document-extraction >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/document-extraction --shell /usr/sbin/nologin document-extraction
+            install -d -m 0700 -o document-extraction -g document-extraction /opt/document-extraction /etc/document-extraction /var/lib/document-extraction
+            token=$(curl -fsS --max-time 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+            instance=$(curl -fsS --max-time 5 -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id)
+            aws --region '${AWS::Region}' ssm get-parameter --name '${ProvisioningParameter}' --with-decryption --query 'Parameter.Value' --output text > /etc/document-extraction/bootstrap.env
+            chown document-extraction:document-extraction /etc/document-extraction/bootstrap.env
+            runuser -u document-extraction -- bash -c '
+              set -euo pipefail
+              set -a
+              source /etc/document-extraction/bootstrap.env
+              set +a
+              export DOCUMENT_EXTRACTION_MACHINE_ID="$1"
+              curl -fsSL "https://github.com/AlexWhitehouse/local-document-extraction/releases/download/$2/install.sh" |
+                bash -s -- --version "$2" --non-interactive --no-start --install-dir /opt/document-extraction --config-dir /etc/document-extraction --state-dir /var/lib/document-extraction
+            ' bash "$instance" '${ApplicationRelease}'
+            rm /etc/document-extraction/bootstrap.env
+            release=$(jq -er .release /opt/document-extraction/installation.json)
+            install -m 0644 "$release/deploy/document-extraction.service" /etc/systemd/system/document-extraction.service
+            systemctl daemon-reload
+            systemctl enable --now document-extraction.service
+  AppAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppLaunchTemplate
+        Version: !GetAtt AppLaunchTemplate.LatestVersionNumber
+      VPCZoneIdentifier: !Ref SubnetIds
+      TargetGroupARNs: [!Ref TargetGroupArn]
+      MinSize: '2'
+      MaxSize: '6'
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300

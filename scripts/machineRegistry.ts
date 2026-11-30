@@ -1,8 +1,7 @@
-import { readLocalConfiguration } from "../backend/src/localConfiguration";
+import { parseMachineIdentity, readLocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
 import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
 import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
-import { isMachineId } from "./machineJoinBundle";
 import { waitForMachineAdmission } from "./machineJoinTransport";
 
 const { postgresUrl, machineId, managedServices } = readLocalConfiguration();
@@ -36,10 +35,10 @@ try {
 
     for (const machine of machines) {
       const state = machine.update_required ? "update this machine" : machine.draining ? "draining" : "registered";
-      console.log(`${machine.id}  ${machine.address}  ${machine.release}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
+      console.log(`${machine.operator_name ?? machine.id}  ${machine.address}  ${machine.release}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
     }
-  } else if (command === "remove" && argument && isMachineId(argument) && !rest.length) {
-    if (!await removeMachine(argument)) throw new Error("No machine has that ID.");
+  } else if (command === "remove" && argument && !rest.length) {
+    if (!await removeMachine(parseMachineIdentity(argument).id)) throw new Error("No machine has that ID.");
     console.log(`Removed machine ${argument}.`);
   } else if (command === "check-leave" && rest.length <= 1 && (!rest.length || rest[0] === "--confirm-recovery-kit")) {
     await connection.db.transaction(async (tx) => {

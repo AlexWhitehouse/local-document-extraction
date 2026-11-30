@@ -54,6 +54,8 @@ const roots = new Set([
   "CONTRIBUTING.md",
   "AGENTS.md",
   "CONTEXT-MAP.md",
+  "Dockerfile",
+  ".dockerignore",
   "eslint.config.mjs",
   "oxlint.config.ts",
   "playwright.config.ts",
@@ -66,7 +68,7 @@ const files = [
       .filter(
         (file) =>
           roots.has(file) ||
-          /^(backend-go|backend|frontend|shared|scripts|docs|mkdocs|e2e|postman|\.github)\//.test(file) ||
+          /^(backend-go|backend|frontend|shared|scripts|deploy|docs|mkdocs|e2e|postman|\.github)\//.test(file) ||
           file.startsWith("tools/oxlint/anti-slop/"),
       ),
   ),

@@ -30,7 +30,7 @@ Usage: bash install.sh [options]
   --join-file PATH       Join using a passphrase-encrypted bundle
   --restore FILE         Restore an encrypted installation export
   --recover [FILE]       Recover existing services, optionally using a recovery kit
-  --no-start             Verify startup, then leave the application stopped
+  --no-start             Leave the application stopped (skip startup for provisioned machines)
   --non-interactive      Skip first-install questions (also automatic without a terminal)
   --interactive          Require a terminal for first-install questions
 USAGE
@@ -91,8 +91,7 @@ done
 [ -z "$restore" ] || [ "$recover" = false ] || fail 'Choose --restore or --recover'
 if [ -n "$restore" ] || [ "$recover" = true ]; then
   [ -z "$join_code$join_file" ] || fail 'Choose a machine join, restore or recovery'
-  [ "$setup_mode" != non-interactive ] || fail 'Restore and recovery require interactive setup'
-  setup_mode=interactive
+  [ "$setup_mode" != auto ] || setup_mode=interactive
 fi
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'Invalid repository name'
 [[ "$version" =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Invalid release tag'
@@ -186,8 +185,9 @@ install_application() {
     --restore "$restore" --recover "$recover" --recovery-kit "$recovery_kit"
 }
 # A curl | bash install uses stdin for the script. Reconnect to the terminal
-# for setup questions, while preserving unattended and --non-interactive use.
-if [ "$setup_mode" != non-interactive ] && [ ! -t 0 ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+# for setup questions and restore or recovery prompts.
+if { [ "$setup_mode" != non-interactive ] || [ -n "$restore" ] || [ "$recover" = true ]; } &&
+  [ ! -t 0 ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
   # macOS cannot poll the /dev/tty alias with kqueue. Resolve the actual
   # terminal from stdout before capturing tty's output, then open that device.
   { terminal_device=$(tty <&3); } 3<&1 || fail 'Cannot resolve the setup terminal'

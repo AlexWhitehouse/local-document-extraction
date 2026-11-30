@@ -2,6 +2,7 @@ import type { PostgresDatabase } from "./postgresConnection";
 
 type Machine = {
   id: string;
+  operator_name: string | null;
   address: string;
   release: string;
   started_at: Date;
@@ -12,7 +13,7 @@ type Machine = {
 
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    async register(machine: { id: string; address: string; release: string; machineAddress?: string }) {
+    async register(machine: { id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean }) {
       await db.transaction(async (tx) => {
         const runtime = await tx.get<{ maintenance_id: string | null }>(
           "SELECT maintenance_id FROM installation_runtime WHERE singleton FOR SHARE",
@@ -30,10 +31,13 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
 
         if (join && !join.valid) throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
         await tx.run(`
-          INSERT INTO machines (id, address, release, machine_address) VALUES ($1, $2, $3, $4)
+          INSERT INTO machines (id, address, release, machine_address, operator_name, hosts_managed_services)
+          VALUES ($1, $2, $3, $4, $5, $6)
           ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
-            machine_address = EXCLUDED.machine_address, started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
-        `, machine.id, machine.address, machine.release, machine.machineAddress ?? null);
+            machine_address = EXCLUDED.machine_address, operator_name = EXCLUDED.operator_name,
+            hosts_managed_services = EXCLUDED.hosts_managed_services,
+            started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
+        `, machine.id, machine.address, machine.release, machine.machineAddress ?? null, machine.name ?? null, machine.hostsManagedServices ?? false);
 
         if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
       });
@@ -50,6 +54,23 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
     },
     remove(id: string) {
       return db.run("DELETE FROM machines WHERE id = $1", id);
+    },
+    async removeStale(staleAfterMs: number) {
+      await db.transaction(async (tx) => {
+        const runtime = await tx.get<{ maintenance: boolean }>(
+          "SELECT maintenance FROM installation_runtime WHERE singleton FOR SHARE",
+        );
+
+        if (runtime?.maintenance !== false) return;
+        // Older registrations have unknown service ownership until they register again.
+        await tx.run(`
+          DELETE FROM machines
+          WHERE last_seen_at < statement_timestamp() - $1 * interval '1 millisecond'
+            AND hosts_managed_services IS FALSE AND managed_postgres_peer IS NULL
+            AND NOT EXISTS (SELECT 1 FROM installation_relocations)
+            AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
+        `, staleAfterMs);
+      });
     },
     list() {
       return db.all<Machine>(

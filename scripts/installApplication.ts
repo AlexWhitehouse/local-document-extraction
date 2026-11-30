@@ -9,6 +9,7 @@ import { installationDataBinaries } from "./installationDataBinaries";
 import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
+import { machineConfigurationEnvironment, readLocalConfiguration } from "../backend/src/localConfiguration";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
 import { requireSupportedPlatform } from "./pdfium";
 import { constants } from "node:fs";
@@ -30,6 +31,7 @@ import {
   applicationEnvironment,
   checkInstallationPrerequisites,
   hasSystemErrorCode,
+  parseInstallation,
   privateDirectory,
   runApplicationCommand,
   runServiceCommand,
@@ -117,6 +119,8 @@ async function installPrepared(
   const joinCode = values.get("--join");
   const joinFile = values.get("--join-file");
   const joining = Boolean(joinCode || joinFile);
+  const setupMode = values.get("--setup-mode") ?? "auto";
+  const noStart = values.get("--no-start") === "true";
 
   if (joining && importData) throw new Error("Choose a machine join, restore or recovery.");
 
@@ -176,6 +180,20 @@ async function installPrepared(
 
     if (await runningInstallation(root) || (!importData && servicesRunning))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
+    const metadataPath = join(root, "installation.json");
+
+    const previous = existingConfig && await exists(metadataPath)
+      ? parseInstallation(await readFile(metadataPath, "utf8"))
+      : undefined;
+
+    const machine = !joining && !importData && !existingConfig && setupMode === "non-interactive"
+      ? readLocalConfiguration({ environment: machineConfigurationEnvironment() })
+      : undefined;
+
+    const provisioned = Boolean(previous?.provisioned || (
+      machine?.remoteServices && machine.auth.baseURL && machine.auth.secret && machine.modelCredentialKey
+    ));
+
     const packageJson = parseJson(await readFile(join(source, "package.json"), "utf8"));
 
     if (!isJsonObject(packageJson) || !isString(packageJson.packageManager))
@@ -216,6 +234,8 @@ async function installPrepared(
       sha256: required("--sha256"),
     };
 
+    if (provisioned) installation.provisioned = true;
+
     let migrationStarted = false;
     let serviceConfiguration: LocalConfiguration | undefined;
     let complete = false;
@@ -245,15 +265,16 @@ async function installPrepared(
       if (joining) {
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
-          values.get("--setup-mode") ?? "auto", joinFile ? "file" : "online", joinFile || joinCode || "",
+          setupMode, joinFile ? "file" : "online", joinFile || joinCode || "",
         ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
 
         if (setup.status !== 0) throw new Error("Machine join did not complete.");
       } else if (importData) {
         const { archive, kit, replaceSecrets } = importData;
+        const environment = machineConfigurationEnvironment();
 
         const data = kit ?? await collectDataConfiguration({
-          state, environment: process.env, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
+          state, environment, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
         });
 
         const secrets = archive ? {
@@ -262,13 +283,18 @@ async function installPrepared(
           DOCUMENT_EXTRACTION_S3_PREFIX: archive.metadata.prefix,
         } : kit ?? generateInstallationSecrets({});
 
+        const settings = { ...data, ...secrets };
+
+        if (environment.HOST !== undefined) settings.HOST = environment.HOST;
+        if (environment.PORT !== undefined) settings.PORT = environment.PORT;
+
         await writePrivateFile(installation.configFile, renderInstallerConfiguration(
-          await readFile(join(release, ".env.example"), "utf8"), { ...data, ...secrets },
+          await readFile(join(release, ".env.example"), "utf8"), settings,
         ));
       } else if (!(await exists(installation.configFile))) {
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installSetup.ts"), installation.configFile, state,
-          values.get("--setup-mode") ?? "auto",
+          setupMode, ...(provisioned ? ["provisioned"] : []),
         ], { cwd: release, stdio: "inherit" });
 
         if (setup.status !== 0) throw new Error("First-time setup did not complete.");
@@ -285,7 +311,7 @@ async function installPrepared(
         await configuration.close();
       }
 
-      if (!joining) {
+      if (!joining && !provisioned) {
         const sourceSettings = await readFile(installation.configFile, "utf8");
 
         if (!/^DOCUMENT_EXTRACTION_MACHINE_ID=/m.test(sourceSettings)) {
@@ -305,7 +331,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
 
       if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
 
-      if (!joining) {
+      if (!joining && !provisioned) {
         let releaseUrl = values.get("--release-url");
 
         if (releaseUrl && installation.version === "latest") {
@@ -371,13 +397,13 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
       const machineConfiguration = configurationText.split("\n").filter((line) => {
         const name = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/.exec(line)?.[1];
 
-        return !name || !isInstallationSetting(name);
+        return !name || !isInstallationSetting(name) || (provisioned && name === "BETTER_AUTH_URL");
       }).join("\n");
 
       if (machineConfiguration !== configurationText) await writePrivateFile(installation.configFile, machineConfiguration);
-      const running = await startInstallation(installation);
+      const running = provisioned && noStart ? undefined : await startInstallation(installation);
 
-      if (!joining && !existingConfig && shouldPromptForConfiguration(values.get("--setup-mode"))) {
+      if (!joining && !provisioned && !existingConfig && shouldPromptForConfiguration(values.get("--setup-mode"))) {
         const kitPrompt = terminal ?? createSetupTerminal();
         const database = createPostgresMaintenanceDatabase(postgresUrl);
 
@@ -390,23 +416,28 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
           if (!terminal) kitPrompt.close();
           await database.close();
         }
-      } else if (!joining && !existingConfig) {
+      } else if (!joining && !provisioned && !existingConfig) {
         console.log("Create a recovery kit with document-extraction recovery-kit.");
       }
 
-      if (values.get("--no-start") === "true") {
+      if (noStart && running) {
         await stopInstallation(root, dataConfiguration.serviceStateDirectory, importData?.kit ? [] : dataConfiguration.managedServices);
       }
 
       const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
-      await writePrivateFile(join(root, "installation.json"), `${JSON.stringify(installation, null, 2)}\n`);
+      await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
       await writePrivateFile(join(root, "document-extraction"), launcher, 0o700);
       await rm(upgradeMarker, { force: true });
       complete = true;
 
-      if (joining) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
+      if (joining && running) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
+
+      const result = provisioned && !running
+        ? "Installation provisioned (stopped)"
+        : `Installation verified${noStart ? " (stopped)" : `: ${running?.origin}`}`;
+
       console.log(
-        `\nInstallation verified${values.get("--no-start") === "true" ? " (stopped)" : `: ${running.origin}`}\nLauncher: ${join(root, "document-extraction")}\nConfig: ${installation.configFile}\nState: ${state}\nFor local account verification: ${shellQuote(join(root, "document-extraction"))} mail\nOptional PATH for this shell: export PATH=${shellQuote(root)}:"$PATH"`,
+        `\n${result}\nLauncher: ${join(root, "document-extraction")}\nConfig: ${installation.configFile}\nState: ${state}\nFor local account verification: ${shellQuote(join(root, "document-extraction"))} mail\nOptional PATH for this shell: export PATH=${shellQuote(root)}:"$PATH"`,
       );
     } finally {
       if (!complete && migrationStarted) {
@@ -423,6 +454,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
           await rm(join(state, "tls"), { force: true, recursive: true });
         }
 
+        if (provisioned && !existingConfig) await rm(installation.configFile, { force: true });
         await rm(release, { recursive: true, force: true });
       }
     }

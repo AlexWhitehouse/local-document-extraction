@@ -631,6 +631,11 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
       deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
     { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
+    {
+      name: "stale-machines",
+      intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
+      run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
+    },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(
         `WITH expired AS (
@@ -796,12 +801,21 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
   };
 });
 
-const machineAddress = configuration.machineAddress ? await localMachineAddress(configuration.machineAddress) : undefined;
+const machineAddress = configuration.machineAddress
+  ? await localMachineAddress(configuration.machineAddress)
+  : configuration.advertisedAddress !== configuration.host ? configuration.advertisedAddress : undefined;
 
 const trustPath = usesServicesCa ? configuration.serviceCaFile : undefined;
 
 await registerWithServicesTrust(maintenancePostgres.db, trustPath, () =>
-  machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release, machineAddress }),
+  machineRegistry.register({
+    id: machineId,
+    name: configuration.machineName,
+    address: localBrowserOrigin(configuration.advertisedAddress, listeningPort),
+    release: coordination.release,
+    machineAddress,
+    hostsManagedServices: configuration.managedServices.length > 0,
+  }),
 );
 
 await syncServicesTrust?.().catch((error) => console.warn("Managed services trust synchronization failed", error));
@@ -898,7 +912,7 @@ const machineHeartbeat = setInterval(() => {
 
     reconcileRelocation();
   }).catch((error) => console.warn("Machine heartbeat failed", error));
-}, 15_000);
+}, Math.min(15_000, Math.floor(configuration.machineStaleAfterMs / 3)));
 
 localExtractionRunner.notify();
 

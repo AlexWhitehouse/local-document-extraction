@@ -191,28 +191,29 @@ export async function moveInstallationData(
         try {
           await migratePostgresInstallation(targetUrl, auth.secret, machineConfigurationEnvironment());
 
-          const registered = await original.all<{ id: string; address: string | null }>(`
-            SELECT m.id, host(COALESCE(m.machine_address, j.peer)) AS address FROM machines m
-            LEFT JOIN machine_joins j ON j.id = m.id ORDER BY m.id
-          `);
-
-          if (!registered.some((entry) => entry.id === machine)) throw new Error("Start this installation before moving its data.");
-
           const peers = new Map<string, string>();
           const peerUrl = machineAddress && networkPostgres ? managedPostgresNetworkUrl(targetUrl, machineAddress) : undefined;
 
-          if (peerUrl) {
-            for (const entry of registered) {
-              if (entry.id === machine) continue;
-
-              if (!entry.address) throw new Error(`Configure a machine-to-machine address on machine ${entry.id} before moving data.`);
-              peers.set(entry.id, entry.address);
-            }
-
-            await reconcileManagedPostgresAccess(destination, serviceState, () => reloadManagedPostgres(serviceState), [...peers.values()]);
-          }
-
           await original.transaction(async (tx) => {
+            // Serialize the preflight roster with stale-machine cleanup.
+            await tx.get("SELECT 1 FROM installation_runtime WHERE singleton FOR UPDATE");
+            const registered = await tx.all<{ id: string; address: string | null }>(`
+              SELECT m.id, host(COALESCE(m.machine_address, j.peer)) AS address FROM machines m
+              LEFT JOIN machine_joins j ON j.id = m.id ORDER BY m.id
+            `);
+
+            if (!registered.some((entry) => entry.id === machine)) throw new Error("Start this installation before moving its data.");
+
+            if (peerUrl) {
+              for (const entry of registered) {
+                if (entry.id === machine) continue;
+
+                if (!entry.address) throw new Error(`Configure a machine-to-machine address on machine ${entry.id} before moving data.`);
+                peers.set(entry.id, entry.address);
+              }
+
+              await reconcileManagedPostgresAccess(destination, serviceState, () => reloadManagedPostgres(serviceState), [...peers.values()]);
+            }
             await tx.run("DELETE FROM installation_relocations WHERE NOT published");
 
             for (const entry of registered) {
