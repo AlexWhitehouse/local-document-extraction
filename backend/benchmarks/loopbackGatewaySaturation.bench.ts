@@ -1405,6 +1405,7 @@ async function waitForWorkingSourceCleanup(
         const loadStart = Date.parse(loadStartedAt);
         const warmupEnds = new Date(loadStart + settings.warmupSeconds * 1_000).toISOString();
         const loadEnds = new Date(loadStart + settings.durationSeconds * 1_000).toISOString();
+
         const cleaned = database.query<{ count: number }, [string, string]>(
           "SELECT COUNT(*) AS count FROM source_files WHERE deleted_at > ? AND deleted_at <= ?",
         ).get(warmupEnds, loadEnds)?.count ?? 0;

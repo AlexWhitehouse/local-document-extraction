@@ -106,6 +106,7 @@ export function sanitizedTestEnvironment(overrides: Record<string, string> = {})
   Object.assign(environment, { NODE_ENV: "test", ...overrides });
 
   for (const name of [
+    "BACKEND_TEST_SERVICES_CONFIG_FILE",
     "CI",
     "COMSPEC",
     "GITHUB_ACTIONS",

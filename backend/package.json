@@ -22,7 +22,7 @@
     "test:bun:flake": "bun scripts/runBackendFlake.ts",
     "test:bun:parallel": "bun scripts/runBackendTests.ts exclude --parallel=2",
     "test:bun:smoke": "bun scripts/runBackendTests.ts only",
-    "test:evidence": "bun scripts/runBackendTestEvidence.ts",
+    "test:evidence": "BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun ../scripts/developmentConfiguration.ts)}\" bun scripts/runBackendTestEvidence.ts",
     "test:target": "bun scripts/runBackendTests.ts include --only-failures --bail=1",
     "typecheck": "bun check",
     "migrate": "bun src/migrate.ts"

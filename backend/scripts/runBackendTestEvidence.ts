@@ -1,7 +1,6 @@
 import { isJsonObject, isNumber, parseJson } from "../../shared/json";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { relative, resolve } from "node:path";
-import { testServiceConfigurationFile } from "../src/testing/installationObjectStorage";
 
 import {
   assertCoverageBaseline,
@@ -145,7 +144,6 @@ async function runEvidenceTests() {
       {
         cwd: backendDirectory,
         env: sanitizedTestEnvironment({
-          BACKEND_TEST_SERVICES_CONFIG_FILE: testServiceConfigurationFile(),
           DOCUMENT_EXTRACTION_STATE_DIR: resolve(artifactDirectory, "synthetic-state"),
         }),
         stderr: "pipe",
