@@ -659,7 +659,11 @@ export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: st
         WHERE has_parameter_privilege(setting, 'SET')
       `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
       await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
-      await client.query('DELETE FROM "session"');
+      await client.query(`
+        DELETE FROM "session";
+        UPDATE workspace_model_configuration SET credential_reentry_required = true;
+        UPDATE source_storage_destinations SET credential_reentry_required = true;
+      `);
     });
   } finally {
     await pool.end();

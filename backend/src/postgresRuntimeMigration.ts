@@ -96,6 +96,9 @@ export const postgresDataOperationsMigration: PostgresMigration = {
     await client.query(`
       ALTER TABLE scheduled_tasks ADD COLUMN export_hold_until timestamptz;
       ALTER TABLE machines ADD COLUMN maintenance_ack uuid;
+      ALTER TABLE workspace_model_configuration ADD COLUMN credential_reentry_required boolean NOT NULL DEFAULT false;
+      ALTER TABLE source_storage_destinations ADD COLUMN credential_reentry_required boolean NOT NULL DEFAULT false;
+      CREATE INDEX source_storage_credential_reentry ON source_storage_destinations (id) WHERE credential_reentry_required;
       ALTER TABLE installation_runtime ADD COLUMN maintenance_id uuid;
       CREATE TABLE installation_object_deletions (object_key text PRIMARY KEY);
       CREATE TABLE installation_security_log (

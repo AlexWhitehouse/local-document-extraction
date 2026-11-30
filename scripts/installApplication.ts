@@ -1,3 +1,11 @@
+import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
+import { readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, shouldPromptForConfiguration } from "./installerConfiguration";
+import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
+import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
+import { installationDataBinaries } from "./installationDataBinaries";
+import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
@@ -72,7 +80,37 @@ async function ensureArchiveSafe(directory: string) {
 }
 
 async function install() {
-  const { values, required } = argumentsMap();
+  const options = argumentsMap();
+  const restore = options.values.get("--restore");
+  const recover = options.values.get("--recover") === "true";
+  const kitPath = options.values.get("--recovery-kit");
+
+  if (restore || recover) {
+    const terminal = createSetupTerminal();
+
+    try {
+      if (restore) {
+        const passphrase = await askArchivePassphrase(terminal);
+
+        await withPreparedInstallationExport(resolve(restore), passphrase, (archive) => installPrepared(options, { archive }, terminal));
+      } else {
+        const kit = kitPath ? await readInstallationRecoveryKit(resolve(kitPath), await askArchivePassphrase(terminal)) : undefined;
+
+        await installPrepared(options, kit ? { kit } : { replaceSecrets: true }, terminal);
+      }
+    } finally {
+      terminal.close();
+    }
+  } else {
+    await installPrepared(options);
+  }
+}
+
+async function installPrepared(
+  { values, required }: ReturnType<typeof argumentsMap>,
+  importData?: { archive?: PreparedInstallationExport; kit?: Record<string, string>; replaceSecrets?: boolean },
+  terminal?: ReturnType<typeof createSetupTerminal>,
+) {
   const source = resolve(required("--source"));
 
   const { root, configDirectory, state } = await resolveInstallationDirectories({
@@ -95,6 +133,8 @@ async function install() {
 
   const existingConfig = await lstat(join(configDirectory, "config.env")).catch(() => null);
 
+  if (existingConfig && importData) throw new Error("Use a new config directory for restore or recovery.");
+
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
 
   for (const marker of ["data/better-auth-secret", "secrets/model-gateway.key"]) {
@@ -113,7 +153,16 @@ async function install() {
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
-    if (await runningInstallation(root) || managedServiceProcess(state, "postgres") || managedServiceProcess(state, "objects"))
+    const oldConfig = existingConfig ? parseConfigurationValues(await readFile(join(configDirectory, "config.env"), "utf8")) : {};
+    const oldServiceState = oldConfig.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR || state;
+
+    const oldServices = (oldConfig.DOCUMENT_EXTRACTION_MANAGED_SERVICES || "").split(",");
+
+    const servicesRunning = (["postgres", "objects"] as const).some(
+      (service) => oldServices.includes(service) && managedServiceProcess(oldServiceState, service),
+    );
+
+    if (await runningInstallation(root) || (!importData && servicesRunning))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
     const packageJson = parseJson(await readFile(join(source, "package.json"), "utf8"));
 
@@ -180,7 +229,20 @@ async function install() {
       await privateDirectory(configDirectory);
       await privateDirectory(state);
 
-      if (!(await exists(installation.configFile))) {
+      if (importData) {
+        const { archive, kit, replaceSecrets } = importData;
+        const data = kit ?? await collectDataConfiguration({ state, environment: process.env, prompt: terminal, remoteOnly: replaceSecrets });
+
+        const secrets = archive ? {
+          BETTER_AUTH_SECRET: archive.metadata.authSecret,
+          MODEL_CREDENTIAL_KEY: archive.metadata.modelCredentialKey,
+          DOCUMENT_EXTRACTION_S3_PREFIX: archive.metadata.prefix,
+        } : kit ?? generateInstallationSecrets({});
+
+        await writePrivateFile(installation.configFile, renderInstallerConfiguration(
+          await readFile(join(release, ".env.example"), "utf8"), { ...data, ...secrets },
+        ));
+      } else if (!(await exists(installation.configFile))) {
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installSetup.ts"), installation.configFile, state,
           values.get("--setup-mode") ?? "auto",
@@ -216,7 +278,7 @@ async function install() {
       ]);
       let backup: string | undefined;
 
-      if ((await readdir(state)).length) {
+      if (existingConfig && (await readdir(state)).length) {
         backup = join(root, "backups", `before-${identity}`);
         await privateDirectory(dirname(backup));
         await cp(state, backup, { recursive: true, errorOnExist: true, force: false });
@@ -227,7 +289,44 @@ async function install() {
       await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
       migrationStarted = true;
       runServiceCommand(installation, "start");
-      runApplicationCommand(installation, "backend/src/migrate.ts");
+      const environment = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
+      const dataConfiguration = readLocalConfiguration({ environment: { ...process.env, ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state } });
+
+      requireInstallationSecrets(dataConfiguration);
+
+      const { postgresUrl } = dataConfiguration;
+
+      if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
+      const archive = importData?.archive;
+
+      if (archive) {
+        const binaries = await installationDataBinaries(installation, ["postgres"], values.get("--service-assets") || undefined, releaseUrl);
+
+        await withPostgresDataOperation(postgresUrl, async (db) => {
+          await requireEmptyInstallationDatabase(db);
+          runApplicationCommand(installation, "backend/src/migrate.ts");
+          await restoreInstallationData(archive, dataConfiguration, binaries, db);
+        });
+      } else {
+        if (importData) {
+          const database = createPostgresMaintenanceDatabase(postgresUrl);
+
+          try {
+            if (!(await database.db.get("SELECT namespace FROM source_storage_installation WHERE singleton = 1"))) {
+              throw new Error("The supplied services do not contain an existing installation.");
+            }
+          } finally {
+            await database.close();
+          }
+        }
+
+        runApplicationCommand(installation, "backend/src/migrate.ts");
+
+        if (importData?.replaceSecrets) {
+          await resetPostgresApplicationPassword(postgresUrl, dataConfiguration.auth.secret);
+        }
+      }
+
       const configurationText = await readFile(installation.configFile, "utf8");
 
       const machineConfiguration = configurationText.split("\n").filter((line) => {
@@ -239,7 +338,27 @@ async function install() {
       if (machineConfiguration !== configurationText) await writePrivateFile(installation.configFile, machineConfiguration);
       const running = await startInstallation(installation);
 
-      if (values.get("--no-start") === "true") await stopInstallation(root, state);
+      if (!existingConfig && shouldPromptForConfiguration(values.get("--setup-mode"))) {
+        const kitPrompt = terminal ?? createSetupTerminal();
+        const database = createPostgresMaintenanceDatabase(postgresUrl);
+
+        try {
+          await writeInstallationRecoveryKit({
+            db: database.db, prompt: kitPrompt, defaultPath: join(configDirectory, "recovery.dxa"),
+            environment: { DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: state, ...environment },
+          });
+        } finally {
+          if (!terminal) kitPrompt.close();
+          await database.close();
+        }
+      } else if (!existingConfig) {
+        console.log("Create a recovery kit with document-extraction recovery-kit.");
+      }
+
+      if (values.get("--no-start") === "true") {
+        await stopInstallation(root, dataConfiguration.serviceStateDirectory, importData?.kit ? [] : dataConfiguration.managedServices);
+      }
+
       const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
       await writePrivateFile(join(root, "installation.json"), `${JSON.stringify(installation, null, 2)}\n`);
       await writePrivateFile(join(root, "document-extraction"), launcher, 0o700);
@@ -250,7 +369,9 @@ async function install() {
       );
     } finally {
       if (!complete && migrationStarted) {
-        await stopInstallation(root, state).catch(() => undefined);
+        // The runtime is stopped here. Provisioned services started during a
+        // failed install are retained for recovery or diagnostics.
+        await stopInstallation(root).catch(() => undefined);
         console.error(
           `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
         );

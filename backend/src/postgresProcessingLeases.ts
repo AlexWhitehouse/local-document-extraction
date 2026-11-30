@@ -22,6 +22,18 @@ function waitingForClaim(table: typeof leaseTables[number]) {
 
   return `j.status IN (${statuses}) AND NOT j.deletion_requested
     AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
+    AND NOT EXISTS (SELECT 1 FROM workspace_model_configuration unavailable
+      WHERE unavailable.workspace_id = j.workspace_id AND unavailable.credential_reentry_required)
+    AND (
+      NOT EXISTS (SELECT 1 FROM source_storage_destinations WHERE credential_reentry_required)
+      OR NOT EXISTS (
+        SELECT 1 FROM source_files source
+        JOIN source_object_manifest object ON object.object_key = source.retained_key
+        JOIN source_storage_destinations bucket ON bucket.id = object.destination_id
+        WHERE source.workspace_id = j.workspace_id AND source.key = j.source_file_key
+          AND bucket.credential_reentry_required
+      )
+    )
     AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= statement_timestamp())
     AND (j.next_retry_at IS NULL OR j.next_retry_at <=
       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`;

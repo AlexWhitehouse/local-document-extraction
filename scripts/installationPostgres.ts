@@ -223,3 +223,9 @@ export async function restoreInstallationPostgres(
     await restore.exited;
   }
 }
+
+export async function eraseRetiredInstallationDatabase(db: PostgresDatabase) {
+  const tables = (await listTables(db)).map(({ name }) => `public.${postgresIdentifier(name)}`);
+
+  if (tables.length) await db.run(`TRUNCATE ${tables.join(", ")} RESTART IDENTITY`);
+}

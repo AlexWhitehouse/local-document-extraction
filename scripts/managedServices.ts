@@ -222,7 +222,7 @@ async function undoServiceLaunch({ child, service, pidFile }: ServiceLaunch) {
 }
 
 async function launchManagedServices(configuration: LocalConfiguration, binaryDirectory: string, launches: ServiceLaunch[]) {
-  const { managedServices, objectStorage, postgresUrl: url, stateDirectory: state } = configuration;
+  const { managedServices, objectStorage, postgresUrl: url, serviceStateDirectory: state } = configuration;
 
   if (managedServices.length) {
     await ensurePrivateStateDirectory(state, { recursive: true });
@@ -349,7 +349,7 @@ if (import.meta.main) {
 
   try {
     const configuration = readLocalConfiguration();
-    const { managedServices, stateDirectory, postgresUrl, objectStorage } = configuration;
+    const { managedServices, serviceStateDirectory: stateDirectory, postgresUrl, objectStorage } = configuration;
 
     switch (command) {
       case "install":

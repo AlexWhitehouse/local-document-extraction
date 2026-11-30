@@ -374,6 +374,9 @@ describe("macOS/Linux release installer", () => {
           ["Google sign-in? [y/N]: ", "\n"],
           ["with Cloudflare? [y/N]: ", "\n"],
           ["Keep original documents? [y/N]: ", "\n"],
+          [`Recovery kit output path (Enter for ${join(configRoot, "recovery.dxa")}): `, "\n"],
+          ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
+          ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
         ],
         {
           cwd: repository,
@@ -545,6 +548,9 @@ describe("macOS/Linux release installer", () => {
           ["From name [Document Extraction]: ", "Installer Test\n"],
           ["email and password? [Y/n]: ", "y\n"],
           ["Keep original documents? [y/N]: ", "y\n"],
+          [`Recovery kit output path (Enter for ${join(configRoot, "recovery.dxa")}): `, "\n"],
+          ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
+          ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
         ],
         {
           cwd: repository,

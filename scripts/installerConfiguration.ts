@@ -1,3 +1,7 @@
+import { dotenvValue, hasControlCharacters } from "../backend/src/localConfigurationFile";
+
+export { renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
+
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
@@ -11,10 +15,6 @@ export type SetupPrompt = {
   ask(question: string, secret?: boolean): Promise<string>;
   say(message: string): void;
 };
-
-function hasControlCharacters(value: string) {
-  return Array.from(value).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
-}
 
 export function shouldPromptForConfiguration(
   mode = "auto",
@@ -168,39 +168,6 @@ export async function collectInstallerConfiguration(prompt: SetupPrompt, localOr
   return settings;
 }
 
-/** Serialize for Bun's dotenv loader, not a shell: values must never expand $VAR. */
-export function dotenvValue(value: string) {
-  // Bun preserves backslashes (except dollar escapes) in single/backtick quotes.
-  // JSON escaping would silently change credentials containing quotes or slashes.
-  const quote = ["'", "`", '"'].find(
-    (candidate) => !value.includes(candidate) && !(candidate === '"' && /\\[nr]/.test(value)),
-  );
-
-  const escaped = value.replace(/\$/g, "\\$");
-  const trailingSlashes = value.match(/\\+$/)?.[0].length ?? 0;
-
-  if (quote && trailingSlashes % 2 === 0) return `${quote}${escaped}${quote}`;
-
-  if (value && !/^["'`]|#/.test(value) && value === value.trim()) return escaped;
-  throw new Error(
-    "This combination of quotes, backslashes and # cannot be saved safely in config.env. Use a value without that combination.",
-  );
-}
-
-export function renderInstallerConfiguration(example: string, settings: Record<string, string>) {
-  let contents = example;
-
-  for (const [key, value] of Object.entries(settings)) {
-    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || hasControlCharacters(value))
-      throw new Error("Invalid installer configuration value.");
-    const line = `${key}=${dotenvValue(value)}`;
-    const pattern = new RegExp(`^${key}=.*$`, "m");
-    contents = pattern.test(contents) ? contents.replace(pattern, () => line) : `${contents.trimEnd()}\n${line}\n`;
-  }
-
-  return contents;
-}
-
 /** Readline keeps terminal echo disabled; the output filter also hides secrets. */
 export function createSetupTerminal(): SetupPrompt & { close(): void } {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Setup requires a terminal.");
@@ -263,11 +230,12 @@ export function generateInstallationSecrets(environment: NodeJS.ProcessEnv) {
 }
 
 export async function collectDataConfiguration({
-  state, environment, prompt, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
+  state, environment, prompt, remoteOnly = false, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
 }: {
   state: string;
   environment: NodeJS.ProcessEnv;
   prompt?: SetupPrompt;
+  remoteOnly?: boolean;
   postgresProbe?: typeof checkPostgres;
   bucketPolicy?: typeof checkS3BucketPolicy;
   bucketProbe?: typeof probeS3SourceStorage;
@@ -282,8 +250,8 @@ export async function collectDataConfiguration({
     if (value) objectSettings[key] = value;
   }
 
-  let remotePostgres = Boolean(postgres);
-  let remoteObjects = Boolean(Object.keys(objectSettings).length);
+  let remotePostgres = remoteOnly || Boolean(postgres);
+  let remoteObjects = remoteOnly || Boolean(Object.keys(objectSettings).length);
 
   if (prompt && !remotePostgres && !remoteObjects) {
     prompt.say("Where should this installation keep its data?");

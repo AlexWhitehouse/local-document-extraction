@@ -1,6 +1,11 @@
+import type { ManagedService } from "../backend/src/localConfiguration";
+import { parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+
+export { writePrivateFile } from "../backend/src/localConfigurationFile";
+
 import { spawn, spawnSync } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
@@ -93,30 +98,6 @@ export async function privateDirectory(path: string) {
   await chmod(path, 0o700);
 }
 
-export async function writePrivateFile(path: string, contents: string, mode = 0o600) {
-  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
-
-  try {
-    const descriptor = await open(
-      temporary,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-      mode,
-    );
-
-    try {
-      await descriptor.writeFile(contents);
-      await descriptor.sync();
-    } finally {
-      await descriptor.close();
-    }
-
-    // Replacing a destination symlink changes the link itself, never its target.
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
-
 export async function withManagementLock<T>(root: string, action: () => Promise<T>): Promise<T> {
   await privateDirectory(root);
   const lock = join(root, "management.lock");
@@ -186,6 +167,7 @@ function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
   return {
     ...process.env,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
+    DOCUMENT_EXTRACTION_CONFIG_FILE: installation.configFile,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
 }
@@ -193,7 +175,7 @@ function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
 export function runApplicationCommand(installation: Installation, script: string, args: string[] = []) {
   const result = spawnSync(
     installation.bun,
-    [`--env-file=${installation.configFile}`, join(installation.release, script), ...args],
+    ["--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script), ...args],
     {
       cwd: installation.release,
       env: applicationEnvironment(installation),
@@ -246,16 +228,15 @@ export async function startInstallation(installation: Installation): Promise<Run
   const existing = await runningInstallation(installation.root);
   runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
 
-  const stoppedServices = (["objects", "postgres"] as const).filter(
-    (service) => !managedServiceProcess(installation.state, service),
-  );
+  const managed = await installationManagedServices(installation);
+  const stoppedServices = managed.services.filter((service) => !managedServiceProcess(managed.state, service));
 
   runServiceCommand(installation, "start");
 
   try {
     return await startApplication(installation);
   } catch (error) {
-    if (!existing) await stopManagedServices(installation.state, stoppedServices);
+    if (!existing) await stopManagedServices(managed.state, stoppedServices);
     throw error;
   }
 }
@@ -281,7 +262,7 @@ async function startApplication(installation: Installation): Promise<Running> {
   let child: ReturnType<typeof spawn>;
 
   try {
-    child = spawn(installation.bun, [`--env-file=${installation.configFile}`, server], {
+    child = spawn(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server], {
       cwd: installation.release,
       env: applicationEnvironment(installation),
       detached: true,
@@ -333,10 +314,10 @@ async function startApplication(installation: Installation): Promise<Running> {
   }
 }
 
-export async function stopInstallation(root: string, state?: string) {
+export async function stopInstallation(root: string, state?: string, services?: readonly ManagedService[]) {
   await stopApplication(root);
 
-  if (state) await stopManagedServices(state);
+  if (state) await stopManagedServices(state, services);
 }
 
 async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SIGTERM") {
@@ -372,6 +353,16 @@ async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SI
   throw new Error("Graceful shutdown is still pending; inspect the server log. No forced shutdown was performed.");
 }
 
+async function installationManagedServices(installation: Installation) {
+  const values = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
+  const chosen = (values.DOCUMENT_EXTRACTION_MANAGED_SERVICES ?? "").split(",");
+
+  return {
+    state: values.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR || installation.state,
+    services: (["postgres", "objects"] as const).filter((service) => chosen.includes(service)),
+  };
+}
+
 async function manage() {
   const [rootArgument, command = "status", ...args] = process.argv.slice(2);
 
@@ -392,7 +383,9 @@ async function manage() {
     if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.-]+$/.test(args[0])))
       throw new Error("Usage: document-extraction update [release-tag]");
 
-    if (await runningInstallation(root) || managedServiceProcess(installation.state, "postgres") || managedServiceProcess(installation.state, "objects"))
+    const managed = await installationManagedServices(installation);
+
+    if (await runningInstallation(root) || managed.services.some((service) => managedServiceProcess(managed.state, service)))
       throw new Error("Stop the application before updating: document-extraction stop");
 
     const result = spawnSync(
@@ -441,10 +434,14 @@ async function manage() {
       case "start":
         console.log(`Application ready: ${(await startInstallation(installation)).origin}`);
         break;
-      case "stop":
-        await stopInstallation(root, installation.state);
+      case "stop": {
+        const managed = await installationManagedServices(installation);
+
+        await stopInstallation(root, managed.state, managed.services);
         console.log("Application and managed services stopped.");
         break;
+      }
+
       case "leave":
         await stopApplication(root, "SIGUSR2");
         console.log("Application left the installation.");
@@ -480,6 +477,11 @@ async function manage() {
         break;
       }
 
+      case "move-data":
+      case "export":
+      case "recovery-kit":
+        runApplicationCommand(installation, "scripts/runInstallationDataCommand.ts", [join(root, "installation.json"), command, ...args]);
+        break;
       case "mail":
         runApplicationCommand(installation, "backend/src/showCapturedMail.ts");
         break;
@@ -488,7 +490,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
     }
   });
 }

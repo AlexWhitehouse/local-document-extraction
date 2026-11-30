@@ -1,0 +1,222 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { postgresEventPublisher } from "../backend/src/installationEvents";
+import { publishInstallationRelocation, readInstallationMachineId } from "../backend/src/installationRelocation";
+import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
+import { dataConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { migratePostgresInstallation } from "../backend/src/localPostgresMigrations";
+import { withPostgresDataOperation, withPostgresExportSnapshot, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
+import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
+import { collectDataConfiguration, type SetupPrompt } from "./installerConfiguration";
+import { installationDataBinaries } from "./installationDataBinaries";
+import { copyInstallationObjects, installationObjectInventory, measureInstallationObjectCopy, reconcileInstallationObjects } from "./installationMoveObjects";
+import { installationObjectNamespace, installationObjectStore } from "./installationObjects";
+import { dumpInstallationPostgres, installationTableCounts, requireEmptyInstallationDatabase, restoreInstallationPostgres, verifyInstallationTableCounts } from "./installationPostgres";
+import { writeInstallationRecoveryKit } from "./installationRecovery";
+import { checkServiceConnections, startManagedServices } from "./managedServices";
+import { stopManagedServices } from "./managedServiceProcesses";
+import type { Installation } from "./manageInstallation";
+
+const title = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+
+export function installationMoveHistoryPath(configFile: string, id: string) {
+  return `${configFile}.retired-${id}`;
+}
+
+export function installationMoveHistoryVault(key: Buffer) {
+  return createWorkspaceCredentialVault({
+    key, purpose: "installation-data-retirement", unavailable: () => new Error("Could not authenticate the old service record."),
+  });
+}
+
+async function maintenanceBarrier(db: PostgresDatabase, id: string, issuer: string) {
+  return await db.transaction(async (tx) => {
+    const started = await tx.run("UPDATE installation_runtime SET maintenance = true, maintenance_id = $1 WHERE singleton AND NOT maintenance", id);
+
+    if (!started) throw new Error("The installation is already in maintenance mode.");
+    const machines = await tx.all<{ id: string }>("SELECT id FROM machines ORDER BY id");
+
+    if (!machines.some((machine) => machine.id === issuer)) throw new Error("Start this installation before moving its data.");
+
+    for (const machine of machines) await postgresEventPublisher(tx)({ kind: "relocation", machineId: machine.id });
+
+    return machines;
+  });
+}
+
+async function awaitMaintenance(
+  db: PostgresDatabase, id: string, machines: { id: string }[], signal: AbortSignal,
+) {
+  const deadline = Date.now() + 10 * 60_000;
+  const ids = machines.map((machine) => machine.id);
+
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+
+    const active = await db.get<{ busy: boolean }>(`
+      SELECT
+        (SELECT count(*) FROM machines WHERE id = ANY($1::uuid[]) AND maintenance_ack = $2) <> cardinality($1::uuid[])
+        OR EXISTS (SELECT 1 FROM jobs WHERE lease_expires_at > clock_timestamp())
+        OR EXISTS (SELECT 1 FROM document_packets WHERE lease_expires_at > clock_timestamp())
+        OR EXISTS (SELECT 1 FROM workspace_deletion_intents WHERE lease_expires_at > clock_timestamp())
+        OR EXISTS (SELECT 1 FROM document_deletion_jobs WHERE lease_expires_at > clock_timestamp())
+        OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE claim_expires_at > clock_timestamp()) AS busy`,
+    ids, id);
+
+    if (active && !active.busy) return;
+
+    await wait(250, undefined, { signal });
+  }
+
+  throw new Error("The registered machines did not finish their active work within ten minutes.");
+}
+
+export async function moveInstallationData(
+  installation: Installation, sourceConfiguration: LocalConfiguration, prompt: SetupPrompt, signal: AbortSignal,
+) {
+  requireInstallationSecrets(sourceConfiguration);
+
+  const { objectStorage: sourceObjects, postgresUrl: sourceUrl, auth, modelCredentialKey } = sourceConfiguration;
+
+  if (!sourceObjects || !sourceUrl) throw new Error("PostgreSQL and object storage must be configured.");
+  const machine = await readInstallationMachineId(installation.configFile);
+  const id = crypto.randomUUID();
+  const serviceState = join(installation.state, "data-services", id);
+  const settings = await collectDataConfiguration({ state: serviceState, environment: {}, prompt });
+
+  settings.DOCUMENT_EXTRACTION_S3_PREFIX = sourceObjects.prefix;
+
+  const targetConfig = readLocalConfiguration({ environment: {
+    ...settings, DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: serviceState, DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
+  } });
+
+  const { objectStorage: targetObjects, postgresUrl: targetUrl, managedServices } = targetConfig;
+
+  if (!targetObjects || !targetUrl) throw new Error("The destination needs PostgreSQL and object storage.");
+
+  if (sourceUrl.href === targetUrl.href || sourceObjectDestination(sourceObjects) === sourceObjectDestination(targetObjects)) {
+    throw new Error("Choose a different PostgreSQL database and object bucket.");
+  }
+
+  const binaries = await installationDataBinaries(installation, [...new Set(["postgres" as const, ...managedServices])]);
+  const directory = await mkdtemp(join(tmpdir(), "document-extraction-move-"));
+  const sourceStore = installationObjectStore(sourceObjects);
+  const targetStore = installationObjectStore(targetObjects);
+  const history = installationMoveHistoryPath(installation.configFile, id);
+  let switched = false;
+
+  try {
+    await startManagedServices(targetConfig, binaries);
+    await checkServiceConnections(targetConfig);
+    await withPostgresDataOperation(sourceUrl, async (original) => {
+      await withPostgresDataOperation(targetUrl, async (destination) => {
+        await requireEmptyInstallationDatabase(destination);
+
+        const namespace = await installationObjectNamespace(original);
+        const prefix = sourceObjects.prefix + namespace + "/";
+
+        if ((await installationObjectInventory(targetStore, prefix)).size) {
+          throw new Error("The destination already holds objects from this installation.");
+        }
+
+        const inventory = await installationObjectInventory(sourceStore, prefix);
+        const database = await original.get<{ bytes: string }>("SELECT pg_database_size(current_database())::text AS bytes");
+        const bytes = Number(database?.bytes ?? 0);
+        let objectBytes = 0;
+
+        for (const object of inventory.values()) objectBytes += object.size;
+        const rate = await measureInstallationObjectCopy(sourceStore, targetStore, prefix, inventory, directory, signal);
+        const seconds = Math.max(1, Math.ceil(bytes / rate));
+
+        prompt.say(`PostgreSQL ${title(bytes)}. Object storage ${inventory.size} objects, ${title(objectBytes)}.`);
+        prompt.say(`Measured transfer rate ${title(rate)}/s. Estimated maintenance starts at ${seconds} seconds for PostgreSQL, plus active work and changed objects.`);
+
+        if ((await prompt.ask("Move installation data? [y/N]")).trim().toLowerCase() !== "y") return;
+        signal.throwIfAborted();
+
+        let maintenance = false;
+
+        try {
+          await migratePostgresInstallation(targetUrl, auth.secret, machineConfigurationEnvironment());
+          prompt.say("Copying objects while the installation stays online…");
+
+          const copied = await copyInstallationObjects(sourceStore, targetStore, inventory, directory, signal);
+          const machines = await maintenanceBarrier(original, id, machine);
+
+          maintenance = true;
+          prompt.say("Maintenance started. Waiting for registered machines and active work…");
+          await awaitMaintenance(original, id, machines, signal);
+          await withPostgresExportSnapshot(sourceUrl, async (snapshotDb, snapshot) => {
+            const rows = await installationTableCounts(snapshotDb);
+
+            await restoreInstallationPostgres(binaries, targetUrl, destination,
+              dumpInstallationPostgres(binaries, sourceUrl, snapshot, signal), signal);
+            verifyInstallationTableCounts(rows, await installationTableCounts(destination));
+          });
+          await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);
+          await destination.transaction(async (tx) => {
+            await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", sourceObjectDestination(targetObjects));
+            await tx.run("DELETE FROM installation_relocation_receipts");
+            await tx.run(`INSERT INTO installation_relocation_receipts (machine_id, relocation_id)
+              SELECT id, $1 FROM machines WHERE id = ANY($2::uuid[])`, id, machines.map((entry) => entry.id));
+          });
+
+          const previous = dataConfigurationValues({
+            ...machineConfigurationEnvironment(), DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: sourceConfiguration.serviceStateDirectory,
+          });
+
+          const record = { installation: namespace, previous, nextPostgresUrl: targetUrl.href };
+          const vault = installationMoveHistoryVault(modelCredentialKey);
+
+          await writePrivateFile(history, vault.encrypt(id, JSON.stringify(record)));
+          signal.throwIfAborted();
+          await original.transaction(async (tx) => {
+            for (const entry of machines) {
+              const ownsServices = entry.id === machine && managedServices.length > 0;
+
+              const data = { ...settings };
+
+              data.DOCUMENT_EXTRACTION_MANAGED_SERVICES = ownsServices ? managedServices.join(",") : "";
+
+              if (ownsServices) data.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR = serviceState;
+
+              await publishInstallationRelocation(tx, entry.id, { id, oldPostgresUrl: sourceUrl.href, data }, modelCredentialKey);
+            }
+          });
+          switched = true;
+          prompt.say("Switch published. Waiting for every machine to reconnect…");
+
+          while (await destination.get("SELECT 1 FROM installation_runtime WHERE singleton AND maintenance_id = $1", id)) {
+            await wait(500, undefined, { signal });
+          }
+
+          await original.run("DELETE FROM installation_relocations");
+          prompt.say("Maintenance ended. Every registered machine switched to the destination.");
+          prompt.say("The previous services were retained. Use document-extraction move-data --finish to delete their data.");
+
+          const environment = {
+            DOCUMENT_EXTRACTION_STATE_DIR: installation.state, DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: serviceState,
+            ...settings, BETTER_AUTH_SECRET: auth.secret, MODEL_CREDENTIAL_KEY: modelCredentialKey.toString("hex"),
+          };
+
+          await writeInstallationRecoveryKit({
+            db: destination, prompt, defaultPath: "", environment, optional: true,
+          });
+        } finally {
+          if (!switched) {
+            if (maintenance) await original.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1", id);
+
+            await rm(history, { force: true });
+          }
+        }
+      });
+    });
+  } finally {
+    if (!switched && managedServices.length) await stopManagedServices(serviceState, managedServices);
+
+    await rm(directory, { recursive: true, force: true });
+  }
+}

@@ -1,3 +1,7 @@
+import { parseConfigurationValues } from "../backend/src/localConfigurationFile";
+
+export { parseConfigurationValues } from "../backend/src/localConfigurationFile";
+
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
@@ -8,25 +12,6 @@ export async function collectSourceRetentionSetting(prompt: SetupPrompt, current
   return {
     SOURCE_ORIGINAL_RETENTION_ENABLED: String(await setupQuestions(prompt).yesNo("Keep original documents?", current)),
   };
-}
-
-/** Reads values written by the installer's dotenv serializer (quoted or bare, with escaped dollars). */
-export function parseConfigurationValues(contents: string) {
-  const values: Record<string, string> = {};
-
-  for (const line of contents.split("\n")) {
-    const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
-
-    if (!match) continue;
-    let value = match[2]!;
-    const quote = value[0];
-
-    if (quote && ["'", "`", '"'].includes(quote) && value.endsWith(quote) && value.length >= 2)
-      value = value.slice(1, -1);
-    values[match[1]!] = value.replace(/\\\$/g, "$");
-  }
-
-  return values;
 }
 
 export async function configureSourceStorage(configFile: string, prompt: SetupPrompt) {

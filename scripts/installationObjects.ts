@@ -107,7 +107,7 @@ export async function openSnapshotObject(store: InstallationObjectStore, key: st
   try {
     return await store.open(key);
   } catch (error) {
-    if (error instanceof SourceObjectMissingError) throw new Error("A Source referenced by the snapshot is missing.");
+    if (error instanceof SourceObjectMissingError) throw new Error("A Source referenced by the snapshot is missing.", { cause: error });
 
     throw error;
   }

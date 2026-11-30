@@ -183,7 +183,7 @@ export function createLocalSourceStorageDestinations({
           // The region only signs requests; objects stay where they are, so it can change in place.
           if (current && sourceObjectDestination(rowLocation(current)) === sourceObjectDestination(location)) {
             const replacement = credentials ?? credentialsOf(current);
-            await database.run(`UPDATE source_storage_destinations SET region = $1, credential_ciphertext = $2, access_key_id_hint = $3, revision = $4, updated_at = $5
+            await database.run(`UPDATE source_storage_destinations SET region = $1, credential_ciphertext = $2, credential_reentry_required = false, access_key_id_hint = $3, revision = $4, updated_at = $5
                  WHERE id = $6`, location.region, vault.encrypt(current.id, JSON.stringify(replacement)), accessKeyIdHint(replacement.accessKeyId), await nextRevision(database, workspaceId), at, current.id);
 
             return publicDestination(await select(database, "id = $1", current.id));
