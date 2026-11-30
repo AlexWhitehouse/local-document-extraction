@@ -1,3 +1,4 @@
+import type { startLocalDeletionWorker } from "./localDeletionWorker";
 import { bearerApiKey, errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import {
   actorCanReadCosts,
@@ -20,6 +21,7 @@ import type { WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
 
 /** Everything a Workspace product route needs; present only when the app has local state and control. */
 export type ProductServices = {
+  documentDeletion?: Pick<ReturnType<typeof startLocalDeletionWorker>, "waitForDocument">;
   delegation?: DelegatedProductAccess;
   auth: LocalAuth;
   access: LocalWorkspaceProductDataAccess;

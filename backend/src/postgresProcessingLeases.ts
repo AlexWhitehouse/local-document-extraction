@@ -22,6 +22,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
            FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
            WHERE j.status IN (${statuses}) AND NOT j.deletion_requested
+             AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
              AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= clock_timestamp())
              AND (j.next_retry_at IS NULL OR j.next_retry_at <= $4)
              AND EXISTS (

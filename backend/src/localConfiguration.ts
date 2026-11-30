@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
@@ -570,5 +572,17 @@ export function publicLocalConfiguration(configuration: LocalConfiguration) {
 }
 
 export function installationRelease(environment: NodeJS.ProcessEnv) {
-  return environment.DOCUMENT_EXTRACTION_RELEASE || "development";
+  const override = configurationSecret(environment, "DOCUMENT_EXTRACTION_RELEASE");
+
+  if (override) return override;
+  const metadata = resolve(dirname(fileURLToPath(import.meta.url)), "../../release.json");
+
+  if (!existsSync(metadata)) return "development";
+  const release = parseJson(readFileSync(metadata, "utf8"));
+
+  if (!isJsonObject(release) || !isString(release.version) || !isString(release.revision)) {
+    throw new Error("Application release metadata is invalid.");
+  }
+
+  return `${release.version} (${release.revision})`;
 }

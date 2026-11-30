@@ -48,6 +48,50 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     workspaceModelCallObserver: workspaceModelCosts.workspaceModelCallObserver,
     runMcpProductOperation: (id: string, inputHash: string, work: () => JsonObject | Promise<JsonObject>) =>
       transaction((db) => createPostgresMcpProductReceipts(db).runMcpProductOperation(id, inputHash, async () => work())),
+    requestDocumentDeletion: (input: { id: string; packet: boolean }) =>
+      transaction(async (db) => {
+        const table = input.packet ? "document_packets" : "jobs";
+        const exists = await db.run(`UPDATE ${table} SET deletion_requested = true WHERE id = $1`, input.id);
+
+        if (!exists) return false;
+
+        if (input.packet) {
+          await db.run(`UPDATE jobs SET deletion_requested = true WHERE id IN (
+            SELECT job_id FROM document_packet_children WHERE packet_id = $1
+          )`, input.id);
+        }
+
+        await db.run("INSERT INTO document_deletion_jobs (id, packet) VALUES ($1, $2) ON CONFLICT DO NOTHING", input.id, input.packet);
+
+        return true;
+      }),
+    documentDeletionPending: (input: { id: string; packet: boolean }) =>
+      transaction(async (db) => Boolean(await db.get(
+        "SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2", input.id, input.packet,
+      ))),
+    finishDocumentDeletion: (input: { id: string; packet: boolean; claimToken: string }) =>
+      transaction(async (db) => {
+        const lease = await db.get(
+          `SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2
+            AND claim_token = $3 AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+          input.id, input.packet, input.claimToken,
+        );
+
+        if (!lease) return false;
+
+        if (input.packet) await deletePostgresDocumentPacket(db, input.id, retainDeletedPostgresCostPacket);
+        else await deletePostgresExtractionJob(db, { jobId: input.id }, retainDeletedPostgresCostDocument);
+
+        const completed = await db.run(
+          `DELETE FROM document_deletion_jobs WHERE id = $1 AND packet = $2
+           AND claim_token = $3 AND lease_expires_at > clock_timestamp()`,
+          input.id, input.packet, input.claimToken,
+        );
+
+        if (!completed) throw new Error("Document deletion lease expired");
+
+        return true;
+      }),
     deleteExtractionJob: (input: Parameters<DocumentProcessingJobs["deleteExtractionJob"]>[0]) =>
       transaction((db) => deletePostgresExtractionJob(db, input, retainDeletedPostgresCostDocument)),
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>

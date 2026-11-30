@@ -128,7 +128,7 @@ export type LocalWorkspaceControl = {
   }>;
   completeStarterTemplateBootstrap(input: { workspaceId: string }): Promise<void>;
   createWorkspace(input: { userId: string; name?: string }): Promise<CreatedLocalWorkspace>;
-  deleteWorkspace(input: { workspaceId: string; userId: string }): Promise<void>;
+  deleteWorkspace(input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void>;
   revokeWorkspaceForDeletion(input: { workspaceId: string }): Promise<boolean>;
   getAcceptedWorkspaceContext(input: { workspaceId: string; userId: string }): Promise<LocalWorkspace | null>;
   hasPendingStarterTemplateBootstrap(input: { workspaceId: string }): Promise<boolean>;
@@ -616,8 +616,13 @@ async function rotateApiKey(database: PostgresDatabase, input: { workspaceId: st
   return { workspace_id: input.workspaceId, api_key: apiKey, has_api_key: true, rotated_at: rotatedAt };
 }
 
-async function deleteWorkspace(database: PostgresDatabase, input: { workspaceId: string; userId: string }): Promise<void> {
+async function deleteWorkspace(database: PostgresDatabase, input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void> {
   await assertWorkspaceDeletion(database, input);
+
+  if (input.enqueueDeletion) {
+    await database.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", input.workspaceId, nowIso());
+  }
+
   await revokeWorkspaceForDeletion(database, input);
 }
 

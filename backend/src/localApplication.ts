@@ -79,6 +79,7 @@ export function createLocalApplication({
   workspaceControl,
   invitationEmails,
   workspaceDeletion,
+  documentDeletion,
   workspaceProductOperations,
   readSharedProcessingSettings,
   submissionAdmission,
@@ -109,6 +110,7 @@ export function createLocalApplication({
   workspaceControl?: LocalWorkspaceControl;
   invitationEmails?: WorkspaceInvitationEmails;
   workspaceDeletion?: LocalWorkspaceDeletion;
+  documentDeletion?: ProductServices["documentDeletion"];
   workspaceProductOperations?: LocalWorkspaceProductOperations;
   readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
@@ -135,6 +137,8 @@ export function createLocalApplication({
       };
 
       if (invitationEmails) product.invitationEmails = invitationEmails;
+
+      if (documentDeletion) product.documentDeletion = documentDeletion;
     }
   }
 

@@ -229,8 +229,11 @@ export function checkInstallationPrerequisites(installation: Installation) {
 async function assertReady(origin: string) {
   const health = await fetch(`${origin}/v1/health`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
   const details = await health.json();
+  const ready = await fetch(`${origin}/v1/ready`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
 
   if (!health.ok || !isHealthyService(details)) throw new Error("Health check failed.");
+
+  if (!ready.ok) throw new Error("Readiness check failed.");
   const page = await fetch(origin, { redirect: "error", signal: AbortSignal.timeout(3_000) });
 
   if (
@@ -339,7 +342,7 @@ export async function stopInstallation(root: string, state?: string) {
   if (state) await stopManagedServices(state);
 }
 
-async function stopApplication(root: string) {
+async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SIGTERM") {
   const running = await runningInstallation(root);
 
   if (!running) {
@@ -349,7 +352,7 @@ async function stopApplication(root: string) {
   }
 
   try {
-    process.kill(running.pid, "SIGTERM");
+    process.kill(running.pid, signal);
   } catch (error) {
     if (!hasSystemErrorCode(error, "ESRCH")) throw error;
     await rm(join(root, "running.json"), { force: true });
@@ -445,10 +448,19 @@ async function manage() {
         await stopInstallation(root, installation.state);
         console.log("Application and managed services stopped.");
         break;
+      case "leave":
+        await stopApplication(root, "SIGUSR2");
+        console.log("Application left the installation.");
+        break;
+      case "remove-machine":
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["remove", ...args]);
+        break;
       case "status": {
         const running = await runningInstallation(root);
 
-        if (!runServiceCommand(installation, "status")) process.exitCode = 3;
+        if (runServiceCommand(installation, "status")) {
+          runApplicationCommand(installation, "scripts/machineRegistry.ts", ["status"]);
+        } else process.exitCode = 3;
 
         if (running) console.log(`Running: ${running.origin} (PID ${running.pid})`);
         else {
@@ -479,7 +491,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

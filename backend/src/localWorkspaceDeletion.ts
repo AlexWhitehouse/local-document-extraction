@@ -8,7 +8,7 @@ import { nowIso } from "./lib/ids";
 
 export type LocalWorkspaceDeletion = {
   deleteWorkspace(input: { workspaceId: string; userId: string; assertAuthorized?: () => Promise<void>; commit?: (work: () => Promise<void>) => Promise<void> }): Promise<void>;
-  eraseRevokedWorkspace(workspaceId: string): Promise<boolean>;
+  eraseRevokedWorkspace(workspaceId: string, assertLease?: () => Promise<void>): Promise<boolean>;
   reconcileInterruptedDeletions(): Promise<void>;
 };
 
@@ -23,6 +23,7 @@ export function createLocalWorkspaceDeletion({
   onWorkspaceAccessRevoked,
   onWorkspaceErased,
   eraseWorkspaceData,
+  durable,
   now = Date.now,
 }: {
   sourceFileStore: LocalSourceFileStore;
@@ -39,7 +40,8 @@ export function createLocalWorkspaceDeletion({
   /** Runs once the Workspace's product data and Source files have been erased. */
   onWorkspaceErased?: (workspaceId: string) => void;
   now?: () => number;
-  eraseWorkspaceData?: (workspaceId: string) => Promise<void>;
+  eraseWorkspaceData?: (workspaceId: string, assertLease?: () => Promise<void>) => Promise<void>;
+  durable?: { wake(): void };
 }): LocalWorkspaceDeletion {
   const erasing = new Set<string>();
   const retries = new Map<string, { attempts: number; nextAttemptAt: number }>();
@@ -48,10 +50,11 @@ export function createLocalWorkspaceDeletion({
   const announceAccessRevoked = (workspaceId: string) =>
     onWorkspaceAccessRevoked?.({ workspaceId, reason: "workspace_access", occurredAt: nowIso() });
 
-  const eraseRevokedWorkspace = async (workspaceId: string) => {
+  const eraseRevokedWorkspace = async (workspaceId: string, assertLease?: () => Promise<void>) => {
     erasing.add(workspaceId);
 
     try {
+      await assertLease?.();
       await productStoreRegistry?.invalidate({ workspaceId });
       // Originals already have manifest entries, so they remain recoverable after the product DB goes.
       await sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
@@ -59,9 +62,11 @@ export function createLocalWorkspaceDeletion({
 
       if (await hasPendingSourceObjects?.(workspaceId)) return false;
 
+      await assertLease?.();
       await sourceFileStore.eraseWorkspace(workspaceId);
-      await eraseWorkspaceData?.(workspaceId);
-      await workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
+      await eraseWorkspaceData?.(workspaceId, assertLease);
+
+      if (!durable) await workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
       workspaceProductOperations?.completeDeletion({ workspaceId });
       onWorkspaceErased?.(workspaceId);
 
@@ -101,6 +106,23 @@ export function createLocalWorkspaceDeletion({
     eraseRevokedWorkspace,
     async deleteWorkspace(input) {
       const { workspaceId } = input;
+
+      if (durable) {
+        const revoke = async () => {
+          await input.assertAuthorized?.();
+          await workspaceControl.deleteWorkspace({ ...input, enqueueDeletion: true });
+        };
+
+        if (input.commit) await input.commit(revoke);
+        else await revoke();
+
+        await workspaceProductOperations?.beginDeletion({ workspaceId });
+        announceAccessRevoked(workspaceId);
+        durable.wake();
+
+        return;
+      }
+
       await workspaceControl.assertWorkspaceDeletion(input);
       await workspaceProductOperations?.beginDeletion({ workspaceId });
       // The intent survives a crash after access is revoked so startup can finish the erase.

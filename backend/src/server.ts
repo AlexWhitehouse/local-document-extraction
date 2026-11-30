@@ -1,3 +1,7 @@
+import { startLocalDeletionWorker } from "./localDeletionWorker";
+import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
@@ -95,6 +99,10 @@ await ensureLocalStateDirectories(stateDirectory);
 
 let runtimeReady = false;
 
+let departing = false;
+
+const maintenanceRetryHeaders = { "retry-after": "15", "cache-control": "no-store" };
+
 const server = Bun.serve<{ workspaceId: string }>({
   fetch: async (request, bunServer) => {
     if (!runtimeReady) {
@@ -104,8 +112,30 @@ const server = Bun.serve<{ workspaceId: string }>({
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
     const { pathname } = new URL(request.url);
 
+    const read = ["GET", "HEAD", "OPTIONS"].includes(request.method);
+    const api = pathname.startsWith("/v1/") || pathname.startsWith("/api/auth/") || pathname === "/mcp" || pathname.startsWith("/mcp/");
+
+    if (read && pathname === "/v1/ready") {
+      const state = await machineRegistry.readiness(machineId).catch(() => null);
+
+      if (state?.maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
+
+      if (departing || !state?.registered || state.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+
+      if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
+
+      return Response.json({ ready: true }, { headers: { "cache-control": "no-store" } });
+    }
+
     if (request.method === "GET" && pathname === "/v1/config") {
-      return Response.json(publicLocalConfiguration(configuration), { headers: { "cache-control": "no-store" } });
+      return Response.json(
+        { ...publicLocalConfiguration(configuration), maintenance: await machineRegistry.maintenance() },
+        { headers: { "cache-control": "no-store" } },
+      );
+    }
+
+    if (!read && api && await machineRegistry.maintenance()) {
+      return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
     }
 
     // Model-backed requests and browser uploads can outlast Bun's idle timeout.
@@ -201,9 +231,12 @@ const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 
 const machineId = crypto.randomUUID();
 
-await maintenancePostgres.db.run(
-  "INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)", machineId, serverOrigin, coordination.release,
-);
+const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
+
+
+const machineHeartbeat = setInterval(() => {
+  void machineRegistry.heartbeat(machineId).catch((error) => console.warn("Machine heartbeat failed", error));
+}, 15_000);
 
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
@@ -213,7 +246,7 @@ const localProductAnalytics = configuration.analyticsEnabled
 
 localAuth.invitationEmails.setAnalytics(localProductAnalytics);
 
-const localWorkspaceProductOperations = createLocalWorkspaceProductOperations();
+const localWorkspaceProductOperations = createLocalWorkspaceProductOperations({ waitForLocalDrain: false });
 
 const localProductStoreRegistry = createLocalWorkspaceProductStoreRegistry({ postgres: applicationPostgres });
 
@@ -312,7 +345,9 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
     sourceObjects: retainedSourceObjects,
     installation: s3SourceStorage,
     originals: localOriginals,
-    onStarted: () => runRecurringWork("Original move", sourceObjectMover.run),
+    onStarted: () => {
+      void scheduledTasks.wake("original-moves").catch((error) => console.warn("Could not wake original moves", error));
+    },
   }),
 });
 
@@ -326,9 +361,10 @@ const localSourceFileRetention = createLocalSourceFileRetention({
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
-  eraseWorkspaceData: async (workspaceId) => {
+  durable: { wake: () => deletionWorker.wake() },
+  eraseWorkspaceData: async (workspaceId, assertLease) => {
     await localProductAnalytics?.flush();
-    await erasePostgresWorkspaceData(postgresUrl, workspaceId);
+    await erasePostgresWorkspaceData(postgresUrl, workspaceId, assertLease);
   },
   hasPendingSourceObjects: sourceObjectManifest.hasWorkspaceObjects,
   sourceFileStore: localSourceFiles,
@@ -342,17 +378,18 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   },
 });
 
-const runRecurringWork = (description: string, work: () => Promise<void>) => {
-  void backgroundWork.track(work().catch((error) => {
-    console.error(`${description} failed`, error);
-  }));
-};
-
-runRecurringWork("Workspace erasure", localWorkspaceDeletion.reconcileInterruptedDeletions);
-
-const workspaceErasureTimer = setInterval(() => {
-  runRecurringWork("Workspace erasure", localWorkspaceDeletion.reconcileInterruptedDeletions);
-}, 30_000);
+const deletionWorker = startLocalDeletionWorker({
+  jobs: createPostgresDeletionJobs(maintenancePostgres.db, machineId, coordination.leaseMs),
+  workspaceDeletion: localWorkspaceDeletion,
+  workspaceControl: localAuth.workspaceControl,
+  registry: localProductStoreRegistry,
+  operations: localWorkspaceProductOperations,
+  pollMs: coordination.pollMs,
+  renewalMs: coordination.renewalMs,
+  onDocumentDeleted: () => {
+    void scheduledTasks.wake("source-retention").catch((error) => console.warn("Could not wake Source retention", error));
+  },
+});
 
 const goProcessor = await startGoProcessor(configuration.goProcessor, {
   productAnalytics: localProductAnalytics,
@@ -399,32 +436,6 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
   liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
 });
-
-runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
-
-runRecurringWork("Evaluation library cleanup", localEvaluationDocuments.sweep);
-
-runRecurringWork("Source staging cleanup", localSourceFiles.sweepStaging);
-
-const sourceRetentionTimer = setInterval(() => {
-  runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
-  runRecurringWork("Evaluation library cleanup", localEvaluationDocuments.sweep);
-  runRecurringWork("Source staging cleanup", localSourceFiles.sweepStaging);
-}, sourceRetentionSweepIntervalMs);
-
-// Remote cleanup runs in the background and never blocks startup, uploads or deletion responses.
-runRecurringWork("Retained object cleanup", sourceObjectCleanup.run);
-
-const sourceObjectCleanupTimer = setInterval(() => {
-  runRecurringWork("Retained object cleanup", sourceObjectCleanup.run);
-}, 60_000);
-
-// Moves resume after a restart; the first sweep also settles originals a crash left half-moved.
-runRecurringWork("Original move", sourceObjectMover.run);
-
-const sourceObjectMoveTimer = setInterval(() => {
-  runRecurringWork("Original move", sourceObjectMover.run);
-}, 5_000);
 
 const localEvaluations = createLocalEvaluations({
   auth: localAuth.auth,
@@ -489,20 +500,37 @@ const application = createLocalApplication({
   workspaceControl: localAuth.workspaceControl,
   invitationEmails: localAuth.invitationEmails,
   workspaceDeletion: localWorkspaceDeletion,
+  documentDeletion: deletionWorker,
   workspaceProductOperations: localWorkspaceProductOperations,
   productStoreRegistry: localProductStoreRegistry,
 });
 
-runRecurringWork("MCP maintenance", application.maintainMcp);
-
-const mcpMaintenanceTimer = setInterval(() => {
-  runRecurringWork("MCP maintenance", application.maintainMcp);
-}, 60_000);
+const scheduledTasks = await startLocalScheduledTasks({
+  db: maintenancePostgres.db,
+  machineId,
+  leaseMs: coordination.leaseMs,
+  renewalMs: coordination.renewalMs,
+  pollMs: coordination.taskPollMs,
+  tasks: [
+    { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
+    { name: "source-staging", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFiles.sweepStaging },
+    { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
+    { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
+    { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+    { name: "expired-rows", intervalMs: 60_000, run: application.maintainMcp },
+  ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs })),
+});
 
 const runtimeFetch = createLocalRuntimeFetchHandler({
   api: application,
   assetsDirectory,
 });
+
+await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
+
+localExtractionRunner.notify();
+
+deletionWorker.wake();
 
 runtimeReady = true;
 
@@ -517,6 +545,8 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     await Promise.all([admissionClosed, requestsClosed]);
   },
   closeAuth: async () => {
+    clearInterval(machineHeartbeat);
+    await machineRegistry.remove(machineId);
     await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
   },
   closePdfPools: async () => {
@@ -531,15 +561,10 @@ const runtimeShutdown = createLocalRuntimeShutdown({
   },
   flushAnalytics: () => localProductAnalytics?.flush() ?? Promise.resolve(),
   forceAfterMs: shutdownTimeoutMs,
-  stopRecurringWork: () => {
-    clearInterval(sourceRetentionTimer);
-
-    clearInterval(mcpMaintenanceTimer);
-    clearInterval(workspaceErasureTimer);
-    clearInterval(sourceObjectCleanupTimer);
-    clearInterval(sourceObjectMoveTimer);
+  stopRecurringWork: async () => {
     removeMemoryPressureListener();
     localResourceController.stop();
+    await Promise.all([scheduledTasks.stop(), deletionWorker.stop()]);
   },
   stopServer: (force) => {
     if (force) localLiveUpdateHub.closeAll();
@@ -572,5 +597,22 @@ const requestShutdown = () => {
 process.on("SIGINT", requestShutdown);
 
 process.on("SIGTERM", requestShutdown);
+
+process.on("SIGUSR2", () => {
+  if (departing || shutdownObserved) return;
+  departing = true;
+  void machineRegistry.drain(machineId).then(() => {
+    const timeout = setTimeout(() => {
+      void Promise.all([localExtractionRunner.interrupt(), deletionWorker.interrupt()])
+        .catch((error) => console.warn("Could not release interrupted work", error));
+    }, Math.max(0, shutdownTimeoutMs - 1_000));
+
+    timeout.unref?.();
+    requestShutdown();
+  }).catch((error) => {
+    departing = false;
+    console.error("Could not start machine drain", error);
+  });
+});
 
 process.once("beforeExit", requestShutdown);

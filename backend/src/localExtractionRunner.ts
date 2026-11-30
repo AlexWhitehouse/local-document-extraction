@@ -124,6 +124,12 @@ export function createLocalExtractionRunner({
       clearTimeout(wakeup);
       await claiming;
     },
+    async interrupt() {
+      const interrupted = [...active.values()];
+
+      for (const { controller } of interrupted) controller.abort(new Error("Machine is leaving the installation"));
+      await Promise.all(interrupted.map(({ job }) => leases.release(job)));
+    },
     async close() {
       clearInterval(renewal);
       await renewing;

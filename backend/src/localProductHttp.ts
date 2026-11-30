@@ -680,6 +680,30 @@ export async function handleDocumentDeletion({
 
   return await withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
     const workspaceId = workspace.id;
+
+    if (product.documentDeletion) {
+      const deletion = { workspace_id: workspaceId, id: jobId, packet: false };
+
+      const requested = await commitDelegatedProductMutation(product.delegation, productStore, async () => {
+        await assertAuthorized();
+
+        const requested = await productStore.requestDocumentDeletion(deletion);
+
+        if (!requested && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
+
+        return requested;
+      }).catch((error) => {
+        if (error instanceof HttpError && error.status === 404) return false;
+
+        throw error;
+      });
+
+      if (!requested) return errorResponse(404, "not_found", "Job not found");
+      const completed = await product.documentDeletion.waitForDocument(deletion, productStore, [jobId]);
+
+      return Response.json({ deleted: true, job_id: jobId }, { status: completed ? 200 : 202 });
+    }
+
     let documentDeletionStarted = false;
 
     try {

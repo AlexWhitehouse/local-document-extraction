@@ -427,7 +427,7 @@ export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId
 }
 
 /** Tables are supplied in dependent-first order by the migrations that own them. */
-export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[]) {
+export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], assertLease?: () => Promise<void>) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
   const batchSize = 1000;
 
@@ -440,6 +440,8 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
       let affected = false;
 
       do {
+        await assertLease?.();
+
         const result = await pool.query(`
           WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
           DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
@@ -449,7 +451,7 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
         affected ||= deleted > 0;
       } while (deleted === batchSize);
 
-      if (affected) await pool.query(`VACUUM ${name}`);
+      if (affected || assertLease) await pool.query(`VACUUM ${name}`);
     }
   } finally {
     await pool.end();

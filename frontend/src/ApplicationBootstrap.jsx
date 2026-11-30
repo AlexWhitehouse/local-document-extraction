@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { App } from "./App";
+import { Callout } from "./features/ui/Callout";
 import { fetchRuntimeConfiguration } from "./lib/runtimeConfiguration";
 
 export function ApplicationBootstrap({ Application = App }) {
@@ -26,7 +27,38 @@ export function ApplicationBootstrap({ Application = App }) {
     };
   }, [attempt]);
 
-  if (configuration) return <Application configuration={configuration} />;
+  const connected = configuration !== null;
+  useEffect(() => {
+    if (!connected) return;
+    let controller;
+
+    const timer = setInterval(() => {
+      controller?.abort();
+      controller = new AbortController();
+      fetchRuntimeConfiguration(controller.signal)
+        .then(({ maintenance }) => setConfiguration((current) =>
+          current.maintenance === maintenance ? current : { ...current, maintenance }))
+        .catch(() => {});
+    }, 15_000);
+
+    return () => {
+      clearInterval(timer);
+      controller?.abort();
+    };
+  }, [connected]);
+
+  if (configuration) {
+    return (
+      <>
+        {configuration.maintenance && (
+          <Callout tone="warning" role="status" title="Maintenance in progress">
+            You can view existing data. Changes and document processing will resume when maintenance ends.
+          </Callout>
+        )}
+        <Application configuration={configuration} />
+      </>
+    );
+  }
 
   return (
     <div className="auth-shell">

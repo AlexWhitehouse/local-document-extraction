@@ -261,8 +261,23 @@ export async function handleDocumentProcessingRequest({
         }
 
         if (!packetMatch[2] && request.method === "DELETE") {
-          const owners = [packetId, ...packet.child_slots.map((slot) => slot.job_id)],
-            started: string[] = [];
+          const owners = [packetId, ...packet.child_slots.map((slot) => slot.job_id)];
+
+          if (product.documentDeletion) {
+            const deletion = { workspace_id: workspace.id, id: packetId, packet: true };
+            await commitDelegatedProductMutation(product.delegation, store, async () => {
+              await assertAuthorized();
+
+              if (!await store.requestDocumentDeletion(deletion)) throw new HttpError(404, "not_found", "Packet not found.");
+
+              return { deleted: true, packet_id: packetId };
+            });
+            const completed = await product.documentDeletion.waitForDocument(deletion, store, owners);
+
+            return Response.json({ deleted: true, packet_id: packetId }, { headers: noStore, status: completed ? 200 : 202 });
+          }
+
+          const started: string[] = [];
 
           try {
             for (const jobId of owners) {
