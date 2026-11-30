@@ -500,6 +500,12 @@ const application = createLocalApplication({
   productStoreRegistry: localProductStoreRegistry,
 });
 
+runRecurringWork("MCP maintenance", application.maintainMcp);
+
+const mcpMaintenanceTimer = setInterval(() => {
+  runRecurringWork("MCP maintenance", application.maintainMcp);
+}, 60_000);
+
 const runtimeFetch = createLocalRuntimeFetchHandler({
   api: application,
   assetsDirectory,
@@ -532,6 +538,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     clearInterval(extractionReconcileTimer);
     clearInterval(sourceRetentionTimer);
 
+    clearInterval(mcpMaintenanceTimer);
     clearInterval(workspaceErasureTimer);
     clearInterval(sourceObjectCleanupTimer);
     clearInterval(sourceObjectMoveTimer);

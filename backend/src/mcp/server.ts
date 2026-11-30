@@ -57,8 +57,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
 
   const active = new Map<string, { count: number; used: number; resetAt: number }>();
 
-  return async (request: Request): Promise<Response> => {
-    await maintain();
+  const handle = async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname;
 
     if (path.startsWith("/v1/mcp/") && !path.startsWith("/v1/mcp/sources/")) {
@@ -171,6 +170,8 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
       }
     });
   };
+
+  return { handle, maintain };
 }
 
 /** A stateless legacy response may stream before the tool finishes. Keep its

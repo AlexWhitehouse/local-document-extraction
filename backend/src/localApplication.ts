@@ -117,7 +117,7 @@ export function createLocalApplication({
   workspaceDeletion?: LocalWorkspaceDeletion;
   workspaceProductOperations?: LocalWorkspaceProductOperations;
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
-} = {}): FetchApplication {
+} = {}): FetchApplication & { maintainMcp(): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
@@ -167,12 +167,12 @@ export function createLocalApplication({
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
 
-  return async (request) => {
+  const handle: FetchApplication = async (request) => {
     const url = new URL(request.url);
     const { pathname } = url;
 
     if (pathname === "/mcp" || pathname.startsWith("/v1/mcp/")) {
-      return mcpApplication ? mcpApplication(request) : errorResponse(404, "mcp_disabled", "Connected apps are turned off for this installation.");
+      return mcpApplication ? mcpApplication.handle(request) : errorResponse(404, "mcp_disabled", "Connected apps are turned off for this installation.");
     }
 
     if (pathname.startsWith("/.well-known/")) return auth ? auth.handler(request) : routeNotFound();
@@ -481,6 +481,8 @@ export function createLocalApplication({
 
     return routeNotFound();
   };
+
+  return Object.assign(handle, { maintainMcp: mcpApplication?.maintain ?? (() => Promise.resolve()) });
 }
 
 async function handleControlRequest(

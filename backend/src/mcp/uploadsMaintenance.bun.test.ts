@@ -1,6 +1,6 @@
 import { createInstallationSourceFiles } from "../installationSourceFiles";
 import { testObjectStorage } from "../testing/installationObjectStorage";
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -40,7 +40,8 @@ async function fixture() {
 
   const control = createLocalWorkspaceControl(database);
   const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
-  fetchApplication = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory });
+  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory });
+  fetchApplication = application;
   cleanups.push(async () => { await server.stop(true); database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string) {
@@ -122,7 +123,7 @@ async function fixture() {
   const uploadStatus = (id: string) => database.query<{ status: string }, [string]>("SELECT status FROM mcp_uploads WHERE id = ?").get(id)?.status;
   const configure = () => configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
 
-  return { sourceFileStore, database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory };
+  return { sourceFileStore, database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory, maintain: application.maintainMcp };
 }
 
 test("a submission rejected before admission keeps the upload and key for a retry", async () => {
@@ -215,15 +216,51 @@ test("maintenance expires provider tokens by their stored ISO timestamps", async
   expect(stored[0]!.type).toBe("text");
   expect(new Date(stored[0]!.expiresAt).getTime()).toBeGreaterThan(Date.now());
 
-  const token = await app.connect(clientId, "workspace:read offline_access");
+  await app.connect(clientId, "workspace:read offline_access");
   app.database.query("UPDATE oauthRefreshToken SET expiresAt = ? WHERE rowid = (SELECT MIN(rowid) FROM oauthRefreshToken)").run(new Date(Date.now() - 1000).toISOString());
-  // Maintenance runs at most once a minute and already ran during consent.
-  setSystemTime(new Date(Date.now() + 61_000));
-
-  try { await app.call(token, "workspace_context"); }
-  finally { setSystemTime(); }
+  await app.maintain();
 
   const remaining = app.database.query<{ expiresAt: string }, []>("SELECT expiresAt FROM oauthRefreshToken").all();
   expect(remaining).toHaveLength(1);
   expect(new Date(remaining[0]!.expiresAt).getTime()).toBeGreaterThan(Date.now());
+});
+
+test("an expired upload with unavailable storage cannot block unrelated MCP requests", async () => {
+  const app = await fixture();
+  const token = await app.connect(await app.register());
+  const first = await app.upload(token);
+  const second = await app.upload(token);
+  const failed = app.database.query<{ object_key: string }, [string]>("SELECT object_key FROM mcp_uploads WHERE id=?").get(first)!;
+  const staging = app.sourceFileStore.staging;
+  const remove = staging.delete;
+
+  const deletes = spyOn(staging, "delete").mockImplementation(async (key) => {
+    if (key === failed.object_key) throw new Error("storage unavailable");
+    await remove(key);
+  });
+
+  app.database.query("UPDATE mcp_uploads SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+  setSystemTime(new Date(Date.now() + 61_000));
+
+  try {
+    expect(await app.call(token, "workspace_context")).toBeObject();
+    expect(deletes).not.toHaveBeenCalled();
+    expect((await app.call(token, "request_document_upload")).source_ref).toBeString();
+    expect(deletes).not.toHaveBeenCalled();
+
+    await app.maintain();
+    expect(app.uploadStatus(first)).toBe("uploaded");
+    expect(app.uploadStatus(second)).toBeUndefined();
+    expect(deletes).toHaveBeenCalledTimes(2);
+
+    await app.maintain();
+    expect(deletes).toHaveBeenCalledTimes(2);
+    deletes.mockImplementation(remove);
+    setSystemTime(new Date(Date.now() + 61_000));
+    await app.maintain();
+    expect(app.uploadStatus(first)).toBeUndefined();
+  } finally {
+    deletes.mockRestore();
+    setSystemTime();
+  }
 });

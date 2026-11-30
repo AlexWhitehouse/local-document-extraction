@@ -15,16 +15,13 @@ export function pruneUnusedMcpClients(database: Database, now = Date.now()): voi
     ORDER BY c.createdAt LIMIT 200)`).run(new Date(now - 86400_000).toISOString());
 }
 
-/** Bounded, request-triggered cleanup; no background timer outlives runtime drain. */
+/** One bounded sweep for the runtime scheduler. */
 export function createMcpMaintenance(authorization: McpAuthorization, uploads: McpUploadStore) {
-  let nextRun = 0;
   let running: Promise<void> | null = null;
 
   return async () => {
     if (running) return running;
 
-    if (Date.now() < nextRun) return;
-    nextRun = Date.now() + 60_000;
     running = (async () => {
       const { database, grants } = authorization;
       const now = new Date().toISOString();
@@ -32,7 +29,6 @@ export function createMcpMaintenance(authorization: McpAuthorization, uploads: M
       for (const grant of database.query<{ id: string; user_id: string }, [string]>(
         "SELECT id,user_id FROM mcp_grants WHERE revoked_at IS NULL AND expires_at <= ? LIMIT 100",
       ).all(now)) grants.revoke(grant.id, grant.user_id);
-      await uploads.sweep();
       const cutoff = new Date(Date.now() - 90 * 86400_000).toISOString();
       database.transaction(() => {
         database.query("DELETE FROM mcp_security_activity WHERE created_at < ?").run(cutoff);
@@ -43,6 +39,7 @@ export function createMcpMaintenance(authorization: McpAuthorization, uploads: M
         database.query("DELETE FROM oauthRefreshToken WHERE expiresAt < ?").run(now);
         pruneUnusedMcpClients(database);
       })();
+      await uploads.sweep();
     })();
 
     try { await running; } finally { running = null; }

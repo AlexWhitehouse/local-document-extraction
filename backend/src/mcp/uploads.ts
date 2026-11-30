@@ -29,12 +29,19 @@ export type McpUploadStore = ReturnType<typeof createMcpUploadStore>;
 export function createMcpUploadStore(database: Database, staging: SourceStaging) {
   database.exec(`CREATE TABLE IF NOT EXISTS mcp_uploads (
     id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, workspace_id TEXT NOT NULL, scope TEXT NOT NULL,
-    status TEXT NOT NULL, name TEXT, mime_type TEXT, size INTEGER, expires_at TEXT NOT NULL, operation_id TEXT, object_key TEXT
+    status TEXT NOT NULL, name TEXT, mime_type TEXT, size INTEGER, expires_at TEXT NOT NULL, operation_id TEXT, object_key TEXT,
+    cleanup_attempts INTEGER NOT NULL DEFAULT 0, cleanup_after TEXT
   );`);
 
   database.transaction(() => {
-    if (!database.query("SELECT 1 FROM pragma_table_info('mcp_uploads') WHERE name='object_key'").get())
-      database.exec("ALTER TABLE mcp_uploads ADD COLUMN object_key TEXT");
+    const columns = database.query<{ name: string }, []>("PRAGMA table_info(mcp_uploads)").all();
+    const names = new Set(columns.map(({ name }) => name));
+
+    if (!names.has("object_key")) database.exec("ALTER TABLE mcp_uploads ADD COLUMN object_key TEXT");
+
+    if (!names.has("cleanup_attempts")) database.exec("ALTER TABLE mcp_uploads ADD COLUMN cleanup_attempts INTEGER NOT NULL DEFAULT 0");
+
+    if (!names.has("cleanup_after")) database.exec("ALTER TABLE mcp_uploads ADD COLUMN cleanup_after TEXT");
   }).immediate();
 
   function get(id: string): Upload | null {
@@ -46,14 +53,32 @@ export function createMcpUploadStore(database: Database, staging: SourceStaging)
   }
 
   async function sweep(): Promise<void> {
-    const expired = database.query<Upload, [string]>(`SELECT u.* FROM mcp_uploads u LEFT JOIN mcp_grants g ON g.id=u.grant_id
-      WHERE u.expires_at <= ? OR g.id IS NULL OR g.revoked_at IS NOT NULL LIMIT 100`).all(new Date().toISOString());
+    const now = new Date().toISOString();
 
-    for (const upload of expired) {
-      await remove(upload);
-      database.query("DELETE FROM mcp_uploads WHERE id = ?").run(upload.id);
-    }
+    const expired = database.query<Upload & { cleanup_attempts: number }, [string, string]>(
+      `SELECT u.* FROM mcp_uploads u LEFT JOIN mcp_grants g ON g.id=u.grant_id
+       WHERE (u.expires_at <= ? OR g.id IS NULL OR g.revoked_at IS NOT NULL)
+         AND (u.cleanup_after IS NULL OR u.cleanup_after <= ?)
+       ORDER BY COALESCE(u.cleanup_after,u.expires_at),u.id LIMIT 100`,
+    ).all(now, now);
 
+    const worker = async () => {
+      for (let upload = expired.shift(); upload; upload = expired.shift()) {
+        try {
+          await remove(upload);
+          database.query("DELETE FROM mcp_uploads WHERE id=? AND object_key IS ?").run(upload.id, upload.object_key);
+        } catch (error) {
+          const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(upload.cleanup_attempts, 5));
+
+          database.query(`UPDATE mcp_uploads SET cleanup_attempts=cleanup_attempts+1,cleanup_after=?
+            WHERE id=? AND object_key IS ?`)
+            .run(new Date(Date.now() + delay).toISOString(), upload.id, upload.object_key);
+          console.warn("Expired MCP upload cleanup failed; it will be retried", error);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(4, expired.length) }, worker));
   }
 
   return {
@@ -63,15 +88,23 @@ export function createMcpUploadStore(database: Database, staging: SourceStaging)
       return upload.object_key ? staging.open(upload.object_key) : null;
     },
     create(actor: DelegatedActor, scope: Upload["scope"]): Upload {
-      const count = database.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM mcp_uploads WHERE grant_id = ? AND status != 'consumed'").get(actor.grantId)?.count ?? 0;
+      const now = Date.now();
+      const at = new Date(now).toISOString();
 
-      const globalCount = database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM mcp_uploads").get()?.count ?? 0;
+      const count = database.query<{ count: number }, [string, string]>(
+        "SELECT COUNT(*) AS count FROM mcp_uploads WHERE grant_id=? AND status!='consumed' AND expires_at>?",
+      ).get(actor.grantId, at)?.count ?? 0;
+
+      const globalCount = database.query<{ count: number }, [string, string]>(
+        `SELECT COUNT(*) AS count FROM mcp_uploads u JOIN mcp_grants g ON g.id=u.grant_id
+         WHERE u.expires_at>? AND g.expires_at>? AND g.revoked_at IS NULL`,
+      ).get(at, at)?.count ?? 0;
 
       if (count >= 10 || globalCount >= 500) throw new HttpError(429, "mcp_upload_limit", "Finish existing uploads before requesting another.");
       const id = randomUUID();
 
       database.query("INSERT INTO mcp_uploads(id,grant_id,workspace_id,scope,status,expires_at) VALUES (?,?,?,?,'pending',?)")
-        .run(id, actor.grantId, actor.workspaceId, scope, new Date(Date.now() + 15 * 60_000).toISOString());
+        .run(id, actor.grantId, actor.workspaceId, scope, new Date(now + 15 * 60_000).toISOString());
       const upload = get(id);
 
       if (!upload) throw new Error("Upload request was not persisted");
@@ -181,7 +214,6 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
   for (const scope of ["documents:submit", "templates:write"] as const) {
     registerMcpTool(server, context, scope === "documents:submit" ? "request_document_upload" : "request_template_sample_upload", scope,
       "Create a short-lived application upload link. The user signs in and selects a PDF, PNG, JPG or WEBP. Attachments in the chat are not automatically accessible. This does not start processing.", z.object({}).strict(), async () => {
-        await uploads.sweep();
         context.assert(scope);
         const upload = uploads.create(context.actor, scope);
 
