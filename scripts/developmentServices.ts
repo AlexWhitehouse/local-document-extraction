@@ -1,6 +1,7 @@
-import { resolve, join } from "node:path";
+import { join } from "node:path";
 import { readLocalConfiguration } from "../backend/src/localConfiguration";
 import { generateInstallationSecrets, renderInstallerConfiguration } from "./installerConfiguration";
+import { developmentServicePaths } from "./developmentConfiguration";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { withManagementLock, writePrivateFile } from "./manageInstallation";
 import { installManagedBinaries } from "./managedServiceAssets";
@@ -9,16 +10,7 @@ import { managedServiceProcess, stopManagedServices } from "./managedServiceProc
 import { checkPostgres } from "../backend/src/postgresConnection";
 import { checkS3Bucket } from "../backend/src/s3Client";
 
-const repository = resolve(import.meta.dir, "..");
-
-const state = readLocalConfiguration({
-  repositoryRoot: repository,
-  environment: { DOCUMENT_EXTRACTION_STATE_DIR: process.env.DOCUMENT_EXTRACTION_STATE_DIR },
-}).stateDirectory;
-
-const directory = join(state, "services");
-
-const configFile = join(directory, "config.env");
+const { repository, state, directory, configFile } = developmentServicePaths();
 
 const binaries = join(directory, "bin");
 

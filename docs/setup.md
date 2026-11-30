@@ -135,7 +135,7 @@ bun run start
 
 Open http://127.0.0.1:8787. Startup, account creation, and Template editing do not require a model or API key. Each Workspace requires a configured model before extraction.
 
-`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. If you set a custom state folder for the services, pass its `services/config.env` to Bun explicitly. Intel macOS requires the RustFS asset and its checksum from the pinned build script. Set `DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR` to that artifact directory.
+`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to use a different folder for the app and its managed services. Intel macOS requires the RustFS asset and its checksum from the pinned build script. Set `DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR` to that artifact directory.
 
 For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
 

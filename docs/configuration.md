@@ -24,7 +24,7 @@ Use these rules for all settings:
 - Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
 - Never put secrets in frontend files, source code, issue reports, or Git.
 
-To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun --env-file=.local/services/config.env --env-file=.env backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
 
 ## Installation data and secrets
 
