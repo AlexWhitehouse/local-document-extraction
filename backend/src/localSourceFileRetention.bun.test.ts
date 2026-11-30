@@ -164,3 +164,59 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
+
+test("interrupted working Source publications are reconciled by exact key after the late-write window", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "working-publication-"));
+  const workspaceId = "workspace_publication";
+  const jobId = "job_retry";
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  const lease = registry.acquire({ workspaceId, mode: "create" })!;
+  const { store } = lease;
+  const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
+  let now = startedAt;
+  const objects = new Set(["committed"]);
+  let failDelete = true;
+
+  const retention = createLocalSourceFileRetention({
+    now: () => now,
+    productStoreRegistry: registry,
+    sourceFileStore: {
+      async delete(key) {
+        if (key === "interrupted" && failDelete) throw new Error("storage unavailable");
+        objects.delete(key);
+      },
+    },
+    stateDirectory,
+  });
+
+  try {
+    const at = new Date(now).toISOString();
+
+    for (const sourceFileKey of ["interrupted", "committed", "never-committed"]) {
+      store.prepareWorkingSourcePublication({ jobId, sourceFileKey, startedAt: at });
+    }
+
+    store.createQueuedExtractionJob({
+      jobId, templateId: "template", templateVersion: 1, sourceFileKey: "committed",
+      sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1, submittedAt: at,
+    });
+    expect(store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed", committedAt: at })).toBe(false);
+    expect(store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed", committedAt: at })).toBe(true);
+
+    // An ambiguous PUT can arrive after an eager cleanup removed the key.
+    await retention.run();
+    objects.add("interrupted");
+    now += 16 * 60_000;
+    await retention.run();
+    expect(objects.has("interrupted")).toBe(true);
+    failDelete = false;
+    await retention.run();
+    expect([...objects]).toEqual(["committed"]);
+    expect(retention.snapshot().failures).toBe(1);
+    expect(store.getProcessingSource(jobId)?.source_file_key).toBe("committed");
+  } finally {
+    lease.release();
+    registry.closeAll();
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});

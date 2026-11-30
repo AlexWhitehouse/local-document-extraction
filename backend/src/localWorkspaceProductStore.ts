@@ -282,6 +282,9 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
       search?: string;
       status?: "completed";
     }): LocalWorkspaceExtractionJobSummary[];
+    prepareWorkingSourcePublication(input: { jobId: string; sourceFileKey: string; startedAt: string }): void;
+    /** Called inside the same transaction that writes the exact committed Source reference. */
+    commitWorkingSourcePublication(input: { jobId: string; sourceFileKey: string; committedAt: string }): boolean;
     listRetainedTerminalSourceFiles(input: { failedBefore: string; now?: string; limit?: number }): LocalRetainedTerminalSourceFile[];
     /**
      * Records a deleted local working copy and clears the deletion intent this cleanup handled: the
@@ -1411,6 +1414,20 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
 
       return hydrateSummaries(rows);
     },
+    prepareWorkingSourcePublication: ({ jobId, sourceFileKey, startedAt }) => {
+      // Keep the intent through admission and the late-write window after any eager delete.
+      const expiresAt = new Date(Date.parse(startedAt) + 15 * 60_000).toISOString();
+
+      database
+        .query("INSERT INTO source_file_deletion_intents(job_id,source_file_key,not_before) VALUES (?,?,?)")
+        .run(jobId, sourceFileKey, expiresAt);
+    },
+    commitWorkingSourcePublication: ({ jobId, sourceFileKey, committedAt }) =>
+      database
+        .query(`DELETE FROM source_file_deletion_intents
+          WHERE job_id=? AND source_file_key=? AND not_before>?
+            AND EXISTS (SELECT 1 FROM source_files WHERE job_id=? AND key=?)`)
+        .run(jobId, sourceFileKey, committedAt, jobId, sourceFileKey).changes > 0,
     listRetainedTerminalSourceFiles: (input) => {
       const limit = input.limit ?? 1_000;
 
@@ -1469,16 +1486,28 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
     claimSourceFileCleanup: (input) =>
       database
         .transaction(() => {
+          const deferred = database.query<{ not_before: string }, SQLQueryBindings[]>(
+            "SELECT not_before FROM source_file_deletion_intents WHERE job_id=? AND source_file_key=? AND not_before IS NOT NULL",
+          ).get(input.jobId, input.sourceFileKey);
+
+          if (deferred) {
+            if (deferred.not_before > input.cleanedAt) return false;
+
+            const committed = database.query("SELECT 1 FROM source_files WHERE job_id=? AND key=?")
+              .get(input.jobId, input.sourceFileKey);
+
+            if (!committed) return true;
+            database.query("DELETE FROM source_file_deletion_intents WHERE job_id=? AND source_file_key=?")
+              .run(input.jobId, input.sourceFileKey);
+
+            return false;
+          }
+
           const job = database
             .query<{ status: string }, SQLQueryBindings[]>("SELECT status FROM jobs WHERE id = ?")
             .get(input.jobId);
 
-          if (job && job.status !== "completed" && job.status !== "failed") {
-            // An older attempt can be released while the current Source is in use.
-            return Boolean(database.query(
-              "SELECT 1 FROM source_file_deletion_intents WHERE job_id = ? AND source_file_key = ? AND not_before <= ?",
-            ).get(input.jobId, input.sourceFileKey, input.cleanedAt));
-          }
+          if (job && job.status !== "completed" && job.status !== "failed") return false;
 
           const claimed = database
             .query("UPDATE source_files SET deleted_at = COALESCE(deleted_at, ?) WHERE job_id = ? AND key = ?")

@@ -2,6 +2,7 @@ import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { isJsonObject, isString, parseJson, type JsonValue } from "../../shared/json";
+import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { normalizeTemplateTagName } from "../../shared/templateTags";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { generateTemplate } from "./consumer/templateGeneration";
@@ -394,6 +395,7 @@ export function handleLocalDocumentSubmission({
 
           let retainedObjectKey: string | null = null;
           let sourceFileKey: string;
+          let pendingPublication = false;
 
           if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
             const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
@@ -403,9 +405,23 @@ export function handleLocalDocumentSubmission({
               throw error;
             });
           } else {
+            const extension = sourceFileExtension(sourceMimeType);
+            const destinationKey = extension && sourceFileStore.newJobKey?.({ workspaceId, jobId, extension });
+
+            if (destinationKey) {
+              await accept(() => productStore.prepareWorkingSourcePublication({
+                jobId, sourceFileKey: destinationKey, startedAt: nowIso(),
+              }));
+              pendingPublication = true;
+            }
+
+            const source: Omit<Parameters<LocalSourceFileStore["write"]>[0], "bytes"> = { workspaceId, jobId, mimeType: sourceMimeType };
+
+            if (destinationKey) source.destinationKey = destinationKey;
+
             sourceFileKey = temporaryPath
-              ? await sourceFileStore.promoteTemporary!({ workspaceId, jobId, mimeType: sourceMimeType, temporaryPath })
-              : await sourceFileStore.write({ workspaceId, jobId, mimeType: sourceMimeType, bytes: sourceBytes! });
+              ? await sourceFileStore.promoteTemporary!({ ...source, temporaryPath })
+              : await sourceFileStore.write({ ...source, bytes: sourceBytes! });
 
             temporaryPath = null;
 
@@ -421,11 +437,21 @@ export function handleLocalDocumentSubmission({
 
           sourceBytes = new ArrayBuffer(0);
 
+          const acceptSubmission = <T>(operation: () => T) => accept(() => {
+            const result = operation();
+
+            if (pendingPublication && !productStore.commitWorkingSourcePublication({ jobId, sourceFileKey, committedAt: nowIso() })) {
+              throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
+            }
+
+            return result;
+          });
+
           if (isPacket) {
             let packet;
 
             try {
-              packet = await accept(() => productStore.createDocumentPacket({
+              packet = await acceptSubmission(() => productStore.createDocumentPacket({
                 packetId: jobId,
                 templateId: template?.template_id ?? null,
                 templateVersion: template?.template_version ?? null,
@@ -441,7 +467,7 @@ export function handleLocalDocumentSubmission({
                 submittedAt,
               }));
             } catch (error) {
-              if (!productStore.getDocumentPacket(jobId)) {
+              if (productStore.getProcessingSource(jobId)?.source_file_key !== sourceFileKey) {
                 if (retainedObjectKey) product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
                 await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
               }
@@ -495,10 +521,10 @@ export function handleLocalDocumentSubmission({
             if (templateTags.length || !template) submission.templateTags = templateTags;
 
             if (pages) submission.sourcePages = pages;
-            queued = await accept(() => productStore.createQueuedExtractionJob(submission));
+            queued = await acceptSubmission(() => productStore.createQueuedExtractionJob(submission));
           } catch (error) {
-            // Only an uncommitted job may release its files; a committed one owns them.
-            if (!productStore.getExtractionJobSummary(jobId)) {
+            // Another submission with this ID may have committed a different attempt.
+            if (productStore.getProcessingSource(jobId)?.source_file_key !== sourceFileKey) {
               if (retainedObjectKey) product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
               await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
             }
