@@ -121,31 +121,37 @@ async function initializePostgres(state: string, binaryDirectory: string, port: 
   }
 
   const stage = await mkdtemp(join(directory, "initdb-"));
-  const user = postgresAdminUser();
 
   try {
-
-    const result = spawnSync(join(binaryDirectory, "initdb"), [
-      "-D", stage, "--username", user, "--encoding=UTF8", "--locale=C",
-      "--auth-local=peer", "--auth-host=trust",
-    ], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: "inherit" });
-
-    if (result.status !== 0) throw new Error("Could not initialise managed PostgreSQL.");
-    const { sharedBuffers, maxConnections, workMem } = postgresMemorySettings(totalmem());
-    await writeFile(join(stage, "postgresql.conf"), [
-      "listen_addresses = ''",
-      "unix_socket_permissions = 0700",
-      `port = ${port}`,
-      `shared_buffers = '${sharedBuffers}MB'`,
-      `work_mem = '${workMem}MB'`,
-      `max_connections = ${maxConnections}`,
-      "",
-    ].join("\n"), { flag: "a" });
-    await writeFile(join(stage, "pg_hba.conf"), `local all "${user}" peer\nlocal all all scram-sha-256\n`);
+    await initializeManagedPostgresCluster(stage, binaryDirectory, port);
     await rename(stage, data);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
+}
+
+export async function initializeManagedPostgresCluster(data: string, binaryDirectory: string, port: number, checksums?: boolean) {
+  const user = postgresAdminUser();
+
+  const result = spawnSync(join(binaryDirectory, "initdb"), [
+    "-D", data, "--username", user, "--encoding=UTF8", "--locale=C",
+    "--auth-local=peer", "--auth-host=trust",
+    ...(checksums === undefined ? [] : [checksums ? "--data-checksums" : "--no-data-checksums"]),
+  ], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: "inherit" });
+
+  if (result.status !== 0) throw new Error("Could not initialise managed PostgreSQL.");
+  const { sharedBuffers, maxConnections, workMem } = postgresMemorySettings(totalmem());
+
+  await writeFile(join(data, "postgresql.conf"), [
+    "listen_addresses = ''",
+    "unix_socket_permissions = 0700",
+    `port = ${port}`,
+    `shared_buffers = '${sharedBuffers}MB'`,
+    `work_mem = '${workMem}MB'`,
+    `max_connections = ${maxConnections}`,
+    "",
+  ].join("\n"), { flag: "a" });
+  await writeFile(join(data, "pg_hba.conf"), `local all "${user}" peer\nlocal all all scram-sha-256\n`);
 }
 
 function managedPostgresSession(url: URL) {

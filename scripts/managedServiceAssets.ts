@@ -7,6 +7,8 @@ import { requireSupportedPlatform } from "./pdfium";
 
 const POSTGRES_VERSION = "19.0.0";
 
+export const MANAGED_POSTGRES_MAJOR = Number(POSTGRES_VERSION.split(".")[0]);
+
 const RUSTFS_VERSION = "1.0.7";
 
 const POSTGRES_BASE = `https://github.com/theseus-rs/postgresql-binaries/releases/download/${POSTGRES_VERSION}`;
