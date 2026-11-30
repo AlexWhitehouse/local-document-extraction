@@ -52,10 +52,7 @@ export async function installPdfium(platform: string, architecture: string, dest
 
   if (!(await Bun.file(cached).exists()) || (await digest(cached)) !== archive.sha256) {
     const url = `https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/${archive.asset}`;
-    const response = await fetch(url);
-
-    if (!response.ok) throw new Error(`PDFium download failed (${response.status}): ${url}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await downloadWithRetries(url);
 
     if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== archive.sha256)
       throw new Error(`PDFium archive checksum mismatch: ${url}`);
@@ -75,6 +72,21 @@ export async function installPdfium(platform: string, architecture: string, dest
     await copyFile(join(staging, "LICENSE"), join(licenseDirectory, "pdfium-binaries.txt"));
   } finally {
     await rm(staging, { recursive: true, force: true });
+  }
+}
+
+/** GitHub's release downloads occasionally fail with transient errors, including non-standard status codes. */
+async function downloadWithRetries(url: string, attempts = 4) {
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url).catch(() => undefined);
+
+    if (response?.ok) return new Uint8Array(await response.arrayBuffer());
+    const reason = response ? `status ${response.status}` : "network error";
+    const transient = !response || response.status >= 500 || response.status === 429;
+
+    if (!transient || attempt >= attempts) throw new Error(`PDFium download failed (${reason}): ${url}`);
+    console.warn(`PDFium download attempt ${attempt} failed (${reason}); retrying`);
+    await Bun.sleep(2 ** attempt * 1000);
   }
 }
 
