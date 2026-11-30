@@ -657,13 +657,15 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
 
     return db.transaction(async (tx) => {
       await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease);
+      // The progress pool can reconnect while the separate VACUUM session runs.
+      await tx.run("SET LOCAL synchronous_commit = on");
 
       return work(tx);
     });
   }
 
   try {
-    await pool.query("SET synchronous_commit = on");
+    if (!lease) await pool.query("SET synchronous_commit = on");
 
     const progress = lease ? await withLease(async (tx) => {
       const state = await tx.get<{ database_rows_erased: boolean; pending_vacuum_tables: string[] }>(
