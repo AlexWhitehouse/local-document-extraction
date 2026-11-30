@@ -90,6 +90,7 @@ function parseExportMetadata(raw: string): ExportMetadata {
 
 export async function exportInstallationData(
   configuration: LocalConfiguration, binaries: string, output: string, passphrase: string, signal?: AbortSignal,
+  complete?: (write: () => Promise<void>, db: PostgresDatabase) => Promise<void>,
 ) {
   requireInstallationSecrets(configuration);
 
@@ -97,7 +98,7 @@ export async function exportInstallationData(
 
   if (!postgresUrl || !objectStorage) throw new Error("PostgreSQL and object storage must be configured.");
 
-  await withPostgresDataOperation(postgresUrl, async (db) => {
+  const write = async (db: PostgresDatabase) => {
     const renewalFailure = new AbortController();
     const done = new AbortController();
     const cancellation = signal ? AbortSignal.any([signal, renewalFailure.signal]) : renewalFailure.signal;
@@ -154,6 +155,11 @@ export async function exportInstallationData(
       await keepHold;
       await holdInstallationObjectCleanup(db, false);
     }
+  };
+
+  await withPostgresDataOperation(postgresUrl, async (db) => {
+    if (complete) await complete(() => write(db), db);
+    else await write(db);
   });
 }
 
@@ -254,7 +260,7 @@ export async function restoreInstallationData(
   if (!runtime) throw new Error("Migrate the destination before restoring installation data.");
   await restoreInstallationPostgres(binaries, postgresUrl, db, createReadStream(archive.dump));
   const archivedTables = new Set(archive.metadata.tables.map(({ name }) => name));
-  const laterTables = ["installation_machine_join_log", "machine_joins", "processing_attempt_interruptions", "service_ca_confirmations", "service_ca_rotation"];
+  const laterTables = ["installation_machine_join_log", "machine_joins", "processing_attempt_interruptions", "service_ca_confirmations", "service_ca_rotation", "installation_export_schedule"];
 
   const restoredTables = (await installationTableCounts(db)).filter(({ name, rows }) =>
     rows !== "0" || archivedTables.has(name) || !laterTables.includes(name),
@@ -274,6 +280,7 @@ export async function restoreInstallationData(
     await tx.run("DELETE FROM service_ca_rotation");
     await tx.run("DELETE FROM installation_relocations");
     await tx.run("DELETE FROM installation_relocation_receipts");
+    await tx.run("DELETE FROM scheduled_tasks WHERE name = 'installation-export'");
     await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL, retired_at = NULL, schema_release = $1",
       runtime.schema_release);
     await tx.run("UPDATE scheduled_tasks SET export_hold_until = NULL, claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL");

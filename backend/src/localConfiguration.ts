@@ -304,6 +304,10 @@ export function readLocalConfiguration({
   const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
   const serviceStateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory);
+
+  const serviceBinaryDirectory = resolve(repositoryRoot,
+    text("DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR") ?? resolve(serviceStateDirectory, "services/bin"));
+
   const serviceCaFile = text("DOCUMENT_EXTRACTION_SERVICE_CA_FILE") ?? servicesCaFile(serviceStateDirectory);
 
   if (objectStorage?.endpoint?.startsWith("https://") && (joinedManagedObjects || managedServices.includes("objects")))
@@ -326,6 +330,7 @@ export function readLocalConfiguration({
     joinedManagedPostgres,
     joinedManagedObjects,
     serviceCaFile,
+    serviceBinaryDirectory,
     metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),

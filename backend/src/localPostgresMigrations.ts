@@ -1,5 +1,6 @@
 import { postgresJoinMigration } from "./postgresJoinMigration";
 import { postgresServiceCaRotationMigration } from "./postgresServiceCaRotationMigration";
+import { postgresScheduledExportMigration } from "./postgresScheduledExportMigration";
 import { postgresEventsMigration } from "./postgresEventsMigration";
 import { installationRelease } from "./localConfiguration";
 import { postgresDataOperationsMigration, postgresMachineNetworkMigration, postgresProcessingInterruptionsMigration, postgresRelocationPreflightMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemFenceMigration, postgresScheduledItemsMigration, postgresWorkspaceErasureMigration } from "./postgresRuntimeMigration";
@@ -32,5 +33,6 @@ export function migratePostgresInstallation(url: URL, installationSecret: string
     postgresMachineNetworkMigration,
     postgresProcessingInterruptionsMigration,
     postgresServiceCaRotationMigration,
+    postgresScheduledExportMigration,
   ], installationRelease(environment));
 }

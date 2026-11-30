@@ -191,6 +191,30 @@ export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration
   };
 }
 
+export async function uploadS3Archive(
+  configuration: S3SourceStorageConfiguration, key: string, file: Bun.BunFile, signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const type = "application/octet-stream";
+
+  if (configuration.caFile) {
+    const response = await signedRequests(configuration)("PUT", {
+      key, body: file, headers: { "content-type": type, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" },
+      signal,
+    });
+
+    await response.body?.cancel();
+
+    if (!response.ok) throw new Error(`S3 archive upload returned HTTP ${response.status}.`);
+
+    return;
+  }
+
+  const partSize = Math.max(16 * 1024 * 1024, Math.ceil(file.size / 10_000));
+  const body = file.stream().pipeThrough(new TransformStream(), { signal });
+  await createS3Client(configuration).write(key, new Response(body), { type, partSize, queueSize: 2 });
+}
+
 export async function checkS3Bucket(configuration: S3SourceStorageConfiguration, ca?: string) {
   try {
     const response = await signedRequests(configuration, ca)("HEAD");

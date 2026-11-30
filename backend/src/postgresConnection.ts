@@ -716,6 +716,12 @@ export async function recoverAbandonedInstallationMaintenance(db: PostgresDataba
   });
 }
 
+export class InstallationDataOperationBusy extends Error {
+  constructor() {
+    super("Another installation data operation is in progress.");
+  }
+}
+
 export async function withPostgresDataOperation<T>(url: URL, work: (db: PostgresDatabase) => Promise<T>): Promise<T> {
   const pool = createPostgresPool(url, { max: 3 });
 
@@ -725,7 +731,7 @@ export async function withPostgresDataOperation<T>(url: URL, work: (db: Postgres
     try {
       const lock = await client.query<{ acquired: boolean }>(`SELECT pg_try_advisory_lock(${installationDataOperationLock}) AS acquired`);
 
-      if (!lock.rows[0]?.acquired) throw new Error("Another installation data operation is in progress.");
+      if (!lock.rows[0]?.acquired) throw new InstallationDataOperationBusy();
 
       return await work(postgresDatabase(pool));
     } finally {

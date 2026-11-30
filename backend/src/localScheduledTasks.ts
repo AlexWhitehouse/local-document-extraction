@@ -1,7 +1,13 @@
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import type { PostgresDatabase } from "./postgresConnection";
 
-type Task = { name: string; intervalMs: number; run(item: RunScheduledItem): Promise<void> };
+type Task = {
+  name: string;
+  /** Configured tasks have no default row and advance their own next_run_at. */
+  intervalMs: number | null;
+  available?(): Promise<boolean>;
+  run(item: RunScheduledItem): Promise<void>;
+};
 
 type TaskClaim = { name: string; claim_token: string };
 
@@ -17,10 +23,10 @@ export async function startLocalScheduledTasks({
 }) {
   const registered = new Map(tasks.map((task) => [task.name, task]));
   const active = new Map<string, { claim: TaskClaim; abort: AbortController; work: Promise<void> }>();
-  const names = [...registered.keys()];
+  const enabledByDefault = tasks.flatMap(({ name, intervalMs }) => intervalMs === null ? [] : [name]);
 
   await db.run(
-    "INSERT INTO scheduled_tasks (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", names,
+    "INSERT INTO scheduled_tasks (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", enabledByDefault,
   );
 
   let stopped = false;
@@ -28,10 +34,10 @@ export async function startLocalScheduledTasks({
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
 
-  async function settle(claim: TaskClaim, delay: number, succeeded: boolean) {
+  async function settle(claim: TaskClaim, delay: number | null, succeeded: boolean) {
     await db.run(
       `UPDATE scheduled_tasks SET claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL,
-         next_run_at = clock_timestamp() + $3 * interval '1 millisecond',
+         next_run_at = COALESCE(clock_timestamp() + $3 * interval '1 millisecond', next_run_at),
          last_finished_at = CASE WHEN $4 THEN clock_timestamp() ELSE last_finished_at END
        WHERE name = $1 AND claim_token = $2 AND claim_expires_at > clock_timestamp()`,
       claim.name, claim.claim_token, delay, succeeded,
@@ -75,7 +81,13 @@ export async function startLocalScheduledTasks({
   }
 
   async function poll() {
-    const available = names.filter((name) => !active.has(name));
+    const available: string[] = [];
+
+    for (const task of tasks) {
+      if (active.has(task.name)) continue;
+
+      if (!task.available || await task.available()) available.push(task.name);
+    }
 
     if (!available.length) return;
 
@@ -102,17 +114,17 @@ export async function startLocalScheduledTasks({
       const task = registered.get(claim.name);
 
       if (!task || stopped) {
-        await settle(claim, 0, false);
+        await settle(claim, task?.intervalMs === null ? null : 0, false);
         continue;
       }
 
       const abort = new AbortController();
 
       const work = Promise.resolve().then(() => task.run(itemRunner(claim, abort.signal)))
-        .then(() => settle(claim, task.intervalMs, !abort.signal.aborted))
+        .then(() => settle(claim, task.intervalMs, task.intervalMs !== null && !abort.signal.aborted))
         .catch(async (error) => {
           console.warn(`Scheduled task ${claim.name} failed`, error);
-          await settle(claim, Math.min(task.intervalMs, 30_000), false);
+          await settle(claim, task.intervalMs === null ? null : Math.min(task.intervalMs, 30_000), false);
         })
         .catch((error) => console.warn(`Could not release scheduled task ${claim.name}`, error))
         .finally(() => active.delete(claim.name));
@@ -174,12 +186,17 @@ export async function startLocalScheduledTasks({
       const interrupted = [...active.values()];
 
       for (const { abort } of interrupted) abort.abort(new Error("Machine is leaving the installation"));
-      await Promise.all(interrupted.map(({ claim }) => settle(claim, 0, false)));
+      await Promise.all(interrupted.map(({ claim }) => settle(claim, registered.get(claim.name)?.intervalMs === null ? null : 0, false)));
     },
     async stop() {
       stopped = true;
       clearTimeout(wakeup);
       await polling;
+
+      for (const { claim, abort } of active.values()) {
+        if (registered.get(claim.name)?.intervalMs === null) abort.abort(new Error("Machine is stopping"));
+      }
+
       await Promise.all(Array.from(active.values(), ({ work }) => work));
       clearInterval(renewal);
       await renewing;
