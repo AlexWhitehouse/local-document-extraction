@@ -16,7 +16,7 @@ import { issueMachineJoin, revokeMachineJoin } from "../backend/src/postgresMach
 import { applicationEnvironment, parseInstallation, runServiceCommand, startInstallation, stopApplication, stopInstallation, writePrivateFile, type Installation } from "./manageInstallation";
 import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
 import { joinPeerAddress, writeJoinFile } from "./machineJoinBundle";
-import { localJoinBundle } from "./machineJoinListener";
+import { withLocalJoinBundle } from "./machineJoinListener";
 import { waitForMachineAdmission } from "./machineJoinTransport";
 
 async function releaseTag(installation: Installation) {
@@ -201,8 +201,11 @@ async function writeOfflineJoin(installation: Installation, file: string, peer: 
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
   try {
-    const bundle = await localJoinBundle(installation.sha256, connection.db);
-    await issueMachineJoin(connection.db, { id: bundle.id, kind: "file", issuer: machineId, secret, peer, now: new Date() });
+    const bundle = await withLocalJoinBundle(installation.sha256, connection.db, async (candidate) => {
+      await issueMachineJoin(connection.db, { id: candidate.id, kind: "file", issuer: machineId, secret, peer, now: new Date() });
+
+      return candidate;
+    });
 
     try {
       if (peer) await waitForMachineAdmission(connection.db, bundle.id, true);

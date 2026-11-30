@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -21,6 +21,14 @@ function caKeyFile(state: string) {
 
 function rotationDirectory(state: string) {
   return join(state, "tls/.ca-rotation");
+}
+
+function previousCertificateFile(state: string) {
+  return join(rotationDirectory(state), "previous.pem");
+}
+
+function reissueMarker(state: string) {
+  return join(rotationDirectory(state), "reissue-started");
 }
 
 function activeSigner(state: string) {
@@ -53,6 +61,16 @@ async function readCertificate(path: string) {
   } catch (error) {
     if (hasFilesystemErrorCode(error, "ENOENT")) return undefined;
     throw error;
+  }
+}
+
+async function syncPath(path: string) {
+  const descriptor = await open(path, "r");
+
+  try {
+    await descriptor.sync();
+  } finally {
+    await descriptor.close();
   }
 }
 
@@ -99,8 +117,10 @@ async function ensureSigner({ certificate, key }: ReturnType<typeof activeSigner
     await runOpenSsl(["req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256", "-days", "3650",
       "-subj", `/CN=${commonName}`, "-config", config, "-keyout", stagedKey, "-out", stagedCertificate]);
     await chmod(stagedKey, 0o600);
+    await Promise.all([syncPath(stagedKey), syncPath(stagedCertificate)]);
     await rename(stagedKey, key);
     await rename(stagedCertificate, certificate);
+    await syncPath(directory);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -121,8 +141,10 @@ export function readReplacementServicesCa(state: string) {
   return readOptionalCertificateFile(replacementSigner(state).certificate);
 }
 
-export async function stageServicesCa(state: string) {
-  await ensureSigner(replacementSigner(state), `Document Extraction Services CA ${crypto.randomUUID()}`);
+export async function stageServicesCa(state: string, previousCa: string) {
+  await ensureSigner(replacementSigner(state), `Document Extraction CA ${crypto.randomUUID()}`);
+  await replacePrivateFile(previousCertificateFile(state), previousCa);
+  await syncPath(dirname(rotationDirectory(state)));
 
   return readFile(replacementSigner(state).certificate, "utf8");
 }
@@ -133,6 +155,7 @@ async function replacePrivateFile(path: string, contents: string) {
   try {
     await writeFile(temporary, contents, { mode: 0o600, flag: "wx", flush: true });
     await rename(temporary, path);
+    await syncPath(dirname(path));
   } finally {
     await rm(temporary, { force: true });
   }
@@ -157,13 +180,21 @@ export function hasServicesCaKey(state: string) {
 export async function renewServiceCertificates(
   state: string, services: ManagedService[], addresses: string[], now = Date.now(),
 ) {
-  // Rotation owns service certificate writes until its new signing key is promoted or discarded.
-  if (await readReplacementServicesCa(state)) return [];
+  if (await Bun.file(reissueMarker(state)).exists()) return [];
+  const signer = activeSigner(state);
+  const previous = previousCertificateFile(state);
 
-  return issueServiceCertificates(state, services, addresses, activeSigner(state), now, true);
+  // While machines are installing both roots, continue normal renewal under the current CA.
+  if (await Bun.file(previous).exists()) signer.certificate = previous;
+
+  return issueServiceCertificates(state, services, addresses, signer, now, true);
 }
 
-export function reissueServiceCertificates(state: string, services: ManagedService[], addresses: string[]) {
+export async function reissueServiceCertificates(state: string, services: ManagedService[], addresses: string[]) {
+  const marker = reissueMarker(state);
+
+  if (!await Bun.file(marker).exists()) await replacePrivateFile(marker, "");
+
   return issueServiceCertificates(state, services, addresses, replacementSigner(state), Date.now(), false);
 }
 
@@ -198,7 +229,7 @@ async function issueServiceCertificates(
       await runOpenSsl(["req", "-new", "-key", signingKey, "-subj", "/CN=Document Extraction Service", "-out", request]);
       await writeFile(extensions, `basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=${namesExtension(addresses)}\n`);
 
-      if (checkForRotation && await readReplacementServicesCa(state)) return renewed;
+      if (checkForRotation && await Bun.file(reissueMarker(state)).exists()) return renewed;
       await runOpenSsl(["x509", "-req", "-in", request, "-CA", signer.certificate, "-CAkey", signer.key,
         "-set_serial", `0x${crypto.randomUUID().replaceAll("-", "")}`, "-days", "365", "-sha256", "-extfile", extensions, "-out", next]);
 
@@ -207,8 +238,12 @@ async function issueServiceCertificates(
         await rename(signingKey, key);
       }
 
-      if (checkForRotation && await readReplacementServicesCa(state)) return renewed;
+      if (checkForRotation && await Bun.file(reissueMarker(state)).exists()) return renewed;
+
+      if (!checkForRotation) await syncPath(next);
       await rename(next, certificate);
+
+      if (!checkForRotation) await syncPath(directory);
       renewed.push(service);
     } finally {
       await rm(stage, { recursive: true, force: true });
@@ -220,11 +255,14 @@ async function issueServiceCertificates(
 
 export async function serviceCertificateWarnings(state: string, services: ManagedService[], now = Date.now()) {
   const warnings: string[] = [];
+  const bundle = await readServicesCa(state);
 
-  const ca = await readCertificate(servicesCaFile(state));
-
-  if (ca && Date.parse(ca.validTo) - now <= caRenewalWindow)
-    warnings.push(`The managed services TLS CA expires on ${ca.validTo}. Run document-extraction rotate-ca on the services host.`);
+  if (bundle) {
+    for (const ca of parseServicesTrust(bundle)) {
+      if (Date.parse(ca.validTo) - now <= caRenewalWindow)
+        warnings.push(`The managed services TLS CA expires on ${ca.validTo}. Run document-extraction rotate-ca on the services host.`);
+    }
+  }
 
   for (const service of services) {
     const certificate = await readCertificate(serviceCertificateFiles(state, service).certificate);
@@ -235,4 +273,16 @@ export async function serviceCertificateWarnings(state: string, services: Manage
   }
 
   return warnings;
+}
+
+export function parseServicesTrust(bundle: string) {
+  const blocks = bundle.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
+
+  if (!blocks.length || blocks.length > 2 || blocks.join("\n") !== bundle.trim())
+    throw new Error("Invalid services CA trust bundle.");
+  const certificates = blocks.map((block) => new X509Certificate(block));
+
+  if (certificates.some((certificate) => !certificate.ca)) throw new Error("Invalid services CA trust bundle.");
+
+  return certificates;
 }

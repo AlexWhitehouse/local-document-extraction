@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import { isJsonObject, isString, parseJson, type JsonValue } from "../shared/json";
 import type { LocalConfiguration } from "../backend/src/localConfiguration";
 import { addressWithPort, isMachineAddress } from "../backend/src/machineAddresses";
+import { parseServicesTrust } from "../backend/src/managedServiceCertificates";
 import { readInstallationArchive, writeInstallationArchive } from "./installationArchive";
 
 export type JoinBundle = {
@@ -65,15 +66,8 @@ function parsePublicCertificate(value: JsonValue | undefined, requireCa = false)
     !/^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----$/.test(value.trim()))
     throw new Error("Invalid machine join CA certificate.");
 
-  if (requireCa) {
-    const certificates = value.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
-
-    if (certificates.length > 2 || certificates.join("\n") !== value.trim() ||
-      certificates.some((certificate) => !new X509Certificate(certificate).ca))
-      throw new Error("Invalid machine join CA certificate.");
-  } else {
-    new X509Certificate(value);
-  }
+  if (requireCa) parseServicesTrust(value);
+  else new X509Certificate(value);
 
   return value;
 }

@@ -33,12 +33,6 @@ function trustBundle({ phase, old_ca, new_ca }: Rotation) {
   return `${new_ca.trimEnd()}\n${old_ca}`;
 }
 
-export async function readJoinServicesTrust(db: PostgresDatabase, state: string) {
-  const rotation = await readRotation(db);
-
-  return rotation ? trustBundle(rotation) : readServicesCa(state);
-}
-
 async function withStableRotation<T>(db: PostgresDatabase, work: (tx: PostgresDatabase, rotation: Rotation | null) => Promise<T>) {
   return db.transaction(async (tx) => {
     // Synchronize even when no rotation row exists yet.
@@ -46,6 +40,10 @@ async function withStableRotation<T>(db: PostgresDatabase, work: (tx: PostgresDa
 
     return work(tx, await readRotation(tx));
   });
+}
+
+export function withJoinServicesTrust<T>(db: PostgresDatabase, state: string, issue: (trust: string | null) => Promise<T>) {
+  return withStableRotation(db, async (_tx, rotation) => issue(rotation ? trustBundle(rotation) : await readServicesCa(state)));
 }
 
 export function registerWithServicesTrust(
@@ -155,10 +153,13 @@ async function beginRotation(db: PostgresDatabase, state: string, abort: boolean
     if (current && staged === current.new_ca) {
       await discardReplacementServicesCa(state);
 
+      if (abort && current.phase === "complete") throw new Error("The CA rotation has already completed.");
+
       return current;
     }
 
     if (abort) {
+      if (!staged && current?.phase === "complete") throw new Error("There is no CA rotation in progress.");
       await discardReplacementServicesCa(state);
 
       return null;
@@ -167,7 +168,7 @@ async function beginRotation(db: PostgresDatabase, state: string, abort: boolean
     const oldCa = current ? trustBundle(current) : await readServicesCa(state);
 
     if (!oldCa) throw new Error("The current services CA is missing.");
-    const rotation: Rotation = { id: crypto.randomUUID(), phase: "trust", old_ca: oldCa, new_ca: await stageServicesCa(state) };
+    const rotation: Rotation = { id: crypto.randomUUID(), phase: "trust", old_ca: oldCa, new_ca: await stageServicesCa(state, oldCa) };
     await tx.run(`
       INSERT INTO service_ca_rotation (singleton, id, phase, old_ca, new_ca) VALUES (true, $1, $2, $3, $4)
       ON CONFLICT (singleton) DO UPDATE
@@ -260,18 +261,21 @@ export async function rotateServicesCa(
 
   const sync = createServicesTrustSync(db, configuration, machineId);
 
+  if (!isFinished(rotation.phase)) progress({ phase: rotation.phase });
+
   for (;;) {
     await sync();
     const status = await advanceRotation(db, configuration, rotation.id);
-    progress(status);
 
     if (isFinished(status.phase)) {
       // Leave the staged signing key available until the terminal database transaction has committed.
       await advanceRotation(db, configuration, rotation.id);
+      progress(status);
 
       return;
     }
 
+    progress(status);
     await Bun.sleep(1_000);
   }
 }

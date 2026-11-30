@@ -24,11 +24,11 @@ import { closePdfInspection, getPdfInspectionSnapshot } from "./lib/sourceFilePa
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectMover } from "./localSourceObjectMover";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { sourceObjectDestination } from "./s3SourceObjectStore";
+import { createS3SourceObjectStore, probeS3SourceStorage, sourceObjectDestination } from "./s3SourceObjectStore";
 import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMoveHttp";
 import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 import { createLocalApplication } from "./localApplication";
-import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
+import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration, type S3SourceStorageConfiguration } from "./localConfiguration";
 import { loadInstallationConfiguration, readInstallationConfiguration } from "./localInstallationSettings";
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
@@ -352,6 +352,13 @@ const localRuntimeRequestDrain = createLocalRuntimeRequestDrain();
 
 const sourceStorageDestinations = localAuth.sourceStorageDestinations;
 
+function withManagedObjectTrust(candidate: S3SourceStorageConfiguration) {
+  if (s3SourceStorage?.caFile && candidate.endpoint === s3SourceStorage.endpoint)
+    return { ...candidate, caFile: s3SourceStorage.caFile };
+
+  return candidate;
+}
+
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
 await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
 
@@ -364,6 +371,7 @@ const retainedSourceObjects = createLocalRetainedSourceObjects({
   installationObjectStore: localSourceFiles.objects,
   namespace: sourceNamespace,
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  createStore: (storage) => createS3SourceObjectStore(withManagedObjectTrust(storage)),
 });
 
 const sourceObjectCleanup = createLocalSourceObjectCleanup({
@@ -391,6 +399,7 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   manifest: sourceObjectManifest,
   installationProvider: configuration.sourceStorage.provider,
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
     moves: localAuth.sourceObjectMoves,
     manifest: sourceObjectManifest,
