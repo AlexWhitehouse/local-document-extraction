@@ -54,6 +54,8 @@ const roots = new Set([
   "CONTRIBUTING.md",
   "AGENTS.md",
   "CONTEXT-MAP.md",
+  "Dockerfile",
+  ".dockerignore",
   "eslint.config.mjs",
   "oxlint.config.ts",
   "playwright.config.ts",
