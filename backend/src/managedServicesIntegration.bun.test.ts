@@ -25,7 +25,7 @@ test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports pr
   }
 });
 
-test.skipIf(!objectStorage)("RustFS passes the installation storage check and the existing S3 object probe", async () => {
+test.skipIf(!objectStorage)("RustFS passes the installation storage check and rejects a duplicate conditional PUT", async () => {
   await checkS3BucketPolicy(objectStorage!);
-  await probeS3SourceStorage(objectStorage!);
+  await probeS3SourceStorage(objectStorage!, { writeOnce: true });
 });

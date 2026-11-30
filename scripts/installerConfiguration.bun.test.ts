@@ -379,7 +379,7 @@ describe("installation data setup", () => {
       state, environment: {}, prompt: fixture.prompt,
       postgresProbe: async (url) => { expect(url.href).toBe(postgres); checks.push("postgres"); },
       bucketPolicy: async (configuration) => { expect(configuration.bucket).toBe("example-bucket"); checks.push("policy"); },
-      bucketProbe: async () => { checks.push("object"); },
+      bucketProbe: async (_, options) => { expect(options?.writeOnce).toBe(true); checks.push("object"); },
     });
 
     expect(settings).toMatchObject({ DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", ...remoteObjects });

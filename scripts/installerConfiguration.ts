@@ -335,7 +335,7 @@ export async function collectDataConfiguration({
   if (remoteObjects && configuration.objectStorage) {
     prompt?.say("Checking the S3 bucket and testing a temporary object…");
     await bucketPolicy(configuration.objectStorage);
-    await bucketProbe(configuration.objectStorage);
+    await bucketProbe(configuration.objectStorage, { writeOnce: true });
   }
 
   return settings;

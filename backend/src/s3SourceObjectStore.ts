@@ -223,9 +223,10 @@ export async function probeS3SourceStorage(
   {
     createStore = createS3SourceObjectStore,
     readDeadlineMs = PROBE_READ_DEADLINE_MS,
-  }: { createStore?: typeof createS3SourceObjectStore; readDeadlineMs?: number } = {},
+    writeOnce = false,
+  }: { createStore?: typeof createS3SourceObjectStore; readDeadlineMs?: number; writeOnce?: boolean } = {},
 ): Promise<void> {
-  const store = createStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000 });
+  const store = createStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000, writeOnce });
   const key = `${configuration.prefix}.setup-probe/${crypto.randomUUID()}.txt`;
   const body = `document-extraction storage check ${new Date().toISOString()}`;
 
@@ -255,6 +256,19 @@ export async function probeS3SourceStorage(
   }
 
   try {
+    if (writeOnce) {
+      await run("write", "verify that the bucket rejects duplicate writes", async () => {
+        try {
+          await store.put({ key, file: new Blob(["replacement"], { type: "text/plain" }), mimeType: "text/plain" });
+        } catch (error) {
+          if (error instanceof SourceObjectExistsError) return;
+          throw error;
+        }
+
+        throw new SourceStorageProbeError("write", "the S3 bucket accepted an overwrite despite the conditional PUT");
+      });
+    }
+
     const object = await run("read", "read the test object back", () => store.open(key));
 
     const text = await run("read", "read the test object back", () =>
