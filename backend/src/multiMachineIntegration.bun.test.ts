@@ -613,6 +613,60 @@ integration("deletion rechecks a processing lease renewed before the deletion in
   }
 });
 
+integration("sequential claim release and renewal take the processing row before the slot", async () => {
+  const f = await fixture({ sequential: true });
+  const machine = crypto.randomUUID();
+  const reader = await f.pg.pool.connect();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: "releasing", templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    const leases = createPostgresProcessingLeases(f.db, machine, 10_000);
+    const [claimed] = await leases.claim("job", 1);
+
+    if (!claimed) throw new Error("Could not claim the sequential job");
+    const { rows: [connection] } = await reader.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+    if (!connection) throw new Error("Missing renewal connection");
+    const concurrent = createPostgresProcessingLeases(postgresDatabase(reader), machine, 10_000);
+    let renewed: ReturnType<typeof concurrent.renew> | undefined;
+
+    await reader.query("BEGIN");
+    await f.db.transaction(async (tx) => {
+      await tx.get("SELECT 1 FROM jobs WHERE id = $1 FOR NO KEY UPDATE", claimed.job_id);
+      renewed = concurrent.renew([claimed.claim_token]).finally(async () => { await reader.query("ROLLBACK"); });
+      void renewed.catch(() => {});
+      await until(() => tx.get("SELECT 1 WHERE cardinality(pg_blocking_pids($1)) > 0", connection.pid), "renewal to wait on the job");
+      await leases.release(claimed);
+    });
+    expect((await renewed)?.has(claimed.claim_token)).toBe(false);
+    expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
+
+    const [next] = await leases.claim("job", 1);
+
+    if (!next) throw new Error("Could not reclaim the sequential job");
+    await f.db.run(`
+      CREATE SEQUENCE release_attempt;
+      CREATE FUNCTION fail_first_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('release_attempt') = 1 THEN RAISE serialization_failure; END IF;
+        RETURN OLD;
+      END $$;
+      CREATE TRIGGER fail_first_release BEFORE DELETE ON workspace_processing_slots
+        FOR EACH ROW EXECUTE FUNCTION fail_first_release();
+    `);
+    await leases.release(next);
+    expect(await f.job(next.job_id)).toMatchObject({ claim_token: null, status: "queued" });
+    expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
+  } finally {
+    reader.release();
+    await f.close();
+  }
+});
+
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();

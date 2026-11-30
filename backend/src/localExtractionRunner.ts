@@ -22,7 +22,9 @@ export function createLocalExtractionRunner({
 
   type Claim = Awaited<ReturnType<typeof leases.claim>>[number];
 
-  const active = new Map<string, { job: Claim; controller: AbortController; running: boolean }>();
+  type ActiveClaim = { job: Claim; controller: AbortController; running: boolean; release?: Promise<void> };
+
+  const active = new Map<string, ActiveClaim>();
   let claiming: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
@@ -31,6 +33,15 @@ export function createLocalExtractionRunner({
   let filledCapacity = false;
   let revision = 0;
   let first: "job" | "packet" = "job";
+
+  function release(entry: ActiveClaim) {
+    const token = entry.job.claim_token;
+
+    if (active.get(token) !== entry) return entry.release;
+    entry.release ??= leases.release(entry.job).finally(() => { active.delete(token); });
+
+    return entry.release;
+  }
 
   const claim = async () => {
     const snapshot = queue.snapshot();
@@ -61,20 +72,12 @@ export function createLocalExtractionRunner({
     hasWork = jobs.length > 0 || revision !== started;
 
     await Promise.all(jobs.map(async (job) => {
-      if (!accepting) {
-        await leases.release(job);
-
-        return;
-      }
-
       if (active.has(job.claim_token)) return;
-      active.set(job.claim_token, { job, controller: new AbortController(), running: false });
+      const entry = { job, controller: new AbortController(), running: false };
+      active.set(job.claim_token, entry);
+      const discard = async () => { await release(entry); };
 
-      const discard = async () => {
-        if (active.delete(job.claim_token)) await leases.release(job);
-      };
-
-      if (await queue.schedule(job, discard) !== "accepted") await discard();
+      if (!accepting || await queue.schedule(job, discard) !== "accepted") await discard();
     }));
   };
 
@@ -94,10 +97,9 @@ export function createLocalExtractionRunner({
 
   const unsubscribe = queue.subscribe(async (job, capacity) => {
     if (!job.claim_token) throw new Error("Extraction requires a processing lease");
-    const claimed = { ...job, claim_token: job.claim_token };
-    const entry = active.get(claimed.claim_token);
+    const entry = active.get(job.claim_token);
 
-    if (!entry) return;
+    if (!entry || entry.release) return;
     const { controller } = entry;
     entry.running = true;
 
@@ -111,8 +113,7 @@ export function createLocalExtractionRunner({
 
       if (error.code === "unexpected" && !controller.signal.aborted) throw error.cause;
     } finally {
-      active.delete(claimed.claim_token);
-      await leases.release(claimed);
+      await release(entry);
     }
   });
 
@@ -120,7 +121,12 @@ export function createLocalExtractionRunner({
 
   function renewActiveClaims() {
     if (renewing || !active.size) return;
-    const tokens = [...active.keys()];
+    const tokens: string[] = [];
+
+    for (const [token, entry] of active) if (!entry.release) tokens.push(token);
+
+    if (!tokens.length) return;
+
     renewing = leases.renew(tokens).then((renewed) => {
       for (const token of tokens) {
         if (!renewed.has(token)) active.get(token)?.controller.abort(new Error("Processing lease expired or was transferred"));
@@ -137,17 +143,16 @@ export function createLocalExtractionRunner({
     wake,
     renewActiveClaims,
     async abort({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) {
-      const releases: Promise<void>[] = [];
+      const releases: Array<Promise<void> | undefined> = [];
 
-      for (const [token, { job, controller, running }] of active) {
+      for (const entry of active.values()) {
+        const { job, controller, running } = entry;
+
         if (job.workspace_id !== workspaceId || (documentId && documentId !== job.job_id)) continue;
         controller.abort();
 
         // Running work releases its lease when it stops. Work still in the queue can release now.
-        if (!running) {
-          active.delete(token);
-          releases.push(leases.release(job));
-        }
+        if (!running) releases.push(release(entry));
       }
 
       await Promise.all(releases);
@@ -163,14 +168,13 @@ export function createLocalExtractionRunner({
       const interrupted = [...active.values()];
 
       for (const { controller } of interrupted) controller.abort(new Error("Machine is leaving the installation"));
-      await Promise.all(interrupted.map(({ job }) => leases.release(job)));
+      await Promise.all(interrupted.map(release));
     },
     async close() {
       clearInterval(renewal);
       await renewing;
       unsubscribe();
-      await Promise.all(Array.from(active.values(), ({ job }) => leases.release(job)));
-      active.clear();
+      await Promise.all(Array.from(active.values(), release));
     },
   };
 }

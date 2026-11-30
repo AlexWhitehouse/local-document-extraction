@@ -7,6 +7,10 @@ type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease;
 
 const leaseTables = ["document_packets", "jobs"] as const;
 
+function releaseCanRetry(error: unknown): error is Error & { code: "40P01" | "40001" } {
+  return error instanceof Error && "code" in error && (error.code === "40P01" || error.code === "40001");
+}
+
 const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
 
 const sequentialSlotAvailable = `NOT EXISTS (SELECT 1 FROM workspace_processing_slots s
@@ -111,52 +115,74 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
 
         const workspaceIds = workspaces.map(({ id }) => id);
 
-        // Move the sequential slot first. A claimant replacing an expired slot must
-        // not race with its previous owner's renewal of a separate job row.
-        const slots = await tx.all<ProcessingLease>(
-          `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-           WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
-             AND workspace_id = ANY($4::text[])
-             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
-           RETURNING claim_token`,
-          machineId, leaseMs, tokens, workspaceIds,
-        );
-
-        const serial = slots.map(({ claim_token }) => claim_token);
-        const renewed: string[] = [];
+        // Claim, renewal, and release all take the processing row before its slot.
+        const locked: string[] = [];
 
         for (const table of leaseTables) {
           const rows = await tx.all<ProcessingLease>(
-            `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-             WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
-             AND j.workspace_id = ANY($5::text[])
-             AND NOT deletion_requested
-             AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
-             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
-               AND (claim_token = ANY($4::uuid[]) OR NOT EXISTS (
-                 SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
-               ))
-             RETURNING claim_token`,
-            machineId, leaseMs, tokens, serial, workspaceIds,
+            `SELECT claim_token FROM ${table} WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[])
+              AND workspace_id = ANY($3::text[]) AND NOT deletion_requested
+              ORDER BY workspace_id, id FOR NO KEY UPDATE`,
+            machineId, tokens, workspaceIds,
           );
 
-          for (const row of rows) renewed.push(row.claim_token);
+          for (const { claim_token } of rows) locked.push(claim_token);
         }
 
-        return new Set(renewed);
+        if (!locked.length) return new Set<string>();
+        await tx.all(
+          `SELECT workspace_id FROM workspace_processing_slots
+           WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[]) ORDER BY workspace_id FOR UPDATE`,
+          machineId, locked,
+        );
+
+        const renewals = leaseTables.map((table) => `renewed_${table} AS (
+          UPDATE ${table} j SET lease_expires_at = deadline.expires FROM deadline
+          WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > deadline.at
+            AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
+            AND (EXISTS (SELECT 1 FROM workspace_processing_slots s
+              WHERE s.workspace_id = j.workspace_id AND s.claim_token = j.claim_token
+                AND s.claimed_by = $1 AND s.lease_expires_at > deadline.at)
+              OR NOT EXISTS (SELECT 1 FROM workspace_model_configuration m
+                WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1))
+          RETURNING claim_token
+        )`).join(", ");
+
+        const renewed = await tx.all<ProcessingLease>(
+          `WITH measured AS MATERIALIZED (SELECT clock_timestamp() AS at WHERE EXISTS (SELECT 1 FROM machines WHERE id = $1)),
+            deadline AS (SELECT at, at + $2 * interval '1 millisecond' AS expires FROM measured),
+            ${renewals}, renewed AS (
+              SELECT claim_token FROM renewed_document_packets UNION ALL SELECT claim_token FROM renewed_jobs
+            ), slots AS (
+              UPDATE workspace_processing_slots s SET lease_expires_at = deadline.expires FROM deadline
+              WHERE s.claimed_by = $1 AND s.lease_expires_at > deadline.at
+                AND s.claim_token IN (SELECT claim_token FROM renewed)
+            )
+            SELECT claim_token FROM renewed`, machineId, leaseMs, locked,
+        );
+
+        return new Set(renewed.map(({ claim_token }) => claim_token));
       });
     },
-    release(job: ClaimedJob) {
+    async release(job: ClaimedJob) {
       const table = job.kind === "packet" ? "document_packets" : "jobs";
 
-      return db.transaction(async (tx) => {
-        await tx.run(
-          `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
-           WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
-          job.workspace_id, job.job_id, job.claim_token,
-        );
-        await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
-      });
+      for (let retries = 0; ; retries += 1) {
+        try {
+          await db.transaction(async (tx) => {
+            await tx.run(
+              `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
+               WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
+              job.workspace_id, job.job_id, job.claim_token,
+            );
+            await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
+          });
+
+          return;
+        } catch (error) {
+          if (retries >= 2 || !releaseCanRetry(error)) throw error;
+        }
+      }
     },
   };
 }
