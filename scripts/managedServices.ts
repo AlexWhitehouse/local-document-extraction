@@ -125,6 +125,7 @@ async function initializePostgres(state: string, binaryDirectory: string) {
 
 export async function initializeManagedPostgresCluster(data: string, binaryDirectory: string, checksums?: boolean) {
   const user = postgresAdminUser();
+
   const result = spawnSync(join(binaryDirectory, "initdb"), [
     "-D", data, "--username", user, "--encoding=UTF8", "--locale=C",
     "--auth-local=peer", "--auth-host=trust",

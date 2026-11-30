@@ -113,6 +113,7 @@ The installer prints the full launcher path. At the default location, start the 
 | `mail` | Read captured verification, reset and invitation links from the installation's PostgreSQL database when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
 | `config set NAME=value` | Save installation settings in PostgreSQL. Restart each app process to apply them. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
+| `update --finish-postgres-upgrade` | Delete retained PostgreSQL data and binaries after confirmation. |
 | `storage configure` | Change whether the installation keeps new originals. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
 
 To use `document-extraction start` without the full path, add the launcher folder to `PATH`:
@@ -421,7 +422,11 @@ This deletes the installation data on the previous service sets and stops retire
 4. Run `status`.
 5. Open the app and verify operation.
 
-Updates refuse to run while the app is running. They preserve settings and data. Before database migration, they create a backup under `backups/before-*` in the app folder. Before removing the app, copy required backups elsewhere. Old app files alone do not permit a downgrade.
+Updates refuse to run while the app is running. They preserve settings and data. For updates that keep the PostgreSQL major version, the installer backs up state under `backups/before-*` in the app folder before migration. Before removing the app, copy required backups elsewhere. Old app files alone do not permit a downgrade.
+
+When the release pins a newer managed PostgreSQL major, run the update from a terminal on the managed services host. The installer prompts for a passphrase, writes an encrypted export to the state folder, and prints the path. It puts the installation in maintenance, waits for other machines to drain, and uses `pg_upgrade` to copy the database. Allow disk space for the export and both database clusters. The installer records the new application release in PostgreSQL before allowing network connections to the new cluster. Update the other machines to the same release after the services host finishes.
+
+If `pg_upgrade` fails, the previous application release and PostgreSQL cluster are available through `document-extraction start`. You can also restore the encrypted export into fresh installation directories with `install.sh --restore FILE`. After a successful upgrade, verify the app and run `document-extraction update --finish-postgres-upgrade` to delete the previous PostgreSQL cluster and binaries. The command asks for confirmation and keeps the export. For PostgreSQL you manage separately, follow your provider's upgrade procedure. The application requires PostgreSQL 16 or later.
 
 **If an update fails partway**, the launcher writes `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. Correct the problem and rerun the update. Alternatively, restore your encrypted export into fresh installation directories. Do not delete the file to bypass recovery. The database might already be upgraded.
 

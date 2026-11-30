@@ -98,6 +98,8 @@ async function preUpgradeExportPassphrase() {
   const prompt = createSetupTerminal();
 
   try {
+    prompt.say("Choose a passphrase for the encrypted export required before upgrading PostgreSQL.");
+
     return await askArchivePassphrase(prompt, true);
   } finally {
     prompt.close();
@@ -157,7 +159,7 @@ async function copyCluster(inputs: {
     const result = spawnSync(join(newBin, "pg_upgrade"), [
       "--copy", "--old-datadir", oldData, "--new-datadir", newData, "--old-bindir", oldBin, "--new-bindir", newBin,
       "--socketdir", socket, "--username", postgresAdminUser(),
-      "--old-options", "-c ssl=off", "--new-options", "-c ssl=off",
+      "--old-options", "-c listen_addresses='' -c ssl=off", "--new-options", "-c listen_addresses='' -c ssl=off",
     ], { cwd: workspace, env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: "inherit" });
 
     if (result.status !== 0) {
@@ -200,7 +202,7 @@ export async function upgradeManagedPostgres({
   const upgradeMarker = join(installation.root, UPGRADE_INCOMPLETE_FILE);
   let stage: string | undefined;
   let binaryStage: string | undefined;
-  let maintenanceStarted = false;
+  let upgradeRecorded = false;
 
   try {
     await startManagedServices(configuration, paths.binaries);
@@ -221,7 +223,9 @@ export async function upgradeManagedPostgres({
       }
 
       await writePrivateFile(paths.inProgress, `${JSON.stringify({ state, output, previousMajor, id })}\n`);
-      maintenanceStarted = true;
+      upgradeRecorded = true;
+      // The previous release's launcher also checks the general update marker.
+      await writePrivateFile(upgradeMarker, `${JSON.stringify({ release: installation.release, backup: output, state })}\n`);
       console.log("Waiting for machines to drain for the PostgreSQL upgrade.");
       await enterMaintenance(db, id);
 
@@ -247,10 +251,9 @@ export async function upgradeManagedPostgres({
     runApplicationCommand(installation, "backend/src/migrate.ts");
     await endMaintenance(postgresUrl, id);
     await stopManagedServices(state, configuration.managedServices);
-    await writePrivateFile(upgradeMarker, `${JSON.stringify({ release: installation.release, backup: output, state })}\n`);
     await rename(paths.inProgress, paths.retained);
   } catch (error) {
-    if (maintenanceStarted) {
+    if (upgradeRecorded) {
       try {
         await stopManagedServices(state, ["postgres"]);
 
@@ -266,24 +269,30 @@ export async function upgradeManagedPostgres({
 
         await startManagedServices(localOnly, paths.binaries);
         await endMaintenance(postgresUrl, id);
+        await stopManagedServices(state, configuration.managedServices);
         await rm(paths.inProgress, { force: true });
         await rm(upgradeMarker, { force: true });
-        console.error("The previous PostgreSQL cluster, binaries and application release are ready to start.");
       } catch (rollbackError) {
         throw new AggregateError(
-          [error, rollbackError], `PostgreSQL upgrade and rollback failed. Restore the pre-upgrade export at ${output}.`,
-          { cause: error },
+          [error, rollbackError], `PostgreSQL upgrade and rollback failed. Restore the pre-upgrade export at ${output}. ${String(rollbackError)}`,
+          { cause: rollbackError },
         );
       }
+
+      console.error("The previous PostgreSQL cluster, binaries and application release are ready to start.");
     }
 
     throw error;
   } finally {
-    await stopManagedServices(state, configuration.managedServices);
+    await stopManagedServices(state, configuration.managedServices).catch((error) => {
+      console.error("Could not stop managed services after the PostgreSQL upgrade.", error);
+    });
 
-    if (stage) await rm(stage, { recursive: true, force: true });
-
-    if (binaryStage) await rm(binaryStage, { recursive: true, force: true });
+    for (const directory of [stage, binaryStage]) {
+      if (directory) await rm(directory, { recursive: true, force: true }).catch((error) => {
+        console.error(`Could not remove the PostgreSQL upgrade staging directory ${directory}.`, error);
+      });
+    }
   }
 
   console.log(`Previous PostgreSQL cluster retained at ${paths.oldData}. Run document-extraction update --finish-postgres-upgrade to delete it.`);
