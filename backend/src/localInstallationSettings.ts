@@ -1,7 +1,8 @@
+import { postgresEventPublisher } from "./installationEvents";
 import type { Pool } from "pg";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
-import { createApplicationPostgresPool, transaction, type PostgresMigration } from "./postgresConnection";
+import { createApplicationPostgresPool, postgresDatabase, transaction, type PostgresMigration } from "./postgresConnection";
 
 const names = new Set([
   "AUTH_EMAIL_PASSWORD_ENABLED",
@@ -124,6 +125,7 @@ export async function setInstallationSettings(assignments: readonly string[], ma
       const settings = { ...await readSettings(client, true), ...changes };
       readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, settings) });
       await client.query("UPDATE installation_settings SET settings = $1 WHERE id = 1", [JSON.stringify(settings)]);
+      await postgresEventPublisher(postgresDatabase(client))({ kind: "settings", installationId: "1" });
     });
   } finally {
     await database.end();

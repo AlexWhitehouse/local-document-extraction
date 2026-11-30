@@ -198,8 +198,8 @@ export async function readPostgresApplicationConnectionLimit(ownerUrl: URL, mach
     `);
 
     const usable = result.rows[0]?.usable ?? 0;
-    // Leave slots for maintenance, migrations and a live-update listener per machine.
-    const available = usable - Math.max(4, Math.ceil(usable * 0.1));
+    // Keep the dedicated LISTEN session outside the request and maintenance pools.
+    const available = usable - 1 - Math.max(4, Math.ceil(usable * 0.1));
 
     if (available < 1) throw new Error("PostgreSQL has no connection capacity for the application pool.");
 
@@ -215,6 +215,49 @@ export function createApplicationPostgresPool(ownerUrl: URL, installationSecret:
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
   return createPostgresPool(url, { max });
+}
+
+/** Owns a dedicated restricted session for asynchronous notifications. */
+export async function openPostgresListener(
+  ownerUrl: URL, secret: string, machineId: string, channels: readonly string[],
+  onNotification: (channel: string, payload: string) => void,
+) {
+  const url = scopedConnection(ownerUrl, secret);
+  url.searchParams.set("application_name", `de-events:${machineId}`);
+  const pool = createPostgresPool(url, { max: 1 });
+  const { promise: disconnected, resolve: lost } = Promise.withResolvers<void>();
+  let closing: Promise<void> | undefined;
+
+  try {
+    const client = await pool.connect();
+    client.on("error", () => lost());
+    client.on("end", lost);
+    client.on("notification", ({ channel, payload }) => {
+      if (payload !== undefined) onNotification(channel, payload);
+    });
+
+    const close = () => {
+      closing ??= (async () => {
+        lost();
+        client.release(true);
+        await pool.end();
+      })();
+
+      return closing;
+    };
+
+    try {
+      await client.query(`BEGIN; ${channels.map((channel) => `LISTEN ${escapeIdentifier(channel)}`).join("; ")}; COMMIT`);
+    } catch (error) {
+      await close();
+      throw error;
+    }
+
+    return { disconnected, close };
+  } catch (error) {
+    if (!pool.ended) await pool.end();
+    throw error;
+  }
 }
 
 export async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
