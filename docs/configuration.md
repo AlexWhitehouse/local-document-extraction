@@ -9,7 +9,7 @@ The default settings provide a private app on your machine, with email and passw
 
 ## How settings work
 
-The app loads both machine configuration and installation settings at startup. **Restart each app process after changing settings.**
+The app loads machine configuration and installation settings at startup. Changes to `FAILED_SOURCE_RETENTION_MS` take effect on running machines. **Restart each app process after changing other settings.**
 
 | Setup | Settings file |
 | --- | --- |

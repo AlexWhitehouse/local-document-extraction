@@ -16,6 +16,7 @@ export function useWorkspaceLiveUpdates({
   onWorkspaceCapacityRefresh,
   onWorkspaceAccessRevalidation,
   onModelConfigurationInvalidation,
+  onEvaluationLibraryRevalidation,
   onEvaluationDocumentChanged,
 }) {
   const normalizedWorkspaceId = String(workspaceId || "").trim();
@@ -40,6 +41,7 @@ export function useWorkspaceLiveUpdates({
       onWorkspaceCapacityRefresh,
       onWorkspaceAccessRevalidation,
       onModelConfigurationInvalidation,
+      onEvaluationLibraryRevalidation,
       onEvaluationDocumentChanged,
     };
   }, [
@@ -47,6 +49,7 @@ export function useWorkspaceLiveUpdates({
     onWorkspaceCapacityRefresh,
     onWorkspaceAccessRevalidation,
     onModelConfigurationInvalidation,
+    onEvaluationLibraryRevalidation,
     onEvaluationDocumentChanged,
   ]);
 
@@ -163,6 +166,8 @@ export function useWorkspaceLiveUpdates({
       }
 
       if (lifetime.accessRevalidationPending) return;
+
+      if (revalidateWorkspace) callbacks.current.onEvaluationLibraryRevalidation?.();
 
       if (revalidateWorkspace || invalidationReasons.some((reason) => reason !== "model_configuration_changed")) {
         scheduleCapacityRefresh();

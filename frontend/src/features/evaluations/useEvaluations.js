@@ -949,6 +949,9 @@ export function useEvaluations({
       }));
     },
     entryDeleted,
+    revalidateLibrary() {
+      setState((previous) => ({ ...previous, libraryVersion: previous.libraryVersion + 1 }));
+    },
     // Live library changes are only a freshness hint; a working copy is never replaced automatically.
     documentChanged(event) {
       if (!event?.document_id) return;
