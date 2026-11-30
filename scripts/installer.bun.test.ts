@@ -850,10 +850,9 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
 
       passed(scheduled);
       expect(scheduled.output).not.toContain(passphrase);
-      const scheduleDatabase = installerPool(original);
+      const { db, close } = createPostgresMaintenanceDatabase(new URL(parseConfigurationValues(original).DOCUMENT_EXTRACTION_POSTGRES_URL!));
 
       try {
-        const db = postgresDatabase(scheduleDatabase);
         const schedule = await db.get<{ encrypted_passphrase: string }>("SELECT encrypted_passphrase FROM installation_export_schedule");
 
         if (!schedule) throw new Error("The launcher did not save the schedule.");
@@ -895,7 +894,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
         scheduledArchive = join(automaticFolder, saved[0]!);
         expect((await stat(scheduledArchive)).mode & 0o777).toBe(0o600);
       } finally {
-        await scheduleDatabase.end();
+        await close();
       }
     } finally {
       passed(await command([launcher, "stop"]));

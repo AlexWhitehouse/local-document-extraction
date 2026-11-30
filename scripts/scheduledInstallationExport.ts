@@ -122,7 +122,10 @@ export async function saveExportSchedule(
     let bucket: string | null = null;
 
     if ("folder" in target) {
-      if (current?.local_folder === target.folder) id = current.destination_id;
+      if (current?.local_folder === target.folder && await exportFolderAvailable(target.folder, current.destination_id)) {
+        id = current.destination_id;
+      }
+
       await probeFolder(target.folder, id);
     } else {
       if (current?.encrypted_bucket) {
@@ -313,6 +316,9 @@ export async function runScheduledExport(
         await pruneArchives(archives, prefix, name, schedule.retain, signal);
       } catch (error) {
         if (signal.aborted) return;
+
+        if (folder && !saved && !await exportFolderAvailable(folder, id)) return;
+
         failed = true;
         console.warn(saved ? "Scheduled export retention failed." : "Scheduled installation export failed.", error);
       }
