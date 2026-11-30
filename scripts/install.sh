@@ -26,6 +26,8 @@ Usage: bash install.sh [options]
   --install-dir DIR      Application releases and launcher
   --config-dir DIR       Persistent config.env directory
   --state-dir DIR        Persistent databases, files, mail and secrets
+  --join CODE            Join a running installation using a one-time code
+  --join-file PATH       Join using a passphrase-encrypted bundle
   --no-start             Verify startup, then leave the application stopped
   --non-interactive      Skip first-install questions (also automatic without a terminal)
   --interactive          Require a terminal for first-install questions
@@ -44,6 +46,8 @@ no_start=false
 setup_mode=auto
 service_assets=
 release_url=
+join_code=
+join_file=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
@@ -51,10 +55,12 @@ while [ "$#" -gt 0 ]; do
     --non-interactive|--interactive)
       [ "$setup_mode" = auto ] || [ "$setup_mode" = "${1#--}" ] || fail 'Choose --interactive or --non-interactive'
       setup_mode=${1#--}; shift ;;
-    --repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
+    --join|--join-file|--repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
       case "$2" in -*) fail "Missing value for $1" ;; esac
       case "$1" in
+        --join) join_code=$2 ;;
+        --join-file) join_file=$2 ;;
         --repo) repo=$2 ;; --version) version=$2 ;; --ref) ref=$2 ;;
         --archive) archive=$2 ;; --sha256) expected=$2 ;;
         --install-dir) install_dir=$2 ;; --config-dir) config_dir=$2 ;; --state-dir) state_dir=$2 ;;
@@ -75,6 +81,11 @@ done
 [[ "$version" =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Invalid release tag'
 [ -z "$ref" ] || [[ "$ref" =~ ^[a-fA-F0-9]{40}$ ]] || fail '--ref must be a full Git commit SHA'
 [ -z "$archive" ] || [ -z "$ref" ] || fail 'Choose --archive or --ref'
+[ -z "$join_code" ] || [ -z "$join_file" ] || fail 'Choose --join or --join-file'
+case "$join_file" in
+  ""|/*) ;;
+  *) join_file="$PWD/$join_file" ;;
+esac
 if [ -n "$archive$ref" ]; then
   [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || fail 'Local/source archives require --sha256 with 64 hexadecimal characters'
 fi
@@ -154,7 +165,7 @@ install_application() {
     --source "$work/source" --bun "$work/bun" --repo "$repo" --version "${ref:-$version}" \
     --sha256 "$expected" --install-dir "$install_dir" --config-dir "$config_dir" \
     --state-dir "$state_dir" --no-start "$no_start" --setup-mode "$setup_mode" \
-    --service-assets "$service_assets" --release-url "$release_url"
+    --service-assets "$service_assets" --release-url "$release_url" --join "$join_code" --join-file "$join_file"
 }
 # A curl | bash install uses stdin for the script. Reconnect to the terminal
 # for setup questions, while preserving unattended and --non-interactive use.

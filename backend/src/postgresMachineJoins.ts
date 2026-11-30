@@ -7,7 +7,7 @@ function hash(secret: string) {
   return createHash("sha256").update(secret).digest("hex");
 }
 
-export function recordInstallationSecurityEvent(
+function recordInstallationSecurityEvent(
   db: PostgresDatabase, event: string, machineId: string, joinId: string | null, at = new Date(),
 ) {
   return db.run(
@@ -62,8 +62,8 @@ export function machineJoinAdmitted(db: PostgresDatabase, id: string) {
 }
 
 export function activeMachinePeers(db: PostgresDatabase) {
-  return db.all<{ id: string; peer: string }>(`
-    SELECT id, host(peer) AS peer FROM machine_joins
+  return db.all<{ id: string; peer: string; admitted: boolean }>(`
+    SELECT id, host(peer) AS peer, admitted_at IS NOT NULL AS admitted FROM machine_joins
     WHERE peer IS NOT NULL AND revoked_at IS NULL
       AND (registered_at IS NOT NULL OR expires_at > clock_timestamp())
     ORDER BY id

@@ -1,3 +1,7 @@
+import { addressWithPort, localMachineAddress, missingMachineAddresses, waitForMachineAddresses } from "../backend/src/machineAddresses";
+import { renewServiceCertificates, serviceCertificateFiles, serviceCertificateWarnings } from "../backend/src/managedServiceCertificates";
+import { reconcileManagedPostgresAccess, replaceManagedPostgresHba } from "../backend/src/managedPostgresAccess";
+import { reloadManagedPostgres } from "../backend/src/localManagedServiceResources";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
@@ -9,7 +13,7 @@ import { readLocalConfiguration, type LocalConfiguration, type ManagedService } 
 import { assertRegularStateFile, ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { managedServicePidFile, readManagedServiceProcess } from "../backend/src/localManagedServiceResources";
 import { managedServiceProcess, managedServiceStartTime, preparePostgresLocks, stopManagedServices } from "./managedServiceProcesses";
-import { checkPostgres, provisionManagedPostgres } from "../backend/src/postgresConnection";
+import { checkPostgres, createPostgresMaintenanceDatabase, postgresRoundTrip, provisionManagedPostgres } from "../backend/src/postgresConnection";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { checkS3Bucket, checkS3BucketPolicy, ensureS3Bucket } from "../backend/src/s3Client";
 
@@ -229,6 +233,11 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     await ensurePrivateStateDirectory(join(state, "services"));
   }
 
+  const networkAddress = configuration.machineAddress;
+  const bindAddress = networkAddress ? await localMachineAddress(networkAddress) : undefined;
+
+  if (networkAddress && !bindAddress) throw new Error("The machine-to-machine address is unavailable.");
+
   if (managedServices.includes("postgres") && url) {
     const expected = postgresUrl(state, url.username, database);
     const user = decodeURIComponent(url.username);
@@ -250,8 +259,14 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     if (!managedServiceProcess(state, "postgres")) {
       await preparePostgresLocks(state, join(socketDirectory(state), `.s.PGSQL.${postgresPort}.lock`));
 
+      const tls = serviceCertificateFiles(state, "postgres");
+
+      if (bindAddress) await replaceManagedPostgresHba(state, []);
+
       const { child } = await launch(launches, "postgres", join(binaries, "postgres"), [
-        "-c", "listen_addresses=", "-k", socketDirectory(state), "-D", join(directory, "data"),
+        "-c", `listen_addresses=${bindAddress ?? ""}`,
+        ...(bindAddress ? ["-c", "ssl=on", "-c", `ssl_cert_file=${tls.certificate}`, "-c", `ssl_key_file=${tls.key}`] : []),
+        "-k", socketDirectory(state), "-D", join(directory, "data"),
       ], log, { environment: { PATH: process.env.PATH, HOME: process.env.HOME } });
 
       await waitForService(() => provisionManagedPostgres(managedPostgresSession(adminUrl), url), log, () => childRunning(child));
@@ -260,13 +275,25 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     }
 
     await checkPostgres(managedPostgresSession(url));
+
+    if (bindAddress) {
+      const connection = createPostgresMaintenanceDatabase(managedPostgresSession(url));
+
+      try {
+        await reconcileManagedPostgresAccess(connection.db, state, () => reloadManagedPostgres(state));
+      } finally {
+        await connection.close();
+      }
+    }
   }
 
   if (managedServices.includes("objects") && objectStorage) {
     const endpoint = new URL(objectStorage.endpoint ?? "http://unconfigured");
 
-    if (endpoint.protocol !== "http:" || endpoint.hostname !== "127.0.0.1" || !endpoint.port || !objectStorage.forcePathStyle)
-      throw new Error("Managed RustFS requires an HTTP endpoint on 127.0.0.1 with a port and path-style addressing.");
+    const expected = new URL(bindAddress ? `https://${addressWithPort(networkAddress ?? bindAddress, endpoint.port || 443)}` : "http://127.0.0.1");
+
+    if (endpoint.protocol !== expected.protocol || endpoint.hostname !== expected.hostname || !endpoint.port || !objectStorage.forcePathStyle)
+      throw new Error("Managed RustFS requires its configured local endpoint, a port and path-style addressing.");
 
     const directory = join(state, "services/objects");
     const data = join(directory, "data");
@@ -280,20 +307,26 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
       if (readManagedServiceProcess(state, "objects")) await rm(pidFile, { force: true });
       const binary = join(binaryDirectory, "objects/rustfs");
 
+      const environment: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        RUSTFS_ACCESS_KEY: objectStorage.accessKeyId,
+        RUSTFS_SECRET_KEY: objectStorage.secretAccessKey,
+        RUSTFS_REGION: objectStorage.region,
+        RUSTFS_CONSOLE_ENABLE: "false",
+      };
+
+      if (bindAddress) {
+        environment.RUSTFS_TLS_PATH = serviceCertificateFiles(state, "objects").directory;
+        environment.RUSTFS_TLS_RELOAD_ENABLE = "true";
+        environment.RUSTFS_TLS_RELOAD_INTERVAL = "5";
+      }
+
       // RustFS splits volume expressions on spaces, including within a single argument.
       const started = await launch(launches, "objects", binary, [
-        "server", "--address", endpoint.host, "--console-address", "127.0.0.1:0", "./data",
-      ], log, {
-        cwd: directory,
-        environment: {
-          PATH: process.env.PATH,
-          HOME: process.env.HOME,
-          RUSTFS_ACCESS_KEY: objectStorage.accessKeyId,
-          RUSTFS_SECRET_KEY: objectStorage.secretAccessKey,
-          RUSTFS_REGION: objectStorage.region,
-          RUSTFS_CONSOLE_ENABLE: "false",
-        },
-      });
+        "server", "--address", bindAddress ? addressWithPort(bindAddress, endpoint.port) : endpoint.host,
+        "--console-address", "127.0.0.1:0", "./data",
+      ], log, { cwd: directory, environment });
 
       const { child } = started;
       const startedAt = child.pid ? managedServiceStartTime(child.pid) : undefined;
@@ -312,6 +345,15 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
   const launches: ServiceLaunch[] = [];
 
   try {
+    const { host, machineAddress, managedServices, metrics, stateDirectory } = configuration;
+    await waitForMachineAddresses([host, ...(machineAddress ? [machineAddress] : []), ...(metrics ? [metrics.host] : [])]);
+
+    if (machineAddress && managedServices.length) {
+      const renewed = await renewServiceCertificates(stateDirectory, managedServices, ["127.0.0.1", host, machineAddress]);
+
+      if (renewed.includes("postgres") && managedServiceProcess(stateDirectory, "postgres")) reloadManagedPostgres(stateDirectory);
+    }
+
     await launchManagedServices(configuration, binaryDirectory, launches);
   } catch (error) {
     const failures: unknown[] = [];
@@ -344,6 +386,23 @@ export async function checkServiceConnections({ managedServices, postgresUrl, ob
   }
 }
 
+async function reportNetworkDiagnostics(configuration: LocalConfiguration, measureLatency = true) {
+  const { host, machineAddress, managedServices, metrics, postgresUrl, stateDirectory } = configuration;
+  const missing = await missingMachineAddresses([host, ...(machineAddress ? [machineAddress] : []), ...(metrics ? [metrics.host] : [])]);
+
+  for (const address of missing) console.warn(`Configured local address is missing: ${address}.`);
+
+  if (machineAddress) {
+    for (const warning of await serviceCertificateWarnings(stateDirectory, managedServices)) console.warn(warning);
+  }
+
+  if (measureLatency && postgresUrl) {
+    const latency = await postgresRoundTrip(postgresUrl);
+
+    if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
+  }
+}
+
 if (import.meta.main) {
   const [command, binaries, assetsDirectory, releaseUrl] = process.argv.slice(2);
 
@@ -363,9 +422,12 @@ if (import.meta.main) {
         await startManagedServices(configuration, binaries);
         break;
       case "doctor":
+        await reportNetworkDiagnostics(configuration);
         await checkServiceConnections(configuration);
         break;
       case "status":
+        await reportNetworkDiagnostics(configuration, false);
+
         for (const service of ["postgres", "objects"] as const) {
           const label = service === "postgres" ? "PostgreSQL" : "RustFS";
           const configured = service === "postgres" ? postgresUrl : objectStorage;

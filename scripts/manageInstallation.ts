@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
-import { constants } from "node:fs";
+import { once } from "node:events";
+import { constants, existsSync } from "node:fs";
+import { servicesCaFile } from "../backend/src/managedServiceCertificates";
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
@@ -182,18 +184,24 @@ export async function runningInstallation(root: string): Promise<Running | null>
   return running;
 }
 
-function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
-  return {
+export function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
+  const environment: NodeJS.ProcessEnv = {
     ...process.env,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
+
+  const ca = servicesCaFile(installation.state);
+
+  if (existsSync(ca)) environment.NODE_EXTRA_CA_CERTS = ca;
+
+  return environment;
 }
 
 export function runApplicationCommand(installation: Installation, script: string, args: string[] = []) {
   const result = spawnSync(
     installation.bun,
-    [`--env-file=${installation.configFile}`, join(installation.release, script), ...args],
+    ["--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script), ...args],
     {
       cwd: installation.release,
       env: applicationEnvironment(installation),
@@ -281,7 +289,7 @@ async function startApplication(installation: Installation): Promise<Running> {
   let child: ReturnType<typeof spawn>;
 
   try {
-    child = spawn(installation.bun, [`--env-file=${installation.configFile}`, server], {
+    child = spawn(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server], {
       cwd: installation.release,
       env: applicationEnvironment(installation),
       detached: true,
@@ -445,8 +453,27 @@ async function manage() {
         await stopInstallation(root, installation.state);
         console.log("Application and managed services stopped.");
         break;
+      case "add-machine":
+        if (args[0] === "--help") {
+          console.log("Usage: document-extraction add-machine [--file PATH]");
+          break;
+        }
+
+        if (args[0] === "--file" && args[1]) args[1] = resolve(args[1]);
+
+        const command = spawn(installation.bun, [
+          "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/addMachine.ts"),
+          root, JSON.stringify(Object.keys(process.env)), ...args,
+        ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+        const [status] = await once(command, "exit");
+
+        if (status !== 0) throw new Error("Could not add a machine.");
+        break;
       case "leave":
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["check-leave", (await runningInstallation(root))?.origin ?? "", ...args]);
         await stopApplication(root, "SIGUSR2");
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["leave"]);
         console.log("Application left the installation.");
         break;
       case "remove-machine":
@@ -488,7 +515,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

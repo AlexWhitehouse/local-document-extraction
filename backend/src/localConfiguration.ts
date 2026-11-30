@@ -4,6 +4,7 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
+import { isMachineAddress } from "./machineAddresses";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
 import { parsePostgresUrl } from "./postgresConnection";
@@ -168,6 +169,17 @@ export function readLocalConfiguration({
     throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
 
+  const machineAddress = text("DOCUMENT_EXTRACTION_MACHINE_ADDRESS");
+
+  if (machineAddress && (!isMachineAddress(machineAddress) || machineAddress === "0.0.0.0" || machineAddress === "::"))
+    throw new Error("DOCUMENT_EXTRACTION_MACHINE_ADDRESS must name a specific interface address.");
+
+  const machineId = text("DOCUMENT_EXTRACTION_MACHINE_ID");
+
+  if (machineId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(machineId))
+    throw new Error("DOCUMENT_EXTRACTION_MACHINE_ID must be a UUID.");
+
+  const joinPort = integer("DOCUMENT_EXTRACTION_JOIN_PORT", 8788, 1, 65535);
   const metricsPort = text("DOCUMENT_EXTRACTION_METRICS_PORT");
 
   const metrics = metricsPort === undefined ? undefined : {
@@ -299,6 +311,9 @@ export function readLocalConfiguration({
   return {
     host,
     port,
+    machineAddress,
+    machineId,
+    joinPort,
     metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),

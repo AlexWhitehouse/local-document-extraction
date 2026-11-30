@@ -12,8 +12,23 @@ type Machine = {
 
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    register(machine: { id: string; address: string; release: string }) {
-      return db.run("INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)", machine.id, machine.address, machine.release);
+    async register(machine: { id: string; address: string; release: string }) {
+      await db.transaction(async (tx) => {
+        const join = await tx.get<{ valid: boolean }>(`
+          SELECT revoked_at IS NULL AND used_at IS NOT NULL AND
+            (registered_at IS NOT NULL OR expires_at > clock_timestamp()) AS valid
+          FROM machine_joins WHERE id = $1 FOR UPDATE
+        `, machine.id);
+
+        if (join && !join.valid) throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
+        await tx.run(`
+          INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)
+          ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
+            started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
+        `, machine.id, machine.address, machine.release);
+
+        if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
+      });
     },
     heartbeat(id: string) {
       return db.transaction(async (tx) => {

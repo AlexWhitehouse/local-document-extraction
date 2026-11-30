@@ -18,6 +18,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { managedServiceProcess } from "./managedServiceProcesses";
 import {
+  applicationEnvironment,
   checkInstallationPrerequisites,
   hasSystemErrorCode,
   privateDirectory,
@@ -74,6 +75,9 @@ async function ensureArchiveSafe(directory: string) {
 async function install() {
   const { values, required } = argumentsMap();
   const source = resolve(required("--source"));
+  const joinCode = values.get("--join");
+  const joinFile = values.get("--join-file");
+  const joining = Boolean(joinCode || joinFile);
 
   const { root, configDirectory, state } = await resolveInstallationDirectories({
     root: required("--install-dir"),
@@ -95,6 +99,8 @@ async function install() {
 
   const existingConfig = await lstat(join(configDirectory, "config.env")).catch(() => null);
 
+  if (joining && existingConfig) throw new Error("Joining requires fresh installation, config and state directories.");
+
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
 
   for (const marker of ["data/better-auth-secret", "secrets/model-gateway.key"]) {
@@ -113,6 +119,9 @@ async function install() {
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
+    if (joining && (await exists(join(root, "installation.json")) || (await exists(state) && (await readdir(state)).length)))
+      throw new Error("Joining requires fresh installation, config and state directories.");
+
     if (await runningInstallation(root) || managedServiceProcess(state, "postgres") || managedServiceProcess(state, "objects"))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
     const packageJson = parseJson(await readFile(join(source, "package.json"), "utf8"));
@@ -180,7 +189,14 @@ async function install() {
       await privateDirectory(configDirectory);
       await privateDirectory(state);
 
-      if (!(await exists(installation.configFile))) {
+      if (joining) {
+        const setup = spawnSync(bun, [
+          "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
+          values.get("--setup-mode") ?? "auto", joinFile ? "file" : "online", joinFile ?? joinCode ?? "",
+        ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+        if (setup.status !== 0) throw new Error("Machine join did not complete.");
+      } else if (!(await exists(installation.configFile))) {
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installSetup.ts"), installation.configFile, state,
           values.get("--setup-mode") ?? "auto",
@@ -200,34 +216,48 @@ async function install() {
         await configuration.close();
       }
 
+      if (!joining) {
+        const sourceSettings = await readFile(installation.configFile, "utf8");
+
+        if (!/^DOCUMENT_EXTRACTION_MACHINE_ID=/m.test(sourceSettings)) {
+          await writePrivateFile(installation.configFile, `${sourceSettings.trimEnd()}
+DOCUMENT_EXTRACTION_MACHINE_ID=${crypto.randomUUID()}
+`);
+        }
+      }
+
       checkInstallationPrerequisites(installation);
-      let releaseUrl = values.get("--release-url");
 
-      if (releaseUrl && installation.version === "latest") {
-        const metadata = parseJson(await Bun.file(join(release, "release.json")).text());
+      if (!joining) {
+        let releaseUrl = values.get("--release-url");
 
-        if (isJsonObject(metadata) && isString(metadata.version) && /^[A-Za-z0-9_.-]+$/.test(metadata.version))
-          releaseUrl = `https://github.com/${installation.repo}/releases/download/${metadata.version}`;
+        if (releaseUrl && installation.version === "latest") {
+          const metadata = parseJson(await Bun.file(join(release, "release.json")).text());
+
+          if (isJsonObject(metadata) && isString(metadata.version) && /^[A-Za-z0-9_.-]+$/.test(metadata.version))
+            releaseUrl = `https://github.com/${installation.repo}/releases/download/${metadata.version}`;
+        }
+
+        runServiceCommand(installation, "install", [
+          values.get("--service-assets") ? resolve(values.get("--service-assets")!) : "",
+          releaseUrl ?? "",
+        ]);
+        let backup: string | undefined;
+
+        if ((await readdir(state)).length) {
+          backup = join(root, "backups", `before-${identity}`);
+          await privateDirectory(dirname(backup));
+          await cp(state, backup, { recursive: true, errorOnExist: true, force: false });
+          await chmod(backup, 0o700);
+          console.log(`Pre-migration backup: ${backup}`);
+        }
+
+        await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
+        migrationStarted = true;
+        runServiceCommand(installation, "start");
+        runApplicationCommand(installation, "backend/src/migrate.ts");
       }
 
-      runServiceCommand(installation, "install", [
-        values.get("--service-assets") ? resolve(values.get("--service-assets")!) : "",
-        releaseUrl ?? "",
-      ]);
-      let backup: string | undefined;
-
-      if ((await readdir(state)).length) {
-        backup = join(root, "backups", `before-${identity}`);
-        await privateDirectory(dirname(backup));
-        await cp(state, backup, { recursive: true, errorOnExist: true, force: false });
-        await chmod(backup, 0o700);
-        console.log(`Pre-migration backup: ${backup}`);
-      }
-
-      await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
-      migrationStarted = true;
-      runServiceCommand(installation, "start");
-      runApplicationCommand(installation, "backend/src/migrate.ts");
       const configurationText = await readFile(installation.configFile, "utf8");
 
       const machineConfiguration = configurationText.split("\n").filter((line) => {
@@ -245,6 +275,8 @@ async function install() {
       await writePrivateFile(join(root, "document-extraction"), launcher, 0o700);
       await rm(upgradeMarker, { force: true });
       complete = true;
+
+      if (joining) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
       console.log(
         `\nInstallation verified${values.get("--no-start") === "true" ? " (stopped)" : `: ${running.origin}`}\nLauncher: ${join(root, "document-extraction")}\nConfig: ${installation.configFile}\nState: ${state}\nFor local account verification: ${shellQuote(join(root, "document-extraction"))} mail\nOptional PATH for this shell: export PATH=${shellQuote(root)}:"$PATH"`,
       );
@@ -254,7 +286,15 @@ async function install() {
         console.error(
           `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
         );
-      } else if (!complete) await rm(release, { recursive: true, force: true });
+      } else if (!complete) {
+        if (joining) {
+          await stopInstallation(root, state).catch(() => undefined);
+          await rm(installation.configFile, { force: true });
+          await rm(join(state, "tls"), { force: true, recursive: true });
+        }
+
+        await rm(release, { recursive: true, force: true });
+      }
     }
   });
 }

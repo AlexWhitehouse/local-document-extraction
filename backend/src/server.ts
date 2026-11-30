@@ -1,3 +1,6 @@
+import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
+import { renewServiceCertificates } from "./managedServiceCertificates";
+import { reloadManagedPostgres } from "./localManagedServiceResources";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -253,7 +256,7 @@ const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRu
 
 const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 
-const machineId = crypto.randomUUID();
+const machineId = configuration.machineId ?? crypto.randomUUID();
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
@@ -539,6 +542,10 @@ const application = createLocalApplication({
   productStoreRegistry: localProductStoreRegistry,
 });
 
+const managedNetworkAddress = configuration.machineAddress;
+
+const managesNetworkPostgres = managedNetworkAddress && configuration.managedServices.includes("postgres");
+
 const scheduledTasks = await startLocalScheduledTasks({
   db: maintenancePostgres.db,
   machineId,
@@ -546,6 +553,24 @@ const scheduledTasks = await startLocalScheduledTasks({
   renewalMs: coordination.renewalMs,
   pollMs: coordination.taskPollMs,
   tasks: [
+    ...(managesNetworkPostgres ? [{
+      name: "managed-postgres-access",
+      intervalMs: 1_000,
+      run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.stateDirectory, () =>
+        reloadManagedPostgres(configuration.stateDirectory),
+      ),
+    }] : []),
+    ...(managedNetworkAddress && configuration.managedServices.length ? [{
+      name: "managed-service-certificates",
+      intervalMs: 24 * 60 * 60_000,
+      run: async () => {
+        const renewed = await renewServiceCertificates(configuration.stateDirectory, configuration.managedServices, [
+          "127.0.0.1", configuration.host, managedNetworkAddress,
+        ]);
+
+        if (renewed.includes("postgres")) reloadManagedPostgres(configuration.stateDirectory);
+      },
+    }] : []),
     { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
     { name: "source-staging", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFiles.sweepStaging },
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
@@ -709,7 +734,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
         await interruptDeparture();
       }
 
-      await machineRegistry.remove(machineId);
+      if (!configuration.machineId || departing) await machineRegistry.remove(machineId);
     } finally {
       await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
     }
