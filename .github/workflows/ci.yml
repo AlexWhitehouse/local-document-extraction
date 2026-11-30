@@ -323,9 +323,15 @@ jobs:
       - run: bun ci
       - name: Build document processor
         run: bun run build:go
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
       - name: Measure backend Bun worker caps
         shell: bash
         run: bun run --cwd backend benchmark:test-parallel | tee backend-test-parallel-${{ matrix.os }}.md
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
       - name: Upload backend worker-cap evidence
         if: always()
@@ -353,8 +359,14 @@ jobs:
       - run: bun ci
       - name: Verify Go formatting
         run: test -z "$(gofmt -l backend-go)"
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
       - name: Go race checks and processing integration
         run: bun run test:go
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
   backend-flake:
     name: Backend randomized repetition lane
@@ -395,8 +407,16 @@ jobs:
       - name: Build document processor
         run: bun run build:go
 
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
+
       - name: Run randomized repeated backend tests
         run: bun run --cwd backend test:bun:flake
+
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
       - name: Upload backend flake evidence
         if: always()
