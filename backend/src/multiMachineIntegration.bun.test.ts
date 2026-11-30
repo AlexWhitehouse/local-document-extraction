@@ -438,6 +438,11 @@ integration("a leased Workspace deletion resumes on a different machine after in
 
   try {
     const a = await f.start("a");
+    await f.db.run(
+      `INSERT INTO workspace_processing_slots (workspace_id, claimed_by, claim_token, lease_expires_at)
+       VALUES ($1, $2, gen_random_uuid(), clock_timestamp() - interval '1 second')`,
+      workspace, a.id,
+    );
     await lock.query("BEGIN; LOCK TABLE product_analytics IN SHARE MODE");
 
     const requested = await fetch(a.url + `/v1/workspaces/${workspace}`, {
@@ -457,6 +462,7 @@ integration("a leased Workspace deletion resumes on a different machine after in
     await lock.query("COMMIT");
     await until(async () => !await intent(), "Workspace erasure completion");
     expect(await f.db.get("SELECT 1 FROM workspace_model_configuration WHERE workspace_id = $1", workspace)).toBeNull();
+    expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
   } finally {
     await lock.query("ROLLBACK");
     lock.release();
