@@ -36,8 +36,8 @@ function trustBundle({ phase, old_ca, new_ca }: Rotation) {
 
 async function withStableRotation<T>(db: PostgresDatabase, work: (tx: PostgresDatabase, rotation: Rotation | null) => Promise<T>) {
   return db.transaction(async (tx) => {
-    // Synchronize even when no rotation row exists yet.
-    await tx.run("LOCK TABLE service_ca_rotation IN SHARE MODE");
+    // Synchronize trust-file I/O even when no rotation row exists yet.
+    await tx.run("SET LOCAL idle_in_transaction_session_timeout = '30s'; LOCK TABLE service_ca_rotation IN SHARE MODE");
 
     return work(tx, await readRotation(tx));
   });

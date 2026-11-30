@@ -62,8 +62,8 @@ export function createLocalWorkspaceDeletion({
   async function eraseDurableSources(database: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
     const scoped = database.forWorkspace(workspaceId);
 
-    const withLease = <T>(work: (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => Promise<T>) =>
-      scoped.transaction(async (tx) => work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease)));
+    const withLease = <T>(work: (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => Promise<T>, options?: { erasesSources: boolean }) =>
+      scoped.transaction(async (tx) => work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease, options)));
 
     const setPhase = (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => db.run(
       "UPDATE workspace_deletion_intents SET cleanup_phase = $2 WHERE workspace_id = $1", workspaceId, phase,
@@ -89,7 +89,7 @@ export function createLocalWorkspaceDeletion({
     if (phase === "working_objects") {
       // Listing may take time. Fence each idempotent delete, then persist the
       // completed phase so a successor can go straight to the database batches.
-      await sourceFileStore.eraseWorkspace(workspaceId, (erase) => withLease(() => erase()));
+      await sourceFileStore.eraseWorkspace(workspaceId, (erase) => withLease(() => erase(), { erasesSources: true }));
       await withLease(async (db) => { await setPhase(db, "database"); });
     }
 

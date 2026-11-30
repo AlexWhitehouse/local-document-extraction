@@ -1339,6 +1339,7 @@ integration("Document deletion waits for a live lease and resumes after the hold
     ), "B's DELETE to wait on A's PostgreSQL row lock");
     const response = await deleting;
     expect(response.status).toBe(202);
+    expect(await f.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", renewal.pid)).toBeNull();
     expect((await fetch(b.url + `/v1/jobs/${id}`, { headers: f.api })).status).toBe(404);
     expect(await f.job(id)).toMatchObject({ claimed_by: a.id, status: "processing" });
     expect(await f.db.get("SELECT claimed_by FROM document_deletion_jobs WHERE id = $1", id)).toEqual({ claimed_by: null });
@@ -1347,6 +1348,40 @@ integration("Document deletion waits for a live lease and resumes after the hold
     held.resolve("deleted");
     expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
     expect(await f.commits()).toEqual([]);
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await f.close();
+  }
+}, 25_000);
+
+integration("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
+  const f = await fixture();
+  const lock = await f.pg.pool.connect();
+
+  try {
+    const machine = await f.start("a");
+    const id = await f.submit(machine.url);
+    const gateway = await f.waitForCall(0);
+    gateway.resolve("processed");
+    await f.completed(id);
+    await lock.query("BEGIN");
+    await lock.query("SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE", [id]);
+
+    const remove = () => fetch(machine.url + `/v1/jobs/${id}`, {
+      method: "DELETE", headers: f.api, signal: AbortSignal.timeout(6_500),
+    });
+
+    const busy = await remove();
+
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("retry-after")).toBe("1");
+    expect(await busy.json()).toMatchObject({ error: { code: "workspace_product_store_busy" } });
+    expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
+
+    await lock.query("COMMIT");
+    expect((await remove()).status).toBe(200);
+    expect(await f.job(id)).toBeNull();
   } finally {
     await lock.query("ROLLBACK");
     lock.release();
