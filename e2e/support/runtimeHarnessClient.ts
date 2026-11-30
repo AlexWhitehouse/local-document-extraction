@@ -32,22 +32,20 @@ export async function startRuntimeHarness({
   const rootDirectory = resolve(process.cwd());
 
   const environment = {
-    ...process.env,
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    BACKEND_TEST_SERVICES_CONFIG_FILE: process.env.BACKEND_TEST_SERVICES_CONFIG_FILE,
+    DOCUMENT_EXTRACTION_STATE_DIR: process.env.DOCUMENT_EXTRACTION_STATE_DIR,
     AUTH_REQUIRE_EMAIL_VERIFICATION: String(requireEmailVerification),
     AUTH_SIGNUP_ENABLED: String(signupEnabled),
+    SOURCE_ORIGINAL_RETENTION_ENABLED: String(keepOriginals === true),
+    MCP_ENABLED: String(Boolean(mcp)),
+    MCP_SENSITIVE_ACTIONS_ENABLED: String(mcp?.sensitiveActions === true),
     [runtimeHarnessProtocol.parentPidVariable]: String(process.pid),
   };
 
-  if (keepOriginals) Object.assign(environment, { SOURCE_ORIGINAL_RETENTION_ENABLED: "true" });
-
-  if (mcp) {
-    Object.assign(environment, {
-      MCP_ENABLED: "true",
-      MCP_SENSITIVE_ACTIONS_ENABLED: String(mcp.sensitiveActions === true),
-    });
-  }
-
-  const child = spawn(process.env.E2E_BUN_EXECUTABLE || "bun", ["e2e/support/runtimeHarness.ts"], {
+  const child = spawn(process.env.E2E_BUN_EXECUTABLE || "bun", ["--no-env-file", "e2e/support/runtimeHarness.ts"], {
     cwd: rootDirectory,
     env: environment,
     stdio: ["pipe", "pipe", "pipe"],

@@ -7,9 +7,12 @@ export function testServiceConfigurationFile() {
   return process.env.BACKEND_TEST_SERVICES_CONFIG_FILE ?? developmentServicePaths().configFile;
 }
 
+export function readTestServiceConfiguration() {
+  return readLocalConfiguration({ environment: parseEnv(readFileSync(testServiceConfigurationFile(), "utf8")) });
+}
+
 export function testObjectStorage() {
-  const path = testServiceConfigurationFile();
-  const { objectStorage } = readLocalConfiguration({ environment: parseEnv(readFileSync(path, "utf8")) });
+  const { objectStorage } = readTestServiceConfiguration();
 
   if (!objectStorage) throw new Error("Start RustFS with bun run services before running integration tests.");
 

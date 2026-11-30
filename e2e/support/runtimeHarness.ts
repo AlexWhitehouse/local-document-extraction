@@ -7,9 +7,10 @@ import { join, resolve } from "node:path";
 import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "../../backend/src/testSupport/localRuntimeProcess";
 import { sanitizeConsoleText } from "./browserEvidence";
 import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
-import { readLocalConfiguration } from "../../backend/src/localConfiguration";
 import { migratePostgresInstallation } from "../../backend/src/localPostgresMigrations";
 import { readCapturedPostgresMail } from "../../backend/src/postgresConnection";
+import { createS3SourceObjectStore } from "../../backend/src/s3SourceObjectStore";
+import { readTestServiceConfiguration } from "../../backend/src/testing/installationObjectStorage";
 import { createPostgresSchemaFixture } from "../../backend/src/testing/postgresFixture";
 
 const rootDirectory = resolve(import.meta.dir, "../..");
@@ -26,24 +27,48 @@ try {
     console.log("E2E_CLEANUP state_done");
   });
 
-  const { postgresUrl, auth } = readLocalConfiguration();
+  const { postgresUrl, auth, objectStorage } = readTestServiceConfiguration();
 
-  const runtimeEnvironment = {
-    ...process.env,
-    ...testInstallationSecrets,
-    BETTER_AUTH_SECRET: auth.secret ?? "browser-journey-auth-secret-at-least-32-characters",
+  if (!postgresUrl || !auth.secret || !objectStorage)
+    throw new Error("Start PostgreSQL and RustFS with bun run services before running Playwright.");
+
+  const installationSettings = {
+    AUTH_EMAIL_PASSWORD_ENABLED: "true",
+    AUTH_GOOGLE_ENABLED: "false",
+    AUTH_REQUIRE_EMAIL_VERIFICATION: process.env.AUTH_REQUIRE_EMAIL_VERIFICATION ?? "false",
+    AUTH_SIGNUP_ENABLED: process.env.AUTH_SIGNUP_ENABLED ?? "true",
     DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
-    DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "5000",
-    NODE_ENV: "test",
+    EMAIL_PROVIDER: "local",
+    MCP_ENABLED: process.env.MCP_ENABLED ?? "false",
+    MCP_SENSITIVE_ACTIONS_ENABLED: process.env.MCP_SENSITIVE_ACTIONS_ENABLED ?? "false",
   };
-
-  if (!postgresUrl) throw new Error("Start the development services before running Playwright.");
 
   const postgres = await createPostgresSchemaFixture(postgresUrl);
   cleanup.defer(postgres.close);
-  await migratePostgresInstallation(postgres.url, runtimeEnvironment.BETTER_AUTH_SECRET, runtimeEnvironment);
-  Object.assign(runtimeEnvironment, { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres.url.href });
+  await migratePostgresInstallation(postgres.url, auth.secret, installationSettings);
+
+  const objectPrefix = `e2e-${crypto.randomUUID()}/`;
+  const objectStore = createS3SourceObjectStore({ ...objectStorage, prefix: objectPrefix });
+
+  cleanup.defer(async () => {
+    for await (const { key } of objectStore.list(objectPrefix)) await objectStore.delete(key);
+  });
+
+  const runtimeEnvironment = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    ...testInstallationSecrets,
+    // The PostgreSQL application login is shared across schemas in this database.
+    BETTER_AUTH_SECRET: auth.secret,
+    DOCUMENT_EXTRACTION_POSTGRES_URL: postgres.url.href,
+    DOCUMENT_EXTRACTION_S3_PREFIX: objectPrefix,
+    DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+    DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "5000",
+    SOURCE_ORIGINAL_RETENTION_ENABLED: process.env.SOURCE_ORIGINAL_RETENTION_ENABLED ?? "false",
+    NODE_ENV: "test",
+  };
 
   let requestShutdown!: () => void;
 
