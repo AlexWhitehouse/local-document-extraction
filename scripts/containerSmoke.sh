@@ -43,9 +43,9 @@ for ((attempt=0; attempt<60; attempt++)); do
 done
 curl --fail --silent --show-error --max-time 2 "$ready"
 status=$("$runtime" exec "$name" document-extraction status)
-grep -q "^$name  .* registered " <<<"$status"
+grep -q "^  $name  .* registered " <<<"$status"
 "$runtime" stop --time 160 "$name"
 [[ $("$runtime" inspect --format '{{.State.ExitCode}}' "$name") == 0 ]]
 status=$("$runtime" run --rm "${options[@]}" "$image" status)
-if grep -q "^$name  " <<<"$status"; then exit 1; fi
+if grep -q "^  $name  " <<<"$status"; then exit 1; fi
 printf '%s\n' 'Container readiness, registration, PDFium and graceful shutdown passed.'
