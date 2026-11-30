@@ -100,14 +100,26 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       return db.transaction(async (tx) => {
         await tx.run("SET LOCAL synchronous_commit = off");
 
+        // Revocation deletes this row. Take the same lock used by admission
+        // before inspecting deletion intents or extending any lease.
+        const workspaces = await tx.all<{ id: string }>(
+          `SELECT w.id FROM workspaces w WHERE w.id IN (
+             SELECT workspace_id FROM document_packets WHERE claim_token = ANY($1::uuid[])
+             UNION SELECT workspace_id FROM jobs WHERE claim_token = ANY($1::uuid[])
+           ) ORDER BY w.id FOR KEY SHARE`, tokens,
+        );
+
+        const workspaceIds = workspaces.map(({ id }) => id);
+
         // Move the sequential slot first. A claimant replacing an expired slot must
         // not race with its previous owner's renewal of a separate job row.
         const slots = await tx.all<ProcessingLease>(
           `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
            WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+             AND workspace_id = ANY($4::text[])
              AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
            RETURNING claim_token`,
-          machineId, leaseMs, tokens,
+          machineId, leaseMs, tokens, workspaceIds,
         );
 
         const serial = slots.map(({ claim_token }) => claim_token);
@@ -117,6 +129,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
           const rows = await tx.all<ProcessingLease>(
             `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
              WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+             AND j.workspace_id = ANY($5::text[])
              AND NOT deletion_requested
              AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
              AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
@@ -124,7 +137,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
                  SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
                ))
              RETURNING claim_token`,
-            machineId, leaseMs, tokens, serial,
+            machineId, leaseMs, tokens, serial, workspaceIds,
           );
 
           for (const row of rows) renewed.push(row.claim_token);

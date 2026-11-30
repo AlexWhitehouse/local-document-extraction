@@ -10,6 +10,9 @@ import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
+import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
@@ -564,6 +567,51 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     await f.close();
   }
 }, 25_000);
+
+integration("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
+  const f = await fixture();
+  const machine = crypto.randomUUID();
+  const job = "renewing";
+  const token = crypto.randomUUID();
+  const reader = await f.pg.pool.connect();
+  const observer = await f.pg.pool.connect();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: job, templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    await f.db.run(`UPDATE jobs SET claimed_by = $2, claim_token = $3,
+      lease_expires_at = clock_timestamp() + interval '300 milliseconds' WHERE id = $1`, job, machine, token);
+    const deletion = createPostgresDeletionJobs(postgresDatabase(reader), machine, 10_000);
+    const observations = postgresDatabase(observer);
+    const { rows: [connection] } = await reader.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+    if (!connection) throw new Error("Missing deletion connection");
+    let claim: ReturnType<typeof deletion.claim> | undefined;
+
+    await f.db.transaction(async (tx) => {
+      const leases = createPostgresProcessingLeases(tx, machine, 10_000);
+      expect((await leases.renew([token])).has(token)).toBe(true);
+      await observations.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, '')", workspace);
+      await until(() => observations.get("SELECT 1 FROM jobs WHERE id = $1 AND lease_expires_at <= clock_timestamp()", job), "old lease expiry");
+      let finished = false;
+      await reader.query("BEGIN");
+      claim = deletion.claim("workspace").finally(() => { finished = true; });
+      await until(async () => finished || await observations.get(
+        "SELECT 1 WHERE cardinality(pg_blocking_pids($1)) > 0", connection.pid,
+      ), "deletion to finish or wait for renewal");
+    });
+
+    expect(await claim).toBeNull();
+  } finally {
+    await reader.query("ROLLBACK");
+    reader.release();
+    observer.release();
+    await f.close();
+  }
+});
 
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
