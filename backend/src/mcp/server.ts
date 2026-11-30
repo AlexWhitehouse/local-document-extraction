@@ -11,7 +11,7 @@ import type { McpAuthorization } from "./authorization";
 import type { DelegatedActor } from "./grants";
 import { createMcpMaintenance } from "./maintenance";
 import { createMcpManagement } from "./management";
-import { createMcpOperationStore } from "./operations";
+import { createMcpOperationStore, type McpOperationLeases } from "./operations";
 import type { McpScope } from "./scopes";
 import { registerMcpTool, toolResult, type McpRuntimeServices, type McpToolContext } from "./tools";
 import { registerMcpProductTools } from "./productTools";
@@ -25,15 +25,15 @@ const paging = { cursor: z.string().max(2048).optional(), limit: z.number().int(
 
 const cursorSchema = z.object({ createdAt: z.string(), jobId: z.string() });
 
-export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; staging: SourceStaging; runtime: McpRuntimeServices }) {
+export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; staging: SourceStaging; runtime: McpRuntimeServices; leases: McpOperationLeases }) {
   const { product, authorization, staging } = input;
   const operations = createMcpOperationStore(authorization.database);
   const uploads = createMcpUploadStore(authorization.database, staging);
-  const maintain = createMcpMaintenance(authorization, uploads);
+  const maintain = createMcpMaintenance(authorization, uploads, operations.recoverInterrupted);
 
   function contextFor(actor: DelegatedActor, signal: AbortSignal): McpToolContext {
     return {
-      actor, product, authorization, operations: createMcpOperationStore(authorization.database.forWorkspace(actor.workspaceId)), signal, runtime: input.runtime, requiredScopes: new Map(),
+      actor, product, authorization, operations: createMcpOperationStore(authorization.database.forWorkspace(actor.workspaceId), input.leases), signal, runtime: input.runtime, requiredScopes: new Map(),
       assert: async (scope) => { await authorization.grants.authorize(actor, product.workspaceControl, scope); },
       withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId, mode: "create" }, async ({ store }) => {
         await authorization.grants.authorize(actor, product.workspaceControl, scope);

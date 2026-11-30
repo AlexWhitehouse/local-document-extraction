@@ -11,6 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { parseJson, type JsonObject } from "../../../shared/json";
 import type { LocalMailMessage } from "../localMailSink";
+import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
 import { createMcpOperationStore } from "./operations";
 import { createMcpUploadStore } from "./uploads";
 import { actorFor } from "./grants";
@@ -60,7 +61,10 @@ async function fixture({ maxConnections, beforeWorkspaceRead }: {
     },
   } : control;
 
-  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl, stateDirectory, invitationEmails, productStoreRegistry: registry });
+  const machineId = crypto.randomUUID();
+  const leases = { machineId, leaseMs: 120_000, renewalMs: 30_000 };
+  await createPostgresMachineRegistry(database.admin).register({ id: machineId, address: origin, release: "test" });
+  const application = createLocalApplication({ mcpOperationLeases: leases, sourceFileStore, auth, workspaceControl, stateDirectory, invitationEmails, productStoreRegistry: registry });
   fetchApplication = application;
   cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
@@ -135,7 +139,7 @@ async function fixture({ maxConnections, beforeWorkspaceRead }: {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
   }
 
-  return { sourceFileStore, auth, control, database, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, registry, userId: signedUp.user.id };
+  return { sourceFileStore, auth, control, database, leases, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, registry, userId: signedUp.user.id };
 }
 
 test("real OAuth PKCE flow grants one workspace, rotates refresh, and revokes issued tokens immediately", async () => {
@@ -735,7 +739,7 @@ test("a product commit survives a lost control completion and a restarted operat
   const token = await app.connect("workspace:read templates:read templates:write");
   const args = { operation_id: "restart-template-once", template: { name: "Receipt", fields: [{ name: "total", data_type: "number", description: "Total" }] } };
   const created = await output(await app.mcp(token.access_token, "create_template", args));
-  await app.database.admin.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'");
+  await app.database.admin.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL, claimed_by = $1, lease_expires_at = clock_timestamp() WHERE action = 'template.create'", app.leases.machineId);
   await createMcpOperationStore(app.database).recoverInterrupted();
   const recovered = await output(await app.mcp(token.access_token, "create_template", args));
   expect(z.string().parse(recovered.template_id)).toBe(z.string().parse(created.template_id));
@@ -786,9 +790,12 @@ test("operation status recovers an accepted submission after restart without sub
   const app = await fixture();
   const token = await app.connect("workspace:read documents:submit");
   const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
-  const operations = createMcpOperationStore(app.database.forWorkspace(app.workspace.id));
+  const operations = createMcpOperationStore(app.database.forWorkspace(app.workspace.id), app.leases);
   const operation = await operations.prepare(actorFor(grant), "document.submit", "accepted-before-restart", { source_ref: "uploaded-source" }, false);
-  expect(await operations.claim(operation.id)).toBe(true);
+  const stopRenewal = await operations.claim(operation.id);
+  expect(stopRenewal).not.toBeNull();
+  stopRenewal?.();
+  await createPostgresMachineRegistry(app.database.admin).remove(app.leases.machineId);
   const lease = app.registry.acquire({ workspaceId: app.workspace.id })!;
   const { store } = lease;
 

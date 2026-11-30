@@ -29,7 +29,9 @@ async function mutateMcpProduct(context: McpToolContext, scope: McpScope, action
       return previous;
     }
 
-    if (!await context.operations.claim(operation.id)) throw new HttpError(409, "mcp_operation_pending", "This operation is already being processed. Check its status before trying again.");
+    const stopRenewal = await context.operations.claim(operation.id);
+
+    if (!stopRenewal) throw new HttpError(409, "mcp_operation_pending", "This operation is already being processed. Check its status before trying again.");
 
     try {
       await context.assert(scope);
@@ -44,6 +46,8 @@ async function mutateMcpProduct(context: McpToolContext, scope: McpScope, action
     } catch (error) {
       await context.operations.fail(operation.id, error instanceof HttpError ? error.code : "mcp_operation_failed");
       throw error;
+    } finally {
+      stopRenewal();
     }
   });
 }

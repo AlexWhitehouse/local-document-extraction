@@ -497,7 +497,9 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
     throw new HttpError(400, "mcp_secret_required", "Enter an API key to approve this action.");
   }
 
-  if (!await context.operations.claim(operation.id)) return await represent();
+  const stopRenewal = await context.operations.claim(operation.id);
+
+  if (!stopRenewal) return await represent();
 
   try {
     const completed = await execute(context, operation, action, session, body.secret);
@@ -513,5 +515,7 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
   } catch (error) {
     await context.operations.fail(operation.id, error instanceof HttpError ? error.code : "mcp_operation_failed");
     throw error;
+  } finally {
+    stopRenewal();
   }
 }

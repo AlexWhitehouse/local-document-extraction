@@ -8,7 +8,7 @@ import { betterAuth } from "better-auth";
 import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
-import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
 import type { InstallationReleaseTarget } from "./installationRelease";
@@ -1560,10 +1560,9 @@ integration("LISTEN loss and reconnection tell an open socket to recover a misse
   }
 }, 25_000);
 
-async function mcpToken(url: string, cookie: string) {
+async function mcpToken(url: string, cookie: string, scope = "workspace:read") {
   const callback = "https://client.example/callback";
   const resource = authOrigin + "/mcp";
-  const scope = "workspace:read";
   const publicHeaders = { origin: authOrigin, host: new URL(authOrigin).host };
   const headers = { ...publicHeaders, cookie };
   const jsonHeaders = { ...headers, "content-type": "application/json" };
@@ -1589,7 +1588,7 @@ async function mcpToken(url: string, cookie: string) {
 
   const consent = await fetch(url + "/v1/mcp/consent", {
     method: "POST", headers: jsonHeaders,
-    body: JSON.stringify({ oauth_query: oauthQuery, accept: true, workspace_id: workspace, scopes: [scope] }),
+    body: JSON.stringify({ oauth_query: oauthQuery, accept: true, workspace_id: workspace, scopes: scope.split(" ") }),
   });
 
   expect(consent.status, await consent.clone().text()).toBe(200);
@@ -1715,6 +1714,65 @@ integration("auth and MCP attempts consume shared rate limits on A and B", async
     expect(limited.status).toBe(429);
     expect(await limited.json()).toEqual({ error: "mcp_rate_limited" });
   } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
+  const f = await fixture({ mcp: true });
+  const lock = await f.pg.pool.connect();
+
+  try {
+    const overrides = { BETTER_AUTH_URL: authOrigin };
+    const a = await f.start("a", overrides);
+    const token = await mcpToken(a.url, f.cookie, "workspace:read templates:write");
+
+    const call = (url: string, method: string, params?: JsonObject) => fetch(url + "/mcp", {
+      method: "POST", headers: {
+        authorization: `Bearer ${token}`, host: new URL(authOrigin).host,
+        "content-type": "application/json", accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+
+    await lock.query("BEGIN");
+    await lock.query("LOCK TABLE templates IN SHARE MODE");
+
+    const creating = call(a.url, "tools/call", {
+      name: "create_template",
+      arguments: { operation_id: "active-on-machine-a", template: {
+        name: "Shared operation", fields: [{ name: "total", data_type: "number", description: "Total" }],
+      } },
+    });
+
+    const active = await until(() => f.db.get<{ id: string; claimed_by: string; lease_expires_at: Date }>(
+      "SELECT id, claimed_by, lease_expires_at FROM mcp_operations WHERE status = 'executing'",
+    ), "A to claim the operation");
+
+    expect(active.claimed_by).toBe(a.id);
+    const b = await f.start("b", overrides);
+    const list = await call(b.url, "tools/list");
+    expect(list.status, await list.text()).toBe(200);
+    await until(async () => {
+      const current = await f.db.get<{ lease_expires_at: Date }>(
+        "SELECT lease_expires_at FROM mcp_operations WHERE id = $1 AND status = 'executing'", active.id,
+      );
+
+      return !!current && current.lease_expires_at > active.lease_expires_at;
+    }, "A to renew the preserved operation");
+    await lock.query("COMMIT");
+    const created = await creating;
+    expect(created.status, await created.clone().text()).toBe(200);
+    await created.text();
+    expect(await f.db.get("SELECT status FROM mcp_operations WHERE id = $1", active.id)).toEqual({ status: "completed" });
+
+    await f.db.run(`UPDATE mcp_operations SET status = 'executing', result_json = NULL, claimed_by = $2,
+      lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, active.id, a.id);
+    await until(() => f.db.get("SELECT 1 FROM mcp_operations WHERE id = $1 AND status = 'failed'", active.id),
+      "the scheduled recovery of the expired operation");
+  } finally {
+    await lock.query("ROLLBACK").catch(() => {});
+    lock.release();
     await f.close();
   }
 }, 25_000);

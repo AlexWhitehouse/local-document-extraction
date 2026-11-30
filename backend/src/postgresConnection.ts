@@ -709,10 +709,10 @@ export async function runPostgresMigrations(
       }
 
       // Migrations supply fixed SQL. Keep owner privileges inside explicitly granted operations.
-      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string) {
+      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string, replace = false) {
         const name = `${schema}.${signature}`;
         await client.query(`
-          CREATE FUNCTION ${name} RETURNS ${returns}
+          CREATE ${replace ? "OR REPLACE " : ""}FUNCTION ${name} RETURNS ${returns}
             LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, ${schema}, pg_temp
             AS $operation$${sql}$operation$;
           REVOKE ALL ON FUNCTION ${name} FROM PUBLIC;
@@ -788,6 +788,13 @@ export async function runPostgresMigrations(
       for (const migration of pending) {
         if ("kind" in migration) {
           for (const statement of migration.statements) await client.query(statement);
+
+          if (migration.kind === "expand" && migration.replaceOperation) {
+            const { signature, returns, sql } = migration.replaceOperation;
+            // PostgreSQL checks the existing signature and return type on replacement.
+            await client.query("SELECT $1::regprocedure", [`${schema}.${signature}`]);
+            await exposeWorkspaceOperation(signature, returns, sql, true);
+          }
         } else {
           await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
         }

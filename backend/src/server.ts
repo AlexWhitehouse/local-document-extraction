@@ -546,6 +546,7 @@ const localEvaluations = createLocalEvaluations({
 });
 
 const application = createLocalApplication({
+  mcpOperationLeases: { machineId, leaseMs: coordination.leaseMs, renewalMs: coordination.renewalMs },
   readSharedProcessingSettings: (workspaceId) =>
     createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,

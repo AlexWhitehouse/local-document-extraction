@@ -5,7 +5,7 @@ export const firstRollingMigrationVersion = 25;
 export type RollingPostgresMigration = {
   version: number;
   statements: readonly string[];
-} & ({ kind: "expand" } | { kind: "contract"; retirement: string; contractIn: string });
+} & ({ kind: "expand"; replaceOperation?: { signature: string; returns: string; sql: string } } | { kind: "contract"; retirement: string; contractIn: string });
 
 // Append a shape here in the release that stops reading and writing it.
 const retiredContracts: ReadonlyMap<string, string> = new Map();
@@ -35,7 +35,8 @@ export function checkRollingMigration(
   } = {},
 ) {
   if (migration.kind === "expand") {
-    if (!migration.statements.every(expandsSchema)) {
+    if (!migration.statements.every(expandsSchema) ||
+        (migration.replaceOperation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(migration.replaceOperation.signature))) {
       throw new Error(`Migration ${migration.version} contains a statement outside the expand policy.`);
     }
 
