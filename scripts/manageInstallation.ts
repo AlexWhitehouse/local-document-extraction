@@ -4,7 +4,7 @@ import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } f
 export { writePrivateFile } from "../backend/src/localConfigurationFile";
 
 import { spawn, spawnSync } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
@@ -165,11 +165,15 @@ export async function runningInstallation(root: string): Promise<Running | null>
 
 function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
   const inherited = { ...process.env };
+  const saved = parseConfigurationValues(readFileSync(installation.configFile, "utf8"));
 
-  for (const key of Object.keys(dataConfigurationValues(inherited))) delete inherited[key];
+  if (saved.DOCUMENT_EXTRACTION_POSTGRES_URL || saved.DOCUMENT_EXTRACTION_S3_BUCKET) {
+    for (const key of Object.keys(dataConfigurationValues(inherited))) delete inherited[key];
+  }
 
-  delete inherited.BETTER_AUTH_SECRET;
-  delete inherited.MODEL_CREDENTIAL_KEY;
+  if (saved.BETTER_AUTH_SECRET) delete inherited.BETTER_AUTH_SECRET;
+
+  if (saved.MODEL_CREDENTIAL_KEY) delete inherited.MODEL_CREDENTIAL_KEY;
 
   return {
     ...inherited,
