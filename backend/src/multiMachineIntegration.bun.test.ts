@@ -9,6 +9,7 @@ import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
@@ -513,7 +514,10 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
 
   try {
     const a = await f.start("a", { TEST_WORK_LEASE_MS: "60000" });
+    await f.machines.drain(a.id);
     const id = await f.submit(a.url);
+    await f.db.run("UPDATE jobs SET current_attempt = $2 WHERE id = $1", id, EXTRACTION_MAX_ATTEMPTS - 1);
+    await f.db.run("UPDATE machines SET draining = false WHERE id = $1", a.id);
     const held = await f.waitForCall(0);
     const original = await f.job(id);
     expect(original?.claimed_by).toBe(a.id);
@@ -530,7 +534,7 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(elapsed).toBeLessThan(4_000);
     expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
     expect(await f.db.all("SELECT owner_id, claim_token, attempt FROM processing_attempt_interruptions")).toEqual([
-      { owner_id: id, claim_token: original?.claim_token, attempt: 1 },
+      { owner_id: id, claim_token: original?.claim_token, attempt: EXTRACTION_MAX_ATTEMPTS },
     ]);
     await f.waitForCancellation(0);
     held.resolve("interrupted");
@@ -539,7 +543,7 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
 
     // Let the final update land in the gap between connections.
     retry.resolve("recovered");
-    expect((await f.completed(id)).completed_attempt).toBe(1);
+    expect((await f.completed(id)).completed_attempt).toBe(EXTRACTION_MAX_ATTEMPTS);
     const reconnected = await openLive(b.url, f.cookie);
     const revalidated = await fetch(`${b.url}/v1/jobs/${id}`, { headers: f.api });
     expect(await revalidated.json()).toMatchObject({ job_id: id, status: "completed" });
