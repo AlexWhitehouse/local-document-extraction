@@ -101,14 +101,14 @@ The deferred cleanup experiment woke the retention sweep from the Go callback an
 
 An independent Linux x64 run of revision `40a1a26` on eight CPUs with ext4 also reproduced the regression. Across two pairs, RustFS reached 36–40 versus 82–83 local jobs/s for inline PDFs, and 34–39 versus 54–56 local jobs/s for rendered pages. The real 1 MiB PDF reached 110 PUTs/s and 70.6 deletes/s at concurrency 64. Conditional and unconditional PUT throughput was equivalent. The run reported 4,778 block-device flushes for 500 serial PUTs, versus 13 flushes for 500 GETs.
 
-A loopback HTTP trace counted successful app requests through shutdown for revision `40a1a26` and the packed-view build with deferred cleanup. It observed no HEAD requests and one startup bucket list per run. In the explicit scenario, 59 connections carried 439 requests before the change, and 38 carried 311 afterward. Both reused connections. The app issued no object GET for explicit-Template jobs with a warm scratch copy.
+A loopback HTTP trace counted app requests through shutdown for revision `40a1a26`, the batched experiment and the final build. It observed no HEAD requests and one startup bucket list per run. In the explicit scenario, all three builds reused connections and served the processor from its local scratch copy.
 
-| Per upload | Object PUTs before → after | Object GETs before → after | Keys erased before → after | Delete HTTP requests before → after |
+| Per upload | Object PUTs before → final | Object GETs before → final | Keys erased before → final | Delete HTTP requests before → batched → final |
 | --- | ---: | ---: | ---: | ---: |
-| Explicit Template, one job | 1 → 1 | 0 → 0 | 1 → 1 | 1 → 0.073 |
-| Two-child split | 5 → 3 | 6 → 4 | 5 → 3 | 5 → 0.199 |
+| Explicit Template, one job | 1 → 1 | 0 → 0 | 1 → 1 | 1 → 0.073 → 1 |
+| Two-child split | 5 → 3 | 6 → 4 | 5 → 3 | 5 → 0.199 → 3 |
 
-The explicit trace erased 289 keys in 20 multi-object requests and one single delete. The split trace erased 633 keys in 42 multi-object requests. S3 acknowledgments remained on the admission path before job publication. Moving those acknowledgments after publication would allow a job to outlive its input.
+In the batched experiment, the explicit trace erased 289 keys in 20 multi-object requests and one single delete. The split trace erased 633 keys in 42 multi-object requests. The final trace counted 225 explicit uploads and 180 split uploads. S3 acknowledgments stayed on the admission path before job publication so any machine can recover the input.
 
 The short comparisons used 12 seconds of offered load and a 3-second warm-up with the same fixtures, gateway delay and concurrency on each side. Each before/after pair started within 41 seconds, with order reversed in later pairs to reduce the effect of concurrent activity. The first two pairs isolated deferred deletion. The third pair used the final batching and PDF view format.
 
@@ -124,7 +124,23 @@ The 60-second runs measured the cleanup tail separately and waited for all worki
 | Inline PDF | 13.36 → 33.87 | 18.68 → 34.64 | 111.73 s | 14.35 → 11.97 |
 | Rendered pages | 18.34 → 37.66 | 18.46 → 37.22 | 98.84 s | 18.35 → 14.31 |
 
-The fixed-window completion rate improved, while physical erasure accumulated a backlog under strict RustFS. All 4,408 jobs completed and their working objects were erased. Two calls in flight with batches of 16 keys measured 19.06–20.78 deletes/s against 17.74–19.81 for a single call, so the runtime keeps one batch in flight. The 15% budget remains unmet. The raw strict PUT ceiling is below the 205.71 inline jobs/s required by the budget even before erasure.
+The fixed-window completion rate improved while physical erasure accumulated a backlog under strict RustFS. All 4,408 jobs completed and their working objects were erased. Two calls in flight with batches of 16 keys measured 19.06–20.78 deletes/s against 17.74–19.81 for a single call. The overlap in those rates gave no consistent gain from a second batch.
+
+Two fresh comparisons against the local-files base (`edbcddd`) used 30-second loads and six-second warm-ups, with the same fixtures and concurrency as the 60-second runs. The first pair ran local files first and the second ran RustFS first. The deferred RustFS runs drained every job and Source. Their cleanup tail and steady erasure rates explain the gap between completions during load and delivered throughput.
+
+| Mode | Local jobs/s, steady | Local jobs/s including drain | Deferred RustFS jobs/s, steady | Deferred steady cleanups/s | Deferred cleanup after job drain | Deferred RustFS jobs/s including drain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Inline PDF | 322.28–325.85 | 329.80–329.81 | 28.81–31.57 | 4.30 | 54.70–56.44 s | 11.89–13.39 |
+| Rendered pages | 265.14–271.90 | 263.05–272.01 | 33.44–42.02 | 6.68–6.97 | 41.91–44.65 s | 17.10–17.23 |
+
+Two final RustFS runs used the same 30-second settings with packed views and deletion on the processing path. All 3,059 jobs and their working Sources drained. The steady cleanup count comes from persisted Source cleanup timestamps.
+
+| Mode | Final jobs/s, steady | Final steady cleanups/s | Final cleanup after job drain | Final jobs/s including drain |
+| --- | ---: | ---: | ---: | ---: |
+| Inline PDF | 11.37–12.31 | 13.29–13.67 | 0.95–1.22 s | 13.59–15.13 |
+| Rendered pages | 16.93–17.27 | 16.71–17.63 | 0.91–0.93 s | 18.76–18.78 |
+
+The raw strict PUT ceiling is below the 205.71 inline jobs/s required by the original 15% budget even before erasure. Each claimable job needs a durable Source. Bundling HTTP deletes leaves one physical erasure per explicit-Template job.
 
 
 Revision `9491794` records a 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM. It used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB. Eight inspectors and four page-operation workers used a five-second idle timeout.
