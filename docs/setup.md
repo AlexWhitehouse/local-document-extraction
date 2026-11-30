@@ -461,7 +461,7 @@ The previous services retain their data until you confirm deletion. Run this fro
 document-extraction move-data --finish
 ```
 
-This deletes the installation data on the previous service sets and stops retired managed services. Workspace-owned buckets remain available at their existing locations.
+This deletes the installation data on the previous service sets and stops retired managed services. Workspace-owned buckets remain available at their existing locations. Before deleting data, the command checks that each retired PostgreSQL database still matches the inventory recorded during the move. It refuses if the database identity changed, relations were added or replaced, or the move predates inventory recording. Retired external databases keep a receipt so the command can resume object cleanup after an interruption.
 
 ## Updating
 

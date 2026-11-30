@@ -22,7 +22,8 @@ import { generateInstallationSecrets, type SetupPrompt } from "../../scripts/ins
 import { exportInstallationData, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
 import { installationObjectStore } from "../../scripts/installationObjects";
 import { startManagedServices, managedServiceSettings } from "../../scripts/managedServices";
-import { moveInstallationData } from "../../scripts/installationMove";
+import { installationMoveHistoryPath, installationMoveHistoryVault, moveInstallationData } from "../../scripts/installationMove";
+import { eraseRetiredInstallationDatabase, parseInstallationDatabaseInventory } from "../../scripts/installationPostgres";
 import { inTerminal } from "../../scripts/installerTestSupport";
 import type { Installation } from "../../scripts/manageInstallation";
 import { stopManagedServices } from "../../scripts/managedServiceProcesses";
@@ -587,7 +588,42 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
 
-    const finish = await inTerminal([...launcher, "--finish"], [["Delete the previous data?", "y\n"]], terminal);
+    const finishMove = () => inTerminal([...launcher, "--finish"], [["Delete the previous data?", "y\n"]], terminal);
+
+    await remoteDb.db.run("CREATE TABLE unrelated_after_move (value text); INSERT INTO unrelated_after_move VALUES ('keep me')");
+    const unexpected = await finishMove();
+
+    expect(unexpected.code).not.toBe(0);
+    expect(unexpected.output).toContain('unexpected or changed relation "public.unrelated_after_move"');
+    expect(await remoteDb.db.get("SELECT value FROM unrelated_after_move")).toEqual({ value: "keep me" });
+    expect(await remoteDb.db.get("SELECT 1 AS present FROM installation_runtime")).toEqual({ present: 1 });
+    expect((await remoteStore.open(key)).size).toBe(16);
+    expect((await sourceStore.open(key)).size).toBe(16);
+    await remoteDb.db.run("DROP TABLE unrelated_after_move");
+
+    await remoteDb.db.run("UPDATE installation_runtime SET retired_at = NULL WHERE singleton");
+    const wrongIdentity = await finishMove();
+
+    expect(wrongIdentity.code).not.toBe(0);
+    expect(wrongIdentity.output).toContain("no longer matches the finished move");
+    expect((await remoteStore.open(key)).size).toBe(16);
+    await remoteDb.db.run("UPDATE installation_runtime SET retired_at = clock_timestamp() WHERE singleton");
+
+    // Resume a finish interrupted after truncating PostgreSQL and before deleting objects.
+    const retired = await oldDb.db.get<{ id: string }>("SELECT maintenance_id AS id FROM installation_runtime WHERE singleton");
+    const vault = installationMoveHistoryVault(Buffer.from(secrets.MODEL_CREDENTIAL_KEY, "hex"));
+
+    if (!retired) throw new Error("Missing retired PostgreSQL identity in the move fixture.");
+    const record = parseJson(vault.decrypt(retired.id, await readFile(installationMoveHistoryPath(file, retired.id), "utf8")));
+
+    if (!isJsonObject(record) || !isString(record.installation)) throw new Error("Missing retirement record in the move fixture.");
+    await eraseRetiredInstallationDatabase(oldDb.db, retired.id, {
+      installation: record.installation, inventory: parseInstallationDatabaseInventory(record.inventory),
+    });
+    expect(await oldDb.db.get("SELECT relocation_id FROM installation_retired_database_receipt")).toEqual({ relocation_id: retired.id });
+    expect((await sourceStore.open(key)).size).toBe(16);
+
+    const finish = await finishMove();
 
     expect(finish.code, finish.output).toBe(0);
     expect(await remoteDb.db.get("SELECT 1 FROM installation_runtime")).toBeNull();

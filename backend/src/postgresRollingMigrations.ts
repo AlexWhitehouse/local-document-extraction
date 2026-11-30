@@ -20,5 +20,14 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         ) || settings WHERE id = 1
       `];
     },
+  }, {
+    version: 28,
+    kind: "expand",
+    statements: [`
+      CREATE TABLE installation_retired_database_receipt (
+        singleton boolean PRIMARY KEY CHECK (singleton),
+        relocation_id uuid NOT NULL
+      )
+    `],
   }];
 }
