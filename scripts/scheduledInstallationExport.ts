@@ -5,6 +5,7 @@ import { isJsonObject, isString, parseJson } from "../shared/json";
 import { type LocalConfiguration, type S3SourceStorageConfiguration, parseS3SourceStorageLocation } from "../backend/src/localConfiguration";
 import { exportFolderAvailable, exportFolderMarker, installationExportTask } from "../backend/src/localScheduledExport";
 import { InstallationDataOperationBusy, withPostgresDataOperation, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { postgresServerMajorSql, postgresTransferToolDirectory } from "../backend/src/postgresTransferTools";
 import { uploadS3Archive } from "../backend/src/s3Client";
 import { createS3SourceObjectStore, probeS3SourceStorage, SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
 import { lockScheduledItem, type ScheduledItemClaim } from "../backend/src/scheduledTaskItem";
@@ -168,9 +169,9 @@ export async function saveExportSchedule(
   });
 }
 
-export async function reportExportSchedule(db: PostgresDatabase) {
-  const health = await db.get<{ last_success_at: Date | null; last_run_failed: boolean; overdue: boolean }>(`
-    SELECT last_success_at, last_run_failed,
+export async function reportExportSchedule(db: PostgresDatabase, binaries: string) {
+  const health = await db.get<{ last_success_at: Date | null; last_run_failed: boolean; overdue: boolean; major: number }>(`
+    SELECT last_success_at, last_run_failed, ${postgresServerMajorSql} AS major,
       clock_timestamp() > COALESCE(last_success_at, configured_at) + 2.0 * interval_seconds * interval '1 second' AS overdue
     FROM installation_export_schedule
   `);
@@ -182,6 +183,10 @@ export async function reportExportSchedule(db: PostgresDatabase) {
   }
 
   console.log(`Scheduled exports: ${health.last_success_at ? "last successful export " + health.last_success_at.toISOString() : "no successful export yet"}`);
+
+  if (!postgresTransferToolDirectory(binaries, health.major)) {
+    console.warn(`Warning: this machine cannot run scheduled exports without PostgreSQL ${health.major} client tools.`);
+  }
 
   if (health.overdue) console.warn("Warning: the scheduled export is overdue (more than twice the configured interval).");
 

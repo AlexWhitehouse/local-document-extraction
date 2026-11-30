@@ -5,7 +5,7 @@ import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, wi
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
 import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
 import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
-import { installationDataBinaries } from "./installationDataBinaries";
+import { installationDataBinaries, prepareScheduledExportTools } from "./installationDataBinaries";
 import { configureExportSchedule } from "./scheduledExportSetup";
 import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
@@ -342,20 +342,20 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       const { postgresUrl } = dataConfiguration;
 
       if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
+      const releaseMetadataPath = join(release, "release.json");
+      const suppliedAssets = values.get("--service-assets");
+      const assetsDirectory = suppliedAssets ? resolve(suppliedAssets) : undefined;
+      let releaseUrl = values.get("--release-url");
+
+      if (releaseUrl && installation.version === "latest") {
+        const metadata = parseJson(await Bun.file(releaseMetadataPath).text());
+
+        if (isJsonObject(metadata) && isString(metadata.version) && /^[A-Za-z0-9_.-]+$/.test(metadata.version))
+          releaseUrl = `https://github.com/${installation.repo}/releases/download/${metadata.version}`;
+      }
 
       if (!joining && !provisioned) {
-        const metadataPath = join(release, "release.json");
-        const previousMajor = await postgresMajorToUpgrade(installation, dataConfiguration, metadataPath);
-        const suppliedAssets = values.get("--service-assets");
-        const assetsDirectory = suppliedAssets ? resolve(suppliedAssets) : undefined;
-        let releaseUrl = values.get("--release-url");
-
-        if (releaseUrl && installation.version === "latest") {
-          const metadata = parseJson(await Bun.file(metadataPath).text());
-
-          if (isJsonObject(metadata) && isString(metadata.version) && /^[A-Za-z0-9_.-]+$/.test(metadata.version))
-            releaseUrl = `https://github.com/${installation.repo}/releases/download/${metadata.version}`;
-        }
+        const previousMajor = await postgresMajorToUpgrade(installation, dataConfiguration, releaseMetadataPath);
 
         if (previousMajor !== undefined) {
           if (await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
@@ -418,6 +418,12 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         }
       }
 
+      if (joining) {
+        await prepareScheduledExportTools(dataConfiguration, { assetsDirectory, releaseUrl }).catch(() => {
+          console.warn("PostgreSQL client tools could not be prepared. Check scheduled export capability with document-extraction status.");
+        });
+      }
+
       const configurationText = await readFile(installation.configFile, "utf8");
 
       const machineConfiguration = configurationText.split("\n").filter((line) => {
@@ -436,7 +442,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         try {
           if (!importData && dataConfiguration.managedServices.length === 2 &&
               await setupQuestions(kitPrompt).yesNo("Schedule daily exports to a local folder?")) {
-            await configureExportSchedule(dataConfiguration, kitPrompt, `${root}-exports`, () => installationDataBinaries(installation), true);
+            await configureExportSchedule(dataConfiguration, kitPrompt, `${root}-exports`, true);
           }
 
           await writeInstallationRecoveryKit({

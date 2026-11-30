@@ -268,7 +268,7 @@ export async function restoreInstallationData(
   if (!runtime) throw new Error("Migrate the destination before restoring installation data.");
   await restoreInstallationPostgres(binaries, postgresUrl, db, createReadStream(archive.dump));
   const archivedTables = new Set(archive.metadata.tables.map(({ name }) => name));
-  const laterTables = ["installation_machine_join_log", "machine_joins", "processing_attempt_interruptions", "service_ca_confirmations", "service_ca_rotation", "installation_export_schedule", "installation_retired_database_receipt"];
+  const laterTables = ["installation_machine_join_log", "machine_joins", "processing_attempt_interruptions", "service_ca_confirmations", "service_ca_rotation", "installation_export_schedule", "installation_retired_database_receipt", "relocated_postgres_peers"];
 
   const restoredTables = (await installationTableCounts(db)).filter(({ name, rows }) =>
     rows !== "0" || archivedTables.has(name) || !laterTables.includes(name),
@@ -285,6 +285,7 @@ export async function restoreInstallationData(
 
     await tx.run("DELETE FROM machines");
     await tx.run("DELETE FROM machine_joins");
+    await tx.run("DELETE FROM relocated_postgres_peers");
     await tx.run("DELETE FROM service_ca_rotation");
     await tx.run("DELETE FROM installation_relocations");
     await tx.run("DELETE FROM installation_relocation_receipts");

@@ -8,7 +8,8 @@ import { detectedMachineAddress, waitForMachineAddresses } from "../backend/src/
 import { serviceCertificateFiles, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { parseMachineIdentity, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
-import { checkS3Bucket } from "../backend/src/s3Client";
+import { checkS3Bucket, ensureS3Bucket } from "../backend/src/s3Client";
+import { postgresServerMajor, postgresTransferToolDirectory } from "../backend/src/postgresTransferTools";
 import { createPostgresWorkspaceProductStore } from "../backend/src/postgresWorkspaceProductStore";
 import { issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
 import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
@@ -19,6 +20,7 @@ import { installationObjectStore } from "./installationObjects";
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { managedServiceSettings } from "./managedServices";
+import { saveExportSchedule } from "./scheduledInstallationExport";
 
 import {
   appendFile,
@@ -2083,7 +2085,7 @@ async function verifyExpiredJoins(
   }
 }
 
-test("with external services, a loopback join can issue a join after its issuer leaves", async () => {
+test("with external services, a joined peer can back up and issue a join after its issuer leaves", async () => {
   const fixture = join(temporary, "external-machine-join");
   const provider = joinPaths(fixture, "providers");
   const first = joinPaths(fixture, "first");
@@ -2128,7 +2130,46 @@ test("with external services, a loopback join can issue a join after its issuer 
     passed(foreground);
     expect(foreground.answered).toBe(1);
     passed(await command([second.launcher, "start"]));
-    passed(await command([first.launcher, "leave"]));
+    const installation = readLocalConfiguration({ environment: firstSettings });
+    const { postgresUrl, objectStorage } = installation;
+
+    if (!postgresUrl || !objectStorage) throw new Error("The external join fixture is incomplete.");
+    const connection = createPostgresMaintenanceDatabase(postgresUrl);
+
+    try {
+      const peerBinaries = join(second.root, "service-binaries");
+      const major = await postgresServerMajor(connection.db);
+      expect(postgresTransferToolDirectory(peerBinaries, major)).toBe(join(peerBinaries, `postgres-${major}`, "bin"));
+      const bucket = { ...objectStorage, bucket: "joined-peer-backups" };
+      await ensureS3Bucket(bucket);
+      await saveExportSchedule(installation, {
+        target: { bucket }, intervalSeconds: 60, firstRun: new Date(Date.now() + 60_000), retain: 1,
+        passphrase: "joined peer backup fixture",
+      });
+      passed(await command([first.launcher, "leave"]));
+      await connection.db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp() WHERE name = 'installation-export'");
+      const deadline = Date.now() + 20_000;
+
+      while (Date.now() < deadline && !await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL")) {
+        await Bun.sleep(100);
+      }
+
+      expect(await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL")).not.toBeNull();
+      const backup = await installationObjectStore(bucket).list("document-extraction-exports/").next();
+      expect(backup.done).toBe(false);
+      const client = join(peerBinaries, `postgres-${major}`);
+      await rename(client, `${client}-offline`);
+
+      try {
+        const unavailable = await command([second.launcher, "status"]);
+        passed(unavailable);
+        expect(unavailable.output).toContain(`this machine cannot run scheduled exports without PostgreSQL ${major} client tools`);
+      } finally {
+        await rename(`${client}-offline`, client);
+      }
+    } finally {
+      await connection.close();
+    }
 
     const next = await joinTerminal([second.launcher, "add-machine"], [loopback], await testJoinPort());
     passed(next);

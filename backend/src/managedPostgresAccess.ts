@@ -63,16 +63,15 @@ export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state
 
     const peers = await activeMachinePeers(tx);
 
-    const registered = await tx.all<{ peer: string }>(`
-      SELECT host((to_jsonb(m)->>'managed_postgres_peer')::inet) AS peer FROM machines m
-      WHERE to_jsonb(m)->>'managed_postgres_peer' IS NOT NULL
+    const relocated = await tx.all<{ peer: string }>(`
+      SELECT host(peer) AS peer FROM relocated_postgres_peers WHERE revoked_at IS NULL
     `);
 
-    const changed = await replaceManagedPostgresHba(state, [...peers, ...registered].map(({ peer }) => peer).concat(stagedPeers));
+    const changed = await replaceManagedPostgresHba(state, [...peers, ...relocated].map(({ peer }) => peer).concat(stagedPeers));
 
     const pending = await tx.get(`SELECT id FROM machine_joins WHERE admitted_at IS NOT NULL AND (
       revoked_at IS NOT NULL OR (registered_at IS NULL AND expires_at <= clock_timestamp())
-    ) LIMIT 1`);
+    ) UNION ALL SELECT machine_id FROM relocated_postgres_peers WHERE admitted AND revoked_at IS NOT NULL LIMIT 1`);
 
     if (changed || pending || peers.some(({ admitted }) => !admitted)) {
       const before = await tx.get<{ loaded: string }>("SELECT pg_conf_load_time()::text AS loaded");
@@ -92,5 +91,6 @@ export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state
     await tx.run(`UPDATE machine_joins SET admitted_at = NULL WHERE admitted_at IS NOT NULL AND (
       revoked_at IS NOT NULL OR (registered_at IS NULL AND expires_at <= clock_timestamp())
     )`);
+    await tx.run("UPDATE relocated_postgres_peers SET admitted = false WHERE admitted AND revoked_at IS NOT NULL");
   });
 }

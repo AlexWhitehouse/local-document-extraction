@@ -42,13 +42,14 @@ export function createPostgresPool(
   {
     max = 10,
     connectionTimeoutMillis = 5_000,
+    queryTimeoutMillis = 10_000,
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
     idleTransactionTimeoutMillis,
     expectedRole,
   }: {
-    max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
-    expectedRole?: string;
+    max?: number; connectionTimeoutMillis?: number; queryTimeoutMillis?: number;
+    onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number; expectedRole?: string;
   } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
@@ -71,7 +72,7 @@ export function createPostgresPool(
   }
 
   const pool = new Pool({
-    connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl,
+    connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: queryTimeoutMillis, ssl,
     onConnect: expectedRole === undefined ? undefined : async (client) => {
       const result = await client.query<{ role: string; login: string }>("SELECT current_user AS role, session_user AS login");
       const identity = result.rows[0];
@@ -628,36 +629,115 @@ export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId
   }
 }
 
+async function vacuumWorkspaceTables(
+  ownerUrl: URL, tables: ReadonlySet<string>, signal?: AbortSignal, acknowledge?: (table: string) => Promise<number>,
+) {
+  if (!tables.size) return;
+  signal?.throwIfAborted();
+  // VACUUM runs in autocommit, with a server deadline shorter than the client deadline.
+  const pool = createPostgresPool(ownerUrl, { max: 1, queryTimeoutMillis: 30 * 60_000 + 5_000 });
+
+  try {
+    const client = await pool.connect();
+    let cancelled = false;
+
+    const cancel = () => {
+      cancelled = true;
+      client.release(true);
+    };
+
+    signal?.addEventListener("abort", cancel, { once: true });
+
+    try {
+      signal?.throwIfAborted();
+      await client.query("SET statement_timeout = '30min'; SET lock_timeout = '30s'; SET client_connection_check_interval = '100ms'");
+
+      for (const table of tables) {
+        signal?.throwIfAborted();
+        await client.query(`VACUUM ${escapeIdentifier(table)}`);
+        await acknowledge?.(table);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+
+      if (!cancelled) client.release();
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
 /** Tables are supplied in dependent-first order by the migrations that own them. */
 export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], lease?: PostgresWorkspaceDeletionLease) {
   const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
   const db = postgresDatabase(pool);
   const batchSize = 1000;
 
+  function withLease<T>(work: (db: PostgresDatabase) => Promise<T>) {
+    if (!lease) return work(db);
+
+    return db.transaction(async (tx) => {
+      await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease);
+      // The progress pool can reconnect while the separate VACUUM session runs.
+      await tx.run("SET LOCAL synchronous_commit = on");
+
+      return work(tx);
+    });
+  }
+
   try {
-    await pool.query("SET synchronous_commit = on");
+    if (!lease) await pool.query("SET synchronous_commit = on");
 
-    for (const table of tables) {
-      const name = escapeIdentifier(table);
-      let deleted = 0;
-      let affected = false;
+    const progress = lease ? await withLease(async (tx) => {
+      const state = await tx.get<{ database_rows_erased: boolean; pending_vacuum_tables: string[] }>(
+        "SELECT database_rows_erased, pending_vacuum_tables FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId,
+      );
 
-      const eraseBatch = (db: PostgresDatabase) => db.run(`
-        WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
-        DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
-      `, workspaceId, batchSize);
+      if (!state) throw new Error("Workspace deletion progress is missing");
 
-      do {
-        deleted = lease ? await db.transaction(async (tx) => {
-          await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease);
+      return state;
+    }) : null;
 
-          return eraseBatch(tx);
-        }) : await eraseBatch(db);
-        affected ||= deleted > 0;
-      } while (deleted === batchSize);
+    const affected = new Set(progress?.pending_vacuum_tables);
 
-      if (affected || lease) await pool.query(`VACUUM ${name}`);
+    if (!progress?.database_rows_erased) {
+      for (const table of tables) {
+        const name = escapeIdentifier(table);
+        let deleted: number;
+
+        do {
+          deleted = await withLease(async (tx) => {
+            const rows = await tx.run(`
+              WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
+              DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
+            `, workspaceId, batchSize);
+
+            if (lease && rows > 0 && !affected.has(table)) {
+              await tx.run(`UPDATE workspace_deletion_intents SET pending_vacuum_tables = array_append(pending_vacuum_tables, $2)
+                WHERE workspace_id = $1`, workspaceId, table);
+            }
+
+            return rows;
+          });
+
+          if (deleted > 0) affected.add(table);
+        } while (deleted === batchSize);
+      }
+
+      if (lease) {
+        await withLease((tx) => tx.run(
+          "UPDATE workspace_deletion_intents SET database_rows_erased = true WHERE workspace_id = $1", workspaceId,
+        ));
+      }
     }
+
+    await vacuumWorkspaceTables(ownerUrl, affected, lease?.signal, lease ? (table) => withLease((tx) => tx.run(
+      `UPDATE workspace_deletion_intents SET pending_vacuum_tables = array_remove(pending_vacuum_tables, $2)
+        WHERE workspace_id = $1`, workspaceId, table,
+    )) : undefined);
   } finally {
     await pool.end();
   }
@@ -690,6 +770,7 @@ export async function runPostgresMigrations(
   installationSecret: string,
   migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
   target?: InstallationReleaseTarget,
+  afterMigrate?: (db: PostgresDatabase) => Promise<void>,
 ) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
@@ -848,6 +929,8 @@ export async function runPostgresMigrations(
           [target.release, previousRelease ?? null],
         );
       }
+
+      await afterMigrate?.(postgresDatabase(client));
     });
   } finally {
     await pool.end();

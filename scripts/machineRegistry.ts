@@ -5,7 +5,7 @@ import { createPostgresMachineRegistry } from "../backend/src/postgresMachineReg
 import { waitForMachineAdmission } from "./machineJoinTransport";
 import { reportExportSchedule } from "./scheduledInstallationExport";
 
-const { postgresUrl, machineId, managedServices } = readLocalConfiguration();
+const { postgresUrl, machineId, managedServices, serviceBinaryDirectory } = readLocalConfiguration();
 
 if (!postgresUrl) throw new Error("PostgreSQL must be configured to manage machines.");
 
@@ -65,9 +65,9 @@ try {
       console.log("Warning — machines outside the supported release range fail readiness. Update or remove them.");
     }
 
-    await reportExportSchedule(connection.db);
+    await reportExportSchedule(connection.db, serviceBinaryDirectory);
   } else if (command === "export-health") {
-    await reportExportSchedule(connection.db);
+    await reportExportSchedule(connection.db, serviceBinaryDirectory);
   } else if (command === "remove" && argument && !rest.length) {
     if (!await removeMachine(parseMachineIdentity(argument).id)) throw new Error("No machine has that ID.");
     console.log(`Removed machine ${argument}.`);

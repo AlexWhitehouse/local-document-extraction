@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { parseS3SourceStorageLocation, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { setupQuestions, type SetupPrompt } from "./installerConfiguration";
 import { askArchivePassphrase } from "./installationRecovery";
+import { prepareScheduledExportTools } from "./installationDataBinaries";
 import { saveExportSchedule } from "./scheduledInstallationExport";
 
 function positiveInteger(answer: string, maximum: number) {
@@ -44,7 +45,6 @@ export async function configureExportSchedule(
   configuration: LocalConfiguration,
   prompt: SetupPrompt,
   defaultFolder: string,
-  prepareTools: () => Promise<string>,
   localOnly = false,
 ) {
   const { value } = setupQuestions(prompt);
@@ -72,7 +72,7 @@ export async function configureExportSchedule(
   const passphrase = await askArchivePassphrase(prompt, true);
   const dailyTimeZone = hours === 24 ? Intl.DateTimeFormat().resolvedOptions().timeZone : null;
 
-  await prepareTools();
+  await prepareScheduledExportTools(configuration);
   await saveExportSchedule(configuration, {
     target, intervalSeconds: hours * 3600, firstRun, retain, passphrase,
     dailyTime: dailyTimeZone ? time : null, dailyTimeZone,

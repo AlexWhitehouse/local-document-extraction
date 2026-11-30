@@ -23,12 +23,22 @@ RUN bun run build
 FROM dependencies AS production
 RUN bun install --frozen-lockfile --production
 
+FROM oven/bun:${BUN_VERSION}-debian AS postgres-tools
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+COPY scripts/containerPostgresTools.ts scripts/managedServiceAssets.ts scripts/pdfium.ts scripts/
+COPY backend/src/postgresTransferTools.ts backend/src/
+COPY shared/json.ts shared/
+RUN bun --no-env-file scripts/containerPostgresTools.ts /postgres-tools /tmp/postgres-downloads
+
 FROM oven/bun:${BUN_VERSION}-debian
 ARG RELEASE_METADATA_BASE64=
 WORKDIR /app
 ENV PATH="/app/scripts:${PATH}" \
     DOCUMENT_EXTRACTION_STATE_DIR=/scratch/state \
+    DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR=/app/postgres-tools \
     TMPDIR=/scratch
+COPY --from=postgres-tools /postgres-tools /app/postgres-tools
 COPY --from=production /app/node_modules/ node_modules/
 COPY --from=production /app/backend/node_modules/ backend/node_modules/
 COPY --from=build /app/backend-go/bin/document-extraction /app/backend-go/bin/document-extraction-pdf /app/backend-go/bin/libpdfium.so backend-go/bin/

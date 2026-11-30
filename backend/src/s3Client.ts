@@ -174,20 +174,59 @@ export function createManagedS3ObjectClient(configuration: S3SourceStorageConfig
   };
 }
 
-export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration) {
+const moveIdentityHeader = "x-amz-meta-document-extraction-move";
+
+export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration, moveIdentity?: string) {
   const request = signedRequests(configuration);
 
   return async ({ key, file, mimeType, deadlineMs }: { key: string; file: Blob; mimeType: string; deadlineMs: number }) => {
+    const headers = new Headers({ "content-type": mimeType, "if-none-match": "*", "x-amz-content-sha256": "UNSIGNED-PAYLOAD" });
+
+    if (moveIdentity) headers.set(moveIdentityHeader, moveIdentity);
+
     const response = await request("PUT", {
       key,
       body: file,
-      headers: { "content-type": mimeType, "if-none-match": "*", "x-amz-content-sha256": "UNSIGNED-PAYLOAD" },
+      headers,
       signal: AbortSignal.timeout(deadlineMs),
     });
 
     await response.body?.cancel();
 
     return response.status;
+  };
+}
+
+export function createS3MoveObjectAccess(configuration: S3SourceStorageConfiguration, identity: string) {
+  const request = signedRequests(configuration);
+
+  async function ownedObjectETag(key: string) {
+    const response = await request("HEAD", { key });
+
+    if (response.status === 404) return undefined;
+    const etag = response.headers.get("etag");
+
+    if (!response.ok || response.headers.get(moveIdentityHeader) !== identity || !etag) {
+      throw new Error("The destination holds an object outside this move.");
+    }
+
+    return etag;
+  }
+
+  return {
+    async verifyOwnership(key: string) {
+      return Boolean(await ownedObjectETag(key));
+    },
+    async deleteOwned(key: string) {
+      const etag = await ownedObjectETag(key);
+
+      if (!etag) return;
+      const response = await request("DELETE", { key, headers: { "if-match": etag } });
+
+      await response.body?.cancel();
+
+      if (!response.ok && response.status !== 404) throw new Error("Could not delete an object from this move.");
+    },
   };
 }
 

@@ -40,6 +40,77 @@ export async function requireEmptyInstallationDatabase(db: PostgresDatabase) {
   }
 }
 
+const moveDestination = "document_extraction_move.destination";
+
+// The move record is outside public so an installation archive never copies it.
+const publicTables = `ARRAY(SELECT oid FROM pg_class
+  WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p') ORDER BY oid)`;
+
+export async function inspectMovePostgresDestination(db: PostgresDatabase, identity: string) {
+  if (await db.get("SELECT 1 WHERE to_regclass($1) IS NOT NULL", moveDestination)) {
+    const record = await db.get<{ ready: boolean; owns_tables: boolean }>(
+      `SELECT tables IS NOT NULL AS ready, tables = ${publicTables} AS owns_tables
+       FROM ${moveDestination} WHERE identity = $1`, identity,
+    );
+
+    if (!record || (record.ready && !record.owns_tables)) throw new Error("The destination PostgreSQL database contains data outside this move.");
+
+    if (record.ready) return "ready";
+    await requireEmptyInstallationDatabase(db);
+
+    return "claimed";
+  }
+
+  await requireEmptyInstallationDatabase(db);
+
+  return "empty";
+}
+
+export async function claimMovePostgresDestination(db: PostgresDatabase, identity: string) {
+  await db.transaction(async (tx) => {
+    await requireEmptyInstallationDatabase(tx);
+    await tx.run("CREATE SCHEMA document_extraction_move");
+    await tx.run(`CREATE TABLE ${moveDestination} (identity text PRIMARY KEY, tables oid[], writers text[])`);
+    await tx.run(`INSERT INTO ${moveDestination} (identity) VALUES ($1)`, identity);
+  });
+}
+
+export async function initializeMovePostgresDestination(db: PostgresDatabase) {
+  await db.run(`UPDATE ${moveDestination}
+    SET tables = ${publicTables}, writers = ARRAY[pg_current_xact_id()::xid::text]`);
+}
+
+const markMovePostgresWriter = `UPDATE ${moveDestination}
+  SET writers = array_append(writers, pg_current_xact_id()::xid::text)`;
+
+export async function recordMovePostgresChanges(db: PostgresDatabase) {
+  await db.run(markMovePostgresWriter);
+}
+
+function movePostgresFence(tables: string[]) {
+  return [
+    `LOCK TABLE ${tables.join(", ")} IN ACCESS EXCLUSIVE MODE;`,
+    `DO $move$
+      DECLARE target record;
+      DECLARE relation oid;
+      DECLARE foreign_rows boolean;
+      BEGIN
+        SELECT tables, writers INTO STRICT target FROM ${moveDestination};
+        IF target.tables IS DISTINCT FROM ${publicTables} THEN
+          RAISE EXCEPTION 'The destination tables changed during the move';
+        END IF;
+        FOREACH relation IN ARRAY target.tables LOOP
+          EXECUTE format('SELECT EXISTS (SELECT 1 FROM ONLY %s WHERE xmin::text <> ALL($1))', relation::regclass)
+            INTO foreign_rows USING target.writers;
+          IF foreign_rows THEN
+            RAISE EXCEPTION 'The destination has rows written outside the move';
+          END IF;
+        END LOOP;
+      END
+    $move$;`,
+  ];
+}
+
 export function verifyInstallationTableCounts(expected: TableCount[], actual: TableCount[]) {
   if (expected.length !== actual.length) throw new Error("The restored PostgreSQL table count differs.");
 
@@ -53,7 +124,7 @@ export function verifyInstallationTableCounts(expected: TableCount[], actual: Ta
 }
 
 function postgresTool(binaryDirectory: string, name: string) {
-  const path = join(binaryDirectory, "postgres/bin", name);
+  const path = join(binaryDirectory, name);
 
   if (!Bun.file(path).size) throw new Error("The installation's PostgreSQL transfer tools are missing.");
 
@@ -92,7 +163,7 @@ export async function* dumpInstallationPostgres(
   }
 }
 
-async function restoreStatements(db: PostgresDatabase) {
+async function restoreStatements(db: PostgresDatabase, moving: boolean) {
   const tables = (await listTables(db)).map(({ name }) => `public.${postgresIdentifier(name)}`);
 
   const forcePolicies = await db.all<{ table_name: string }>(
@@ -114,6 +185,8 @@ async function restoreStatements(db: PostgresDatabase) {
 
   const before = ["BEGIN;"];
   const after = ["SET LOCAL search_path = pg_catalog, public;"];
+
+  if (moving) before.push(...movePostgresFence(tables));
 
   for (const { table_name: tableName, name, definition } of constraints) {
     const table = `public.${postgresIdentifier(tableName)}`;
@@ -140,6 +213,9 @@ async function restoreStatements(db: PostgresDatabase) {
   }
 
   before.push(`TRUNCATE ${tables.join(", ")};`);
+
+  // TRUNCATE and restore replaced every row, so only this transaction owns the new rows.
+  if (moving) after.push(`UPDATE ${moveDestination} SET writers = ARRAY[pg_current_xact_id()::xid::text];`);
   after.push("COMMIT;");
 
   return { before, after };
@@ -169,11 +245,13 @@ export async function restoreInstallationPostgres(
   db: PostgresDatabase,
   dump: AsyncIterable<Uint8Array>,
   signal?: AbortSignal,
+  moving = false,
 ) {
-  const { before, after } = await restoreStatements(db);
+  const { before, after } = await restoreStatements(db, moving);
+  const tools = join(binaryDirectory, "postgres/bin");
 
   const restore = Bun.spawn([
-    postgresTool(binaryDirectory, "pg_restore"), "--data-only", "--no-owner", "--no-privileges", "--file=-",
+    postgresTool(tools, "pg_restore"), "--data-only", "--no-owner", "--no-privileges", "--file=-",
   ], { stdin: streamBytes(dump), stdout: "pipe", stderr: "ignore", signal });
 
   async function* script() {
@@ -216,7 +294,7 @@ export async function restoreInstallationPostgres(
     const { dbname, env } = postgresInvocation(connection);
 
     const apply = Bun.spawn([
-      postgresTool(binaryDirectory, "psql"), "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--no-password", "--dbname", dbname,
+      postgresTool(tools, "psql"), "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--no-password", "--dbname", dbname,
     ], { env, stdin: streamBytes(script()), stdout: "ignore", stderr: "ignore", signal });
 
     if (await apply.exited !== 0 || await restore.exited !== 0) {

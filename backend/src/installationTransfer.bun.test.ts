@@ -9,7 +9,9 @@ import { parseConfigurationValues, renderInstallerConfiguration } from "./localC
 import { checkS3Bucket, ensureS3Bucket } from "./s3Client";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { createPostgresDocumentPacketStore } from "./postgresDocumentPackets";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
   bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
@@ -32,6 +34,8 @@ import { saveExportSchedule } from "../../scripts/scheduledInstallationExport";
 const development = readLocalConfiguration();
 
 const binaries = join(development.serviceStateDirectory, "services/bin");
+
+const transferTools = join(binaries, "postgres/bin");
 
 function servicesConfiguration(state: string, environment: Record<string, string>) {
   return readLocalConfiguration({ environment: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state } });
@@ -75,10 +79,14 @@ integration("online export retains its snapshot across deletion and restores pro
   const objectPrefix = source.objectStorage.prefix + namespace + "/";
   const sourceKey = "workspaces/ws_export/working/jobs/doc/attempt/source.pdf";
   const libraryKey = "workspaces/ws_export/working/jobs/library/attempt/source.pdf";
+  const packetKey = "workspaces/ws_export/working/packets/packet/attempt/source.pdf";
+  const childKey = "workspaces/ws_export/working/jobs/child/attempt/source.pdf";
+  const retainedChild = objectPrefix + "workspaces/ws_export/jobs/child/reserved.pdf";
 
   const objects = new Map([
     [objectPrefix + sourceKey, new Blob([Buffer.alloc(16 * 1024 * 1024, 29)])],
     [objectPrefix + libraryKey, new Blob(["evaluation-source"])],
+    [objectPrefix + packetKey, new Blob(["packet-source"])],
     [objectPrefix + "workspaces/ws_export/staging/probe/orphan", new Blob(["orphan"])],
   ]);
 
@@ -121,6 +129,21 @@ integration("online export retains its snapshot across deletion and restores pro
       source_mime_type, created_at, updated_at) VALUES ($1, 'doc', 'tpl', 1, 'completed', $2, 'application/pdf', $3, $3)`, workspace, sourceKey, now);
     await src.db.run(`INSERT INTO job_results (workspace_id, job_id, field_id, status, answer_json, created_at, updated_at)
       VALUES ($1, 'doc', 'total', 'answered', '42', $2, $2)`, workspace, now);
+    await src.db.run("INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at) VALUES ($1, $2, 'packet', 'application/pdf', $3)", workspace, packetKey, now);
+    await src.db.run(`INSERT INTO document_packets (workspace_id, id, status, source_file_key, source_mime_type, source_file_page_count,
+        template_id, template_version, template_tags, selected_pages, processing_policy, groups_json, plan_accepted, created_at, updated_at)
+      VALUES ($1, 'packet', 'materializing', $2, 'application/pdf', 1, 'tpl', 1, '[]', '[1]', 'split', '[[1]]', 1, $3, $3)`,
+    workspace, packetKey, now);
+    await src.db.run("INSERT INTO document_packet_children (workspace_id, packet_id, job_id, position, pages) VALUES ($1, 'packet', 'child', 0, '[1]')", workspace);
+    const packetStore = createPostgresDocumentPacketStore(bindPostgresWorkspace(sourceApp, workspace));
+    const reservation = { packetId: "packet", jobId: "child", sourceFileKey: childKey, updatedAt: now };
+    expect(await packetStore.reservePacketChildSource({
+      ...reservation, expectedSourceFileKey: null, retainedObjectKey: retainedChild,
+      uploads: [
+        { objectKey: objectPrefix + childKey, destinationId: "installation", byteSize: 12 },
+        { objectKey: retainedChild, destinationId: "installation", byteSize: 12 },
+      ],
+    })).toBe(true);
     await src.db.run(`INSERT INTO evaluation_documents (
       workspace_id, id, name, source_mime_type, source_byte_size, source_file_key, reference_json, reference_fields_json, revision,
       created_at, updated_at, created_by_user_id, created_by_name, updated_by_user_id, updated_by_name
@@ -146,7 +169,7 @@ integration("online export retains its snapshot across deletion and restores pro
     await src.db.run(`INSERT INTO workspace_deletion_intents (workspace_id, requested_at, cleanup_phase)
       VALUES ('ws_erasing', $1, 'working_objects')`, now);
     const deletions = createPostgresDeletionJobs(src.db, machineId, 60_000);
-    const exportRun = exportInstallationData(source, binaries, path, "archive fixture");
+    const exportRun = exportInstallationData(source, transferTools, path, "archive fixture");
 
     const deleted = (async () => {
       await waitFor(async () => (await readdir(directory)).some((entry) => entry.endsWith(".partial")));
@@ -166,9 +189,25 @@ integration("online export retains its snapshot across deletion and restores pro
     const remoteTarget = servicesConfiguration(targetState, { ...targetSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" });
 
     await withPreparedInstallationExport(path, "archive fixture", async (archive) => {
-      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + sourceKey].sort());
+      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + packetKey, objectPrefix + sourceKey].sort());
       await restoreInstallationData(archive, remoteTarget, binaries, dst.db);
     });
+    const restoredPackets = createPostgresDocumentPacketStore(bindPostgresWorkspace(targetApp, workspace));
+    expect(await restoredPackets.getDocumentPacketChild("packet", "child")).toMatchObject({
+      status: "materializing", state: "reserved", source_file_key: childKey, retained_object_key: retainedChild, pages: [1],
+    });
+    const restoredStore = installationObjectStore(target.objectStorage);
+    expect((await restoredStore.open(objectPrefix + packetKey)).size).toBe(13);
+    const retriedKey = childKey.replace("/attempt/", "/retry/");
+    expect(await restoredPackets.reservePacketChildSource({
+      ...reservation, expectedSourceFileKey: childKey, sourceFileKey: retriedKey, retainedObjectKey: null,
+      uploads: [{ objectKey: objectPrefix + retriedKey, destinationId: "installation", byteSize: 12 }],
+    })).toBe(true);
+    await restoredStore.put({ key: objectPrefix + retriedKey, file: new Blob(["derived file"]), mimeType: "application/pdf" });
+    expect(await restoredPackets.materializePacketChild({
+      ...reservation, sourceFileKey: retriedKey, sourceFilePageCount: 1, workingObjectKey: objectPrefix + retriedKey,
+    })).not.toBeNull();
+    expect(await restoredPackets.finishPacketMaterialization({ packetId: "packet", updatedAt: now })).toBe(true);
     expect(await dst.db.get("SELECT name FROM workspaces WHERE id = $1", workspace)).toEqual({ name: "Export Workspace" });
     expect(await dst.db.get("SELECT name FROM templates WHERE id = 'tpl'")).toEqual({ name: "Invoice" });
     expect(await dst.db.get("SELECT status FROM jobs WHERE id = 'doc'")).toEqual({ status: "completed" });
@@ -216,11 +255,11 @@ integration("failed and cancelled online exports clear their object cleanup hold
     await mkdir(state);
     await startManagedServices(configuration, binaries);
     await migratePostgresInstallation(configuration.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
-    await expect(exportInstallationData(configuration, binaries, join(directory, "failed.dxa"), "fixture")).rejects.toThrow("namespace");
+    await expect(exportInstallationData(configuration, transferTools, join(directory, "failed.dxa"), "fixture")).rejects.toThrow("namespace");
     expect(await connection.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     await connection.db.run("INSERT INTO source_storage_installation (singleton, namespace, created_at) VALUES (1, 'cancel_fixture', $1)",
       new Date().toISOString());
-    const pending = exportInstallationData(configuration, binaries, join(directory, "cancelled.dxa"), "fixture", controller.signal);
+    const pending = exportInstallationData(configuration, transferTools, join(directory, "cancelled.dxa"), "fixture", controller.signal);
 
     const cancellation = (async () => {
       await waitFor(async () => Boolean(await connection.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")));
@@ -444,12 +483,12 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
   const launcher = [process.execPath, "--no-env-file", join(installation.release, "scripts/manageInstallation.ts"), directory, "move-data"];
   const terminal = { cwd: installation.release, env: { PATH: process.env.PATH ?? "", NODE_ENV: "test" }, timeout: 60_000 };
 
-  function prompt(destination: "remote" | "managed", cancellation?: AbortController): SetupPrompt {
+  function prompt(destination: "remote" | "managed", cancellation?: AbortController, failAt = "Maintenance started"): SetupPrompt {
     return {
       say(message) {
         estimate.push(message);
 
-        if (message.startsWith("Maintenance started")) cancellation?.abort(new Error("Pre-switch fixture failure"));
+        if (message.startsWith(failAt)) cancellation?.abort(new Error("Pre-switch fixture failure"));
       },
       async ask(question) {
         if (question.startsWith("Choose 1 or 2")) return destination === "remote" ? "2" : "1";
@@ -494,9 +533,14 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
       DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
     };
 
+    const peerId = crypto.randomUUID();
+    const grant = { id: peerId, issuer: machineSettings.DOCUMENT_EXTRACTION_MACHINE_ID, kind: "online", secret: "hosted-peer", peer: null, now: new Date() } as const;
+
+    await issueMachineJoin(oldDb.db, grant);
+    expect(await useMachineJoin(oldDb.db, grant)).toBe(true);
     await writeFile(file, renderInstallerConfiguration("", machineSettings), { mode: 0o600 });
     await writeFile(peer, renderInstallerConfiguration("", {
-      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
+      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: peerId,
     }), { mode: 0o600 });
     machines.push(await startTransferMachine(file, oldState));
     machines.push(await startTransferMachine(peer, join(directory, "peer")));
@@ -504,6 +548,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
 
     if (!identity) throw new Error("The source has no object namespace.");
     const key = source.objectStorage.prefix + identity.namespace + "/workspaces/fixture/source.pdf";
+    const discarded = key + ".discarded";
 
     await sourceStore.put({ key, file: new Blob(["immutable Source"]), mimeType: "application/pdf" });
     const cancellation = new AbortController();
@@ -512,6 +557,30 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
+    await sourceStore.put({ key: discarded, file: new Blob(["obsolete Source"]), mimeType: "application/pdf" });
+    const remoteFailure = new AbortController();
+    await expect(moveInstallationData(installation, current, prompt("remote", remoteFailure, "PostgreSQL copied"), remoteFailure.signal))
+      .rejects.toThrow("Pre-switch fixture failure");
+    expect(await remoteDb.db.get("SELECT 1 FROM source_storage_installation WHERE namespace = $1", identity.namespace)).not.toBeNull();
+    expect((await remoteStore.open(key)).size).toBe(16);
+    expect((await remoteStore.open(discarded)).size).toBe(15);
+    await sourceStore.delete(discarded);
+    expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
+
+    const foreign = key + ".foreign";
+    await remoteStore.put({ key: foreign, file: new Blob(["unrelated data"]), mimeType: "text/plain" });
+    await expect(moveInstallationData(installation, current, prompt("remote"), new AbortController().signal))
+      .rejects.toThrow("object outside this move");
+    expect((await remoteStore.open(foreign)).size).toBe(14);
+    await remoteStore.delete(foreign);
+
+    await remoteDb.db.run("CREATE TABLE unrelated_data (payload text)");
+    await remoteDb.db.run("INSERT INTO unrelated_data VALUES ('unrelated data')");
+    await expect(moveInstallationData(installation, current, prompt("remote"), new AbortController().signal))
+      .rejects.toThrow("database contains data outside this move");
+    expect(await remoteDb.db.get("SELECT payload FROM unrelated_data")).toEqual({ payload: "unrelated data" });
+    await remoteDb.db.run("DROP TABLE unrelated_data");
+
     await moveInstallationData(installation, current, prompt("remote"), new AbortController().signal);
     current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
     expect(current.postgresUrl?.href === remote.postgresUrl.href).toBe(true);
@@ -519,6 +588,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await oldDb.db.get("SELECT 1 FROM installation_relocations")).toBeNull();
     expect((await sourceStore.open(key)).size).toBe(16);
     expect((await remoteStore.open(key)).size).toBe(16);
+    expect(await remoteStore.open(discarded).catch(() => null)).toBeNull();
 
     const managedMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "1\n"],
@@ -543,14 +613,26 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(joined.objectStorage.caFile).toBe(joined.serviceCaFile);
     await checkS3Bucket(joined.objectStorage);
     const peerDb = createPostgresMaintenanceDatabase(joined.postgresUrl);
+    const hostDb = createPostgresMaintenanceDatabase(current.postgresUrl!);
 
     try {
       expect(await peerDb.db.get("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")).toEqual({ ssl: true });
-      expect(await peerDb.db.get("SELECT host(managed_postgres_peer) AS address FROM machines WHERE managed_postgres_peer IS NOT NULL"))
+      expect(await peerDb.db.get("SELECT host(peer) AS address FROM relocated_postgres_peers WHERE machine_id = $1", peerId))
         .toEqual({ address: machineAddress });
+      await machines[1]!.stop();
+      expect(await hostDb.db.get("SELECT 1 FROM machines WHERE id = $1", peerId)).toBeNull();
+      const stoppedAt = new Date();
+
+      await waitFor(async () => Boolean(await hostDb.db.get(`
+        SELECT 1 FROM scheduled_tasks
+        WHERE name = 'managed-postgres-access' AND last_finished_at >= $1
+      `, stoppedAt)));
     } finally {
       await peerDb.close();
+      await hostDb.close();
     }
+
+    machines[1] = await startTransferMachine(peer, join(directory, "peer"));
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
 
@@ -578,7 +660,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     ], terminal);
 
     expect(returnMove.code, returnMove.output).toBe(0);
-    expect(machines.map(({ starts }) => starts.length)).toEqual([4, 4]);
+    expect(machines.map(({ starts }) => starts.length)).toEqual([4, 2]);
     const returned = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
 
     expect(returned.managedServices).toEqual([]);

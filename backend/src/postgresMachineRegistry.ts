@@ -31,7 +31,10 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
           FROM machine_joins WHERE id = $1 FOR UPDATE
         `, machine.id);
 
-        if (join && !join.valid) throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
+        if ((join && !join.valid) || await tx.get("SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1 AND revoked_at IS NOT NULL", machine.id)) {
+          throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
+        }
+
         await tx.run(`
           INSERT INTO machines (id, address, release, machine_address, operator_name, hosts_managed_services)
           VALUES ($1, $2, $3, $4, $5, $6)
@@ -69,6 +72,7 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
           DELETE FROM machines
           WHERE last_seen_at < statement_timestamp() - $1 * interval '1 millisecond'
             AND hosts_managed_services IS FALSE AND managed_postgres_peer IS NULL
+            AND NOT EXISTS (SELECT 1 FROM relocated_postgres_peers WHERE machine_id = machines.id AND revoked_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM installation_relocations)
             AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
         `, staleAfterMs);

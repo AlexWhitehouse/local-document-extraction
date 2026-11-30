@@ -1,10 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
-import { type InstallationObjectStore, uploadTransferObject, writeTransferObject } from "./installationObjects";
+import { SourceObjectExistsError, SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
+import { type InstallationObjectStore, uploadTransferObject, verifyTransferObject, writeTransferObject } from "./installationObjects";
 
 type InventoryItem = { size: number; eTag?: string };
+
+type MoveObjectStore = InstallationObjectStore & {
+  verifyOwnership(key: string): Promise<boolean>;
+  deleteOwned(key: string): Promise<void>;
+};
 
 export async function installationObjectInventory(store: InstallationObjectStore, prefix: string) {
   const inventory = new Map<string, InventoryItem>();
@@ -23,7 +28,7 @@ function copyPath(directory: string) {
 }
 
 async function copyObject(
-  source: InstallationObjectStore, target: InstallationObjectStore, oldKey: string, newKey: string, directory: string, signal: AbortSignal,
+  source: InstallationObjectStore, target: MoveObjectStore, oldKey: string, newKey: string, directory: string, signal: AbortSignal,
 ) {
   const object = await source.open(oldKey);
   const file = copyPath(directory);
@@ -36,7 +41,11 @@ async function copyObject(
     try {
       await uploadTransferObject(target, newKey, file, metadata, object.mimeType || "application/octet-stream", signal);
     } catch (error) {
-      throw new Error("Could not verify the copied installation object.", { cause: error });
+      if (!(error instanceof SourceObjectExistsError) || !await target.verifyOwnership(newKey)) {
+        throw new Error("Could not verify the copied installation object.", { cause: error });
+      }
+
+      await verifyTransferObject(target, newKey, metadata, signal);
     }
 
     return metadata.size;
@@ -58,7 +67,7 @@ async function verifyDistinctObjectStores(source: InstallationObjectStore, probe
 }
 
 export async function measureInstallationObjectCopy(
-  source: InstallationObjectStore, target: InstallationObjectStore, prefix: string, inventory: Map<string, InventoryItem>,
+  source: InstallationObjectStore, target: MoveObjectStore, prefix: string, inventory: Map<string, InventoryItem>,
   directory: string, signal: AbortSignal,
 ) {
   const key = `${prefix}transfer-probe-${crypto.randomUUID()}`;
@@ -105,12 +114,12 @@ export async function measureInstallationObjectCopy(
       await rm(file, { force: true });
     }
   } finally {
-    await target.delete(key);
+    await target.deleteOwned(key);
   }
 }
 
 export async function copyInstallationObjects(
-  source: InstallationObjectStore, target: InstallationObjectStore, inventory: Map<string, InventoryItem>,
+  source: InstallationObjectStore, target: MoveObjectStore, inventory: Map<string, InventoryItem>,
   directory: string, signal: AbortSignal,
 ) {
   const copied = new Map<string, InventoryItem>();
@@ -143,7 +152,7 @@ export async function copyInstallationObjects(
 }
 
 export async function reconcileInstallationObjects(
-  source: InstallationObjectStore, target: InstallationObjectStore, prefix: string, copied: Map<string, InventoryItem>,
+  source: InstallationObjectStore, target: MoveObjectStore, prefix: string, copied: Map<string, InventoryItem>,
   directory: string, signal: AbortSignal,
 ) {
   const expected = await installationObjectInventory(source, prefix);
@@ -158,14 +167,17 @@ export async function reconcileInstallationObjects(
     }
   }
 
-  for (const key of copied.keys()) {
-    signal.throwIfAborted();
-
-    if (!expected.has(key)) await target.delete(key);
-  }
-
   await copyInstallationObjects(source, target, missing, directory, signal);
   const actual = await installationObjectInventory(target, prefix);
+
+  for (const key of actual.keys()) {
+    signal.throwIfAborted();
+
+    if (!expected.has(key)) {
+      await target.deleteOwned(key);
+      actual.delete(key);
+    }
+  }
 
   if (expected.size !== actual.size) throw new Error("The destination object count differs.");
 

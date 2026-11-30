@@ -38,12 +38,12 @@ export async function installationDataCommand(installation: Installation, comman
 
   try {
     if (schedule) {
-      await configureExportSchedule(configuration, terminal, `${installation.root}-exports`, () => installationDataBinaries(installation));
+      await configureExportSchedule(configuration, terminal, `${installation.root}-exports`);
     } else if (command === "export") {
       const passphrase = await askArchivePassphrase(terminal, true);
       const binaries = await installationDataBinaries(installation);
       terminal.close();
-      await exportInstallationData(configuration, binaries, resolve(args[1]!), passphrase, cancellation.signal);
+      await exportInstallationData(configuration, join(binaries, "postgres/bin"), resolve(args[1]!), passphrase, cancellation.signal);
       terminal.say(`Installation exported to ${resolve(args[1]!)}.`);
     } else if (command === "move-data") {
       if (args[0] === "--finish") await finishInstallationMove(installation, configuration, terminal, cancellation.signal);

@@ -1397,8 +1397,12 @@ integration("Workspace deletion cannot transfer ownership during a destructive d
     ), "first deletion lease expiry");
     expect(await replacement.claim("workspace")).toBeNull();
     await blocker.query("COMMIT");
-    await erasing;
-    expect(await replacement.claim("workspace")).toMatchObject({ workspace_id: workspace });
+    await expect(erasing).rejects.toThrow("Workspace deletion lease expired or was transferred");
+    const successor = await replacement.claim("workspace");
+
+    if (!successor) throw new Error("Could not reclaim Workspace erasure");
+    expect(successor.workspace_id).toBe(workspace);
+    await erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], { claimToken: successor.claim_token });
     expect(await f.db.get("SELECT 1 FROM test_workspace_erasure")).toBeNull();
     await f.db.run("INSERT INTO test_workspace_erasure VALUES ($1)", workspace);
     await expect(erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], lease))
@@ -1411,6 +1415,72 @@ integration("Workspace deletion cannot transfer ownership during a destructive d
     await f.close();
   }
 });
+
+integration("Workspace vacuum resumes across machines after deleting all rows and skips completed and unaffected tables", async () => {
+  const f = await fixture();
+  const blocker = await f.pg.pool.connect();
+  const first = crypto.randomUUID();
+  const second = crypto.randomUUID();
+  const abort = new AbortController();
+  const tables = ["test_vacuum_first", "test_vacuum_blocked", "test_vacuum_later", "test_vacuum_unaffected"];
+  let erasing: Promise<void> | undefined;
+
+  try {
+    await f.machines.register({ id: first, address: "first", release: "multi-machine-test" });
+    await f.machines.register({ id: second, address: "second", release: "multi-machine-test" });
+
+    for (const table of tables) await f.db.run(`CREATE TABLE ${table} (workspace_id text)`);
+
+    for (const table of tables.slice(0, 3)) await f.db.run(`INSERT INTO ${table} VALUES ($1)`, workspace);
+
+    await f.db.run("INSERT INTO test_vacuum_unaffected VALUES ('other')");
+    await f.db.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, '')", workspace);
+    await blocker.query("BEGIN; LOCK TABLE test_vacuum_blocked IN SHARE UPDATE EXCLUSIVE MODE");
+
+    const jobs = createPostgresDeletionJobs(f.db, first, 60_000);
+    const claim = await jobs.claim("workspace");
+
+    if (!claim) throw new Error("Could not claim Workspace erasure");
+
+    erasing = erasePostgresWorkspaceRows(f.pg.url, workspace, tables, { claimToken: claim.claim_token, signal: abort.signal });
+    void erasing.catch(() => {});
+
+    const vacuumWaiting = () => f.db.get(
+      "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query = 'VACUUM \"test_vacuum_blocked\"'",
+    );
+
+    await until(vacuumWaiting, "VACUUM to wait for a conflicting lock");
+    expect(await f.db.get("SELECT 1 FROM test_vacuum_later")).toBeNull();
+
+    const readProgress = () => f.db.get(`
+      SELECT database_rows_erased, pending_vacuum_tables FROM workspace_deletion_intents WHERE workspace_id = $1
+    `, workspace);
+
+    expect(await readProgress()).toEqual({
+      database_rows_erased: true, pending_vacuum_tables: ["test_vacuum_blocked", "test_vacuum_later"],
+    });
+    await Bun.sleep(10_100);
+    expect(await vacuumWaiting()).not.toBeNull();
+    abort.abort(new Error("Maintenance interrupted"));
+    await expect(erasing).rejects.toThrow("Maintenance interrupted");
+    await jobs.retry(claim, 0);
+
+    // A retry would block if it vacuumed either of these tables again.
+    await blocker.query("COMMIT; BEGIN; LOCK TABLE test_vacuum_first, test_vacuum_unaffected IN SHARE UPDATE EXCLUSIVE MODE");
+    const successor = await createPostgresDeletionJobs(f.db, second, 60_000).claim("workspace");
+
+    if (!successor) throw new Error("Could not reclaim Workspace erasure");
+    await erasePostgresWorkspaceRows(f.pg.url, workspace, tables, { claimToken: successor.claim_token });
+    expect(await readProgress()).toEqual({ database_rows_erased: true, pending_vacuum_tables: [] });
+    expect(await f.db.get("SELECT workspace_id FROM test_vacuum_unaffected")).toEqual({ workspace_id: "other" });
+  } finally {
+    abort.abort();
+    await blocker.query("ROLLBACK");
+    blocker.release();
+    await erasing?.catch(() => {});
+    await f.close();
+  }
+}, 25_000);
 
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
