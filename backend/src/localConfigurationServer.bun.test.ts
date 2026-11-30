@@ -39,7 +39,7 @@ test("the real server publishes runtime capabilities and keeps analytics disable
         mailDelivery: "local",
       },
       limits: { maxSourceFileBytes: 512 },
-      sourceStorage: { configured: false, retainsOriginals: false },
+      sourceStorage: { configured: true, retainsOriginals: false },
     });
     expect(JSON.stringify(config)).not.toContain("private-");
 

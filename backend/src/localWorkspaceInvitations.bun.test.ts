@@ -3,7 +3,7 @@ import { readTextFieldsResponse, readUserResponse } from "./testing/responseFixt
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 

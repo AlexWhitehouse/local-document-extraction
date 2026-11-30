@@ -1,3 +1,4 @@
+import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { isJsonObject, isString, parseJson, type JsonValue } from "../../shared/json";
@@ -33,7 +34,8 @@ import { commitProductWrite } from "./localProductWriteBatch";
 import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { newOriginalRetentionBlocker, type WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { LocalWorkspaceOperationError } from "./localWorkspaceProductOperations";
@@ -65,6 +67,7 @@ export function handleTemplateGeneration({
 
   return withAuthorizedProductStore(product, request, async ({ store, signal: workspaceSignal, workspace }) => {
     let temporaryPath: string | undefined;
+    let releaseStagedObject: (() => Promise<void>) | undefined;
     const signal = AbortSignal.any([request.signal, workspaceSignal]);
 
     try {
@@ -85,9 +88,11 @@ export function handleTemplateGeneration({
         stateDirectory,
         maxSourceFileBytes: maximumBytes,
         purpose: "template-generation",
+        staging: product.sourceFileStore.staging && { store: product.sourceFileStore.staging, workspaceId: workspace.id },
       });
 
       temporaryPath = sample.source.temporaryPath;
+      releaseStagedObject = sample.source.releaseStagedObject;
 
       if (sample.source.mimeType === "application/pdf") {
         await countLocalSourceFilePages(sample.source.mimeType, temporaryPath, signal);
@@ -125,6 +130,7 @@ export function handleTemplateGeneration({
       return errorResponse(500, "template_generation_failed", "Template generation failed. Please try again.");
     } finally {
       if (temporaryPath) await rm(temporaryPath, { force: true });
+      await releaseStagedObject?.().catch(() => {});
     }
   });
 }
@@ -310,6 +316,7 @@ export function handleLocalDocumentSubmission({
         let sourceByteSize: number;
         let sourceBytes: ArrayBuffer;
         let temporaryPath: string | null = null;
+        let releaseStagedObject: (() => Promise<void>) | undefined;
         let templateId: string | null;
         let templateTags: string[] = [];
         let pages: number[] | null = null;
@@ -320,6 +327,7 @@ export function handleLocalDocumentSubmission({
             maxSourceFileBytes: maximumBytes,
             request: new Request(request, { signal }),
             stateDirectory,
+            staging: sourceFileStore.staging && { store: sourceFileStore.staging, workspaceId },
           });
 
           templateId = streamed.templateId;
@@ -329,6 +337,7 @@ export function handleLocalDocumentSubmission({
           sourceName = streamed.source.name.trim() || null;
           sourceByteSize = streamed.source.size;
           temporaryPath = streamed.source.temporaryPath;
+          releaseStagedObject = streamed.source.releaseStagedObject;
         } else {
           const validated = await validateExtractRequest(request, maximumBytes);
           templateId = validated.templateId;
@@ -379,30 +388,38 @@ export function handleLocalDocumentSubmission({
           const jobId = submissionId ?? newId(isPacket ? "pkt" : "job");
           const submittedAt = nowIso();
 
-          const sourceFileKey = temporaryPath
-            ? await sourceFileStore.promoteTemporary!({ workspaceId, jobId, mimeType: sourceMimeType, temporaryPath })
-            : await sourceFileStore.write({ workspaceId, jobId, mimeType: sourceMimeType, bytes: sourceBytes! });
+          const persistOriginal = (file: Blob | null | undefined) => publishRetainedOriginal({
+            product, destination, workspaceId, jobId, file, sourceMimeType, signal, ownerKind: isPacket ? "packet" : "job",
+          });
 
-          temporaryPath = null;
+          let retainedObjectKey: string | null = null;
+          let sourceFileKey: string;
+
+          if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
+            const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
+            sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: sourceByteSize });
+            retainedObjectKey = await persistOriginal(file).catch(async (error) => {
+              await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+              throw error;
+            });
+          } else {
+            sourceFileKey = temporaryPath
+              ? await sourceFileStore.promoteTemporary!({ workspaceId, jobId, mimeType: sourceMimeType, temporaryPath })
+              : await sourceFileStore.write({ workspaceId, jobId, mimeType: sourceMimeType, bytes: sourceBytes! });
+
+            temporaryPath = null;
+
+            if (sourceRetained && storage.provider === "s3") {
+              try {
+                retainedObjectKey = await persistOriginal(await sourceFileStore.open?.(sourceFileKey));
+              } catch (error) {
+                await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+                throw error;
+              }
+            }
+          }
+
           sourceBytes = new ArrayBuffer(0);
-
-          const retainedObjectKey =
-            sourceRetained && storage.provider === "s3"
-              ? await publishRetainedOriginal({
-                  product,
-                  destination,
-                  workspaceId,
-                  jobId,
-                  sourceFileKey,
-                  sourceMimeType,
-                  signal,
-                  ownerKind: isPacket ? "packet" : "job",
-                }).catch(async (error) => {
-                  // No product row owns the promoted working copy until publication succeeds.
-                  await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
-                  throw error;
-                })
-              : null;
 
           if (isPacket) {
             let packet;
@@ -576,13 +593,14 @@ export function handleLocalDocumentSubmission({
           });
         } finally {
           if (temporaryPath) await rm(temporaryPath, { force: true });
+          await releaseStagedObject?.().catch(() => {});
         }
       } catch (error) {
-        if (error instanceof SourceStorageUnavailableError) {
+        if (error instanceof SourceStorageUnavailableError || error instanceof SourceObjectUnavailableError) {
           return errorResponse(
             503,
             "source_storage_unavailable",
-            "The original document couldn't be saved. Please try again.",
+            "The document couldn't be saved. Please try again.",
             { "cache-control": "no-store", "retry-after": "5" },
           );
         }
@@ -904,7 +922,7 @@ async function publishRetainedOriginal({
   destination,
   workspaceId,
   jobId,
-  sourceFileKey,
+  file,
   sourceMimeType,
   signal,
   ownerKind,
@@ -914,12 +932,11 @@ async function publishRetainedOriginal({
   workspaceId: string;
   jobId: string;
   ownerKind: "job" | "packet";
-  sourceFileKey: string;
+  file: Blob | null | undefined;
   sourceMimeType: string;
   signal: AbortSignal;
 }): Promise<string> {
   const objects = product.sourceObjects;
-  const file = objects && destination && (await product.sourceFileStore.open?.(sourceFileKey));
 
   if (!objects || !destination || !file) {
     throw new SourceStorageUnavailableError("Object storage is not available for retained originals");

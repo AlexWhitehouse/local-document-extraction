@@ -8,12 +8,12 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { createLocalSourceFileRetention } from "./localSourceFileRetention";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";

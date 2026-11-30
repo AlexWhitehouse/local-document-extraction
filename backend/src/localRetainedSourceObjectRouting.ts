@@ -53,6 +53,7 @@ export function createLocalRetainedSourceObjects({
   manifest,
   destinations,
   installation,
+  installationObjectStore,
   namespace,
   overridesEnabled = true,
   createStore = (configuration) => createS3SourceObjectStore(configuration),
@@ -60,8 +61,9 @@ export function createLocalRetainedSourceObjects({
 }: {
   manifest: LocalRetainedSourceObjects["manifest"] & Pick<LocalSourceObjectManifest, "destinationOf">;
   destinations?: Pick<LocalSourceStorageDestinations, "current" | "get" | "configuration">;
-  /** The installation's own bucket; undefined unless SOURCE_STORAGE_PROVIDER=s3. */
+  /** The installation's own bucket; optional in tests. */
   installation: S3SourceStorageConfiguration | undefined;
+  installationObjectStore?: SourceObjectStore;
   namespace: string;
   /** False when the operator turned Workspace storage off: new uploads ignore saved Workspace buckets. */
   overridesEnabled?: boolean;
@@ -76,7 +78,7 @@ export function createLocalRetainedSourceObjects({
   const clients = new Map<string, { version: string; store: SourceObjectStore }>();
   const activeReads = new Map<string, number>();
   const holds = new Map<string, number>();
-  const installationStore = installation ? createStore(installation) : null;
+  const installationStore = installationObjectStore ?? (installation ? createStore(installation) : null);
 
   const storeFor = (destinationId: string): SourceObjectStore => {
     if (destinationId === INSTALLATION_DESTINATION_ID) {

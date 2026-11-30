@@ -240,7 +240,7 @@ function fixture(
     vault,
     queue,
     stateDirectory,
-    files: () => readdirSync(join(stateDirectory, "temporary", "evaluations")),
+    files: () => readdirSync(join(stateDirectory, "scratch", "active", "evaluations")),
   };
 }
 

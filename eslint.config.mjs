@@ -66,6 +66,11 @@ const s3Imports = [
   { name: "aws4fetch", message: "Sign S3 bucket requests through s3Client.ts." },
 ];
 
+const bunS3Globals = {
+  selector: "MemberExpression[object.name='Bun']:matches([property.name=/^(S3Client|s3)$/], [property.value=/^(S3Client|s3)$/])",
+  message: "Create and use S3 clients through s3Client.ts.",
+};
+
 function backendLibraryImports(paths, workbooks = false) {
   return ["error", workbooks
     ? {
@@ -187,19 +192,31 @@ export default tseslint.config(
   {
     // Product API errors share one envelope; protocol owners render their own.
     files: ["backend/src/**/*.ts"],
-    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**", "backend/src/s3Client.ts"],
     rules: {
-      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport],
+      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport, bunS3Globals],
     },
+  },
+  {
+    files: ["backend/src/s3Client.ts"],
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport] },
   },
   {
     // The error envelope's owner and the JSON-RPC and OAuth protocol owners keep the other backend rules.
     files: errorProtocolOwners,
-    rules: { "no-restricted-syntax": ["error", sqliteConnection, workbookDynamicImport] },
+    rules: { "no-restricted-syntax": ["error", sqliteConnection, workbookDynamicImport, bunS3Globals] },
   },
   {
     files: sqliteOwners,
-    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport] },
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport, bunS3Globals] },
+  },
+  {
+    files: ["scripts/**/*.ts"],
+    ignores: ["scripts/**/*.test.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": ["error", { paths: s3Imports }],
+      "no-restricted-syntax": ["error", bunS3Globals],
+    },
   },
   {
     files: ["backend/**/*.test.ts"],

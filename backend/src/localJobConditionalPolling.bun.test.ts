@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore } from "./localWorkspaceProductStore";

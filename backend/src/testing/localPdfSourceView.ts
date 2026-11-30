@@ -1,8 +1,8 @@
 import { publishSourceDirectory, syncSourceContents } from "./localSourcePublication";
 import { link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { isJsonObject, isString, parseJson } from "../../shared/json";
-import { validatePdfPageSelection } from "./lib/pdfPageOperations";
+import { isJsonObject, isString, parseJson } from "../../../shared/json";
+import { validatePdfPageSelection } from "../lib/pdfPageOperations";
 
 export type LocalPdfSourceView = { path: string; pages: number[]; identity: string };
 

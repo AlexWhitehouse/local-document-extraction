@@ -8,7 +8,7 @@ import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";

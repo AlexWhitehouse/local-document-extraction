@@ -8,12 +8,12 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import type { LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import { createSignedInUser } from "./testing/localAuthTestClient";
@@ -341,7 +341,7 @@ for (const streamed of [true, false]) {
     expect((await submit([new File(["[]"], "tags.json", { type: "application/json" })])).status).toBe(400);
     expect((await submit(['["existing"]'], false)).status).toBe(202);
 
-    if (streamed) expect(readdirSync(join(f.stateDirectory, "temporary", "submissions"))).toEqual([]);
+    if (streamed) expect(readdirSync(join(f.stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
     expect(JSON.stringify(f.analytics)).not.toContain("unknown future tag");
   });
 }

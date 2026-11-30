@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, rename, rm, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
+import type { SourceStaging } from "../sourceFileStore";
 import type { Database } from "bun:sqlite";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -20,46 +20,45 @@ import { findMcpSubmissionResult, registerMcpTool, type McpToolContext } from ".
 type Upload = {
   id: string; grant_id: string; workspace_id: string; scope: "documents:submit" | "templates:write";
   status: "pending" | "uploading" | "uploaded" | "consumed"; name: string | null; mime_type: string | null;
-  size: number | null; expires_at: string; operation_id: string | null;
+  size: number | null; expires_at: string; operation_id: string | null; object_key: string | null;
 };
 
 export type McpUploadStore = ReturnType<typeof createMcpUploadStore>;
 
-export function createMcpUploadStore(database: Database, stateDirectory: string) {
-  const directory = join(stateDirectory, "temporary", "mcp-uploads");
+export function createMcpUploadStore(database: Database, staging: SourceStaging) {
   database.exec(`CREATE TABLE IF NOT EXISTS mcp_uploads (
     id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, workspace_id TEXT NOT NULL, scope TEXT NOT NULL,
-    status TEXT NOT NULL, name TEXT, mime_type TEXT, size INTEGER, expires_at TEXT NOT NULL, operation_id TEXT
+    status TEXT NOT NULL, name TEXT, mime_type TEXT, size INTEGER, expires_at TEXT NOT NULL, operation_id TEXT, object_key TEXT
   );`);
+
+  if (!database.query("SELECT 1 FROM pragma_table_info('mcp_uploads') WHERE name='object_key'").get())
+    database.exec("ALTER TABLE mcp_uploads ADD COLUMN object_key TEXT");
 
   function get(id: string): Upload | null {
     return database.query<Upload, [string]>("SELECT * FROM mcp_uploads WHERE id = ?").get(id);
   }
 
-  function path(upload: Upload): string { return join(directory, `${upload.id}.source`); }
+  async function remove(upload: Upload) {
+    if (upload.object_key) await staging.delete(upload.object_key);
+  }
 
   async function sweep(): Promise<void> {
     const expired = database.query<Upload, [string]>(`SELECT u.* FROM mcp_uploads u LEFT JOIN mcp_grants g ON g.id=u.grant_id
       WHERE u.expires_at <= ? OR g.id IS NULL OR g.revoked_at IS NOT NULL LIMIT 100`).all(new Date().toISOString());
 
     for (const upload of expired) {
-      await rm(path(upload), { force: true });
+      await remove(upload);
       database.query("DELETE FROM mcp_uploads WHERE id = ?").run(upload.id);
     }
 
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-
-    for (const name of await readdir(directory)) {
-      if (!name.endsWith(".upload")) continue;
-      const file = join(directory, name);
-      const details = await stat(file);
-
-      if (details.mtimeMs < Date.now() - 3600_000) await rm(file, { force: true });
-    }
   }
 
   return {
-    get, path, sweep,
+    get, remove, sweep,
+    staging,
+    async open(upload: Upload) {
+      return upload.object_key ? staging.open(upload.object_key) : null;
+    },
     create(actor: DelegatedActor, scope: Upload["scope"]): Upload {
       const count = database.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM mcp_uploads WHERE grant_id = ? AND status != 'consumed'").get(actor.grantId)?.count ?? 0;
 
@@ -81,9 +80,9 @@ export function createMcpUploadStore(database: Database, stateDirectory: string)
         .run(id, new Date().toISOString()).changes === 1;
     },
     release(id: string): void { database.query("UPDATE mcp_uploads SET status='pending' WHERE id=? AND status='uploading'").run(id); },
-    save(id: string, source: { name: string; mimeType: string; size: number }): void {
-      database.query("UPDATE mcp_uploads SET status='uploaded',name=?,mime_type=?,size=? WHERE id=? AND status='uploading'")
-        .run(source.name, source.mimeType, source.size, id);
+    save(id: string, source: { name: string; mimeType: string; size: number }, objectKey: string): boolean {
+      return database.query("UPDATE mcp_uploads SET status='uploaded',name=?,mime_type=?,size=?,object_key=? WHERE id=? AND status='uploading' AND expires_at>?")
+        .run(source.name, source.mimeType, source.size, objectKey, id, new Date().toISOString()).changes === 1;
     },
     consume(id: string, operationId: string): boolean {
       return database.query("UPDATE mcp_uploads SET status='consumed',operation_id=? WHERE id=? AND status='uploaded' AND expires_at>? ")
@@ -138,24 +137,33 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
   return context.runtime.admission.run(request, async () => {
     if (!uploads.claim(upload.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
     let temporaryPath: string | null = null;
+    let objectKey: string | null = null;
 
     try {
-      const parsed = await parseLocalMultipartSubmission({ request, maxSourceFileBytes: maximumBytes, stateDirectory: context.product.stateDirectory, purpose: "mcp-upload" });
+      const parsed = await parseLocalMultipartSubmission({
+        request, maxSourceFileBytes: maximumBytes, stateDirectory: context.product.stateDirectory, purpose: "mcp-upload",
+        staging: { store: uploads.staging, workspaceId: upload.workspace_id },
+      });
+
       temporaryPath = parsed.source.temporaryPath;
       await countLocalSourceFilePages(parsed.source.mimeType, temporaryPath, request.signal);
       assertMcpBrowserSession(session);
       requireUpload(context, uploads, upload.id);
-      await rename(temporaryPath, uploads.path(upload));
-      temporaryPath = null;
+      objectKey = await uploads.staging.put({
+        workspaceId: upload.workspace_id, purpose: "mcp-upload",
+        file: Bun.file(temporaryPath), mimeType: parsed.source.mimeType,
+      });
       requireUpload(context, uploads, upload.id);
-      uploads.save(upload.id, parsed.source);
+
+      if (!uploads.save(upload.id, parsed.source, objectKey)) throw new HttpError(410, "mcp_upload_expired", "This upload request expired.");
 
       return Response.json({ id: upload.id, status: "uploaded", source_ref: upload.id });
     } catch (error) {
-      if (temporaryPath) await rm(temporaryPath, { force: true });
-      await rm(uploads.path(upload), { force: true });
+      if (objectKey) await uploads.staging.delete(objectKey).catch(() => {});
       uploads.release(upload.id);
       throw error;
+    } finally {
+      if (temporaryPath) await rm(temporaryPath, { force: true });
     }
   });
 }
@@ -192,7 +200,7 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
       const upload = requireUpload(context, uploads, args.source_ref, "documents:submit");
 
       if (upload.status !== "uploaded") throw new HttpError(409, "mcp_upload_used", "Finish the upload before submitting it.");
-      const form = sourceForm(uploads, upload);
+      const form = await sourceForm(uploads, upload);
 
       if (args.template_id) form.set("template_id", args.template_id);
 
@@ -219,7 +227,7 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
 
         const output = await approvalResponse(response);
         context.operations.complete(operation.id, output);
-        await rm(uploads.path(upload), { force: true });
+        await uploads.remove(upload);
 
         return { ...output, request_id: operation.id, poll_after_seconds: 2 };
       } catch (error) {
@@ -233,7 +241,7 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
       const upload = requireUpload(context, uploads, source_ref, "templates:write");
 
       if (upload.status !== "uploaded") throw new HttpError(409, "mcp_upload_used", "Finish the sample upload first.");
-      const form = sourceForm(uploads, upload);
+      const form = await sourceForm(uploads, upload);
 
       if (instructions) form.set("instructions", instructions);
       const request = new Request(context.url("/v1/templates/generate"), { method: "POST", body: form, signal: context.signal });
@@ -249,7 +257,7 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
       if (payload.jobId) context.assert("documents:read");
 
       if (payload.useRetainedSource) context.assert("sources:read");
-      const form = source_ref ? sourceForm(uploads, requireUpload(context, uploads, source_ref, "templates:write")) : new FormData();
+      const form = source_ref ? await sourceForm(uploads, requireUpload(context, uploads, source_ref, "templates:write")) : new FormData();
       form.set("payload", JSON.stringify(payload));
       const request = new Request(context.url("/v1/templates/assist"), { method: "POST", body: form, signal: context.signal });
 
@@ -310,17 +318,20 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   context.operations.fail(operationId, errorCode);
 
-  if (uploads.consumedBy(upload.id, operationId)) await rm(uploads.path(upload), { force: true });
+  if (uploads.consumedBy(upload.id, operationId)) await uploads.remove(upload);
 }
 
 function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {
   return { ...context.product, delegation: { actor: context.actor, grants: context.authorization.grants, scope } };
 }
 
-function sourceForm(uploads: McpUploadStore, upload: Upload): FormData {
+async function sourceForm(uploads: McpUploadStore, upload: Upload): Promise<FormData> {
   if (upload.status !== "uploaded" || !upload.mime_type) throw new HttpError(409, "mcp_upload_used", "Finish the file upload first.");
   const form = new FormData();
-  form.set("document", Bun.file(uploads.path(upload), { type: upload.mime_type }), upload.name ?? "document");
+  const file = await uploads.open(upload);
+
+  if (!file) throw new HttpError(410, "mcp_upload_expired", "This upload is no longer available.");
+  form.set("document", file.slice(0, file.size, upload.mime_type), upload.name ?? "document");
 
   return form;
 }

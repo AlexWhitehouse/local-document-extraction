@@ -4,6 +4,7 @@ import { isJsonObject, parseJson } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import { boundLocalApiBody } from "../localApiBodyLimit";
 import type { ProductServices } from "../localProductHttpAccess";
+import type { SourceStaging } from "../sourceFileStore";
 import { publicDocumentPacket } from "../localDocumentProcessingHttp";
 import type { McpAuthorization } from "./authorization";
 import type { DelegatedActor } from "./grants";
@@ -23,10 +24,10 @@ const paging = { cursor: z.string().max(2048).optional(), limit: z.number().int(
 
 const cursorSchema = z.object({ createdAt: z.string(), jobId: z.string() });
 
-export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; runtime: McpRuntimeServices }) {
-  const { product, authorization } = input;
+export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; staging: SourceStaging; runtime: McpRuntimeServices }) {
+  const { product, authorization, staging } = input;
   const operations = createMcpOperationStore(authorization.database);
-  const uploads = createMcpUploadStore(authorization.database, product.stateDirectory);
+  const uploads = createMcpUploadStore(authorization.database, staging);
   const maintain = createMcpMaintenance(authorization, uploads);
 
   function contextFor(actor: DelegatedActor, signal: AbortSignal): McpToolContext {

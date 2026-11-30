@@ -1,56 +1,18 @@
-import { sourceFileExtension } from "../../shared/sourceFileTypes";
+import { sourceFileExtension } from "../../../shared/sourceFileTypes";
 import { publishSourceFile } from "./localSourcePublication";
 import { readPdfSourceView, writePdfSourceView, deletePdfSourceView, type LocalPdfSourceView } from "./localPdfSourceView";
-import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
-import { evaluationStagingDirectory } from "./localEvaluationStaging";
+import { materializePdfPages, validatePdfPageSelection } from "../lib/pdfPageOperations";
+import { evaluationStagingDirectory } from "../localEvaluationStaging";
 import { mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 
-export type LocalEvaluationDocumentDirectory = {
-  workspaceId: string;
-  documentId: string;
-  /** The original in the directory, or null when a save was interrupted before it landed. */
-  sourceFileKey: string | null;
-  modifiedAtMs: number;
-};
+import type { LocalEvaluationDocumentDirectory, LocalSourceFileStore } from "../sourceFileStore";
 
-export type LocalSourceFileStore = {
-  delete(sourceFileKey: string): Promise<void>;
-  resolveProcessingSource?(sourceFileKey: string): Promise<{ path: string; pages?: number[]; identity: string }>;
-  createPdfView?(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[] }): Promise<string>;
-  eraseWorkspace(workspaceId: string): Promise<void>;
-  /** Moves a library save's own upload into its Saved Evaluation document directory. */
-  promoteEvaluationDocument?(input: {
-    workspaceId: string;
-    documentId: string;
-    mimeType: string;
-    temporaryPath: string;
-  }): Promise<string>;
-  /** Library directories in a stable order, starting after `after` (`<workspaceId>/<documentId>`), so sweeps can resume. */
-  listEvaluationDocumentDirectories?(input: {
-    limit: number;
-    after?: string | null;
-  }): Promise<LocalEvaluationDocumentDirectory[]>;
-  deleteEvaluationDocumentDirectory?(input: { workspaceId: string; documentId: string }): Promise<void>;
-  open?(sourceFileKey: string): Promise<Blob | null>;
-  promoteTemporary?(input: {
-    workspaceId: string;
-    jobId: string;
-    mimeType: string;
-    temporaryPath: string;
-  }): Promise<string>;
-  read(sourceFileKey: string): Promise<Uint8Array | null>;
-  write(input: {
-    workspaceId: string;
-    jobId: string;
-    mimeType: string;
-    bytes: ArrayBuffer | Uint8Array;
-  }): Promise<string>;
-};
+export type { LocalSourceFileStore } from "../sourceFileStore";
 
 export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }): LocalSourceFileStore {
   const rootDirectory = resolve(stateDirectory, "source-files");
-  const temporaryDirectory = resolve(stateDirectory, "temporary", "submissions");
+  const temporaryDirectory = resolve(stateDirectory, "scratch", "active", "submissions");
   const libraryTemporaryDirectory = evaluationStagingDirectory(stateDirectory, "evaluation-document");
 
   const openSource = async (sourceFileKey: string): Promise<Blob | null> => {

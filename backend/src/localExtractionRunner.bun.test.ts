@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import {
   createConfiguredTestProductStore as createLocalWorkspaceProductStore,
   configureTestWorkspace,
@@ -262,7 +262,7 @@ test("the local extraction runner records durable failures for missing Source fi
     expect(productStore.getExtractionJob("job_missing_source")).toMatchObject({
       status: "failed",
       error_code: "missing_source_file",
-      error_message: "Source file is missing from local storage",
+      error_message: "Source file is missing from storage",
       model_name: "failure/model",
       results: [],
     });

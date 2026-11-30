@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { createLocalAuth, localTrustedOrigins } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import type { LocalMailMessage } from "./localMailSink";
 
 test("email/password sign-up captures an Account email verification link", async () => {

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalAuth } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl, invitationEmailResendPolicy } from "./localWorkspaceControl";
 import { createLocalMailSink, type LocalMailMessage, type LocalMailSink } from "./localMailSink";
 import { createCloudflareMailSink } from "./cloudflareMailSink";

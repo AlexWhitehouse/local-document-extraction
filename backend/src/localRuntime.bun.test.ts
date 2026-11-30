@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, mock } from "bun:test";
 
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 const temporaryDirectories: string[] = [];
 
@@ -35,7 +35,7 @@ describe("local Bun runtime", () => {
 
     await ensureLocalStateDirectories(stateDirectory);
 
-    const directories = ["data", "data/workspaces", "source-files/workspaces", "mail", "analytics"];
+    const directories = ["data", "data/workspaces", "mail", "analytics"];
 
     await Promise.all(
       directories.map(async (directory) => {

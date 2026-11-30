@@ -29,7 +29,7 @@ import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createInstallationSourceFiles } from "./installationSourceFiles";
 import { createLocalSourceFileRetention } from "./localSourceFileRetention";
 import { createLocalSubmissionAdmission } from "./localSubmissionAdmission";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
@@ -40,6 +40,10 @@ import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurren
 const configuration = readLocalConfiguration();
 
 requireInstallationSecrets(configuration);
+
+const s3SourceStorage = configuration.objectStorage;
+
+if (!s3SourceStorage) throw new Error("Installation object storage requires DOCUMENT_EXTRACTION_S3_* settings.");
 
 const {
   assetsDirectory,
@@ -216,7 +220,13 @@ const localWorkspaceProductOperations = createLocalWorkspaceProductOperations();
 
 const localProductStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
 
-const localSourceFiles = createLocalSourceFileStore({ stateDirectory });
+const sourceObjectManifest = localAuth.sourceObjectManifest;
+
+const localSourceFiles = createInstallationSourceFiles({
+  stateDirectory,
+  configuration: s3SourceStorage,
+  namespace: sourceObjectManifest.namespace(),
+});
 
 const localResourceController = createLocalResourceController({
   adaptive: extractionAdaptiveConcurrency,
@@ -251,14 +261,10 @@ const localSubmissionAdmission = createLocalSubmissionAdmission({
 
 const localRuntimeRequestDrain = createLocalRuntimeRequestDrain();
 
-const sourceObjectManifest = localAuth.sourceObjectManifest;
-
 const sourceStorageDestinations = localAuth.sourceStorageDestinations;
 
-const s3SourceStorage = configuration.sourceStorage.s3;
-
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
-sourceObjectManifest.assertDestination(s3SourceStorage ? sourceObjectDestination(s3SourceStorage) : null);
+sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
 
 // Routing is needed whenever any bucket can hold originals: the installation's, or one a Workspace saved
 // earlier and whose objects are still readable even after Workspace storage is turned off.
@@ -266,6 +272,7 @@ const retainedSourceObjects = createLocalRetainedSourceObjects({
   manifest: sourceObjectManifest,
   destinations: sourceStorageDestinations,
   installation: s3SourceStorage,
+  installationObjectStore: localSourceFiles.objects,
   namespace: sourceObjectManifest.namespace(),
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
 });
@@ -397,6 +404,8 @@ runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
 
 runRecurringWork("Evaluation library cleanup", localEvaluationDocuments.sweep);
 
+runRecurringWork("Source staging cleanup", localSourceFiles.sweepStaging);
+
 const extractionReconcileTimer = setInterval(() => {
   runRecurringWork("Local extraction reconciliation", localExtractionRunner.recover);
 }, extractionReconcileIntervalMs);
@@ -404,6 +413,7 @@ const extractionReconcileTimer = setInterval(() => {
 const sourceRetentionTimer = setInterval(() => {
   runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
   runRecurringWork("Evaluation library cleanup", localEvaluationDocuments.sweep);
+  runRecurringWork("Source staging cleanup", localSourceFiles.sweepStaging);
 }, sourceRetentionSweepIntervalMs);
 
 // Remote cleanup runs in the background and never blocks startup, uploads or deletion responses.
@@ -431,6 +441,7 @@ const localEvaluations = createLocalEvaluations({
   retryDelayMs: extractionRetryDelayMs,
   onGatewayOutcome: localResourceController.recordGatewayOutcome,
   libraryDocuments: localEvaluationDocuments.sources,
+  sourceStaging: localSourceFiles.staging,
 });
 
 const application = createLocalApplication({

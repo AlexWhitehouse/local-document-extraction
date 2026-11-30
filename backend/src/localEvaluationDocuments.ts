@@ -27,7 +27,7 @@ import { createEvaluationStaging, evaluationStagingDirectory } from "./localEval
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
@@ -218,6 +218,7 @@ export function createLocalEvaluationDocuments({
     return access.run({ workspaceId, mode: "create" }, async ({ store, signal: workspaceSignal }) => {
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
       let temporaryPath: string | null = null;
+      let releaseStagedObject: (() => Promise<void>) | undefined;
 
       try {
         const upload = await staging.stageUpload(() =>
@@ -225,11 +226,13 @@ export function createLocalEvaluationDocuments({
             request: new Request(request, { signal }),
             stateDirectory,
             purpose: "evaluation-document",
+            staging: sourceFileStore.staging && { store: sourceFileStore.staging, workspaceId },
             maxSourceFileBytes: workspace.max_source_file_bytes ?? maxSourceFileBytes,
           }),
         );
 
         temporaryPath = upload.source.temporaryPath;
+        releaseStagedObject = upload.source.releaseStagedObject;
 
         const metadata = parseSaveMetadata(upload.metadata!);
         const bytes = await Bun.file(temporaryPath).arrayBuffer();
@@ -382,6 +385,8 @@ export function createLocalEvaluationDocuments({
           await rm(temporaryPath, { force: true }).catch(() => {});
           staging.release(temporaryPath);
         }
+
+        await releaseStagedObject?.().catch(() => {});
       }
       // Every exit releases the held bucket, including replays, rejections and failed uploads.
     }).finally(() => destination?.release());

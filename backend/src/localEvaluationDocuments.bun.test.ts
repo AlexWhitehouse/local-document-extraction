@@ -9,11 +9,11 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
@@ -410,7 +410,7 @@ test("a retried save returns the committed entry, a changed payload conflicts, a
   expect(await (await h.call(h.owner)).json()).toEqual({ documents: [], next_cursor: null });
   expect(await h.libraryFiles()).toEqual([]);
   // Temporary uploads of replayed and rejected saves are all released.
-  expect(await readdir(join(h.stateDirectory, "temporary", "evaluation-documents"))).toEqual([]);
+  expect(await readdir(join(h.stateDirectory, "scratch", "active", "evaluation-documents"))).toEqual([]);
 
   // Receipts hold only identities and a digest: no document name, answers or file content.
   const lease = h.productStoreRegistry.acquire({ workspaceId: h.workspace.id, mode: "existing" })!;
@@ -535,7 +535,7 @@ test("a missing original is distinguished from temporarily unreachable storage w
       workspaceId: h.workspace.id,
       documentId: document.id,
       maxBytes: 1024,
-      destinationPath: join(h.stateDirectory, "temporary", "evaluations", "copy.upload"),
+      destinationPath: join(h.stateDirectory, "scratch", "active", "evaluations", "copy.upload"),
       signal: new AbortController().signal,
     }),
   ).toEqual({ ok: false, reason: "unavailable" });
@@ -558,7 +558,7 @@ test("the temporary runner copies saved originals only while the entry exists", 
   const bytes = new Uint8Array([137, 80, 78, 71, 13, 10]);
   const { document } = await h.saved(h.owner, { bytes, fileName: "scan.png" });
   const input = { workspaceId: h.workspace.id, documentId: document.id, signal: new AbortController().signal };
-  const destination = (name: string) => join(h.stateDirectory, "temporary", "evaluations", name);
+  const destination = (name: string) => join(h.stateDirectory, "scratch", "active", "evaluations", name);
   await Bun.write(destination(".keep"), "");
   expect(h.library.sources.exists(input)).toBe(true);
   expect(
@@ -621,5 +621,5 @@ test("invalid saves are rejected without creating an entry or keeping an upload"
   await invalid(h.saveForm({ type: "text/plain", fileName: "notes.txt" }), "invalid_document");
   expect(await (await h.call(h.owner)).json()).toEqual({ documents: [], next_cursor: null });
   expect(await h.libraryFiles()).toEqual([]);
-  expect(await readdir(join(h.stateDirectory, "temporary", "evaluation-documents"))).toEqual([]);
+  expect(await readdir(join(h.stateDirectory, "scratch", "active", "evaluation-documents"))).toEqual([]);
 });

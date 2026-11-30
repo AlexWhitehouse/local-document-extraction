@@ -508,7 +508,7 @@ describe("macOS/Linux release installer", () => {
           ["From email address (on your onboarded domain): ", "sender@example.com\n"],
           ["From name [Document Extraction]: ", "Installer Test\n"],
           ["email and password? [Y/n]: ", "y\n"],
-          ["Keep original documents? (none, local or s3) [none]: ", "local\n"],
+          ["Keep original documents? [y/N]: ", "y\n"],
         ],
         {
           cwd: repository,
@@ -539,7 +539,7 @@ describe("macOS/Linux release installer", () => {
         google: true,
         verify: true,
         provider: "cloudflare",
-        storage: { provider: "local", originalRetentionEnabled: true, workspaceOverridesEnabled: true },
+        storage: { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: true },
         secret: googleSecret,
         token: emailToken,
       });

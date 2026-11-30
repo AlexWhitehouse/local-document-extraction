@@ -16,7 +16,7 @@ import {
 } from "../../shared/documentSearch";
 import { readModelCallUsage } from "./consumer/modelUsage";
 import type { FieldDefinition } from "./lib/types";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";

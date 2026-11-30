@@ -22,7 +22,7 @@ import {
 } from "../src/localExtractionQueue";
 import { createLocalExtractionRunner } from "../src/testing/processingAdapter";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
-import { createLocalSourceFileStore } from "../src/localSourceFileStore";
+import { createLocalSourceFileStore } from "../src/testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../src/localWorkspaceProductOperations";
 import { createLocalWorkspaceProductStore } from "../src/localWorkspaceProductStore";

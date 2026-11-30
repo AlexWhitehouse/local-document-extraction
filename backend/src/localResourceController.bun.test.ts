@@ -8,10 +8,10 @@ import { createLocalResourceController } from "./localResourceController";
 
 test("the resource controller exposes storage/process telemetry and backs off on gateway throttling", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-resources-"));
-  await mkdir(join(stateDirectory, "source-files", "workspaces", "workspace_one"), { recursive: true });
+  await mkdir(join(stateDirectory, "scratch/source-cache", "workspaces", "workspace_one"), { recursive: true });
   await mkdir(join(stateDirectory, "data", "workspaces"), { recursive: true });
   await writeFile(
-    join(stateDirectory, "source-files", "workspaces", "workspace_one", "source.pdf"),
+    join(stateDirectory, "scratch/source-cache", "workspaces", "workspace_one", "source.pdf"),
     new Uint8Array(128),
   );
   await writeFile(join(stateDirectory, "data", "workspaces", "workspace_one.sqlite"), new Uint8Array(256));
@@ -56,7 +56,7 @@ test("the resource controller exposes storage/process telemetry and backs off on
 
 test("OS memory pressure applies immediate admission policy and recovers only after sampled hysteresis", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-memory-pressure-"));
-  await mkdir(join(stateDirectory, "source-files"), { recursive: true });
+  await mkdir(join(stateDirectory, "scratch/source-cache"), { recursive: true });
   await mkdir(join(stateDirectory, "data", "workspaces"), { recursive: true });
   const permits: number[] = [];
   let clock = Date.parse("2026-08-20T12:00:00.000Z");
@@ -142,7 +142,7 @@ test("OS memory pressure applies immediate admission policy and recovers only af
 
 test("critical pressure pauses new queue claims without losing active or durable pending work", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-pressure-queue-"));
-  await mkdir(join(stateDirectory, "source-files"), { recursive: true });
+  await mkdir(join(stateDirectory, "scratch/source-cache"), { recursive: true });
   await mkdir(join(stateDirectory, "data", "workspaces"), { recursive: true });
   const queue = createLocalExtractionQueue({ maxConcurrent: 2 });
   const started: string[] = [];

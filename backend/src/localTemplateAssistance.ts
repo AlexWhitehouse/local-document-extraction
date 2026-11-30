@@ -471,6 +471,7 @@ export async function handleTemplateAssistance({
     request,
     async ({ store, signal: workspaceSignal, workspace }) => {
       let temporaryPath: string | undefined;
+      let releaseStagedObject: (() => Promise<void>) | undefined;
       let jobOperation: LocalWorkspaceProductOperation | undefined;
       const timeoutMs = Math.max(1, Math.min(300_000, modelGatewayRequestTimeoutMs));
       let signal = AbortSignal.any([request.signal, workspaceSignal, AbortSignal.timeout(timeoutMs)]);
@@ -552,9 +553,11 @@ export async function handleTemplateAssistance({
           stateDirectory: product.stateDirectory,
           maxSourceFileBytes: maximumBytes,
           purpose: "template-assistance",
+          staging: product.sourceFileStore.staging && { store: product.sourceFileStore.staging, workspaceId: workspace.id },
         });
 
         temporaryPath = multipart.source?.temporaryPath;
+        releaseStagedObject = multipart.source?.releaseStagedObject;
         const input = validateAssistanceRequest(multipart.payload!);
 
         if (multipart.source && input.useRetainedSource)
@@ -687,6 +690,7 @@ export async function handleTemplateAssistance({
         );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
+        await releaseStagedObject?.().catch(() => {});
         jobOperation?.release();
       }
     },

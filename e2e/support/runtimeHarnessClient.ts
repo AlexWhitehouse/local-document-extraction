@@ -18,7 +18,7 @@ export async function startRuntimeHarness({
   timeoutMs = 20_000,
   requireEmailVerification = false,
   signupEnabled = true,
-  sourceStorage,
+  keepOriginals,
   mcp,
 }: {
   timeoutMs?: number;
@@ -26,7 +26,7 @@ export async function startRuntimeHarness({
   requireEmailVerification?: boolean;
   /** `false` makes sign-up invite-only. */
   signupEnabled?: boolean;
-  sourceStorage?: "local";
+  keepOriginals?: boolean;
   mcp?: { sensitiveActions?: boolean };
 } = {}) {
   const rootDirectory = resolve(process.cwd());
@@ -38,7 +38,7 @@ export async function startRuntimeHarness({
     [runtimeHarnessProtocol.parentPidVariable]: String(process.pid),
   };
 
-  if (sourceStorage) Object.assign(environment, { SOURCE_STORAGE_PROVIDER: sourceStorage });
+  if (keepOriginals) Object.assign(environment, { SOURCE_ORIGINAL_RETENTION_ENABLED: "true" });
 
   if (mcp) {
     Object.assign(environment, {

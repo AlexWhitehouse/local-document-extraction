@@ -14,8 +14,8 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
   });
 }
 
-// Bun's S3 client handles object operations. Sign the bucket-level operations with the same credentials.
-function bucketRequests(configuration: S3SourceStorageConfiguration) {
+// Sign requests that need headers beyond those exposed by Bun's S3 client.
+function signedRequests(configuration: S3SourceStorageConfiguration) {
   const endpoint = new URL(configuration.endpoint ?? `https://s3.${configuration.region}.amazonaws.com`);
 
   if (configuration.forcePathStyle) endpoint.pathname = `/${configuration.bucket}`;
@@ -23,17 +23,36 @@ function bucketRequests(configuration: S3SourceStorageConfiguration) {
 
   const client = new AwsClient({ ...configuration, service: "s3", retries: 0 });
 
-  return async (method: string, query = "") => {
+  return async (method: string, { query = "", key, ...options }: RequestInit & { query?: string; key?: string } = {}) => {
     const url = new URL(endpoint);
     url.search = query;
 
-    return await client.fetch(url, { method, redirect: "error", signal: AbortSignal.timeout(5_000) });
+    if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
+
+    return await client.fetch(url, { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" });
+  };
+}
+
+export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration) {
+  const request = signedRequests(configuration);
+
+  return async ({ key, file, mimeType, deadlineMs }: { key: string; file: Blob; mimeType: string; deadlineMs: number }) => {
+    const response = await request("PUT", {
+      key,
+      body: file,
+      headers: { "content-type": mimeType, "if-none-match": "*", "x-amz-content-sha256": "UNSIGNED-PAYLOAD" },
+      signal: AbortSignal.timeout(deadlineMs),
+    });
+
+    await response.body?.cancel();
+
+    return response.status;
   };
 }
 
 export async function checkS3Bucket(configuration: S3SourceStorageConfiguration) {
   try {
-    const response = await bucketRequests(configuration)("HEAD");
+    const response = await signedRequests(configuration)("HEAD");
 
     if (!response.ok) throw new Error(`S3 returned HTTP ${response.status}.`);
   } catch (error) {
@@ -42,7 +61,7 @@ export async function checkS3Bucket(configuration: S3SourceStorageConfiguration)
 }
 
 export async function ensureS3Bucket(configuration: S3SourceStorageConfiguration) {
-  const request = bucketRequests(configuration);
+  const request = signedRequests(configuration);
   const head = await request("HEAD");
 
   if (head.ok) return;
@@ -55,8 +74,8 @@ export async function ensureS3Bucket(configuration: S3SourceStorageConfiguration
 
 export async function checkS3BucketPolicy(configuration: S3SourceStorageConfiguration) {
   try {
-    const request = bucketRequests(configuration);
-    const versioning = await request("GET", "versioning");
+    const request = signedRequests(configuration);
+    const versioning = await request("GET", { query: "versioning" });
     const versioningXml = await versioning.text();
 
     // Even suspended versioning can leave historical objects behind.
@@ -64,7 +83,7 @@ export async function checkS3BucketPolicy(configuration: S3SourceStorageConfigur
         !/^(?:<\?xml[^?]*\?>\s*)?<VersioningConfiguration(?:\s+xmlns="[^"]*")?\s*(?:\/>|>\s*<\/VersioningConfiguration>)$/.test(versioningXml.trim()))
       throw new Error();
 
-    const lock = await request("GET", "object-lock");
+    const lock = await request("GET", { query: "object-lock" });
     const lockXml = await lock.text();
 
     if (lock.status !== 404 || !/<Code>ObjectLockConfigurationNotFoundError<\/Code>/.test(lockXml))

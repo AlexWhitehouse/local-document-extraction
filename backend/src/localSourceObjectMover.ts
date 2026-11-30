@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceObjectMoves, SourceObjectMove, SourceObjectMoveItem } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";

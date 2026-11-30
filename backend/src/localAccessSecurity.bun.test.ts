@@ -2,7 +2,7 @@ import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createLocalAuth } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";

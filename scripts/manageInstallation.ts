@@ -468,8 +468,8 @@ async function manage() {
   if (command === "storage") {
     const [action, ...flags] = args;
 
-    if (action !== "configure" || flags.some((flag) => flag !== "--confirm-unversioned-bucket")) {
-      throw new Error("Usage: document-extraction storage configure [--confirm-unversioned-bucket]");
+    if (action !== "configure" || flags.length) {
+      throw new Error("Usage: document-extraction storage configure");
     }
 
     await withManagementLock(root, async () => {
@@ -479,7 +479,7 @@ async function manage() {
 
       const result = spawnSync(
         installation.bun,
-        [join(installation.release, "scripts/sourceStorageSetup.ts"), root, ...flags],
+        [join(installation.release, "scripts/sourceStorageSetup.ts"), root],
         {
           cwd: installation.release,
           env: applicationEnvironment(installation),

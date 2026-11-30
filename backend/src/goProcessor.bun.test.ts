@@ -12,7 +12,7 @@ import { startGoProcessor } from "./goProcessor";
 import { readLocalConfiguration } from "./localConfiguration";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
@@ -140,8 +140,8 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
 
     if (!resolveSource) throw new Error("Expected a processing Source resolver");
 
-    f.sourceFiles.resolveProcessingSource = async (key) => {
-      const source = await resolveSource(key);
+    f.sourceFiles.resolveProcessingSource = async (key, directory) => {
+      const source = await resolveSource(key, directory);
       callbackStarted.resolve();
       await releaseCallback.promise;
       await pages.preview(source.path, 1);
@@ -498,7 +498,7 @@ test.each([
 }) => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-capacity-"));
   const wrapper = join(stateDirectory, "record-capacity");
-  const recorded = join(stateDirectory, "temporary", "submissions", "model-concurrency");
+  const recorded = join(stateDirectory, "scratch", "active", "go", "model-concurrency");
 
   const configuration = readLocalConfiguration({
     environment: {

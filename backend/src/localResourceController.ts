@@ -1,3 +1,4 @@
+import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { readdir, stat, statfs } from "node:fs/promises";
 import { cpus, totalmem } from "node:os";
 import { join } from "node:path";
@@ -306,7 +307,7 @@ export function createLocalResourceController({
     const inventorySources = startedAt - sourceInventoryAt >= normalizedSourceInventoryIntervalMs;
 
     const [sourceBytes, databaseBytes] = await Promise.all([
-      inventorySources ? directoryBytes(join(stateDirectory, "source-files")) : null,
+      inventorySources ? directoryBytes(join(stateDirectory, SOURCE_CACHE_DIRECTORY)) : null,
       measureWorkspaceProductDatabaseStorage(stateDirectory),
     ]);
 

@@ -52,7 +52,7 @@ export type LocalSourceObjectManifest = {
    * Records the configured S3 destination (or none), refusing a change while objects or unfinished
    * cleanup still depend on the recorded one. Workspaces can move their originals off it first.
    */
-  assertDestination(destination: string | null): void;
+  assertDestination(destination: string | null, options?: { fixed: boolean }): void;
   recordedDestination(): string | null;
   prepare(input: {
     objectKey: string;
@@ -207,12 +207,19 @@ export function createLocalSourceObjectManifest(database: Database): LocalSource
         })
         .immediate(),
     recordedDestination,
-    assertDestination: (destination) =>
+    assertDestination: (destination, { fixed } = { fixed: false }) =>
       database
         .transaction(() => {
           const recorded = recordedDestination();
 
           if (recorded === destination || (!destination && !recorded)) return;
+
+          if (recorded && fixed) {
+            throw new SourceObjectDestinationError(
+              "The installation bucket location changed. Restore the previous endpoint, bucket, prefix and addressing style. Credentials may change.",
+            );
+          }
+
           const pending = pendingInstallationEntries();
 
           if (recorded && pending > 0) {

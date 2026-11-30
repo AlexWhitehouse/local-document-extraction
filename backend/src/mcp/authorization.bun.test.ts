@@ -1,3 +1,5 @@
+import { createInstallationSourceFiles } from "../installationSourceFiles";
+import { testObjectStorage } from "../testing/installationObjectStorage";
 import { createWorkspaceInvitationEmails } from "../workspaceInvitationEmails";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -14,7 +16,6 @@ import { actorCanReadCosts } from "../localActor";
 import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
-import { createLocalSourceFileStore } from "../localSourceFileStore";
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
 import { ensureLocalStateDirectories } from "../localRuntime";
 
@@ -40,7 +41,8 @@ async function fixture() {
 
   const control = createLocalWorkspaceControl(database, { baseURL: origin });
   const invitationEmails = createWorkspaceInvitationEmails({ database, control, provider: "local", from: { email: "no-reply@example.com", name: "Document Extraction" }, mailSink: { capture: async (message) => { messages.push(message); } } });
-  fetchApplication = createLocalApplication({ auth, workspaceControl: control, stateDirectory, invitationEmails });
+  const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
+  fetchApplication = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory, invitationEmails });
   cleanups.push(async () => { await server.stop(true); database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string, method = body ? "POST" : "GET") {
@@ -114,7 +116,7 @@ async function fixture() {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
   }
 
-  return { auth, control, database, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, userId: signedUp.user.id };
+  return { auth, control, database, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, sourceFileStore, userId: signedUp.user.id };
 }
 
 test("real OAuth PKCE flow grants one workspace, rotates refresh, and revokes issued tokens immediately", async () => {
@@ -345,7 +347,7 @@ test("Document deletion approval erases the Document and commits the job_id rece
   const token = await app.connect("workspace:read documents:delete");
   const jobId = "job_approved_deletion";
   const { stateDirectory, workspace: { id: workspaceId } } = app;
-  const files = createLocalSourceFileStore({ stateDirectory });
+  const files = app.sourceFileStore;
   const sourceFileKey = await files.write({ workspaceId, jobId, mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 

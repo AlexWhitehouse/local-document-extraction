@@ -1,4 +1,4 @@
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import { eraseLocalWorkspaceProductData } from "./localWorkspaceProductDatabaseFiles";

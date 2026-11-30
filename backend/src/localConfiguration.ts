@@ -237,7 +237,7 @@ export function readLocalConfiguration({
   const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
-  const sourceStorage = readSourceStorageConfiguration(text, boolean, secret);
+  const sourceStorage = readSourceStorageConfiguration(boolean);
   const managedServices: ManagedService[] = [];
 
   for (const service of list("DOCUMENT_EXTRACTION_MANAGED_SERVICES")) {
@@ -344,31 +344,13 @@ function providerConcurrency(goModelConcurrency: string | undefined, explicitLoc
  * SOURCE_RETENTION_SWEEP_INTERVAL_MS govern processing files whose originals are not retained.
  */
 function readSourceStorageConfiguration(
-  text: (name: string) => string | undefined,
   boolean: (name: string, fallback: boolean) => boolean,
-  secret: (name: string) => string | undefined,
 ): LocalSourceStorageConfiguration {
-  const provider = text("SOURCE_STORAGE_PROVIDER")?.toLowerCase() ?? "none";
-
-  if (provider !== "none" && provider !== "local" && provider !== "s3")
-    throw new Error("SOURCE_STORAGE_PROVIDER must be none, local or s3.");
-  // Workspace buckets have their own switch; SOURCE_ORIGINAL_RETENTION_ENABLED governs installation storage only.
-  const workspaceOverridesEnabled = boolean("SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true);
-  // Selecting a store enables retention by default; installations without one never retain there.
-  const originalRetentionEnabled = boolean("SOURCE_ORIGINAL_RETENTION_ENABLED", provider !== "none");
-
-  if (originalRetentionEnabled && provider === "none") {
-    throw new Error("SOURCE_ORIGINAL_RETENTION_ENABLED requires SOURCE_STORAGE_PROVIDER to be local or s3.");
-  }
-
-  if (provider !== "s3") return { provider, originalRetentionEnabled, workspaceOverridesEnabled };
-
-  const s3 = readS3Configuration("SOURCE_STORAGE_S3", text, boolean, secret);
-
-  if (!s3)
-    throw new Error("SOURCE_STORAGE_PROVIDER=s3 requires SOURCE_STORAGE_S3_BUCKET, SOURCE_STORAGE_S3_REGION, SOURCE_STORAGE_S3_ACCESS_KEY_ID and SOURCE_STORAGE_S3_SECRET_ACCESS_KEY.");
-
-  return { provider, originalRetentionEnabled, workspaceOverridesEnabled, s3 };
+  return {
+    provider: "s3",
+    originalRetentionEnabled: boolean("SOURCE_ORIGINAL_RETENTION_ENABLED", false),
+    workspaceOverridesEnabled: boolean("SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
+  };
 }
 
 function readS3Configuration(
@@ -391,7 +373,7 @@ function readS3Configuration(
 
   if (!bucket || !region || !accessKeyId || !secretAccessKey)
     throw new Error(
-      `${prefix === "SOURCE_STORAGE_S3" ? "SOURCE_STORAGE_PROVIDER=s3" : prefix} requires ${prefix}_BUCKET, ${prefix}_REGION, ${prefix}_ACCESS_KEY_ID and ${prefix}_SECRET_ACCESS_KEY.`,
+      `${prefix} requires ${prefix}_BUCKET, ${prefix}_REGION, ${prefix}_ACCESS_KEY_ID and ${prefix}_SECRET_ACCESS_KEY.`,
     );
 
   const location = parseS3SourceStorageLocation(
@@ -431,10 +413,10 @@ export function requireInstallationSecrets(configuration: LocalConfiguration): a
 }
 
 const S3_LOCATION_ENVIRONMENT = {
-  bucket: "SOURCE_STORAGE_S3_BUCKET",
-  region: "SOURCE_STORAGE_S3_REGION",
-  endpoint: "SOURCE_STORAGE_S3_ENDPOINT",
-  prefix: "SOURCE_STORAGE_S3_PREFIX",
+  bucket: "DOCUMENT_EXTRACTION_S3_BUCKET",
+  region: "DOCUMENT_EXTRACTION_S3_REGION",
+  endpoint: "DOCUMENT_EXTRACTION_S3_ENDPOINT",
+  prefix: "DOCUMENT_EXTRACTION_S3_PREFIX",
 } as const;
 
 const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
@@ -560,9 +542,9 @@ export function publicLocalConfiguration(configuration: LocalConfiguration) {
     },
     limits: { maxSourceFileBytes: configuration.maxSourceFileBytes },
     sourceStorage: {
-      configured: configuration.sourceStorage.provider !== "none",
+      configured: Boolean(configuration.objectStorage),
       retainsOriginals:
-        configuration.sourceStorage.provider !== "none" && configuration.sourceStorage.originalRetentionEnabled,
+        Boolean(configuration.objectStorage) && configuration.sourceStorage.originalRetentionEnabled,
     },
   };
 }

@@ -1,5 +1,5 @@
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
 type RetainedSourceReference = { source_file_key: string | null; retained_object_key: string | null };

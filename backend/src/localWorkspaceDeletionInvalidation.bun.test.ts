@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 

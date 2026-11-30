@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createS3Client } from "./s3Client";
+import { createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -19,6 +19,8 @@ export class SourceObjectUnavailableError extends Error {
     super(message);
   }
 }
+
+export class SourceObjectExistsError extends Error {}
 
 export type SourceObjectStore = {
   /** Uploads a validated local file as one object (never multipart). */
@@ -107,12 +109,34 @@ const PROBE_READ_DEADLINE_MS = 15_000;
  */
 export function createS3SourceObjectStore(
   configuration: S3SourceStorageConfiguration,
-  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS } = {},
-): SourceObjectStore {
+  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false } = {},
+) {
   const client = createS3Client(configuration);
+  const writeObject = writeOnce ? createS3ObjectWriter(configuration) : null;
 
   return {
-    put: async ({ key, file, mimeType }) => {
+    bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),
+    list: async function* (prefix: string) {
+      let continuationToken: string | undefined;
+
+      do {
+        const page = await withDeadline("list", client.list({ prefix, continuationToken }), readDeadlineMs);
+
+        yield* page.contents ?? [];
+        continuationToken = page.nextContinuationToken;
+      } while (continuationToken);
+    },
+    put: async ({ key, file, mimeType }: Parameters<SourceObjectStore["put"]>[0]) => {
+      if (writeObject) {
+        const status = await withDeadline("upload", writeObject({ key, file, mimeType, deadlineMs: writeDeadlineMs }), writeDeadlineMs);
+
+        if (status === 412 || status === 409) throw new SourceObjectExistsError("The Source key has already been used");
+
+        if (status !== 200) throw new SourceObjectUnavailableError(`S3 upload returned HTTP ${status}`);
+
+        return;
+      }
+
       // A part size above the file size keeps the upload to a single PUT, with no multipart state to recover.
       await withDeadline(
         "upload",
@@ -120,12 +144,12 @@ export function createS3SourceObjectStore(
         writeDeadlineMs,
       );
     },
-    open: async (key) => {
+    open: async (key: string) => {
       const stat = await withDeadline("stat", client.stat(key), readDeadlineMs);
 
       return { size: stat.size, stream: () => client.file(key).stream() };
     },
-    delete: async (key) => {
+    delete: async (key: string) => {
       try {
         await withDeadline("delete", client.delete(key), writeDeadlineMs);
       } catch (error) {

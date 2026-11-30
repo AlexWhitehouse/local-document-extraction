@@ -1,6 +1,7 @@
 import type { LocalProcessingCapacity } from "./localExtractionQueue";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import { commitProductWrite } from "./localProductWriteBatch";
+import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { join, basename } from "node:path";
 import { stat } from "node:fs/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
@@ -22,7 +23,7 @@ import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } 
 import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
@@ -78,7 +79,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   const vault = createWorkspaceCredentialVault();
   let sourceByteSize = 0;
   let modelCallStarted = false;
-  let sourceView: { pages?: number[]; identity: string } | null = null;
+  let sourceView: { path: string; pages?: number[]; identity: string } | null = null;
   let virtualChildren = false;
   let routing: DocumentRouting | null = null;
   let packet: DocumentPacket | null = null;
@@ -124,18 +125,22 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const sourcePath = async () => {
+    if (sourceView && await Bun.file(sourceView.path).exists()) return sourceView.path;
     const source = store.getProcessingSource(ownerId);
 
     if (!source) throw new Error("Document source unavailable");
 
     const resolved = options.sourceFiles.resolveProcessingSource
-      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key)
-      : { path: join(options.stateDirectory, "source-files", source.source_file_key), identity: source.source_file_key };
+      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory)
+      : { path: join(directory, "source-missing"), identity: source.source_file_key };
 
-    sourceView = resolved;
     const path = resolved.path;
 
-    if (await Bun.file(path).exists()) return path;
+    if (await Bun.file(path).exists()) {
+      sourceView = resolved;
+
+      return path;
+    }
 
     if (source.retained_object_key && options.sourceObjects) {
       const remote = await options.sourceObjects.store.open(source.retained_object_key);
@@ -155,11 +160,12 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
       await Bun.write(restored, new Response(bounded));
       signal.throwIfAborted();
+      sourceView = { path: restored, identity: source.retained_object_key };
 
       return restored;
     }
 
-    throw new HttpError(404, "missing_source_file", "Source file is missing from local storage");
+    throw new HttpError(404, "missing_source_file", "Source file is missing from storage");
   };
 
   const resolveModel = (stage: "extraction" | "auto_template" | "split") => {
@@ -436,29 +442,42 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
           }
 
-          const sourceFileKey = `workspaces/${workspaceId}/jobs/${slot.job_id}/source.${virtualChildren ? "view" : "pdf"}`;
+          const packetSource = store.getProcessingSource(ownerId);
+          const objects = options.sourceObjects;
+          // Child originals stay beside the packet's, so they never depend on a later settings change.
+          const destination = packetSource?.retained_object_key && objects?.destinationOf(packetSource.retained_object_key);
+          const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
+          const extension = virtualChildren ? "view" : "pdf";
+          const artifactFile = virtualChildren ? null : Bun.file(temporaryPath);
+
+          const sourceFileKey = reuseOriginal && artifactFile
+            ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
+            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.${extension}`;
+
+          // A reserved slot can survive interruption after upload. Clear that attempt before recording a new key.
+          if (options.sourceFiles.newJobKey && slot.source_file_key) await options.sourceFiles.delete(slot.source_file_key);
 
           if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey }))) continue;
           let retainedObjectKey: string | null = null;
           let accepted = false;
 
           try {
-            if (virtualChildren) await options.sourceFiles.createPdfView!({ workspaceId, jobId: slot.job_id, sourceFileKey: store.getProcessingSource(ownerId)!.source_file_key, pages: slot.pages });
-            else if (options.sourceFiles.promoteTemporary) await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath });
-            else await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes: await Bun.file(temporaryPath).arrayBuffer() });
+            if (virtualChildren) await options.sourceFiles.createPdfView!({ workspaceId, jobId: slot.job_id, sourceFileKey: store.getProcessingSource(ownerId)!.source_file_key, pages: slot.pages, destinationKey: sourceFileKey });
+            else if (!reuseOriginal && artifactFile) {
+              if (options.sourceFiles.promoteTemporary) await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
+              else await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes: await artifactFile.arrayBuffer(), destinationKey: sourceFileKey });
+            }
+
             signal.throwIfAborted();
 
             if (store.getDocumentPacketChild(ownerId, slot.job_id)?.state !== "reserved") continue;
-            const packetSource = store.getProcessingSource(ownerId);
 
             if (packetSource?.source_retained && packetSource.retained_object_key) {
-              const objects = options.sourceObjects;
-              // Child originals stay beside the packet's, so they never depend on a later settings change.
-              const destination = objects?.destinationOf(packetSource.retained_object_key);
-
               if (!objects || !destination) throw new Error("Retained document storage unavailable");
               retainedObjectKey = destination.keyFor({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf" });
-              const file = Bun.file(join(options.stateDirectory, "source-files", sourceFileKey));
+              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey);
+
+              if (!file) throw new Error("Working document Source is missing");
               objects.manifest.prepare({ objectKey: retainedObjectKey, destinationId: destination.id, workspaceId, ownerKind: "job", ownerId: slot.job_id, byteSize: file.size });
 
               if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey }))) continue;

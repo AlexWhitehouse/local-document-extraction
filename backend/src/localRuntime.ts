@@ -13,8 +13,6 @@ export async function ensureLocalStateDirectories(stateDirectory: string): Promi
   for (const directory of [
     "data",
     WORKSPACE_PRODUCT_DATABASE_DIRECTORY,
-    "source-files",
-    "source-files/workspaces",
     "mail",
     "analytics",
   ]) {

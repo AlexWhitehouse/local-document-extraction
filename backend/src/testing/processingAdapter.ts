@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "../localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
 import { workspaceProductDatabasePath } from "../localWorkspaceProductDatabaseFiles";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
@@ -38,7 +38,7 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
   const sourceFiles = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory: input.stateDirectory });
 
   return createRunner({ ...input, execute: async (context) => {
-    const root = join(input.stateDirectory, "temporary", "submissions");
+    const root = join(input.stateDirectory, "scratch", "active", "submissions");
     await mkdir(root, { recursive: true });
     const directory = await mkdtemp(join(root, "adapter-test-"));
     const files = { ...sourceFiles };

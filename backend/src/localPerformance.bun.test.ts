@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("indexed search preserves literal substring semantics, lifecycle updates and deletion", async () => {
   const dir = await mkdtemp(join(tmpdir(), "extraction-search-index-"));
@@ -169,9 +169,9 @@ test("reopening a current product database runs no schema DDL, while an older on
 
 test("the diagnostic Source inventory walks the Source tree far less often than storage sampling", async () => {
   const dir = await mkdtemp(join(tmpdir(), "extraction-source-inventory-"));
-  await mkdir(join(dir, "source-files"));
+  await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
   await mkdir(join(dir, "data", "workspaces"), { recursive: true });
-  await writeFile(join(dir, "source-files", "first"), new Uint8Array(10));
+  await writeFile(join(dir, "scratch/source-cache", "first"), new Uint8Array(10));
   await writeFile(join(dir, "data", "workspaces", "w.sqlite"), new Uint8Array(5));
   const queue = createLocalExtractionQueue();
   let clock = Date.parse("2026-09-04T12:00:00.000Z");
@@ -188,7 +188,7 @@ test("the diagnostic Source inventory walks the Source tree far less often than 
   try {
     await controller.sampleNow();
     expect(controller.snapshot().disk).toMatchObject({ sourceBytes: 10, sqliteBytes: 5 });
-    await writeFile(join(dir, "source-files", "second"), new Uint8Array(20));
+    await writeFile(join(dir, "scratch/source-cache", "second"), new Uint8Array(20));
     await writeFile(join(dir, "data", "workspaces", "w.sqlite"), new Uint8Array(7));
     clock += 61_000;
     await controller.sampleNow();
@@ -205,8 +205,8 @@ test("the diagnostic Source inventory walks the Source tree far less often than 
 
 test("admission samples free disk without scanning Source history", async () => {
   const dir = await mkdtemp(join(tmpdir(), "extraction-admission-sampling-"));
-  await mkdir(join(dir, "source-files"));
-  await writeFile(join(dir, "source-files", "source"), new Uint8Array(123));
+  await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
+  await writeFile(join(dir, "scratch/source-cache", "source"), new Uint8Array(123));
   const queue = createLocalExtractionQueue();
 
   const controller = createLocalResourceController({

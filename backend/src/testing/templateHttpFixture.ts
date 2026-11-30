@@ -2,10 +2,10 @@ import { onTestFinished } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLocalApplication } from "../localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./localApplicationFixture";
 import type { LocalAuth } from "../localAuth";
 import type { LocalRetainedSourceObjects } from "../localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "../localSourceFileStore";
+import type { LocalSourceFileStore } from "../sourceFileStore";
 import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
 import { createLocalWorkspaceProductStoreRegistry } from "../localWorkspaceProductStoreRegistry";
@@ -95,7 +95,7 @@ export function createTemplateHttpFixture(options: {
 
   const files = () => {
     try {
-      return readdirSync(join(stateDirectory, "temporary", "submissions"));
+      return readdirSync(join(stateDirectory, "scratch", "active", "submissions"));
     } catch {
       return [];
     }

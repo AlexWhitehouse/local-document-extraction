@@ -27,7 +27,7 @@ import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { FetchApplication } from "./localRuntime";
 import { handleRetainedSourceFileRead } from "./localSourceFileHttp";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import {
   workspaceSourceStorageResolver,
   type LocalSourceStorageDestinations,
@@ -124,7 +124,7 @@ export function createLocalApplication({
   let product: ProductServices | null = null;
   let localWorkspaceDeletion = workspaceDeletion ?? null;
 
-  if (stateDirectory && workspaceControl) {
+  if (stateDirectory && workspaceControl && sourceFileStore) {
     // The fetch handler has no shutdown hook. Inject an owned registry for idle stores and background cost updates.
     const registry =
       productStoreRegistry ??
@@ -133,7 +133,7 @@ export function createLocalApplication({
         : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
 
     const operations = workspaceProductOperations ?? createLocalWorkspaceProductOperations();
-    const files = sourceFileStore ?? createLocalSourceFileStore({ stateDirectory });
+    const files = sourceFileStore;
     localWorkspaceDeletion ??= createLocalWorkspaceDeletion({
       sourceFileStore: files,
       stateDirectory,
@@ -160,7 +160,9 @@ export function createLocalApplication({
     }
   }
 
-  const mcpApplication = product && auth?.mcp ? createMcpApplication({ product, authorization: auth.mcp, runtime: {
+  const mcpStaging = product?.sourceFileStore.staging;
+
+  const mcpApplication = product && auth?.mcp && mcpStaging ? createMcpApplication({ product, authorization: auth.mcp, staging: mcpStaging, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;

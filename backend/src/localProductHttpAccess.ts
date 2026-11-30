@@ -7,7 +7,7 @@ import {
 } from "./localActor";
 import type { LocalAuth } from "./localAuth";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import {

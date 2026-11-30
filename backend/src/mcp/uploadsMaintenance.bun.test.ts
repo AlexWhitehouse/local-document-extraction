@@ -1,3 +1,5 @@
+import { createInstallationSourceFiles } from "../installationSourceFiles";
+import { testObjectStorage } from "../testing/installationObjectStorage";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -37,7 +39,8 @@ async function fixture() {
     mailSink: { capture: async () => {} }, mcp: { enabled: true, sensitiveActions: true } });
 
   const control = createLocalWorkspaceControl(database);
-  fetchApplication = createLocalApplication({ auth, workspaceControl: control, stateDirectory });
+  const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
+  fetchApplication = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory });
   cleanups.push(async () => { await server.stop(true); database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string) {
@@ -119,7 +122,7 @@ async function fixture() {
   const uploadStatus = (id: string) => database.query<{ status: string }, [string]>("SELECT status FROM mcp_uploads WHERE id = ?").get(id)?.status;
   const configure = () => configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
 
-  return { database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory };
+  return { sourceFileStore, database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory };
 }
 
 test("a submission rejected before admission keeps the upload and key for a retry", async () => {
@@ -130,14 +133,17 @@ test("a submission rejected before admission keeps the upload and key for a retr
 
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
   expect(app.uploadStatus(sourceRef)).toBe("uploaded");
-  expect(await Bun.file(join(app.stateDirectory, "temporary", "mcp-uploads", `${sourceRef}.source`)).exists()).toBe(true);
+  const upload = app.database.query<{ object_key: string }, [string]>("SELECT object_key FROM mcp_uploads WHERE id=?").get(sourceRef);
+
+  if (!upload || !app.sourceFileStore.staging) throw new Error("Expected a stored upload");
+  expect(await app.sourceFileStore.staging.open(upload.object_key)).not.toBeNull();
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
 
   app.configure();
   const accepted = await submit("submit-key-1");
   expect(accepted.job_id).toBeString();
   expect(app.uploadStatus(sourceRef)).toBe("consumed");
-  expect(await Bun.file(join(app.stateDirectory, "temporary", "mcp-uploads", `${sourceRef}.source`)).exists()).toBe(false);
+  expect(await app.sourceFileStore.staging.open(upload.object_key)).toBeNull();
 
   expect((await submit("submit-key-1")).job_id).toBe(accepted.job_id);
   expect(errorResult.parse(await submit("submit-key-2")).error.code).toBe("mcp_upload_used");

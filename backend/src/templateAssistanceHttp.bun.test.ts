@@ -4,7 +4,7 @@ import type { JsonValue, JsonObject } from "../../shared/json";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";

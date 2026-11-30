@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/workspaceModelFixture";
 import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";

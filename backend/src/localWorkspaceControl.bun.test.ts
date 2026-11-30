@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl, LocalWorkspaceControlError } from "./localWorkspaceControl";
 
 test("local Workspace control repairs a user's zero-accepted-Workspace invariant", async () => {

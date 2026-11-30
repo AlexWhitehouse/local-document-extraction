@@ -125,7 +125,7 @@ function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> 
     revoke: () => {
       active = false;
     },
-    files: () => readdirSync(join(stateDirectory, "temporary", "evaluations")),
+    files: () => readdirSync(join(stateDirectory, "scratch", "active", "evaluations")),
   };
 }
 
@@ -433,7 +433,7 @@ test("failed deletion preserves success and recovery removes only orphan uploads
   expect(updates.filter((e) => e.type === "success")).toHaveLength(2);
   expect(updates.find((e) => e.type === "cleanup").status).toBe("pending");
   expect(f.files()).toHaveLength(1);
-  writeFileSync(join(f.stateDirectory, "temporary", "evaluations", "keep.txt"), "other");
+  writeFileSync(join(f.stateDirectory, "scratch", "active", "evaluations", "keep.txt"), "other");
   allowRemoval = true;
   await f.service.sweep();
   expect(f.files()).toEqual(["keep.txt"]);

@@ -4,7 +4,7 @@ import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createLocalAuth, type LocalAuthSettings } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalMailMessage } from "./localMailSink";
 

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { developmentServicePaths } from "../../scripts/developmentConfiguration";
 
 const entrypoint = resolve(import.meta.dir, "server.ts");
 
@@ -11,7 +12,7 @@ for (const watch of [false, true]) {
     test(`${signal} exits the real server${watch ? " in watch mode" : ""} and releases its port`, async () => {
       const stateDirectory = await mkdtemp(join(tmpdir(), "local-runtime-signals-"));
 
-      const child = Bun.spawn([process.execPath, "--no-env-file", ...(watch ? ["--watch"] : []), entrypoint], {
+      const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${developmentServicePaths().configFile}`, ...(watch ? ["--watch"] : []), entrypoint], {
         cwd: stateDirectory,
         env: {
           ...testInstallationSecrets,

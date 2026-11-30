@@ -1,3 +1,4 @@
+import type { SourceStaging } from "./sourceFileStore";
 import { DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from "./localConfiguration";
 import {
   isJsonObject,
@@ -44,7 +45,7 @@ export const EVALUATION_METADATA_BYTES = 1024 * 1024 + 8192;
 export type EvaluationDocumentSourceAccess = {
   /** true while the entry exists (not logically deleted) in the Workspace. Must be cheap (one indexed read). */
   exists(input: { workspaceId: string; documentId: string }): boolean;
-  /** Copies the saved original into a new private temporary file under temporary/evaluations, bounded by maxBytes. */
+  /** Copies the saved original into a private scratch file, bounded by maxBytes. */
   copyToTemporary(input: {
     workspaceId: string;
     documentId: string;
@@ -228,6 +229,7 @@ export function createLocalEvaluations({
   remove = (path: string) => rm(path, { force: true }),
   onGatewayOutcome,
   libraryDocuments,
+  sourceStaging,
   actionIdleMs = 600000,
   deletionPollMs = 2000,
 }: {
@@ -243,6 +245,7 @@ export function createLocalEvaluations({
   remove?: (path: string) => Promise<void>;
   onGatewayOutcome?: (outcome: "failed" | "success" | "throttled" | "timeout") => void;
   libraryDocuments?: EvaluationDocumentSourceAccess;
+  sourceStaging?: SourceStaging;
   actionIdleMs?: number;
   deletionPollMs?: number;
 }) {
@@ -320,6 +323,7 @@ export function createLocalEvaluations({
       for (const abandon of abandonments) abandon();
     },
     async handle(request: Request): Promise<Response> {
+      let releaseStagedObject: (() => Promise<void>) | undefined;
       let path: string | undefined;
       let transferred = false;
       let submissionKey: string | undefined;
@@ -472,11 +476,13 @@ export function createLocalEvaluations({
               request: new Request(request, { signal }),
               stateDirectory,
               purpose: "evaluation",
+              staging: sourceStaging && { store: sourceStaging, workspaceId },
               maxSourceFileBytes: maxBytes,
             }),
           );
 
           path = upload.source.temporaryPath;
+          releaseStagedObject = upload.source.releaseStagedObject;
           mimeType = upload.source.mimeType;
 
           try {
@@ -570,6 +576,11 @@ export function createLocalEvaluations({
           validateSourceFileMetadata(copied.mimeType, copied.size, maxBytes);
           mimeType = copied.mimeType;
 
+          if (sourceStaging) {
+            const key = await sourceStaging.put({ workspaceId, purpose: "evaluation", file: Bun.file(destinationPath), mimeType });
+            releaseStagedObject = () => sourceStaging.delete(key);
+          }
+
           if (!authorized() || request.signal.aborted)
             throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
 
@@ -646,6 +657,7 @@ export function createLocalEvaluations({
 
           try {
             await remove(sourcePath);
+            await releaseStagedObject?.();
             cleaned = true;
           } catch {
             /* Disconnected streams and failed deletion are settled independently. */
@@ -938,6 +950,8 @@ export function createLocalEvaluations({
         return fail(error);
       } finally {
         if (!transferred && ownsSubmission && submissionKey) submissions.delete(submissionKey);
+
+        if (!transferred) await releaseStagedObject?.().catch(() => {});
 
         if (path && !transferred) {
           await remove(path).catch(() => {});

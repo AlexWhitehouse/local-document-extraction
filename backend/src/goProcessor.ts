@@ -9,6 +9,7 @@ import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
 import { createGoProcessingSession, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
 import type { LocalConfiguration } from "./localConfiguration";
+import { SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
 
 /** A private authenticated callback listener keeps product stores owned by Bun.
  * No callback route is exposed by the public application server.
@@ -44,7 +45,7 @@ export async function startGoProcessor(
   const filesystem = await statfs(options.stateDirectory);
   const artifactMiB = Math.max(96, Math.min(4096, Math.floor(filesystem.bavail * filesystem.bsize / (4 * 1024 * 1024))));
 
-  const temporaryRoot = join(options.stateDirectory, "temporary", "submissions");
+  const temporaryRoot = join(options.stateDirectory, SOURCE_ACTIVE_DIRECTORY, "go");
   await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
 
   const launch = async () => {

@@ -1,28 +1,34 @@
 # Retained Source Files
 
-An installation can keep each Document's original **Source file**. Authorized users can view it beside the Extraction results or download it. Retention is an installation capability. Each Workspace can disable retention. [Workspace-owned Source storage](0029-workspace-owned-source-storage.md) later let a Workspace use its own S3-compatible bucket.
+An installation stores every **Source file** in its S3-compatible installation bucket. It can also keep the original after processing so authorized users can view it beside the extraction results or download it. [Workspace-owned storage](0029-workspace-owned-source-storage.md) can hold a Workspace's retained originals.
 
-## Decision
+## Retention and publication
 
-- `SOURCE_STORAGE_PROVIDER` selects `none` (default), `local`, or `s3`. Selecting a store enables `SOURCE_ORIGINAL_RETENTION_ENABLED` by default. Upgrades without a store therefore do not start retention.
-- The server determines retention when it starts accepting an upload. It stores this decision as an immutable `retained` flag on the Source file row. Existing rows migrate as not retained.
-- With local storage, the promoted processing file is the retained original. Completed-job cleanup and failed-source cleanup skip retained rows. The runtime does not write a second copy. Document and Workspace deletion remove retained originals through existing deletion intents.
-- The control database stores the Workspace opt-out beside other Workspace settings. Admission reads it during Workspace authorization. Only signed-in owners and admins can change it.
-- `GET|HEAD /v1/jobs/:jobId/source` streams the original with standard product authorization. This accepts a session with `x-workspace-id`, or a Workspace API key. Responses include `private, no-store`, `nosniff`, and an RFC 6266 attachment filename. Only full-file responses are supported. Errors distinguish `source_not_retained`, `source_missing`, and `source_unavailable`.
-- The browser request adapter loads originals into memory and displays them through object URLs. A Document, layout, session, or Workspace change releases the URL. The browser does not persist the original.
+- `SOURCE_ORIGINAL_RETENTION_ENABLED` defaults to `false` and applies to new installation originals. Workspace owners and admins can opt out of keeping new originals. An active Workspace bucket makes retention available independently of the installation setting.
+- Admission records the retention decision and destination once. When the installation bucket holds the original, one object serves both processing and retention. The processing reference uses `source.retained` as a logical key, and `retained_object_key` identifies its bytes. A Workspace bucket holds its own retained copy while working Sources stay in the installation bucket.
+- Original publication records a `preparing` entry in the control manifest, writes the object, commits the product row and object key, then links the manifest entry. The product transaction is the acceptance point. A failed write returns retryable `503 source_storage_unavailable`. Recovery links interrupted publications when the owner references the key and releases unreferenced objects.
+- `GET|HEAD /v1/jobs/:jobId/source` streams the original after Workspace authorization with `private, no-store` and `nosniff`. The browser uses an object URL for viewing and releases it when it leaves the Document. Retrieval distinguishes a missing key from a temporary storage failure.
 
-### S3-compatible storage
+## Installation bucket keys
 
-- The S3 adapter uses Bun's built-in `S3Client` without an SDK. Each original uses one PUT with a part size larger than the file. There is no multipart state to recover. Bun does not accept an `AbortSignal`, so every call has a deadline. Each upload attempt uses a unique key: `<prefix><installation namespace>/workspaces/<id>/jobs/<id>/<uuid>.<ext>`. A qualification experiment passed on RustFS. AWS S3 is not yet qualified.
-- Acceptance has four stages: record `preparing` in the installation manifest (`control.sqlite`), PUT, commit the job and object key, then link the entry. The job transaction is the acceptance point. If PUT fails, the server creates no job and returns retryable `503 source_storage_unavailable`.
-- The promoted local file is only a working copy. The runtime removes it after successful processing or during cleanup after failure. Retrieval streams the original from S3.
-- Only `NoSuchKey` means missing. Access denied, timeout, and unknown errors mean unavailable. Access denied can conceal a missing key.
-- Document deletion marks the object `deleting` before clearing its product deletion intent. Workspace deletion marks all its objects before erasing product data. Neither action waits for S3. A background runner deletes objects with jittered exponential backoff and keeps every unfinished intent. After confirmed deletion, each entry remains for a late-write window.
-- Recovery links a stale `preparing` entry only if the job references it. It releases the entry if the Workspace is gone or the job definitely has no reference. Unreadable product data remains for a later recovery pass.
-- Buckets must not use object versioning or Object Lock. The app does not verify these settings and deletes only by key. It provides no guarantee about earlier object versions.
+Physical keys begin with `<prefix><installation namespace>/workspaces/<workspaceId>/`. The prefix comes from `DOCUMENT_EXTRACTION_S3_PREFIX`. The namespace is stored in the control database and must travel with the installation. Working and staging metadata records bucket-relative keys beginning with `workspaces/`. Retained metadata records full object keys and resolves the destination through the manifest.
 
-## Consequences
+| Relative to the Workspace prefix | Contents |
+| --- | --- |
+| `working/jobs/<jobId>/<attemptUUID>/source.<ext>` | Working job or packet Source. A PDF view uses `source.view` for its immutable page list and `source.backing` for its child-owned backing PDF. |
+| `staging/<purpose>/<uuid>` | In-flight multipart, template sample, Evaluation and MCP upload bytes. |
+| `jobs/<jobId>/<uuid>.<ext>` | Retained job or child original. |
+| `packets/<packetId>/<uuid>.<ext>` | Retained packet original. |
+| `evaluation-documents/<documentId>/<uuid>.<ext>` | Saved Evaluation document original. |
 
-- Local retained originals stay in the private state directory. Application-state backups include them.
-- Local Workspace erasure still waits for local file removal. Only remote erasure is asynchronous.
-- `control.sqlite` records the S3 endpoint, bucket, prefix, and addressing style. It does not record credentials as part of the destination. Startup and `document-extraction storage configure` reject destination changes while objects or unfinished cleanup depend on it. Moving originals is not supported. `storage configure` requires the app to be stopped. It tests S3 with a synthetic object and requires confirmation of the bucket requirements. It saves `config.env` atomically.
+Each attempt uses a fresh UUID. The installation's signed PUT sends `If-None-Match: *` so an existing object key cannot be overwritten. A PDF view's backing is independent of the parent packet. The working `source.retained` reference has no corresponding object and is resolved through its retained-original key. [Moving originals](0030-moving-retained-originals.md) writes fresh destination keys and retires the old keys through the manifest.
+
+`installationSourceFiles.ts` implements the working and staging interface, including `resolveProcessingSource`, `createPdfView`, `eraseWorkspace` and `sweepStaging`. `s3SourceObjectStore.ts` implements `put`, `bytes`, `open`, paginated `list` and `delete`. `s3Client.ts` owns S3 client creation and signing.
+
+## Scratch and deletion
+
+- Each machine caches up to 512 MiB of reusable Source data under `scratch/source-cache`. Least-recently-used files are evicted first. Go and PDF workers use private active files or hard links under `scratch/active`. Removing the reusable cache preserves active links and the next cache miss fetches from the bucket.
+- Successful processing releases its working object. Failed work keeps its Source for the configured recovery window. Background retention retries interrupted cleanup. Deleting a PDF view removes both its manifest and its backing object.
+- Staging objects are released when their request or MCP upload settles or expires. A sweep reclaims staging objects older than 24 hours, including interrupted requests.
+- Document deletion persists a working-file cleanup intent and marks retained originals for asynchronous manifest cleanup. Workspace hard erase removes its working and staging prefixes and marks all of its retained originals for manifest cleanup, including originals in Workspace buckets. Object deletion is idempotent.
+- Setup verifies that the installation bucket has no versioning or Object Lock. Runtime credentials need permission to list the bucket and read, write and delete objects. Operators can rotate credentials while keeping the bucket location fixed.

@@ -19,8 +19,6 @@ test("startup protects new and existing state without erasing user data", async 
       "",
       "data",
       "data/workspaces",
-      "source-files",
-      "source-files/workspaces",
       "mail",
       "analytics",
     ]) {

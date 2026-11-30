@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 
 import { evaluateWorkspaceMemberAction, WORKSPACE_MEMBER_ACTIONS, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";

@@ -6,11 +6,11 @@ import { dirname, join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileRetention } from "./localSourceFileRetention";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceObjectMover, readBody } from "./localSourceObjectMover";

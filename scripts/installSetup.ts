@@ -8,7 +8,7 @@ import {
   renderInstallerConfiguration,
   shouldPromptForConfiguration,
 } from "./installerConfiguration";
-import { collectSourceStorageSettings, probeS3SourceStorage } from "./sourceStorageSetup";
+import { collectSourceRetentionSetting } from "./sourceStorageSetup";
 
 try {
   const [configFile, state, mode] = process.argv.slice(2);
@@ -25,10 +25,7 @@ try {
 
     if (terminal) {
       Object.assign(answers, await collectInstallerConfiguration(terminal, `http://127.0.0.1:${process.env.PORT || 8787}`));
-      Object.assign(answers, await collectSourceStorageSettings(terminal, {
-        probe: probeS3SourceStorage,
-        installationStorage: data,
-      }));
+      Object.assign(answers, await collectSourceRetentionSetting(terminal));
     }
 
     const example = await readFile(join(import.meta.dir, "../.env.example"), "utf8");

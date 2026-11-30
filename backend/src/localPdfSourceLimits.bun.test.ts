@@ -4,9 +4,9 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { pdfWithPageTreeInObjectStream } from "./testing/pdfSourceFixtures";
@@ -108,7 +108,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     expect(await response.json()).toMatchObject({ error: { code: "pdf_source_file_limit_exceeded" } });
     expect(gateway).not.toHaveBeenCalled();
     expect(scheduled).toEqual([]);
-    expect(await readdir(join(stateDirectory, "temporary", "submissions"))).toEqual([]);
+    expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
     expect(await readdir(join(stateDirectory, "source-files", "workspaces", workspace.id)).catch(() => [])).toEqual([]);
     const afterRejection = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
@@ -123,7 +123,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     pdf.addPage();
     const valid = await submit(await pdf.save());
     expect(valid.status).toBe(path === "/v1/extract" ? 202 : 200);
-    expect(await readdir(join(stateDirectory, "temporary", "submissions"))).toEqual([]);
+    expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
 
     if (path === "/v1/extract") {
       expect(scheduled).toHaveLength(1);

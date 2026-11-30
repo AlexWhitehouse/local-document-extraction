@@ -8,11 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { INSTALLATION_DESTINATION_ID, createLocalSourceObjectManifest, type LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
@@ -233,7 +233,7 @@ async function harness({
       .map(String)
       .filter((name) => name.includes("evaluation-documents/")).sort();
 
-  const uploads = () => readdir(join(stateDirectory, "temporary", "evaluation-documents"));
+  const uploads = () => readdir(join(stateDirectory, "scratch", "active", "evaluation-documents"));
 
   return {
     s3,
@@ -469,7 +469,7 @@ test("local crash windows reclaim abandoned uploads and uncommitted originals bu
   await mkdir(join(h.stateDirectory, "source-files", "workspaces", WORKSPACE_ID, "evaluation-documents", "evd_empty"), {
     recursive: true,
   });
-  const abandonedUpload = join(h.stateDirectory, "temporary", "evaluation-documents", `${crypto.randomUUID()}.upload`);
+  const abandonedUpload = join(h.stateDirectory, "scratch", "active", "evaluation-documents", `${crypto.randomUUID()}.upload`);
   await Bun.write(abandonedUpload, new Uint8Array([1]));
 
   // Within the grace period an in-flight save's original is never taken.
