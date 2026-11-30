@@ -30,11 +30,13 @@ async function checkJoin(bundle: JoinBundle, settings: Record<string, string>, s
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
   try {
-    const database = await connection.db.get<{ schema_release: string; maintenance: boolean }>(
-      "SELECT schema_release, maintenance FROM installation_runtime WHERE singleton",
+    const database = await connection.db.get<{ release_supported: boolean; maintenance: boolean }>(
+      `SELECT ($1 IN (schema_release, oldest_supported_release)) IS TRUE AS release_supported, maintenance
+       FROM installation_runtime WHERE singleton`,
+      bundle.release,
     ).catch(() => { throw new Error("Could not check the installation schema. Check PostgreSQL connectivity and credentials."); });
 
-    if (database?.schema_release !== bundle.release || database.maintenance)
+    if (!database?.release_supported || database.maintenance)
       throw new Error("The installation schema is unavailable for this release. Use a fresh join from an updated machine.");
 
     const grant = await connection.db.get<{ accepted: boolean }>(

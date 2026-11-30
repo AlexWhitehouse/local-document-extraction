@@ -42,6 +42,7 @@ jobs:
         run: |
           printf 'name=ghcr.io/%s\n' "${IMAGE_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           printf 'bun=%s\n' "$(jq -r '.packageManager | sub("^bun@"; "")' package.json)" >> "$GITHUB_OUTPUT"
+          printf 'release-metadata=%s\n' "$(tar -xOzf dist/release/document-extraction.tar.gz ./release.json | base64 -w0)" >> "$GITHUB_OUTPUT"
           printf 'go=%s\n' "$(awk '$1 == "go" { print $2 }' backend-go/go.mod)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
         with:
@@ -63,7 +64,7 @@ jobs:
           build-args: |
             BUN_VERSION=${{ steps.image.outputs.bun }}
             GO_VERSION=${{ steps.image.outputs.go }}
-            RELEASE_VERSION=${{ github.ref_name }}
+            RELEASE_METADATA_BASE64=${{ steps.image.outputs.release-metadata }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

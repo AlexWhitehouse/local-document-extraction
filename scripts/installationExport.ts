@@ -261,7 +261,9 @@ export async function restoreInstallationData(
     "SELECT version, applied_at::text FROM installation_schema_migrations",
   );
 
-  const runtime = await db.get<{ schema_release: string }>("SELECT schema_release FROM installation_runtime WHERE singleton");
+  const runtime = await db.get<{ schema_release: string; oldest_supported_release: string | null }>(
+    "SELECT schema_release, oldest_supported_release FROM installation_runtime WHERE singleton",
+  );
 
   if (!runtime) throw new Error("Migrate the destination before restoring installation data.");
   await restoreInstallationPostgres(binaries, postgresUrl, db, createReadStream(archive.dump));
@@ -287,8 +289,9 @@ export async function restoreInstallationData(
     await tx.run("DELETE FROM installation_relocations");
     await tx.run("DELETE FROM installation_relocation_receipts");
     await tx.run("DELETE FROM scheduled_tasks WHERE name = 'installation-export'");
-    await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL, retired_at = NULL, schema_release = $1",
-      runtime.schema_release);
+    await tx.run(`UPDATE installation_runtime
+      SET maintenance = false, maintenance_id = NULL, retired_at = NULL, schema_release = $1, oldest_supported_release = $2`,
+      runtime.schema_release, runtime.oldest_supported_release);
     await tx.run("UPDATE scheduled_tasks SET export_hold_until = NULL, claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL");
   });
 }

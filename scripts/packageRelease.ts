@@ -2,6 +2,7 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } fr
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { compareInstallationReleases } from "../backend/src/installationRelease";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
 import { installPdfium, pdfiumTargets } from "./pdfium";
 import { MANAGED_POSTGRES_MAJOR, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
@@ -9,6 +10,14 @@ import { MANAGED_POSTGRES_MAJOR, packageManagedServices, SERVICE_ASSET_MANIFEST 
 const root = resolve(import.meta.dir, "..");
 
 const canonicalRoot = await realpath(root);
+
+function gitOutput(...command: string[]) {
+  const result = spawnSync("git", command, { cwd: root, encoding: "utf8" });
+
+  if (result.status !== 0) throw new Error(`Could not read Git release metadata using git ${command.join(" ")}`);
+
+  return result.stdout.trim();
+}
 
 const args = process.argv.slice(2);
 
@@ -130,8 +139,21 @@ try {
     await installPdfium(platform, architecture, directory, join(root, "backend-go", "bin", ".cache"));
   }
 
-  const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
-  await writeFile(join(staging, "release.json"), `${JSON.stringify({ version, revision, dirty, postgresMajor: MANAGED_POSTGRES_MAJOR }, null, 2)}\n`);
+  const revision = gitOutput("rev-parse", "HEAD");
+  let previousTag: string | undefined;
+
+  if (compareInstallationReleases(version, version) === 0) {
+    for (const tag of gitOutput("tag", "--list", "v*").split("\n")) {
+      if (compareInstallationReleases(tag, version) === -1 &&
+          (!previousTag || compareInstallationReleases(tag, previousTag) === 1)) previousTag = tag;
+    }
+  }
+
+  const release = { version, revision, dirty, postgresMajor: MANAGED_POSTGRES_MAJOR };
+
+  await writeFile(join(staging, "release.json"), `${JSON.stringify(previousTag
+    ? { ...release, previousRelease: `${previousTag} (${gitOutput("rev-parse", `refs/tags/${previousTag}^{commit}`)})` }
+    : release, null, 2)}\n`);
   await mkdir(output, { recursive: true });
 
   const checksums = await packageManagedServices({

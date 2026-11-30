@@ -47,7 +47,7 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
           `SELECT $2::text AS kind, d.* FROM ${table} d ${scope}
            WHERE d.next_run_at <= clock_timestamp() AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())
              AND EXISTS (
-               SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
+               SELECT 1 FROM machines m JOIN installation_runtime r ON m.release IN (r.schema_release, r.oldest_supported_release)
                WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
                FOR SHARE OF r
              ) ${quiescent} ${documentFilter}

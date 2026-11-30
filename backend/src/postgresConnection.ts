@@ -4,6 +4,9 @@ import { isIP } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
+import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
+import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+
 export function parsePostgresUrl(value: string): URL {
   try {
     const url = new URL(value);
@@ -606,12 +609,23 @@ export type PostgresMigration = {
   }): Promise<void>;
 };
 
-export async function runPostgresMigrations(ownerUrl: URL, installationSecret: string, migrations: readonly PostgresMigration[], release?: string) {
+const installationMigrationLock = 114758413;
+
+export async function lockPostgresMachineRegistration(db: PostgresDatabase) {
+  await db.run("SELECT pg_advisory_xact_lock_shared($1, 1)", installationMigrationLock);
+}
+
+export async function runPostgresMigrations(
+  ownerUrl: URL,
+  installationSecret: string,
+  migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
+  target?: InstallationReleaseTarget,
+) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
   try {
     await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(114758413, 1)");
+      await client.query("SELECT pg_advisory_xact_lock($1, 1)", [installationMigrationLock]);
       await client.query(`
         CREATE TABLE IF NOT EXISTS installation_schema_migrations (
           version integer PRIMARY KEY,
@@ -671,22 +685,79 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
       const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
       const versions = new Set(applied.rows.map(({ version }) => version));
 
-      if (release && applied.rows.some(({ version }) => !migrations.some((migration) => migration.version === version))) {
-        throw new Error("The installation schema is newer than this release. Update this machine.");
+      const knownVersions = new Set(migrations.map(({ version }) => version));
+      const newerSchema = "The installation schema is newer than this release. Update this machine.";
+
+      if (target && applied.rows.some(({ version }) => !knownVersions.has(version))) throw new Error(newerSchema);
+
+      const current = target && versions.has(firstRollingMigrationVersion)
+        ? (await client.query<{ schema_release: string; oldest_supported_release: string | null }>(
+            "SELECT schema_release, oldest_supported_release FROM installation_runtime WHERE singleton",
+          )).rows[0]
+        : undefined;
+
+      let previousRelease: string | undefined;
+
+      if (target && current) {
+        if (target.release === current.schema_release) {
+          previousRelease = current.oldest_supported_release ?? undefined;
+        } else {
+          const order = compareInstallationReleases(target.release, current.schema_release);
+
+          if (order !== null && order <= 0) throw new Error(newerSchema);
+
+          if (order === 1 && target.previousRelease === current.schema_release) previousRelease = current.schema_release;
+        }
       }
 
-      for (const migration of migrations) {
-        if (versions.has(migration.version)) continue;
-        await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
+      const pending = migrations.filter(({ version }) => !versions.has(version));
+
+      for (const migration of pending) {
+        if (!("kind" in migration)) {
+          if (migration.version >= firstRollingMigrationVersion) {
+            throw new Error(`Migration ${migration.version} must declare an expand or contract policy.`);
+          }
+
+          continue;
+        }
+
+        checkRollingMigration(migration, { release: target?.release, previousRelease });
+
+      }
+
+      if (pending.some((migration) => "kind" in migration && migration.kind === "contract")) {
+        if (!target) throw new Error("Contract migrations require an installation release.");
+
+        if (versions.has(9)) {
+          const incompatible = await client.query(
+            "SELECT 1 FROM machines WHERE release <> ALL($1::text[]) LIMIT 1",
+            [previousRelease ? [target.release, previousRelease] : [target.release]],
+          );
+
+          if (incompatible.rowCount) {
+            throw new Error("Stop and remove machines outside the target compatibility range before running contract migrations.");
+          }
+        }
+      }
+
+      for (const migration of pending) {
+        if ("kind" in migration) {
+          for (const statement of migration.statements) await client.query(statement);
+        } else {
+          await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
+        }
+
         await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
       }
 
-      if (release) {
+      if (target) {
         await client.query(
-          `INSERT INTO installation_runtime (singleton, schema_release) VALUES (true, $1)
-           ON CONFLICT (singleton) DO UPDATE SET schema_release = excluded.schema_release
-           WHERE installation_runtime.schema_release IS DISTINCT FROM excluded.schema_release`,
-          [release],
+          `INSERT INTO installation_runtime (singleton, schema_release, oldest_supported_release) VALUES (true, $1, $2)
+           ON CONFLICT (singleton) DO UPDATE
+           SET schema_release = excluded.schema_release, oldest_supported_release = excluded.oldest_supported_release
+           WHERE (installation_runtime.schema_release, installation_runtime.oldest_supported_release)
+             IS DISTINCT FROM (excluded.schema_release, excluded.oldest_supported_release)`,
+          [target.release, previousRelease ?? null],
         );
       }
     });

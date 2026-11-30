@@ -21,7 +21,9 @@ export function compareInstallationReleases(left: string, right: string) {
     const other = b[index];
 
     if (other === undefined) return null;
+
     if (part < other) return -1;
+
     if (part > other) return 1;
   }
 

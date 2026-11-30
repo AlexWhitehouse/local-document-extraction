@@ -5,10 +5,10 @@ export const firstRollingMigrationVersion = 25;
 export type RollingPostgresMigration = {
   version: number;
   statements: readonly string[];
-} & ({ kind: "expand" } | { kind: "contract"; shape: string; contractIn: string });
+} & ({ kind: "expand" } | { kind: "contract"; retirement: string; contractIn: string });
 
 // Append a shape here in the release that stops reading and writing it.
-const retiredShapes: ReadonlyMap<string, string> = new Map();
+const retiredContracts: ReadonlyMap<string, string> = new Map();
 
 function expandsSchema(sql: string) {
   // Expand statements use plain SQL, with one statement per entry.
@@ -18,7 +18,9 @@ function expandsSchema(sql: string) {
       /\b(DROP|RENAME|TRUNCATE|DELETE|REPLACE|REVOKE|CASCADE)\b/i.test(statement)) return false;
 
   if (/^(CREATE\s+(?:TABLE|INDEX)|UPDATE)\s/i.test(statement)) return true;
+
   if (!/^ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\s/i.test(statement)) return false;
+
   if (/,|\b(ALTER|GENERATED|REFERENCES|CHECK|UNIQUE|PRIMARY|EXCLUDE)\b/i.test(statement.replace(/^ALTER/i, ""))) return false;
 
   return !/\bNOT\s+NULL\b/i.test(statement) || /\bDEFAULT\s+(?!NULL\b)\S+/i.test(statement);
@@ -26,7 +28,7 @@ function expandsSchema(sql: string) {
 
 export function checkRollingMigration(
   migration: RollingPostgresMigration,
-  { release, previousRelease, retirements = retiredShapes }: {
+  { release, previousRelease, retirements = retiredContracts }: {
     release?: string;
     previousRelease?: string;
     retirements?: ReadonlyMap<string, string>;
@@ -40,7 +42,7 @@ export function checkRollingMigration(
     return;
   }
 
-  const retiredIn = retirements.get(migration.shape);
+  const retiredIn = retirements.get(migration.retirement);
   const order = retiredIn ? compareInstallationReleases(migration.contractIn, retiredIn) : null;
 
   if (!retiredIn || order !== 1) {
@@ -51,6 +53,6 @@ export function checkRollingMigration(
   const previousOrder = previousRelease === undefined ? null : compareInstallationReleases(previousRelease, retiredIn);
 
   if (releaseOrder === -1 || (previousRelease !== undefined && (previousOrder === null || previousOrder < 0))) {
-    throw new Error(`Migration ${migration.version} cannot contract ${migration.shape} in this compatibility range.`);
+    throw new Error(`Migration ${migration.version} cannot contract ${migration.retirement} in this compatibility range.`);
   }
 }

@@ -157,7 +157,7 @@ const server = Bun.serve<{ workspaceId: string }>({
       if (api) {
         if (!state?.registered) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
-        if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
+        if (!state.release_supported) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
 
         if (shutdownObserved && !health) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
       }
@@ -305,7 +305,7 @@ const syncServicesTrust = usesServicesCa
 async function currentMachineState() {
   const state = await machineRegistry.readiness(machineId, coordination.release);
 
-  if (state && (!state.registered || !state.release_matches)) requestShutdown();
+  if (state && (!state.registered || !state.release_supported)) requestShutdown();
 
   return state;
 }
@@ -669,7 +669,7 @@ function reconcileRelocation() {
   reconciling = (async () => {
     const state = await currentMachineState();
 
-    if (!state?.registered || !state.release_matches || state.draining || shutdownObserved) return;
+    if (!state?.registered || !state.release_supported || state.draining || shutdownObserved) return;
     const db = maintenancePostgres.db;
     const maintenanceId = await machineRegistry.maintenanceId();
 

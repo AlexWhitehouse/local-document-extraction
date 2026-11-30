@@ -100,7 +100,7 @@ export async function startLocalScheduledTasks({
            AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
            AND (export_hold_until IS NULL OR export_hold_until <= clock_timestamp())
            AND EXISTS (
-             SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
+             SELECT 1 FROM machines m JOIN installation_runtime r ON m.release IN (r.schema_release, r.oldest_supported_release)
              WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
              FOR SHARE OF r
            )
