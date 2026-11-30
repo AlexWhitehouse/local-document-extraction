@@ -15,126 +15,91 @@ export function createLocalRuntimeBackgroundWork() {
 
 export function createLocalRuntimeShutdown({
   backgroundWork,
-  cancelTimeout = (timer) => clearTimeout(timer),
-  closeAdmission,
   closeAuth,
   closePdfPools,
+  closeProcessor,
   closeProductStores,
-  closeQueue,
+  drainQueue,
+  drainRequests,
+  drainTimeoutMs,
   flushAnalytics,
-  forceAfterMs = 10_000,
-  scheduleTimeout = (handler, delayMs) => {
-    const timer = setTimeout(handler, delayMs);
-    timer.unref?.();
-
-    return timer;
-  },
+  interruptWork,
+  scheduleTimeout = setTimeout,
   stopRecurringWork,
   stopServer,
 }: {
   backgroundWork?: ReturnType<typeof createLocalRuntimeBackgroundWork>;
-  cancelTimeout?: (timer: ReturnType<typeof setTimeout> | number | undefined) => void;
-  closeAdmission: () => Promise<void>;
   closeAuth: () => void | Promise<void>;
-  closePdfPools?: () => Promise<void>;
+  closePdfPools: () => Promise<void>;
+  closeProcessor: () => Promise<void>;
   closeProductStores: () => void | Promise<void>;
-  closeQueue: () => Promise<void>;
+  drainQueue: () => Promise<void>;
+  drainRequests: (signal: AbortSignal) => Promise<void>;
+  drainTimeoutMs: number;
   flushAnalytics: () => Promise<void>;
-  forceAfterMs?: number;
-  scheduleTimeout?: (handler: () => void, delayMs: number) => ReturnType<typeof setTimeout> | number | undefined;
+  interruptWork: () => Promise<void>;
+  scheduleTimeout?: (handler: () => void, delayMs: number) => ReturnType<typeof setTimeout> | undefined;
   stopRecurringWork: () => void | Promise<void>;
-  stopServer: (force: boolean) => void | Promise<void>;
+  stopServer: (force: boolean) => Promise<void>;
 }) {
-  let completion: Promise<void> | null = null;
-  let deadline: ReturnType<typeof setTimeout> | number | undefined | null = null;
-  let finished = false;
-  let forced = false;
-  const drainingBarriersReleased = Promise.withResolvers<void>();
-  const serverStopped = Promise.withResolvers<void>();
-  const untilForced = <T>(work: Promise<T>) => Promise.race([work, drainingBarriersReleased.promise]);
+  let completion: Promise<void> | undefined;
 
-  const requestServerStop = (force: boolean) => {
-    void callBoundary(() => stopServer(force)).then(serverStopped.resolve, serverStopped.reject);
-  };
+  async function drain() {
+    const failures: unknown[] = [];
 
-  const forceServerStop = () => {
-    if (finished || forced || !completion) return;
-    forced = true;
+    async function settle(actions: Array<() => void | Promise<void>>) {
+      const results = await Promise.allSettled(actions.map(async (action) => action()));
 
-    if (backgroundWork) {
-      console.warn(`Forcing Local Bun Runtime shutdown (outstanding background operations: ${backgroundWork.activeCount()}).`);
+      for (const result of results) {
+        if (result.status === "rejected") failures.push(result.reason);
+      }
     }
 
-    requestServerStop(true);
-    drainingBarriersReleased.resolve();
-  };
+    const deadline = Promise.withResolvers<true>();
+    const timer = scheduleTimeout(() => deadline.resolve(true), drainTimeoutMs);
+    const waitingForRequests = new AbortController();
 
-  return {
-    request: (): Promise<void> => {
-      if (completion) {
-        forceServerStop();
+    const finishActiveWork = async () => {
+      await settle([drainQueue, stopRecurringWork]);
 
-        return completion;
+      if (waitingForRequests.signal.aborted) return false;
+
+      if (backgroundWork) {
+        const results = await backgroundWork.join();
+
+        for (const result of results) {
+          if (result.status === "rejected") failures.push(result.reason);
+        }
       }
 
-      const barriers = [
-        callBoundary(closeAdmission),
-        callBoundary(closeQueue),
-        callBoundary(stopRecurringWork),
-        serverStopped.promise,
-      ];
+      if (!waitingForRequests.signal.aborted) await settle([() => drainRequests(waitingForRequests.signal)]);
 
-      requestServerStop(false);
-      completion = (async () => {
-        const settled = await Promise.allSettled(barriers.map(untilForced));
+      return false;
+    };
 
-        const failures: unknown[] = settled.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
+    const forced = await Promise.race([finishActiveWork(), deadline.promise]);
+    clearTimeout(timer);
+    waitingForRequests.abort();
 
-        // A force-stopped listener can leave callbacks running after its stop promise settles.
-        // Join once the queue and listeners have stopped admitting work.
-        if (backgroundWork && !forced) {
-          const joined = await untilForced(backgroundWork.join());
+    if (forced) {
+      if (backgroundWork) {
+        console.warn(`Forcing Local Bun Runtime shutdown (outstanding background operations: ${backgroundWork.activeCount()}).`);
+      }
 
-          for (const result of joined ?? []) {
-            if (result.status === "rejected") failures.push(result.reason);
-          }
-        }
+      await settle([interruptWork]);
+    }
 
-        if (closePdfPools) {
-          try {
-            await untilForced(callBoundary(closePdfPools));
-          } catch (error) {
-            failures.push(error);
-          }
-        }
+    await settle([() => stopServer(forced)]);
+    await settle([closeProcessor, closePdfPools]);
 
-        for (const cleanup of [flushAnalytics, closeAuth, closeProductStores]) {
-          try {
-            await cleanup();
-          } catch (error) {
-            failures.push(error);
-          }
-        }
+    for (const cleanup of [flushAnalytics, closeAuth, closeProductStores]) {
+      await settle([cleanup]);
+    }
 
-        if (failures.length > 0) {
-          throw new AggregateError(failures, "Local Bun Runtime shutdown failed");
-        }
-      })().finally(() => {
-        finished = true;
-
-        if (deadline !== null) cancelTimeout(deadline);
-      });
-      deadline = scheduleTimeout(forceServerStop, forceAfterMs);
-
-      return completion;
-    },
-  };
-}
-
-function callBoundary(action: () => void | Promise<void>): Promise<void> {
-  try {
-    return Promise.resolve(action());
-  } catch (error) {
-    return Promise.reject(error);
+    if (failures.length) throw new AggregateError(failures, "Local Bun Runtime shutdown failed");
   }
+
+  return {
+    request: () => completion ??= drain(),
+  };
 }

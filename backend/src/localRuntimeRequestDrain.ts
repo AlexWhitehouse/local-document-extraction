@@ -4,6 +4,7 @@ export type LocalRuntimeRequestDrain = {
   close(): Promise<void>;
   run<T extends Response | undefined>(handle: () => T | Promise<T>): Promise<T | Response>;
   snapshot(): { accepting: boolean; active: number };
+  waitForIdle(server: { readonly pendingRequests: number }, signal: AbortSignal): Promise<void>;
 };
 
 export function createLocalRuntimeRequestDrain(): LocalRuntimeRequestDrain {
@@ -41,5 +42,9 @@ export function createLocalRuntimeRequestDrain(): LocalRuntimeRequestDrain {
       }
     },
     snapshot: () => ({ accepting, active }),
+    async waitForIdle(server, signal) {
+      // The native count includes streaming responses after handlers return.
+      while (!signal.aborted && (server.pendingRequests || active)) await Bun.sleep(25);
+    },
   };
 }

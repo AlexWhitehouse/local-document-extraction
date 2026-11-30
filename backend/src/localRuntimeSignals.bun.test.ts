@@ -24,7 +24,7 @@ for (const watch of [false, true]) {
           PATH: process.env.PATH,
           PORT: "0",
           DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-          LOCAL_SHUTDOWN_TIMEOUT_MS: "100",
+          DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "100",
         },
         stdout: "pipe",
         stderr: "pipe",

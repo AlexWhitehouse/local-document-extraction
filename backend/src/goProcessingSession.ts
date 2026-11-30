@@ -284,7 +284,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const execute = async (operation: string, body: JsonValue): Promise<JsonObject> => {
-    signal.throwIfAborted();
+    if (operation !== "call/finish") signal.throwIfAborted();
     const payload = isJsonObject(body) ? body : {};
     const updatedAt = now();
 
@@ -659,7 +659,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         if (!receiptObserver) throw new Error("Unknown accounting receipt");
         const usage = decodeReceiptUsage(payload);
 
-        await write(() => receiptObserver.finished(id, usage));
+        // A paid call can settle after its processing lease expired. Only
+        // document mutations need the lease, and the receipt update is idempotent.
+        await receiptObserver.finished(id, usage);
         receipts.delete(id);
 
         return {};
@@ -761,7 +763,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       // Usage and valid results share one commit. Invalid results still account
       // for the paid attempt; accounting failure must never trigger a new call.
       if (pendingUsage) {
-        try { await write(() => {}); }
+        try {
+          await receiptObserver.finished(id, pendingUsage.usage);
+          receipts.delete(id);
+        }
         catch { /* The durable receipt remains explicitly unknown. */ }
 
         pendingUsage = null;

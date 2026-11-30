@@ -318,7 +318,7 @@ Some limits are fixed in the code rather than configurable:
 | `FAILED_SOURCE_RETENTION_MS` | 7 days (`604800000`) | How long to keep the uploaded file of a failed job when originals are not kept. `0` removes it at the next cleanup. |
 | `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
 | `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
-| `LOCAL_SHUTDOWN_TIMEOUT_MS` | `10000` | How long to wait for work to finish when stopping. |
+| `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` | 2 minutes (`120000`) | How long to let active requests, uploads and processing finish after `SIGTERM`. Set the platform's termination grace period above this value. [Drain on scale-in](setup.md#drain-on-scale-in) |
 | `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to the installation database. |
 
 Notes:

@@ -202,7 +202,7 @@ export function createLocalLiveUpdateHub() {
       connectionsClosed += sockets.size;
 
       for (const socket of sockets) {
-        socket.close?.(1001, "Local Bun Runtime shutting down");
+        socket.close?.(1012, "Service restart");
       }
     },
     diagnostics: () => {
@@ -229,7 +229,7 @@ export function createLocalLiveUpdateHub() {
     },
     subscribe: ({ workspaceId, socket }: { workspaceId: string; socket: LocalLiveUpdateSocket }) => {
       if (closed) {
-        socket.close?.(1001, "Local Bun Runtime shutting down");
+        socket.close?.(1012, "Service restart");
 
         return () => {};
       }

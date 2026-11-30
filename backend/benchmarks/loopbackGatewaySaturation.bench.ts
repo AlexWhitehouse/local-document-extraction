@@ -1092,7 +1092,7 @@ async function startApplication({
     LOCAL_DISK_RESERVE_BYTES: "0",
     LOCAL_MEMORY_LIMIT_RATIO: String(settings.memoryLimitRatio),
     MODEL_PREPARATION_MAX_BYTES: String(settings.preparationMaxBytes),
-    LOCAL_SHUTDOWN_TIMEOUT_MS: "30000",
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "30000",
     MAX_SOURCE_FILE_BYTES: String(maxSourceBytes),
     MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "30000",
     PORT: "0",

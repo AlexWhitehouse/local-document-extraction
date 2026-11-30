@@ -84,7 +84,7 @@ const {
   localDiskReserveBytes,
   postgresUrl,
   sourceRetentionSweepIntervalMs,
-  shutdownTimeoutMs,
+  drainTimeoutMs,
 } = configuration;
 
 const serviceResourceSampler = createManagedServiceResourceSampler(
@@ -107,11 +107,11 @@ await ensureLocalStateDirectories(stateDirectory);
 
 let runtimeReady = false;
 
-let departing = false;
-
 let shutdownObserved = false;
 
 const maintenanceRetryHeaders = { "retry-after": "15", "cache-control": "no-store" };
+
+const localRuntimeRequestDrain = createLocalRuntimeRequestDrain();
 
 function allowsMaintenanceRequest(method: string, pathname: string) {
   if (pathname === "/api/auth/get-session") return method === "GET";
@@ -125,14 +125,17 @@ function allowsMaintenanceRequest(method: string, pathname: string) {
 }
 
 const server = Bun.serve<{ workspaceId: string }>({
-  fetch: async (request, bunServer) => {
+  fetch: (request, bunServer) => localRuntimeRequestDrain.run(async () => {
     const { pathname } = new URL(request.url);
+    const readiness = pathname === "/v1/ready" && ["GET", "HEAD", "OPTIONS"].includes(request.method);
 
     if (pathname === "/metrics") return new Response(null, { status: 404 });
 
     if (!runtimeReady) {
       return errorResponse(503, "runtime_starting", "Local Bun Runtime is starting", { "retry-after": "1" });
     }
+
+    if (readiness && shutdownObserved) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
@@ -144,14 +147,12 @@ const server = Bun.serve<{ workspaceId: string }>({
       if (!state?.registered) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
       if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
-
-      if (departing || shutdownObserved) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
     }
 
-    if (pathname === "/v1/ready" && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+    if (readiness) {
       if (maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
 
-      if (state?.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+      if (shutdownObserved || state?.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
       return Response.json({ ready: true }, { headers: { "cache-control": "no-store" } });
     }
@@ -176,19 +177,17 @@ const server = Bun.serve<{ workspaceId: string }>({
       return localSubmissionAdmission.run(request, () => runtimeFetch(request));
     }
 
-    return localRuntimeRequestDrain.run(async () => {
-      if (/^\/v1\/workspaces\/[^/]+\/live$/.test(pathname)) {
-        return await upgradeLocalLiveUpdate({
-          auth: localAuth.auth,
-          request,
-          server: bunServer,
-          workspaceControl: localAuth.workspaceControl,
-        });
-      }
+    if (/^\/v1\/workspaces\/[^/]+\/live$/.test(pathname)) {
+      return upgradeLocalLiveUpdate({
+        auth: localAuth.auth,
+        request,
+        server: bunServer,
+        workspaceControl: localAuth.workspaceControl,
+      });
+    }
 
-      return runtimeFetch(request, maintenance);
-    });
-  },
+    return runtimeFetch(request, maintenance);
+  }),
   hostname: configuration.host,
   maxRequestBodySize: Math.max(
     localDocumentServerBodyLimit(maxSourceFileBytes),
@@ -277,7 +276,7 @@ const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 async function currentMachineState() {
   const state = await machineRegistry.readiness(machineId, coordination.release);
 
-  if (state && (!state.registered || !state.release_matches)) beginDeparture();
+  if (state && (!state.registered || !state.release_matches)) requestShutdown();
 
   return state;
 }
@@ -339,8 +338,6 @@ const localSubmissionAdmission = createLocalSubmissionAdmission({
     maxSourceFileBytes + EVALUATION_METADATA_BYTES,
   ),
 });
-
-const localRuntimeRequestDrain = createLocalRuntimeRequestDrain();
 
 const sourceStorageDestinations = localAuth.sourceStorageDestinations;
 
@@ -707,78 +704,72 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
     activeJobs: processing.inFlight,
     uploadsInProgress: localSubmissionAdmission.uploadsInProgress(),
     webSocketConnections: server.pendingWebSockets,
-    draining: departing || shutdownObserved,
+    draining: shutdownObserved,
   };
 });
 
 await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
 
-let interruptedDeparture: Promise<void> | undefined;
-
-function interruptDeparture() {
-  interruptedDeparture ??= Promise.all([
-    localExtractionRunner.interrupt(), deletionWorker.interrupt(), scheduledTasks.interrupt(),
-  ]).then(() => {});
-
-  return interruptedDeparture;
-}
-
 const runtimeShutdown = createLocalRuntimeShutdown({
   backgroundWork,
-  closeAdmission: async () => {
-    localEvaluations.close();
-    const admissionClosed = localSubmissionAdmission.close();
-    const requestsClosed = localRuntimeRequestDrain.close();
-    await Promise.all([admissionClosed, requestsClosed]);
-  },
   closeAuth: async () => {
     clearInterval(machineHeartbeat);
-    await installationEvents.close();
 
     try {
-      await metricsServer?.stop(true);
-
-      if (departing) {
-        await localExtractionRunner.stopClaiming();
-        await interruptDeparture();
-      }
-
-      if (!configuration.machineId || departing) await machineRegistry.remove(machineId);
+      await machineRegistry.remove(machineId);
     } finally {
+      await installationEvents.close();
+      await metricsServer?.stop(true);
       await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
     }
   },
   closePdfPools: async () => {
     await Promise.all([closePdfPageOperations(), closePdfInspection()]);
   },
-  closeProductStores: localProductStoreRegistry.closeAll,
-  closeQueue: async () => {
-    await localExtractionRunner.stopClaiming();
-    await localExtractionQueue.close();
-    await localExtractionRunner.close();
+  closeProcessor: async () => {
     await goProcessor.close();
+    await localExtractionRunner.close();
   },
+  closeProductStores: localProductStoreRegistry.closeAll,
+  drainQueue: async () => {
+    await localExtractionRunner.stopClaiming();
+    // An admitted HTTP stream can still enqueue local Evaluation steps during drain.
+    await localExtractionQueue.waitForIdle();
+  },
+  drainRequests: (signal) => localRuntimeRequestDrain.waitForIdle(server, signal),
+  drainTimeoutMs,
   flushAnalytics: () => localProductAnalytics?.flush() ?? Promise.resolve(),
-  forceAfterMs: shutdownTimeoutMs,
+  interruptWork: async () => {
+    const results = await Promise.allSettled([localExtractionRunner.interrupt(), deletionWorker.interrupt(), scheduledTasks.interrupt()]);
+    const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+
+    if (failures.length) throw new AggregateError(failures, "Could not release interrupted work");
+  },
   stopRecurringWork: async () => {
+    await Promise.all([
+      scheduledTasks.stop(), deletionWorker.stop(),
+      machineRegistry.drain(machineId).catch((error) => console.warn("Could not record machine drain", error)),
+    ]);
+  },
+  stopServer: async (force) => {
     removeMemoryPressureListener();
     localResourceController.stop();
-    await Promise.all([scheduledTasks.stop(), deletionWorker.stop()]);
-  },
-  stopServer: (force) => {
-    if (force) localLiveUpdateHub.closeAll();
+    const requestsClosed = localRuntimeRequestDrain.close();
+    const admissionClosed = localSubmissionAdmission.close();
+    const queueClosed = localExtractionQueue.close();
+    localLiveUpdateHub.closeAll();
+    await server.stop(force);
 
-    return server.stop(force);
+    if (!force) await Promise.all([requestsClosed, admissionClosed, queueClosed]);
+    localEvaluations.close();
   },
 });
 
-const requestShutdown = () => {
-  const completion = runtimeShutdown.request();
-
+function requestShutdown() {
   if (shutdownObserved) return;
   shutdownObserved = true;
-  console.log("Stopping Local Bun Runtime; finishing active work (Ctrl+C again to force).");
-  void completion.then(
+  console.log("Stopping Local Bun Runtime; finishing active work.");
+  void runtimeShutdown.request().then(
     () => {
       console.log("Local Bun Runtime stopped.");
       // Bun's --watch keeps the event loop alive after the server and stores close.
@@ -789,39 +780,22 @@ const requestShutdown = () => {
       process.exit(1);
     },
   );
-};
-
-process.on("SIGINT", requestShutdown);
-
-process.on("SIGTERM", requestShutdown);
-
-function beginDeparture() {
-  if (departing || shutdownObserved) return;
-  departing = true;
-  void machineRegistry.drain(machineId).catch((error) => {
-    console.warn("Could not record machine drain", error);
-  }).then(() => {
-    if (shutdownObserved) return;
-
-    const timeout = setTimeout(() => {
-      void interruptDeparture().catch((error) => console.warn("Could not release interrupted work", error));
-    }, Math.max(0, shutdownTimeoutMs - 1_000));
-
-    timeout.unref?.();
-    requestShutdown();
-  });
 }
 
-process.on("SIGUSR2", beginDeparture);
+process.on("SIGINT", () => shutdownObserved ? process.exit(130) : requestShutdown());
+
+process.on("SIGTERM", () => shutdownObserved ? process.exit(143) : requestShutdown());
+
+process.on("SIGUSR2", requestShutdown);
 
 process.once("beforeExit", requestShutdown);
 
 const machineHeartbeat = setInterval(() => {
-  if (departing || shutdownObserved) return;
+  if (shutdownObserved) return;
 
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
     if (registered) await currentMachineState();
-    else beginDeparture();
+    else requestShutdown();
   }).catch((error) => console.warn("Machine heartbeat failed", error));
 }, 15_000);
 
@@ -831,4 +805,4 @@ deletionWorker.wake();
 
 runtimeReady = true;
 
-console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, metricsPort: metricsServer?.port })}`);
+console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, drainTimeoutMs, metricsPort: metricsServer?.port })}`);
