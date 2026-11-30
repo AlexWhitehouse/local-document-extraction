@@ -3,6 +3,8 @@ import { isString } from "../../../../shared/json.ts";
 
 const RECONNECT_DELAY_MS = 1000;
 
+const ACCESS_REVALIDATION_RETRY_MS = 3000;
+
 const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_DELAY_MS = 150;
 
 const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_MIN_INTERVAL_MS = 3000;
@@ -61,6 +63,7 @@ export function useWorkspaceLiveUpdates({
       capacityRefreshTimer: null,
       lastCapacityRefreshAt: 0,
       accessRevalidationPending: false,
+      lastAccessRevalidationAt: null,
     };
 
     lifetimeRef.current = lifetime;
@@ -111,15 +114,16 @@ export function useWorkspaceLiveUpdates({
     const lifetime = lifetimeRef.current;
     const revalidate = callbacks.current?.onWorkspaceAccessRevalidation;
 
-    if (!lifetime || !revalidate) return;
+    if (!lifetime || !revalidate || lifetime.accessRevalidationPending) return;
     cancelCapacityRefresh(lifetime);
-    lifetime.lastCapacityRefreshAt = Date.now();
+    lifetime.lastAccessRevalidationAt = Date.now();
+    lifetime.lastCapacityRefreshAt = lifetime.lastAccessRevalidationAt;
     lifetime.accessRevalidationPending = true;
     Promise.resolve(revalidate())
-      .then(() => {
+      .catch(() => {})
+      .finally(() => {
         lifetime.accessRevalidationPending = false;
-      })
-      .catch(() => {});
+      });
   }, []);
 
   useEffect(() => {
@@ -127,10 +131,12 @@ export function useWorkspaceLiveUpdates({
     const lifetime = lifetimeRef.current;
     const socket = new WebSocket(createWorkspaceLiveUpdateUrl(scope.apiBase, scope.workspaceId));
     let active = true;
+    let opened = false;
     const isCurrent = () => active && lifetimeRef.current === lifetime;
 
     socket.onopen = () => {
       if (!isCurrent()) return;
+      opened = true;
       setConnection({ scope, status: "open" });
       void callbacks.current.onModelConfigurationInvalidation?.();
 
@@ -142,6 +148,16 @@ export function useWorkspaceLiveUpdates({
 
     const scheduleReconnect = (event) => {
       if (!isCurrent()) return;
+      const failedReconnect = lifetime.revalidateAfterReconnect && !opened;
+      const lastCheck = lifetime.lastAccessRevalidationAt;
+
+      if (!callbacks.current.isWorkspaceDeletionInProgress && (
+        event?.code === 1008 ||
+        (failedReconnect && (lastCheck === null || Date.now() - lastCheck >= ACCESS_REVALIDATION_RETRY_MS))
+      )) {
+        revalidateAccess();
+      }
+
       active = false;
       lifetime.revalidateAfterReconnect = true;
       setConnection({ scope, status: "waiting" });

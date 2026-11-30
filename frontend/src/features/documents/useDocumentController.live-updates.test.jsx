@@ -878,6 +878,35 @@ describe("Workspace live updates with Document reconciliation", () => {
     }
   });
 
+  it("revalidates access over HTTP when a reconnect cannot open", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+
+    const revalidate = vi.fn()
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValue(undefined);
+
+    renderController({ onWorkspaceAccessRevalidation: revalidate });
+    act(() => sockets[0].onopen());
+    act(() => sockets[0].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+
+    expect(sockets).toHaveLength(2);
+    expect(revalidate).not.toHaveBeenCalled();
+    await act(async () => {
+      sockets[1].onerror();
+      sockets[1].onclose({ code: 1006 });
+    });
+    expect(revalidate).toHaveBeenCalledOnce();
+
+    for (const index of [2, 3, 4]) {
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      act(() => sockets[index].onclose({ code: 1006 }));
+    }
+
+    expect(revalidate).toHaveBeenCalledTimes(2);
+  });
+
   it("revalidates over HTTP when the server restores its PostgreSQL listener", async () => {
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
