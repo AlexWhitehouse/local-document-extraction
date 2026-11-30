@@ -1,11 +1,9 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readJobAdmission } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
@@ -59,7 +57,6 @@ async function harness({
 } = {}) {
   const installationS3 = fakeBucket();
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-storage-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
 
   const workspace = workspaceFixture({
     id: WORKSPACE_ID,
@@ -69,7 +66,6 @@ async function harness({
 
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
   const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
 
@@ -85,8 +81,7 @@ async function harness({
     lease.release();
   }
 
-  const controlDatabase = await createTestControlDatabase();
-  cleanups.push(async () => await controlDatabase.close());
+  const controlDatabase = testProductDatabase(stateDirectory);
   const manifest = createLocalSourceObjectManifest(controlDatabase);
 
   const destinations = createLocalSourceStorageDestinations({
@@ -181,30 +176,28 @@ async function harness({
     // Bun drops the generated multipart type once the body is read, so take it first.
     const contentType = encoded.headers.get("content-type") ?? "";
     const bytes = new Uint8Array(await encoded.arrayBuffer());
-    let resume = () => {};
-
-    const resumed = new Promise<void>((resolve) => {
-      resume = resolve;
-    });
+    const started = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
 
     const body = new ReadableStream<Uint8Array>({
-      async start(controller) {
+      async pull(controller) {
         controller.enqueue(bytes.subarray(0, 64));
-        await resumed;
+        started.resolve();
+        await resumed.promise;
         controller.enqueue(bytes.subarray(64));
         controller.close();
       },
-    });
+    }, { highWaterMark: 0 });
 
-    const response = application(
+    const response = Promise.resolve(application(
       new Request("http://localhost/v1/extract", {
         method: "POST",
         body,
         headers: { authorization: "Bearer key-a", "content-type": contentType },
       }),
-    );
+    ));
 
-    return { response, resume };
+    return { response, started: started.promise, resume: resumed.resolve };
   };
 
   const submit = async () => {
@@ -372,14 +365,16 @@ test("revisions never repeat, so a stale ETag cannot change a bucket saved after
 });
 
 test("members cannot read or change storage settings, and the retention summary reports where originals go", async () => {
-  const member = await harness({ role: "member" });
-  expect(await errorCode(await member.settings())).toBe("insufficient_workspace_role");
-
-  const owner = await harness();
+  const h = await harness({ role: "member" });
   const tenant = fakeBucket();
-  const retention = async () => body(await owner.api(`/workspaces/${WORKSPACE_ID}/source-retention`));
+  const save = () => h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" });
+  expect(await errorCode(await h.settings())).toBe("insufficient_workspace_role");
+  expect(await errorCode(await save())).toBe("insufficient_workspace_role");
+
+  h.workspace.role = "owner";
+  const retention = async () => body(await h.api(`/workspaces/${WORKSPACE_ID}/source-retention`));
   expect(await retention()).toMatchObject({ storage_configured: true, storage_location: "installation" });
-  expect((await owner.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
+  expect((await save()).status).toBe(200);
   expect(await retention()).toMatchObject({ storage_configured: true, storage_location: "workspace" });
 });
 
@@ -539,12 +534,19 @@ test("an upload that starts before the bucket moves finishes in the bucket it st
 
   const firstDestination = (await h.destinations.current(WORKSPACE_ID))!.id;
   const upload = await h.submitPaused();
-  await Bun.sleep(20);
-  expect((await h.save(bucketSettings(second.endpoint), { "if-match": '"source-storage-1"' })).status).toBe(200);
-  // Long after the move, cleanup still keeps the retired bucket the paused upload holds.
-  await h.cleanupAt(Date.now() + LATER).run();
-  expect(await h.destinations.get(firstDestination)).not.toBeNull();
-  upload.resume();
+
+  try {
+    await Promise.race([upload.started, upload.response.then(() => { throw new Error("Upload finished before reading the request body"); })]);
+    expect(h.sourceObjects.heldDestinations()).toContain(firstDestination);
+    expect((await h.save(bucketSettings(second.endpoint), { "if-match": '"source-storage-1"' })).status).toBe(200);
+    // Long after the move, cleanup still keeps the retired bucket the paused upload holds.
+    await h.cleanupAt(Date.now() + LATER).run();
+    expect(await h.destinations.get(firstDestination)).not.toBeNull();
+  } finally {
+    upload.resume();
+    await upload.response;
+  }
+
   const response = await upload.response;
   expect(response.status).toBe(202);
   const key = await h.retainedKey((await readJobAdmission(response)).job_id);

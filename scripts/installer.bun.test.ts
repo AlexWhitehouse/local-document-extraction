@@ -1,10 +1,10 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { dataConfigurationValues, parseConfigurationValues } from "../backend/src/localConfigurationFile";
+import { dataConfigurationValues, parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { createHash, X509Certificate } from "node:crypto";
 import { inTerminal } from "./installerTestSupport";
-import { detectedMachineAddress, addressWithPort, waitForMachineAddresses } from "../backend/src/machineAddresses";
+import { detectedMachineAddress, waitForMachineAddresses } from "../backend/src/machineAddresses";
 import { serviceCertificateFiles, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
@@ -12,7 +12,8 @@ import { checkS3Bucket } from "../backend/src/s3Client";
 import { createPostgresWorkspaceProductStore } from "../backend/src/postgresWorkspaceProductStore";
 import { issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
 import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
-import { readJoinFile } from "./machineJoinBundle";
+import { managedPostgresNetworkUrl, readJoinFile } from "./machineJoinBundle";
+import { generateInstallationSecrets } from "./installerConfiguration";
 
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
@@ -1194,7 +1195,26 @@ test("installed machines join with managed TLS on a separate interface, admit on
   const publicAddress = "https://documents.example.test";
 
   try {
+    const reservePort = () => Bun.serve({ hostname: peer, port: 0, fetch: () => new Response(null) });
+    using postgresListener = reservePort();
+    using objectsListener = reservePort();
+    const postgresPort = postgresListener.port;
+    const objectsPort = objectsListener.port;
+
+    await mkdir(first.state, { recursive: true, mode: 0o700 });
+
+    const settings = await managedServiceSettings(await realpath(first.state), ["postgres", "objects"], {
+      postgresPort,
+      objectsPort,
+    });
+
+    await mkdir(first.config, { recursive: true, mode: 0o700 });
+    await writeFile(join(first.config, "config.env"), renderInstallerConfiguration("", {
+      ...settings, ...generateInstallationSecrets({}), PORT: "0",
+    }), { mode: 0o600 });
+
     passed(await command(joinInstallArgs(first, ["--non-interactive"])));
+    await Promise.all([postgresListener.stop(true), objectsListener.stop(true)]);
 
     const issued = await joinTerminal([first.launcher, "add-machine"], [
       ["Public URL of your load balancer: ", publicAddress + "\n"],
@@ -1216,11 +1236,9 @@ test("installed machines join with managed TLS on a separate interface, admit on
     if (!isJsonObject(details)) throw new Error("Expected a join code object.");
     expect(Object.keys(details).sort()).toEqual(["address", "fingerprint", "id", "port", "secret", "serviceCaFingerprint"]);
     const firstSettings = parseConfigurationValues(await readFile(join(first.config, "config.env"), "utf8"));
-    const pg = new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!);
-    pg.host = addressWithPort(peer, 5432);
-    pg.searchParams.delete("host");
-    pg.searchParams.delete("port");
-    pg.searchParams.set("sslmode", "verify-full");
+    const pg = managedPostgresNetworkUrl(new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!), peer);
+    expect(pg.port).toBe(String(postgresPort));
+    expect(new URL(firstSettings.DOCUMENT_EXTRACTION_S3_ENDPOINT!).port).toBe(String(objectsPort));
     pg.searchParams.set("sslrootcert", join(first.state, "tls/services-ca.pem"));
     await expect(checkPostgres(pg)).rejects.toThrow("Could not connect to PostgreSQL");
     const mismatch = Buffer.from(JSON.stringify({ ...details, fingerprint: "0".repeat(64) })).toString("base64url");
