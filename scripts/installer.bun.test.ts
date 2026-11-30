@@ -3,6 +3,7 @@ import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseConfigurationValues } from "./sourceStorageSetup";
 import { inTerminal } from "./installerTestSupport";
+import { installManagedBinaries, packageManagedServices } from "./managedServiceAssets";
 
 import {
   appendFile,
@@ -130,6 +131,30 @@ afterAll(async () => {
 }, 40_000);
 
 describe("macOS/Linux release installer", () => {
+  test("rejects a corrupt cached service archive before extracting or publishing it", async () => {
+    const fixture = await mkdtemp(join(temporary, "corrupt-assets-"));
+
+    try {
+      const releaseOutput = resolve(archive, "..");
+      const archives = (await readdir(releaseOutput)).filter((name) => name.startsWith("postgresql-"));
+      expect(archives.length).toBeGreaterThan(0);
+      const cache = join(fixture, "cache");
+      const output = join(fixture, "output");
+      const binaries = join(fixture, "bin");
+      await mkdir(cache);
+      await mkdir(output);
+
+      for (const name of archives) await writeFile(join(cache, name), "corrupt service archive");
+
+      await expect(packageManagedServices({ output, cache, currentOnly: true })).rejects.toThrow("archive checksum mismatch");
+      await expect(installManagedBinaries(["postgres"], binaries, { developmentCache: cache })).rejects.toThrow("archive checksum mismatch");
+      expect(await readdir(output)).toEqual([]);
+      expect(await readdir(binaries)).toEqual([]);
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+
   for (const directory of ["data", "secrets"]) {
     test(`refuses legacy state with a per-machine secret in ${directory} before changing the installation`, async () => {
       const legacy = await mkdtemp(join(temporary, "legacy-"));

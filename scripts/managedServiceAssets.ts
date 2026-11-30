@@ -89,8 +89,8 @@ async function stageUpstream(asset: Asset, destination: string, cache: string, r
     const sha256 = (await Bun.file(`${file}.sha256`).text()).trim().split(/\s+/)[0];
 
     if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) throw new Error("Invalid RustFS Intel build checksum.");
-    await verify(file, sha256, asset.name);
     await copyFile(file, destination);
+    await verify(destination, sha256, asset.name);
 
     return sha256;
   }
@@ -98,20 +98,21 @@ async function stageUpstream(asset: Asset, destination: string, cache: string, r
   const cached = join(cache, asset.name);
 
   if (await Bun.file(cached).exists()) {
-    await verify(cached, asset.sha256, asset.name);
+    await copyFile(cached, destination);
+    await verify(destination, asset.sha256, asset.name);
   } else {
-    const temporary = `${cached}.${crypto.randomUUID()}`;
+    await download(asset.upstream, destination);
+    await verify(destination, asset.sha256, asset.name);
+    const temporary = await mkdtemp(join(cache, ".download-"));
 
     try {
-      await download(asset.upstream, temporary);
-      await verify(temporary, asset.sha256, asset.name);
-      await rename(temporary, cached);
+      const stagedCacheFile = join(temporary, asset.name);
+      await copyFile(destination, stagedCacheFile);
+      await rename(stagedCacheFile, cached);
     } finally {
-      await rm(temporary, { force: true });
+      await rm(temporary, { recursive: true, force: true });
     }
   }
-
-  if (cached !== destination) await copyFile(cached, destination);
 
   return asset.sha256;
 }
@@ -122,9 +123,18 @@ export async function packageManagedServices({
   await mkdir(cache, { recursive: true });
   const assets = currentOnly ? currentAssets() : targets.flatMap(assetsFor);
   const checksums: Record<string, string> = {};
+  const temporary = await mkdtemp(join(output, ".verify-"));
 
-  for (const asset of assets)
-    checksums[asset.name] = await stageUpstream(asset, join(output, asset.name), cache, rustfsIntelDirectory);
+  try {
+    for (const asset of assets) {
+      const archive = join(temporary, asset.name);
+      checksums[asset.name] = await stageUpstream(asset, archive, cache, rustfsIntelDirectory);
+    }
+
+    for (const asset of assets) await rename(join(temporary, asset.name), join(output, asset.name));
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
 
   return `${JSON.stringify(checksums, null, 2)}\n`;
 }
