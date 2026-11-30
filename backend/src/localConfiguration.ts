@@ -8,6 +8,7 @@ import { isMachineAddress } from "./machineAddresses";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
 import { parsePostgresUrl } from "./postgresConnection";
+import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
 export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
@@ -51,6 +52,7 @@ export type S3SourceStorageConfiguration = {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
+  caFile?: string;
 };
 
 export type LocalSourceStorageConfiguration = {
@@ -301,6 +303,11 @@ export function readLocalConfiguration({
 
   const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+  const serviceStateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory);
+  const serviceCaFile = text("DOCUMENT_EXTRACTION_SERVICE_CA_FILE") ?? servicesCaFile(serviceStateDirectory);
+
+  if (objectStorage?.endpoint?.startsWith("https://") && (joinedManagedObjects || managedServices.includes("objects")))
+    objectStorage.caFile = serviceCaFile;
 
   if (managedServices.includes("postgres") && !postgresUrl)
     throw new Error("Managed PostgreSQL requires DOCUMENT_EXTRACTION_POSTGRES_URL.");
@@ -318,7 +325,7 @@ export function readLocalConfiguration({
     joinPort,
     joinedManagedPostgres,
     joinedManagedObjects,
-    serviceCaFile: text("DOCUMENT_EXTRACTION_SERVICE_CA_FILE"),
+    serviceCaFile,
     metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),
@@ -349,7 +356,7 @@ export function readLocalConfiguration({
     objectStorage,
     modelCredentialKey,
     installationConfigFile: text("DOCUMENT_EXTRACTION_CONFIG_FILE"),
-    serviceStateDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory),
+    serviceStateDirectory,
     serviceReserve: {
       postgres: {
         memoryBytes: integer("DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES", 256 * 1024 ** 2, 0),

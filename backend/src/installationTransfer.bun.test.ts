@@ -12,7 +12,7 @@ import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
-  bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
+  bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
 } from "./postgresConnection";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
@@ -290,7 +290,7 @@ async function startTransferMachine(file: string, state: string) {
   };
 }
 
-integration("two machines reconnect from remote to managed TLS and back, and retain retired data until finish", async () => {
+integration("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-move-"));
   const oldState = join(directory, "old");
   const remoteState = join(directory, "remote");
@@ -310,7 +310,7 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
     configFile: file, state: oldState, repo: "fixture", version: "fixture", sha256: "fixture",
   };
 
-  if (!source.postgresUrl || !source.objectStorage || !remote.postgresUrl || !remote.objectStorage || !returnServices.objectStorage) {
+  if (!source.postgresUrl || !source.objectStorage || !remote.postgresUrl || !remote.objectStorage || !returnServices.postgresUrl || !returnServices.objectStorage) {
     throw new Error("The move fixture is incomplete.");
   }
 
@@ -318,6 +318,7 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
   const remoteStore = installationObjectStore(remote.objectStorage);
   const oldDb = createPostgresMaintenanceDatabase(source.postgresUrl);
   const remoteDb = createPostgresMaintenanceDatabase(remote.postgresUrl);
+  const returnDb = createPostgresMaintenanceDatabase(returnServices.postgresUrl);
   const machines: Awaited<ReturnType<typeof startTransferMachine>>[] = [];
   const estimate: string[] = [];
   const machineAddress = "127.0.0.1";
@@ -371,11 +372,15 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
     await migratePostgresInstallation(source.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
     await symlink(binaries, join(directory, "service-binaries"));
     await writeFile(join(directory, "installation.json"), JSON.stringify(installation), { mode: 0o600 });
-    const machineSettings = { ...sourceSettings, ...secrets, DOCUMENT_EXTRACTION_MACHINE_ADDRESS: machineAddress };
+
+    const machineSettings = {
+      ...sourceSettings, ...secrets, DOCUMENT_EXTRACTION_MACHINE_ADDRESS: machineAddress,
+      DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
+    };
 
     await writeFile(file, renderInstallerConfiguration("", machineSettings), { mode: 0o600 });
     await writeFile(peer, renderInstallerConfiguration("", {
-      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
     }), { mode: 0o600 });
     machines.push(await startTransferMachine(file, oldState));
     machines.push(await startTransferMachine(peer, join(directory, "peer")));
@@ -414,12 +419,13 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
 
     const joined = servicesConfiguration(join(directory, "peer"), parseConfigurationValues(await readFile(peer, "utf8")));
 
-    if (!joined.postgresUrl || !joined.objectStorage || !joined.serviceCaFile) throw new Error("Missing peer TLS settings.");
+    if (!joined.postgresUrl || !joined.objectStorage) throw new Error("Missing peer TLS settings.");
 
     expect(joined.managedServices).toEqual([]);
     expect(joined.postgresUrl.searchParams.get("sslmode")).toBe("verify-full");
     expect(joined.postgresUrl.searchParams.get("sslrootcert")).toBe(joined.serviceCaFile);
-    await checkS3Bucket(joined.objectStorage, await readFile(joined.serviceCaFile, "utf8"));
+    expect(joined.objectStorage.caFile).toBe(joined.serviceCaFile);
+    await checkS3Bucket(joined.objectStorage);
     const peerDb = createPostgresMaintenanceDatabase(joined.postgresUrl);
 
     try {
@@ -431,6 +437,17 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
     }
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
+
+    const originalCa = await readFile(joined.serviceCaFile, "utf8");
+    const rotation = await inTerminal([...launcher.slice(0, -1), "rotate-ca"], [], terminal);
+
+    expect(rotation.code, rotation.output).toBe(0);
+    const renewedCa = await readFile(joined.serviceCaFile, "utf8");
+
+    expect(renewedCa).not.toBe(originalCa);
+    expect(await readFile(current.serviceCaFile, "utf8")).toBe(renewedCa);
+    await checkPostgres(joined.postgresUrl);
+    expect((await installationObjectStore(joined.objectStorage).open(key)).size).toBe(16);
 
     const returnMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "2\n"],
@@ -449,7 +466,8 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
     const returned = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
 
     expect(returned.managedServices).toEqual([]);
-    expect(returned.serviceCaFile).toBeUndefined();
+    expect(returned.objectStorage?.caFile).toBeUndefined();
+    expect(await returnDb.db.get("SELECT 1 FROM service_ca_rotation")).toBeNull();
     expect((await installationObjectStore(returnServices.objectStorage).open(key)).size).toBe(16);
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
@@ -461,7 +479,7 @@ integration("two machines reconnect from remote to managed TLS and back, and ret
     expect(await remoteStore.open(key).catch(() => null)).toBeNull();
   } finally {
     await Promise.allSettled(machines.map((machine) => machine.stop()));
-    await Promise.allSettled([oldDb.close(), remoteDb.close()]);
+    await Promise.allSettled([oldDb.close(), remoteDb.close(), returnDb.close()]);
 
     if (movedServiceState) await stopManagedServices(movedServiceState);
     await stopManagedServices(oldState);

@@ -1,6 +1,7 @@
 import { localMachineAddress } from "./machineAddresses";
 import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
 import { renewServiceCertificates } from "./managedServiceCertificates";
+import { createServicesTrustSync, registerWithServicesTrust } from "./managedServiceCaRotation";
 import { reloadManagedPostgres } from "./localManagedServiceResources";
 import {
   confirmMachineRelocation, installationMachineId, prepareMachineRelocation, restartRelocatedMachine,
@@ -28,11 +29,11 @@ import { closePdfInspection, getPdfInspectionSnapshot } from "./lib/sourceFilePa
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectMover } from "./localSourceObjectMover";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { sourceObjectDestination } from "./s3SourceObjectStore";
+import { createS3SourceObjectStore, probeS3SourceStorage, sourceObjectDestination } from "./s3SourceObjectStore";
 import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMoveHttp";
 import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 import { createLocalApplication } from "./localApplication";
-import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
+import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration, type S3SourceStorageConfiguration } from "./localConfiguration";
 import { loadInstallationConfiguration, readInstallationConfiguration } from "./localInstallationSettings";
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
@@ -293,6 +294,13 @@ const machineId = await installationMachineId(configFile, configuration.machineI
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
+const usesServicesCa = configuration.joinedManagedPostgres || configuration.joinedManagedObjects ||
+  (configuration.machineAddress !== undefined && configuration.managedServices.length > 0);
+
+const syncServicesTrust = usesServicesCa
+  ? createServicesTrustSync(maintenancePostgres.db, configuration, machineId)
+  : undefined;
+
 async function currentMachineState() {
   const state = await machineRegistry.readiness(machineId, coordination.release);
 
@@ -362,6 +370,13 @@ const localSubmissionAdmission = createLocalSubmissionAdmission({
 
 const sourceStorageDestinations = localAuth.sourceStorageDestinations;
 
+function withManagedObjectTrust(candidate: S3SourceStorageConfiguration) {
+  if (s3SourceStorage?.caFile && candidate.endpoint === s3SourceStorage.endpoint)
+    return { ...candidate, caFile: s3SourceStorage.caFile };
+
+  return candidate;
+}
+
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
 await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
 
@@ -374,6 +389,7 @@ const retainedSourceObjects = createLocalRetainedSourceObjects({
   installationObjectStore: localSourceFiles.objects,
   namespace: sourceNamespace,
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  createStore: (storage) => createS3SourceObjectStore(withManagedObjectTrust(storage)),
 });
 
 const sourceObjectCleanup = createLocalSourceObjectCleanup({
@@ -401,6 +417,7 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   manifest: sourceObjectManifest,
   installationProvider: configuration.sourceStorage.provider,
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
     moves: localAuth.sourceObjectMoves,
     manifest: sourceObjectManifest,
@@ -678,12 +695,16 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
     workspaceConcurrencyLimits.clear();
     localExtractionQueue.recheckWorkspaceLimits();
     localExtractionRunner.renewActiveClaims();
-    await Promise.all([reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate()]);
+    await Promise.all([
+      reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate(), syncServicesTrust?.(),
+    ]);
   },
   async event(event) {
     const occurredAt = new Date().toISOString();
 
     switch (event.kind) {
+      case "servicesCa":
+        return syncServicesTrust?.();
       case "settings":
         return reloadInstallationSettings();
       case "model":
@@ -777,9 +798,13 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
 
 const machineAddress = configuration.machineAddress ? await localMachineAddress(configuration.machineAddress) : undefined;
 
-await machineRegistry.register({
-  id: machineId, address: serverOrigin, release: coordination.release, machineAddress,
-});
+const trustPath = usesServicesCa ? configuration.serviceCaFile : undefined;
+
+await registerWithServicesTrust(maintenancePostgres.db, trustPath, () =>
+  machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release, machineAddress }),
+);
+
+await syncServicesTrust?.().catch((error) => console.warn("Managed services trust synchronization failed", error));
 
 const runtimeShutdown = createLocalRuntimeShutdown({
   backgroundWork,
@@ -868,7 +893,7 @@ const machineHeartbeat = setInterval(() => {
   if (shutdownObserved) return;
 
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
-    if (registered) await currentMachineState();
+    if (registered) await Promise.all([currentMachineState(), syncServicesTrust?.()]);
     else requestShutdown();
 
     reconcileRelocation();

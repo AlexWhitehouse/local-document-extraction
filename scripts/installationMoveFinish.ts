@@ -51,17 +51,6 @@ async function installationMoveRetirements(configFile: string, vault: ReturnType
   return records;
 }
 
-export async function retiredServiceCaFiles(configFile: string, current: LocalConfiguration) {
-  requireInstallationSecrets(current);
-  const records = await installationMoveRetirements(configFile, installationMoveHistoryVault(current.modelCredentialKey));
-
-  return records.flatMap(({ record }) => {
-    const path = record.previous.DOCUMENT_EXTRACTION_SERVICE_CA_FILE;
-
-    return path && !record.erased ? [path] : [];
-  });
-}
-
 export async function finishInstallationMove(
   installation: Installation, current: LocalConfiguration, prompt: SetupPrompt, signal: AbortSignal,
 ) {

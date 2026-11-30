@@ -2,17 +2,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration } from "../backend/src/localConfiguration";
 import { localMachineAddress } from "../backend/src/machineAddresses";
-import { servicesCaFile, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
-import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
+import { writeJoinCertificate } from "../backend/src/managedServiceCertificates";
+import { withJoinServicesTrust } from "../backend/src/managedServiceCaRotation";
+import { createPostgresMaintenanceDatabase, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { buildJoinSettings, parseJoinBundle, type JoinBundle } from "./machineJoinBundle";
 import { openJoinListener } from "./machineJoinTransport";
 
-export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
+export async function withLocalJoinBundle<T>(sha256: string, db: PostgresDatabase, issue: (bundle: JoinBundle) => Promise<T>) {
   const configuration = readLocalConfiguration();
   const environment = machineConfigurationEnvironment();
-
-  const trustPath = configuration.serviceCaFile ?? servicesCaFile(configuration.serviceStateDirectory);
-  const serviceCa = await Bun.file(trustPath).exists() ? await readFile(trustPath, "utf8") : null;
 
   const databaseTls = configuration.managedServices.includes("postgres") || configuration.joinedManagedPostgres;
 
@@ -25,10 +23,12 @@ export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
   postgres.searchParams.delete("sslrootcert");
   settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgres.href;
 
-  return parseJoinBundle({
+  const publish = (serviceCa: string | null) => issue(parseJoinBundle({
     id: crypto.randomUUID(), sha256, release: installationRelease(environment), serviceCa, postgresCa,
     databaseTls, storageTls, machineAddress: null, settings,
-  });
+  }));
+
+  return databaseTls || storageTls ? withJoinServicesTrust(db, configuration.serviceCaFile, publish) : publish(null);
 }
 
 async function listen() {
@@ -41,21 +41,27 @@ async function listen() {
   if (!bindAddress) throw new Error("The machine-to-machine address is missing.");
   const stage = await mkdtemp(join(stateDirectory, ".join-tls-"));
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
+  let listener: Awaited<ReturnType<typeof openJoinListener>> | undefined;
+  const close = () => { void connection.close(); };
 
   try {
-    const bundle = await localJoinBundle(sha256);
     const { certificate, key } = await writeJoinCertificate(stage, machineAddress);
     await rm(stage, { recursive: true, force: true });
 
-    const { code } = await openJoinListener({
-      db: connection.db, bundle, issuer: machineId, address: machineAddress, bindAddress, port: joinPort, certificate, key,
-      close: () => { void connection.close(); },
+    const { code } = await withLocalJoinBundle(sha256, connection.db, async (bundle) => {
+      listener = await openJoinListener({
+        db: connection.db, bundle, issuer: machineId, address: machineAddress, bindAddress, port: joinPort, certificate, key, close,
+      });
+
+      return listener;
     });
 
     process.stdout.write(`${code}\n`);
   } catch (error) {
     await rm(stage, { recursive: true, force: true });
-    await connection.close();
+
+    if (listener) listener.stop();
+    else await connection.close();
     throw error;
   }
 }

@@ -1,10 +1,10 @@
 import { readFile, writeFile, rm } from "node:fs/promises";
 import { dirname } from "node:path";
-import { servicesCaFile } from "./managedServiceCertificates";
+import { servicesCaFile } from "./managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "./localStatePaths";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
-import { dataConfigurationValues, parseConfigurationValues, renderDataConfiguration, writePrivateFile } from "./localConfigurationFile";
+import { dataConfigurationValues, renderDataConfiguration, writePrivateFile } from "./localConfigurationFile";
 import { machineConfigurationEnvironment, readLocalConfiguration } from "./localConfiguration";
 import { checkPostgres, createPostgresMaintenanceDatabase, type PostgresDatabase } from "./postgresConnection";
 import { checkS3Bucket } from "./s3Client";
@@ -113,10 +113,7 @@ export async function prepareMachineRelocation({
 
       if (!target.postgresUrl || !target.objectStorage) return false;
 
-      const ca = target.joinedManagedObjects ? relocation.serviceCa
-        : target.managedServices.includes("objects") && target.serviceCaFile ? await readFile(target.serviceCaFile, "utf8") : undefined;
-
-      await Promise.all([checkPostgres(target.postgresUrl), checkS3Bucket(target.objectStorage, ca)]);
+      await Promise.all([checkPostgres(target.postgresUrl), checkS3Bucket(target.objectStorage)]);
 
       return true;
     })().catch(() => false);
@@ -142,11 +139,6 @@ export async function prepareMachineRelocation({
 export async function restartRelocatedMachine(configFile: string, entry: string, port: number) {
   if (!process.execve) throw new Error("This runtime cannot restart in place.");
   const environment: NodeJS.ProcessEnv = { ...machineConfigurationEnvironment(), PORT: String(port) };
-
-  if (environment.NODE_EXTRA_CA_CERTS === environment.DOCUMENT_EXTRACTION_SERVICE_CA_FILE) delete environment.NODE_EXTRA_CA_CERTS;
-  const saved = parseConfigurationValues(await readFile(configFile, "utf8"));
-
-  if (saved.DOCUMENT_EXTRACTION_SERVICE_CA_FILE) environment.NODE_EXTRA_CA_CERTS = saved.DOCUMENT_EXTRACTION_SERVICE_CA_FILE;
 
   for (const key of Object.keys(dataConfigurationValues(environment))) delete environment[key];
 

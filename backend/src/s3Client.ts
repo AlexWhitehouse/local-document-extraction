@@ -1,5 +1,7 @@
 import { S3Client } from "bun";
 import { AwsClient } from "aws4fetch";
+import { readFile } from "node:fs/promises";
+import { SaxesParser } from "saxes";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 
 export function createS3Client(configuration: S3SourceStorageConfiguration) {
@@ -15,7 +17,7 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
 }
 
 // Sign requests that need headers beyond those exposed by Bun's S3 client.
-function signedRequests(configuration: S3SourceStorageConfiguration, ca?: string) {
+function signedRequests(configuration: S3SourceStorageConfiguration, pinnedCa?: string) {
   const endpoint = new URL(configuration.endpoint ?? `https://s3.${configuration.region}.amazonaws.com`);
 
   if (configuration.forcePathStyle) endpoint.pathname = `/${configuration.bucket}`;
@@ -30,10 +32,145 @@ function signedRequests(configuration: S3SourceStorageConfiguration, ca?: string
     if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
     const requestOptions: RequestInit = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
+    const ca = pinnedCa ?? (configuration.caFile ? await readFile(configuration.caFile, "utf8") : undefined);
 
-    if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca } });
+    if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca }, keepalive: !pinnedCa });
 
     return await client.fetch(url, requestOptions);
+  };
+}
+
+type ListedObject = { key: string; size: number; eTag?: string; lastModified?: string };
+
+function parseObjectListing(xml: string) {
+  const contents: ListedObject[] = [];
+  const parser = new SaxesParser({ xmlns: true });
+  const path: string[] = [];
+  let fields = new Map<string, string>();
+  let nextContinuationToken: string | undefined;
+  let encoded = false;
+
+  parser.on("opentag", ({ local }) => {
+    path.push(local);
+
+    if (local === "Contents" && path.length === 2) fields = new Map();
+  });
+  parser.on("text", (value) => {
+    const field = path.join("/");
+
+    fields.set(field, (fields.get(field) ?? "") + value);
+  });
+  parser.on("closetag", ({ local }) => {
+    if (path.length === 2 && path[0] === "ListBucketResult") {
+      if (local === "Contents") {
+        const key = fields.get("ListBucketResult/Contents/Key");
+        const size = Number(fields.get("ListBucketResult/Contents/Size"));
+        const eTag = fields.get("ListBucketResult/Contents/ETag");
+        const lastModified = fields.get("ListBucketResult/Contents/LastModified");
+
+        if (key === undefined) throw new Error("An S3 listing entry is missing its object key.");
+
+        if (!Number.isSafeInteger(size) || size < 0) throw new Error("S3 returned an invalid object size.");
+        const item: ListedObject = { key, size };
+
+        if (eTag !== undefined) item.eTag = eTag;
+
+        if (lastModified !== undefined) item.lastModified = lastModified;
+        contents.push(item);
+      } else if (local === "EncodingType") {
+        encoded = fields.get("ListBucketResult/EncodingType") === "url";
+      } else if (local === "NextContinuationToken") {
+        nextContinuationToken = fields.get("ListBucketResult/NextContinuationToken");
+      }
+    }
+
+    if (path.length === 1 && local !== "ListBucketResult") throw new Error("Invalid S3 object listing.");
+    path.pop();
+  });
+  parser.write(xml).close();
+
+  if (encoded) {
+    for (const item of contents) item.key = decodeURIComponent(item.key);
+  }
+
+  return { contents, nextContinuationToken };
+}
+
+export function createManagedS3ObjectClient(configuration: S3SourceStorageConfiguration, readDeadlineMs: number, writeDeadlineMs: number) {
+  const request = signedRequests(configuration);
+
+  async function send(method: string, key: string, deadlineMs: number, options: RequestInit = {}) {
+    const response = await request(method, { ...options, key, signal: AbortSignal.timeout(deadlineMs) });
+
+    if (response.ok || (method === "DELETE" && response.status === 404)) return response;
+    await response.body?.cancel();
+    const error = new Error(`S3 returned HTTP ${response.status}.`);
+
+    if (response.status === 404) throw Object.assign(error, { code: "NoSuchKey" });
+    throw error;
+  }
+
+  return {
+    file(key: string) {
+      return {
+        arrayBuffer: async () => (await send("GET", key, readDeadlineMs)).arrayBuffer(),
+        stream() {
+          let body: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+          return new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (!body) {
+                const response = await send("GET", key, readDeadlineMs);
+
+                if (!response.body) throw new Error("S3 returned no object body.");
+                body = response.body.getReader();
+              }
+
+              const chunk = await body.read();
+
+              if (chunk.done) controller.close();
+              else controller.enqueue(chunk.value);
+            },
+            cancel: (reason) => body?.cancel(reason),
+          });
+        },
+      };
+    },
+    async stat(key: string) {
+      const response = await send("HEAD", key, readDeadlineMs);
+      const length = response.headers.get("content-length");
+      const size = Number(length);
+
+      if (length === null || !Number.isSafeInteger(size) || size < 0) throw new Error("S3 returned an invalid object size.");
+
+      return { size, type: response.headers.get("content-type") ?? "application/octet-stream" };
+    },
+    async list({ prefix, continuationToken }: { prefix: string; continuationToken: string | undefined }) {
+      const query = new URLSearchParams({ "list-type": "2", "encoding-type": "url", prefix });
+
+      if (continuationToken) query.set("continuation-token", continuationToken);
+      const response = await request("GET", { query: query.toString(), signal: AbortSignal.timeout(readDeadlineMs) });
+
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`S3 listing returned HTTP ${response.status}.`);
+      }
+
+      return parseObjectListing(await response.text());
+    },
+    async write(key: string, file: Blob, { type }: { type: string }) {
+      const response = await send("PUT", key, writeDeadlineMs, {
+        body: file, headers: { "content-type": type, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" },
+      });
+
+      await response.body?.cancel();
+
+      return file.size;
+    },
+    async delete(key: string) {
+      const response = await send("DELETE", key, writeDeadlineMs);
+      await response.body?.cancel();
+    },
   };
 }
 

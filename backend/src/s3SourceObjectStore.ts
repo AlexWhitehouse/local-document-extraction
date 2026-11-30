@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createS3Client, createS3ObjectWriter } from "./s3Client";
+import { createManagedS3ObjectClient, createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -111,7 +111,10 @@ export function createS3SourceObjectStore(
   configuration: S3SourceStorageConfiguration,
   { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false } = {},
 ) {
-  const client = createS3Client(configuration);
+  const client = configuration.caFile
+    ? createManagedS3ObjectClient(configuration, readDeadlineMs, writeDeadlineMs)
+    : createS3Client(configuration);
+
   const writeObject = writeOnce ? createS3ObjectWriter(configuration) : null;
 
   return {

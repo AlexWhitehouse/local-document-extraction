@@ -146,6 +146,16 @@ Allow the following connections in your firewall or overlay ACLs.
 
 PostgreSQL allows one source IP per joined machine. Make sure the joining machine reaches the issuer and PostgreSQL using the same machine-to-machine source IP. For external services, open the ports required by your providers. Run `document-extraction doctor` on the new machine if PostgreSQL's round trip is above 10 ms or an overlay address is missing.
 
+## Rotating certificates
+
+The installation renews managed PostgreSQL and RustFS server certificates automatically within 30 days of expiry. `document-extraction status` and `document-extraction doctor` warn within one year of the private CA's expiry. Rotate the CA before it expires or when you suspect its key has been compromised.
+
+Run `document-extraction rotate-ca` on the services host while the installation is running. Each registered machine installs a bundle containing both CAs. Once all machines confirm, the services reload certificates signed by the new CA. After every machine verifies fresh connections, the installation removes the old CA and deletes its private key on the services host.
+
+If interrupted, rerun `document-extraction rotate-ca` on the services host to resume. Use `document-extraction rotate-ca --abort` to restore the original trust bundle before server certificate reissue begins. After reissue begins, resume the rotation through completion.
+
+The command lists any machines it is waiting for. Start an offline machine so it can confirm, or take it out of the load balancer and run `document-extraction remove-machine <id>` if you need to proceed without it. To return it to the installation, use a fresh join code or [join bundle file](#joining-when-the-listener-is-unreachable) with fresh installation directories. Codes and files issued during rotation carry the replacement CA fingerprint. If you abort, issue fresh joins using the restored CA.
+
 ## Removing a machine
 
 Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work, finishes or releases in-progress claims, and removes its PostgreSQL access. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.

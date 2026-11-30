@@ -6,10 +6,9 @@ export { writePrivateFile } from "../backend/src/localConfigurationFile";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants, existsSync, readFileSync } from "node:fs";
-import { ensureServicesCa, servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
 import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { retiredServiceCaFiles } from "./installationMoveFinish";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { isNumber } from "../shared/json";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
@@ -180,18 +179,12 @@ export function applicationEnvironment(installation: Installation): NodeJS.Proce
 
   if (saved.MODEL_CREDENTIAL_KEY) delete inherited.MODEL_CREDENTIAL_KEY;
 
-  const environment: NodeJS.ProcessEnv = {
+  return {
     ...inherited,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
     DOCUMENT_EXTRACTION_CONFIG_FILE: installation.configFile,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
-
-  const ca = saved.DOCUMENT_EXTRACTION_SERVICE_CA_FILE ?? servicesCaFile(saved.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR || installation.state);
-
-  if (existsSync(ca)) environment.NODE_EXTRA_CA_CERTS = ca;
-
-  return environment;
 }
 
 export function runApplicationCommand(
@@ -400,36 +393,18 @@ async function runMoveDataCommand(installation: Installation, args: string[]) {
   const id = crypto.randomUUID();
   const servicesRoot = join(installation.state, "data-services");
   const serviceState = join(servicesRoot, id);
-  const trust = join(installation.state, "tls");
-  const trustBundle = join(trust, `move-${id}.pem`);
 
   try {
     const prepareDestination = !args.length && Boolean(configuration.machineAddress);
-    let extraCaFiles: string[] = [];
 
     if (prepareDestination) {
       await ensurePrivateStateDirectory(servicesRoot);
       await ensurePrivateStateDirectory(serviceState);
       await ensureServicesCa(serviceState);
-      extraCaFiles = [servicesCaFile(serviceState)];
-    } else if (args.length === 1 && args[0] === "--finish") {
-      extraCaFiles = await retiredServiceCaFiles(installation.configFile, configuration);
-    }
-
-    if (extraCaFiles.length) {
-      await ensurePrivateStateDirectory(trust);
-      const paths = environment.NODE_EXTRA_CA_CERTS ? [environment.NODE_EXTRA_CA_CERTS, ...extraCaFiles] : extraCaFiles;
-      const certificates = await Promise.all([...new Set(paths)].map((path) => readFile(path, "utf8")));
-
-      // Bun's native S3 client loads extra roots at process startup.
-      await writePrivateFile(trustBundle, certificates.join("\n"));
-      environment.NODE_EXTRA_CA_CERTS = trustBundle;
     }
 
     runApplicationCommand(installation, script, [...command, prepareDestination ? id : "", ...args], environment);
   } finally {
-    await rm(trustBundle, { force: true });
-
     if (!existsSync(join(serviceState, "services"))) await rm(serviceState, { force: true, recursive: true });
   }
 }
@@ -496,6 +471,27 @@ async function manage() {
 
       runApplicationCommand(installation, "scripts/sourceStorageSetup.ts", [root]);
     });
+
+    return;
+  }
+
+  if (command === "rotate-ca") {
+    const child = spawn(installation.bun, [
+      "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/rotateServicesCa.ts"), ...args,
+    ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+    const interrupt = () => child.kill("SIGINT");
+    const terminate = () => child.kill("SIGTERM");
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
+
+    try {
+      const [status, signal] = await once(child, "exit");
+      process.exitCode = status ?? (signal === "SIGINT" ? 130 : 143);
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", terminate);
+    }
 
     return;
   }
@@ -584,7 +580,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
     }
   });
 }

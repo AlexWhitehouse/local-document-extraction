@@ -1,5 +1,7 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isIP } from "node:net";
+import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
 export function parsePostgresUrl(value: string): URL {
@@ -24,21 +26,31 @@ export function createPostgresPool(
     max = 10,
     connectionTimeoutMillis = 5_000,
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
-  }: { max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void } = {},
+    ca,
+  }: { max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
   const connection = new URL(url);
 
   if (!connection.searchParams.get("options"))
     connection.searchParams.set("options", "-c application_name=document-extraction");
-  const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000 });
+  let ssl;
+
+  if (ca) {
+    for (const key of ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl"]) connection.searchParams.delete(key);
+    const host = connection.hostname.replace(/^\[|\]$/g, "");
+    ssl = { ca, checkServerIdentity: (_hostname: string, certificate: Parameters<typeof checkServerIdentity>[1]) =>
+      checkServerIdentity(host, certificate) };
+  }
+
+  const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl });
   pool.on("error", onIdleError);
 
   return pool;
 }
 
-export async function checkPostgres(url: URL, connectionTimeoutMillis?: number) {
-  const pool = createPostgresPool(url, { max: 1, connectionTimeoutMillis });
+export async function checkPostgres(url: URL, connectionTimeoutMillis?: number, ca?: string) {
+  const pool = createPostgresPool(url, { max: 1, connectionTimeoutMillis, ca });
 
   let version: number;
 
@@ -52,6 +64,33 @@ export async function checkPostgres(url: URL, connectionTimeoutMillis?: number) 
   }
 
   if (!(version >= 160000)) throw new Error("PostgreSQL 16 or later is required.");
+}
+
+// The services host uses a Unix socket for queries. Check its network listener separately without
+// granting the host a network pg_hba entry just for this probe. Managed PostgreSQL supports direct TLS.
+export function checkManagedPostgresListener(host: string, port: number, ca: string) {
+  return new Promise<void>((resolve, reject) => {
+    const options: ConnectionOptions = {
+      host, port, ca, ALPNProtocols: ["postgresql"],
+      checkServerIdentity: (_hostname, certificate) => checkServerIdentity(host, certificate),
+    };
+
+    if (!isIP(host)) options.servername = host;
+    const socket = connect(options);
+
+    const timer = setTimeout(() => socket.destroy(new Error("Managed PostgreSQL TLS handshake timed out.")), 5_000);
+
+    socket.once("error", reject);
+    socket.once("close", () => {
+      clearTimeout(timer);
+      reject(new Error("Managed PostgreSQL closed the connection before TLS verification."));
+    });
+    socket.once("secureConnect", () => {
+      if (socket.alpnProtocol === "postgresql") resolve();
+      else reject(new Error("Managed PostgreSQL did not negotiate its TLS protocol."));
+      socket.destroy();
+    });
+  });
 }
 
 export async function postgresRoundTrip(url: URL) {

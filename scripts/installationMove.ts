@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { postgresEventPublisher } from "../backend/src/installationEvents";
 import { addressWithPort } from "../backend/src/machineAddresses";
-import { servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { requireFinishedServicesCaRotation } from "../backend/src/managedServiceCaRotation";
+import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { reconcileManagedPostgresAccess } from "../backend/src/managedPostgresAccess";
 import { reloadManagedPostgres } from "../backend/src/localManagedServiceResources";
 import { stageInstallationRelocation, readInstallationMachineId } from "../backend/src/installationRelocation";
@@ -159,6 +160,7 @@ export async function moveInstallationData(
     await startManagedServices(targetConfig, binaries);
     await checkServiceConnections(targetConfig);
     await withPostgresDataOperation(sourceUrl, async (original) => {
+      await requireFinishedServicesCaRotation(original);
       await withPostgresDataOperation(targetUrl, async (destination) => {
         await requireEmptyInstallationDatabase(destination);
 
@@ -256,6 +258,9 @@ export async function moveInstallationData(
             await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", sourceObjectDestination(targetObjects));
             await tx.run("DELETE FROM installation_relocations");
             await tx.run("DELETE FROM installation_relocation_receipts");
+            // Rotation receipts and trust belong to the old service endpoints.
+            await tx.run("DELETE FROM service_ca_confirmations");
+            await tx.run("DELETE FROM service_ca_rotation");
             await tx.run("UPDATE machines SET managed_postgres_peer = NULL WHERE managed_postgres_peer IS NOT NULL");
 
             for (const [id, peer] of peers) {
@@ -279,7 +284,7 @@ export async function moveInstallationData(
             previous.DOCUMENT_EXTRACTION_MACHINE_ADDRESS = sourceConfiguration.machineAddress;
 
             if (sourceConfiguration.managedServices.length) {
-              previous.DOCUMENT_EXTRACTION_SERVICE_CA_FILE = sourceConfiguration.serviceCaFile ?? servicesCaFile(sourceConfiguration.serviceStateDirectory);
+              previous.DOCUMENT_EXTRACTION_SERVICE_CA_FILE = sourceConfiguration.serviceCaFile;
             }
           }
 
