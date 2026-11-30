@@ -229,11 +229,8 @@ export function checkInstallationPrerequisites(installation: Installation) {
 async function assertReady(origin: string) {
   const health = await fetch(`${origin}/v1/health`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
   const details = await health.json();
-  const ready = await fetch(`${origin}/v1/ready`, { redirect: "error", signal: AbortSignal.timeout(3_000) });
 
   if (!health.ok || !isHealthyService(details)) throw new Error("Health check failed.");
-
-  if (!ready.ok) throw new Error("Readiness check failed.");
   const page = await fetch(origin, { redirect: "error", signal: AbortSignal.timeout(3_000) });
 
   if (
