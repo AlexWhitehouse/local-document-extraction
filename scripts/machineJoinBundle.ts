@@ -10,6 +10,7 @@ export type JoinBundle = {
   sha256: string;
   release: string;
   serviceCa: string | null;
+  serviceCaFingerprint?: string;
   postgresCa: string | null;
   databaseTls: boolean;
   storageTls: boolean;
@@ -64,11 +65,21 @@ function parsePublicCertificate(value: JsonValue | undefined, requireCa = false)
     !/^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----$/.test(value.trim()))
     throw new Error("Invalid machine join CA certificate.");
 
-  const certificate = new X509Certificate(value);
+  if (requireCa) {
+    const certificates = value.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
 
-  if (requireCa && !certificate.ca) throw new Error("Invalid machine join CA certificate.");
+    if (certificates.length > 2 || certificates.join("\n") !== value.trim() ||
+      certificates.some((certificate) => !new X509Certificate(certificate).ca))
+      throw new Error("Invalid machine join CA certificate.");
+  } else {
+    new X509Certificate(value);
+  }
 
   return value;
+}
+
+export function certificateFingerprint(certificate: X509Certificate) {
+  return certificate.fingerprint256.replaceAll(":", "").toLowerCase();
 }
 
 export function parseJoinBundle(value: JsonValue | undefined): JoinBundle {
@@ -82,6 +93,10 @@ export function parseJoinBundle(value: JsonValue | undefined): JoinBundle {
     (value.databaseTls && value.postgresCa !== null)) throw new Error("Invalid machine join bundle.");
   const serviceCa = parsePublicCertificate(value.serviceCa, true);
   const postgresCa = parsePublicCertificate(value.postgresCa);
+  const fingerprint = serviceCa ? certificateFingerprint(new X509Certificate(serviceCa)) : undefined;
+
+  if (value.serviceCaFingerprint !== undefined && value.serviceCaFingerprint !== fingerprint)
+    throw new Error("The services CA fingerprint does not match the machine join bundle.");
   const settings: Record<string, string> = {};
 
   for (const [name, setting] of Object.entries(value.settings)) {
@@ -89,10 +104,14 @@ export function parseJoinBundle(value: JsonValue | undefined): JoinBundle {
     settings[name] = setting;
   }
 
-  return {
+  const bundle: JoinBundle = {
     id: value.id, sha256: value.sha256, release: value.release, settings,
     serviceCa, postgresCa, machineAddress: value.machineAddress, databaseTls: value.databaseTls, storageTls: value.storageTls,
   };
+
+  if (fingerprint) bundle.serviceCaFingerprint = fingerprint;
+
+  return bundle;
 }
 
 export async function writeJoinFile(path: string, passphrase: string, bundle: JoinBundle, secret: string) {

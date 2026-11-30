@@ -1033,7 +1033,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     const details = parseJson(Buffer.from(code, "base64url").toString("utf8"));
 
     if (!isJsonObject(details)) throw new Error("Expected a join code object.");
-    expect(Object.keys(details).sort()).toEqual(["address", "fingerprint", "id", "port", "secret"]);
+    expect(Object.keys(details).sort()).toEqual(["address", "fingerprint", "id", "port", "secret", "serviceCaFingerprint"]);
     const firstSettings = parseConfigurationValues(await readFile(join(first.config, "config.env"), "utf8"));
     const pg = new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!);
     pg.host = addressWithPort(peer, 5432);

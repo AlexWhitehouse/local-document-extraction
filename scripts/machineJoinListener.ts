@@ -2,21 +2,20 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration } from "../backend/src/localConfiguration";
 import { localMachineAddress } from "../backend/src/machineAddresses";
-import { servicesCaFile, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
-import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
+import { writeJoinCertificate } from "../backend/src/managedServiceCertificates";
+import { readJoinServicesTrust } from "../backend/src/managedServiceCaRotation";
+import { createPostgresMaintenanceDatabase, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { buildJoinSettings, parseJoinBundle, type JoinBundle } from "./machineJoinBundle";
 import { openJoinListener } from "./machineJoinTransport";
 
-export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
+export async function localJoinBundle(sha256: string, db: PostgresDatabase): Promise<JoinBundle> {
   const configuration = readLocalConfiguration();
   const environment = machineConfigurationEnvironment();
-
-  const serviceCa = await Bun.file(servicesCaFile(configuration.stateDirectory)).exists()
-    ? await readFile(servicesCaFile(configuration.stateDirectory), "utf8") : null;
 
   const databaseTls = configuration.managedServices.includes("postgres") || configuration.joinedManagedPostgres;
 
   const storageTls = configuration.managedServices.includes("objects") || configuration.joinedManagedObjects;
+  const serviceCa = databaseTls || storageTls ? await readJoinServicesTrust(db, configuration.stateDirectory) : null;
   const settings = buildJoinSettings(configuration, environment);
 
   const postgres = new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
@@ -43,7 +42,7 @@ async function listen() {
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
   try {
-    const bundle = await localJoinBundle(sha256);
+    const bundle = await localJoinBundle(sha256, connection.db);
     const { certificate, key } = await writeJoinCertificate(stage, machineAddress);
     await rm(stage, { recursive: true, force: true });
 

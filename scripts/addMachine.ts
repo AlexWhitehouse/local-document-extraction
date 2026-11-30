@@ -196,12 +196,12 @@ async function writeOfflineJoin(installation: Installation, file: string, peer: 
   const { postgresUrl, machineId } = readLocalConfiguration();
 
   if (!postgresUrl || !machineId) throw new Error("Missing machine join configuration.");
-  const bundle = await localJoinBundle(installation.sha256);
   const secret = randomBytes(32).toString("hex");
   const passphrase = randomBytes(24).toString("base64url");
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
   try {
+    const bundle = await localJoinBundle(installation.sha256, connection.db);
     await issueMachineJoin(connection.db, { id: bundle.id, kind: "file", issuer: machineId, secret, peer, now: new Date() });
 
     try {
