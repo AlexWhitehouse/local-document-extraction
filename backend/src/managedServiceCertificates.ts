@@ -12,6 +12,8 @@ const openssl = promisify(execFile);
 
 const renewalWindow = 30 * 24 * 60 * 60_000;
 
+const caRenewalWindow = 365 * 24 * 60 * 60_000;
+
 export function servicesCaFile(state: string) {
   return join(state, "tls/services-ca.pem");
 }
@@ -136,6 +138,11 @@ export async function renewServiceCertificates(
 
 export async function serviceCertificateWarnings(state: string, services: ManagedService[], now = Date.now()) {
   const warnings: string[] = [];
+
+  const ca = await readCertificate(servicesCaFile(state));
+
+  if (ca && Date.parse(ca.validTo) - now <= caRenewalWindow)
+    warnings.push(`The managed services TLS CA expires on ${ca.validTo}. Run document-extraction rotate-ca on the services host.`);
 
   for (const service of services) {
     const certificate = await readCertificate(serviceCertificateFiles(state, service).certificate);

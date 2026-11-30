@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, existsSync } from "node:fs";
-import { servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { constants } from "node:fs";
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
@@ -185,17 +184,11 @@ export async function runningInstallation(root: string): Promise<Running | null>
 }
 
 export function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = {
+  return {
     ...process.env,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
-
-  const ca = servicesCaFile(installation.state);
-
-  if (existsSync(ca)) environment.NODE_EXTRA_CA_CERTS = ca;
-
-  return environment;
 }
 
 export function runApplicationCommand(installation: Installation, script: string, args: string[] = []) {
