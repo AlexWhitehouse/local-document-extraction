@@ -724,15 +724,15 @@ export function createDocumentProcessingStore(
           input.packetId,
           input.round,
         ).changes > 0,
-    failDocumentPacket: (input: { packetId: string; reason: string; updatedAt: string }) =>
+    failDocumentPacket: (input: { packetId: string; reason: string; errorCode?: string; updatedAt: string }) =>
       database
         .transaction(() => {
           const changed =
             database
               .query(
-                "UPDATE document_packets SET status='failed',error_code='packet_processing_failed',error_message=?,updated_at=? WHERE id=? AND status NOT IN ('completed','failed')",
+                "UPDATE document_packets SET status='failed',error_code=?,error_message=?,updated_at=? WHERE id=? AND status NOT IN ('completed','failed')",
               )
-              .run(input.reason.slice(0, 2000), input.updatedAt, input.packetId).changes > 0;
+              .run(input.errorCode ?? "packet_processing_failed", input.reason.slice(0, 2000), input.updatedAt, input.packetId).changes > 0;
 
           if (!changed) return false;
 
@@ -955,16 +955,22 @@ export function createDocumentProcessingStore(
             job_id: string;
             template_id: string | null;
             template_version: number | null;
+            next_retry_at: string | null;
           },
           SQLQueryBindings[]
         >(
-          "SELECT id AS job_id,template_id,template_version FROM document_packets WHERE status IN ('queued','materializing') OR (status='processing' AND updated_at<=?) ORDER BY created_at LIMIT ?",
+          `SELECT id AS job_id,template_id,template_version,next_retry_at FROM document_packets
+           WHERE status IN ('queued','materializing') OR (status='processing' AND updated_at<=?)
+           ORDER BY COALESCE(next_retry_at,created_at),id LIMIT ?`,
         )
         .all(input.staleProcessingBefore, input.limit);
 
-      return rows.flatMap((row) =>
-        input.isJobActive?.(row.job_id) ? [] : [{ ...row, kind: "packet" as const, attempt: 1 }],
-      );
+      return rows.flatMap(({ next_retry_at, ...row }) => {
+        if (input.isJobActive?.(row.job_id)) return [];
+        const job = { ...row, kind: "packet" as const, attempt: 1 };
+
+        return [next_retry_at ? { ...job, not_before: next_retry_at } : job];
+      });
     },
     deleteDocumentPacket: (input: { packetId: string }) =>
       database

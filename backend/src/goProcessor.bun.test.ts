@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { Database } from "bun:sqlite";
 import { startGoProcessor } from "./goProcessor";
+import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { readLocalConfiguration } from "./localConfiguration";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -28,7 +29,7 @@ async function fixture(
   mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
-  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback"> = {},
+  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> = {},
 ) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-test-"));
   const workspaceId = "workspace_go";
@@ -96,7 +97,7 @@ async function fixture(
   };
 
   const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
-  const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, scheduleJob: (job) => { scheduled.push(job); } });
+  const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
     store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls,
@@ -564,4 +565,69 @@ test("a missing processor fails startup clearly without selecting another engine
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }
+});
+
+goTest("a transient Source read outage defers an acknowledged extraction without spending a model attempt", async () => {
+  let now = Date.now();
+  const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
+  const unavailable = spyOn(f.sourceFiles, "resolveProcessingSource").mockRejectedValue(new SourceObjectUnavailableError("S3 read failed"));
+
+  try {
+    const job = await f.submit(false, false);
+    expect(unavailable).toHaveBeenCalledTimes(3);
+    expect(f.calls()).toBe(0);
+    expect(f.store.getExtractionJobSummary(job.job_id)?.status).toBe("queued");
+
+    await f.runner.recover();
+    expect(f.scheduled.at(-1)).toMatchObject({ attempt: 1, not_before: new Date(now + 30_000).toISOString() });
+    now += 30_000;
+    unavailable.mockRestore();
+    await f.runner.run(f.scheduled.at(-1)!);
+    expect(f.store.getExtractionJobSummary(job.job_id)?.status).toBe("completed");
+    expect(f.calls()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("an interrupted child upload resumes the accepted split plan", async () => {
+  let now = Date.now();
+  const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
+  const unavailable = spyOn(f.sourceFiles, "createPdfView").mockRejectedValueOnce(new SourceObjectUnavailableError("S3 write failed"));
+
+  try {
+    const job = await f.submit(true, false);
+    expect(f.store.getDocumentPacket(job.job_id)).toMatchObject({ status: "materializing", plan_accepted: true });
+    expect(f.scheduled).toHaveLength(0);
+    expect(f.calls()).toBe(1);
+
+    await f.runner.recover();
+    expect(f.scheduled.at(-1)).toMatchObject({ kind: "packet", not_before: new Date(now + 30_000).toISOString() });
+    now += 30_000;
+    unavailable.mockRestore();
+    await f.runner.run(f.scheduled.at(-1)!);
+    expect(f.store.getDocumentPacket(job.job_id)?.children).toHaveLength(2);
+    expect(f.calls()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("a confirmed missing working Source fails with its own code", async () => {
+  const f = await fixture("success");
+
+  try {
+    const job = await f.submit(false, false, false);
+    const source = f.store.getProcessingSource(job.job_id)!;
+
+    await f.sourceFiles.delete(source.source_file_key);
+    await f.runner.run(job);
+    expect(f.store.getExtractionJobSummary(job.job_id)).toMatchObject({
+      status: "failed",
+      error_code: "missing_source_file",
+    });
+    expect(f.calls()).toBe(0);
+  } finally {
+    await f.close();
+  }
 });

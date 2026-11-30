@@ -197,7 +197,7 @@ export function createInstallationSourceFiles({
       const selected = validatePdfPageSelection(pages, previous?.pages.length ?? 10_000);
       const backing = packed?.pdf ?? await bytes(legacy ? backingKey(sourceFileKey) : sourceFileKey);
 
-      if (!backing) throw new Error("Source view backing PDF is missing");
+      if (!backing) throw new SourceObjectMissingError();
 
       const manifest = {
         version: 1,

@@ -121,7 +121,7 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
       .all();
 
   const freshVersions = readMigrations(db).map(({ version }) => version);
-  expect(freshVersions).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+  expect(freshVersions).toEqual(Array.from({ length: 21 }, (_, index) => index + 1));
   const rowid = db.query("SELECT rowid FROM jobs WHERE id='legacy'").get();
   // Recreate the previous nonnullable jobs schema and remove later feature tables.
   // Preserve the populated Template, Source, search and count data.
@@ -184,7 +184,7 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
     ])
       db.exec(`ALTER TABLE workspace_model_configuration DROP COLUMN ${name}`);
     db.exec(
-      "DELETE FROM product_schema_version WHERE version=11; DELETE FROM job_status_totals WHERE status='awaiting_template'",
+      "DELETE FROM product_schema_version WHERE version IN (11, 21); DELETE FROM job_status_totals WHERE status='awaiting_template'",
     );
     db.query(
       "INSERT INTO job_results(job_id,field_id,status,answer_json,normalized_value,created_at,updated_at) VALUES('legacy','total','ok','123','123',?,?)",

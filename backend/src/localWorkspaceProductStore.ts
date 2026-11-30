@@ -228,6 +228,7 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
       route?: string | null;
       nextRetryAt: string;
     }): boolean;
+    deferSourceStorageRetry(input: { ownerId: string; packet: boolean; attempt: number; claimed: boolean; nextRetryAt: string }): void;
     recoverExtractionJobs(input: {
       limit?: number;
       maxAttempts: number;
@@ -1079,6 +1080,18 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
           input.jobId,
           input.attempt,
         ).changes > 0,
+    deferSourceStorageRetry: ({ ownerId, packet, attempt, claimed, nextRetryAt }) => {
+      if (packet) {
+        database.query(`UPDATE document_packets SET next_retry_at = MAX(COALESCE(next_retry_at,''),?)
+          WHERE id=? AND status IN ('queued','processing','materializing')`).run(nextRetryAt, ownerId);
+
+        return;
+      }
+
+      database.query(`UPDATE jobs SET status='queued', current_attempt=?, next_retry_at=MAX(COALESCE(next_retry_at,''),?)
+        WHERE id=? AND status=? AND current_attempt=?`)
+        .run(attempt - 1, nextRetryAt, ownerId, claimed ? "processing" : "queued", claimed ? attempt : attempt - 1);
+    },
     recoverExtractionJobs: (input) =>
       database.transaction(() => {
         const limit = input.limit ?? 1_000;
@@ -1687,6 +1700,7 @@ const LATE_PRODUCT_MIGRATIONS: Array<[version: number, migrate: (database: Datab
       DROP TABLE previous_source_file_deletion_intents;
     `),
   ],
+  [21, (database) => database.exec("ALTER TABLE document_packets ADD COLUMN next_retry_at TEXT")],
 ];
 
 const FEATURE_SCHEMA_MIGRATIONS = [

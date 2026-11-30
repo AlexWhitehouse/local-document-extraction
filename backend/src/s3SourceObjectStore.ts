@@ -147,7 +147,24 @@ export function createS3SourceObjectStore(
     open: async (key: string) => {
       const stat = await withDeadline("stat", client.stat(key), readDeadlineMs);
 
-      return { size: stat.size, stream: () => client.file(key).stream() };
+      return { size: stat.size, stream: () => {
+        const reader = client.file(key).stream().getReader();
+
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const chunk = await withDeadline("download", reader.read(), readDeadlineMs);
+
+              if (chunk.done) controller.close();
+              else controller.enqueue(chunk.value);
+            } catch (error) {
+              void reader.cancel().catch(() => {});
+              throw error;
+            }
+          },
+          cancel: (reason) => reader.cancel(reason),
+        });
+      } };
     },
     delete: async (key: string) => {
       try {
@@ -183,7 +200,7 @@ function classifyS3Error(operation: string, cause: unknown): Error {
   if (cause instanceof SourceObjectMissingError || cause instanceof SourceObjectUnavailableError) return cause;
 
   // Only a positive "no such key" is absence; access denied can hide a missing key and is not.
-  if (cause instanceof Error && "code" in cause && cause.code === "NoSuchKey") return new SourceObjectMissingError();
+  if (cause instanceof Error && "code" in cause && (cause.code === "NoSuchKey" || cause.code === "NotFound")) return new SourceObjectMissingError();
 
   return new SourceObjectUnavailableError(`S3 ${operation} failed`, cause);
 }

@@ -4,9 +4,11 @@ import { commitProductWrite } from "./localProductWriteBatch";
 import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { join, basename } from "node:path";
 import { stat } from "node:fs/promises";
+import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
 import { nowIso, newId } from "./lib/ids";
 import { HttpError } from "./lib/http";
+import { SourceObjectMissingError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import {
   buildExtractionRequest, buildChatCompletionsUrl, getModelGatewayRouteLabel, buildModelResponseFormat, parseExtractionContent,
@@ -124,11 +126,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     catch { /* Diagnostics cannot change processing outcomes. */ }
   };
 
-  const sourcePath = async () => {
+  const loadSourcePath = async () => {
     if (sourceView && await Bun.file(sourceView.path).exists()) return sourceView.path;
     const source = store.getProcessingSource(ownerId);
 
-    if (!source) throw new Error("Document source unavailable");
+    if (!source) throw new SourceObjectMissingError();
 
     const resolved = options.sourceFiles.resolveProcessingSource
       ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory)
@@ -165,7 +167,20 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       return restored;
     }
 
-    throw new HttpError(404, "missing_source_file", "Source file is missing from storage");
+    throw new SourceObjectMissingError();
+  };
+
+  const sourcePath = async () => {
+    for (let retry = 0; ; retry++) {
+      signal.throwIfAborted();
+
+      try {
+        return await loadSourcePath();
+      } catch (error) {
+        if (!(error instanceof SourceObjectUnavailableError) || retry >= 2) throw error;
+        await wait(250 * 2 ** retry, undefined, { signal });
+      }
+    }
   };
 
   const resolveModel = (stage: "extraction" | "auto_template" | "split") => {
@@ -306,6 +321,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         }
 
         const { gateway, snapshot } = resolveModel("auto_template");
+        await sourcePath();
         routing = await write(() => store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: snapshot }));
 
         if (!routing) return { done: true };
@@ -357,6 +373,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         }
 
         const { gateway, snapshot } = resolveModel("split");
+        await sourcePath();
         packet = await write(() => store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: snapshot }));
 
         if (!packet) return { done: true };
@@ -594,14 +611,30 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         const failure = isJsonObject(payload.failure) ? payload.failure : {};
         const message = isString(failure.message) ? failure.message : "Document processing failed";
 
-        if (modelCallStarted) outcome(failure.status === 429 ? "throttled" : /timed out|timeout/i.test(message) ? "timeout" : "failed");
-
         const stage = isString(payload.stage) && payload.stage ? payload.stage : currentStage;
 
         // Nothing was claimed: interrupt the run so durable recovery retries it.
         if (!stage) throw new Error("Document processing interrupted before a stage was claimed");
 
-        if (stage === "route") store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
+        if (failure.code === "source_storage_unavailable") {
+          // The queue's normal recovery schedules the deferred stage. Retrying a child PUT
+          // starts a fresh reservation, and a read outage doesn't spend a model attempt.
+          const nextRetryAt = new Date(Date.parse(updatedAt) + 30_000).toISOString();
+
+          await write(() => store.deferSourceStorageRetry({
+            ownerId, packet: job.kind === "packet", attempt, claimed: Boolean(claimed), nextRetryAt,
+          }));
+
+          return {};
+        }
+
+        if (modelCallStarted) outcome(failure.status === 429 ? "throttled" : /timed out|timeout/i.test(message) ? "timeout" : "failed");
+
+        if (failure.code === "missing_source_file" && job.kind === "packet")
+          store.failDocumentPacket({ packetId: ownerId, reason: message, errorCode: failure.code, updatedAt });
+        else if (failure.code === "missing_source_file" && stage === "route")
+          store.failQueuedExtractionJob({ jobId: ownerId, errorCode: failure.code, errorMessage: message, failedAt: updatedAt });
+        else if (stage === "route") store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
         else if (job.kind === "packet") {
           const current = store.getDocumentPacket(ownerId);
 
