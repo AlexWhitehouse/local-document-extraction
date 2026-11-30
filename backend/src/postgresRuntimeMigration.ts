@@ -116,3 +116,20 @@ export const postgresWorkspaceErasureMigration: PostgresMigration = {
     `);
   },
 };
+
+export const postgresProcessingInterruptionsMigration: PostgresMigration = {
+  version: 19,
+  async up(client) {
+    await client.query(`
+      CREATE TABLE processing_attempt_interruptions (
+        workspace_id text NOT NULL,
+        owner_id text NOT NULL,
+        packet boolean NOT NULL,
+        claim_token uuid NOT NULL,
+        attempt integer NOT NULL,
+        interrupted_at timestamptz NOT NULL,
+        PRIMARY KEY (workspace_id, claim_token)
+      );
+    `);
+  },
+};

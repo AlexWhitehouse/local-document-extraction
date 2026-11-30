@@ -3,7 +3,7 @@ import { postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnectio
 
 type ProcessingLease = { claim_token: string };
 
-type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease & { lease_deadline_ms: number };
+type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease & { attempt: number; lease_deadline_ms: number };
 
 type LeaseTiming = { remaining_ms: number };
 
@@ -82,7 +82,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
 
       const startedAt = performance.now();
 
-      const rows = await db.all<LocalQueuedExtractionJob & ProcessingLease & LeaseTiming>(
+      const rows = await db.all<Omit<ClaimedJob, "lease_deadline_ms"> & LeaseTiming>(
         `WITH candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
              ${dueAt} AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
@@ -187,17 +187,37 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
-    async release(job: ClaimedJob) {
-      const table = job.kind === "packet" ? "document_packets" : "jobs";
+    async release(job: ClaimedJob, interrupted = false) {
+      const packet = job.kind === "packet";
+      const table = packet ? "document_packets" : "jobs";
 
       for (let retries = 0; ; retries += 1) {
         try {
           await db.transaction(async (tx) => {
-            await tx.run(
-              `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
-               WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
-              job.workspace_id, job.job_id, job.claim_token,
-            );
+            if (interrupted) {
+              // A processing job resumes its current attempt when reclaimed. Record the
+              // interrupted execution separately from the retry counter and model receipts.
+              const statuses = packet ? "'queued', 'processing', 'materializing'"
+                : job.template_id ? "'processing'" : "'queued', 'processing'";
+
+              await tx.run(
+                `WITH expired AS (
+                   UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = clock_timestamp()
+                   WHERE workspace_id = $1 AND id = $2 AND claim_token = $3
+                   RETURNING workspace_id, id, status, lease_expires_at
+                 )
+                 INSERT INTO processing_attempt_interruptions (workspace_id, owner_id, packet, claim_token, attempt, interrupted_at)
+                 SELECT workspace_id, id, $4, $3, $5, lease_expires_at FROM expired WHERE status IN (${statuses})`,
+                job.workspace_id, job.job_id, job.claim_token, packet, job.attempt,
+              );
+            } else {
+              await tx.run(
+                `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
+                 WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
+                job.workspace_id, job.job_id, job.claim_token,
+              );
+            }
+
             await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
           });
 

@@ -94,6 +94,9 @@ func (e *Engine) Run(ctx context.Context, input RunRequest) error {
 			result, err = e.transport.Call(ctx, input.Workspace, task, input.Directory, cache, bridge)
 			if err == nil {
 				err = bridge.Call(ctx, stage+"/complete-with-usage", map[string]any{"result": result, "receipt": cache.receipt}, nil)
+				if err != nil {
+					bridge.finishCall(ctx, cache.receipt)
+				}
 				cache.receipt = nil
 			}
 			e.transport.releaseResponse(cache)

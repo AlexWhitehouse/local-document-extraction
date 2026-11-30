@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 )
 
 type Bridge struct {
@@ -34,7 +35,7 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 	req.Header.Set("Authorization", "Bearer "+b.Token)
 	req.Header.Set("Content-Type", "application/json")
 	b.state.Lock()
-	resume := b.resume
+	resume := b.resume && operation != "call/finish"
 	b.state.Unlock()
 	if resume {
 		req.Header.Set("X-Resume-Capacity", "1")
@@ -68,6 +69,13 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 		return json.Unmarshal(body, output)
 	}
 	return nil
+}
+
+func (b *Bridge) finishCall(ctx context.Context, receipt any) {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// A failed callback leaves a durable receipt with unknown usage.
+	_ = b.Call(finishCtx, "call/finish", receipt, nil)
 }
 
 // Suspend releases the job's local processing permit while keeping durable job
