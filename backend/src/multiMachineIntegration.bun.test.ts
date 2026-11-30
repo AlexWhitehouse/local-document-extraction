@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { betterAuth } from "better-auth";
@@ -89,7 +90,7 @@ async function openLive(url: string, cookie: string) {
   };
 }
 
-async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true } = {}) {
+async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true, streamGateway = false } = {}) {
   const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
@@ -115,11 +116,28 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
       const index = calls.length;
       request.signal.addEventListener("abort", () => { cancellations.set(index, performance.now()); }, { once: true });
       calls.push(call);
-      const answer = await call.promise;
 
-      return Response.json({ choices: [{ message: { content: JSON.stringify({
+      const payload = (answer: string) => ({ choices: [{ message: { content: JSON.stringify({
         results: [{ field_id: "reference", status: "ok", answer, confidence: 1, evidence: "Reference" }],
       }) } }] });
+
+      const headers = { "content-type": "application/json", "x-litellm-response-cost": String((index + 1) / 100) };
+
+      if (!streamGateway) return Response.json(payload(await call.promise), { headers });
+
+      // Send the known charge before blocking the rest of the response.
+      const encoder = new TextEncoder();
+
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue(encoder.encode("{"));
+          const answer = await call.promise;
+
+          if (request.signal.aborted) return;
+          controller.enqueue(encoder.encode(JSON.stringify(payload(answer)).slice(1)));
+          controller.close();
+        },
+      }), { headers });
     },
   });
 
@@ -272,10 +290,14 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
 
       const id = await until(async () => (await machines.list()).find((machine) => machine.address === url)?.id ?? null, `${name} registration`);
 
-      const stop = async (signal: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
-        child.kill(signal);
-        await child.exited;
+      const signal = (name: "SIGTERM" | "SIGKILL") => child.kill(name);
+
+      const stop = async (name: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
+        signal(name);
+        const exit = await child.exited;
         children.delete(child);
+
+        return exit;
       };
 
       async function manage(...command: string[]) {
@@ -311,15 +333,37 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
         return () => process.kill(child.pid, "SIGCONT");
       }
 
-      return { url, id, exitCode: () => child.exitCode, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage, pause };
+      return { url, id, exitCode: () => child.exitCode, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, signal, stop, leave, manage, pause };
     }
 
-    function submitRequest(url: string) {
+    function uploadRequest(url: string) {
       const form = new FormData();
       form.append("document", pdf, "coordination.pdf");
       form.append("template_id", template);
 
-      return fetch(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
+      return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
+    }
+
+    const submitRequest = (url: string) => fetch(uploadRequest(url));
+
+    async function startUpload(url: string) {
+      const request = uploadRequest(url);
+      const bytes = Buffer.from(await request.arrayBuffer());
+      const uploaded = Promise.withResolvers<number>();
+
+      const stream = httpRequest(request.url, {
+        method: request.method,
+        headers: { ...Object.fromEntries(request.headers), "content-length": bytes.length },
+      }, (response) => {
+        response.on("error", uploaded.reject);
+        response.on("end", () => uploaded.resolve(response.statusCode ?? 0));
+        response.resume();
+      });
+
+      stream.on("error", uploaded.reject);
+      stream.write(bytes.subarray(0, bytes.length - 32));
+
+      return { finish: () => stream.end(bytes.subarray(bytes.length - 32)), response: uploaded.promise };
     }
 
     async function submit(url: string) {
@@ -345,7 +389,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     }, "a completed job");
 
     return {
-      db, pg, machines, start, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, machines, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -380,13 +424,16 @@ integration("restarting a peer preserves a live lease, and a killed worker's job
     await Bun.sleep(leaseMs);
     expect(await f.job(id)).toMatchObject({ status: "processing", claimed_by: a.id, claim_token: original?.claim_token });
     expect(f.callCount()).toBe(1);
+    const leaseBeforeKill = await f.job(id);
     await a.stop("SIGKILL");
 
     const second = await f.waitForCall(1);
+    expect(Date.now()).toBeGreaterThanOrEqual(leaseBeforeKill!.lease_expires_at.getTime());
     expect(await f.job(id)).toMatchObject({ claimed_by: restarted.id });
     second.resolve("survivor");
     abandoned.resolve("abandoned");
     expect((await f.completed(id)).completed_attempt).toBe(1);
+    expect(await f.db.all("SELECT 1 FROM processing_attempt_interruptions")).toEqual([]);
     expect(await f.commits()).toEqual([{ value: '"survivor"' }]);
   } finally {
     await f.close();
@@ -413,6 +460,121 @@ integration("the Go bridge rejects an expired lease even before any peer replace
     fresh.resolve("fresh");
     await f.completed(id);
     expect(await f.commits()).toEqual([{ value: '"fresh"' }]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
+  const f = await fixture({ shutdownMs: 5_000 });
+
+  try {
+    const a = await f.start("a", { DOCUMENT_EXTRACTION_METRICS_PORT: "0" });
+    const id = await f.submit(a.url);
+    const running = await f.waitForCall(0);
+    const live = await openLive(a.url, f.cookie);
+    const upload = await f.startUpload(a.url);
+
+    await until(async () => {
+      const metrics = await (await fetch(a.metricsUrl!)).text();
+
+      return metrics.includes("document_extraction_uploads_in_progress 1");
+    }, "upload admission");
+
+    const ready = () => fetch(a.url + "/v1/ready");
+    expect((await ready()).status).toBe(200);
+    const stopped = a.stop();
+    await until(async () => (await ready()).status === 503, "SIGTERM readiness failure");
+    expect((await fetch(a.url + "/v1/health")).status).toBe(200);
+    await until(async () => (await f.machines.list()).find(({ id }) => id === a.id)?.draining ?? false, "the machine drain record");
+    const recurring = () => f.db.all("SELECT name, due FROM test_task_claims WHERE machine = $1 ORDER BY name, due", a.id);
+    const before = await recurring();
+
+    running.resolve("finished while draining");
+    await live.waitFor((event) => event.job?.job_id === id && event.job.status === "completed", "the final event before restart");
+    await Bun.sleep(taskIntervalMs * 2);
+    expect(await recurring()).toEqual(before);
+    expect(a.exitCode()).toBeNull();
+
+    upload.finish();
+    expect(await upload.response).toBe(202);
+    expect((await live.closed).code).toBe(1012);
+    expect(await stopped).toBe(0);
+    expect(f.callCount()).toBe(1);
+    expect(await f.machines.list()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
+  const shutdownMs = 1_250;
+  const f = await fixture({ sequential: true, shutdownMs, streamGateway: true });
+
+  try {
+    const a = await f.start("a", { TEST_WORK_LEASE_MS: "60000" });
+    const id = await f.submit(a.url);
+    const held = await f.waitForCall(0);
+    const original = await f.job(id);
+    expect(original?.claimed_by).toBe(a.id);
+    expect(original!.lease_expires_at.getTime() - Date.now()).toBeGreaterThan(30_000);
+    const b = await f.start("b");
+    const live = await openLive(a.url, f.cookie);
+
+    const startedAt = performance.now();
+    const stopped = a.stop();
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "SIGTERM readiness failure");
+    const retry = await f.waitForCall(1);
+    const elapsed = performance.now() - startedAt;
+    expect(elapsed).toBeGreaterThanOrEqual(shutdownMs - 50);
+    expect(elapsed).toBeLessThan(4_000);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    expect(await f.db.all("SELECT owner_id, claim_token, attempt FROM processing_attempt_interruptions")).toEqual([
+      { owner_id: id, claim_token: original?.claim_token, attempt: 1 },
+    ]);
+    await f.waitForCancellation(0);
+    held.resolve("interrupted");
+    expect((await live.closed).code).toBe(1012);
+    expect(await stopped).toBe(0);
+
+    // Let the final update land in the gap between connections.
+    retry.resolve("recovered");
+    expect((await f.completed(id)).completed_attempt).toBe(1);
+    const reconnected = await openLive(b.url, f.cookie);
+    const revalidated = await fetch(`${b.url}/v1/jobs/${id}`, { headers: f.api });
+    expect(await revalidated.json()).toMatchObject({ job_id: id, status: "completed" });
+    expect(await f.db.all("SELECT amount FROM model_call_costs WHERE owner_id = $1 ORDER BY started_at", id)).toEqual([
+      { amount: 0.01 }, { amount: 0.02 },
+    ]);
+
+    const next = await f.submit(b.url);
+    (await f.waitForCall(2)).resolve("live after reconnect");
+    await reconnected.waitFor((event) => event.job?.job_id === next && event.job.status === "completed", "the final event after reconnect");
+    expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a second SIGTERM exits immediately, leaving the job for lease expiry", async () => {
+  const f = await fixture({ shutdownMs: 30_000 });
+
+  try {
+    const a = await f.start("a");
+    const id = await f.submit(a.url);
+    const running = await f.waitForCall(0);
+    const b = await f.start("b");
+    a.signal("SIGTERM");
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "SIGTERM readiness failure");
+    const startedAt = performance.now();
+    expect(await a.stop()).toBe(143);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+    expect(await f.db.all("SELECT 1 FROM processing_attempt_interruptions")).toEqual([]);
+    const retry = await f.waitForCall(1);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    retry.resolve("resumed after expiry");
+    running.resolve("terminated");
+    expect((await f.completed(id)).completed_attempt).toBe(1);
   } finally {
     await f.close();
   }
