@@ -4,27 +4,31 @@ import { isJsonObject, isString, parseJson } from "../shared/json";
 import { addressWithPort, isMachineAddress, normalizedIp } from "../backend/src/machineAddresses";
 import { machineJoinAdmitted, issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
 import type { PostgresDatabase } from "../backend/src/postgresConnection";
-import { isMachineId, joinPeerAddress, parseJoinBundle, type JoinBundle } from "./machineJoinBundle";
+import { certificateFingerprint, isMachineId, joinPeerAddress, parseJoinBundle, type JoinBundle } from "./machineJoinBundle";
 
-type JoinCode = { address: string; port: number; fingerprint: string; id: string; secret: string };
+type JoinCode = { address: string; port: number; fingerprint: string; id: string; secret: string; serviceCaFingerprint?: string };
 
-function decodeJoinCode(code: string): JoinCode {
-  if (!/^[a-zA-Z0-9_-]{1,1024}$/.test(code)) throw new Error("Invalid machine join code.");
-  const value = parseJson(Buffer.from(code, "base64url").toString("utf8"));
+function decodeJoinCode(encoded: string): JoinCode {
+  if (!/^[a-zA-Z0-9_-]{1,1024}$/.test(encoded)) throw new Error("Invalid machine join code.");
+  const value = parseJson(Buffer.from(encoded, "base64url").toString("utf8"));
 
   if (!isJsonObject(value) || !isString(value.address) || !isMachineAddress(value.address) ||
     !Number.isInteger(value.port) || !isString(value.fingerprint) || !/^[a-f0-9]{64}$/.test(value.fingerprint) ||
     !isString(value.id) || !isMachineId(value.id) || !isString(value.secret) || !/^[a-f0-9]{64}$/.test(value.secret))
     throw new Error("Invalid machine join code.");
   const port = Number(value.port);
+  const serviceCaFingerprint = value.serviceCaFingerprint;
 
   if (port < 1 || port > 65535) throw new Error("Invalid machine join port.");
 
-  return { address: value.address, port, fingerprint: value.fingerprint, id: value.id, secret: value.secret };
-}
+  if (serviceCaFingerprint !== undefined && (!isString(serviceCaFingerprint) || !/^[a-f0-9]{64}$/.test(serviceCaFingerprint)))
+    throw new Error("Invalid services CA fingerprint in the machine join code.");
 
-function certificateFingerprint(certificate: X509Certificate) {
-  return certificate.fingerprint256.replaceAll(":", "").toLowerCase();
+  const code: JoinCode = { address: value.address, port, fingerprint: value.fingerprint, id: value.id, secret: value.secret };
+
+  if (serviceCaFingerprint) code.serviceCaFingerprint = serviceCaFingerprint;
+
+  return code;
 }
 
 function pinCertificate({ address, port, fingerprint }: JoinCode) {
@@ -67,6 +71,9 @@ export async function fetchJoinBundle(value: string) {
   const bundle = parseJoinBundle(parseJson(await result.text()));
 
   if (bundle.id !== code.id) throw new Error("The join bundle does not match the join code.");
+
+  if (code.serviceCaFingerprint && bundle.serviceCaFingerprint !== code.serviceCaFingerprint)
+    throw new Error("The join bundle services CA fingerprint does not match the join code.");
 
   return { ...bundle, machineAddress: localAddress ? normalizedIp(localAddress) : bundle.machineAddress };
 }
@@ -139,7 +146,10 @@ export async function openJoinListener({
   try {
     expiresAt = await issueMachineJoin(db, { id: bundle.id, issuer, kind: "online", secret, peer: null, now: now() });
     expiry = setTimeout(stop, expiresAt.getTime() - now().getTime());
+
     const code: JoinCode = { address, port: listener.port ?? port, fingerprint, id: bundle.id, secret };
+
+    if (bundle.serviceCaFingerprint) code.serviceCaFingerprint = bundle.serviceCaFingerprint;
 
     return { code: Buffer.from(JSON.stringify(code)).toString("base64url"), expiresAt, stop };
   } catch (error) {

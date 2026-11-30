@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, existsSync } from "node:fs";
-import { servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { constants } from "node:fs";
 import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { isNumber } from "../shared/json";
@@ -186,17 +185,11 @@ export async function runningInstallation(root: string): Promise<Running | null>
 }
 
 export function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = {
+  return {
     ...process.env,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
-
-  const ca = servicesCaFile(installation.state);
-
-  if (existsSync(ca)) environment.NODE_EXTRA_CA_CERTS = ca;
-
-  return environment;
 }
 
 export function runApplicationCommand(installation: Installation, script: string, args: string[] = []) {
@@ -449,6 +442,27 @@ async function manage() {
     return;
   }
 
+  if (command === "rotate-ca") {
+    const child = spawn(installation.bun, [
+      "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/rotateServicesCa.ts"), ...args,
+    ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+    const interrupt = () => child.kill("SIGINT");
+    const terminate = () => child.kill("SIGTERM");
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
+
+    try {
+      const [status, signal] = await once(child, "exit");
+      process.exitCode = status ?? (signal === "SIGINT" ? 130 : 143);
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", terminate);
+    }
+
+    return;
+  }
+
   await withManagementLock(root, async () => {
     switch (command) {
       case "start":
@@ -522,7 +536,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

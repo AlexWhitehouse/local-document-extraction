@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
 import { detectedMachineAddress, localMachineAddress } from "../backend/src/machineAddresses";
-import { servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
 import { useMachineJoin } from "../backend/src/postgresMachineJoins";
@@ -21,8 +21,8 @@ async function readOfflineJoin(path: string) {
   }
 }
 
-async function checkJoin(bundle: JoinBundle, state: string, secret: string | undefined) {
-  const configuration = readLocalConfiguration({ environment: { ...bundle.settings, DOCUMENT_EXTRACTION_STATE_DIR: state } });
+async function checkJoin(bundle: JoinBundle, settings: Record<string, string>, state: string, secret: string | undefined) {
+  const configuration = readLocalConfiguration({ environment: { ...settings, DOCUMENT_EXTRACTION_STATE_DIR: state } });
   requireInstallationSecrets(configuration);
   const { postgresUrl, objectStorage } = configuration;
 
@@ -45,7 +45,7 @@ async function checkJoin(bundle: JoinBundle, state: string, secret: string | und
 
     if (!grant?.accepted) throw new Error("This machine join expired, was used, or was revoked.");
     const latency = await postgresRoundTrip(postgresUrl);
-    await checkS3BucketPolicy(objectStorage, bundle.storageTls ? bundle.serviceCa ?? undefined : undefined);
+    await checkS3BucketPolicy(objectStorage);
 
     if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
 
@@ -112,7 +112,7 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS: String(bundle.storageTls),
   };
 
-  await checkJoin(bundle, state, offline?.secret);
+  await checkJoin(bundle, settings, state, offline?.secret);
   const example = await readFile(join(import.meta.dir, "../.env.example"), "utf8");
   await writeFile(config, renderInstallerConfiguration(example, settings), { flag: "wx", mode: 0o600 });
 }
