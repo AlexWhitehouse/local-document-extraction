@@ -10,17 +10,9 @@ export async function lockScheduledItem(db: PostgresDatabase, id: string, claim?
 
   if (claim.signal.aborted) return false;
 
-  const owner = await db.get(
-    `SELECT name FROM scheduled_tasks WHERE name = $1 AND claim_token = $2
-     AND claim_expires_at > clock_timestamp() FOR SHARE`, claim.taskName, claim.token,
-  );
+  const owner = await db.get<{ owns: boolean }>("SELECT lock_scheduled_item($1, $2, $3) AS owns", claim.taskName, id, claim.token);
 
-  if (!owner) return false;
-
-  return Boolean(await db.get(
-    `SELECT item_id FROM scheduled_task_items WHERE task_name = $1 AND item_id = $2 AND claim_token = $3
-     AND claim_expires_at > clock_timestamp() FOR UPDATE`, claim.taskName, id, claim.token,
-  ));
+  return owner?.owns ?? false;
 }
 
 export const runUnclaimedScheduledItem: RunScheduledItem = async (_id, work) => {

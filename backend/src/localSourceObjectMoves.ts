@@ -57,6 +57,18 @@ export class SourceObjectMoveRunningError extends Error {}
 
 class DestinationCopyUnavailable extends Error {}
 
+type MoveProgress = Pick<SourceObjectMove, "id" | "pass" | "cursor_kind" | "cursor_id" | "attempts">;
+
+type AdvanceMove = {
+  move: MoveProgress;
+  cursor: { kind: SourceObjectOwnerKind; id: string };
+  outcome:
+    | { kind: "moved"; bytes: number }
+    | { kind: "skipped" }
+    | { kind: "waiting" }
+    | { kind: "failed"; failure: Omit<SourceObjectMoveFailure, "owner_kind" | "owner_id"> };
+};
+
 export type LocalSourceObjectMoves = {
   /** Starts a move, replacing the Workspace's previous report. Throws while another move is running. */
   start(input: { workspaceId: string; targetId: string; total: number; userId: string }): Promise<SourceObjectMove>;
@@ -68,27 +80,17 @@ export type LocalSourceObjectMoves = {
   cancel(workspaceId: string): Promise<boolean>;
   listDue(input: { now: string; limit: number }): Promise<SourceObjectMove[]>;
   /** Records one original's outcome and advances the cursor past it; an original that finished after a cancel still counts. */
-  advance(input: {
-    moveId: string;
-    cursor: { kind: string; id: string };
-    outcome:
-      | { kind: "moved"; bytes: number }
-      | { kind: "skipped" }
-      | { kind: "waiting" }
-      | { kind: "failed"; failure: Omit<SourceObjectMoveFailure, "owner_kind" | "owner_id"> };
-    ownerKind: SourceObjectOwnerKind;
-    ownerId: string;
-  }): Promise<void>;
+  advance(input: AdvanceMove, claim?: ScheduledItemClaim): Promise<boolean>;
   /** Starts another pass after a delay, for originals that were busy or unreachable. */
-  repeat(input: { moveId: string; nextAttemptAt: string }): Promise<void>;
+  repeat(input: { move: MoveProgress; nextAttemptAt: string }, claim?: ScheduledItemClaim): Promise<boolean>;
   /** Pauses after an outage; the cursor stays on the original that could not move. */
-  pause(input: { moveId: string; nextAttemptAt: string; message: string }): Promise<void>;
-  finish(input: { moveId: string; status: "completed" | "stopped"; message?: string | null }): Promise<void>;
+  pause(input: { move: MoveProgress; nextAttemptAt: string; message: string }, claim?: ScheduledItemClaim): Promise<boolean>;
+  finish(input: { move: MoveProgress; status: "completed" | "stopped"; message?: string | null }, claim?: ScheduledItemClaim): Promise<boolean>;
   /** Commits the in-flight record and the new copy's manifest entry together. */
   beginItem(input: SourceObjectMoveItem & { destinationId: string; byteSize: number }, claim?: ScheduledItemClaim): Promise<boolean>;
   listItems(limit: number): Promise<SourceObjectMoveItem[]>;
   /** Swaps the owner reference and links the destination in one transaction. */
-  promoteItem(item: SourceObjectMoveItem, replace: () => Promise<boolean>, claim?: ScheduledItemClaim): Promise<boolean>;
+  promoteItem(item: SourceObjectMoveItem, replace: () => Promise<boolean>, progress: { move: MoveProgress; bytes: number }, claim?: ScheduledItemClaim): Promise<boolean>;
   /** Drops an in-flight record, optionally handing copies to cleanup in the same transaction. */
   endItem(input: {
     item: SourceObjectMoveItem;
@@ -117,8 +119,48 @@ export function createLocalSourceObjectMoves({
   const get = async (moveId: string) =>
     await (await forMove(moveId))?.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE id = $1", moveId) ?? null;
 
-  const update = async (moveId: string, assignments: string, ...parameters: Array<string | number | null>) =>
-    await (await forMove(moveId))?.run(`UPDATE source_object_moves SET ${assignments}, updated_at = $${parameters.length + 1} WHERE id = $${parameters.length + 2} AND status = 'running'`, ...parameters, nowIso(), moveId);
+  const progressMatches = `id = $1 AND pass = $4
+    AND cursor_kind IS NOT DISTINCT FROM $5 AND cursor_id IS NOT DISTINCT FROM $6 AND attempts = $7
+    AND ($3::uuid IS NULL OR lock_scheduled_item($2, $1, $3))`;
+
+  const progressParameters = (move: MoveProgress, claim?: ScheduledItemClaim) =>
+    [move.id, claim?.taskName ?? null, claim?.token ?? null, move.pass, move.cursor_kind, move.cursor_id, move.attempts, nowIso()] as const;
+
+  async function update(move: MoveProgress, claim: ScheduledItemClaim | undefined, assignments: string, ...parameters: Array<string | null>) {
+    if (claim?.signal.aborted) return false;
+    const workspace = await forMove(move.id);
+
+    return Boolean(await workspace?.run(
+      `UPDATE source_object_moves SET ${assignments}, updated_at = $8
+       WHERE ${progressMatches} AND status = 'running'`, ...progressParameters(move, claim), ...parameters,
+    ));
+  }
+
+  async function advance(db: PostgresDatabase, { move, cursor, outcome }: AdvanceMove, claim?: ScheduledItemClaim) {
+    if (claim?.signal.aborted) return false;
+
+    const changed = await db.run(
+      `UPDATE source_object_moves SET cursor_kind = $9, cursor_id = $10, attempts = 0, updated_at = $8,
+         message = CASE WHEN status = 'running' THEN NULL ELSE message END,
+         moved = moved + $11, bytes_moved = bytes_moved + $12, waiting = waiting + $13, failed = failed + $14
+       WHERE ${progressMatches} AND status IN ('running', 'cancelled')
+         AND (cursor_kind IS NULL OR (cursor_kind, cursor_id) < ($9, $10))`,
+      ...progressParameters(move, claim), cursor.kind, cursor.id,
+      Number(outcome.kind === "moved"), outcome.kind === "moved" ? outcome.bytes : 0,
+      Number(outcome.kind === "waiting"), Number(outcome.kind === "failed"),
+    );
+
+    if (changed && outcome.kind === "failed") {
+      await db.run(
+        `INSERT INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at, workspace_id)
+         VALUES ($1, $2, $3, $4, $5, $6, current_setting('app.workspace_id'))
+         ON CONFLICT (move_id, owner_kind, owner_id) DO UPDATE SET name = excluded.name, message = excluded.message, created_at = excluded.created_at`,
+        move.id, cursor.kind, cursor.id, outcome.failure.name, outcome.failure.message, nowIso(),
+      );
+    }
+
+    return changed > 0;
+  }
 
   async function lockItem(db: PostgresDatabase, item: SourceObjectMoveItem, claim?: ScheduledItemClaim) {
     if (!await lockScheduledItem(db, item.move_id, claim)) return false;
@@ -163,39 +205,20 @@ export function createLocalSourceObjectMoves({
       await database.forWorkspace(workspaceId).run("UPDATE source_object_moves SET status = 'cancelled', finished_at = $1, updated_at = $2 WHERE workspace_id = $3 AND status = 'running'", nowIso(), nowIso(), workspaceId) > 0,
     listDue: async ({ now, limit }) =>
       await database.all<SourceObjectMove>("SELECT * FROM list_due_source_moves($1, $2)", now, limit),
-    advance: async ({ moveId, cursor, outcome, ownerKind, ownerId }) => {
-      const workspace = await forMove(moveId);
+    advance: async (input, claim) => {
+      const workspace = await forMove(input.move.id);
 
-      await workspace?.transaction(async (database) => {
-        const counters =
-          outcome.kind === "moved"
-            ? "moved = moved + 1, bytes_moved = bytes_moved + $5,"
-            : outcome.kind === "waiting"
-              ? "waiting = waiting + 1,"
-              : outcome.kind === "failed"
-                ? "failed = failed + 1,"
-                : "";
-
-        await database.run(`UPDATE source_object_moves SET ${counters} cursor_kind = $1, cursor_id = $2, attempts = 0,
-             message = CASE WHEN status = 'running' THEN NULL ELSE message END, updated_at = $3 WHERE id = $4`, cursor.kind, cursor.id, nowIso(), moveId, ...(outcome.kind === "moved" ? [outcome.bytes] : []));
-
-        if (outcome.kind === "failed")
-          await database.run("INSERT INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at, workspace_id) VALUES ($1, $2, $3, $4, $5, $6, current_setting('app.workspace_id')) ON CONFLICT (move_id, owner_kind, owner_id) DO UPDATE SET name = excluded.name, message = excluded.message, created_at = excluded.created_at", moveId, ownerKind, ownerId, outcome.failure.name, outcome.failure.message, nowIso());
-      });
+      return await workspace?.transaction((db) => advance(db, input, claim)) ?? false;
     },
-    repeat: async ({ moveId, nextAttemptAt }) => {
-      await update(
-        moveId,
-        "pass = pass + 1, waiting = 0, cursor_kind = NULL, cursor_id = NULL, next_attempt_at = $1",
-        nextAttemptAt,
-      );
-    },
-    pause: async ({ moveId, nextAttemptAt, message }) => {
-      await update(moveId, "attempts = attempts + 1, next_attempt_at = $1, message = $2", nextAttemptAt, message);
-    },
-    finish: async ({ moveId, status, message = null }) => {
-      await update(moveId, "status = $1, finished_at = $2, message = COALESCE($3, message)", status, nowIso(), message);
-    },
+    repeat: ({ move, nextAttemptAt }, claim) => update(
+      move, claim, "pass = pass + 1, waiting = 0, cursor_kind = NULL, cursor_id = NULL, next_attempt_at = $9", nextAttemptAt,
+    ),
+    pause: ({ move, nextAttemptAt, message }, claim) => update(
+      move, claim, "attempts = attempts + 1, next_attempt_at = $9, message = $10", nextAttemptAt, message,
+    ),
+    finish: ({ move, status, message = null }, claim) => update(
+      move, claim, "status = $9, finished_at = $8, message = COALESCE($10, message)", status, message,
+    ),
     beginItem: ({ destinationId, byteSize, ...item }, claim) =>
       database.forWorkspace(item.workspace_id).transaction(async (database) => {
         if (!await lockScheduledItem(database, item.move_id, claim)) return false;
@@ -214,7 +237,7 @@ export function createLocalSourceObjectMoves({
       }),
     listItems: async (limit) =>
       await database.all<SourceObjectMoveItem>("SELECT * FROM list_source_move_items($1)", limit),
-    promoteItem: async (item, replace, claim) => {
+    promoteItem: async (item, replace, { move, bytes }, claim) => {
       try {
         return await database.forWorkspace(item.workspace_id).transaction(async (database) => {
           if (!await lockItem(database, item, claim)) return false;
@@ -229,6 +252,10 @@ export function createLocalSourceObjectMoves({
           // Owner deletion can change the manifest while the compare-and-swap waits for the owner.
           if (!await manifest.link({ objectKey: item.new_key, workspaceId: item.workspace_id }))
             throw new DestinationCopyUnavailable();
+
+          if (!await advance(database, {
+            move, cursor: { kind: item.owner_kind, id: item.owner_id }, outcome: { kind: "moved", bytes },
+          }, claim)) throw new DestinationCopyUnavailable();
 
           return true;
         });
