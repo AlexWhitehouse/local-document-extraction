@@ -24,7 +24,9 @@ type LocalTransientExtractionTask = {
 
 type ScheduledWork = LocalQueuedExtractionJob | LocalTransientExtractionTask;
 
-type TransientAdmission = "accepted" | "duplicate" | "full" | "closed";
+type Admission = "accepted" | "duplicate" | "full" | "closed";
+
+type Discard = () => void | Promise<void>;
 
 const isTransient = (job: ScheduledWork): job is LocalTransientExtractionTask =>
   "kind" in job && job.kind === "evaluation";
@@ -50,8 +52,8 @@ export type LocalExtractionQueueSnapshot = {
 
 export type LocalExtractionQueue = {
   close(): Promise<void>;
-  schedule(job: LocalQueuedExtractionJob): Promise<void>;
-  scheduleTransient(task: LocalTransientExtractionTask): TransientAdmission;
+  schedule(job: LocalQueuedExtractionJob, discard?: Discard): Promise<Admission>;
+  scheduleTransient(task: LocalTransientExtractionTask): Admission;
   discardTransient(owner: string): void;
   setMaxConcurrent(maxConcurrent: number): void;
   recheckWorkspaceLimits(): void;
@@ -183,13 +185,14 @@ export function createLocalExtractionQueue({
   const workspaceQueues = new Map<string, WorkspaceQueue>();
   const readyWorkspaces = createFifo<string>();
   const readyWorkspaceSet = new Set<string>();
-  const knownJobs = new Set<string>();
+  const knownJobs = new Map<string, Discard | undefined>();
   // Kept sorted by due time (stable for equal times) by binary insertion.
   const deferredJobs: DeferredJob[] = [];
   let sequence = 0;
   const closeWaiters: Array<() => void> = [];
   const idleWaiters: Array<() => void> = [];
   let accepting = true;
+  let discarding: Promise<void> | undefined;
   let active = 0;
   let waiting = 0;
   let inFlight = 0;
@@ -247,8 +250,8 @@ export function createLocalExtractionQueue({
     deferredJobs.splice(low, 0, entry);
   };
 
-  const admit = (job: ScheduledWork) => {
-    knownJobs.add(jobKey(job));
+  const admit = (job: ScheduledWork, discard?: Discard) => {
+    knownJobs.set(jobKey(job), discard);
     const dueAt = job.not_before ? Date.parse(job.not_before) : Number.NaN;
 
     if (Number.isFinite(dueAt) && dueAt > now()) {
@@ -461,10 +464,26 @@ export function createLocalExtractionQueue({
         deferredTimer = null;
         deferredTimerDueAt = null;
 
-        for (const { job } of deferredJobs) if (isTransient(job)) job.discard();
+        const releases: Promise<void>[] = [];
 
-        for (const queue of workspaceQueues.values())
-          for (const { job } of queue.documents.values()) if (isTransient(job)) job.discard();
+        const discard = (job: ScheduledWork) => {
+          if (isTransient(job)) job.discard();
+          else {
+            const release = knownJobs.get(jobKey(job));
+
+            if (release) releases.push(Promise.resolve().then(release));
+          }
+        };
+
+        for (const { job } of deferredJobs) discard(job);
+
+        for (const queue of workspaceQueues.values()) {
+          for (const { job } of queue.packets.values()) discard(job);
+
+          for (const { job } of queue.documents.values()) discard(job);
+        }
+
+        discarding = Promise.all(releases).then(() => {});
         deferredJobs.splice(0);
         workspaceQueues.clear();
         lastWasPacket.clear();
@@ -475,26 +494,28 @@ export function createLocalExtractionQueue({
         settleIdle();
       }
 
-      if (inFlight === 0) return;
-      await new Promise<void>((resolve) => closeWaiters.push(resolve));
+      const draining = inFlight === 0 ? undefined : new Promise<void>((resolve) => closeWaiters.push(resolve));
+      await Promise.all([discarding, draining]);
     },
-    schedule: async (job) => {
+    schedule: async (job, discard) => {
       if (!accepting) {
         durableDeferrals += 1;
 
-        return;
+        return "closed";
       }
 
-      if (knownJobs.has(jobKey(job))) return;
+      if (knownJobs.has(jobKey(job))) return "duplicate";
 
       if (pending + deferredJobs.length >= normalizedMaxBuffered) {
         durableDeferrals += 1;
         overflowed = true;
 
-        return;
+        return "full";
       }
 
-      admit(job);
+      admit(job, discard);
+
+      return "accepted";
     },
     scheduleTransient: (task) => {
       if (!accepting) return "closed";
@@ -576,6 +597,8 @@ export function createLocalExtractionQueue({
 }
 
 function jobKey(job: ScheduledWork): string {
+  if (!isTransient(job) && job.claim_token) return `claim:${job.claim_token}`;
+
   return (
     (isTransient(job) ? "evaluation:" : "document:") + `${job.workspace_id}\u0000${job.job_id}\u0000${job.attempt ?? 1}`
   );

@@ -566,7 +566,7 @@ async function runServer(profile: Profile): Promise<void> {
 
   const application = createLocalApplication({
     auth,
-    scheduleQueuedJob: queue.schedule,
+    scheduleQueuedJob: async (job) => { await queue.schedule(job); },
     sourceFileStore,
     stateDirectory,
     workspaceControl,
@@ -709,6 +709,8 @@ function createInstrumentedBaselineQueue(): PrototypeQueue {
       void Promise.all(Array.from(handlers, (handler) => handler(job, { suspend() {}, resume: async () => {} }))).finally(() => {
         active -= 1;
       });
+
+      return "accepted";
     },
     subscribe: (handler) => {
       handlers.add(handler);
@@ -727,8 +729,10 @@ function createBoundedPrototypeQueue(maxConcurrent: number): PrototypeQueue {
 
   return {
     schedule: async (job) => {
-      await queue.schedule(job);
+      const admission = await queue.schedule(job);
       peakPending = Math.max(peakPending, queue.snapshot().pending);
+
+      return admission;
     },
     subscribe: (handler) =>
       queue.subscribe(async (job, capacity) => {

@@ -60,13 +60,22 @@ export function createLocalExtractionRunner({
     if (filledCapacity) first = second;
     hasWork = jobs.length > 0 || revision !== started;
 
-    for (const job of jobs) {
-      if (!accepting || !queue.snapshot().accepting) await leases.release(job);
-      else {
-        active.set(job.claim_token, { job, controller: new AbortController(), running: false });
-        await queue.schedule(job);
+    await Promise.all(jobs.map(async (job) => {
+      if (!accepting) {
+        await leases.release(job);
+
+        return;
       }
-    }
+
+      if (active.has(job.claim_token)) return;
+      active.set(job.claim_token, { job, controller: new AbortController(), running: false });
+
+      const discard = async () => {
+        if (active.delete(job.claim_token)) await leases.release(job);
+      };
+
+      if (await queue.schedule(job, discard) !== "accepted") await discard();
+    }));
   };
 
   function wake() {

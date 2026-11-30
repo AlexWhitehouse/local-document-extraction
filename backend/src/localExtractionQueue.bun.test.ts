@@ -159,14 +159,37 @@ test("the local extraction queue pauses and resumes dispatch without losing pend
 test("the local extraction queue leaves overflow in the durable store for reconciliation", async () => {
   const queue = createLocalExtractionQueue({ maxBuffered: 1, maxConcurrent: 1 });
   queue.setMaxConcurrent(0);
-  await queue.schedule(job("job_buffered", "workspace_one"));
-  await queue.schedule(job("job_durable", "workspace_one"));
+  expect(await queue.schedule(job("job_buffered", "workspace_one"))).toBe("accepted");
+  expect(await queue.schedule(job("job_durable", "workspace_one"))).toBe("full");
   expect(queue.snapshot()).toMatchObject({
     durableDeferrals: 1,
     maxBuffered: 1,
     oldestEnqueuedAt: "2026-08-16T12:00:00.000Z",
     pending: 1,
   });
+});
+
+test("the queue admits replacement claims and releases only pending work when it closes", async () => {
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
+  const running = Promise.withResolvers<void>();
+  const discarded: string[] = [];
+  const original = { ...job("job_retry", "workspace_one"), claim_token: "original", attempt: 2 };
+  const replacement = { ...original, claim_token: "replacement" };
+  queue.subscribe(() => running.promise);
+
+  expect(await queue.schedule(original, () => { discarded.push("original"); })).toBe("accepted");
+  expect(await queue.schedule(original)).toBe("duplicate");
+  expect(await queue.schedule(replacement, () => { discarded.push("replacement"); })).toBe("accepted");
+  expect(await queue.schedule({ ...job("packet", "workspace_one"), kind: "packet", claim_token: "packet" },
+    () => { discarded.push("packet"); })).toBe("accepted");
+  expect(await queue.schedule({ ...job("deferred", "workspace_one"), claim_token: "deferred", not_before: new Date(Date.now() + 60_000).toISOString() },
+    () => { discarded.push("deferred"); })).toBe("accepted");
+
+  const closing = queue.close();
+  expect(await queue.schedule(job("closed", "workspace_one"))).toBe("closed");
+  expect(discarded.sort()).toEqual(["deferred", "packet", "replacement"]);
+  running.resolve();
+  await closing;
 });
 
 test("closing the local extraction queue stops new claims and waits only for active handlers", async () => {
