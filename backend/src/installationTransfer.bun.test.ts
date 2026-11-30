@@ -6,13 +6,14 @@ import { join, resolve } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
 import { parseConfigurationValues, renderInstallerConfiguration } from "./localConfigurationFile";
-import { checkS3Bucket } from "./s3Client";
+import { checkS3Bucket, ensureS3Bucket } from "./s3Client";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
   bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
+  withPostgresDataOperation,
 } from "./postgresConnection";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
@@ -25,6 +26,7 @@ import { moveInstallationData } from "../../scripts/installationMove";
 import { inTerminal } from "../../scripts/installerTestSupport";
 import type { Installation } from "../../scripts/manageInstallation";
 import { stopManagedServices } from "../../scripts/managedServiceProcesses";
+import { saveExportSchedule } from "../../scripts/scheduledInstallationExport";
 
 const development = readLocalConfiguration();
 
@@ -234,14 +236,14 @@ integration("failed and cancelled online exports clear their object cleanup hold
   }
 }, 60_000);
 
-async function startTransferMachine(file: string, state: string) {
+async function startTransferMachine(file: string, state: string, environment: Record<string, string> = {}) {
   const root = resolve(import.meta.dir, "../..");
 
   const child = Bun.spawn([
     process.execPath, "--no-env-file", "--env-file=" + file, join(root, "backend/src/server.ts"),
   ], {
     cwd: root,
-    env: { NODE_ENV: "test", PORT: "0", DOCUMENT_EXTRACTION_CONFIG_FILE: file, DOCUMENT_EXTRACTION_STATE_DIR: state },
+    env: { NODE_ENV: "test", PORT: "0", DOCUMENT_EXTRACTION_CONFIG_FILE: file, DOCUMENT_EXTRACTION_STATE_DIR: state, ...environment },
     stdout: "pipe", stderr: "ignore",
   });
 
@@ -289,6 +291,119 @@ async function startTransferMachine(file: string, state: string) {
     },
   };
 }
+
+integration("scheduled exports share a lease, fail over, retain archives and write to RustFS", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "scheduled-installation-export-"));
+  const settings = await managedServiceSettings(directory, ["postgres", "objects"]);
+  const secrets = generateInstallationSecrets({});
+  const configuration = servicesConfiguration(directory, { ...settings, ...secrets });
+  const { postgresUrl, objectStorage } = configuration;
+
+  if (!postgresUrl || !objectStorage) throw new Error("The scheduled export fixture is incomplete.");
+
+  const { db, close } = createPostgresMaintenanceDatabase(postgresUrl);
+  const folder = join(directory, "exports");
+  const passphrase = "scheduled export fixture";
+  const workers: Awaited<ReturnType<typeof startTransferMachine>>[] = [];
+  const archives = async () => (await readdir(folder)).filter((name) => name.endsWith(".dxa") && name !== "manual.dxa").sort();
+
+  async function startWorker(name: string, binaryDirectory: string) {
+    const file = join(directory, name + ".env");
+    await writeFile(file, renderInstallerConfiguration("", {
+      ...settings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
+    }), { mode: 0o600 });
+
+    workers.push(await startTransferMachine(file, join(directory, name), {
+      DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR: binaryDirectory, TEST_TASK_POLL_MS: "40",
+    }));
+  }
+
+  async function due() {
+    await db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp() WHERE name = 'installation-export'");
+  }
+
+  async function waitForSuccess(after = new Date(0)) {
+    await waitFor(async () => Boolean(await db.get(`
+      SELECT 1 FROM installation_export_schedule s JOIN scheduled_tasks t ON t.name = s.task_name
+      WHERE s.last_success_at > $1 AND NOT s.last_run_failed AND t.claim_token IS NULL
+    `, new Date(after.getTime() + 1))));
+    const schedule = await db.get<{ last_success_at: Date }>("SELECT last_success_at FROM installation_export_schedule");
+
+    return schedule!.last_success_at;
+  }
+
+  try {
+    await startManagedServices(configuration, binaries);
+    await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    await startWorker("first", binaries);
+    await startWorker("no-tools", join(directory, "no-binaries"));
+    await startWorker("second", binaries);
+    const firstRun = new Date();
+    await withPostgresDataOperation(postgresUrl, async () => {
+      await expect(saveExportSchedule(configuration, {
+        target: { folder }, intervalSeconds: 60, firstRun, retain: 2, passphrase,
+      })).rejects.toThrow("Another installation data operation is in progress.");
+    });
+    await saveExportSchedule(configuration, {
+      target: { folder }, intervalSeconds: 60, firstRun, retain: 2, passphrase,
+    });
+    await writeFile(join(folder, "manual.dxa"), "unrelated archive");
+    const first = await waitForSuccess();
+    const initialArchives = await archives();
+    expect(initialArchives).toHaveLength(1);
+    expect((await db.get<{ next_run_at: Date }>(
+      "SELECT next_run_at FROM scheduled_tasks WHERE name = 'installation-export'",
+    ))?.next_run_at).toEqual(new Date(firstRun.getTime() + 60_000));
+
+    const firstWorker = workers.shift();
+    await firstWorker?.stop();
+    await withPostgresDataOperation(postgresUrl, async () => {
+      await due();
+      await Bun.sleep(350);
+      expect(await archives()).toEqual(initialArchives);
+    });
+    const second = await waitForSuccess(first);
+    expect(await archives()).toHaveLength(2);
+
+    await due();
+    await waitForSuccess(second);
+    const retained = await archives();
+    expect(retained).toHaveLength(2);
+    expect(retained).not.toContain(initialArchives[0]!);
+    expect(await Bun.file(join(folder, "manual.dxa")).text()).toBe("unrelated archive");
+    await withPreparedInstallationExport(join(folder, retained[1]!), passphrase, async (archive) => {
+      expect(archive.metadata.modelCredentialKey).toBe(secrets.MODEL_CREDENTIAL_KEY);
+    });
+
+    const backupBucket = { ...objectStorage, bucket: "scheduled-backups" };
+    const bucket = installationObjectStore(backupBucket);
+    await ensureS3Bucket(backupBucket);
+    await expect(saveExportSchedule(configuration, {
+      target: { bucket: objectStorage }, intervalSeconds: 60, firstRun: new Date(), retain: 1, passphrase,
+    })).rejects.toThrow("different bucket");
+    await saveExportSchedule(configuration, {
+      target: { bucket: backupBucket }, intervalSeconds: 60, firstRun: new Date(), retain: 1, passphrase,
+    });
+    const bucketFirst = await waitForSuccess();
+    await due();
+    await waitForSuccess(bucketFirst);
+    const keys: string[] = [];
+
+    for await (const { key } of bucket.list("document-extraction-exports/")) keys.push(key);
+
+    expect(keys).toHaveLength(1);
+    const output = join(directory, "bucket-export.dxa");
+    await Bun.write(output, (await bucket.open(keys[0]!)).stream());
+    await withPreparedInstallationExport(output, passphrase, async (archive) => {
+      expect(archive.metadata.modelCredentialKey).toBe(secrets.MODEL_CREDENTIAL_KEY);
+    });
+  } finally {
+    await Promise.all(workers.map((worker) => worker.stop()));
+    await close();
+    await stopManagedServices(directory, configuration.managedServices);
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 120_000);
 
 integration("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-move-"));
