@@ -1,5 +1,12 @@
 import type { PostgresMigration } from "./postgresConnection";
 
+export const postgresMachineNameMigration: PostgresMigration = {
+  version: 22,
+  async up(client) {
+    await client.query("ALTER TABLE machines ADD COLUMN operator_name text");
+  },
+};
+
 export const postgresRuntimeMigration: PostgresMigration = {
   version: 9,
   async up(client, access) {

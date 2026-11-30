@@ -4,7 +4,8 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
-import { isMachineAddress } from "./machineAddresses";
+import { detectedMachineAddress, isMachineAddress } from "./machineAddresses";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
 import { parsePostgresUrl } from "./postgresConnection";
@@ -34,6 +35,19 @@ export function readPostgresConfiguration(environment = machineConfigurationEnvi
   if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
 
   return { postgresUrl, authSecret };
+}
+
+export function parseMachineIdentity(value: string) {
+  const uuid = value.toLowerCase();
+
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid)) return { id: uuid };
+
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(value))
+    throw new Error("Machine IDs must be 1 to 253 characters using letters, digits, periods, underscores or hyphens, starting with a letter or digit.");
+  // Coordination and join records use UUIDs. UUID version 8 keeps named IDs distinct from random version 4 IDs.
+  const hash = createHash("sha256").update(`document-extraction:machine:${value}`).digest("hex");
+
+  return { id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`, name: value };
 }
 
 export type ManagedService = "postgres" | "objects";
@@ -163,10 +177,8 @@ export function readLocalConfiguration({
   validateMcpConfiguration(authBaseURL ?? "http://127.0.0.1", mcp);
 
   const port = integer("PORT", 8787, 0, 65535);
-  const host = text("HOST") ?? "127.0.0.1";
-
-  if (!isMachineAddress(host))
-    throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
+  const listenAddress = text("DOCUMENT_EXTRACTION_LISTEN_ADDRESS");
+  const legacyHost = text("HOST");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
 
   const machineAddress = text("DOCUMENT_EXTRACTION_MACHINE_ADDRESS");
@@ -174,10 +186,8 @@ export function readLocalConfiguration({
   if (machineAddress && (!isMachineAddress(machineAddress) || machineAddress === "0.0.0.0" || machineAddress === "::"))
     throw new Error("DOCUMENT_EXTRACTION_MACHINE_ADDRESS must name a specific interface address.");
 
-  const machineId = text("DOCUMENT_EXTRACTION_MACHINE_ID");
-
-  if (machineId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(machineId))
-    throw new Error("DOCUMENT_EXTRACTION_MACHINE_ID must be a UUID.");
+  const configuredMachineId = text("DOCUMENT_EXTRACTION_MACHINE_ID");
+  const machineIdentity = configuredMachineId ? parseMachineIdentity(configuredMachineId) : undefined;
 
   const joinedManagedObjects = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS", false);
   const joinedManagedPostgres = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES", false);
@@ -301,6 +311,18 @@ export function readLocalConfiguration({
 
   const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+  const remoteServices = Boolean(postgresUrl && objectStorage && !managedServices.length && !joinedManagedPostgres && !joinedManagedObjects);
+  const configuredHost = listenAddress ?? legacyHost;
+  const automaticNetwork = !configuredHost && remoteServices && authBaseURL;
+  const interfaceAddress = automaticNetwork || configuredHost === "0.0.0.0" || configuredHost === "::"
+    ? detectedMachineAddress() : undefined;
+  const host = configuredHost ?? (interfaceAddress ? isIP(interfaceAddress) === 6 ? "::" : "0.0.0.0" : "127.0.0.1");
+
+  if (!isMachineAddress(host))
+    throw new Error(`${listenAddress ? "DOCUMENT_EXTRACTION_LISTEN_ADDRESS" : "HOST"} must be an IP address or hostname, without a port or URL scheme.`);
+
+  const advertisedAddress = machineAddress ?? interfaceAddress ?? host;
+  const machineStaleAfterMs = integer("DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS", 600_000, 3_000, 2_147_483_647);
 
   if (managedServices.includes("postgres") && !postgresUrl)
     throw new Error("Managed PostgreSQL requires DOCUMENT_EXTRACTION_POSTGRES_URL.");
@@ -314,7 +336,11 @@ export function readLocalConfiguration({
     host,
     port,
     machineAddress,
-    machineId,
+    machineId: machineIdentity?.id,
+    machineName: machineIdentity?.name,
+    advertisedAddress,
+    remoteServices,
+    machineStaleAfterMs,
     joinPort,
     joinedManagedPostgres,
     joinedManagedObjects,

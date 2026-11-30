@@ -591,6 +591,11 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
     { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
+    {
+      name: "stale-machines",
+      intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
+      run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
+    },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(
         `WITH expired AS (
@@ -708,7 +713,12 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
   };
 });
 
-await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
+await machineRegistry.register({
+  id: machineId,
+  ...(configuration.machineName ? { name: configuration.machineName } : {}),
+  address: localBrowserOrigin(configuration.advertisedAddress, server.port!),
+  release: coordination.release,
+});
 
 const runtimeShutdown = createLocalRuntimeShutdown({
   backgroundWork,
@@ -797,7 +807,7 @@ const machineHeartbeat = setInterval(() => {
     if (registered) await currentMachineState();
     else requestShutdown();
   }).catch((error) => console.warn("Machine heartbeat failed", error));
-}, 15_000);
+}, Math.min(15_000, Math.floor(configuration.machineStaleAfterMs / 3)));
 
 localExtractionRunner.notify();
 

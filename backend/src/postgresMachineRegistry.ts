@@ -2,6 +2,7 @@ import type { PostgresDatabase } from "./postgresConnection";
 
 type Machine = {
   id: string;
+  operator_name: string | null;
   address: string;
   release: string;
   started_at: Date;
@@ -12,7 +13,7 @@ type Machine = {
 
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    async register(machine: { id: string; address: string; release: string }) {
+    async register(machine: { id: string; name?: string; address: string; release: string }) {
       await db.transaction(async (tx) => {
         const join = await tx.get<{ valid: boolean }>(`
           SELECT revoked_at IS NULL AND used_at IS NOT NULL AND
@@ -22,10 +23,11 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
 
         if (join && !join.valid) throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
         await tx.run(`
-          INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)
+          INSERT INTO machines (id, address, release, operator_name) VALUES ($1, $2, $3, $4)
           ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
+            operator_name = EXCLUDED.operator_name,
             started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
-        `, machine.id, machine.address, machine.release);
+        `, machine.id, machine.address, machine.release, machine.name ?? null);
 
         if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
       });
@@ -42,6 +44,9 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
     },
     remove(id: string) {
       return db.run("DELETE FROM machines WHERE id = $1", id);
+    },
+    async removeStale(staleAfterMs: number) {
+      await db.run("DELETE FROM machines WHERE last_seen_at < statement_timestamp() - $1 * interval '1 millisecond'", staleAfterMs);
     },
     list() {
       return db.all<Machine>(

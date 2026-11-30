@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { homedir, tmpdir } from "node:os";
 import { createByteBudget } from "./lib/byteBudget";
 import { publicLocalConfiguration, readLocalConfiguration, readLocalMemoryLimits } from "./localConfiguration";
+import { detectedMachineAddress } from "./machineAddresses";
 
 const read = (environment: Record<string, string | undefined> = {}) =>
   readLocalConfiguration({
@@ -14,6 +15,38 @@ test("the installation owns the model request timeout and validates the operator
   expect(read().modelGatewayRequestTimeoutMs).toBe(300_000);
   expect(read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "120000" }).modelGatewayRequestTimeoutMs).toBe(120_000);
   expect(() => read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "bad" })).toThrow("MODEL_GATEWAY_REQUEST_TIMEOUT_MS");
+});
+
+test("remote machines discover network addresses and accept provisioner IDs", () => {
+  const environment = {
+    BETTER_AUTH_URL: "https://documents.example.test",
+    DOCUMENT_EXTRACTION_POSTGRES_URL: "postgres://owner:example@postgres.example.test/documents",
+    DOCUMENT_EXTRACTION_S3_BUCKET: "documents",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "example",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example",
+    DOCUMENT_EXTRACTION_MACHINE_ID: "documents-75bb685968-fpw5r",
+  };
+  const automatic = read(environment);
+  expect(automatic.remoteServices).toBe(true);
+  expect(["0.0.0.0", "::"]).toContain(automatic.host);
+  expect(automatic.advertisedAddress).toBe(detectedMachineAddress());
+  expect(automatic.machineName).toBe(environment.DOCUMENT_EXTRACTION_MACHINE_ID);
+  expect(automatic.machineId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  expect(automatic.machineStaleAfterMs).toBe(600_000);
+  const explicit = read({
+    ...environment,
+    HOST: "127.0.0.1",
+    DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "::",
+    DOCUMENT_EXTRACTION_MACHINE_ADDRESS: "node.internal",
+    DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "120000",
+  });
+  expect(explicit.host).toBe("::");
+  expect(explicit.advertisedAddress).toBe("node.internal");
+  expect(explicit.machineId).toBe(automatic.machineId);
+  expect(explicit.machineStaleAfterMs).toBe(120_000);
+  expect(() => read({ DOCUMENT_EXTRACTION_MACHINE_ID: "invalid/name" })).toThrow("Machine IDs");
+  expect(() => read({ DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "0.0.0.0:8787" })).toThrow("DOCUMENT_EXTRACTION_LISTEN_ADDRESS");
 });
 
 test("metrics is opt-in and a non-loopback listener requires a bearer token", () => {

@@ -104,7 +104,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
     if (managedServices.length && configuration.machineAddress && address !== configuration.machineAddress)
       throw new Error("Existing machines depend on the managed services address. Keep it or move the data services first.");
     settings.DOCUMENT_EXTRACTION_MACHINE_ADDRESS = address;
-    settings.DOCUMENT_EXTRACTION_MACHINE_ID = machineId ?? crypto.randomUUID();
+    settings.DOCUMENT_EXTRACTION_MACHINE_ID = configuration.machineName ?? machineId ?? crypto.randomUUID();
 
     settings.DOCUMENT_EXTRACTION_METRICS_HOST = bindAddress;
 
