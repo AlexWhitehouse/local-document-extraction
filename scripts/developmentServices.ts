@@ -5,10 +5,8 @@ import { developmentServicePaths } from "./developmentConfiguration";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { withManagementLock, writePrivateFile } from "./manageInstallation";
 import { installManagedBinaries } from "./managedServiceAssets";
-import { managedServiceSettings, startManagedServices } from "./managedServices";
+import { checkServiceConnections, managedServiceSettings, startManagedServices } from "./managedServices";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
-import { checkPostgres } from "../backend/src/postgresConnection";
-import { checkS3Bucket } from "../backend/src/s3Client";
 
 const { repository, state, directory, configFile } = developmentServicePaths();
 
@@ -60,9 +58,7 @@ try {
     const configuration = readLocalConfiguration();
 
     if (command === "doctor") {
-      if (configuration.postgresUrl) await checkPostgres(configuration.postgresUrl);
-
-      if (configuration.objectStorage) await checkS3Bucket(configuration.objectStorage);
+      await checkServiceConnections(configuration);
     } else {
       await installManagedBinaries(configuration.managedServices, binaries, {
         developmentCache: join(repository, ".local/service-downloads"),

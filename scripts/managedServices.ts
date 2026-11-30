@@ -11,7 +11,7 @@ import { managedServicePidFile, readManagedServiceProcess } from "../backend/src
 import { managedServiceProcess, managedServiceStartTime, preparePostgresLocks, stopManagedServices } from "./managedServiceProcesses";
 import { checkPostgres, createPostgresPool } from "../backend/src/postgresConnection";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
-import { checkS3Bucket, ensureS3Bucket } from "../backend/src/s3Client";
+import { checkS3Bucket, checkS3BucketPolicy, ensureS3Bucket } from "../backend/src/s3Client";
 
 function postgresDirectory(state: string) {
   return join(state, "services/postgres");
@@ -380,6 +380,17 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
   }
 }
 
+export async function checkServiceConnections({ managedServices, postgresUrl, objectStorage }: LocalConfiguration) {
+  if (postgresUrl) {
+    await checkPostgres(managedServices.includes("postgres") ? managedPostgresSession(postgresUrl) : postgresUrl);
+  }
+
+  if (objectStorage) {
+    if (managedServices.includes("objects")) await checkS3Bucket(objectStorage);
+    else await checkS3BucketPolicy(objectStorage);
+  }
+}
+
 if (import.meta.main) {
   const [command, binaries, assetsDirectory, releaseUrl] = process.argv.slice(2);
 
@@ -399,9 +410,7 @@ if (import.meta.main) {
         await startManagedServices(configuration, binaries);
         break;
       case "doctor":
-        if (postgresUrl) await checkPostgres(postgresUrl);
-
-        if (objectStorage) await checkS3Bucket(objectStorage);
+        await checkServiceConnections(configuration);
         break;
       case "status":
         for (const service of ["postgres", "objects"] as const) {

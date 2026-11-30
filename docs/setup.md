@@ -103,7 +103,7 @@ The installer prints the full launcher path. At the default location, start the 
 | `start` | Start managed PostgreSQL, then RustFS, then the app. |
 | `stop` | Stop the app, then managed RustFS and PostgreSQL. |
 | `status` | Show the app and both service processes, or indicate which services run elsewhere. |
-| `doctor` | Validate settings, test connections to PostgreSQL and S3, and check the running app. |
+| `doctor` | Validate settings, test PostgreSQL and managed RustFS connections, check versioning and Object Lock on remote S3, and check the running app. |
 | `mail` | Display locally saved verification and password-reset links when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
 | `storage configure` | Select original storage, replace S3 credentials, or disable new retention. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |

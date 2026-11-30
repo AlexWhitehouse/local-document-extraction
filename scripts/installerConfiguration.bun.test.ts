@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readLocalConfiguration } from "../backend/src/localConfiguration";
 import { inTerminal } from "./installerTestSupport";
+import { checkServiceConnections } from "./managedServices";
 import {
   collectDataConfiguration,
   collectInstallerConfiguration,
@@ -34,6 +36,69 @@ function answers(responses: string[]) {
 }
 
 describe("first-install configuration", () => {
+  test("setup and doctor accept remote S3 credentials without bucket listing permission", async () => {
+    const objects = new Map<string, string>();
+    const bucketRequests: string[] = [];
+
+    const endpoint = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const { pathname, searchParams } = new URL(request.url);
+
+        if (pathname === "/fixture-bucket") {
+          bucketRequests.push(request.method);
+
+          if (searchParams.has("versioning")) return new Response("<VersioningConfiguration/>");
+
+          if (searchParams.has("object-lock"))
+            return new Response("<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>", { status: 404 });
+
+          return new Response(null, { status: 403 });
+        }
+
+        if (request.method === "PUT") {
+          objects.set(pathname, await request.text());
+
+          return new Response(null);
+        }
+
+        if (request.method === "DELETE") {
+          objects.delete(pathname);
+
+          return new Response(null, { status: 204 });
+        }
+
+        const body = objects.get(pathname);
+
+        if (!body) return new Response(null, { status: 404 });
+
+        return new Response(request.method === "HEAD" ? null : body, {
+          headers: { "Content-Length": String(Buffer.byteLength(body)), "Content-Type": "text/plain" },
+        });
+      },
+    });
+
+    try {
+      const settings = await collectDataConfiguration({ state: tmpdir(), environment: {
+        DOCUMENT_EXTRACTION_S3_ENDPOINT: endpoint.url.origin,
+        DOCUMENT_EXTRACTION_S3_BUCKET: "fixture-bucket",
+        DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+        DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "fixture-access-id",
+        DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "fixture-access-key",
+      } });
+
+      const configuration = readLocalConfiguration({ environment: {
+        ...settings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_POSTGRES_URL: "",
+      } });
+
+      await checkServiceConnections(configuration);
+      expect(bucketRequests).toEqual(["GET", "GET", "GET", "GET"]);
+      expect(objects.size).toBe(0);
+    } finally {
+      await endpoint.stop(true);
+    }
+  });
+
   test("local defaults ask only three questions and keep email login usable", async () => {
     const fixture = answers(["", "", ""]);
     expect(await collectInstallerConfiguration(fixture.prompt)).toMatchObject({
