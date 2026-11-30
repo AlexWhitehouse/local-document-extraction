@@ -589,6 +589,7 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
             occurredAt,
           }),
         ]);
+
         return;
       case "deletion":
         localExtractionRunner.abort(event);
@@ -601,12 +602,15 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
             workspaceId: event.workspaceId, reason: "workspace_access", occurredAt,
           });
         }
+
         return;
       case "job": {
         localExtractionRunner.notify();
 
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
+
+        if (!lease) return;
 
         try {
           const job = await lease.store.getExtractionJobSummary(event.jobId);
@@ -616,8 +620,10 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
         } finally {
           lease.release();
         }
+
         return;
       }
+
       case "evaluation": {
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const document = await evaluationStoreFor(event.workspaceId).getEvaluationDocument(event.documentId);
@@ -625,8 +631,10 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
         await localLiveUpdateHub.broadcastEvaluationDocument(event.workspaceId, {
           documentId: event.documentId, revision: document?.revision ?? null, deleted: !document, occurredAt,
         });
+
         return;
       }
+
       case "relocation":
         return;
     }

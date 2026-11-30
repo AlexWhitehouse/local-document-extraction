@@ -37,7 +37,9 @@ type StoreEntry = {
 };
 
 /** Tracks in-flight product operations so erasure waits for them. Store handles share the pool. */
-export function createLocalWorkspaceProductStoreRegistry({ postgres }: { postgres: Pool }) {
+export function createLocalWorkspaceProductStoreRegistry({ postgres }: { postgres: Pool }): LocalWorkspaceProductStoreRegistry<ProductStore> & {
+  refresh(workspaceId?: string): Promise<void>;
+} {
   const entries = new Map<string, StoreEntry>();
   const invalidated = new Set<string>();
 

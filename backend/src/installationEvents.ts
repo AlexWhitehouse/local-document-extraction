@@ -95,6 +95,7 @@ export function startInstallationEvents(
 
           if (event) dispatch(() => subscriber.event(event));
         });
+
         if (stop.signal.aborted) break;
 
         dispatch(subscriber.subscribed);
@@ -113,6 +114,7 @@ export function startInstallationEvents(
             stop.signal.removeEventListener("abort", wake);
             resolve();
           };
+
           const timer = setTimeout(wake, 500);
           stop.signal.addEventListener("abort", wake, { once: true });
         });

@@ -147,12 +147,12 @@ export function useWorkspaceLiveUpdates({
     socket.onerror = scheduleReconnect;
     socket.onmessage = (event) => {
       if (!isCurrent()) return;
-      const { jobs, invalidationReasons, evaluationDocuments } = parseWorkspaceLiveUpdateMessage(event?.data);
+      const { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs } = parseWorkspaceLiveUpdateMessage(event?.data);
 
       // Library changes are freshness hints for an open Evaluation and carry no content.
       for (const change of evaluationDocuments) callbacks.current.onEvaluationDocumentChanged?.(change);
 
-      if (invalidationReasons.includes("model_configuration_changed")) {
+      if (revalidateWorkspace || invalidationReasons.includes("model_configuration_changed")) {
         void callbacks.current.onModelConfigurationInvalidation?.();
       }
 
@@ -164,10 +164,11 @@ export function useWorkspaceLiveUpdates({
 
       if (lifetime.accessRevalidationPending) return;
 
-      if (invalidationReasons.some((reason) => reason !== "model_configuration_changed")) {
+      if (revalidateWorkspace || invalidationReasons.some((reason) => reason !== "model_configuration_changed")) {
         scheduleCapacityRefresh();
       }
 
+      if (revalidateWorkspace || revalidateJobs) void documentSubscriber.current?.refresh();
       documentSubscriber.current?.receive(jobs);
     };
 
@@ -206,6 +207,8 @@ function parseWorkspaceLiveUpdateMessage(message) {
   const jobs = [];
   const invalidationReasons = [];
   const evaluationDocuments = [];
+  let revalidateWorkspace = false;
+  let revalidateJobs = false;
   let envelope = null;
 
   try {
@@ -215,7 +218,7 @@ function parseWorkspaceLiveUpdateMessage(message) {
   }
 
   if (Number(envelope?.version) !== 1 || !Array.isArray(envelope.events)) {
-    return { jobs, invalidationReasons, evaluationDocuments };
+    return { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs };
   }
 
   for (const event of envelope.events) {
@@ -229,6 +232,10 @@ function parseWorkspaceLiveUpdateMessage(message) {
       event.occurred_at.trim()
     ) {
       invalidationReasons.push(event.reason.trim());
+    } else if (event?.type === "workspace_live_revalidate") {
+      revalidateWorkspace = true;
+    } else if (event?.type === "extraction_jobs_revalidate") {
+      revalidateJobs = true;
     } else if (event?.type === "evaluation_document_changed" && isString(event.document_id) && event.document_id) {
       evaluationDocuments.push({
         document_id: event.document_id,
@@ -238,5 +245,5 @@ function parseWorkspaceLiveUpdateMessage(message) {
     }
   }
 
-  return { jobs, invalidationReasons, evaluationDocuments };
+  return { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs };
 }

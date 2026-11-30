@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { PostgresDatabase } from "./postgresConnection";
 
 type RateLimitRule = { max: number; window: number };
+
 type Budget = "auth" | "mcp";
 
 export function rateLimitKey(values: readonly string[]) {
@@ -65,6 +66,7 @@ export function createPostgresMcpLimiter(database: PostgresDatabase, timeoutMs: 
 
     const result = await database.transaction(async (tx) => {
       await tx.run("SELECT pg_advisory_xact_lock(hashtextextended('de-mcp-actor:' || $1, 0))", key);
+
       const full = await tx.get(
         "SELECT 1 FROM mcp_request_slots WHERE bucket_key = $1 AND expires_at > clock_timestamp() OFFSET 3 LIMIT 1", key,
       );
