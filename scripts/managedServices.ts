@@ -7,8 +7,8 @@ import { totalmem, userInfo } from "node:os";
 import { join } from "node:path";
 import { readLocalConfiguration, type LocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
 import { assertRegularStateFile, ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
-import { managedServicePidFile } from "../backend/src/localManagedServiceResources";
-import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
+import { managedServicePidFile, readManagedServiceProcess } from "../backend/src/localManagedServiceResources";
+import { managedServiceProcess, managedServiceStartTime, preparePostgresLocks, stopManagedServices } from "./managedServiceProcesses";
 import { checkPostgres, createPostgresPool } from "../backend/src/postgresConnection";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { checkS3Bucket, ensureS3Bucket } from "../backend/src/s3Client";
@@ -297,6 +297,8 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     await initializePostgres(state, binaries);
 
     if (!managedServiceProcess(state, "postgres")) {
+      await preparePostgresLocks(state, join(socketDirectory(state), `.s.PGSQL.${postgresPort}.lock`));
+
       const { child } = await launch(launches, "postgres", join(binaries, "postgres"), [
         "-c", "listen_addresses=", "-k", socketDirectory(state), "-D", join(directory, "data"),
       ], log, { environment: { PATH: process.env.PATH, HOME: process.env.HOME } });
@@ -318,9 +320,11 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     const log = join(directory, "rustfs.log");
     await ensurePrivateStateDirectory(directory);
     await ensurePrivateStateDirectory(data);
-    await assertRegularStateFile(managedServicePidFile(state, "objects"));
+    const pidFile = managedServicePidFile(state, "objects");
+    await assertRegularStateFile(pidFile);
 
     if (!managedServiceProcess(state, "objects")) {
+      if (readManagedServiceProcess(state, "objects")) await rm(pidFile, { force: true });
       const binary = join(binaryDirectory, "objects/rustfs");
 
       // RustFS splits volume expressions on spaces, including within a single argument.
@@ -339,10 +343,10 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
       });
 
       const { child } = started;
+      const startedAt = child.pid ? managedServiceStartTime(child.pid) : undefined;
 
-      if (!child.pid) throw new Error("RustFS did not report a process ID.");
-      const pidFile = managedServicePidFile(state, "objects");
-      await writeFile(pidFile, `${child.pid}\n${binary}\n`, { mode: 0o600 });
+      if (!startedAt) throw new Error("Could not identify the RustFS process.");
+      await writeFile(pidFile, `${child.pid}\n${binary}\n${startedAt}\n`, { mode: 0o600 });
       started.pidFile = pidFile;
       await waitForService(() => ensureS3Bucket(objectStorage), log, () => childRunning(child));
     } else {

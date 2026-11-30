@@ -10,22 +10,39 @@ export function managedServicePidFile(stateDirectory: string, service: ManagedSe
     : join(stateDirectory, "services/objects/rustfs.pid");
 }
 
+export function parseManagedProcessIdentity(line: string) {
+  const match = /^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
+
+  if (!match) return undefined;
+  const startedAt = Date.parse(`${match[1]} UTC`) / 1000;
+
+  if (Number.isFinite(startedAt)) return { startedAt, command: match[2]! };
+}
+
+type ProcessIdentity = NonNullable<ReturnType<typeof parseManagedProcessIdentity>>;
+
 export function readManagedServiceProcess(stateDirectory: string, service: ManagedService) {
   try {
-    const [firstLine, secondLine] = readFileSync(managedServicePidFile(stateDirectory, service), "utf8").split("\n");
+    const [firstLine, secondLine, thirdLine] = readFileSync(managedServicePidFile(stateDirectory, service), "utf8").split("\n");
     const pid = Number(firstLine);
+    const startedAt = Number(thirdLine || 0);
 
-    if (!Number.isSafeInteger(pid) || pid < 2) return undefined;
+    if (!Number.isSafeInteger(pid) || pid < 2 || !Number.isSafeInteger(startedAt) || startedAt < 0) return undefined;
 
     if (service === "postgres") {
       const data = join(stateDirectory, "services/postgres/data");
 
-      return { pid, matches: (command: string) => command.includes("/bin/postgres ") && command.endsWith(`-D ${data}`) };
+      if (!startedAt || secondLine !== data) return undefined;
+
+      // PostgreSQL writes its start time after the operating system has spawned it.
+      return { pid, startedAt, matches: (identity: ProcessIdentity) => identity.startedAt <= startedAt &&
+        identity.command.includes("/bin/postgres ") && identity.command.endsWith(`-D ${data}`) };
     }
 
     if (!secondLine || !isAbsolute(secondLine) || !secondLine.endsWith("/objects/rustfs")) return undefined;
 
-    return { pid, matches: (command: string) => command.startsWith(`${secondLine} server `) && command.endsWith(" ./data") };
+    return { pid, startedAt, matches: (identity: ProcessIdentity) => (!startedAt || identity.startedAt === startedAt) &&
+      identity.command.startsWith(`${secondLine} server `) && identity.command.endsWith(" ./data") };
   } catch {
     return undefined;
   }
@@ -37,7 +54,11 @@ type ServiceReserve = Record<ManagedService, ServiceResources>;
 
 const exec = promisify(execFile);
 
-const processTable = ["-axww", "-o", "pid=,ppid=,rss=,pcpu=,command="];
+const processTable = ["-axww", "-o", "pid=,ppid=,rss=,pcpu=,lstart=,command="];
+
+export function managedProcessEnvironment() {
+  return { ...process.env, LC_ALL: "C", TZ: "UTC" };
+}
 
 export function createManagedServiceResourceSampler(
   stateDirectory: string,
@@ -48,9 +69,11 @@ export function createManagedServiceResourceSampler(
     const processes = output.split("\n").flatMap((line) => {
       const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.+)$/.exec(line);
 
-      return row ? [{
+      const identity = row ? parseManagedProcessIdentity(row[5]!) : undefined;
+
+      return row && identity ? [{
         pid: Number(row[1]), parent: Number(row[2]), memoryBytes: Number(row[3]) * 1024,
-        cpuCores: Number(row[4]) / 100, command: row[5]!,
+        cpuCores: Number(row[4]) / 100, ...identity,
       }] : [];
     });
 
@@ -61,7 +84,7 @@ export function createManagedServiceResourceSampler(
       const serviceProcess = readManagedServiceProcess(stateDirectory, service);
       const root = serviceProcess ? byPid.get(serviceProcess.pid) : undefined;
 
-      if (!root || !serviceProcess?.matches(root.command)) {
+      if (!root || !serviceProcess?.matches(root)) {
         resources.memoryBytes += reserve[service].memoryBytes;
         resources.cpuCores += reserve[service].cpuCores;
         continue;
@@ -80,10 +103,10 @@ export function createManagedServiceResourceSampler(
 
   return {
     initial: () => services.length
-      ? collect(spawnSync("ps", processTable, { encoding: "utf8", timeout: 2_000 }).stdout ?? "")
+      ? collect(spawnSync("ps", processTable, { encoding: "utf8", env: managedProcessEnvironment(), timeout: 2_000 }).stdout ?? "")
       : collect(""),
     sample: async () => services.length
-      ? collect((await exec("ps", processTable, { timeout: 2_000 }).catch(() => null))?.stdout ?? "")
+      ? collect((await exec("ps", processTable, { env: managedProcessEnvironment(), timeout: 2_000 }).catch(() => null))?.stdout ?? "")
       : collect(""),
   };
 }

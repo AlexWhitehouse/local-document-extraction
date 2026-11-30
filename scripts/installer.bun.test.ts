@@ -343,11 +343,37 @@ describe("macOS/Linux release installer", () => {
       expect((await status()).output).toContain("PostgreSQL: running");
       expect((await status()).output).toContain("RustFS: running");
       passed(await command([installedLauncher, "doctor"]));
+      const settings = parseConfigurationValues(await readFile(join(configRoot, "config.env"), "utf8"));
+      const socket = new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL!).searchParams.get("host")!;
+
+      const locks = [
+        join(stateRoot, "services/postgres/data/postmaster.pid"),
+        join(socket, ".s.PGSQL.5432.lock"),
+        join(stateRoot, "services/objects/rustfs.pid"),
+      ];
+
+      const records = await Promise.all(locks.map(async (file) => (await readFile(file, "utf8")).split("\n")));
       passed(await command([installedLauncher, "stop"]));
-      expect(await status()).toMatchObject({ code: 3, output: expect.stringContaining("PostgreSQL: stopped") });
-      expect((await status()).output).toContain("RustFS: stopped");
-      passed(await command([installedLauncher, "start"]));
-      passed(await command([installedLauncher, "doctor"]));
+      const unrelated = Bun.spawn(["/bin/sleep", "180"]);
+
+      try {
+        for (const [index, file] of locks.entries()) {
+          const record = records[index]!;
+          record[0] = String(unrelated.pid);
+          record[2] = String(Math.floor(Date.now() / 1000) - 60);
+          await writeFile(file, record.join("\n"), { mode: 0o600 });
+        }
+
+        const stopped = await status();
+        expect(stopped).toMatchObject({ code: 3, output: expect.stringContaining("PostgreSQL: stopped") });
+        expect(stopped.output).toContain("RustFS: stopped");
+        passed(await command([installedLauncher, "start"]));
+        passed(await command([installedLauncher, "doctor"]));
+        expect(unrelated.exitCode).toBeNull();
+      } finally {
+        unrelated.kill();
+        await unrelated.exited;
+      }
     } finally {
       if (await Bun.file(installedLauncher).exists()) passed(await command([installedLauncher, "stop"]));
     }
