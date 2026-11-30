@@ -24,10 +24,10 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture() {
+async function fixture(maxConnections?: number) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "mcp-auth-test-"));
   await ensureLocalStateDirectories(stateDirectory);
-  const database = await createTestControlDatabase();
+  const database = await createTestControlDatabase({}, maxConnections);
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => fetchApplication(request) });
   const origin = server.url.origin;
@@ -347,8 +347,8 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   expect(audit).not.toContain(token.access_token);
 });
 
-test("Document deletion approval erases the Document and commits the job_id receipt", async () => {
-  const app = await fixture();
+test("Document deletion approval commits the receipt and erases the Document with a one-client pool", async () => {
+  const app = await fixture(1);
   const token = await app.connect("workspace:read documents:delete");
   const jobId = "job_approved_deletion";
   const { workspace: { id: workspaceId } } = app;
@@ -381,7 +381,7 @@ test("Document deletion approval erases the Document and commits the job_id rece
   } finally {
     lease.release();
   }
-});
+}, 10_000);
 
 test("member approval preflight returns control errors and preserves successful approval retries", async () => {
   const app = await fixture();

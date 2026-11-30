@@ -26,7 +26,7 @@ async function testPostgresConfiguration() {
 
 export type TestControlDatabase = Awaited<ReturnType<typeof createTestControlDatabase>>;
 
-export async function createTestControlDatabase(environment: NodeJS.ProcessEnv = {}) {
+export async function createTestControlDatabase(environment: NodeJS.ProcessEnv = {}, maxConnections = 4) {
   const { postgresUrl, secret } = await testPostgresConfiguration();
   const fixture = await createPostgresSchemaFixture(postgresUrl);
 
@@ -37,7 +37,7 @@ export async function createTestControlDatabase(environment: NodeJS.ProcessEnv =
     throw error;
   }
 
-  const pool = createApplicationPostgresPool(fixture.url, secret, 4);
+  const pool = createApplicationPostgresPool(fixture.url, secret, maxConnections);
 
   async function close() {
     try {

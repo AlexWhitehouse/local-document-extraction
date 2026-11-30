@@ -107,20 +107,24 @@ export async function withWorkspaceTransaction<T>(
   return transact(pool, `BEGIN; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, operation);
 }
 
+const workspaceTransaction = new AsyncLocalStorage<{
+  pool: Pool; binding: symbol; workspaceId: string; client: PoolClient; active: boolean;
+}>();
+
 export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
-  const activeTransaction = new AsyncLocalStorage<{ client: PoolClient; active: boolean }>();
+  const binding = Symbol();
 
   return {
     transaction<T>(operation: (client: PoolClient) => Promise<T>, options?: { synchronousCommit?: boolean }) {
-      const current = activeTransaction.getStore();
+      const current = workspaceTransaction.getStore();
 
-      if (current?.active) return operation(current.client);
+      if (current?.active && current.binding === binding) return operation(current.client);
 
       return withWorkspaceTransaction(pool, workspaceId, async (client) => {
-        const scope = { client, active: true };
+        const scope = { pool, binding, workspaceId, client, active: true };
 
         try {
-          return await activeTransaction.run(scope, () => operation(client));
+          return await workspaceTransaction.run(scope, () => operation(client));
         } finally {
           scope.active = false;
         }
@@ -189,6 +193,10 @@ export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabas
   if ("release" in connection) return postgresQueries(() => connection);
 
   function activeClient() {
+    // Commit-time session and authorization checks share the product transaction's client.
+    const workspace = workspaceTransaction.getStore();
+
+    if (workspace?.pool === connection && workspace.active) return workspace.client;
     const scope = controlTransaction.getStore();
 
     return scope?.pool === connection && scope.active ? scope.client : undefined;
