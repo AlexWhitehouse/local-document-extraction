@@ -2,8 +2,9 @@ import { readFile, writeFile, rm } from "node:fs/promises";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
 import { dataConfigurationValues, renderDataConfiguration, writePrivateFile } from "./localConfigurationFile";
-import { machineConfigurationEnvironment } from "./localConfiguration";
-import { createPostgresMaintenanceDatabase, type PostgresDatabase } from "./postgresConnection";
+import { machineConfigurationEnvironment, readLocalConfiguration } from "./localConfiguration";
+import { checkPostgres, createPostgresMaintenanceDatabase, type PostgresDatabase } from "./postgresConnection";
+import { checkS3Bucket } from "./s3Client";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 type Services = Record<string, string>;
@@ -22,10 +23,16 @@ export async function readInstallationMachineId(configFile: string) {
   return id;
 }
 
-export async function installationMachineId(configFile?: string) {
-  const id = crypto.randomUUID();
+export async function installationMachineId(configFile?: string, configuredId?: string) {
+  const id = configuredId ?? crypto.randomUUID();
 
   if (!configFile) return id;
+
+  if (configuredId) {
+    await writePrivateFile(machineIdentity(configFile), configuredId + "\n");
+
+    return configuredId;
+  }
 
   try {
     await writeFile(machineIdentity(configFile), id + "\n", { mode: 0o600, flag: "wx" });
@@ -60,21 +67,39 @@ function parseRelocation(raw: string): Relocation {
   return { id: value.id, oldPostgresUrl: value.oldPostgresUrl, data: dataConfigurationValues(settings) };
 }
 
-export async function publishInstallationRelocation(db: PostgresDatabase, machineId: string, relocation: Relocation, key: Buffer) {
+export async function stageInstallationRelocation(db: PostgresDatabase, machineId: string, relocation: Relocation, key: Buffer) {
   const payload = relocationVault(key).encrypt(machineId, JSON.stringify(relocation));
 
-  await db.run("INSERT INTO installation_relocations (machine_id, payload) VALUES ($1, $2)", machineId, payload);
+  await db.run("INSERT INTO installation_relocations (machine_id, payload, published) VALUES ($1, $2, false)", machineId, payload);
   await postgresEventPublisher(db)({ kind: "relocation", machineId });
 }
 
 export async function prepareMachineRelocation({
   db, machineId, configFile, key,
 }: { db: PostgresDatabase; machineId: string; configFile: string; key: Buffer }) {
-  const row = await db.get<{ payload: string }>("SELECT payload FROM installation_relocations WHERE machine_id = $1", machineId);
+  const row = await db.get<{ payload: string; published: boolean; reachable: boolean | null }>(
+    "SELECT payload, published, reachable FROM installation_relocations WHERE machine_id = $1", machineId,
+  );
 
-  if (!row) return false;
+  if (!row || (!row.published && row.reachable !== null)) return false;
 
   const relocation = parseRelocation(relocationVault(key).decrypt(machineId, row.payload));
+
+  if (!row.published) {
+    const { postgresUrl, objectStorage } = readLocalConfiguration({ environment: relocation.data });
+    let reachable = false;
+
+    if (postgresUrl && objectStorage) {
+      reachable = await Promise.all([checkPostgres(postgresUrl), checkS3Bucket(objectStorage)])
+        .then(() => true, () => false);
+    }
+
+    await db.run("UPDATE installation_relocations SET reachable = $1 WHERE machine_id = $2 AND payload = $3 AND NOT published",
+      reachable, machineId, row.payload);
+
+    return false;
+  }
+
   const contents = await readFile(configFile, "utf8");
 
   // Persist the handoff before changing config. Startup can confirm after an

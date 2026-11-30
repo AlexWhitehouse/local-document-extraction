@@ -91,7 +91,7 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
 };
 
 export const postgresDataOperationsMigration: PostgresMigration = {
-  version: 13,
+  version: 14,
   async up(client) {
     await client.query(`
       ALTER TABLE scheduled_tasks ADD COLUMN export_hold_until timestamptz;
@@ -120,8 +120,18 @@ export const postgresDataOperationsMigration: PostgresMigration = {
 };
 
 export const postgresRetiredInstallationMigration: PostgresMigration = {
-  version: 14,
+  version: 15,
   async up(client) {
     await client.query("ALTER TABLE installation_runtime ADD COLUMN retired_at timestamptz");
+  },
+};
+
+export const postgresRelocationPreflightMigration: PostgresMigration = {
+  version: 16,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE installation_relocations ADD COLUMN published boolean NOT NULL DEFAULT true;
+      ALTER TABLE installation_relocations ADD COLUMN reachable boolean;
+    `);
   },
 };

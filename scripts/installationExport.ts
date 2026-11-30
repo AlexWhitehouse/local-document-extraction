@@ -47,8 +47,16 @@ export async function readArchiveText(content: AsyncIterable<Uint8Array>) {
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts));
 }
 
+export function parseInstallationArchiveJson(raw: string) {
+  try {
+    return parseJson(raw);
+  } catch (error) {
+    throw new Error("The installation archive metadata is invalid.", { cause: error });
+  }
+}
+
 function parseExportMetadata(raw: string): ExportMetadata {
-  const value = parseJson(raw);
+  const value = parseInstallationArchiveJson(raw);
 
   if (
     !isJsonObject(value) || value.version !== 1 || !isString(value.namespace) ||
@@ -177,7 +185,7 @@ export async function withPreparedInstallationExport<T>(
       if (!metadata) throw new Error("This archive is not an installation export.");
 
       if (name === "settings.json") {
-        if (!isJsonObject(parseJson(await readArchiveText(content)))) throw new Error("Invalid archived installation settings.");
+        if (!isJsonObject(parseInstallationArchiveJson(await readArchiveText(content)))) throw new Error("Invalid archived installation settings.");
 
         hasSettings = true;
 

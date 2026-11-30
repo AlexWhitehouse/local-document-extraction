@@ -33,12 +33,28 @@ async function copyObject(
 
     if (metadata.size !== object.size) throw new Error("An object changed size during transfer.");
 
-    await uploadTransferObject(target, newKey, file, metadata, object.mimeType || "application/octet-stream", signal);
+    try {
+      await uploadTransferObject(target, newKey, file, metadata, object.mimeType || "application/octet-stream", signal);
+    } catch (error) {
+      throw new Error("Could not verify the copied installation object.", { cause: error });
+    }
 
     return metadata.size;
   } finally {
     await rm(file, { force: true });
   }
+}
+
+async function verifyDistinctObjectStores(source: InstallationObjectStore, probe: string) {
+  try {
+    await source.open(probe);
+  } catch (error) {
+    if (error instanceof SourceObjectMissingError) return;
+
+    throw error;
+  }
+
+  throw new Error("The destination object bucket resolves to the current bucket.");
 }
 
 export async function measureInstallationObjectCopy(
@@ -54,7 +70,11 @@ export async function measureInstallationObjectCopy(
       try {
         const size = await copyObject(source, target, candidate[0], key, directory, signal);
 
-        return Math.max(1, 1000 * size / Math.max(1, performance.now() - started));
+        const rate = Math.max(1, 1000 * size / Math.max(1, performance.now() - started));
+
+        await verifyDistinctObjectStores(source, key);
+
+        return rate;
       } catch (error) {
         if (!(error instanceof SourceObjectMissingError)) throw error;
       }
@@ -73,7 +93,11 @@ export async function measureInstallationObjectCopy(
       try {
         const verified = await writeTransferObject(copy, object.stream(), signal);
 
-        return Math.max(1, 1000 * verified.size / Math.max(1, performance.now() - started));
+        const rate = Math.max(1, 1000 * verified.size / Math.max(1, performance.now() - started));
+
+        await verifyDistinctObjectStores(source, key);
+
+        return rate;
       } finally {
         await rm(copy, { force: true });
       }

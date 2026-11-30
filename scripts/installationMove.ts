@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { postgresEventPublisher } from "../backend/src/installationEvents";
-import { publishInstallationRelocation, readInstallationMachineId } from "../backend/src/installationRelocation";
+import { stageInstallationRelocation, readInstallationMachineId } from "../backend/src/installationRelocation";
 import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
 import { migratePostgresInstallation } from "../backend/src/localPostgresMigrations";
@@ -37,9 +37,16 @@ async function maintenanceBarrier(db: PostgresDatabase, id: string, issuer: stri
     const started = await tx.run("UPDATE installation_runtime SET maintenance = true, maintenance_id = $1 WHERE singleton AND NOT maintenance", id);
 
     if (!started) throw new Error("The installation is already in maintenance mode.");
-    const machines = await tx.all<{ id: string }>("SELECT id FROM machines ORDER BY id");
+
+    const machines = await tx.all<{ id: string; reachable: boolean | null }>(
+      "SELECT m.id, r.reachable FROM machines m LEFT JOIN installation_relocations r ON r.machine_id = m.id ORDER BY m.id",
+    );
 
     if (!machines.some((machine) => machine.id === issuer)) throw new Error("Start this installation before moving its data.");
+
+    if (machines.some((machine) => !machine.reachable)) throw new Error("The registered machines changed while preparing the move.");
+
+    await tx.run("DELETE FROM installation_relocations WHERE NOT published AND machine_id NOT IN (SELECT id FROM machines)");
 
     for (const machine of machines) await postgresEventPublisher(tx)({ kind: "relocation", machineId: machine.id });
 
@@ -72,6 +79,25 @@ async function awaitMaintenance(
   }
 
   throw new Error("The registered machines did not finish their active work within ten minutes.");
+}
+
+async function verifyDestinationReachability(db: PostgresDatabase, signal: AbortSignal) {
+  const deadline = Date.now() + 45_000;
+
+  while (Date.now() < deadline) {
+    const status = await db.get<{ failures: boolean; pending: boolean }>(
+      `SELECT COALESCE(bool_or(reachable = false), false) AS failures,
+              COALESCE(bool_or(reachable IS NULL), false) AS pending FROM installation_relocations WHERE NOT published`,
+    );
+
+    if (status?.failures) throw new Error("At least one machine cannot reach the destination services.");
+
+    if (status && !status.pending) return;
+
+    await wait(250, undefined, { signal });
+  }
+
+  throw new Error("Not every registered machine checked the destination services.");
 }
 
 export async function moveInstallationData(
@@ -139,6 +165,24 @@ export async function moveInstallationData(
 
         try {
           await migratePostgresInstallation(targetUrl, auth.secret, machineConfigurationEnvironment());
+          await original.transaction(async (tx) => {
+            await tx.run("DELETE FROM installation_relocations WHERE NOT published");
+            const registered = await tx.all<{ id: string }>("SELECT id FROM machines ORDER BY id");
+
+            if (!registered.some((entry) => entry.id === machine)) throw new Error("Start this installation before moving its data.");
+
+            for (const entry of registered) {
+              const ownsServices = entry.id === machine && managedServices.length > 0;
+              const data = { ...settings };
+
+              data.DOCUMENT_EXTRACTION_MANAGED_SERVICES = ownsServices ? managedServices.join(",") : "";
+
+              if (ownsServices) data.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR = serviceState;
+
+              await stageInstallationRelocation(tx, entry.id, { id, oldPostgresUrl: sourceUrl.href, data }, modelCredentialKey);
+            }
+          });
+          await verifyDestinationReachability(original, signal);
           prompt.say("Copying objects while the installation stays online…");
 
           const copied = await copyInstallationObjects(sourceStore, targetStore, inventory, directory, signal);
@@ -157,6 +201,7 @@ export async function moveInstallationData(
           await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);
           await destination.transaction(async (tx) => {
             await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", sourceObjectDestination(targetObjects));
+            await tx.run("DELETE FROM installation_relocations");
             await tx.run("DELETE FROM installation_relocation_receipts");
             await tx.run(`INSERT INTO installation_relocation_receipts (machine_id, relocation_id)
               SELECT id, $1 FROM machines WHERE id = ANY($2::uuid[])`, id, machines.map((entry) => entry.id));
@@ -179,18 +224,9 @@ export async function moveInstallationData(
           try {
             await original.transaction(async (tx) => {
               await tx.run("UPDATE installation_runtime SET retired_at = clock_timestamp() WHERE maintenance_id = $1", id);
+              await tx.run("UPDATE installation_relocations SET published = true WHERE reachable");
 
-              for (const entry of machines) {
-                const ownsServices = entry.id === machine && managedServices.length > 0;
-
-                const data = { ...settings };
-
-                data.DOCUMENT_EXTRACTION_MANAGED_SERVICES = ownsServices ? managedServices.join(",") : "";
-
-                if (ownsServices) data.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR = serviceState;
-
-                await publishInstallationRelocation(tx, entry.id, { id, oldPostgresUrl: sourceUrl.href, data }, modelCredentialKey);
-              }
+              for (const entry of machines) await postgresEventPublisher(tx)({ kind: "relocation", machineId: entry.id });
             });
           } catch (error) {
             switched = Boolean(await original.get("SELECT 1 FROM installation_runtime WHERE maintenance_id = $1 AND retired_at IS NOT NULL", id));
@@ -217,8 +253,13 @@ export async function moveInstallationData(
           });
         } finally {
           if (!switched) {
-            if (maintenance) await original.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1 AND retired_at IS NULL", id);
+            await original.transaction(async (tx) => {
+              await tx.run("DELETE FROM installation_relocations WHERE NOT published");
 
+              if (maintenance) {
+                await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1 AND retired_at IS NULL", id);
+              }
+            });
             await rm(history, { force: true });
           }
         }

@@ -166,6 +166,10 @@ export function readLocalConfiguration({
 
   if (!isIP(host) && !/^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host))
     throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
+  const machineId = text("DOCUMENT_EXTRACTION_MACHINE_ID");
+
+  if (machineId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(machineId))
+    throw new Error("DOCUMENT_EXTRACTION_MACHINE_ID must be a UUID.");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
 
   const metricsPort = text("DOCUMENT_EXTRACTION_METRICS_PORT");
@@ -328,6 +332,7 @@ export function readLocalConfiguration({
     postgresPoolMax: integer("DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX", 40),
     objectStorage,
     modelCredentialKey,
+    machineId,
     installationConfigFile: text("DOCUMENT_EXTRACTION_CONFIG_FILE"),
     serviceStateDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory),
     serviceReserve: {

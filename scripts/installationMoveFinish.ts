@@ -1,9 +1,10 @@
 import { readFile, readdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { isJsonObject, isString, parseJson } from "../shared/json";
+import { isJsonObject, isString } from "../shared/json";
 import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { withPostgresDataOperation, createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
+import { parseInstallationArchiveJson } from "./installationExport";
 import type { SetupPrompt } from "./installerConfiguration";
 import { installationDataBinaries } from "./installationDataBinaries";
 import { installationMoveHistoryVault } from "./installationMove";
@@ -15,7 +16,7 @@ import type { Installation } from "./manageInstallation";
 import { writePrivateFile } from "../backend/src/localConfigurationFile";
 
 function parseRetirement(raw: string) {
-  const value = parseJson(raw);
+  const value = parseInstallationArchiveJson(raw);
 
   if (!isJsonObject(value) || !isString(value.installation) || !/^[a-zA-Z0-9_-]+$/.test(value.installation) ||
       !isString(value.nextPostgresUrl) || !isJsonObject(value.previous)) {

@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
-import { isJsonObject, isString, parseJson } from "../shared/json";
+import { isJsonObject, isString } from "../shared/json";
 import { dataConfigurationValues } from "../backend/src/localConfigurationFile";
 import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
 import { type PostgresDatabase } from "../backend/src/postgresConnection";
 import { readInstallationArchive, writeInstallationArchive } from "./installationArchive";
-import { readArchiveText } from "./installationExport";
+import { parseInstallationArchiveJson, readArchiveText } from "./installationExport";
 import type { SetupPrompt } from "./installerConfiguration";
 
 const entryName = "installation-recovery.json";
@@ -22,7 +22,7 @@ export async function askArchivePassphrase(prompt: SetupPrompt, confirm = false)
 }
 
 function readKitValues(raw: string) {
-  const value = parseJson(raw);
+  const value = parseInstallationArchiveJson(raw);
 
   if (!isJsonObject(value) || value.version !== 1 || !isJsonObject(value.data) ||
       !isString(value.authSecret) || !isString(value.modelCredentialKey)) {

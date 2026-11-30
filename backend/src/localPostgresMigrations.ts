@@ -1,6 +1,6 @@
 import { postgresEventsMigration } from "./postgresEventsMigration";
 import { installationRelease } from "./localConfiguration";
-import { postgresDataOperationsMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemsMigration } from "./postgresRuntimeMigration";
+import { postgresDataOperationsMigration, postgresRelocationPreflightMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemsMigration } from "./postgresRuntimeMigration";
 import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
 import { installationSettingsMigration } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";
@@ -22,5 +22,6 @@ export function migratePostgresInstallation(url: URL, installationSecret: string
     postgresEventsMigration,
     postgresDataOperationsMigration,
     postgresRetiredInstallationMigration,
+    postgresRelocationPreflightMigration,
   ], installationRelease(environment));
 }

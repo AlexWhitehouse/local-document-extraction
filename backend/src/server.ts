@@ -274,7 +274,7 @@ const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 
 const configFile = configuration.installationConfigFile;
 
-const machineId = await installationMachineId(configFile);
+const machineId = await installationMachineId(configFile, configuration.machineId);
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 

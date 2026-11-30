@@ -1,5 +1,5 @@
 import type { ManagedService } from "../backend/src/localConfiguration";
-import { parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
 
 export { writePrivateFile } from "../backend/src/localConfigurationFile";
 
@@ -164,8 +164,15 @@ export async function runningInstallation(root: string): Promise<Running | null>
 }
 
 function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
+  const inherited = { ...process.env };
+
+  for (const key of Object.keys(dataConfigurationValues(inherited))) delete inherited[key];
+
+  delete inherited.BETTER_AUTH_SECRET;
+  delete inherited.MODEL_CREDENTIAL_KEY;
+
   return {
-    ...process.env,
+    ...inherited,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
     DOCUMENT_EXTRACTION_CONFIG_FILE: installation.configFile,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),

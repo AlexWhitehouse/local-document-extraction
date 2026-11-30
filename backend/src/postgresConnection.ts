@@ -607,12 +607,16 @@ export async function recoverAbandonedInstallationMaintenance(db: PostgresDataba
 
     if (!lock?.acquired) return false;
 
-    return await tx.run(
+    const recovered = await tx.run(
       `UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL
        WHERE maintenance_id = $1 AND retired_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE relocation_id = $1)`,
       id,
-    ) === 1;
+    );
+
+    if (recovered) await tx.run("DELETE FROM installation_relocations WHERE NOT published");
+
+    return recovered === 1;
   });
 }
 
