@@ -221,25 +221,34 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
         children.delete(child);
       };
 
-      async function leave() {
+      async function manage(...command: string[]) {
+        await Bun.write(join(state, "config.env"), "");
         await Bun.write(join(state, "installation.json"), JSON.stringify({
           root: state, release: root, bun: process.execPath, configFile: join(state, "config.env"), state,
           repo: "AlexWhitehouse/local-document-extraction", version: "test", sha256: "test",
         }));
         await Bun.write(join(state, "running.json"), JSON.stringify({ origin: url, pid: child.pid, server: entry }));
 
-        const cli = Bun.spawn([process.execPath, "--no-env-file", join(root, "scripts/manageInstallation.ts"), state, "leave"], {
-          cwd: root, stdout: "pipe", stderr: "pipe",
+        const cli = Bun.spawn([process.execPath, "--no-env-file", join(root, "scripts/manageInstallation.ts"), state, ...command], {
+          cwd: root,
+          env: { ...environment, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" },
+          stdout: "pipe", stderr: "pipe",
         });
 
-        const [exit, cliOutput] = await Promise.all([cli.exited, new Response(cli.stderr).text()]);
+        const [exit, stdout, stderr] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
 
-        if (exit !== 0) throw new Error(`leave failed: ${cliOutput}\n${output}`);
+        if (exit !== 0) throw new Error(`${command[0]} failed: ${stderr}\n${output}`);
+
+        return stdout;
+      }
+
+      async function leave() {
+        await manage("leave");
         expect(await child.exited).toBe(0);
         children.delete(child);
       }
 
-      return { url, id, stop, leave };
+      return { url, id, stop, leave, manage };
     }
 
     async function submit(url: string) {
@@ -390,6 +399,13 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     expect(await notReady.json()).toMatchObject({ error: { code: "release_mismatch" } });
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
     expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
+    const status = await b.manage("status");
+    expect(status).toContain(a.id);
+    expect(status).toContain(b.id);
+    expect(status).toContain(mismatch.id);
+    expect(status).toContain("update this machine");
+    await b.manage("remove-machine", a.id);
+    expect((await f.machines.list()).some(({ id }) => id === a.id)).toBe(false);
 
     await f.machines.setMaintenance(true);
     const ready = await fetch(b.url + "/v1/ready");
@@ -398,6 +414,14 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     expect(write.status).toBe(503);
     expect(write.headers.get("retry-after")).toBe("15");
     expect(await write.json()).toMatchObject({ error: { code: "maintenance" } });
+
+    const search = await fetch(b.url + "/v1/jobs/search", {
+      method: "POST",
+      headers: { ...f.api, "content-type": "application/json" },
+      body: JSON.stringify({ filter: {} }),
+    });
+
+    expect(search.status).toBe(200);
     expect(await (await fetch(b.url + "/v1/config")).json()).toMatchObject({ maintenance: true });
     await Bun.sleep(taskIntervalMs * 2);
     const during = await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims");

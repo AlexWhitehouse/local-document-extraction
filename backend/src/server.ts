@@ -137,7 +137,9 @@ const server = Bun.serve<{ workspaceId: string }>({
       );
     }
 
-    if (!read && api && await machineRegistry.maintenance()) {
+    const readOnlyPost = request.method === "POST" && ["/v1/jobs/search", "/v1/jobs/export"].includes(pathname);
+
+    if (!read && !readOnlyPost && api && await machineRegistry.maintenance()) {
       return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
     }
 
