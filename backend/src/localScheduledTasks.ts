@@ -86,6 +86,7 @@ export async function startLocalScheduledTasks({
          SELECT name FROM scheduled_tasks
          WHERE name = ANY($3::text[]) AND next_run_at <= clock_timestamp()
            AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
+           AND (export_hold_until IS NULL OR export_hold_until <= clock_timestamp())
            AND EXISTS (
              SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
              WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance

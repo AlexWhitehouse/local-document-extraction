@@ -89,3 +89,29 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
     `);
   },
 };
+
+export const postgresDataOperationsMigration: PostgresMigration = {
+  version: 13,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE scheduled_tasks ADD COLUMN export_hold_until timestamptz;
+      ALTER TABLE machines ADD COLUMN maintenance_ack uuid;
+      ALTER TABLE installation_runtime ADD COLUMN maintenance_id uuid;
+      CREATE TABLE installation_object_deletions (object_key text PRIMARY KEY);
+      CREATE TABLE installation_security_log (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        action text NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      );
+      CREATE TABLE installation_relocations (
+        machine_id uuid PRIMARY KEY,
+        payload text NOT NULL
+      );
+      CREATE TABLE installation_relocation_receipts (
+        machine_id uuid PRIMARY KEY,
+        relocation_id uuid NOT NULL,
+        confirmed_at timestamptz
+      );
+    `);
+  },
+};

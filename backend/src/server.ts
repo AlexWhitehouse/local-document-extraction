@@ -1,3 +1,4 @@
+import { deleteDeferredInstallationObjects, protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -286,6 +287,7 @@ const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
   namespace: sourceNamespace,
+  protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
 });
 
 const localResourceController = createLocalResourceController({
@@ -551,6 +553,8 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+    { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
+      deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
     { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(

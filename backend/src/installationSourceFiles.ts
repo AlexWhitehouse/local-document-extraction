@@ -19,19 +19,23 @@ export function createInstallationSourceFiles({
   configuration,
   namespace,
   stateDirectory,
+  protectDelete = async (_key, remove) => await remove(),
   cacheBytes = 512 * 1024 * 1024,
 }: {
   configuration: S3SourceStorageConfiguration;
   namespace: string;
   stateDirectory: string;
   cacheBytes?: number;
+  protectDelete?: (key: string, remove: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
+  deleteObjectImmediately: (key: string) => Promise<void>;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
   sweepStaging(runItem?: RunScheduledItem): Promise<void>;
 } {
-  const objects = createS3SourceObjectStore(configuration, { writeOnce: true });
+  const storage = createS3SourceObjectStore(configuration, { writeOnce: true });
+  const objects = { ...storage, delete: (key: string) => protectDelete(key, () => storage.delete(key)) };
   const prefix = `${configuration.prefix}${identifier(namespace)}/`;
   const cache = createSourceScratchCache(stateDirectory, cacheBytes);
   const active = join(stateDirectory, SOURCE_ACTIVE_DIRECTORY);
@@ -162,6 +166,7 @@ export function createInstallationSourceFiles({
 
   return {
     objects,
+    deleteObjectImmediately: storage.delete,
     newJobKey,
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
       const key = newJobKey({ workspaceId, jobId, extension: "retained" });
