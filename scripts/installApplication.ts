@@ -2,10 +2,11 @@ import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
-import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, shouldPromptForConfiguration } from "./installerConfiguration";
+import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
 import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
 import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries } from "./installationDataBinaries";
+import { configureExportSchedule } from "./scheduledExportSetup";
 import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
@@ -382,6 +383,11 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
         const database = createPostgresMaintenanceDatabase(postgresUrl);
 
         try {
+          if (!importData && dataConfiguration.managedServices.length === 2 &&
+              await setupQuestions(kitPrompt).yesNo("Schedule daily exports to a local folder?")) {
+            await configureExportSchedule(dataConfiguration, kitPrompt, `${root}-exports`, () => installationDataBinaries(installation), true);
+          }
+
           await writeInstallationRecoveryKit({
             db: database.db, prompt: kitPrompt, defaultPath: join(configDirectory, "recovery.dxa"),
             environment: { DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: state, ...environment },

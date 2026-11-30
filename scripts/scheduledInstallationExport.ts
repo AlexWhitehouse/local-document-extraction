@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { type LocalConfiguration, type S3SourceStorageConfiguration, parseS3SourceStorageLocation } from "../backend/src/localConfiguration";
-import { exportFolderMarker, installationExportTask } from "../backend/src/localScheduledExport";
+import { exportFolderAvailable, exportFolderMarker, installationExportTask } from "../backend/src/localScheduledExport";
 import { InstallationDataOperationBusy, withPostgresDataOperation, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { uploadS3Archive } from "../backend/src/s3Client";
 import { createS3SourceObjectStore, probeS3SourceStorage, SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
@@ -19,6 +19,8 @@ type Schedule = {
   encrypted_bucket: string | null;
   encrypted_passphrase: string;
   interval_seconds: number;
+  daily_time: string | null;
+  daily_time_zone: string | null;
   retain: number;
   next_run_at: Date;
 };
@@ -98,7 +100,16 @@ const selectSchedule = `
 `;
 
 export async function saveExportSchedule(
-  configuration: LocalConfiguration, target: Target, intervalSeconds: number, firstRun: Date, retain: number, passphrase: string,
+  configuration: LocalConfiguration,
+  { target, intervalSeconds, firstRun, retain, passphrase, dailyTime = null, dailyTimeZone = null }: {
+    target: Target;
+    intervalSeconds: number;
+    firstRun: Date;
+    retain: number;
+    passphrase: string;
+    dailyTime?: string | null;
+    dailyTimeZone?: string | null;
+  },
 ) {
   const { postgresUrl, modelCredentialKey, objectStorage } = configuration;
 
@@ -138,15 +149,17 @@ export async function saveExportSchedule(
       `, installationExportTask, firstRun);
       await tx.run(`
         INSERT INTO installation_export_schedule
-          (task_name, destination_id, local_folder, encrypted_bucket, encrypted_passphrase, interval_seconds, retain)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+          (task_name, destination_id, local_folder, encrypted_bucket, encrypted_passphrase, interval_seconds, retain, daily_time, daily_time_zone)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         ON CONFLICT (task_name) DO UPDATE SET
           destination_id = EXCLUDED.destination_id, local_folder = EXCLUDED.local_folder,
           encrypted_bucket = EXCLUDED.encrypted_bucket, encrypted_passphrase = EXCLUDED.encrypted_passphrase,
-          interval_seconds = EXCLUDED.interval_seconds, retain = EXCLUDED.retain, configured_at = clock_timestamp(),
+          interval_seconds = EXCLUDED.interval_seconds, retain = EXCLUDED.retain,
+          daily_time = EXCLUDED.daily_time, daily_time_zone = EXCLUDED.daily_time_zone, configured_at = clock_timestamp(),
           last_success_at = CASE WHEN installation_export_schedule.destination_id = EXCLUDED.destination_id
             THEN installation_export_schedule.last_success_at END, last_run_failed = false
-      `, installationExportTask, id, "folder" in target ? target.folder : null, bucket, passphraseCiphertext, intervalSeconds, retain);
+      `, installationExportTask, id, "folder" in target ? target.folder : null, bucket, passphraseCiphertext,
+      intervalSeconds, retain, dailyTime, dailyTimeZone);
       await tx.run("DELETE FROM scheduled_task_items WHERE task_name = $1", installationExportTask);
     });
   });
@@ -165,14 +178,14 @@ export async function reportExportSchedule(db: PostgresDatabase) {
     return;
   }
 
-  console.log(`Scheduled exports: last successful export ${health.last_success_at?.toISOString() ?? "has not run yet"}`);
+  console.log(`Scheduled exports: ${health.last_success_at ? "last successful export " + health.last_success_at.toISOString() : "no successful export yet"}`);
 
   if (health.overdue) console.warn("Warning: the scheduled export is overdue (more than twice the configured interval).");
 
   if (health.last_run_failed) console.warn("Warning: the last scheduled export run failed. See the application log on the machine that ran it.");
 }
 
-async function finishRun(db: PostgresDatabase, claim: ScheduledItemClaim, intervalSeconds: number, saved: boolean, failed: boolean) {
+async function finishRun(db: PostgresDatabase, claim: ScheduledItemClaim, schedule: Schedule, saved: boolean, failed: boolean) {
   await db.transaction(async (tx) => {
     if (!await lockScheduledItem(tx, "archive", claim)) return;
 
@@ -182,12 +195,20 @@ async function finishRun(db: PostgresDatabase, claim: ScheduledItemClaim, interv
       WHERE task_name = $1
     `, claim.taskName, saved, failed);
     await tx.run(`
-      UPDATE scheduled_tasks SET
-        next_run_at = next_run_at + $2::double precision * interval '1 second' *
-          GREATEST(1, 1 + floor(extract(epoch FROM clock_timestamp() - next_run_at) / $2::double precision)),
+      WITH daily AS (
+        SELECT GREATEST((next_run_at AT TIME ZONE $6)::date + 1, (statement_timestamp() AT TIME ZONE $6)::date)
+          + $5::time AS candidate
+        FROM scheduled_tasks WHERE name = $1
+      )
+      UPDATE scheduled_tasks SET next_run_at = COALESCE(
+        (candidate + CASE WHEN candidate AT TIME ZONE $6 <= statement_timestamp() THEN interval '1 day' ELSE interval '0' END) AT TIME ZONE $6,
+        next_run_at + $2::double precision * interval '1 second' *
+          GREATEST(1, 1 + floor(extract(epoch FROM statement_timestamp() - next_run_at) / $2::double precision))
+      ),
         last_finished_at = CASE WHEN $3 THEN clock_timestamp() ELSE last_finished_at END
+      FROM daily
       WHERE name = $1 AND claim_token = $4
-    `, claim.taskName, intervalSeconds, saved, claim.token);
+    `, claim.taskName, schedule.interval_seconds, saved, claim.token, schedule.daily_time, schedule.daily_time_zone);
   });
 }
 
@@ -238,10 +259,12 @@ async function pruneArchives(
 
   names.sort().reverse();
 
-  for (const name of names.slice(retain)) {
+  const older = names.filter((name) => name !== current);
+
+  for (const name of older.slice(retain - 1)) {
     signal.throwIfAborted();
 
-    if (name !== current) await archives.remove(name);
+    await archives.remove(name);
   }
 }
 
@@ -254,7 +277,7 @@ export async function runScheduledExport(
 
   if (!schedule) return;
 
-  const { destination_id: id, interval_seconds: intervalSeconds } = schedule;
+  const { destination_id: id } = schedule;
   const { signal } = claim;
   let temporary: string | undefined;
   let saved = false;
@@ -275,11 +298,9 @@ export async function runScheduledExport(
     await exportInstallationData(configuration, binaries, output, passphrase, signal, async (write, lockedDb) => {
       if (!await lockedDb.transaction((tx) => lockScheduledItem(tx, "archive", claim))) return;
 
-      try {
-        if (folder && await readFile(exportFolderMarker(folder, id), "utf8") !== id) {
-          throw new Error("The configured export folder is unavailable.");
-        }
+      if (folder && !await exportFolderAvailable(folder, id)) return;
 
+      try {
         const archives = bucket ? bucketArchives(bucket) : folderArchives(folder ?? "");
 
         if (!await archives.exists(name)) {
@@ -296,13 +317,13 @@ export async function runScheduledExport(
         console.warn(saved ? "Scheduled export retention failed." : "Scheduled installation export failed.", error);
       }
 
-      await finishRun(lockedDb, claim, intervalSeconds, saved, failed);
+      await finishRun(lockedDb, claim, schedule, saved, failed);
     });
   } catch (error) {
     if (error instanceof InstallationDataOperationBusy || signal.aborted) return;
 
     console.warn("Scheduled installation export failed.", error);
-    await finishRun(db, claim, intervalSeconds, saved, true);
+    await finishRun(db, claim, schedule, saved, true);
   } finally {
     if (temporary) await rm(temporary, { recursive: true, force: true });
   }

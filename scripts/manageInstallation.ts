@@ -182,6 +182,7 @@ export function applicationEnvironment(installation: Installation): NodeJS.Proce
   return {
     ...inherited,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
+    DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR: join(installation.root, "service-binaries"),
     DOCUMENT_EXTRACTION_CONFIG_FILE: installation.configFile,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
@@ -556,6 +557,7 @@ async function manage() {
       case "doctor": {
         checkInstallationPrerequisites(installation);
         runServiceCommand(installation, "doctor");
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["export-health"]);
         const running = await runningInstallation(root);
 
         if (running) await assertReady(running.origin);
@@ -580,7 +582,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish]");
     }
   });
 }

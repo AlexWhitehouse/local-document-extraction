@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { access, constants, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PostgresDatabase } from "./postgresConnection";
 import type { RunScheduledItem } from "./scheduledTaskItem";
@@ -6,6 +6,16 @@ import type { RunScheduledItem } from "./scheduledTaskItem";
 export const installationExportTask = "installation-export";
 
 export const exportFolderMarker = (folder: string, id: string) => join(folder, `.document-extraction-${id}`);
+
+export async function exportFolderAvailable(folder: string, id: string) {
+  try {
+    await access(folder, constants.W_OK | constants.X_OK);
+
+    return await readFile(exportFolderMarker(folder, id), "utf8") === id;
+  } catch {
+    return false;
+  }
+}
 
 export function scheduledInstallationExport(db: PostgresDatabase, binaries: string) {
   return {
@@ -19,13 +29,15 @@ export function scheduledInstallationExport(db: PostgresDatabase, binaries: stri
           AND (t.claim_expires_at IS NULL OR t.claim_expires_at <= clock_timestamp())
       `);
 
-      if (!target || !await Bun.file(join(binaries, "postgres/bin/pg_dump")).exists()) return false;
+      if (!target) return false;
 
-      if (!target.local_folder) return true;
+      try {
+        await access(join(binaries, "postgres/bin/pg_dump"), constants.X_OK);
+      } catch {
+        return false;
+      }
 
-      const marker = await readFile(exportFolderMarker(target.local_folder, target.destination_id), "utf8").catch(() => "");
-
-      return marker === target.destination_id;
+      return !target.local_folder || await exportFolderAvailable(target.local_folder, target.destination_id);
     },
     async run(runItem: RunScheduledItem) {
       await runItem("archive", async (claim) => {
