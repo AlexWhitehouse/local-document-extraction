@@ -124,6 +124,31 @@ The app reads `config.env` at startup. Restart after edits. Give each app proces
 
 Configure load balancers to use `GET /v1/ready`. It returns 503 while the installation is in maintenance mode, while the machine is draining, or when the machine's release differs from the schema release. `GET /v1/health` serves runtime diagnostics.
 
+## Adding a machine
+
+Run `document-extraction add-machine` on a running machine. Select the address the load balancer uses to reach the app and the address the machines use to reach each other. The two can be on different networks, such as a LAN and Tailscale. The command lists available addresses and accepts a local hostname such as a MagicDNS name. When prompted for the public URL, enter the HTTPS origin of the load balancer.
+
+If the issuing machine runs PostgreSQL or RustFS, the command restarts those services with TLS using a private installation CA. The existing app may be briefly unavailable. Keep the services host running. On-machine services make it a single point of failure. Use `move-data` to transfer the data to services that can survive the loss of that machine.
+
+Paste the printed installer command on the new machine within 30 minutes. It installs the same release, verifies the join listener certificate, and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
+
+Allow the following connections in your firewall or overlay ACLs.
+
+| Destination | Allow traffic from |
+| --- | --- |
+| App, TCP 8787 by default | The load balancer |
+| Join listener, TCP 8788 by default | The machine joining the installation |
+| Managed PostgreSQL, TCP 5432 | Joined machines on the machine-to-machine network |
+| Managed RustFS S3 API, the port shown in `DOCUMENT_EXTRACTION_S3_ENDPOINT` | Joined machines on the machine-to-machine network |
+
+PostgreSQL allows one source IP per joined machine. Make sure the joining machine reaches the issuer and PostgreSQL using the same machine-to-machine source IP. For external services, open the ports required by your providers. Run `document-extraction doctor` on the new machine if PostgreSQL's round trip is above 10 ms or an overlay address is missing.
+
+## Removing a machine
+
+Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work, finishes or releases in-progress claims, and removes its PostgreSQL access. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.
+
+Move the data services before removing a services host that other machines still use. To remove the last machine, confirm that you have a current recovery kit with `document-extraction leave --confirm-recovery-kit`.
+
 ## Automated provisioning
 
 Autoscaling requires shared remote PostgreSQL and S3. Supply the same installation connection details and secrets to every machine, with a separate scratch directory on each. [Installation data and secrets](configuration.md#installation-data-and-secrets)
@@ -354,6 +379,17 @@ Settings and data folders remain available for reinstallation. Deleting them per
 Before deleting a source checkout, move `.local/` and `.env` to a safe location.
 
 ## Troubleshooting
+
+### Joining when the listener is unreachable
+
+Use a passphrase-encrypted file when firewall rules prevent the new machine from reaching the join listener. The new machine still needs access to PostgreSQL and S3.
+
+1. On a running machine, run `document-extraction add-machine --file join.bundle`. For managed PostgreSQL, enter the new machine's source IP as seen by PostgreSQL. Keep the printed passphrase separately from the file.
+2. Transfer the file and run `bash install.sh --version <printed-release> --join-file join.bundle` on the new machine.
+3. Enter the passphrase and the new machine's load balancer address when prompted. A file is valid once and expires after 24 hours.
+
+If a join was used or the file expired, create a fresh join. If PostgreSQL is unreachable with managed services, verify the source IP and make sure the app on the services host is running so it can reload the PostgreSQL access rules.
+
 
 | Problem | Action |
 | --- | --- |

@@ -15,7 +15,7 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
 }
 
 // Sign requests that need headers beyond those exposed by Bun's S3 client.
-function signedRequests(configuration: S3SourceStorageConfiguration) {
+function signedRequests(configuration: S3SourceStorageConfiguration, ca?: string) {
   const endpoint = new URL(configuration.endpoint ?? `https://s3.${configuration.region}.amazonaws.com`);
 
   if (configuration.forcePathStyle) endpoint.pathname = `/${configuration.bucket}`;
@@ -29,7 +29,11 @@ function signedRequests(configuration: S3SourceStorageConfiguration) {
 
     if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
-    return await client.fetch(url, { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" });
+    const requestOptions: RequestInit = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
+
+    if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca } });
+
+    return await client.fetch(url, requestOptions);
   };
 }
 
@@ -72,9 +76,9 @@ export async function ensureS3Bucket(configuration: S3SourceStorageConfiguration
   if (!created.ok) throw new Error("Could not create the managed storage bucket.");
 }
 
-export async function checkS3BucketPolicy(configuration: S3SourceStorageConfiguration) {
+export async function checkS3BucketPolicy(configuration: S3SourceStorageConfiguration, ca?: string) {
   try {
-    const request = signedRequests(configuration);
+    const request = signedRequests(configuration, ca);
     const versioning = await request("GET", { query: "versioning" });
     const versioningXml = await versioning.text();
 

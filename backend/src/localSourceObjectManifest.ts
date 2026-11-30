@@ -86,12 +86,26 @@ export async function prepareSourceObject(
      VALUES ($1, $2, current_setting('app.workspace_id'), $3, $4, 'preparing', $5, $5, 0, NULL, $6)`, objectKey, destinationId, ownerKind, ownerId, at, byteSize ?? null);
 }
 
+const recordedDestination = async (database: PostgresDatabase) =>
+  (await database.get<{ destination: string | null }>("SELECT destination FROM source_storage_installation WHERE singleton = 1"))?.destination ?? null;
+
+/** The managed bucket keeps its objects and namespace when its listener changes. */
+export async function rebindManagedSourceEndpoint(database: PostgresDatabase, previous: string, next: string) {
+  if (previous === next) return;
+  await database.transaction(async (tx) => {
+    await tx.get("SELECT pg_advisory_xact_lock(115758413, 1)");
+    const current = await recordedDestination(tx);
+
+    if (!current || current === next) return;
+
+    if (current !== previous) throw new Error("The configured RustFS bucket does not match the installed source destination.");
+    await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", next);
+  });
+}
+
 export function createLocalSourceObjectManifest(database: PostgresDatabase): LocalSourceObjectManifest {
   const pendingInstallationEntries = async (database: PostgresDatabase) =>
     (await database.get<{ count: number }>("SELECT count FROM count_source_objects_by_destination() WHERE destination_id = $1", INSTALLATION_DESTINATION_ID))?.count ?? 0;
-
-  const recordedDestination = async (database: PostgresDatabase) =>
-    (await database.get<{ destination: string | null }>("SELECT destination FROM source_storage_installation WHERE singleton = 1"))?.destination ?? null;
 
   async function forObject(objectKey: string, workspaceId?: string) {
     if (workspaceId !== undefined) return database.forWorkspace(workspaceId);

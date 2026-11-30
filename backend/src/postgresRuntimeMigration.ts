@@ -91,7 +91,7 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
 };
 
 export const postgresScheduledItemFenceMigration: PostgresMigration = {
-  version: 12,
+  version: 17,
   async up(_client, { exposeWorkspaceOperation }) {
     await exposeWorkspaceOperation("lock_scheduled_item(text, text, uuid)", "boolean", `
       WITH task_owner AS MATERIALIZED (

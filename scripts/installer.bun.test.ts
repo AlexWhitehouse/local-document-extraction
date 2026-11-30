@@ -1,8 +1,15 @@
 import { isJsonObject, parseJson } from "../shared/json";
-import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "../backend/src/postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseConfigurationValues } from "./sourceStorageSetup";
+import { X509Certificate } from "node:crypto";
 import { inTerminal } from "./installerTestSupport";
+import { detectedMachineAddress, addressWithPort, waitForMachineAddresses } from "../backend/src/machineAddresses";
+import { serviceCertificateFiles, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
+import { issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
+import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
+import { readJoinFile } from "./machineJoinBundle";
+
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { managedServiceSettings } from "./managedServices";
@@ -989,4 +996,323 @@ esac
       passed(await command([launcher, "stop"]));
     }
   }, 180_000);
+});
+
+
+test("installed machines join with managed TLS on a separate interface, admit only joined peers, and revoke on removal", async () => {
+  const peer = detectedMachineAddress();
+
+  if (peer === "127.0.0.1") throw new Error("This test requires a non-loopback interface.");
+
+  const fixture = join(temporary, "managed-machine-join");
+  const first = joinPaths(fixture, "first");
+  const second = joinPaths(fixture, "second");
+  const third = joinPaths(fixture, "third");
+  const fileJoin = joinPaths(fixture, "file");
+  const bundlePath = join(fixture, "join.bundle");
+  const publicAddress = "https://documents.example.test";
+
+  try {
+    passed(await command(joinInstallArgs(first, ["--non-interactive"])));
+
+    const issued = await joinTerminal([first.launcher, "add-machine"], [
+      ["Public URL of your load balancer: ", publicAddress + "\n"],
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    if (issued.code !== 0) {
+      for (const [directory, file] of [["postgres", "postgres.log"], ["objects", "rustfs.log"]]) {
+        const log = await readFile(join(first.state, "services", directory!, file!), "utf8").catch(() => "");
+        issued.output += log.split("\n").slice(-12).join("\n");
+      }
+    }
+
+    passed(issued);
+    const code = printedJoinCode(issued.output);
+    const details = parseJson(Buffer.from(code, "base64url").toString("utf8"));
+
+    if (!isJsonObject(details)) throw new Error("Expected a join code object.");
+    expect(Object.keys(details).sort()).toEqual(["address", "fingerprint", "id", "port", "secret"]);
+    const firstSettings = parseConfigurationValues(await readFile(join(first.config, "config.env"), "utf8"));
+    const pg = new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!);
+    pg.host = addressWithPort(peer, 5432);
+    pg.searchParams.delete("host");
+    pg.searchParams.delete("port");
+    pg.searchParams.set("sslmode", "verify-full");
+    pg.searchParams.set("sslrootcert", join(first.state, "tls/services-ca.pem"));
+    await expect(checkPostgres(pg)).rejects.toThrow("Could not connect to PostgreSQL");
+    const mismatch = Buffer.from(JSON.stringify({ ...details, fingerprint: "0".repeat(64) })).toString("base64url");
+    await expect(fetchJoinBundle(mismatch)).rejects.toThrow("fingerprint");
+
+    const installed = await joinTerminal(joinInstallArgs(second, ["--join", code]), [
+      ["Load balancer address [", "127.0.0.1\n"],
+    ]);
+
+    passed(installed);
+    expect(installed.answered).toBe(1);
+    expect(installed.output).toMatch(/Add 127\.0\.0\.1:[1-9]\d* to your load balancer/);
+    await expect(checkPostgres(pg)).resolves.toBeUndefined();
+    await verifyCertificateRenewal(first, peer, pg);
+    await expect(fetchJoinBundle(code)).rejects.toThrow();
+    expect(await Bun.file(join(second.state, "tls/services-ca.key")).exists()).toBe(false);
+    expect((await command([first.launcher, "leave", "--confirm-recovery-kit"])).output).toContain("Run move-data");
+
+    const forwarded = await joinTerminal([second.launcher, "add-machine"], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    passed(forwarded);
+    passed(await command(joinInstallArgs(third, ["--non-interactive", "--join", printedJoinCode(forwarded.output)])));
+    const thirdSettings = parseConfigurationValues(await readFile(join(third.config, "config.env"), "utf8"));
+    const status = await command([second.launcher, "status"]);
+    passed(status);
+    expect(status.output).toContain(thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID);
+    passed(await command([second.launcher, "remove-machine", thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID!]));
+    await expect(checkPostgres(pg)).resolves.toBeUndefined();
+    passed(await command([second.launcher, "leave"]));
+    await expect(checkPostgres(pg)).rejects.toThrow("Could not connect to PostgreSQL");
+
+    const offline = await joinTerminal([first.launcher, "add-machine", "--file", bundlePath], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+      ["New machine's PostgreSQL source IP address: ", peer + "\n"],
+    ]);
+
+    passed(offline);
+    const passphrase = /Passphrase: ([A-Za-z0-9_-]+)/.exec(offline.output)?.[1];
+
+    if (!passphrase) throw new Error("Expected an offline join passphrase.");
+    await expect(readJoinFile(bundlePath, "wrong passphrase")).rejects.toThrow();
+    const opened = await readJoinFile(bundlePath, passphrase);
+    expect(opened.bundle.serviceCa).toContain("BEGIN CERTIFICATE");
+    expect(opened.bundle.serviceCa).not.toContain("PRIVATE KEY");
+
+    passed(await joinTerminal(joinInstallArgs(fileJoin, ["--non-interactive", "--join-file", bundlePath]), [
+      ["Join bundle passphrase: ", passphrase + "\n"],
+    ]));
+    const database = createPostgresMaintenanceDatabase(new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!));
+
+    try {
+      expect(await useMachineJoin(database.db, {
+        id: opened.bundle.id, kind: "file", peer: null, secret: opened.secret, now: new Date(),
+      })).toBe(false);
+      await verifyExpiredJoins(database.db, opened.bundle, first.state);
+    } finally {
+      await database.close();
+    }
+
+    passed(await command([fileJoin.launcher, "leave"]));
+    expect((await command([first.launcher, "leave"])).output).toContain("current recovery kit");
+    passed(await command([first.launcher, "leave", "--confirm-recovery-kit"]));
+  } finally {
+    for (const machine of [fileJoin, third, second, first]) {
+      if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
+    }
+  }
+}, 180_000);
+
+async function verifyCertificateRenewal(first: ReturnType<typeof joinPaths>, peer: string, pg: URL) {
+  const config = join(first.config, "config.env");
+  const old = await readFile(config, "utf8");
+  await appendFile(config, "\nDOCUMENT_EXTRACTION_MACHINE_ADDRESS=192.0.2.123\n");
+
+  try {
+    const doctor = await command([first.launcher, "doctor"]);
+    expect(doctor.output).toContain("Configured local address is missing: 192.0.2.123");
+  } finally {
+    await writeFile(config, old);
+  }
+
+  const testCa = join(first.state, "tls/services-ca.pem");
+  const testKey = join(first.state, "tls/services-ca.key");
+  const database = createPostgresMaintenanceDatabase(pg);
+  const services = ["postgres", "objects"] as const;
+  const certificates = services.map((service) => serviceCertificateFiles(first.state, service));
+
+  async function shortenCertificates() {
+    for (const certificate of certificates) {
+      const request = join(certificate.directory, "short.csr");
+      const extension = join(certificate.directory, "short.conf");
+      const replacement = join(certificate.directory, "short.pem");
+      await writeFile(extension, `subjectAltName=IP:127.0.0.1,IP:${peer}\nextendedKeyUsage=serverAuth\n`);
+      passed(await command(["openssl", "req", "-new", "-key", certificate.key,
+        "-subj", "/CN=Certificate renewal fixture", "-out", request]));
+      passed(await command(["openssl", "x509", "-req", "-in", request, "-CA", testCa, "-CAkey", testKey,
+        "-set_serial", `0x${crypto.randomUUID().replaceAll("-", "")}`, "-days", "5", "-sha256",
+        "-extfile", extension, "-out", replacement]));
+      await rename(replacement, certificate.certificate);
+    }
+  }
+
+  async function currentCertificateLifetimes() {
+    return Promise.all(certificates.map(async ({ certificate }) =>
+      (Date.parse(new X509Certificate(await readFile(certificate)).validTo) - Date.now()) / (24 * 60 * 60_000),
+    ));
+  }
+
+  try {
+    await database.db.run(`
+      UPDATE scheduled_tasks SET next_run_at = clock_timestamp() + interval '1 day'
+      WHERE name = 'managed-service-certificates'`);
+    await shortenCertificates();
+    expect((await command([first.launcher, "status"])).output).toContain("TLS certificate expires");
+    expect((await command([first.launcher, "doctor"])).output).toContain("TLS certificate expires");
+    passed(await command([first.launcher, "start"]));
+    expect((await currentCertificateLifetimes()).every((days) => days > 350)).toBe(true);
+    await expect(checkPostgres(pg)).resolves.toBeUndefined();
+
+    await shortenCertificates();
+    await database.db.run(`
+      UPDATE scheduled_tasks SET next_run_at = clock_timestamp()
+      WHERE name = 'managed-service-certificates'`);
+
+    for (let attempt = 0; attempt < 60; attempt++) {
+      if ((await currentCertificateLifetimes()).every((days) => days > 350)) break;
+      await Bun.sleep(200);
+    }
+
+    expect((await currentCertificateLifetimes()).every((days) => days > 350)).toBe(true);
+    await expect(checkPostgres(pg)).resolves.toBeUndefined();
+    passed(await command([first.launcher, "doctor"]));
+  } finally {
+    await database.close();
+  }
+}
+
+function joinPaths(fixture: string, name: string) {
+  const base = join(fixture, name);
+  const root = join(base, "app");
+
+  return { root, config: join(base, "config"), state: join(base, "state"), launcher: join(root, "document-extraction") };
+}
+
+function joinInstallArgs(machine: ReturnType<typeof joinPaths>, extra: string[]) {
+  return [
+    "bash", installerScript, "--archive", archive, "--sha256", checksum, "--install-dir", machine.root,
+    "--config-dir", machine.config, "--state-dir", machine.state, ...extra,
+  ];
+}
+
+function joinTerminal(args: string[], steps: [string, string][], extra = {}) {
+  return inTerminal(args, steps, {
+    cwd: repository,
+    env: { HOME: process.env.HOME!, PATH: path, TMPDIR: tmpdir(), PORT: "0", TERM: "xterm", ...extra },
+    timeout: 100_000,
+  });
+}
+
+async function testJoinPort() {
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+  const port = listener.port;
+  await listener.stop(true);
+
+  return { DOCUMENT_EXTRACTION_JOIN_PORT: String(port) };
+}
+
+function printedJoinCode(output: string) {
+  const code = /--join ([A-Za-z0-9_-]+)/.exec(output)?.[1];
+
+  if (!code) throw new Error("Expected an online join code.");
+
+  return code;
+}
+
+async function verifyExpiredJoins(
+  db: import("../backend/src/postgresConnection").PostgresDatabase,
+  original: import("./machineJoinBundle").JoinBundle,
+  state: string,
+) {
+  const now = new Date();
+  const id = crypto.randomUUID();
+  const issuer = crypto.randomUUID();
+  const secret = crypto.randomUUID();
+
+  await issueMachineJoin(db, { id, issuer, kind: "file", secret, peer: null, now });
+  expect(await useMachineJoin(db, {
+    id, kind: "file", secret, peer: null, now: new Date(now.getTime() + 24 * 60 * 60_000),
+  })).toBe(false);
+  await revokeMachineJoin(db, id);
+  const directory = await mkdtemp(join(state, "expiry-"));
+
+  try {
+    let clock = now;
+    const tls = await writeJoinCertificate(directory, "127.0.0.1");
+
+    const onlineId = crypto.randomUUID();
+
+    const listener = await openJoinListener({
+      db, bundle: { ...original, id: onlineId }, issuer, address: "127.0.0.1", port: 0, ...tls, now: () => clock,
+    });
+
+    try {
+      clock = new Date(now.getTime() + 30 * 60_000);
+      await expect(fetchJoinBundle(listener.code)).rejects.toThrow("expired");
+      await Bun.sleep(100);
+      await expect(fetchJoinBundle(listener.code)).rejects.toThrow("Could not reach");
+    } finally {
+      listener.stop();
+      await revokeMachineJoin(db, onlineId);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+test("with external services, a loopback join can issue a join after its issuer leaves", async () => {
+  const fixture = join(temporary, "external-machine-join");
+  const provider = joinPaths(fixture, "providers");
+  const first = joinPaths(fixture, "first");
+  const second = joinPaths(fixture, "second");
+  const third = joinPaths(fixture, "third");
+
+  try {
+    passed(await command(joinInstallArgs(provider, ["--non-interactive"])));
+    const providerConfig = parseConfigurationValues(await readFile(join(provider.config, "config.env"), "utf8"));
+
+    const external = Object.fromEntries(Object.entries(providerConfig).filter(([key]) =>
+      key.startsWith("DOCUMENT_EXTRACTION_S3_") ||
+      ["DOCUMENT_EXTRACTION_POSTGRES_URL", "BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"].includes(key),
+    ));
+
+    passed(await command(joinInstallArgs(first, ["--non-interactive"]), external));
+    passed(await command([first.launcher, "remove-machine", providerConfig.DOCUMENT_EXTRACTION_MACHINE_ID!]));
+    const loopback = ["Machine-to-machine address [", "127.0.0.1\n"] satisfies [string, string];
+    const loadBalancer = ["Load balancer address [", "127.0.0.1\n"] satisfies [string, string];
+
+    const invitation = await joinTerminal([first.launcher, "add-machine"], [
+      ["Public URL of your load balancer: ", "https://documents.example.test\n"], loadBalancer, loopback,
+    ], await testJoinPort());
+
+    passed(invitation);
+    const secondInstall = await joinTerminal(joinInstallArgs(second, ["--join", printedJoinCode(invitation.output)]), [loadBalancer]);
+    passed(secondInstall);
+    expect(secondInstall.answered).toBe(1);
+    passed(await command([first.launcher, "leave"]));
+
+    const next = await joinTerminal([second.launcher, "add-machine"], [loadBalancer, loopback], await testJoinPort());
+    passed(next);
+    passed(await command(joinInstallArgs(third, ["--non-interactive", "--join", printedJoinCode(next.output)])));
+    expect(await Bun.file(join(third.state, "tls/services-ca.pem")).exists()).toBe(false);
+    const running = JSON.parse(await readFile(join(third.root, "running.json"), "utf8"));
+    expect((await fetch(`${running.origin}/v1/ready`)).status).toBe(200);
+  } finally {
+    for (const machine of [third, second, first, provider]) {
+      if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
+    }
+  }
+}, 180_000);
+
+
+test("startup retries until its overlay address appears", async () => {
+  const addresses = ["overlay.machine.test"];
+  let checks = 0;
+  await waitForMachineAddresses(addresses, 2_000, async (configured) => {
+    expect(configured).toEqual(addresses);
+    checks += 1;
+
+    return checks === 1 ? addresses : [];
+  });
+  expect(checks).toBe(2);
 });

@@ -54,6 +54,27 @@ export async function checkPostgres(url: URL, connectionTimeoutMillis?: number) 
   if (!(version >= 160000)) throw new Error("PostgreSQL 16 or later is required.");
 }
 
+export async function postgresRoundTrip(url: URL) {
+  const pool = createPostgresPool(url, { max: 1 });
+
+  try {
+    const client = await pool.connect();
+
+    try {
+      const start = performance.now();
+      await client.query("SELECT 1");
+
+      return performance.now() - start;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    throw new Error("Could not connect to PostgreSQL to measure latency.", { cause: error });
+  } finally {
+    await pool.end();
+  }
+}
+
 function scramVerifier(password: string) {
   const salt = randomBytes(16);
   const iterations = 4096;

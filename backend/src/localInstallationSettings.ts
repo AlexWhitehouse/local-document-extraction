@@ -10,6 +10,7 @@ const names = new Set([
   "AUTH_REQUIRE_EMAIL_VERIFICATION",
   "AUTH_SIGNUP_ENABLED",
   "AUTH_TRUSTED_ORIGINS",
+  "BETTER_AUTH_URL",
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_EMAIL_API_TOKEN",
   "DOCUMENT_EXTRACTION_ADMIN_EMAILS",
@@ -60,6 +61,21 @@ export function installationSettingsMigration(environment: NodeJS.ProcessEnv): P
   };
 }
 
+export function installationPublicUrlMigration(environment: NodeJS.ProcessEnv): PostgresMigration {
+  return {
+    version: 13,
+    async up(client) {
+      const url = environment.BETTER_AUTH_URL;
+
+      if (!url) return;
+      await client.query(`
+        UPDATE installation_settings SET settings = settings || jsonb_build_object('BETTER_AUTH_URL', $1::text)
+        WHERE id = 1 AND NOT settings ? 'BETTER_AUTH_URL'
+      `, [url]);
+    },
+  };
+}
+
 async function readSettings(database: Pick<Pool, "query">, lock = false) {
   const result = await database.query<{ settings: string }>(
     `SELECT settings::text FROM installation_settings WHERE id = 1${lock ? " FOR UPDATE" : ""}`,
@@ -82,7 +98,9 @@ async function readSettings(database: Pick<Pool, "query">, lock = false) {
 function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings: Record<string, string>) {
   const environment = { ...machineEnvironment };
 
-  for (const name of names) delete environment[name];
+  for (const name of names) {
+    if (name !== "BETTER_AUTH_URL" || settings[name] !== undefined) delete environment[name];
+  }
 
   return { ...environment, ...settings };
 }

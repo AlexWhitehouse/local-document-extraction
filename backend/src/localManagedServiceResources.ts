@@ -48,6 +48,21 @@ export function readManagedServiceProcess(stateDirectory: string, service: Manag
   }
 }
 
+export function reloadManagedPostgres(stateDirectory: string) {
+  const saved = readManagedServiceProcess(stateDirectory, "postgres");
+
+  if (!saved) throw new Error("Managed PostgreSQL is not running.");
+
+  const result = spawnSync("ps", ["-ww", "-p", String(saved.pid), "-o", "lstart=,command="], {
+    encoding: "utf8", env: managedProcessEnvironment,
+  });
+
+  const identity = parseManagedProcessIdentity(result.stdout?.trim() ?? "");
+
+  if (result.status !== 0 || !identity || !saved.matches(identity)) throw new Error("Managed PostgreSQL process changed.");
+  process.kill(saved.pid, "SIGHUP");
+}
+
 type ServiceResources = { memoryBytes: number; cpuCores: number };
 
 type ServiceReserve = Record<ManagedService, ServiceResources>;
