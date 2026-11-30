@@ -128,10 +128,22 @@ describe("PDF inspection process lifecycle", () => {
   });
 
   it("kills timed-out processes and returns their reservations", async () => {
-    const counter = createPdfSourceFilePageCounter({ timeoutMs: 1 });
-    await expect(counter.count(metadataPdf([]))).rejects.toMatchObject({ code: "pdf_source_file_limit_exceeded" });
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
-    await expect(countPdfSourceFilePages(metadataPdf([]))).resolves.toBe(1);
+    const directory = await mkdtemp(join(tmpdir(), "pdf-inspection-timeout-"));
+    const counter = createPdfSourceFilePageCounter({ timeoutMs: 100 });
+
+    try {
+      const path = join(directory, "blocked.pdf");
+      const fifo = Bun.spawnSync(["mkfifo", path]);
+      expect(fifo.exitCode).toBe(0);
+
+      // Opening the FIFO blocks the worker because no process will open it for writing.
+      await expect(counter.count(path)).rejects.toMatchObject({ code: "pdf_source_file_limit_exceeded" });
+      expect(counter.diagnostics()).toEqual({ active: 0, queued: 0, reservedBytes: 0, idle: 0, spawned: 1 });
+      await expect(countPdfSourceFilePages(metadataPdf([]))).resolves.toBe(1);
+    } finally {
+      await counter.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("cancels running processes before releasing their permits", async () => {
