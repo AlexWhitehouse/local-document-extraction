@@ -17,6 +17,7 @@ const sequentialSlotAvailable = `NOT EXISTS (SELECT 1 FROM workspace_processing_
     AND live.claim_token IS NOT NULL AND live.lease_expires_at > statement_timestamp())`;
 
 function waitingForClaim(table: typeof leaseTables[number]) {
+  // The status and deletion predicates match the partial installation_due indexes.
   const statuses = table === "document_packets" ? "'queued', 'processing', 'materializing'" : "'queued', 'processing'";
 
   return `j.status IN (${statuses}) AND NOT j.deletion_requested

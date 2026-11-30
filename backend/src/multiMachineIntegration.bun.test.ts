@@ -404,9 +404,15 @@ integration("private metrics expose the same runnable queue across two machines 
       expect(result.status).toBe(200);
       expect(result.headers.get("content-type")).toBe("text/plain; version=0.0.4; charset=utf-8");
       const body = await result.text();
-      const samples = [...body.matchAll(/^document_extraction_(\w+)(\{scope="installation"\})? (\S+)$/gm)];
-      const installation = Object.fromEntries(samples.filter((sample) => sample[2]).map((sample) => [sample[1], Number(sample[3])]));
-      const machine = Object.fromEntries(samples.filter((sample) => !sample[2]).map((sample) => [sample[1], Number(sample[3])]));
+      const samples = body.matchAll(/^document_extraction_(\w+)(\{scope="installation"\})? (\S+)$/gm);
+      const installation: Record<string, number> = {};
+      const machine: Record<string, number> = {};
+
+      for (const [, name, scope, value] of samples) {
+        const gauges = scope ? installation : machine;
+
+        gauges[name] = Number(value);
+      }
 
       return { installation, machine };
     }
