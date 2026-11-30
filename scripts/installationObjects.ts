@@ -5,8 +5,8 @@ import type { S3SourceStorageConfiguration } from "../backend/src/localConfigura
 import type { PostgresDatabase } from "../backend/src/postgresConnection";
 import { createS3SourceObjectStore, SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
 
-export function installationObjectStore(configuration: S3SourceStorageConfiguration) {
-  return createS3SourceObjectStore(configuration, { writeOnce: true });
+export function installationObjectStore(configuration: S3SourceStorageConfiguration, moveIdentity?: string) {
+  return createS3SourceObjectStore(configuration, moveIdentity ? { writeOnce: true, moveIdentity } : { writeOnce: true });
 }
 
 export type InstallationObjectStore = ReturnType<typeof installationObjectStore>;

@@ -109,13 +109,15 @@ const PROBE_READ_DEADLINE_MS = 15_000;
  */
 export function createS3SourceObjectStore(
   configuration: S3SourceStorageConfiguration,
-  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false } = {},
+  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false, moveIdentity }: {
+    writeDeadlineMs?: number; readDeadlineMs?: number; writeOnce?: boolean; moveIdentity?: string;
+  } = {},
 ) {
   const client = configuration.caFile
     ? createManagedS3ObjectClient(configuration, readDeadlineMs, writeDeadlineMs)
     : createS3Client(configuration);
 
-  const writeObject = writeOnce ? createS3ObjectWriter(configuration) : null;
+  const writeObject = writeOnce ? createS3ObjectWriter(configuration, moveIdentity) : null;
 
   return {
     bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),

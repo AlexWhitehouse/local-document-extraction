@@ -444,12 +444,12 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
   const launcher = [process.execPath, "--no-env-file", join(installation.release, "scripts/manageInstallation.ts"), directory, "move-data"];
   const terminal = { cwd: installation.release, env: { PATH: process.env.PATH ?? "", NODE_ENV: "test" }, timeout: 60_000 };
 
-  function prompt(destination: "remote" | "managed", cancellation?: AbortController): SetupPrompt {
+  function prompt(destination: "remote" | "managed", cancellation?: AbortController, failAt = "Maintenance started"): SetupPrompt {
     return {
       say(message) {
         estimate.push(message);
 
-        if (message.startsWith("Maintenance started")) cancellation?.abort(new Error("Pre-switch fixture failure"));
+        if (message.startsWith(failAt)) cancellation?.abort(new Error("Pre-switch fixture failure"));
       },
       async ask(question) {
         if (question.startsWith("Choose 1 or 2")) return destination === "remote" ? "2" : "1";
@@ -509,6 +509,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
 
     if (!identity) throw new Error("The source has no object namespace.");
     const key = source.objectStorage.prefix + identity.namespace + "/workspaces/fixture/source.pdf";
+    const discarded = key + ".discarded";
 
     await sourceStore.put({ key, file: new Blob(["immutable Source"]), mimeType: "application/pdf" });
     const cancellation = new AbortController();
@@ -517,6 +518,30 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
+    await sourceStore.put({ key: discarded, file: new Blob(["obsolete Source"]), mimeType: "application/pdf" });
+    const remoteFailure = new AbortController();
+    await expect(moveInstallationData(installation, current, prompt("remote", remoteFailure, "PostgreSQL copied"), remoteFailure.signal))
+      .rejects.toThrow("Pre-switch fixture failure");
+    expect(await remoteDb.db.get("SELECT 1 FROM source_storage_installation WHERE namespace = $1", identity.namespace)).not.toBeNull();
+    expect((await remoteStore.open(key)).size).toBe(16);
+    expect((await remoteStore.open(discarded)).size).toBe(15);
+    await sourceStore.delete(discarded);
+    expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
+
+    const foreign = key + ".foreign";
+    await remoteStore.put({ key: foreign, file: new Blob(["unrelated data"]), mimeType: "text/plain" });
+    await expect(moveInstallationData(installation, current, prompt("remote"), new AbortController().signal))
+      .rejects.toThrow("object outside this move");
+    expect((await remoteStore.open(foreign)).size).toBe(14);
+    await remoteStore.delete(foreign);
+
+    await remoteDb.db.run("CREATE TABLE unrelated_data (payload text)");
+    await remoteDb.db.run("INSERT INTO unrelated_data VALUES ('unrelated data')");
+    await expect(moveInstallationData(installation, current, prompt("remote"), new AbortController().signal))
+      .rejects.toThrow("database contains data outside this move");
+    expect(await remoteDb.db.get("SELECT payload FROM unrelated_data")).toEqual({ payload: "unrelated data" });
+    await remoteDb.db.run("DROP TABLE unrelated_data");
+
     await moveInstallationData(installation, current, prompt("remote"), new AbortController().signal);
     current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
     expect(current.postgresUrl?.href === remote.postgresUrl.href).toBe(true);
@@ -524,6 +549,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await oldDb.db.get("SELECT 1 FROM installation_relocations")).toBeNull();
     expect((await sourceStore.open(key)).size).toBe(16);
     expect((await remoteStore.open(key)).size).toBe(16);
+    expect(await remoteStore.open(discarded).catch(() => null)).toBeNull();
 
     const managedMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "1\n"],

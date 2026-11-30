@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +15,16 @@ import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } f
 import { migratePostgresInstallation } from "../backend/src/localPostgresMigrations";
 import { withPostgresDataOperation, withPostgresExportSnapshot, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
+import { createS3MoveObjectAccess } from "../backend/src/s3Client";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
 import { collectDataConfiguration, type SetupPrompt } from "./installerConfiguration";
 import { installationDataBinaries } from "./installationDataBinaries";
 import { copyInstallationObjects, installationObjectInventory, measureInstallationObjectCopy, reconcileInstallationObjects } from "./installationMoveObjects";
 import { installationObjectNamespace, installationObjectStore } from "./installationObjects";
-import { dumpInstallationPostgres, installationTableCounts, requireEmptyInstallationDatabase, restoreInstallationPostgres, verifyInstallationTableCounts } from "./installationPostgres";
+import {
+  claimMovePostgresDestination, dumpInstallationPostgres, initializeMovePostgresDestination, inspectMovePostgresDestination,
+  installationTableCounts, recordMovePostgresChanges, restoreInstallationPostgres, verifyInstallationTableCounts,
+} from "./installationPostgres";
 import { writeInstallationRecoveryKit } from "./installationRecovery";
 import { checkServiceConnections, startManagedServices } from "./managedServices";
 import { stopManagedServices } from "./managedServiceProcesses";
@@ -151,7 +156,6 @@ export async function moveInstallationData(
   const binaries = await installationDataBinaries(installation, [...new Set(["postgres" as const, ...managedServices])]);
   const directory = await mkdtemp(join(tmpdir(), "document-extraction-move-"));
   const sourceStore = installationObjectStore(sourceObjects);
-  const targetStore = installationObjectStore(targetObjects);
   const history = installationMoveHistoryPath(installation.configFile, id);
   let switched = false;
 
@@ -161,14 +165,29 @@ export async function moveInstallationData(
     await checkServiceConnections(targetConfig);
     await withPostgresDataOperation(sourceUrl, async (original) => {
       await requireFinishedServicesCaRotation(original);
-      await withPostgresDataOperation(targetUrl, async (destination) => {
-        await requireEmptyInstallationDatabase(destination);
 
+      if (!await original.get("SELECT 1 FROM installation_runtime WHERE singleton AND retired_at IS NULL")) {
+        throw new Error("The source installation already moved.");
+      }
+
+      await withPostgresDataOperation(targetUrl, async (destination) => {
         const namespace = await installationObjectNamespace(original);
         const prefix = sourceObjects.prefix + namespace + "/";
 
-        if ((await installationObjectInventory(targetStore, prefix)).size) {
-          throw new Error("The destination already holds objects from this installation.");
+        const identity = createHmac("sha256", modelCredentialKey).update(JSON.stringify([
+          "installation-data-move", namespace, sourceObjectDestination(sourceObjects),
+          managedServices.includes("objects") ? "managed" : sourceObjectDestination(targetObjects),
+        ])).digest("hex");
+
+        const targetStore = {
+          ...installationObjectStore(targetObjects, identity),
+          ...createS3MoveObjectAccess(targetObjects, identity),
+        };
+
+        const preparation = await inspectMovePostgresDestination(destination, identity);
+
+        for await (const { key } of targetStore.list(prefix)) {
+          await targetStore.verifyOwnership(key);
         }
 
         const inventory = await installationObjectInventory(sourceStore, prefix);
@@ -189,7 +208,13 @@ export async function moveInstallationData(
         let maintenance = false;
 
         try {
-          await migratePostgresInstallation(targetUrl, auth.secret, machineConfigurationEnvironment());
+          if (preparation === "empty") await claimMovePostgresDestination(destination, identity);
+
+          if (preparation !== "ready") {
+            await migratePostgresInstallation(targetUrl, auth.secret, machineConfigurationEnvironment(), {
+              afterMigrate: initializeMovePostgresDestination,
+            });
+          }
 
           const peers = new Map<string, string>();
           const peerUrl = machineAddress && networkPostgres ? managedPostgresNetworkUrl(targetUrl, machineAddress) : undefined;
@@ -253,9 +278,10 @@ export async function moveInstallationData(
             const rows = await installationTableCounts(snapshotDb);
 
             await restoreInstallationPostgres(binaries, targetUrl, destination,
-              dumpInstallationPostgres(binaries, sourceUrl, snapshot, signal), signal);
+              dumpInstallationPostgres(binaries, sourceUrl, snapshot, signal), signal, true);
             verifyInstallationTableCounts(rows, await installationTableCounts(destination));
           });
+          prompt.say("PostgreSQL copied. Verifying objects…");
           await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);
           await destination.transaction(async (tx) => {
             await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", sourceObjectDestination(targetObjects));
@@ -274,6 +300,7 @@ export async function moveInstallationData(
 
             await tx.run(`INSERT INTO installation_relocation_receipts (machine_id, relocation_id)
               SELECT id, $1 FROM machines WHERE id = ANY($2::uuid[])`, id, machines.map((entry) => entry.id));
+            await recordMovePostgresChanges(tx);
           });
 
           if (networkPostgres) {

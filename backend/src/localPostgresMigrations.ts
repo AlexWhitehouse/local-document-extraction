@@ -10,16 +10,17 @@ import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgr
 import { installationPublicUrlMigration, installationSettingsMigration } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";
 import { postgresRollingMigrations } from "./postgresRollingMigrations";
-import { runPostgresMigrations } from "./postgresConnection";
+import { runPostgresMigrations, type PostgresDatabase } from "./postgresConnection";
 import { postgresCostGenerationMigration, postgresSourceLifecycleMigration, postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 
 export function migratePostgresInstallation(
   url: URL,
   installationSecret: string,
   environment: NodeJS.ProcessEnv,
-  { target = installationReleaseTarget(environment), extraMigrations = [] }: {
+  { target = installationReleaseTarget(environment), extraMigrations = [], afterMigrate }: {
     target?: InstallationReleaseTarget;
     extraMigrations?: readonly RollingPostgresMigration[];
+    afterMigrate?: (db: PostgresDatabase) => Promise<void>;
   } = {},
 ) {
   return runPostgresMigrations(url, installationSecret, [
@@ -48,5 +49,5 @@ export function migratePostgresInstallation(
     postgresScheduledExportMigration,
     ...postgresRollingMigrations,
     ...extraMigrations,
-  ], target);
+  ], target, afterMigrate);
 }

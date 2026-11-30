@@ -658,6 +658,7 @@ export async function runPostgresMigrations(
   installationSecret: string,
   migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
   target?: InstallationReleaseTarget,
+  afterMigrate?: (db: PostgresDatabase) => Promise<void>,
 ) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
@@ -805,6 +806,8 @@ export async function runPostgresMigrations(
           [target.release, previousRelease ?? null],
         );
       }
+
+      await afterMigrate?.(postgresDatabase(client));
     });
   } finally {
     await pool.end();
