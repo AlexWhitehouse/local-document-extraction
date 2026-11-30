@@ -58,6 +58,7 @@ type HealthSnapshot = {
     admission: { active: number; rejected: number; reservedBytes: number };
     extractionQueue: ExtractionQueueSnapshot;
     resources: ResourceSnapshot;
+    sourceRetention: { deleted: number };
     goProcessor?: { renderer?: { pages?: number; raster_micros?: number; encode_micros?: number } };
   };
   ok: boolean;
@@ -171,6 +172,7 @@ type ModeResult = {
   };
   serverTiming: PersistedTiming;
   sourceCleanupElapsedMs: number;
+  sourceCleanupsPerSecond: number;
   stateDirectory: string;
 };
 
@@ -466,6 +468,7 @@ async function runMode({
       },
       serverTiming,
       sourceCleanupElapsedMs,
+      sourceCleanupsPerSecond: steadySourceCleanupRate(load, settings),
       stateDirectory,
     };
   } catch (error) {
@@ -1388,7 +1391,7 @@ async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: 
 
   try {
     const pending = database.query<{ count: number }, []>(`SELECT
-      (SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL) +
+      (SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)) +
       (SELECT COUNT(*) FROM source_file_deletion_intents) AS count`);
 
     while (performance.now() - started < timeoutMs) {
@@ -1400,6 +1403,27 @@ async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: 
   } finally {
     database.close();
   }
+}
+
+function steadySourceCleanupRate(
+  load: { observations: Observation[]; loadStartedAt: string },
+  settings: BenchmarkSettings,
+) {
+  const startedAt = Date.parse(load.loadStartedAt);
+  const warmupEnds = startedAt + settings.warmupSeconds * 1_000;
+  const loadEnds = startedAt + settings.durationSeconds * 1_000;
+  const steady = load.observations.filter(({ at }) => {
+    const sampledAt = Date.parse(at);
+
+    return sampledAt >= warmupEnds && sampledAt <= loadEnds;
+  });
+  const first = steady[0];
+  const last = steady.at(-1);
+
+  if (!first || !last || first === last) return 0;
+
+  return (last.health.diagnostics.sourceRetention.deleted - first.health.diagnostics.sourceRetention.deleted)
+    / ((Date.parse(last.at) - Date.parse(first.at)) / 1_000);
 }
 
 export function readPersistedTiming({
@@ -1540,12 +1564,12 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
     "",
     "Uploads/s counts fully completed submissions in the steady window. A split upload completes at its last child's persisted completion timestamp; upload latency starts at persisted acceptance and includes assessment, materialization, routing, and all child extractions. Jobs/s counts extracted Documents, so splitting can increase jobs per upload. Warm-up and drain completions are excluded from both rates; latency percentiles include all completed work. Full job latency and completion-span figures remain in `result.json`. Process-tree RSS includes PDF subprocesses; it sums resident pages, so shared pages can be counted more than once. CPU samples from ps are process-lifetime averages; short-lived children between samples may be missed.",
     "",
-    "| Mode / scenario | Cleanup after job drain | Jobs/s including warm-up, job drain and Source cleanup |",
-    "| --- | ---: | ---: |",
+    "| Mode / scenario | Sources cleaned/s in steady window | Cleanup after job drain | Jobs/s including warm-up, job drain and Source cleanup |",
+    "| --- | ---: | ---: | ---: |",
     ...evidence.results.map((result) => {
       const elapsedSeconds = (result.loadElapsedMs + result.drainElapsedMs + result.sourceCleanupElapsedMs) / 1_000;
 
-      return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
+      return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupsPerSecond)} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
     }),
     "",
     `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. Each model call delays ${evidence.settings.gatewayLatencyMs} ms. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
@@ -1998,6 +2022,8 @@ function isHealthSnapshot(value: JsonValue | undefined): value is HealthSnapshot
     isNumber(value.diagnostics.extractionQueue.deferred) &&
     isNumber(value.diagnostics.extractionQueue.maxConcurrent) &&
     isNumber(value.diagnostics.extractionQueue.pending) &&
+    isJsonObject(value.diagnostics.sourceRetention) &&
+    isNumber(value.diagnostics.sourceRetention.deleted) &&
     isJsonObject(value.diagnostics.resources) &&
     isNumber(value.diagnostics.resources.completedJobs) &&
     isNumber(value.diagnostics.resources.completedJobsPerSecond) &&
