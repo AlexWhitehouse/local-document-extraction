@@ -12,7 +12,7 @@ import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
-import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
+import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
@@ -510,6 +510,39 @@ integration("private metrics expose the same runnable queue across two machines 
     await f.close();
   }
 }, 25_000);
+
+integration("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
+  const f = await fixture({ sequential: true });
+  const machine = crypto.randomUUID();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction(async (tx) => {
+      const work = [
+        { id: "first-attempt", created: Date.now() - 3_600_000 },
+        { id: "old-retry", created: Date.now() - 3 * 86_400_000 },
+      ];
+
+      for (const { id, created } of work) {
+        await createPostgresQueuedExtractionJob(tx, {
+          jobId: id, templateId: template, templateVersion: 1, sourceFileKey: id, sourceMimeType: "application/pdf",
+          sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date(created).toISOString(),
+        });
+      }
+
+      await tx.run("UPDATE jobs SET next_retry_at = $1 WHERE id = 'old-retry'", new Date(Date.now() - 2_000).toISOString());
+    });
+    const snapshot = await readPostgresScalingQueue(f.db);
+    const claimed = await createPostgresProcessingLeases(f.db, machine, 10_000).claim("job", 2);
+
+    expect(claimed.map(({ job_id }) => job_id)).toEqual(["first-attempt"]);
+    expect(snapshot).toMatchObject({ runnable: 1, held_back: 1 });
+    expect(snapshot.oldest_seconds).toBeGreaterThanOrEqual(3_600);
+    expect(snapshot.oldest_seconds).toBeLessThan(3_610);
+  } finally {
+    await f.close();
+  }
+});
 
 integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
   const f = await fixture();

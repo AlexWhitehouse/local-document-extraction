@@ -19,6 +19,8 @@ function releaseCanRetry(error: unknown): error is Error & { code: "40P01" | "40
 
 const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
 
+const dueAt = "COALESCE(j.next_retry_at, j.created_at)";
+
 const sequentialSlotAvailable = `NOT EXISTS (SELECT 1 FROM workspace_processing_slots s
     WHERE s.workspace_id = j.workspace_id AND s.lease_expires_at > statement_timestamp())
   AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.workspace_id = j.workspace_id
@@ -39,15 +41,17 @@ function waitingForClaim(table: typeof leaseTables[number]) {
 
 export async function readPostgresScalingQueue(db: PostgresDatabase) {
   const waiting = leaseTables.map((table) => `
-    SELECT j.workspace_id, j.created_at FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
+    SELECT j.workspace_id, j.id, j.created_at, ${dueAt} AS due FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
     WHERE ${waitingForClaim(table)}`).join(" UNION ALL ");
 
   const snapshot = await db.get<{ runnable: number; oldest_seconds: number; held_back: number }>(`
-    WITH waiting AS (${waiting}), per_workspace AS (
-      SELECT workspace_id, count(*) AS waiting, min(created_at) AS oldest
-      FROM waiting GROUP BY workspace_id
+    WITH waiting AS (${waiting}), ordered AS (
+      SELECT *, first_value(created_at) OVER (PARTITION BY workspace_id ORDER BY due, id) AS head FROM waiting
+    ), per_workspace AS (
+      SELECT workspace_id, count(*) AS waiting, min(created_at) AS oldest, min(head) AS head
+      FROM ordered GROUP BY workspace_id
     ), eligible AS (
-      SELECT j.waiting, j.oldest, CASE
+      SELECT j.waiting, CASE WHEN ${sequentialCalls} THEN j.head ELSE j.oldest END AS oldest, CASE
         WHEN NOT (${sequentialCalls}) THEN j.waiting
         WHEN ${sequentialSlotAvailable} THEN 1
         ELSE 0 END AS runnable
@@ -82,7 +86,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       const rows = await db.all<LocalQueuedExtractionJob & ProcessingLease & LeaseTiming>(
         `WITH candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
-             COALESCE(j.next_retry_at, j.created_at) AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
+             ${dueAt} AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
            FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
            WHERE ${waitingForClaim(table)}
@@ -91,7 +95,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
              )
              AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable}))
-           ORDER BY COALESCE(j.next_retry_at, j.created_at), j.id
+           ORDER BY ${dueAt}, j.id
            LIMIT $3 FOR NO KEY UPDATE OF j SKIP LOCKED FOR KEY SHARE OF w SKIP LOCKED
          ), slots AS (
            INSERT INTO workspace_processing_slots AS s (workspace_id, claimed_by, claim_token, lease_expires_at)
