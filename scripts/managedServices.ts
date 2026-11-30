@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { totalmem, userInfo } from "node:os";
@@ -125,7 +125,7 @@ async function initializePostgres(state: string, binaryDirectory: string) {
     const result = spawnSync(join(binaryDirectory, "initdb"), [
       "-D", stage, "--username", user, "--encoding=UTF8", "--locale=C",
       "--auth-local=peer", "--auth-host=trust",
-    ], { stdio: "inherit" });
+    ], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: "inherit" });
 
     if (result.status !== 0) throw new Error("Could not initialise managed PostgreSQL.");
     const { sharedBuffers, maxConnections, workMem } = postgresMemorySettings(totalmem());
@@ -145,33 +145,59 @@ async function initializePostgres(state: string, binaryDirectory: string) {
   }
 }
 
+function managedPostgresSession(url: URL) {
+  const session = new URL(url);
+  // Explicit startup options keep node-postgres from applying ambient PGOPTIONS.
+  session.searchParams.set("options", "-c application_name=document-extraction-managed");
+
+  return session;
+}
+
+function scramVerifier(password: string) {
+  const salt = randomBytes(16);
+  const iterations = 4096;
+  const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, "sha256");
+  const clientKey = createHmac("sha256", saltedPassword).update("Client Key").digest();
+  const storedKey = createHash("sha256").update(clientKey).digest("base64");
+  const serverKey = createHmac("sha256", saltedPassword).update("Server Key").digest("base64");
+
+  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey}:${serverKey}`;
+}
+
 async function provisionPostgres(state: string, url: URL) {
-  const pool = createPostgresPool(postgresUrl(state, postgresAdminUser(), "postgres"), {
+  const pool = createPostgresPool(managedPostgresSession(postgresUrl(state, postgresAdminUser(), "postgres")), {
     max: 1, connectionTimeoutMillis: 400,
   });
 
   try {
-    const user = decodeURIComponent(url.username);
-    const db = decodeURIComponent(url.pathname.slice(1));
-    const role = await pool.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [user]);
+    const client = await pool.connect();
 
-    if (!role.rowCount) {
-      const create = await pool.query<{ statement: string }>(
-        "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text) AS statement",
-        [user, decodeURIComponent(url.password)],
-      );
+    try {
+      await client.query("SET log_statement = none; SET log_min_duration_statement = -1; SET log_parameter_max_length = 0");
+      const user = decodeURIComponent(url.username);
+      const db = decodeURIComponent(url.pathname.slice(1));
+      const role = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [user]);
 
-      await pool.query(create.rows[0]!.statement);
-    }
+      if (!role.rowCount) {
+        const create = await client.query<{ statement: string }>(
+          "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text) AS statement",
+          [user, scramVerifier(decodeURIComponent(url.password))],
+        );
 
-    const existing = await pool.query("SELECT 1 FROM pg_database WHERE datname = $1", [db]);
+        await client.query(create.rows[0]!.statement);
+      }
 
-    if (!existing.rowCount) {
-      const create = await pool.query<{ statement: string }>(
-        "SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text) AS statement", [db, user],
-      );
+      const existing = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [db]);
 
-      await pool.query(create.rows[0]!.statement);
+      if (!existing.rowCount) {
+        const create = await client.query<{ statement: string }>(
+          "SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text) AS statement", [db, user],
+        );
+
+        await client.query(create.rows[0]!.statement);
+      }
+    } finally {
+      client.release();
     }
   } finally {
     await pool.end();
@@ -232,7 +258,7 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
 
     if (url.searchParams.get("host") !== socketDirectory(state) || url.searchParams.get("port") !== postgresPort ||
         url.pathname !== expected.pathname || url.hostname !== "localhost" || url.port ||
-        !/^de_[a-f0-9]{16}$/.test(user) || !url.password)
+        !/^de_[a-f0-9]{16}$/.test(user) || !/^[a-f0-9]{64}$/.test(decodeURIComponent(url.password)))
       throw new Error("Managed PostgreSQL requires the Unix-socket URL generated during setup.");
 
     const directory = postgresDirectory(state);
@@ -250,7 +276,7 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
       await waitForService(() => provisionPostgres(state, url), log, () => child.exitCode === null && child.signalCode === null);
     }
 
-    await checkPostgres(url);
+    await checkPostgres(managedPostgresSession(url));
   }
 
   if (managedServices.includes("objects") && objectStorage) {

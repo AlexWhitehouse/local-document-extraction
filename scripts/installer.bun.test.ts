@@ -217,8 +217,15 @@ describe("macOS/Linux release installer", () => {
           "--state-dir",
           state,
         ]),
+        { PGOPTIONS: "-c log_statement=all" },
       ),
     );
+    const settings = parseConfigurationValues(await readFile(join(config, "config.env"), "utf8"));
+    const password = new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL!).password;
+    const postgresLog = await readFile(join(state, "services/postgres/postgres.log"), "utf8");
+    expect(password.length).toBe(64);
+    expect(postgresLog.includes(password)).toBe(false);
+    expect(postgresLog).not.toContain("CREATE ROLE");
     const metadata = JSON.parse(await readFile(join(root, "installation.json"), "utf8"));
     let running = JSON.parse(await readFile(join(root, "running.json"), "utf8"));
     const response = await fetch(`${running.origin}/v1/health`);
