@@ -1,4 +1,5 @@
 import type { JsonObject } from "../../shared/json";
+import { postgresEventPublisher } from "./installationEvents";
 import { createPostgresJobSearchStore } from "./jobSearchQuery";
 import { createPostgresJobRetryStore } from "./jobRetry";
 import { createPostgresModelCostStore } from "./localModelCosts";
@@ -82,13 +83,14 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
         if (input.packet) await deletePostgresDocumentPacket(db, input.id, retainDeletedPostgresCostPacket);
         else await deletePostgresExtractionJob(db, { jobId: input.id }, retainDeletedPostgresCostDocument);
 
-        const completed = await db.run(
+        const completed = await db.get<{ workspace_id: string }>(
           `DELETE FROM document_deletion_jobs WHERE id = $1 AND packet = $2
-           AND claim_token = $3 AND lease_expires_at > clock_timestamp()`,
+           AND claim_token = $3 AND lease_expires_at > clock_timestamp() RETURNING workspace_id`,
           input.id, input.packet, input.claimToken,
         );
 
         if (!completed) throw new Error("Document deletion lease expired");
+        await postgresEventPublisher(db)({ kind: "deletion", workspaceId: completed.workspace_id, documentId: input.id });
 
         return true;
       }),

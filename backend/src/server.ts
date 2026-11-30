@@ -337,6 +337,8 @@ const localSourceFiles = createInstallationSourceFiles({
   protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
 });
 
+await localSourceFiles.clearCache();
+
 const localResourceController = createLocalResourceController({
   adaptive: extractionAdaptiveConcurrency,
   cpuLimitRatio: localCpuLimitRatio,
@@ -704,7 +706,8 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
     localExtractionQueue.recheckWorkspaceLimits();
     localExtractionRunner.renewActiveClaims();
     await Promise.all([
-      reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate(), syncServicesTrust?.(),
+      localSourceFiles.clearCache(), reloadInstallationSettings(), localProductStoreRegistry.refresh(),
+      localLiveUpdateHub.revalidate(), syncServicesTrust?.(),
     ]);
   },
   async event(event) {
@@ -734,11 +737,18 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
         const aborted = localExtractionRunner.abort(event);
         localWorkspaceProductOperations.abort(event);
         deletionWorker.wake();
+        // A packet's reserved child Sources may have no corresponding job rows.
+        const erased = localSourceFiles.eraseWorkspaceCache(event.workspaceId);
 
-        if (event.documentId) return aborted;
+        if (event.documentId) {
+          await Promise.all([aborted, erased]);
+
+          return;
+        }
+
         workspaceConcurrencyLimits.invalidate(event.workspaceId);
         await Promise.all([
-          aborted,
+          aborted, erased,
           localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
             workspaceId: event.workspaceId, reason: "workspace_access", occurredAt,
           }),

@@ -49,3 +49,27 @@ test("scratch eviction and Workspace erasure see entries published by another pr
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
+
+test("erasure prevents downloads started before cache invalidation from republishing their bytes", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "erased-source-scratch-"));
+  const cache = createSourceScratchCache(stateDirectory, 8);
+  const input = join(stateDirectory, "input");
+  const source = { scope: "workspace", key: "source" };
+
+  try {
+    await Bun.write(input, "1234");
+    const beforeErasure = cache.revision;
+    await cache.remember(source, input, 4);
+    await cache.eraseScope(source.scope);
+    await cache.remember(source, input, 4, beforeErasure);
+    expect(await cache.pin(source, join(stateDirectory, "erased-pin"))).toBe(false);
+
+    const beforeClear = cache.revision;
+    await cache.remember(source, input, 4);
+    await cache.clear();
+    await cache.remember(source, input, 4, beforeClear);
+    expect(await cache.pin(source, join(stateDirectory, "cleared-pin"))).toBe(false);
+  } finally {
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});

@@ -414,6 +414,8 @@ export async function handleLocalDocumentSubmission({
             await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging);
           }
 
+          signal.throwIfAborted();
+
           if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
             const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
             sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: sourceByteSize });
