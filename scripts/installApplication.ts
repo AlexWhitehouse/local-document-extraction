@@ -1,5 +1,6 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
+import { requireSupportedPlatform } from "./pdfium";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -249,6 +250,7 @@ async function install() {
 }
 
 try {
+  requireSupportedPlatform(process.platform, process.arch);
   await install();
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));

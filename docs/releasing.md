@@ -8,12 +8,12 @@ A release is qualified only after every required check passes **for its exact co
 
 For the commit to be tagged, verify these conditions:
 
-- [ ] CI passes on Linux x64, Linux arm64, and macOS arm64. It includes typecheck, lint, tests, coverage, build, dependency hygiene, native PDF rendering, and installer tests. Intel macOS requires a separate manual qualification run.
+- [ ] CI passes on Linux x64, Linux arm64, and macOS arm64. It includes typecheck, lint, tests, coverage, build, dependency hygiene, native PDF rendering, and installer tests. Intel macOS is unsupported.
 - [ ] Browser journeys pass with `bun run test:e2e` or the Linux Chromium CI job.
 - [ ] The complete Git history passes the secret scan.
 - [ ] A clean checkout without `.env` or `.local/` installs frozen dependencies and passes the root checks.
 - [ ] Fixtures pass installation, migration, email verification, and Workspace model setup. PDF and image extraction, export, shutdown, and restart also pass.
-- [ ] The installer passes on macOS and glibc Linux. Cases include first and repeated installs, custom directories, and paths with spaces. They also include occupied ports, invalid archives or checksums, download or build failures, and upgrades that preserve data.
+- [ ] The installer passes on macOS arm64 and glibc Linux x64 and arm64. Cases include first and repeated installs, custom directories, and paths with spaces. They also include occupied ports, invalid archives or checksums, download or build failures, and upgrades that preserve data.
 - [ ] Native canvas and PDF rendering pass on **each** advertised architecture. Results for x64 do not qualify arm64, or the reverse.
 - [ ] Stop, backup, and restore checks pass. Upgrades preserve both generated secrets.
 - [ ] The README and configuration guides match the settings and installer.

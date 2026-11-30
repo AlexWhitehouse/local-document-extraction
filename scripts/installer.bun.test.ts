@@ -2,6 +2,7 @@ import { isJsonObject, isString, parseJson } from "../shared/json";
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { inTerminal } from "./installerTestSupport";
+import { requireSupportedPlatform } from "./pdfium";
 
 import {
   appendFile,
@@ -144,17 +145,32 @@ describe("macOS/Linux release installer", () => {
     expect(entries.has("./backend-go/internal/pdfwire/contract.json")).toBe(true);
     expect(entries.has("./backend-go/internal/pipeline/usage_receipt.json")).toBe(true);
 
-    for (const platform of ["linux", "darwin"]) {
-      for (const architecture of ["x64", "arm64"]) {
-        const directory = `./backend-go/bin/${platform}-${architecture}`;
+    const nativeDirectories = listing.output.trim().split("\n").filter((entry) => /^\.\/backend-go\/bin\/[^/]+\/$/.test(entry));
+    expect(nativeDirectories.sort()).toEqual([
+      "./backend-go/bin/darwin-arm64/",
+      "./backend-go/bin/linux-arm64/",
+      "./backend-go/bin/linux-x64/",
+    ]);
 
-        for (const binary of ["document-extraction", "document-extraction-pdf", platform === "linux" ? "libpdfium.so" : "libpdfium.dylib"]) {
-          expect(entries.has(`${directory}/${binary}`)).toBe(true);
-        }
+    for (const directory of nativeDirectories) {
+      const library = directory.includes("darwin") ? "libpdfium.dylib" : "libpdfium.so";
 
-        expect(entries.has(`${directory}/pdfium-licenses/pdfium-binaries.txt`)).toBe(true);
+      for (const binary of ["document-extraction", "document-extraction-pdf", library, "pdfium-licenses/pdfium-binaries.txt"]) {
+        expect(entries.has(`${directory}${binary}`)).toBe(true);
       }
     }
+  });
+
+  test("refuses Intel macOS before downloading or inspecting a release", async () => {
+    const mock = join(temporary, "intel-macos");
+    await mkdir(mock);
+    await writeFile(join(mock, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; esac\n', { mode: 0o755 });
+    await writeFile(join(mock, "curl"), "#!/bin/sh\necho Unexpected download >&2\nexit 99\n", { mode: 0o755 });
+    const result = await command(["bash", installerScript], { PATH: `${mock}:${path}` });
+
+    expect(result.code).toBe(1);
+    expect(result.output).toBe("Installation failed: Intel macOS is unsupported. Supported platforms are macOS arm64 and glibc Linux x64 or arm64\n");
+    expect(() => requireSupportedPlatform("darwin", "x64")).toThrow("Supported platforms are macOS arm64 and glibc Linux x64 or arm64.");
   });
 
   test("an incomplete piped script executes no installer commands", async () => {

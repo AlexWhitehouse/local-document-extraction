@@ -7,8 +7,8 @@ Workspace-fair admission queue, durable product storage and validation. Frontend
 ## Run
 
 Source development requires Go matching `go.mod` and the repository's pinned Bun runtime.
-Release archives bundle processors for Linux/macOS on x64/ARM64; installation selects
-the matching binary without requiring a Go compiler.
+Release archives bundle processors for macOS arm64 and glibc Linux x64 and arm64.
+The installer selects the matching binary without requiring a Go compiler.
 
 ```sh
 bun run build

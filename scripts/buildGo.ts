@@ -1,7 +1,9 @@
 import { copyFile, cp, mkdir, chmod } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
-import { installPdfium, pdfiumLibraryName, PDFIUM_LICENSES_DIRECTORY } from "./pdfium";
+import { installPdfium, pdfiumLibraryName, PDFIUM_LICENSES_DIRECTORY, requireSupportedPlatform } from "./pdfium";
+
+requireSupportedPlatform(process.platform, process.arch);
 
 const root = resolve(import.meta.dir, "..");
 
