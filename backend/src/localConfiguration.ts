@@ -168,6 +168,27 @@ export function readLocalConfiguration({
     throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
 
+  const metricsPort = text("DOCUMENT_EXTRACTION_METRICS_PORT");
+
+  const metrics = metricsPort === undefined ? undefined : {
+    port: integer("DOCUMENT_EXTRACTION_METRICS_PORT", 0, 0, 65535),
+    host: text("DOCUMENT_EXTRACTION_METRICS_HOST") ?? "127.0.0.1",
+    token: secret("DOCUMENT_EXTRACTION_METRICS_TOKEN"),
+  };
+
+  if (metrics) {
+    const family = isIP(metrics.host);
+    const loopback = metrics.host === "::1" || (family === 4 && metrics.host.startsWith("127."));
+
+    if (!family) throw new Error("DOCUMENT_EXTRACTION_METRICS_HOST must be an IP address.");
+
+    if (!loopback && !metrics.token)
+      throw new Error("DOCUMENT_EXTRACTION_METRICS_TOKEN is required for a non-loopback metrics listener.");
+
+    if (metrics.token && !/^[A-Za-z0-9._~+/-]+=*$/.test(metrics.token))
+      throw new Error("DOCUMENT_EXTRACTION_METRICS_TOKEN must be a valid bearer token.");
+  }
+
   const sharedDirectories = [
     "/",
     repositoryRoot,
@@ -278,6 +299,7 @@ export function readLocalConfiguration({
   return {
     host,
     port,
+    metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),
     maxSourceFileBytes,

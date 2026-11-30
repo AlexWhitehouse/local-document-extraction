@@ -195,12 +195,15 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
 
       children.add(child);
       let origin: string | undefined;
+      let metricsPort: string | undefined;
       let output = "";
 
       const logs = Promise.all([child.stdout, child.stderr].map(async (stream) => {
         for await (const chunk of stream) {
           output = (output + new TextDecoder().decode(chunk)).slice(-5_000);
-          origin ??= output.match(/LOCAL_RUNTIME_READY \{"origin":"([^"]+)"\}/)?.[1];
+          const ready = output.match(/LOCAL_RUNTIME_READY \{"origin":"([^"]+)"(?:,"metricsPort":(\d+))?\}/);
+          origin ??= ready?.[1];
+          metricsPort ??= ready?.[2];
         }
       }));
 
@@ -248,7 +251,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
         children.delete(child);
       }
 
-      return { url, id, stop, leave, manage };
+      return { url, id, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage };
     }
 
     async function submit(url: string) {
@@ -368,6 +371,76 @@ integration("sequential calls are shared across machines and leave hands off an 
     await f.completed(queued);
     expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
     expect(await f.commits()).toEqual([{ value: '"queued"' }, { value: '"resumed"' }]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("private metrics expose the same runnable queue across two machines and omit sequentially blocked work", async () => {
+  const f = await fixture({ sequential: true });
+  const token = crypto.randomUUID();
+  const enabled = { DOCUMENT_EXTRACTION_METRICS_PORT: "0" };
+
+  try {
+    const a = await f.start("a", { ...enabled, DOCUMENT_EXTRACTION_METRICS_HOST: "0.0.0.0", DOCUMENT_EXTRACTION_METRICS_TOKEN: token });
+    const first = await f.submit(a.url);
+    const running = await f.waitForCall(0);
+    const b = await f.start("b", enabled);
+    const waiting = [await f.submit(b.url), await f.submit(b.url)];
+
+    if (!a.metricsUrl || !b.metricsUrl) throw new Error("Expected metrics listeners on both machines.");
+
+    const authorization = { authorization: `Bearer ${token}` };
+    const sampleA = new Request(a.metricsUrl, { headers: authorization });
+    const sampleB = new Request(b.metricsUrl);
+
+    expect((await fetch(`${a.url}/metrics`, { headers: authorization })).status).toBe(404);
+    expect((await fetch(`${b.url}/metrics`)).status).toBe(404);
+    expect((await fetch(a.metricsUrl)).status).toBe(401);
+    expect((await fetch(a.metricsUrl, { headers: { authorization: "Bearer wrong" } })).status).toBe(401);
+
+    async function scrape(request: Request) {
+      const result = await fetch(request);
+      expect(result.status).toBe(200);
+      expect(result.headers.get("content-type")).toBe("text/plain; version=0.0.4; charset=utf-8");
+      const body = await result.text();
+      const samples = body.matchAll(/^document_extraction_(\w+)(\{scope="installation"\})? (\S+)$/gm);
+      const installation: Record<string, number> = {};
+      const machine: Record<string, number> = {};
+
+      for (const [, name, scope, value] of samples) {
+        const gauges = scope ? installation : machine;
+
+        gauges[name] = Number(value);
+      }
+
+      return { installation, machine };
+    }
+
+    const [blockedA, blockedB] = await Promise.all([scrape(sampleA), scrape(sampleB)]);
+    expect(blockedA.installation).toEqual({ runnable_jobs_waiting: 0, oldest_waiting_job_age_seconds: 0, sequential_calls_jobs_held_back: 2 });
+    expect(blockedB.installation).toEqual(blockedA.installation);
+    expect(blockedA.machine).toMatchObject({ active_jobs: 1, uploads_in_progress: 0, websocket_connections: 0, draining: 0 });
+    expect(blockedB.machine.active_jobs).toBe(0);
+    expect(blockedA.machine.processing_permits_in_use + blockedA.machine.processing_permits_available).toBe(2);
+
+    // Keep the workers from taking the newly freed slot while both exporters sample it.
+    await f.db.transaction(async (tx) => {
+      await tx.all("SELECT id FROM jobs WHERE id = ANY($1::text[]) FOR UPDATE", waiting);
+      running.resolve("complete");
+      await f.completed(first);
+
+      const samples = await until(async () => {
+        const pair = await Promise.all([scrape(sampleA), scrape(sampleB)]);
+
+        return pair.every(({ installation }) => installation.runnable_jobs_waiting === 1) ? pair : null;
+      }, "both caches to see the released sequential slot");
+
+      for (const { installation } of samples) {
+        expect(installation.sequential_calls_jobs_held_back).toBe(1);
+        expect(installation.oldest_waiting_job_age_seconds).toBeGreaterThan(0);
+      }
+    });
   } finally {
     await f.close();
   }

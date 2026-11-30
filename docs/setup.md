@@ -4,6 +4,7 @@ This guide follows the quick installation in the [README](../README.md). It cove
 
 - [Installing](#installing)
 - [Everyday commands](#everyday-commands)
+- [Automated provisioning](#automated-provisioning)
 - [Running from source](#running-from-source)
 - [Backing up and restoring](#backing-up-and-restoring)
 - [Updating](#updating)
@@ -122,6 +123,137 @@ For future terminals, add this line to your shell profile.
 The app reads `config.env` at startup. Restart after edits. Give each app process its own scratch directory. App processes sharing the same installation connect to the same PostgreSQL database and S3 bucket.
 
 Configure load balancers to use `GET /v1/ready`. It returns 503 while the installation is in maintenance mode, while the machine is draining, or when the machine's release differs from the schema release. `GET /v1/health` serves runtime diagnostics.
+
+## Automated provisioning
+
+Autoscaling requires shared remote PostgreSQL and S3. Supply the same installation connection details and secrets to every machine, with a separate scratch directory on each. [Installation data and secrets](configuration.md#installation-data-and-secrets)
+
+### Private metrics listener
+
+Set these machine settings in `config.env` or the process environment, then restart the app. For machines added manually, set them in the new machine's configuration as well.
+
+| Setting | Value |
+| --- | --- |
+| `DOCUMENT_EXTRACTION_METRICS_PORT` | TCP port for the dedicated `/metrics` listener, for example `9091`. Leave it unset to disable metrics. A value of `0` selects an ephemeral port. |
+| `DOCUMENT_EXTRACTION_METRICS_HOST` | IP address to bind, default `127.0.0.1`. For remote scrapers, use the machine's private IP or the Pod IP supplied by the Kubernetes Downward API. |
+| `DOCUMENT_EXTRACTION_METRICS_TOKEN` | Bearer token required for a non-loopback bind and optional on loopback. Use a random secret, such as one generated with `openssl rand -hex 32`. |
+
+Scrape `GET /metrics` with `Authorization: Bearer <token>` over the private machine network. Restrict the port to your collectors with a firewall, security group or NetworkPolicy. Keep the metrics port out of the public load balancer. The app listener returns 404 for `/metrics`.
+
+Each target reports local processing permits, active jobs, uploads, WebSockets and drain state. Every target also reports the same PostgreSQL queue with `scope="installation"`. Use the maximum across targets for each gauge. Samples can differ briefly because each machine caches its read for two seconds. The runnable count and oldest age reflect work eligible for a claim, excluding jobs in retry backoff and work held by `sequential_calls`. A sequential Workspace with a free slot contributes at most one runnable job.
+
+### Suggested scaling policy
+
+Start with two machines. Add one when runnable jobs exceed five per machine or the oldest runnable job exceeds 60 seconds. Remove machines one at a time after the runnable queue has stayed empty for ten minutes, with a minimum of two. Set an upper bound that fits the database connection budget and model capacity, and give the platform time to drain a machine before it terminates the process.
+
+### Kubernetes with Prometheus
+
+Scrape each Pod's private metrics port as a separate target in the `document-extraction` Prometheus job. Set `metrics_path` to `/metrics` and `authorization.credentials_file` to the mounted scrape token. This example uses one installation and a Deployment named `document-extraction` in the `documents` namespace. It uses kube-state-metrics for the Deployment's current replica count.
+
+Save these Prometheus recording rules. The last rule asks for one more replica above either threshold and holds the current count until it has 21 consecutive empty readings at 30-second intervals. It then asks the autoscaler to return to its minimum. If a current source metric is missing, the rule has no sample.
+
+```yaml
+groups:
+  - name: document-extraction-scaling
+    interval: 30s
+    rules:
+      - record: document_extraction_scaling_waiting
+        expr: max(document_extraction_runnable_jobs_waiting{job="document-extraction",scope="installation"})
+      - record: document_extraction_scaling_oldest_seconds
+        expr: max(document_extraction_oldest_waiting_job_age_seconds{job="document-extraction",scope="installation"})
+      - record: document_extraction_scaling_current_replicas
+        expr: max(kube_deployment_status_replicas{namespace="documents",deployment="document-extraction"})
+      - record: document_extraction_scaling_queue_idle
+        expr: >-
+          (max_over_time(document_extraction_scaling_waiting[10m30s]) == bool 0) *
+          (count_over_time(document_extraction_scaling_waiting[10m30s]) >= bool 21)
+      - record: document_extraction_scaling_desired_replicas
+        expr: >-
+          (1 - document_extraction_scaling_queue_idle) *
+          (document_extraction_scaling_current_replicas +
+            (((document_extraction_scaling_waiting > bool (5 * document_extraction_scaling_current_replicas)) +
+              (document_extraction_scaling_oldest_seconds > bool 60)) > bool 0))
+```
+
+Use one of the following autoscalers for the Deployment. Both examples cap the Deployment at ten replicas and change the count by at most one Pod per minute. The Prometheus rule enforces the ten-minute wait before either autoscaler scales down.
+
+#### KEDA Prometheus scaler
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: document-extraction
+  namespace: documents
+spec:
+  scaleTargetRef: {name: document-extraction}
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          policies: [{type: Pods, value: 1, periodSeconds: 60}]
+        scaleDown:
+          stabilizationWindowSeconds: 0
+          policies: [{type: Pods, value: 1, periodSeconds: 60}]
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: document_extraction_scaling_desired_replicas
+        threshold: "1"
+        ignoreNullValues: "false"
+```
+
+For KEDA releases that require `metricName` in the Prometheus trigger, set it to `document_extraction_scaling_desired_replicas`. [KEDA Prometheus scaler](https://keda.sh/docs/latest/scalers/prometheus/)
+
+#### Horizontal Pod Autoscaler with Prometheus Adapter
+
+Add this external rule to the Prometheus Adapter configuration.
+
+```yaml
+externalRules:
+  - seriesQuery: 'document_extraction_scaling_desired_replicas'
+    resources: {namespaced: false}
+    name:
+      matches: '^document_extraction_scaling_desired_replicas$'
+      as: document_extraction_scaling_desired_replicas
+    metricsQuery: document_extraction_scaling_desired_replicas
+```
+
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: document-extraction
+  namespace: documents
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: document-extraction}
+  minReplicas: 2
+  maxReplicas: 10
+  behavior:
+    scaleUp:
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+    scaleDown:
+      stabilizationWindowSeconds: 0
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+  metrics:
+    - type: External
+      external:
+        metric: {name: document_extraction_scaling_desired_replicas}
+        target: {type: AverageValue, averageValue: "1"}
+```
+
+#### CloudWatch with an EC2 Auto Scaling group
+
+Set the group's minimum capacity to two and enable one-minute `GroupInServiceInstances` metrics. Every minute, have a collector publish `RunnableJobsWaiting` and `OldestWaitingJobAgeSeconds` in the `DocumentExtraction` CloudWatch namespace, dimensioned by `AutoScalingGroupName`. Take the maximum across successful scrapes for each gauge. Publish a zero only when a successful scrape reports it.
+
+| Alarm | Inputs and condition | Scaling action |
+| --- | --- | --- |
+| Scale out | Use 60-second `Maximum` samples `q` and `a` for the queue and age, and `n` for `GroupInServiceInstances`. Alarm when `IF((q > 5 * n) OR (a > 60), 1, 0)` is greater than `0` for one period. | Add one instance with a simple scaling policy and a 60-second cooldown. |
+| Scale in | Alarm when the 60-second `Maximum` for `RunnableJobsWaiting` is below `1` for ten out of ten periods. Set missing data to `notBreaching` on both alarms. | Remove one instance with a simple scaling policy. Set a cooldown of at least 60 seconds and allow time for the instance to drain. |
 
 ## Running from source
 

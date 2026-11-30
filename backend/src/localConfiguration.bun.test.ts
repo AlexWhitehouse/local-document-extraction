@@ -16,6 +16,18 @@ test("the installation owns the model request timeout and validates the operator
   expect(() => read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "bad" })).toThrow("MODEL_GATEWAY_REQUEST_TIMEOUT_MS");
 });
 
+test("metrics is opt-in and a non-loopback listener requires a bearer token", () => {
+  const enabled = { DOCUMENT_EXTRACTION_METRICS_PORT: "9091" };
+  const remote = { ...enabled, DOCUMENT_EXTRACTION_METRICS_HOST: "10.0.0.4" };
+
+  expect(read().metrics).toBeUndefined();
+  expect(read(enabled).metrics).toEqual({ host: "127.0.0.1", port: 9091, token: undefined });
+  expect(read({ ...enabled, DOCUMENT_EXTRACTION_METRICS_HOST: "::1" }).metrics?.host).toBe("::1");
+  expect(() => read(remote)).toThrow("DOCUMENT_EXTRACTION_METRICS_TOKEN is required");
+  expect(() => read({ ...remote, DOCUMENT_EXTRACTION_METRICS_TOKEN: "not a bearer token" })).toThrow("valid bearer token");
+  expect(read({ ...remote, DOCUMENT_EXTRACTION_METRICS_TOKEN: "scrape-token" }).metrics?.token).toBe("scrape-token");
+});
+
 test("a clean local install has usable private defaults and a secret-free public configuration", () => {
   const config = read();
   expect(config.stateDirectory).toBe("/tmp/document-extraction-config-test/.local");

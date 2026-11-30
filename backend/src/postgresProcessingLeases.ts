@@ -7,37 +7,72 @@ type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease;
 
 const leaseTables = ["document_packets", "jobs"] as const;
 
+const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
+
+const sequentialSlotAvailable = `NOT EXISTS (SELECT 1 FROM workspace_processing_slots s
+    WHERE s.workspace_id = j.workspace_id AND s.lease_expires_at > statement_timestamp())
+  AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.workspace_id = j.workspace_id
+    AND live.claim_token IS NOT NULL AND live.lease_expires_at > statement_timestamp())
+  AND NOT EXISTS (SELECT 1 FROM document_packets live WHERE live.workspace_id = j.workspace_id
+    AND live.claim_token IS NOT NULL AND live.lease_expires_at > statement_timestamp())`;
+
+function waitingForClaim(table: typeof leaseTables[number]) {
+  // The status and deletion predicates match the partial installation_due indexes.
+  const statuses = table === "document_packets" ? "'queued', 'processing', 'materializing'" : "'queued', 'processing'";
+
+  return `j.status IN (${statuses}) AND NOT j.deletion_requested
+    AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
+    AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= statement_timestamp())
+    AND (j.next_retry_at IS NULL OR j.next_retry_at <=
+      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`;
+}
+
+export async function readPostgresScalingQueue(db: PostgresDatabase) {
+  const waiting = leaseTables.map((table) => `
+    SELECT j.workspace_id, j.created_at FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
+    WHERE ${waitingForClaim(table)}`).join(" UNION ALL ");
+
+  const snapshot = await db.get<{ runnable: number; oldest_seconds: number; held_back: number }>(`
+    WITH waiting AS (${waiting}), per_workspace AS (
+      SELECT workspace_id, count(*) AS waiting, min(created_at) AS oldest
+      FROM waiting GROUP BY workspace_id
+    ), eligible AS (
+      SELECT j.waiting, j.oldest, CASE
+        WHEN NOT (${sequentialCalls}) THEN j.waiting
+        WHEN ${sequentialSlotAvailable} THEN 1
+        ELSE 0 END AS runnable
+      FROM per_workspace j LEFT JOIN workspace_model_configuration m USING (workspace_id)
+    )
+    SELECT COALESCE(sum(runnable), 0)::double precision AS runnable,
+      GREATEST(0, EXTRACT(epoch FROM statement_timestamp() -
+        min(oldest) FILTER (WHERE runnable > 0)::timestamptz))::double precision AS oldest_seconds,
+      COALESCE(sum(waiting - runnable), 0)::double precision AS held_back
+    FROM eligible`);
+
+  if (!snapshot) throw new Error("PostgreSQL did not return queue metrics.");
+
+  return snapshot;
+}
+
 export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number) {
   return {
     async claim(kind: "job" | "packet", limit: number): Promise<ClaimedJob[]> {
       const packets = kind === "packet";
       const table = packets ? "document_packets" : "jobs";
-      const statuses = packets ? "'queued', 'processing', 'materializing'" : "'queued', 'processing'";
       const attempt = packets ? "1" : "j.current_attempt + CASE WHEN j.status = 'processing' THEN 0 ELSE 1 END";
 
       const rows = await db.all<ClaimedJob>(
         `WITH candidates AS MATERIALIZED (
-           SELECT j.workspace_id, j.id, gen_random_uuid() AS token, (m.sequential_calls = 1) IS TRUE AS serial,
+           SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
              COALESCE(j.next_retry_at, j.created_at) AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
            FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
-           WHERE j.status IN (${statuses}) AND NOT j.deletion_requested
-             AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
-             AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= clock_timestamp())
-             AND (j.next_retry_at IS NULL OR j.next_retry_at <=
-               to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+           WHERE ${waitingForClaim(table)}
              AND EXISTS (
                SELECT 1 FROM machines machine JOIN installation_runtime runtime ON runtime.schema_release = machine.release
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
              )
-             AND (m.sequential_calls IS DISTINCT FROM 1 OR (
-               NOT EXISTS (SELECT 1 FROM workspace_processing_slots s
-                 WHERE s.workspace_id = j.workspace_id AND s.lease_expires_at > clock_timestamp())
-               AND NOT EXISTS (SELECT 1 FROM jobs live WHERE live.workspace_id = j.workspace_id
-                 AND live.claim_token IS NOT NULL AND live.lease_expires_at > clock_timestamp())
-               AND NOT EXISTS (SELECT 1 FROM document_packets live WHERE live.workspace_id = j.workspace_id
-                 AND live.claim_token IS NOT NULL AND live.lease_expires_at > clock_timestamp())
-             ))
+             AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable}))
            ORDER BY COALESCE(j.next_retry_at, j.created_at), j.id
            LIMIT $3 FOR NO KEY UPDATE OF j SKIP LOCKED FOR KEY SHARE OF w SKIP LOCKED
          ), slots AS (

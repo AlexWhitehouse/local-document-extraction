@@ -40,6 +40,7 @@ import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
 import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
+import { startLocalScalingMetrics } from "./localScalingMetrics";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
@@ -104,16 +105,21 @@ let runtimeReady = false;
 
 let departing = false;
 
+let shutdownObserved = false;
+
 const maintenanceRetryHeaders = { "retry-after": "15", "cache-control": "no-store" };
 
 const server = Bun.serve<{ workspaceId: string }>({
   fetch: async (request, bunServer) => {
+    const { pathname } = new URL(request.url);
+
+    if (pathname === "/metrics") return new Response(null, { status: 404 });
+
     if (!runtimeReady) {
       return errorResponse(503, "runtime_starting", "Local Bun Runtime is starting", { "retry-after": "1" });
     }
 
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
-    const { pathname } = new URL(request.url);
 
     const read = ["GET", "HEAD", "OPTIONS"].includes(request.method);
     const api = pathname.startsWith("/v1/") || pathname.startsWith("/api/auth/") || pathname === "/mcp" || pathname.startsWith("/mcp/");
@@ -570,6 +576,19 @@ const runtimeFetch = createLocalRuntimeFetchHandler({
   assetsDirectory,
 });
 
+const metricsServer = configuration.metrics && startLocalScalingMetrics(configuration.metrics, maintenancePostgres.db, () => {
+  const processing = localExtractionQueue.processingCounts();
+
+  return {
+    permitsInUse: processing.active,
+    permitsAvailable: processing.available,
+    activeJobs: processing.inFlight,
+    uploadsInProgress: localSubmissionAdmission.uploadsInProgress(),
+    webSocketConnections: server.pendingWebSockets,
+    draining: departing || shutdownObserved,
+  };
+});
+
 await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
 
 localExtractionRunner.notify();
@@ -578,7 +597,7 @@ deletionWorker.wake();
 
 runtimeReady = true;
 
-console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin })}`);
+console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, metricsPort: metricsServer?.port })}`);
 
 let interruptedDeparture: Promise<void> | undefined;
 
@@ -602,6 +621,8 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     clearInterval(machineHeartbeat);
 
     try {
+      await metricsServer?.stop(true);
+
       if (departing) {
         await localExtractionRunner.stopClaiming();
         await interruptDeparture();
@@ -635,8 +656,6 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     return server.stop(force);
   },
 });
-
-let shutdownObserved = false;
 
 const requestShutdown = () => {
   const completion = runtimeShutdown.request();
