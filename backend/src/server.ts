@@ -133,29 +133,32 @@ const server = Bun.serve<{ workspaceId: string }>({
 
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
-    const read = ["GET", "HEAD", "OPTIONS"].includes(request.method);
     const api = isApiPath(pathname);
+    const state = api ? await currentMachineState().catch(() => null) : null;
+    const maintenance = state?.maintenance ?? false;
 
-    if (read && pathname === "/v1/ready") {
-      const state = await machineRegistry.readiness(machineId).catch(() => null);
-
-      if (state?.maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
-
-      if (departing || !state?.registered || state.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+    if (api) {
+      if (!state?.registered) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
       if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
+
+      if (departing || shutdownObserved) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+    }
+
+    if (pathname === "/v1/ready" && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+      if (maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
+
+      if (state?.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
       return Response.json({ ready: true }, { headers: { "cache-control": "no-store" } });
     }
 
     if (request.method === "GET" && pathname === "/v1/config") {
       return Response.json(
-        { ...publicLocalConfiguration(configuration), maintenance: await machineRegistry.maintenance() },
+        { ...publicLocalConfiguration(configuration), maintenance },
         { headers: { "cache-control": "no-store" } },
       );
     }
-
-    const maintenance = api && await machineRegistry.maintenance();
 
     if (maintenance && !allowsMaintenanceRequest(request.method, pathname)) {
       return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
@@ -268,10 +271,13 @@ const machineId = crypto.randomUUID();
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
+async function currentMachineState() {
+  const state = await machineRegistry.readiness(machineId, coordination.release);
 
-const machineHeartbeat = setInterval(() => {
-  void machineRegistry.heartbeat(machineId).catch((error) => console.warn("Machine heartbeat failed", error));
-}, 15_000);
+  if (state && (!state.registered || !state.release_matches)) beginDeparture();
+
+  return state;
+}
 
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
@@ -682,14 +688,6 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
 
 await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
 
-localExtractionRunner.notify();
-
-deletionWorker.wake();
-
-runtimeReady = true;
-
-console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, metricsPort: metricsServer?.port })}`);
-
 let interruptedDeparture: Promise<void> | undefined;
 
 function interruptDeparture() {
@@ -772,20 +770,40 @@ process.on("SIGINT", requestShutdown);
 
 process.on("SIGTERM", requestShutdown);
 
-process.on("SIGUSR2", () => {
+function beginDeparture() {
   if (departing || shutdownObserved) return;
   departing = true;
-  void machineRegistry.drain(machineId).then(() => {
+  void machineRegistry.drain(machineId).catch((error) => {
+    console.warn("Could not record machine drain", error);
+  }).then(() => {
+    if (shutdownObserved) return;
+
     const timeout = setTimeout(() => {
       void interruptDeparture().catch((error) => console.warn("Could not release interrupted work", error));
     }, Math.max(0, shutdownTimeoutMs - 1_000));
 
     timeout.unref?.();
     requestShutdown();
-  }).catch((error) => {
-    departing = false;
-    console.error("Could not start machine drain", error);
   });
-});
+}
+
+process.on("SIGUSR2", beginDeparture);
 
 process.once("beforeExit", requestShutdown);
+
+const machineHeartbeat = setInterval(() => {
+  if (departing || shutdownObserved) return;
+
+  void machineRegistry.heartbeat(machineId).then(async (registered) => {
+    if (registered) await currentMachineState();
+    else beginDeparture();
+  }).catch((error) => console.warn("Machine heartbeat failed", error));
+}, 15_000);
+
+localExtractionRunner.notify();
+
+deletionWorker.wake();
+
+runtimeReady = true;
+
+console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, metricsPort: metricsServer?.port })}`);

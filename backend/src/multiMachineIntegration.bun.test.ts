@@ -305,14 +305,19 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
         return () => process.kill(child.pid, "SIGCONT");
       }
 
-      return { url, id, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage, pause };
+      return { url, id, exitCode: () => child.exitCode, metricsUrl: metricsPort ? `http://127.0.0.1:${metricsPort}/metrics` : undefined, stop, leave, manage, pause };
     }
 
-    async function submit(url: string) {
+    function submitRequest(url: string) {
       const form = new FormData();
       form.append("document", pdf, "coordination.pdf");
       form.append("template_id", template);
-      const submitted = await fetch(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
+
+      return fetch(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
+    }
+
+    async function submit(url: string) {
+      const submitted = await submitRequest(url);
       const body = await submitted.text();
       const response = parseJson(body);
 
@@ -334,7 +339,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     }, "a completed job");
 
     return {
-      db, pg, machines, start, submit, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, machines, start, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -529,9 +534,6 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     expect(await f.db.all("SELECT name, due FROM test_task_claims GROUP BY name, due HAVING COUNT(*) > 1")).toEqual([]);
 
     const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
-    const notReady = await fetch(mismatch.url + "/v1/ready");
-    expect(notReady.status).toBe(503);
-    expect(await notReady.json()).toMatchObject({ error: { code: "release_mismatch" } });
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
     expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
     const status = await b.manage("status");
@@ -539,6 +541,11 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     expect(status).toContain(b.id);
     expect(status).toContain(mismatch.id);
     expect(status).toContain("update this machine");
+
+    const notReady = await fetch(mismatch.url + "/v1/ready");
+    expect(notReady.status).toBe(503);
+    expect(await notReady.json()).toMatchObject({ error: { code: "release_mismatch" } });
+    expect(await until(async () => mismatch.exitCode(), "the mismatched machine to drain")).toBe(0);
     await b.manage("remove-machine", a.id);
     expect((await f.machines.list()).some(({ id }) => id === a.id)).toBe(false);
 
@@ -562,6 +569,43 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     const during = await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims");
     await Bun.sleep(taskIntervalMs * 2);
     expect(await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims")).toEqual(during);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
+  integration(`a running machine rejects submissions and drains after ${loss}`, async () => {
+    const f = await fixture();
+
+    try {
+      const a = await f.start("a");
+      expect((await fetch(a.url + "/v1/ready")).status).toBe(200);
+      const live = await openLive(a.url, f.cookie);
+
+      if (loss === "machine_unavailable") await f.machines.remove(a.id);
+      else await f.db.run("UPDATE installation_runtime SET schema_release = 'different'");
+
+      const response = await f.submitRequest(a.url);
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("15");
+      expect(await response.json()).toMatchObject({ error: { code: loss } });
+      expect(await f.db.get("SELECT 1 FROM jobs")).toBeNull();
+      await live.closed;
+      expect(await until(async () => a.exitCode(), "the invalid machine to drain")).toBe(0);
+    } finally {
+      await f.close();
+    }
+  }, 25_000);
+}
+
+integration("an idle machine drains when its heartbeat discovers its registration was removed", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await f.machines.remove(a.id);
+    expect(await until(async () => a.exitCode(), "the heartbeat to discover removal", 20_000)).toBe(0);
   } finally {
     await f.close();
   }

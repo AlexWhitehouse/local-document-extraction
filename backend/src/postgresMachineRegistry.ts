@@ -34,16 +34,13 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
          FROM machines m CROSS JOIN installation_runtime r ORDER BY m.started_at, m.id`,
       );
     },
-    async readiness(id: string) {
+    async readiness(id: string, runtimeRelease: string) {
       return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_matches: boolean }>(
         `SELECT r.maintenance, m.id IS NOT NULL AS registered, COALESCE(m.draining, false) AS draining,
-           (m.release = r.schema_release) IS TRUE AS release_matches
+           (m.release = $2 AND $2 = r.schema_release) IS TRUE AS release_matches
          FROM installation_runtime r LEFT JOIN machines m ON m.id = $1`,
-        id,
+        id, runtimeRelease,
       );
-    },
-    async maintenance() {
-      return (await db.get<{ maintenance: boolean }>("SELECT maintenance FROM installation_runtime WHERE singleton"))?.maintenance ?? false;
     },
     setMaintenance(enabled: boolean) {
       return db.run("UPDATE installation_runtime SET maintenance = $1 WHERE singleton", enabled);
