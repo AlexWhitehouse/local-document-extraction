@@ -25,8 +25,8 @@ export function managedServiceProcess(state: string, service: ManagedService) {
   return serviceProcess.pid;
 }
 
-export async function stopManagedServices(state: string) {
-  for (const service of ["objects", "postgres"] as const) {
+export async function stopManagedServices(state: string, services: readonly ManagedService[] = ["objects", "postgres"]) {
+  for (const service of services) {
     const pid = managedServiceProcess(state, service);
 
     if (!pid) continue;

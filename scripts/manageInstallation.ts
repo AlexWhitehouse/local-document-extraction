@@ -261,12 +261,17 @@ async function assertReady(origin: string) {
 export async function startInstallation(installation: Installation): Promise<Running> {
   const existing = await runningInstallation(installation.root);
   runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
+
+  const stoppedServices = (["objects", "postgres"] as const).filter(
+    (service) => !managedServiceProcess(installation.state, service),
+  );
+
   runServiceCommand(installation, "start");
 
   try {
     return await startApplication(installation);
   } catch (error) {
-    if (!existing) await stopManagedServices(installation.state);
+    if (!existing) await stopManagedServices(installation.state, stoppedServices);
     throw error;
   }
 }

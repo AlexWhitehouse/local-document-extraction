@@ -1,5 +1,6 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { totalmem, userInfo } from "node:os";
@@ -222,7 +223,15 @@ async function waitForService(probe: () => Promise<void>, log: string, running: 
   throw new Error(`Managed service did not become ready. Check ${log}.`);
 }
 
+type ServiceLaunch = { service: ManagedService; child: ChildProcess; pidFile?: string };
+
+function childRunning(child: ChildProcess) {
+  return child.exitCode === null && child.signalCode === null;
+}
+
 async function launch(
+  launches: ServiceLaunch[],
+  service: ManagedService,
   binary: string,
   args: string[],
   log: string,
@@ -232,19 +241,38 @@ async function launch(
 
   try {
     const child = spawn(binary, args, { cwd, env: environment, detached: true, stdio: ["ignore", file.fd, file.fd] });
+    const started: ServiceLaunch = { child, service };
+    launches.push(started);
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
       child.once("error", reject);
     });
     child.unref();
 
-    return child;
+    return started;
   } finally {
     await file.close();
   }
 }
 
-export async function startManagedServices(configuration: LocalConfiguration, binaryDirectory: string) {
+async function undoServiceLaunch({ child, service, pidFile }: ServiceLaunch) {
+  if (child.pid && childRunning(child)) {
+    child.ref();
+    const exit = once(child, "exit");
+    const force = setTimeout(() => child.kill("SIGKILL"), 30_000);
+
+    try {
+      child.kill(service === "postgres" ? "SIGINT" : "SIGTERM");
+      await exit;
+    } finally {
+      clearTimeout(force);
+    }
+  }
+
+  if (pidFile) await rm(pidFile, { force: true });
+}
+
+async function launchManagedServices(configuration: LocalConfiguration, binaryDirectory: string, launches: ServiceLaunch[]) {
   const { managedServices, objectStorage, postgresUrl: url, stateDirectory: state } = configuration;
 
   if (managedServices.length) {
@@ -269,11 +297,11 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
     await initializePostgres(state, binaries);
 
     if (!managedServiceProcess(state, "postgres")) {
-      const child = await launch(join(binaries, "postgres"), [
+      const { child } = await launch(launches, "postgres", join(binaries, "postgres"), [
         "-c", "listen_addresses=", "-k", socketDirectory(state), "-D", join(directory, "data"),
       ], log, { environment: { PATH: process.env.PATH, HOME: process.env.HOME } });
 
-      await waitForService(() => provisionPostgres(state, url), log, () => child.exitCode === null && child.signalCode === null);
+      await waitForService(() => provisionPostgres(state, url), log, () => childRunning(child));
     }
 
     await checkPostgres(managedPostgresSession(url));
@@ -296,7 +324,7 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
       const binary = join(binaryDirectory, "objects/rustfs");
 
       // RustFS splits volume expressions on spaces, including within a single argument.
-      const child = await launch(binary, [
+      const started = await launch(launches, "objects", binary, [
         "server", "--address", endpoint.host, "--console-address", "127.0.0.1:0", "./data",
       ], log, {
         cwd: directory,
@@ -310,12 +338,41 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
         },
       });
 
+      const { child } = started;
+
       if (!child.pid) throw new Error("RustFS did not report a process ID.");
-      await writeFile(managedServicePidFile(state, "objects"), `${child.pid}\n${binary}\n`, { mode: 0o600 });
-      await waitForService(() => ensureS3Bucket(objectStorage), log, () => child.exitCode === null && child.signalCode === null);
+      const pidFile = managedServicePidFile(state, "objects");
+      await writeFile(pidFile, `${child.pid}\n${binary}\n`, { mode: 0o600 });
+      started.pidFile = pidFile;
+      await waitForService(() => ensureS3Bucket(objectStorage), log, () => childRunning(child));
     } else {
       await checkS3Bucket(objectStorage);
     }
+  }
+}
+
+export async function startManagedServices(configuration: LocalConfiguration, binaryDirectory: string) {
+  const launches: ServiceLaunch[] = [];
+
+  try {
+    await launchManagedServices(configuration, binaryDirectory, launches);
+  } catch (error) {
+    const failures: unknown[] = [];
+
+    for (const started of launches.reverse()) {
+      try {
+        await undoServiceLaunch(started);
+      } catch (cleanupError) {
+        failures.push(cleanupError);
+      }
+    }
+
+    if (failures.length) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new AggregateError([error, ...failures], `${message} Managed service startup cleanup also failed.`);
+    }
+
+    throw error;
   }
 }
 
@@ -335,14 +392,7 @@ if (import.meta.main) {
         break;
       case "start":
         if (!binaries) throw new Error("Managed service binary directory is required.");
-
-        try {
-          await startManagedServices(configuration, binaries);
-        } catch (error) {
-          await stopManagedServices(stateDirectory);
-          throw error;
-        }
-
+        await startManagedServices(configuration, binaries);
         break;
       case "doctor":
         if (postgresUrl) await checkPostgres(postgresUrl);

@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseConfigurationValues } from "./sourceStorageSetup";
 import { inTerminal } from "./installerTestSupport";
 import { installManagedBinaries, packageManagedServices } from "./managedServiceAssets";
+import { managedServiceSettings } from "./managedServices";
 
 import {
   appendFile,
@@ -351,6 +352,45 @@ describe("macOS/Linux release installer", () => {
       if (await Bun.file(installedLauncher).exists()) passed(await command([installedLauncher, "stop"]));
     }
   }, 180_000);
+
+  test("a PID write failure reaps the new RustFS child and leaves existing PostgreSQL running", async () => {
+    const fixture = await mkdtemp(join(temporary, "service-rollback-"));
+    const binaryDirectory = join(fixture, "bin");
+    const objectDirectory = join(fixture, "services/objects");
+
+    const settings = {
+      ...(await managedServiceSettings(fixture, ["postgres", "objects"])),
+      DOCUMENT_EXTRACTION_STATE_DIR: fixture,
+    };
+
+    const serviceCommand = (action: string, managed = "postgres,objects") => command(
+      [process.execPath, "--no-env-file", join(repository, "scripts/managedServices.ts"), action, binaryDirectory],
+      { ...settings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: managed },
+    );
+
+    try {
+      await mkdir(join(binaryDirectory, "objects"), { recursive: true });
+      await symlink(join(root, "service-binaries/postgres"), join(binaryDirectory, "postgres"));
+      const duration = `10.${crypto.getRandomValues(new Uint32Array(1))[0]}`;
+      await writeFile(join(binaryDirectory, "objects/rustfs"), `#!/bin/sh\nexec /bin/sleep ${duration}\n`, { mode: 0o700 });
+      passed(await serviceCommand("start", "postgres"));
+      await mkdir(objectDirectory);
+      await writeFile(join(objectDirectory, "rustfs.pid"), "invalid PID record\n", { mode: 0o400 });
+
+      const result = await serviceCommand("start");
+      expect(result.code).toBe(1);
+      expect(result.output).toContain("EACCES");
+      expect(result.output).toContain("rustfs.pid");
+      expect((await serviceCommand("status", "postgres")).output).toContain("PostgreSQL: running");
+      await Bun.sleep(100);
+      const processes = await command(["ps", "-axww", "-o", "command="]);
+      passed(processes);
+      expect(processes.output.includes(`/bin/sleep ${duration}`)).toBe(false);
+    } finally {
+      await serviceCommand("stop");
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
 
   test("remote services are checked before saving and install without local service binaries", async () => {
     const runningConfig = parseConfigurationValues(await readFile(join(config, "config.env"), "utf8"));

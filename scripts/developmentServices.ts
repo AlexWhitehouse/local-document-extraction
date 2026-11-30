@@ -69,12 +69,7 @@ try {
         rustfsIntelDirectory: process.env.DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR,
       });
 
-      try {
-        await startManagedServices(configuration, binaries);
-      } catch (error) {
-        await stopManagedServices(state);
-        throw error;
-      }
+      await startManagedServices(configuration, binaries);
     }
 
     console.log(`Development PostgreSQL and RustFS are ready. Configuration: ${configFile}`);
