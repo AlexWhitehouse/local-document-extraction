@@ -190,6 +190,10 @@ test("cleanup sweeps a few buckets at a time and gives every due bucket a turn",
   const deleted: string[] = [];
   let inFlight = 0;
   let peak = 0;
+  // Hold each delete until four overlap, so the peak does not depend on runner speed.
+  let releaseBatch = () => {};
+
+  let batchStarted = new Promise<void>((resolve) => releaseBatch = resolve);
 
   const cleanup = createLocalSourceObjectCleanup({
     manifest,
@@ -199,8 +203,12 @@ test("cleanup sweeps a few buckets at a time and gives every due bucket a turn",
       delete: async (key) => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
-        await Bun.sleep(5);
+
+        if (inFlight === 4) releaseBatch();
+        await Promise.race([batchStarted, Bun.sleep(1_000)]);
         inFlight -= 1;
+
+        if (inFlight === 0) batchStarted = new Promise<void>((resolve) => releaseBatch = resolve);
 
         if (destinationId !== "dst_healthy") throw new Error("unreachable");
         deleted.push(key);
