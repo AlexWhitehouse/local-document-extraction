@@ -1,5 +1,5 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
@@ -83,11 +83,16 @@ export function createInstallationSourceFiles({
     const entry = cacheEntry(key);
 
     if (await cache.pin(entry, path)) return true;
+    const directory = dirname(path);
+    const created = await mkdir(directory, { recursive: true, mode: 0o700 });
+
+    if (created && await cache.pin(entry, path)) return true;
 
     if (key.endsWith("/source.retained")) return false;
     const value = await bytes(key);
 
     if (!value) return false;
+    await mkdir(directory, { recursive: true, mode: 0o700 });
     await writeFile(path, new Uint8Array(value), { mode: 0o600 });
     await cache.remember(entry, path, value.byteLength).catch(() => {});
 

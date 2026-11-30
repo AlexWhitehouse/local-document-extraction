@@ -10,7 +10,7 @@ import {
 } from "../../shared/json";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { relative, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -25,7 +25,7 @@ import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import type { EvaluationDocumentSourceAccess } from "./localEvaluations";
 import { createEvaluationStaging, evaluationStagingDirectory } from "./localEvaluationStaging";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
@@ -186,6 +186,7 @@ export function createLocalEvaluationDocuments({
       if (!read.ok) return { ok: false, reason: read.reason };
 
       try {
+        await mkdir(evaluationDirectory, { recursive: true, mode: 0o700 });
         const size = await writeBounded(read.stream(), destinationPath, maxBytes, signal);
 
         return { ok: true, mimeType: source.source_mime_type, size, name: source.source_name };
@@ -235,7 +236,8 @@ export function createLocalEvaluationDocuments({
         releaseStagedObject = upload.source.releaseStagedObject;
 
         const metadata = parseSaveMetadata(upload.metadata!);
-        const bytes = await Bun.file(temporaryPath).arrayBuffer();
+        const file = await restoreStagedSource(upload.source, sourceFileStore.staging);
+        const bytes = await file.arrayBuffer();
         const sourceName = upload.source.name.trim() || null;
         const mimeType = upload.source.mimeType;
 
@@ -289,7 +291,7 @@ export function createLocalEvaluationDocuments({
             workspaceId,
             documentId,
             mimeType,
-            path: temporaryPath,
+            file: new Blob([bytes]),
             signal,
           });
         } else {
@@ -782,7 +784,7 @@ async function publishOriginal({
   workspaceId,
   documentId,
   mimeType,
-  path,
+  file,
   signal,
 }: {
   objects?: LocalRetainedSourceObjects;
@@ -790,7 +792,7 @@ async function publishOriginal({
   workspaceId: string;
   documentId: string;
   mimeType: string;
-  path: string;
+  file: Blob;
   signal: AbortSignal;
 }): Promise<string> {
   if (!objects || !destination)
@@ -804,7 +806,7 @@ async function publishOriginal({
     workspaceId,
     ownerKind: OWNER_KIND,
     ownerId: documentId,
-    file: Bun.file(path),
+    file,
     mimeType,
     signal,
     onPrepareFailure: ({ error }) => {

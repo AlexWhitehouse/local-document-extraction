@@ -1,7 +1,7 @@
 import { readableFromWeb } from "./localWebStream";
 import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import Busboy from "busboy";
@@ -39,6 +39,8 @@ const ALLOWED_FIELDS: Record<Purpose, string[]> = {
   "evaluation-document": ["metadata"],
 };
 
+type TemporarySource = { temporaryPath: string; stagedObjectKey?: string };
+
 type LocalStreamedExtractRequest = {
   templateId: string | null;
   templateTags?: string[];
@@ -51,9 +53,8 @@ type LocalStreamedExtractRequest = {
     mimeType: string;
     name: string;
     size: number;
-    temporaryPath: string;
     releaseStagedObject?: () => Promise<void>;
-  };
+  } & TemporarySource;
 };
 
 type SubmissionOptions = {
@@ -244,7 +245,7 @@ export async function parseLocalMultipartSubmission({
       const { store, workspaceId } = staging;
       const key = await store.put({ workspaceId, purpose, file: Bun.file(temporaryPath), mimeType: document.mimeType });
 
-      return { ...result, releaseStagedObject: () => store.delete(key) };
+      return { ...result, stagedObjectKey: key, releaseStagedObject: () => store.delete(key) };
     };
 
     if (purpose === "template-assistance") {
@@ -332,5 +333,36 @@ export async function parseLocalMultipartSubmission({
     throw new HttpError(400, "invalid_multipart", error instanceof Error ? error.message : "Invalid multipart request");
   } finally {
     request.signal.removeEventListener("abort", aborted);
+  }
+}
+
+/** Working paths are disposable once the staging PUT has been acknowledged. */
+export async function restoreStagedSource({ temporaryPath, stagedObjectKey }: TemporarySource, staging?: SourceStaging) {
+  const file = Bun.file(temporaryPath);
+
+  if (!staging || !stagedObjectKey || await file.exists()) return file;
+  let durable: Blob | null;
+
+  try {
+    durable = await staging.open(stagedObjectKey);
+  } catch (error) {
+    if (!(error instanceof SourceObjectUnavailableError)) throw error;
+    throw new HttpError(503, "source_storage_unavailable", "The staged Source is temporarily unavailable.");
+  }
+
+  if (!durable) throw new HttpError(404, "source_missing", "The staged Source is missing.");
+  const directory = dirname(temporaryPath);
+  const restoring = resolve(directory, `restore-${crypto.randomUUID()}`);
+
+  try {
+    const bytes = new Uint8Array(await durable.arrayBuffer());
+
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(restoring, bytes, { mode: 0o600, flag: "wx" });
+    await rename(restoring, temporaryPath);
+
+    return Bun.file(temporaryPath);
+  } finally {
+    await rm(restoring, { force: true });
   }
 }

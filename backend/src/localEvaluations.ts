@@ -31,7 +31,7 @@ import { createEvaluationStaging } from "./localEvaluationStaging";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import type { LocalExtractionQueue } from "./localExtractionQueue";
-import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import {
   configurationMissing,
@@ -325,6 +325,7 @@ export function createLocalEvaluations({
     async handle(request: Request): Promise<Response> {
       let releaseStagedObject: (() => Promise<void>) | undefined;
       let path: string | undefined;
+      let stagedObjectKey: string | undefined;
       let transferred = false;
       let submissionKey: string | undefined;
       let ownsSubmission = false;
@@ -482,6 +483,7 @@ export function createLocalEvaluations({
           );
 
           path = upload.source.temporaryPath;
+          stagedObjectKey = upload.source.stagedObjectKey;
           releaseStagedObject = upload.source.releaseStagedObject;
           mimeType = upload.source.mimeType;
 
@@ -578,6 +580,7 @@ export function createLocalEvaluations({
 
           if (sourceStaging) {
             const key = await sourceStaging.put({ workspaceId, purpose: "evaluation", file: Bun.file(destinationPath), mimeType });
+            stagedObjectKey = key;
             releaseStagedObject = () => sourceStaging.delete(key);
           }
 
@@ -587,9 +590,15 @@ export function createLocalEvaluations({
           if (deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
         }
 
-        if (mimeType! === "application/pdf")
-          await countPdfSourceFilePages(path!, request.signal);
         const sourcePath = path!;
+        const source = { temporaryPath: sourcePath, stagedObjectKey };
+        const restoreSource = () => restoreStagedSource(source, sourceStaging);
+
+        if (mimeType! === "application/pdf") {
+          await restoreSource();
+          await countPdfSourceFilePages(sourcePath, request.signal);
+        }
+
         const sourceMimeType = mimeType!;
         const owner = randomUUID();
         const deadline = new AbortController();
@@ -816,7 +825,7 @@ export function createLocalEvaluations({
                             },
                           },
                           candidate.fields,
-                          Bun.file(sourcePath),
+                          await restoreSource(),
                           sourceMimeType,
                           deadline.signal,
                           (value) => {

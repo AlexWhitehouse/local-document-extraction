@@ -21,7 +21,7 @@ import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
-import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { openRetainedSource } from "./localRetainedSourceRead";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
@@ -576,7 +576,7 @@ export async function handleTemplateAssistance({
         const evidence = input.jobId ? evidenceSnapshot(store, input.jobId) : null;
 
         let source: { blob: Blob; mimeType: string } | undefined = multipart.source
-          ? { blob: Bun.file(multipart.source.temporaryPath), mimeType: multipart.source.mimeType }
+          ? { blob: await restoreStagedSource(multipart.source, product.sourceFileStore.staging), mimeType: multipart.source.mimeType }
           : undefined;
 
         if (input.useRetainedSource) {
@@ -615,6 +615,8 @@ export async function handleTemplateAssistance({
               }
             : null,
         };
+
+        if (multipart.source && source) source.blob = await restoreStagedSource(multipart.source, product.sourceFileStore.staging);
 
         const output = await assistTemplate(
           {

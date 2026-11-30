@@ -22,7 +22,7 @@ import { publicDocumentPacket } from "./localDocumentProcessingHttp";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { buildJobExportInWorker } from "./localJobExportWorker";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
   authorizeLocalProductRequest,
@@ -96,6 +96,7 @@ export function handleTemplateGeneration({
       releaseStagedObject = sample.source.releaseStagedObject;
 
       if (sample.source.mimeType === "application/pdf") {
+        await restoreStagedSource(sample.source, product.sourceFileStore.staging);
         await countLocalSourceFilePages(sample.source.mimeType, temporaryPath, signal);
       }
 
@@ -106,7 +107,7 @@ export function handleTemplateGeneration({
           workspaceId: workspace.id,
           requestTimeoutMs: modelGatewayRequestTimeoutMs,
         },
-        Bun.file(temporaryPath),
+        await restoreStagedSource(sample.source, product.sourceFileStore.staging),
         sample.source.mimeType,
         sample.instructions || "",
         signal,
@@ -317,6 +318,7 @@ export function handleLocalDocumentSubmission({
         let sourceByteSize: number;
         let sourceBytes: ArrayBuffer;
         let temporaryPath: string | null = null;
+        let stagedObjectKey: string | undefined;
         let releaseStagedObject: (() => Promise<void>) | undefined;
         let templateId: string | null;
         let templateTags: string[] = [];
@@ -338,6 +340,7 @@ export function handleLocalDocumentSubmission({
           sourceName = streamed.source.name.trim() || null;
           sourceByteSize = streamed.source.size;
           temporaryPath = streamed.source.temporaryPath;
+          stagedObjectKey = streamed.source.stagedObjectKey;
           releaseStagedObject = streamed.source.releaseStagedObject;
         } else {
           const validated = await validateExtractRequest(request, maximumBytes);
@@ -355,6 +358,10 @@ export function handleLocalDocumentSubmission({
 
           if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
+          if (temporaryPath && stagedObjectKey) {
+            await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging);
+          }
+
           let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath ?? sourceBytes!, signal);
 
           if (pages) validatePdfPageSelection(pages, sourceFilePageCount!);
@@ -370,7 +377,11 @@ export function handleLocalDocumentSubmission({
             : [];
 
           if (pages && !isPacket) {
-            const selected = await materializePdfPages(temporaryPath ? Bun.file(temporaryPath) : sourceBytes!, pages, signal);
+            const pdf = temporaryPath
+              ? await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging)
+              : sourceBytes!;
+
+            const selected = await materializePdfPages(pdf, pages, signal);
             sourceBytes = Uint8Array.from(selected).buffer;
             sourceFilePageCount = pages.length;
 
@@ -396,6 +407,10 @@ export function handleLocalDocumentSubmission({
           let retainedObjectKey: string | null = null;
           let sourceFileKey: string;
           let pendingPublication = false;
+
+          if (temporaryPath && stagedObjectKey) {
+            await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging);
+          }
 
           if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
             const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);

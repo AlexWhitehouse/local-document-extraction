@@ -631,3 +631,16 @@ goTest("a confirmed missing working Source fails with its own code", async () =>
     await f.close();
   }
 });
+
+goTest("the Go processor recreates its scratch root before running a durable extraction", async () => {
+  const f = await fixture("success", true);
+
+  try {
+    const job = await f.submit(false, false, false);
+    await rm(join(f.stateDirectory, "scratch"), { force: true, recursive: true });
+    await f.runner.run(job);
+    expect(f.store.getExtractionJobSummary(job.job_id)?.status).toBe("completed");
+  } finally {
+    await f.close();
+  }
+});

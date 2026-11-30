@@ -50,6 +50,7 @@ export async function startGoProcessor(
   await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
 
   const launch = async () => {
+    await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
     const cacheDirectory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-pages-`));
 
 
@@ -139,6 +140,7 @@ export async function startGoProcessor(
       const service = await processForRun();
       const { origin } = service;
       const id = randomBytes(24).toString("hex");
+      await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
       const directory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-`));
       sessions.set(id, createGoProcessingSession(context, options, directory));
 
