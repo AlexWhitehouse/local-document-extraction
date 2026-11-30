@@ -12,6 +12,7 @@ import { z } from "zod";
 import { parseJson, type JsonObject } from "../../../shared/json";
 import type { LocalMailMessage } from "../localMailSink";
 import { createMcpOperationStore } from "./operations";
+import { createMcpUploadStore } from "./uploads";
 import { actorFor } from "./grants";
 import { actorCanReadCosts } from "../localActor";
 import { createLocalAuth } from "../localAuth";
@@ -651,6 +652,29 @@ test("a product commit survives a lost control completion and a restarted operat
   const templates = await output(await app.mcp(token.access_token, "list_templates"));
   expect(z.array(z.object({ id: z.string() })).parse(templates.templates)).toHaveLength(1);
   expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
+});
+
+test("concurrent upload reservations enforce grant and installation quotas", async () => {
+  const app = await fixture();
+  await app.connect("workspace:read documents:submit");
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
+  const uploads = createMcpUploadStore(app.database, app.sourceFileStore.staging);
+  const reserve = () => uploads.create(actorFor(grant), "documents:submit");
+  const grantResults = await Promise.allSettled(Array.from({ length: 12 }, reserve));
+
+  expect(grantResults.filter(({ status }) => status === "fulfilled")).toHaveLength(10);
+
+  await app.database.run("UPDATE mcp_uploads SET status = 'consumed'");
+  await app.database.run(`INSERT INTO mcp_uploads (id,grant_id,workspace_id,scope,status,expires_at)
+    SELECT 'used-' || number, $1, $2, 'documents:submit', 'consumed', $3 FROM generate_series(1, 489) AS number`,
+    grant.id, grant.workspace_id, new Date(Date.now() + 60_000).toISOString());
+  const installationResults = await Promise.allSettled(Array.from({ length: 4 }, reserve));
+
+  expect(installationResults.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+
+  for (const result of [...grantResults, ...installationResults]) {
+    if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "mcp_upload_limit" });
+  }
 });
 
 test("concurrent operation preparation replays identical inputs and rejects changed inputs", async () => {

@@ -27,8 +27,8 @@ type Upload = {
 export type McpUploadStore = ReturnType<typeof createMcpUploadStore>;
 
 export function createMcpUploadStore(database: PostgresDatabase, staging: SourceStaging) {
-  async function get(id: string): Promise<Upload | null> {
-    return await database.get<Upload>("SELECT * FROM mcp_uploads WHERE id = $1", id);
+  async function get(id: string, connection = database): Promise<Upload | null> {
+    return await connection.get<Upload>("SELECT * FROM mcp_uploads WHERE id = $1", id);
   }
 
   async function remove(upload: Upload) {
@@ -71,21 +71,25 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
     async open(upload: Upload) {
       return upload.object_key ? staging.open(upload.object_key) : null;
     },
-    async create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
-      const now = new Date().toISOString();
-      const count = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads WHERE grant_id = $1 AND status != 'consumed' AND expires_at > $2", actor.grantId, now))?.count ?? 0;
+    create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
+      return database.transaction(async (database) => {
+        await database.run("SELECT pg_advisory_xact_lock(114758413, 2)");
 
-      const globalCount = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads u JOIN mcp_grants g ON g.id = u.grant_id WHERE u.expires_at > $1 AND g.expires_at > $1 AND g.revoked_at IS NULL", now))?.count ?? 0;
+        const now = new Date().toISOString();
+        const count = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads WHERE grant_id = $1 AND status != 'consumed' AND expires_at > $2", actor.grantId, now))?.count ?? 0;
 
-      if (count >= 10 || globalCount >= 500) throw new HttpError(429, "mcp_upload_limit", "Finish existing uploads before requesting another.");
-      const id = randomUUID();
+        const globalCount = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads u JOIN mcp_grants g ON g.id = u.grant_id WHERE u.expires_at > $1 AND g.expires_at > $1 AND g.revoked_at IS NULL", now))?.count ?? 0;
 
-      await database.run("INSERT INTO mcp_uploads(id,grant_id,workspace_id,scope,status,expires_at) VALUES ($1,$2,$3,$4,'pending',$5)", id, actor.grantId, actor.workspaceId, scope, new Date(Date.now() + 15 * 60_000).toISOString());
-      const upload = await get(id);
+        if (count >= 10 || globalCount >= 500) throw new HttpError(429, "mcp_upload_limit", "Finish existing uploads before requesting another.");
+        const id = randomUUID();
 
-      if (!upload) throw new Error("Upload request was not persisted");
+        await database.run("INSERT INTO mcp_uploads(id,grant_id,workspace_id,scope,status,expires_at) VALUES ($1,$2,$3,$4,'pending',$5)", id, actor.grantId, actor.workspaceId, scope, new Date(Date.now() + 15 * 60_000).toISOString());
+        const upload = await get(id, database);
 
-      return upload;
+        if (!upload) throw new Error("Upload request was not persisted");
+
+        return upload;
+      });
     },
     async claim(id: string): Promise<boolean> {
       return await database.run("UPDATE mcp_uploads SET status='uploading' WHERE id=$1 AND status='pending' AND expires_at > $2", id, new Date().toISOString()) === 1;
