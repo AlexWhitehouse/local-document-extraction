@@ -1,6 +1,6 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createLocalAuth } from "./localAuth";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
@@ -11,11 +11,10 @@ import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 const origin = "http://127.0.0.1:8787";
 
 async function fixture() {
-  const database = new Database(":memory:");
-  database.exec("PRAGMA foreign_keys = ON");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
-    database,
+    pool: database.pool,
     baseURL: origin,
     requireEmailVerification: false,
     adminEmails: ["admin@example.org"],
@@ -57,7 +56,7 @@ test("Application admins cannot bypass supported account capabilities through al
   try {
     const admin = await f.account("admin@example.org");
     const owner = await f.account("owner@example.org");
-    const workspace = f.control.createWorkspace({ userId: owner.id, name: "Retained" });
+    const workspace = await f.control.createWorkspace({ userId: owner.id, name: "Retained" });
 
     for (const [path, body] of [
       ["remove-user", { userId: owner.id }],
@@ -78,12 +77,12 @@ test("Application admins cannot bypass supported account capabilities through al
     }
 
     expect(
-      f.control.getAcceptedWorkspaceContext({ workspaceId: workspace.workspace_id, userId: owner.id }),
+      await f.control.getAcceptedWorkspaceContext({ workspaceId: workspace.workspace_id, userId: owner.id }),
     ).not.toBeNull();
-    expect(f.database.query("SELECT role FROM user WHERE id = ?").get(admin.id)).toEqual({ role: "admin" });
-    expect(f.database.query("SELECT count(*) AS count FROM user").get()).toEqual({ count: 2 });
+    expect(await f.database.get("SELECT role FROM \"user\" WHERE id = $1", admin.id)).toEqual({ role: "admin" });
+    expect(await f.database.get("SELECT COUNT(*)::integer AS count FROM \"user\"")).toEqual({ count: 2 });
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -118,7 +117,7 @@ test("password changes enforce the same complexity policy and preserve credentia
 
     expect(login.status).toBe(200);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -127,7 +126,7 @@ test("Workspace cookie mutations reject foreign and opaque browser origins befor
 
   try {
     const owner = await f.account("owner@example.org");
-    const workspace = f.control.createWorkspace({ userId: owner.id, name: "Protected" });
+    const workspace = await f.control.createWorkspace({ userId: owner.id, name: "Protected" });
     const url = `${origin}/v1/workspaces/${workspace.workspace_id}/api-key`;
 
     for (const headers of [
@@ -149,7 +148,7 @@ test("Workspace cookie mutations reject foreign and opaque browser origins befor
 
       expect(response.status).toBe(403);
       expect(
-        f.control.getAcceptedWorkspaceContext({ workspaceId: workspace.workspace_id, userId: owner.id })?.has_api_key,
+        (await f.control.getAcceptedWorkspaceContext({ workspaceId: workspace.workspace_id, userId: owner.id }))?.has_api_key,
       ).toBe(false);
     }
 
@@ -161,7 +160,7 @@ test("Workspace cookie mutations reject foreign and opaque browser origins befor
       expect(response.status).toBe(200);
     }
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -173,15 +172,15 @@ test("live subscribers lose delivery after membership removal, logout, expiry, o
 
     for (const reason of ["membership", "logout", "expiry", "ban"]) {
       const member = await f.account(`${reason}@example.org`);
-      const workspace = f.control.createWorkspace({ userId: admin.id, name: reason });
+      const workspace = await f.control.createWorkspace({ userId: admin.id, name: reason });
 
-      const invite = f.control.createInvitation({
+      const invite = await f.control.createInvitation({
         workspaceId: workspace.workspace_id,
         inviterUserId: admin.id,
         email: `${reason}@example.org`,
       });
 
-      f.control.acceptInvitation({ invitationId: invite.id, userId: member.id, userEmail: `${reason}@example.org` });
+      await f.control.acceptInvitation({ invitationId: invite.id, userId: member.id, userEmail: `${reason}@example.org` });
       const hub = createLocalLiveUpdateHub();
       const messages: string[] = [];
       const closes: number[] = [];
@@ -214,15 +213,13 @@ test("live subscribers lose delivery after membership removal, logout, expiry, o
         occurredAt: new Date().toISOString(),
       };
 
-      hub.broadcastWorkspaceContextInvalidation(event);
+      await hub.broadcastWorkspaceContextInvalidation(event);
       expect(messages).toHaveLength(1);
 
       if (reason === "membership") {
-        f.database
-          .query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
-          .run(workspace.workspace_id, member.id);
+        await f.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspace.workspace_id, member.id);
       } else if (reason === "expiry") {
-        f.database.query("UPDATE session SET expiresAt = 0 WHERE userId = ?").run(member.id);
+        await f.database.run("UPDATE \"session\" SET \"expiresAt\" = '2000-01-01T00:00:00Z' WHERE \"userId\" = $1", member.id);
       } else {
         const path = reason === "logout" ? "/api/auth/sign-out" : "/api/auth/admin/ban-user";
 
@@ -241,14 +238,14 @@ test("live subscribers lose delivery after membership removal, logout, expiry, o
         expect(response.status).toBe(200);
       }
 
-      hub.broadcastWorkspaceContextInvalidation(event);
+      await hub.broadcastWorkspaceContextInvalidation(event);
       expect(messages).toHaveLength(1);
       expect(closes).toEqual([1008]);
       expect(hub.diagnostics().connections.open).toBe(0);
       hub.closeAll();
     }
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -257,22 +254,20 @@ test("an expired invitation can be replaced while a live invitation still blocks
 
   try {
     const owner = await f.account("owner@example.org");
-    const workspace = f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
+    const workspace = await f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
     const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
-    const old = f.control.createInvitation(input);
-    expect(() => f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
-    f.database
-      .query("UPDATE workspace_invitations SET expires_at = ? WHERE id = ?")
-      .run("2000-01-01T00:00:00.000Z", old.id);
-    expect(f.control.listPendingInvitations({ email: input.email })).toEqual([]);
-    const replacement = f.control.createInvitation(input);
+    const old = await f.control.createInvitation(input);
+    expect(async () => await f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
+    await f.database.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", old.id);
+    expect(await f.control.listPendingInvitations({ email: input.email })).toEqual([]);
+    const replacement = await f.control.createInvitation(input);
     expect(replacement.id).not.toBe(old.id);
-    expect(f.control.listPendingInvitations({ email: input.email }).map((invite) => invite.id)).toEqual([
+    expect((await f.control.listPendingInvitations({ email: input.email })).map((invite) => invite.id)).toEqual([
       replacement.id,
     ]);
-    expect(() => f.control.createInvitation(input)).toThrow("pending invitation");
+    expect(async () => await f.control.createInvitation(input)).toThrow("pending invitation");
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -281,22 +276,21 @@ test("refresh allows the invitation itself and checks for conflicts only in its 
 
   try {
     const owner = await f.account("owner@example.org");
-    const workspace = f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
-    const otherWorkspace = f.control.createWorkspace({ userId: owner.id, name: "Other invitations" });
+    const workspace = await f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
+    const otherWorkspace = await f.control.createWorkspace({ userId: owner.id, name: "Other invitations" });
     const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
-    const invitation = f.control.createInvitation(input);
-    f.control.createInvitation({ ...input, workspaceId: otherWorkspace.workspace_id });
-    const refresh = () => f.control.refreshInvitation({ workspaceId: input.workspaceId, invitationId: invitation.id, userId: owner.id });
+    const invitation = await f.control.createInvitation(input);
+    await f.control.createInvitation({ ...input, workspaceId: otherWorkspace.workspace_id });
+    const refresh = async () => await f.control.refreshInvitation({ workspaceId: input.workspaceId, invitationId: invitation.id, userId: owner.id });
 
-    expect(refresh().id).toBe(invitation.id);
+    expect((await refresh()).id).toBe(invitation.id);
 
-    f.database.query("UPDATE workspace_invitations SET expires_at = ? WHERE id = ?")
-      .run("2000-01-01T00:00:00.000Z", invitation.id);
-    f.control.createInvitation(input);
-    f.database.query("UPDATE workspace_invitations SET status = 'pending' WHERE id = ?").run(invitation.id);
+    await f.database.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", invitation.id);
+    await f.control.createInvitation(input);
+    await f.database.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", invitation.id);
 
     expect(refresh).toThrow(expect.objectContaining({ code: "invite_exists" }));
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });

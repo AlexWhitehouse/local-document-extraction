@@ -7,10 +7,12 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { LocalAuth } from "./localAuth";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
-import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import { createLocalApplication } from "./localApplication";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { effectiveDocumentProcessingPolicy, validateDocumentProcessingSettings } from "./workspaceDocumentProcessing";
+import { createPostgresWorkspaceProcessingSettingsStore, effectiveDocumentProcessingPolicy, validateDocumentProcessingSettings } from "./workspaceDocumentProcessing";
 
 const cleanups: Array<() => void> = [];
 
@@ -25,32 +27,29 @@ const temporaryState = () => {
   return directory;
 };
 
-test("processing defaults are disabled and all four settings combinations persist independently of effective policy", () => {
-  const stateDirectory = temporaryState();
+test("processing defaults are disabled and all four settings combinations persist independently of effective policy", async () => {
+  await using database = await createTestControlDatabase();
   const workspaceId = "workspace_a";
-  let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  expect(store.getDocumentProcessingSettings()).toEqual({ enable_smart_splitting: false, exclude_blank_pages: false });
+  let store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId));
+  expect(await store.getDocumentProcessingSettings()).toEqual({ enable_smart_splitting: false, exclude_blank_pages: false });
 
   for (const enable_smart_splitting of [false, true])
     for (const exclude_blank_pages of [false, true]) {
       const settings = { enable_smart_splitting, exclude_blank_pages };
-      expect(store.putDocumentProcessingSettings(settings)).toEqual(settings);
-      store.close();
-      store = openLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
-      expect(store.getDocumentProcessingSettings()).toEqual(settings);
+      expect(await store.putDocumentProcessingSettings(settings)).toEqual(settings);
+      store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId));
+      expect(await store.getDocumentProcessingSettings()).toEqual(settings);
       const snapshot = effectiveDocumentProcessingPolicy(settings);
       expect(snapshot).toEqual({
         enable_smart_splitting,
         exclude_blank_pages: enable_smart_splitting && exclude_blank_pages,
       });
-      store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: false });
+      await store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: false });
       expect(snapshot).toEqual({
         enable_smart_splitting,
         exclude_blank_pages: enable_smart_splitting && exclude_blank_pages,
       });
     }
-
-  store.close();
 
   for (const invalid of [
     null,
@@ -66,7 +65,8 @@ test("processing defaults are disabled and all four settings combinations persis
 
 test("workspace members can read lazy default policy; only owners and admins can change it", async () => {
   const stateDirectory = temporaryState();
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  await using database = await createTestControlDatabase();
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   cleanups.push(registry.closeAll);
 
   const auth: LocalAuth = {
@@ -79,11 +79,11 @@ test("workspace members can read lazy default policy; only owners and admins can
   };
 
   const workspaceControl = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       workspaceId === "workspace_a" && isWorkspaceRole(userId)
         ? workspaceFixture({ id: workspaceId, name: "A", role: userId })
         : null,
-    hasPendingStarterTemplateBootstrap: () => false,
+    hasPendingStarterTemplateBootstrap: async () => false,
   });
 
   const application = createLocalApplication({
@@ -91,6 +91,9 @@ test("workspace members can read lazy default policy; only owners and admins can
     stateDirectory,
     workspaceControl,
     productStoreRegistry: registry,
+    sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+    readSharedProcessingSettings: (workspaceId) =>
+      createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId)).getDocumentProcessingSettings(),
   });
 
   const request = (method: string, role: string, settings?: JsonValue) => {
@@ -128,4 +131,24 @@ test("workspace members can read lazy default policy; only owners and admins can
   }
 
   expect((await request("POST", "owner", settings)).status).toBe(405);
+});
+
+test("an approval commits its settings and receipt together and a stale approval leaves neither", async () => {
+  await using database = await createTestControlDatabase();
+  const store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, "workspace_a"));
+  const expected = await store.getDocumentProcessingSettings();
+  const settings = { enable_smart_splitting: true, exclude_blank_pages: true };
+  const approval = { id: "approval", inputHash: "inputs", expected };
+
+  await store.putDocumentProcessingSettings({ ...expected, exclude_blank_pages: true });
+  await expect(store.putDocumentProcessingSettings(settings, approval)).rejects.toMatchObject({ code: "mcp_approval_stale" });
+  expect(await store.getMcpOperationReceipt(approval.id)).toBeNull();
+
+  await store.putDocumentProcessingSettings(expected);
+  expect(await store.putDocumentProcessingSettings(settings, approval)).toEqual(settings);
+  expect(await store.getMcpOperationReceipt(approval.id)).toEqual(settings);
+
+  await store.putDocumentProcessingSettings(expected);
+  expect(await store.putDocumentProcessingSettings(settings, approval)).toEqual(settings);
+  expect(await store.getDocumentProcessingSettings()).toEqual(expected);
 });

@@ -1,22 +1,23 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, readJobAdmission } from "./testing/responseFixture";
 
 import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
-import { createLocalSourceFileRetention } from "./localSourceFileRetention";
+
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
@@ -39,7 +40,7 @@ async function apiKeyHarness({
   sourceRetentionDisabled?: boolean;
   sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
 } = {}) {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "retained-source-files-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-files-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
 
   const workspaces = new Map<string, Workspace>(
@@ -63,11 +64,11 @@ async function apiKeyHarness({
   cleanups.push(registry.closeAll);
 
   for (const workspace of workspaces.values()) {
-    configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+    await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
     const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
     try {
-      lease.store.createTemplate({
+      await lease.store.createTemplate({
         templateId: "tpl_invoice",
         name: "Invoice",
         description: null,
@@ -84,9 +85,9 @@ async function apiKeyHarness({
   const application = createLocalApplication({
     auth: { handler: async () => new Response(null), getSession: async () => null },
     workspaceControl: workspaceControlFixture({
-      authorizeApiKey: ({ apiKey }: { apiKey: string }) => workspaces.get(apiKey) ?? null,
-      hasPendingStarterTemplateBootstrap: () => false,
-      workspaceExists: () => true,
+      authorizeApiKey: async ({ apiKey }: { apiKey: string }) => workspaces.get(apiKey) ?? null,
+      hasPendingStarterTemplateBootstrap: async () => false,
+      workspaceExists: async () => true,
     }),
     stateDirectory,
     productStoreRegistry: registry,
@@ -197,7 +198,7 @@ test("retrieval distinguishes missing and unavailable originals and never crosse
 
   failOpen = false;
   const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  const key = lease.store.getRetainedSourceFile(jobId)!.source_file_key;
+  const key = (await lease.store.getRetainedSourceFile(jobId))!.source_file_key;
   lease.release();
   await harness.sourceFiles.delete(key);
   const missing = await harness.call(`/jobs/${jobId}/source`);
@@ -224,8 +225,8 @@ test("processing completion and the terminal sweep keep retained originals; Docu
     enqueued_at: new Date().toISOString(),
   });
   const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  const key = lease.store.getRetainedSourceFile(retainedJob)!.source_file_key;
-  expect(lease.store.getExtractionJob(retainedJob)).toMatchObject({ status: "completed", source_retained: true });
+  const key = (await lease.store.getRetainedSourceFile(retainedJob))!.source_file_key;
+  expect(await lease.store.getExtractionJob(retainedJob)).toMatchObject({ status: "completed", source_retained: true });
   lease.release();
   expect(await harness.sourceFiles.read(key)).not.toBeNull();
 
@@ -244,16 +245,16 @@ test("processing completion and the terminal sweep keep retained originals; Docu
 });
 
 test("Workspace owners and admins control source retention through the session-only settings route", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "retained-source-settings-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-settings-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = new Database(":memory:");
-  cleanups.push(() => database.close());
+  const database = await createTestControlDatabase();
+  cleanups.push(async () => await database.close());
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -293,15 +294,15 @@ test("Workspace owners and admins control source retention through the session-o
     verificationLinks,
   });
 
-  const workspace = workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id, userName: "Ada" })[0]!;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id, userName: "Ada" }))[0]!;
 
-  const invitation = workspaceControl.createInvitation({
+  const invitation = await workspaceControl.createInvitation({
     workspaceId: workspace.id,
     inviterUserId: owner.session.id,
     email: "grace@example.com",
   });
 
-  workspaceControl.acceptInvitation({
+  await workspaceControl.acceptInvitation({
     invitationId: invitation.id,
     userId: member.session.id,
     userEmail: "grace@example.com",
@@ -331,7 +332,7 @@ test("Workspace owners and admins control source retention through the session-o
     retains_new_originals: false,
   });
   expect(
-    workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: owner.session.id })
+    (await workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: owner.session.id }))
       ?.source_retention_disabled,
   ).toBe(true);
   await expect(put(createFetchRequest(application, member.cookie), false)).rejects.toMatchObject({ status: 403 });

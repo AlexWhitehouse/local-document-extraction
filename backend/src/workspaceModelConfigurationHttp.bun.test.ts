@@ -1,16 +1,16 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { fetchFixture } from "./testing/fetchFixture";
 import { fixtureRequestInit, textRequestBody } from "./testing/requestFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { LocalAuth } from "./localAuth";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { testWorkspaceModelConnection } from "./workspaceModelConfigurationHttp";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -30,8 +30,8 @@ const draft = {
   supports_structured_output: false,
 };
 
-function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void } = {}) {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "workspace-model-http-"));
+async function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void } = {}) {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-http-"));
   cleanups.push(() => rmSync(stateDirectory, { recursive: true, force: true }));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
@@ -54,10 +54,10 @@ function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId:
   });
 
   const workspaceControl = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       workspaceId === workspace.id && isWorkspaceRole(userId) ? { ...workspace, role: userId } : null,
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "inbound-key" ? workspace : null),
-    hasPendingStarterTemplateBootstrap: () => false,
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "inbound-key" ? workspace : null),
+    hasPendingStarterTemplateBootstrap: async () => false,
   });
 
   const liveUpdateHub = createLocalLiveUpdateHub();
@@ -94,7 +94,7 @@ function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId:
 }
 
 test("session-only, role-redacted configuration CRUD uses conditional, write-only, no-store responses", async () => {
-  const { stateDirectory, application, request, events } = fixture();
+  const { stateDirectory, application, request, events } = await fixture();
 
   for (const role of ["owner", "admin", "member"]) {
     const blank = await request("GET", undefined, { cookie: role });
@@ -170,33 +170,41 @@ test("session-only, role-redacted configuration CRUD uses conditional, write-onl
 test("cached Workspace concurrency follows committed saves and clears without rereading per pass", async () => {
   let reads = 0;
   // Invoked only after `limits` is initialized below, once a change commits.
-  const harness = fixture({ onWorkspaceModelConfigurationChanged: (workspaceId) => limits.invalidate(workspaceId) });
+  const harness = await fixture({ onWorkspaceModelConfigurationChanged: (workspaceId) => limits.invalidate(workspaceId) });
+
+  let notify: (() => void) | undefined;
 
   const limits = createLocalWorkspaceConcurrencyLimits({
-    read: (workspaceId) => {
+    onUpdated: () => notify?.(),
+    read: async (workspaceId) => {
       reads += 1;
       const lease = harness.registry.acquire({ workspaceId, mode: "existing" });
 
       if (!lease) return null;
 
       try {
-        return lease.store.getModelConfiguration()?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
+        return (await lease.store.getModelConfiguration())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
       } finally {
         lease.release();
       }
     },
   });
 
-  // Missing product data is not cached.
-  expect(limits.get("workspace_a")).toBe(1);
-  expect(limits.get("workspace_a")).toBe(1);
-  expect(reads).toBe(2);
+  async function readLimit(expected: number, expectedReads: number) {
+    const ready = Promise.withResolvers<void>();
+    notify = ready.resolve;
+    expect(limits.get("workspace_a")).toBe(1);
+    expect(limits.get("workspace_a")).toBe(1);
+    expect(reads).toBe(expectedReads);
+    await ready.promise;
+    expect(limits.get("workspace_a")).toBe(expected);
+  }
+
+  await readLimit(Number.MAX_SAFE_INTEGER, 1);
 
   const created = await harness.request("PUT", { ...draft, sequential_calls: true }, { "if-none-match": "*" });
   expect(created.status).toBe(201);
-  expect(limits.get("workspace_a")).toBe(1);
-  expect(limits.get("workspace_a")).toBe(1);
-  expect(reads).toBe(3);
+  await readLimit(1, 2);
 
   const { credential: _credential, ...preserve } = draft;
 
@@ -207,19 +215,17 @@ test("cached Workspace concurrency follows committed saves and clears without re
   );
 
   expect(updated.status).toBe(200);
-  expect(limits.get("workspace_a")).toBe(Number.MAX_SAFE_INTEGER);
-  expect(reads).toBe(4);
-  // A rejected change commits nothing and keeps the cached value.
+  await readLimit(Number.MAX_SAFE_INTEGER, 3);
   expect((await harness.request("DELETE", undefined, { "if-match": '"stale"' })).status).toBe(412);
   expect(limits.get("workspace_a")).toBe(Number.MAX_SAFE_INTEGER);
-  expect(reads).toBe(4);
+  expect(reads).toBe(3);
   expect((await harness.request("DELETE", undefined, { "if-match": updated.headers.get("etag")! })).status).toBe(204);
-  expect(limits.get("workspace_a")).toBe(Number.MAX_SAFE_INTEGER);
-  expect(reads).toBe(5);
+  await readLimit(Number.MAX_SAFE_INTEGER, 4);
+
 });
 
 test("reloading over HTTP supplies a usable version for changing the model", async () => {
-  const { application, request } = fixture();
+  const { application, request } = await fixture();
   expect((await request("PUT", draft, { "if-none-match": "*" })).status).toBe(201);
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: application });
   cleanups.push(() => {
@@ -248,22 +254,22 @@ test("reloading over HTTP supplies a usable version for changing the model", asy
 });
 
 test("changing only the extraction model from a loaded record keeps the stored API key and task models", async () => {
-  const { request, registry, events } = fixture();
+  const { request, registry, events } = await fixture();
   const assistant_model = { model_name: "assistant/model", supports_pdf_input: true, supports_structured_output: false };
   const created = await request("PUT", { ...draft, assistant_model }, { "if-none-match": "*" });
   expect(created.status).toBe(201);
 
-  const stored = () => {
+  const stored = async () => {
     const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
 
     try {
-      return lease.store.getModelConfiguration()!;
+      return (await lease.store.getModelConfiguration())!;
     } finally {
       lease.release();
     }
   };
 
-  const before = stored();
+  const before = await stored();
   const loaded = await request("GET");
   const etag = loaded.headers.get("etag")!;
   const record = await loaded.json();
@@ -281,7 +287,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
 
   for (const role of ["member", "outsider"])
     expect((await request("PUT", body, { "if-match": etag, cookie: role })).status).toBe(403);
-  expect(stored().revision).toBe(before.revision);
+  expect((await stored()).revision).toBe(before.revision);
 
   const saved = await request("PUT", body, { "if-match": etag, cookie: "admin" });
   expect(saved.status).toBe(200);
@@ -293,7 +299,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
     classification_model: null,
     credential_status: "configured",
   });
-  const after = stored();
+  const after = await stored();
   expect(after.credential_ciphertext).toBe(before.credential_ciphertext);
   expect(after.gateway_url).toBe(draft.gateway_url);
   expect(events.at(-1)).toContain("model_configuration_changed");
@@ -303,7 +309,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
 });
 
 test("blank and unreadable configurations fail admission before parsing or creating a Source/job, and remain repairable", async () => {
-  const { stateDirectory, application, request, registry } = fixture();
+  const { stateDirectory, application, request, registry } = await fixture();
 
   const submit = () =>
     application(
@@ -328,7 +334,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect(await (await request("GET")).json()).toMatchObject({ configured: true, credential_status: "unavailable" });
   expect(await (await request("GET", undefined, { cookie: "member" })).json()).toEqual({ configured: true });
   const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  expect(lease.store.getExtractionJobCounts().total).toBe(0);
+  expect((await lease.store.getExtractionJobCounts()).total).toBe(0);
   lease.release();
   expect(readdirSync(stateDirectory)).not.toContain("source-files");
   const { credential: _credential, ...preserve } = draft;
@@ -340,7 +346,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
 });
 
 test("connection testing sends one minimal POST, never persists, and can conditionally reuse a saved credential", async () => {
-  const { request, stateDirectory } = fixture();
+  const { request, stateDirectory } = await fixture();
   const calls: Array<{ url: string; init?: RequestInit }> = [];
 
   const spy = spyOn(globalThis, "fetch").mockImplementation(

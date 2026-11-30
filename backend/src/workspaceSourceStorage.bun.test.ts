@@ -1,24 +1,26 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readJobAdmission } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
+
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
-import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+
 import type { LocalWorkspace } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createS3SourceObjectStore, probeS3SourceStorage, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { startFakeS3Server } from "./testing/fakeS3Server";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
@@ -56,7 +58,7 @@ async function harness({
   probe?: (configuration: S3SourceStorageConfiguration) => Promise<void>;
 } = {}) {
   const installationS3 = fakeBucket();
-  const stateDirectory = await mkdtemp(join(tmpdir(), "workspace-source-storage-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-storage-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
 
   const workspace = workspaceFixture({
@@ -68,11 +70,11 @@ async function harness({
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
-  configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
+  await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
   const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
 
   try {
-    lease.store.createTemplate({
+    await lease.store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -83,8 +85,8 @@ async function harness({
     lease.release();
   }
 
-  const controlDatabase = new Database(":memory:");
-  cleanups.push(() => controlDatabase.close());
+  const controlDatabase = await createTestControlDatabase();
+  cleanups.push(async () => await controlDatabase.close());
   const manifest = createLocalSourceObjectManifest(controlDatabase);
 
   const destinations = createLocalSourceStorageDestinations({
@@ -116,7 +118,7 @@ async function harness({
     manifest,
     destinations,
     installation: installationBucket ? installation : undefined,
-    namespace: manifest.namespace(),
+    namespace: await manifest.namespace(),
     overridesEnabled,
     createStore: (configuration) => {
       createdStores.push(`${configuration.bucket}:${configuration.accessKeyId}`);
@@ -128,10 +130,10 @@ async function harness({
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
 
   const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
-    getAcceptedWorkspaceContext: ({ workspaceId }) => (workspaceExists && workspaceId === WORKSPACE_ID ? workspace : null),
-    hasPendingStarterTemplateBootstrap: () => false,
-    workspaceExists: () => workspaceExists,
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
+    getAcceptedWorkspaceContext: async ({ workspaceId }) => (workspaceExists && workspaceId === WORKSPACE_ID ? workspace : null),
+    hasPendingStarterTemplateBootstrap: async () => false,
+    workspaceExists: async () => workspaceExists,
   });
 
   const application = createLocalApplication({
@@ -229,11 +231,11 @@ async function harness({
       }),
     );
 
-  const retainedKey = (jobId: string) => {
+  const retainedKey = async (jobId: string) => {
     const current = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
 
     try {
-      return current.store.getRetainedSourceFile(jobId)!.retained_object_key!;
+      return (await current.store.getRetainedSourceFile(jobId))!.retained_object_key!;
     } finally {
       current.release();
     }
@@ -366,7 +368,7 @@ test("revisions never repeat, so a stale ETag cannot change a bucket saved after
   expect(replacement.headers.get("etag")).toBe('"source-storage-2"');
   expect((await h.settings("", { method: "DELETE", headers: { "if-match": '"source-storage-1"' } })).status).toBe(412);
   expect((await h.save(bucketSettings(second.endpoint), { "if-match": '"source-storage-1"' })).status).toBe(412);
-  expect(h.destinations.current(WORKSPACE_ID)).toMatchObject({ revision: 2 });
+  expect(await h.destinations.current(WORKSPACE_ID)).toMatchObject({ revision: 2 });
 });
 
 test("members cannot read or change storage settings, and the retention summary reports where originals go", async () => {
@@ -396,7 +398,7 @@ test("a member removed or demoted while the bucket test runs cannot save it", as
 
   const saved = await h.save(bucketSettings("http://storage.internal:9000"), { "if-none-match": "*" });
   expect(await errorCode(saved)).toBe("insufficient_workspace_role");
-  expect(h.destinations.current(WORKSPACE_ID)).toBeNull();
+  expect(await h.destinations.current(WORKSPACE_ID)).toBeNull();
 });
 
 test("a failed bucket test saves nothing and names the stage that failed", async () => {
@@ -415,7 +417,7 @@ test("a failed bucket test saves nothing and names the stage that failed", async
 
   const saved = await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" });
   expect(saved.status).toBe(422);
-  expect(h.destinations.current(WORKSPACE_ID)).toBeNull();
+  expect(await h.destinations.current(WORKSPACE_ID)).toBeNull();
 
   tenant.state.down = false;
 
@@ -496,12 +498,12 @@ test("new originals go to the Workspace bucket, and a new location leaves earlie
   const second = fakeBucket();
 
   const installationJob = await h.submit();
-  expect(h.installationS3.objects.has(h.retainedKey(installationJob))).toBe(true);
+  expect(h.installationS3.objects.has(await h.retainedKey(installationJob))).toBe(true);
 
   expect((await h.save(bucketSettings(first.endpoint), { "if-none-match": "*" })).status).toBe(200);
   const firstJob = await h.submit();
-  const firstKey = h.retainedKey(firstJob);
-  expect(firstKey).toStartWith(`tenant/${h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/jobs/${firstJob}/`);
+  const firstKey = await h.retainedKey(firstJob);
+  expect(firstKey).toStartWith(`tenant/${await h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/jobs/${firstJob}/`);
   expect(first.objects.has(firstKey)).toBe(true);
   expect(h.installationS3.objects.has(firstKey)).toBe(false);
 
@@ -513,7 +515,7 @@ test("new originals go to the Workspace bucket, and a new location leaves earlie
   expect(moved.headers.get("etag")).toBe('"source-storage-2"');
   expect(await body(moved)).toMatchObject({ previous_locations_pending: 1 });
   const secondJob = await h.submit();
-  expect(second.objects.has(h.retainedKey(secondJob))).toBe(true);
+  expect(second.objects.has(await h.retainedKey(secondJob))).toBe(true);
 
   // Every original is still served from the bucket it was written to.
   for (const jobId of [installationJob, firstJob, secondJob]) {
@@ -535,17 +537,17 @@ test("an upload that starts before the bucket moves finishes in the bucket it st
   const second = fakeBucket();
   expect((await h.save(bucketSettings(first.endpoint), { "if-none-match": "*" })).status).toBe(200);
 
-  const firstDestination = h.destinations.current(WORKSPACE_ID)!.id;
+  const firstDestination = (await h.destinations.current(WORKSPACE_ID))!.id;
   const upload = await h.submitPaused();
   await Bun.sleep(20);
   expect((await h.save(bucketSettings(second.endpoint), { "if-match": '"source-storage-1"' })).status).toBe(200);
   // Long after the move, cleanup still keeps the retired bucket the paused upload holds.
   await h.cleanupAt(Date.now() + LATER).run();
-  expect(h.destinations.get(firstDestination)).not.toBeNull();
+  expect(await h.destinations.get(firstDestination)).not.toBeNull();
   upload.resume();
   const response = await upload.response;
   expect(response.status).toBe(202);
-  const key = h.retainedKey((await readJobAdmission(response)).job_id);
+  const key = await h.retainedKey((await readJobAdmission(response)).job_id);
   expect(first.objects.has(key)).toBe(true);
   expect(second.objects.has(key)).toBe(false);
 });
@@ -597,7 +599,7 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
   const h = await harness();
   const tenant = fakeBucket();
   expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
-  const destinationId = h.destinations.current(WORKSPACE_ID)!.id;
+  const destinationId = (await h.destinations.current(WORKSPACE_ID))!.id;
   const jobId = await h.submit();
 
   const rotated = await h.save(bucketSettings(tenant.endpoint, { access_key_id: "rotated-access-key" }), {
@@ -605,7 +607,7 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
   });
 
   expect(rotated.status).toBe(200);
-  expect(h.destinations.current(WORKSPACE_ID)).toMatchObject({ id: destinationId, revision: 2, accessKeyIdHint: "…-key" });
+  expect(await h.destinations.current(WORKSPACE_ID)).toMatchObject({ id: destinationId, revision: 2, accessKeyIdHint: "…-key" });
 
   // The region only signs requests, so correcting it keeps the destination and its objects.
   const corrected = await h.save(bucketSettings(tenant.endpoint, { region: "us-west-1", access_key_id: "rotated-access-key" }), {
@@ -613,7 +615,7 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
   });
 
   expect(await body(corrected)).toMatchObject({ override: { region: "us-west-1", revision: 3 } });
-  expect(h.destinations.current(WORKSPACE_ID)).toMatchObject({ id: destinationId, location: { region: "us-west-1" } });
+  expect(await h.destinations.current(WORKSPACE_ID)).toMatchObject({ id: destinationId, location: { region: "us-west-1" } });
   expect((await h.api(`/jobs/${jobId}/source`)).status).toBe(200);
   expect(h.createdStores.filter((store) => store.startsWith("tenant-documents:"))).toEqual([
     "tenant-documents:tenant-access-key",
@@ -637,7 +639,7 @@ test("an unreachable Workspace bucket does not hold up cleanup or reads for the 
   const h = await harness();
   const tenant = fakeBucket();
   const installationJob = await h.submit();
-  const installationKey = h.retainedKey(installationJob);
+  const installationKey = await h.retainedKey(installationJob);
   expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
   const tenantJobs = [await h.submit(), await h.submit()];
   tenant.state.down = true;
@@ -648,31 +650,31 @@ test("an unreachable Workspace bucket does not hold up cleanup or reads for the 
   await h.cleanupAt(Date.now() + LATER).run();
   expect(h.installationS3.objects.has(installationKey)).toBe(false);
   // The failing bucket stops at its first failure in a sweep; both entries stay queued for retry.
-  expect(h.manifest.counts().deleting).toBe(2);
+  expect((await h.manifest.counts()).deleting).toBe(2);
 
   // Read slots are per bucket: a saturated Workspace bucket leaves the installation's untouched.
-  h.manifest.prepare({
+  await h.manifest.prepare({
     objectKey: "tenant/held.pdf",
-    destinationId: h.destinations.current(WORKSPACE_ID)!.id,
+    destinationId: (await h.destinations.current(WORKSPACE_ID))!.id,
     workspaceId: WORKSPACE_ID,
     ownerKind: "job",
     ownerId: "job_held",
   });
-  const tenantReads = Array.from({ length: 8 }, () => h.sourceObjects.acquireRead("tenant/held.pdf"));
+  const tenantReads = await Promise.all(Array.from({ length: 8 }, () => h.sourceObjects.acquireRead("tenant/held.pdf")));
   expect(tenantReads.every(Boolean)).toBe(true);
-  expect(h.sourceObjects.acquireRead("tenant/held.pdf")).toBeNull();
-  const installationRead = h.sourceObjects.acquireRead(installationKey);
+  expect(await h.sourceObjects.acquireRead("tenant/held.pdf")).toBeNull();
+  const installationRead = await h.sourceObjects.acquireRead(installationKey);
   expect(installationRead).not.toBeNull();
   installationRead?.();
   tenantReads[0]?.();
-  expect(h.sourceObjects.acquireRead("tenant/held.pdf")).not.toBeNull();
+  expect(await h.sourceObjects.acquireRead("tenant/held.pdf")).not.toBeNull();
 });
 
 test("Workspace erasure retires its buckets, cleanup still empties them, and their credentials are then forgotten", async () => {
   const h = await harness({ installationBucket: false });
   const tenant = fakeBucket();
   expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
-  const destinationId = h.destinations.current(WORKSPACE_ID)!.id;
+  const destinationId = (await h.destinations.current(WORKSPACE_ID))!.id;
   await h.submit();
   await h.submit();
   expect(tenant.objects.size).toBe(2);
@@ -685,28 +687,28 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
     sourceObjectManifest: h.manifest,
     sourceStorageDestinations: h.destinations,
     workspaceControl: workspaceControlFixture({
-      assertWorkspaceDeletion: () => {},
-      recordWorkspaceDeletionIntent: () => {},
-      deleteWorkspace: () => {},
-      completeWorkspaceDeletionIntent: () => {},
+      assertWorkspaceDeletion: async () => {},
+      recordWorkspaceDeletionIntent: async () => {},
+      deleteWorkspace: async () => {},
+      completeWorkspaceDeletionIntent: async () => {},
     }),
   });
 
   await deletion.deleteWorkspace({ workspaceId: WORKSPACE_ID, userId: "user_a" });
   h.setWorkspaceExists(false);
-  expect(h.destinations.current(WORKSPACE_ID)).toBeNull();
-  expect(h.destinations.get(destinationId)?.retiredAt).not.toBeNull();
+  expect(await h.destinations.current(WORKSPACE_ID)).toBeNull();
+  expect((await h.destinations.get(destinationId))?.retiredAt).not.toBeNull();
 
   await h.cleanupAt(Date.now() + LATER).run();
   expect(tenant.objects.size).toBe(2);
-  expect(h.destinations.get(destinationId)).not.toBeNull();
+  expect(await h.destinations.get(destinationId)).not.toBeNull();
 
   tenant.state.down = false;
   await h.cleanupAt(Date.now() + 4 * LATER).run();
   await h.cleanupAt(Date.now() + 8 * LATER).run();
   expect(tenant.objects.size).toBe(0);
-  expect(h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
-  expect(h.destinations.get(destinationId)).toBeNull();
+  expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
+  expect(await h.destinations.get(destinationId)).toBeNull();
 });
 
 test("with Workspace storage turned off, saved buckets serve existing originals but take no new ones", async () => {
@@ -733,11 +735,11 @@ test("with Workspace storage turned off, saved buckets serve existing originals 
       accessKeyId: "installation-access",
       secretAccessKey: "installation-secret",
     },
-    namespace: h.manifest.namespace(),
+    namespace: await h.manifest.namespace(),
     overridesEnabled: false,
   });
 
-  expect(disabled.destinationFor(WORKSPACE_ID)?.id).toBe(INSTALLATION_DESTINATION_ID);
-  const original = await disabled.store.open(h.retainedKey(tenantJob));
+  expect((await disabled.destinationFor(WORKSPACE_ID))?.id).toBe(INSTALLATION_DESTINATION_ID);
+  const original = await disabled.store.open(await h.retainedKey(tenantJob));
   expect(original.size).toBeGreaterThan(0);
 });

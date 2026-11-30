@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -9,7 +9,7 @@ import { readLocalConfiguration, type LocalConfiguration, type ManagedService } 
 import { assertRegularStateFile, ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { managedServicePidFile, readManagedServiceProcess } from "../backend/src/localManagedServiceResources";
 import { managedServiceProcess, managedServiceStartTime, preparePostgresLocks, stopManagedServices } from "./managedServiceProcesses";
-import { checkPostgres, createPostgresPool } from "../backend/src/postgresConnection";
+import { checkPostgres, provisionManagedPostgres } from "../backend/src/postgresConnection";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { checkS3Bucket, checkS3BucketPolicy, ensureS3Bucket } from "../backend/src/s3Client";
 
@@ -154,57 +154,6 @@ function managedPostgresSession(url: URL) {
   return session;
 }
 
-function scramVerifier(password: string) {
-  const salt = randomBytes(16);
-  const iterations = 4096;
-  const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, "sha256");
-  const clientKey = createHmac("sha256", saltedPassword).update("Client Key").digest();
-  const storedKey = createHash("sha256").update(clientKey).digest("base64");
-  const serverKey = createHmac("sha256", saltedPassword).update("Server Key").digest("base64");
-
-  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey}:${serverKey}`;
-}
-
-async function provisionPostgres(state: string, url: URL) {
-  const pool = createPostgresPool(managedPostgresSession(postgresUrl(state, postgresAdminUser(), "postgres")), {
-    max: 1, connectionTimeoutMillis: 400,
-  });
-
-  try {
-    const client = await pool.connect();
-
-    try {
-      await client.query("SET log_statement = none; SET log_min_duration_statement = -1; SET log_parameter_max_length = 0");
-      const user = decodeURIComponent(url.username);
-      const db = decodeURIComponent(url.pathname.slice(1));
-      const role = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [user]);
-
-      if (!role.rowCount) {
-        const create = await client.query<{ statement: string }>(
-          "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text) AS statement",
-          [user, scramVerifier(decodeURIComponent(url.password))],
-        );
-
-        await client.query(create.rows[0]!.statement);
-      }
-
-      const existing = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [db]);
-
-      if (!existing.rowCount) {
-        const create = await client.query<{ statement: string }>(
-          "SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text) AS statement", [db, user],
-        );
-
-        await client.query(create.rows[0]!.statement);
-      }
-    } finally {
-      client.release();
-    }
-  } finally {
-    await pool.end();
-  }
-}
-
 async function waitForService(probe: () => Promise<void>, log: string, running: () => boolean) {
   const deadline = Date.now() + 25_000;
 
@@ -296,6 +245,8 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     await prepareSocket(state);
     await initializePostgres(state, binaries);
 
+    const adminUrl = postgresUrl(state, postgresAdminUser(), "postgres");
+
     if (!managedServiceProcess(state, "postgres")) {
       await preparePostgresLocks(state, join(socketDirectory(state), `.s.PGSQL.${postgresPort}.lock`));
 
@@ -303,7 +254,9 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
         "-c", "listen_addresses=", "-k", socketDirectory(state), "-D", join(directory, "data"),
       ], log, { environment: { PATH: process.env.PATH, HOME: process.env.HOME } });
 
-      await waitForService(() => provisionPostgres(state, url), log, () => childRunning(child));
+      await waitForService(() => provisionManagedPostgres(managedPostgresSession(adminUrl), url), log, () => childRunning(child));
+    } else {
+      await provisionManagedPostgres(managedPostgresSession(adminUrl), url);
     }
 
     await checkPostgres(managedPostgresSession(url));

@@ -1,9 +1,12 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
 import { RetryableError } from "./consumer/modelGateway";
@@ -12,18 +15,18 @@ import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from 
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
 
 test("late queue deliveries after hard deletion do not recreate a Workspace product database", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-late-work-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-late-work-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -52,14 +55,14 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
 
     const user = await readUserResponse(signUp);
 
-    const deletedWorkspace = workspaceControl.listAcceptedWorkspaces({
+    const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: user.user.id,
       userName: user.user.name,
-    })[0]!;
+    }))[0]!;
 
-    workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
+    await workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
 
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
+    const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
 
     const sourceFileKey = await sourceFiles.write({
       workspaceId: deletedWorkspace.id,
@@ -68,14 +71,14 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
       fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_late",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -122,45 +125,27 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
     await runner.run(lateJob);
     await runner.recover();
 
-    await expect(
-      stat(join(stateDirectory, "data", "workspaces", `${deletedWorkspace.id}.sqlite`)),
-    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
     expect(lifecycleUpdates).toEqual([]);
     expect(scheduledJobs).toEqual([]);
     expect(analyticsEvents).toEqual([]);
     expect(modelCalls).toBe(0);
 
-    await writeFile(join(stateDirectory, "data", "workspaces", `${deletedWorkspace.id}.sqlite`), "orphaned");
-    let orphanOpenCalls = 0;
-
-    const recoveryRunner = createLocalExtractionRunner({
-      productStoreOpener: () => {
-        orphanOpenCalls += 1;
-
-        return null;
-      },
-      stateDirectory,
-      workspaceControl,
-    });
-
-    await recoveryRunner.recover();
-    expect(orphanOpenCalls).toBe(0);
-    await rm(join(stateDirectory, "data", "workspaces", `${deletedWorkspace.id}.sqlite`), { force: true });
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("a retryable extraction failure does not requeue work after its Workspace is deleted", async () => {
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-late-retry-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-late-retry-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -181,10 +166,10 @@ test("a retryable extraction failure does not requeue work after its Workspace i
     );
 
     const user = await readUserResponse(signUp);
-    workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: "Ada Lovelace" });
-    const retryWorkspace = workspaceControl.createWorkspace({ userId: user.user.id, name: "Retry Workspace" });
+    await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: "Ada Lovelace" });
+    const retryWorkspace = await workspaceControl.createWorkspace({ userId: user.user.id, name: "Retry Workspace" });
 
-    const productStore = createLocalWorkspaceProductStore({
+    const productStore = await createLocalWorkspaceProductStore({
       stateDirectory,
       workspaceId: retryWorkspace.workspace_id,
     });
@@ -196,14 +181,14 @@ test("a retryable extraction failure does not requeue work after its Workspace i
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
       fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_retry",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -258,8 +243,18 @@ test("a retryable extraction failure does not requeue work after its Workspace i
 
     await extractionStartedPromise;
 
+    const { promise: deletionStarted, resolve: startedDeletion } = Promise.withResolvers<void>();
+
     const deletion = createLocalWorkspaceDeletion({
-      workspaceProductOperations,
+      workspaceProductOperations: {
+        ...workspaceProductOperations,
+        beginDeletion(input) {
+          const pending = workspaceProductOperations.beginDeletion(input);
+          startedDeletion();
+
+          return pending;
+        },
+      },
       sourceFileStore: sourceFiles,
       stateDirectory,
       workspaceControl,
@@ -270,17 +265,17 @@ test("a retryable extraction failure does not requeue work after its Workspace i
       userId: user.user.id,
     });
 
+    await deletionStarted;
+
     failExtraction(new RetryableError("Temporary model failure"));
     await Promise.all([running, deleting]);
 
     expect(scheduledJobs).toEqual([]);
     expect(analyticsEvents).toEqual([]);
     expect(lifecycleUpdates.map((job) => job.status)).toEqual(["processing"]);
-    await expect(
-      stat(join(stateDirectory, "data", "workspaces", `${retryWorkspace.workspace_id}.sqlite`)),
-    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await testProductQueries({ stateDirectory, workspaceId: retryWorkspace.workspace_id }).all("SELECT id FROM templates")).toEqual([]);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

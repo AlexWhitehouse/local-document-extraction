@@ -1,17 +1,23 @@
-import { type SQLQueryBindings, Database } from "bun:sqlite";
+import { testProductQueries, withTestProductDatabase } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, mkdir, writeFile, stat } from "node:fs/promises";
+import { rm, mkdir, writeFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("indexed search preserves literal substring semantics, lifecycle updates and deletion", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-search-index-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"));
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
+  await store.createTemplate({
+    templateId: "tpl_test", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-09-04T12:00:00.000Z",
+  });
 
   const names = [
     "Invoice 100%_paid\\today.pdf",
@@ -22,8 +28,8 @@ test("indexed search preserves literal substring semantics, lifecycle updates an
   ];
 
   try {
-    names.forEach((name, i) =>
-      store.createQueuedExtractionJob({
+    for (const [i, name] of names.entries()) {
+      await store.createQueuedExtractionJob({
         jobId: `job_${i}`,
         templateId: "tpl_test",
         templateVersion: 1,
@@ -32,147 +38,63 @@ test("indexed search preserves literal substring semantics, lifecycle updates an
         sourceName: name,
         sourceFilePageCount: 1,
         submittedAt: "2026-09-04T12:00:00.000Z",
-      }),
-    );
-    const db = new Database(join(dir, "data/workspaces/test.sqlite"));
-
-    try {
-      for (const search of [
-        "invoice",
-        "100%_",
-        "_paid\\",
-        '"hello"',
-        "école",
-        "中文文",
-        "qu",
-        "%",
-        "_",
-        "\\",
-        "jOb_1",
-        "tpl_test",
-        "does not exist",
-        " OR ",
-        '"',
-      ]) {
-        const term = search.trim().toLowerCase();
-        const pattern = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-
-        const expected = db
-          .query<{ id: string }, SQLQueryBindings[]>(
-            `SELECT id FROM jobs WHERE LOWER(COALESCE(source_name, '')) LIKE ? ESCAPE '\\' OR LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(template_id) LIKE ? ESCAPE '\\' OR LOWER(status) LIKE ? ESCAPE '\\' ORDER BY created_at DESC, id DESC`,
-          )
-          .all(pattern, pattern, pattern, pattern);
-
-        expect(store.listExtractionJobs({ search }).map((job) => job.job_id)).toEqual(expected.map((row) => row.id));
-      }
-
-      store.failQueuedExtractionJob({
-        jobId: "job_0",
-        failedAt: "2026-09-04T12:01:00.000Z",
-        errorCode: "test",
-        errorMessage: "test",
       });
-      expect(store.listExtractionJobs({ search: "failed" }).map((job) => job.job_id)).toEqual(["job_0"]);
-      expect(store.listExtractionJobs({ search: "queued" })).toHaveLength(4);
-      expect(store.getExtractionJobCounts().total).toBe(5);
-      store.deleteExtractionJob({ jobId: "job_0" });
-      expect(store.listExtractionJobs({ search: "invoice" })).toEqual([]);
-      expect(store.getExtractionJobCounts().total).toBe(4);
-      db.transaction(() => {
-        db.exec("DELETE FROM jobs");
-        expect(store.getExtractionJobCounts().total).toBe(4); // separate connection cannot see an uncommitted transaction
-      })();
-      expect(store.getExtractionJobCounts().total).toBe(0);
-    } finally {
-      db.close();
     }
+
+    const db = testProductQueries({ stateDirectory: dir, workspaceId: "test" });
+
+    for (const search of [
+      "invoice",
+      "100%_",
+      "_paid\\",
+      '"hello"',
+      "école",
+      "中文文",
+      "qu",
+      "%",
+      "_",
+      "\\",
+      "jOb_1",
+      "tpl_test",
+      "does not exist",
+      " OR ",
+      '"',
+    ]) {
+      const term = search.trim().toLowerCase();
+      const pattern = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+
+      const expected = await db.all<{ id: string }>(`SELECT id FROM jobs WHERE LOWER(COALESCE(source_name, '')) LIKE $1 ESCAPE '\\' OR LOWER(id) LIKE $2 ESCAPE '\\' OR LOWER(template_id) LIKE $3 ESCAPE '\\' OR LOWER(status) LIKE $4 ESCAPE '\\' ORDER BY created_at DESC, id DESC`, pattern, pattern, pattern, pattern);
+
+      expect((await store.listExtractionJobs({ search })).map((job) => job.job_id)).toEqual(expected.map((row) => row.id));
+    }
+
+    await store.failQueuedExtractionJob({
+      jobId: "job_0",
+      failedAt: "2026-09-04T12:01:00.000Z",
+      errorCode: "test",
+      errorMessage: "test",
+    });
+    expect((await store.listExtractionJobs({ search: "failed" })).map((job) => job.job_id)).toEqual(["job_0"]);
+    expect(await store.listExtractionJobs({ search: "queued" })).toHaveLength(4);
+    expect((await store.getExtractionJobCounts()).total).toBe(5);
+    await store.deleteExtractionJob({ jobId: "job_0" });
+    expect(await store.listExtractionJobs({ search: "invoice" })).toEqual([]);
+    expect((await store.getExtractionJobCounts()).total).toBe(4);
+    await withTestProductDatabase({ stateDirectory: dir, workspaceId: "test" }, async (transaction) => {
+      await transaction.run("DELETE FROM jobs");
+      expect((await store.getExtractionJobCounts()).total).toBe(4); // separate connection cannot see an uncommitted transaction
+    });
+    expect((await store.getExtractionJobCounts()).total).toBe(0);
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("search and count migration backfills an existing history once", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-search-migration-"));
-  const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
-  store.createQueuedExtractionJob({
-    jobId: "job_old",
-    templateId: "tpl",
-    templateVersion: 1,
-    sourceFileKey: "old",
-    sourceMimeType: "image/png",
-    sourceName: "old invoice",
-    sourceFilePageCount: null,
-    submittedAt: "2026-09-04T12:00:00.000Z",
-  });
-  store.close();
-  const db = new Database(join(dir, "data/workspaces/test.sqlite"));
-  db.exec(`DROP TRIGGER jobs_search_insert; DROP TRIGGER jobs_search_delete; DROP TRIGGER jobs_search_update;
-    DROP TABLE job_search; DROP INDEX idx_sources_uncleaned; DROP INDEX idx_jobs_runnable;
-    DELETE FROM product_schema_version WHERE version IN (4, 19);`);
-  db.close();
-
-  try {
-    for (let i = 0; i < 2; i++) {
-      const reopened = openLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" })!;
-
-      try {
-        expect(reopened.getExtractionJobCounts().total).toBe(1);
-        expect(reopened.listExtractionJobs({ search: "invoice" })[0]?.job_id).toBe("job_old");
-        expect(countSchemaObjects(dir, ["job_totals", "jobs_count_insert", "jobs_count_delete"])).toBe(0);
-      } finally {
-        reopened.close();
-      }
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("reopening a current product database runs no schema DDL, while an older one is brought up to date", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-schema-fast-path-"));
-  const path = join(dir, "data/workspaces/test.sqlite");
-  createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" }).close();
-
-  const hasIndex = () => {
-    const db = new Database(path);
-
-    try {
-      return Boolean(db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_jobs_created_id'").get());
-    } finally {
-      db.close();
-    }
-  };
-
-  try {
-    // Every open would recreate this base-schema index if it ran the schema DDL.
-    const db = new Database(path);
-    db.exec("DROP INDEX idx_jobs_created_id");
-    db.close();
-    openLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" })!.close();
-    expect(hasIndex()).toBe(false);
-
-    // A database missing any known version runs the idempotent initializers again.
-    const older = new Database(path);
-    older.exec("DELETE FROM product_schema_version WHERE version = 16");
-    older.close();
-    openLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" })!.close();
-    expect(hasIndex()).toBe(true);
-
-    const versions = new Database(path);
-    expect(versions.query("SELECT MAX(version) AS version FROM product_schema_version").get()).toEqual({ version: 21 });
-    versions.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test("the diagnostic Source inventory walks the Source tree far less often than storage sampling", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-source-inventory-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-inventory-"));
   await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
-  await mkdir(join(dir, "data", "workspaces"), { recursive: true });
   await writeFile(join(dir, "scratch/source-cache", "first"), new Uint8Array(10));
-  await writeFile(join(dir, "data", "workspaces", "w.sqlite"), new Uint8Array(5));
   const queue = createLocalExtractionQueue();
   let clock = Date.parse("2026-09-04T12:00:00.000Z");
 
@@ -187,12 +109,11 @@ test("the diagnostic Source inventory walks the Source tree far less often than 
 
   try {
     await controller.sampleNow();
-    expect(controller.snapshot().disk).toMatchObject({ sourceBytes: 10, sqliteBytes: 5 });
+    expect(controller.snapshot().disk).toMatchObject({ sourceBytes: 10 });
     await writeFile(join(dir, "scratch/source-cache", "second"), new Uint8Array(20));
-    await writeFile(join(dir, "data", "workspaces", "w.sqlite"), new Uint8Array(7));
     clock += 61_000;
     await controller.sampleNow();
-    expect(controller.snapshot().disk).toMatchObject({ sourceBytes: 10, sqliteBytes: 7 });
+    expect(controller.snapshot().disk).toMatchObject({ sourceBytes: 10 });
     clock += 15 * 60_000;
     await controller.sampleNow();
     expect(controller.snapshot().disk.sourceBytes).toBe(30);
@@ -204,7 +125,7 @@ test("the diagnostic Source inventory walks the Source tree far less often than 
 });
 
 test("admission samples free disk without scanning Source history", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-admission-sampling-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-admission-sampling-"));
   await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
   await writeFile(join(dir, "scratch/source-cache", "source"), new Uint8Array(123));
   const queue = createLocalExtractionQueue();
@@ -230,12 +151,17 @@ test("admission samples free disk without scanning Source history", async () => 
 });
 
 test("recovery preserves actively owned attempts while recovering abandoned work", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-active-recovery-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"));
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
+  await store.createTemplate({
+    templateId: "tpl", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-09-04T12:00:00.000Z",
+  });
 
   try {
     for (const id of ["active", "abandoned"]) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId: id,
         templateId: "tpl",
         templateVersion: 1,
@@ -245,10 +171,10 @@ test("recovery preserves actively owned attempts while recovering abandoned work
         sourceFilePageCount: null,
         submittedAt: "2026-09-04T12:00:00.000Z",
       });
-      store.claimExtractionJobForProcessing({ jobId: id, attempt: 1, claimedAt: "2026-09-04T12:00:00.000Z" });
+      await store.claimExtractionJobForProcessing({ jobId: id, attempt: 1, claimedAt: "2026-09-04T12:00:00.000Z" });
     }
 
-    const recovered = store.recoverExtractionJobs({
+    const recovered = await store.recoverExtractionJobs({
       maxAttempts: 3,
       recoveredAt: "2026-09-04T13:00:00.000Z",
       staleProcessingBefore: "2026-09-04T12:55:00.000Z",
@@ -256,7 +182,7 @@ test("recovery preserves actively owned attempts while recovering abandoned work
     });
 
     expect(recovered.map((job) => job.job_id)).toEqual(["abandoned"]);
-    expect(store.getExtractionJobSummary("active")?.status).toBe("processing");
+    expect((await store.getExtractionJobSummary("active"))?.status).toBe("processing");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });
@@ -264,7 +190,7 @@ test("recovery preserves actively owned attempts while recovering abandoned work
 });
 
 test("Source deletion removes only its empty job directory and is idempotent", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "extraction-source-directories-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-directories-"));
   const sources = createLocalSourceFileStore({ stateDirectory: dir });
 
   try {
@@ -287,17 +213,3 @@ test("Source deletion removes only its empty job directory and is idempotent", a
     await rm(dir, { recursive: true, force: true });
   }
 });
-
-function countSchemaObjects(dir: string, names: string[]): number {
-  const db = new Database(join(dir, "data/workspaces/test.sqlite"), { readonly: true });
-
-  try {
-    return db
-      .query<{ count: number }, SQLQueryBindings[]>(
-        "SELECT COUNT(*) AS count FROM sqlite_master WHERE name IN (SELECT value FROM json_each(?))",
-      )
-      .get(JSON.stringify(names))!.count;
-  } finally {
-    db.close();
-  }
-}

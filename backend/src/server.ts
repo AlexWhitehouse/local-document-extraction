@@ -1,6 +1,10 @@
+import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
+import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
+import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
+import { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
 import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./consumer/modelPreparationBudget";
 import { closePdfPageOperations, getPdfPageOperationsSnapshot } from "./lib/pdfPageOperations";
@@ -12,7 +16,8 @@ import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMoveHttp";
 import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 import { createLocalApplication } from "./localApplication";
-import { localBrowserOrigin, readLocalConfiguration, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
+import { localBrowserOrigin, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
+import { readInstallationConfiguration } from "./localInstallationSettings";
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { localDocumentRequestBodyLimit, localDocumentServerBodyLimit } from "./localDocumentBodyLimit";
@@ -22,8 +27,10 @@ import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
 import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
-import { retireGlobalModelConfiguration } from "./retireGlobalModelConfiguration";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
+import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces } from "./postgresConnection";
+import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
@@ -37,7 +44,7 @@ import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOp
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
 
-const configuration = readLocalConfiguration();
+const configuration = await readInstallationConfiguration();
 
 requireInstallationSecrets(configuration);
 
@@ -63,6 +70,7 @@ const {
   memoryLimits,
   memoryPressureLargeSubmissionBytes,
   localDiskReserveBytes,
+  postgresUrl,
   sourceRetentionSweepIntervalMs,
   failedSourceRetentionMs,
   shutdownTimeoutMs,
@@ -110,9 +118,9 @@ const server = Bun.serve<{ workspaceId: string }>({
       return localSubmissionAdmission.run(request, () => runtimeFetch(request));
     }
 
-    return localRuntimeRequestDrain.run(() => {
+    return localRuntimeRequestDrain.run(async () => {
       if (/^\/v1\/workspaces\/[^/]+\/live$/.test(pathname)) {
-        return upgradeLocalLiveUpdate({
+        return await upgradeLocalLiveUpdate({
           auth: localAuth.auth,
           request,
           server: bunServer,
@@ -159,26 +167,28 @@ const server = Bun.serve<{ workspaceId: string }>({
 
 const serverOrigin = localBrowserOrigin(configuration.host, server.port!);
 
+if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
+
+const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, extractionMaximumConcurrency + 8);
+
+const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);
+
 const localAuth = await createLocalAuthRuntime({
   ...configuration.auth,
   baseURL: configuration.auth.baseURL || serverOrigin,
   email: configuration.email,
+  pool: applicationPostgres,
   stateDirectory,
+  storeMail: telemetry?.captureMail,
 });
 
-// The scheduler consults this on every pass; saves, clears and deletion invalidate it.
+const sharedModelConfigurationFor = (workspaceId: string) =>
+  createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(applicationPostgres, workspaceId));
+
+// The scheduler uses a conservative limit until the first scoped read settles.
 const workspaceConcurrencyLimits = createLocalWorkspaceConcurrencyLimits({
-  read: (workspaceId) => {
-    const lease = localProductStoreRegistry.acquire({ workspaceId, mode: "existing" });
-
-    if (!lease) return null;
-
-    try {
-      return lease.store.getModelConfiguration()?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
-    } finally {
-      lease.release();
-    }
-  },
+  read: async (workspaceId) => (await sharedModelConfigurationFor(workspaceId).get())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER,
+  onUpdated: () => localExtractionQueue.recheckWorkspaceLimits(),
 });
 
 const backgroundWork = createLocalRuntimeBackgroundWork();
@@ -198,7 +208,7 @@ const pendingExtractionWorkspaceIds = new Set<string>();
 
 // Every admission path records its Workspace before the memory queue, which may defer or drop it.
 const scheduleExtraction = (job: LocalQueuedExtractionJob) => {
-  pendingExtractionWorkspaceIds.add(job.workspace_id);
+  localExtractionRunner.noteWorkspaceEnqueued(job.workspace_id);
 
   return localExtractionQueue.schedule(job);
 };
@@ -211,21 +221,27 @@ const forgetWorkspace = (workspaceId: string) => {
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
 const localProductAnalytics = configuration.analyticsEnabled
-  ? createLocalProductAnalytics({ stateDirectory })
+  ? createLocalProductAnalytics({ stateDirectory, appendWorkspace: telemetry?.appendAnalytics })
   : undefined;
 
 localAuth.invitationEmails.setAnalytics(localProductAnalytics);
 
 const localWorkspaceProductOperations = createLocalWorkspaceProductOperations();
 
-const localProductStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+const localProductStoreRegistry = createLocalWorkspaceProductStoreRegistry({ postgres: applicationPostgres });
+
+const evaluationStoreFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(applicationPostgres, workspaceId));
+
+const localOriginals = createLocalRetainedOriginals({ productStoreRegistry: localProductStoreRegistry, evaluationStoreFor });
 
 const sourceObjectManifest = localAuth.sourceObjectManifest;
+
+const sourceNamespace = await sourceObjectManifest.namespace();
 
 const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
-  namespace: sourceObjectManifest.namespace(),
+  namespace: sourceNamespace,
 });
 
 const localResourceController = createLocalResourceController({
@@ -264,7 +280,7 @@ const localRuntimeRequestDrain = createLocalRuntimeRequestDrain();
 const sourceStorageDestinations = localAuth.sourceStorageDestinations;
 
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
-sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
+await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
 
 // Routing is needed whenever any bucket can hold originals: the installation's, or one a Workspace saved
 // earlier and whose objects are still readable even after Workspace storage is turned off.
@@ -273,7 +289,7 @@ const retainedSourceObjects = createLocalRetainedSourceObjects({
   destinations: sourceStorageDestinations,
   installation: s3SourceStorage,
   installationObjectStore: localSourceFiles.objects,
-  namespace: sourceObjectManifest.namespace(),
+  namespace: sourceNamespace,
   overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
 });
 
@@ -283,6 +299,7 @@ const sourceObjectCleanup = createLocalSourceObjectCleanup({
   destinations: sourceStorageDestinations,
   heldDestinations: retainedSourceObjects.heldDestinations,
   productStoreRegistry: localProductStoreRegistry,
+  evaluationStoreFor,
   workspaceControl: localAuth.workspaceControl,
 });
 
@@ -291,7 +308,7 @@ const sourceObjectMover = createLocalSourceObjectMover({
   moves: localAuth.sourceObjectMoves,
   sourceObjects: retainedSourceObjects,
   sourceFileStore: localSourceFiles,
-  productStoreRegistry: localProductStoreRegistry,
+  originals: localOriginals,
   workspaceControl: localAuth.workspaceControl,
 });
 
@@ -307,23 +324,29 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
     destinations: sourceStorageDestinations,
     sourceObjects: retainedSourceObjects,
     installation: s3SourceStorage,
-    productStoreRegistry: localProductStoreRegistry,
+    originals: localOriginals,
     onStarted: () => runRecurringWork("Original move", sourceObjectMover.run),
   }),
 });
 
 const localSourceFileRetention = createLocalSourceFileRetention({
+  listCleanupWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "source-cleanup"),
   failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),
   sourceFileStore: localSourceFiles,
-  stateDirectory,
   workspaceControl: localAuth.workspaceControl,
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
+  eraseWorkspaceProductData: async (workspaceId) => {
+    await localProductAnalytics?.flush();
+    await erasePostgresWorkspaceRows(postgresUrl, workspaceId, [
+      ...postgresWorkspaceTelemetryTables,
+      ...postgresWorkspaceProductTables,
+    ]);
+  },
   sourceFileStore: localSourceFiles,
-  stateDirectory,
   workspaceControl: localAuth.workspaceControl,
   workspaceProductOperations: localWorkspaceProductOperations,
   productStoreRegistry: localProductStoreRegistry,
@@ -365,9 +388,9 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
 
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
+  listRecoveryWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "extraction"),
   pendingWorkspaceIds: pendingExtractionWorkspaceIds,
   scheduleJob: localExtractionQueue.schedule,
-  stateDirectory,
   workspaceControl: localAuth.workspaceControl,
   workspaceProductOperations: localWorkspaceProductOperations,
   productStoreRegistry: localProductStoreRegistry,
@@ -381,7 +404,6 @@ function refillExtraction(workspaceId?: string): Promise<void> {
   return backgroundWork.track(localExtractionRunner.recover(workspaceId));
 }
 
-await retireGlobalModelConfiguration(stateDirectory);
 
 // Retirement can write Workspace model configuration directly.
 workspaceConcurrencyLimits.clear();
@@ -394,7 +416,8 @@ localResourceController.start();
 const localEvaluationDocuments = createLocalEvaluationDocuments({
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
-  productStoreRegistry: localProductStoreRegistry,
+  storeFor: evaluationStoreFor,
+  listCleanupWorkspaces: () => listEvaluationCleanupWorkspaces(postgresUrl),
   operations: localWorkspaceProductOperations,
   sourceFileStore: localSourceFiles,
   sourceStorage: configuration.sourceStorage,
@@ -450,6 +473,8 @@ const localEvaluations = createLocalEvaluations({
 });
 
 const application = createLocalApplication({
+  readSharedProcessingSettings: (workspaceId) =>
+    createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
@@ -479,12 +504,15 @@ const application = createLocalApplication({
       evaluationDocuments: localEvaluationDocuments.snapshot(),
     };
 
-    return { ...snapshot, retainedObjects: sourceObjectCleanup.snapshot() };
+    return { ...snapshot, retainedObjects: await sourceObjectCleanup.snapshot() };
   },
   liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
   maxJsonRequestBytes,
-  onWorkspaceModelConfigurationChanged: workspaceConcurrencyLimits.invalidate,
+  onWorkspaceModelConfigurationChanged: (workspaceId) => {
+    workspaceConcurrencyLimits.invalidate(workspaceId);
+    localExtractionQueue.recheckWorkspaceLimits();
+  },
   productAnalytics: localProductAnalytics,
   scheduleQueuedJob: scheduleExtraction,
   sourceFileStore: localSourceFiles,
@@ -523,7 +551,9 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     const requestsClosed = localRuntimeRequestDrain.close();
     await Promise.all([admissionClosed, requestsClosed]);
   },
-  closeAuth: localAuth.close,
+  closeAuth: async () => {
+    await applicationPostgres.end();
+  },
   closePdfPools: async () => {
     await Promise.all([closePdfPageOperations(), closePdfInspection()]);
   },

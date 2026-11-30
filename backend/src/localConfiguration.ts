@@ -11,6 +11,28 @@ export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
 
+export function machineConfigurationEnvironment(): Environment {
+  return process.env;
+}
+
+function configurationSecret(environment: Environment, name: string) {
+  const value = environment[name]?.trim() || undefined;
+
+  if (value && /[\r\n\0]/.test(value)) throw new Error(`${name} must not contain control characters.`);
+
+  return value;
+}
+
+export function readPostgresConfiguration(environment = machineConfigurationEnvironment()) {
+  const value = configurationSecret(environment, "DOCUMENT_EXTRACTION_POSTGRES_URL");
+  const postgresUrl = value ? parsePostgresUrl(value) : undefined;
+  const authSecret = configurationSecret(environment, "BETTER_AUTH_SECRET");
+
+  if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
+
+  return { postgresUrl, authSecret };
+}
+
 export type ManagedService = "postgres" | "objects";
 
 export type SourceStorageProvider = "none" | "local" | "s3";
@@ -100,13 +122,7 @@ export function readLocalConfiguration({
     ),
   ];
 
-  const secret = (name: string) => {
-    const value = text(name);
-
-    if (value && /[\r\n\0]/.test(value)) throw new Error(`${name} must not contain control characters.`);
-
-    return value;
-  };
+  const secret = (name: string) => configurationSecret(env, name);
 
   const origin = (value: string, name: string) => {
     try {
@@ -246,8 +262,7 @@ export function readLocalConfiguration({
     managedServices.push(service);
   }
 
-  const postgresValue = secret("DOCUMENT_EXTRACTION_POSTGRES_URL");
-  const postgresUrl = postgresValue ? parsePostgresUrl(postgresValue) : undefined;
+  const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
 
   if (managedServices.includes("postgres") && !postgresUrl)
@@ -256,9 +271,6 @@ export function readLocalConfiguration({
   if (managedServices.includes("objects") && !objectStorage)
     throw new Error("Managed RustFS requires DOCUMENT_EXTRACTION_S3 settings.");
 
-  const authSecret = secret("BETTER_AUTH_SECRET");
-
-  if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
   const modelCredentialKey = readModelCredentialKey(env);
 
   return {

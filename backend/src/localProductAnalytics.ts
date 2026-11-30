@@ -78,16 +78,18 @@ export type LocalProductAnalytics = {
 
 export function createLocalProductAnalytics({
   append = appendJsonl,
+  appendWorkspace,
   logger = console,
   now = () => new Date(),
   stateDirectory,
 }: {
   append?: (path: string, content: string) => Promise<void>;
+  appendWorkspace?: (workspaceId: string, lines: string[]) => Promise<void>;
   logger?: LocalProductAnalyticsLogger;
   now?: () => Date;
   stateDirectory: string;
 }): LocalProductAnalytics {
-  const pending: Array<{ path: string; line: string; bytes: number }> = [];
+  const pending: Array<{ path: string; workspaceId: string; line: string; bytes: number }> = [];
   let pendingBytes = 0;
   let dropped = 0;
   let writing: Promise<void> | null = null;
@@ -106,19 +108,20 @@ export function createLocalProductAnalytics({
       .then(async () => {
         while (pending.length) {
           const first = pending.shift()!;
-          let content = first.line;
+          const lines = [first.line];
           let bytes = first.bytes;
           pendingBytes -= first.bytes;
 
-          while (pending[0]?.path === first.path && bytes + pending[0].bytes <= 64 * 1024) {
+          while (pending[0]?.path === first.path && (!appendWorkspace || pending[0].workspaceId === first.workspaceId) && bytes + pending[0].bytes <= 64 * 1024) {
             const next = pending.shift()!;
-            content += next.line;
+            lines.push(next.line);
             bytes += next.bytes;
             pendingBytes -= next.bytes;
           }
 
           try {
-            await append(first.path, content);
+            if (appendWorkspace) await appendWorkspace(first.workspaceId, lines);
+            else await append(first.path, lines.join(""));
           } catch (error) {
             warn("Local product analytics write failed", error);
           }
@@ -166,7 +169,7 @@ export function createLocalProductAnalytics({
         return;
       }
 
-      pending.push({ path, line, bytes });
+      pending.push({ path, workspaceId: event.workspaceId, line, bytes });
       pendingBytes += bytes;
       void drain();
     },

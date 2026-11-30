@@ -1,28 +1,28 @@
+import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse, readUserResponse, readJobAdmission } from "./testing/responseFixture";
 
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { readModelCallUsage } from "./consumer/modelUsage";
 
 test("individual job reads use validators and hydrate results only for changed completed jobs", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-conditional-poll-"));
-  const controlDatabase = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-conditional-poll-"));
+  const controlDatabase = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database: controlDatabase,
+    pool: controlDatabase.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -38,19 +38,19 @@ test("individual job reads use validators and hydrate results only for changed c
   );
 
   const user = await readUserResponse(signUp);
-  const workspace = workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-  workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
-  configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+  await workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
+  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
   const setupStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
-  setupStore.createTemplate({
+  await setupStore.createTemplate({
     templateId: "tpl_poll",
     name: "Poll",
     description: null,
     fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
     createdAt: "2026-08-16T12:00:00.000Z",
   });
-  setupStore.createQueuedExtractionJob({
+  await setupStore.createQueuedExtractionJob({
     jobId: "job_poll",
     templateId: "tpl_poll",
     templateVersion: 1,
@@ -64,15 +64,20 @@ test("individual job reads use validators and hydrate results only for changed c
 
   let resultHydrations = 0;
 
-  const registry = createLocalWorkspaceProductStoreRegistry({
-    stateDirectory,
-    createStore: instrumentedStore,
-    openStore: instrumentedStore,
-  });
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+
+  const productStoreRegistry = {
+    ...registry,
+    acquire(input: Parameters<typeof registry.acquire>[0]) {
+      const lease = registry.acquire(input);
+
+      return lease && { ...lease, store: instrumentedStore(lease.store) };
+    },
+  };
 
   const application = createLocalApplication({
     auth,
-    productStoreRegistry: registry,
+    productStoreRegistry,
     stateDirectory,
     workspaceControl,
   });
@@ -103,14 +108,14 @@ test("individual job reads use validators and hydrate results only for changed c
 
     const lease = registry.acquire({ workspaceId: workspace.id })!;
     expect(
-      lease.store.claimExtractionJobForProcessing({
+      await lease.store.claimExtractionJobForProcessing({
         jobId: "job_poll",
         attempt: 1,
         claimedAt: "2026-08-16T12:02:00.000Z",
       }),
     ).not.toBeNull();
     expect(
-      lease.store.recordExtractionJobModel({
+      await lease.store.recordExtractionJobModel({
         jobId: "job_poll",
         attempt: 1,
         modelName: "prototype/model",
@@ -118,7 +123,7 @@ test("individual job reads use validators and hydrate results only for changed c
       }),
     ).toBe(true);
     expect(
-      lease.store.completeExtractionJob({
+      await lease.store.completeExtractionJob({
         jobId: "job_poll",
         attempt: 1,
         completedAt: "2026-08-16T12:03:00.000Z",
@@ -175,7 +180,7 @@ test("individual job reads use validators and hydrate results only for changed c
       now: () => "2026-08-16T12:03:00.000Z",
     });
 
-    receipt.finished(receipt.started(), readModelCallUsage({ usage: { cost: 0.0022842 } }));
+    await receipt.finished(await receipt.started(), readModelCallUsage({ usage: { cost: 0.0022842 } }));
     costLease.release();
 
     const costChanged = await application(
@@ -199,32 +204,31 @@ test("individual job reads use validators and hydrate results only for changed c
     expect(unauthorized.status).toBe(401);
   } finally {
     registry.closeAll();
-    controlDatabase.close();
+    await controlDatabase.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 
-  function instrumentedStore(input: { stateDirectory: string; workspaceId: string }): LocalWorkspaceProductStore {
-    const store = createLocalWorkspaceProductStore(input);
+  function instrumentedStore(store: LocalWorkspaceProductStore): LocalWorkspaceProductStore {
 
     return {
       ...store,
-      getExtractionJobResults: (jobId) => {
+      getExtractionJobResults: async (jobId) => {
         resultHydrations += 1;
 
-        return store.getExtractionJobResults(jobId);
+        return await store.getExtractionJobResults(jobId);
       },
     };
   }
 });
 
 test("accepted submissions direct clients to the job resource and initial delay", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-submission-location-"));
-  const controlDatabase = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submission-location-"));
+  const controlDatabase = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database: controlDatabase,
+    pool: controlDatabase.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -240,9 +244,9 @@ test("accepted submissions direct clients to the job resource and initial delay"
   );
 
   const user = await readUserResponse(signUp);
-  const workspace = workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-  configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
   const application = createLocalApplication({ auth, stateDirectory, workspaceControl });
 
   try {
@@ -272,7 +276,7 @@ test("accepted submissions direct clients to the job resource and initial delay"
     expect(response.headers.get("retry-after")).toBe("2");
     expect(response.headers.get("cache-control")).toBe("no-store");
   } finally {
-    controlDatabase.close();
+    await controlDatabase.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

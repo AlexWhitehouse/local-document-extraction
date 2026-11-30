@@ -22,8 +22,8 @@ export type McpToolContext = {
   actor: DelegatedActor;
   authorization: McpAuthorization;
   product: ProductServices;
-  operations: ReturnType<typeof createMcpOperationStore>;
-  assert(scope: McpScope): void;
+  operations: Awaited<ReturnType<typeof createMcpOperationStore>>;
+  assert(scope: McpScope): Promise<void>;
   withStore<T>(scope: McpScope, work: (store: LocalWorkspaceProductStoreHandle) => T | Promise<T>): Promise<T>;
   url(path: string): string;
 };
@@ -38,13 +38,13 @@ export type McpRuntimeServices = {
   admission: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 };
 
-export function findMcpSubmissionResult(
+export async function findMcpSubmissionResult(
   store: Pick<LocalWorkspaceProductStoreHandle, "getDocumentPacket" | "getExtractionJobSummary">, operationId: string,
-): JsonObject | null {
-  const packet = store.getDocumentPacket(operationId);
+): Promise<JsonObject | null> {
+  const packet = await store.getDocumentPacket(operationId);
 
   if (packet) return { packet_id: packet.packet_id, status: packet.status };
-  const job = store.getExtractionJobSummary(operationId);
+  const job = await store.getExtractionJobSummary(operationId);
 
   return job ? { job_id: job.job_id, status: job.status } : null;
 }
@@ -65,7 +65,7 @@ export function toolResult<T extends object>(value: T): JsonObject {
   return valueJson;
 }
 
-export function registerMcpTool<Fields extends Record<string, z.ZodType>>(
+export async function registerMcpTool<Fields extends Record<string, z.ZodType>>(
   server: McpServer, context: McpToolContext, name: string, scope: McpScope,
   description: string, schema: z.ZodObject<Fields>,
   work: (input: z.output<z.ZodObject<Fields>>) => Promise<JsonObject> | JsonObject,
@@ -73,7 +73,7 @@ export function registerMcpTool<Fields extends Record<string, z.ZodType>>(
 ) {
   context.requiredScopes.set(name, scope);
 
-  if (!context.actor.scopes.includes(scope) || !context.authorization.grants.active(context.actor.grantId).scopes.includes(scope)) return;
+  if (!context.actor.scopes.includes(scope) || !(await context.authorization.grants.active(context.actor.grantId)).scopes.includes(scope)) return;
 
   server.registerTool(name, { description, inputSchema: schema,
     annotations: { readOnlyHint: !mutation, destructiveHint: mutation, idempotentHint: !mutation, openWorldHint: false },
@@ -82,20 +82,20 @@ export function registerMcpTool<Fields extends Record<string, z.ZodType>>(
     const startedAt = performance.now();
 
     try {
-      context.assert(scope);
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "started" });
+      await context.assert(scope);
+      await context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "started" });
 
       const output = await work(input);
 
       // Revocation during an awaited read must also prevent delivery of data.
-      context.assert(scope);
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "completed" });
-      context.authorization.grants.touch(context.actor.grantId);
+      await context.assert(scope);
+      await context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "completed" });
+      await context.authorization.grants.touch(context.actor.grantId);
 
       return result({ ...output, duration_ms: Math.round(performance.now() - startedAt) });
     } catch (error) {
       const code = error instanceof HttpError ? error.code : error instanceof LocalWorkspaceControlError ? error.code : "mcp_operation_failed";
-      context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: code });
+      await context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: code });
 
       return { ...result({ error: { code, message: error instanceof HttpError || error instanceof LocalWorkspaceControlError ? error.message : "The action could not be completed. Try again." } }), isError: true };
     }

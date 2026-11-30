@@ -1,4 +1,5 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
+import { isInstallationSetting } from "../backend/src/localInstallationSettings";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
 import { constants } from "node:fs";
 import {
@@ -224,7 +225,17 @@ async function install() {
 
       await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
       migrationStarted = true;
+      runServiceCommand(installation, "start");
       runApplicationCommand(installation, "backend/src/migrate.ts");
+      const configurationText = await readFile(installation.configFile, "utf8");
+
+      const machineConfiguration = configurationText.split("\n").filter((line) => {
+        const name = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/.exec(line)?.[1];
+
+        return !name || !isInstallationSetting(name);
+      }).join("\n");
+
+      if (machineConfiguration !== configurationText) await writePrivateFile(installation.configFile, machineConfiguration);
       const running = await startInstallation(installation);
 
       if (values.get("--no-start") === "true") await stopInstallation(root, state);

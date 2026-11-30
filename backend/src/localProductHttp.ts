@@ -31,7 +31,6 @@ import {
   type AuthorizedWorkspace,
   type ProductServices,
 } from "./localProductHttpAccess";
-import { commitProductWrite } from "./localProductWriteBatch";
 import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
@@ -41,7 +40,7 @@ import { newOriginalRetentionBlocker, type WorkspaceSourceStorageResolver } from
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { LocalWorkspaceOperationError } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
-import { TemplateTagNameConflictError } from "./localWorkspaceProductStore";
+import { TemplateTagNameConflictError } from "./workspaceTemplates";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { effectiveDocumentProcessingPolicy } from "./workspaceDocumentProcessing";
 import {
@@ -53,7 +52,7 @@ import { createWorkspaceTemplate, updateWorkspaceTemplate } from "./workspaceTem
 
 let activeJobExports = 0;
 
-export function handleTemplateGeneration({
+export async function handleTemplateGeneration({
   product,
   request,
   maxSourceFileBytes,
@@ -66,13 +65,13 @@ export function handleTemplateGeneration({
 }): Promise<Response> {
   const { stateDirectory } = product;
 
-  return withAuthorizedProductStore(product, request, async ({ store, signal: workspaceSignal, workspace }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, signal: workspaceSignal, workspace }) => {
     let temporaryPath: string | undefined;
     let releaseStagedObject: (() => Promise<void>) | undefined;
     const signal = AbortSignal.any([request.signal, workspaceSignal]);
 
     try {
-      const configuration = store.getModelConfiguration();
+      const configuration = await store.readModelConfiguration();
 
       if (!configuration) throw configurationMissing();
 
@@ -137,7 +136,7 @@ export function handleTemplateGeneration({
   });
 }
 
-export function handleTemplateRequest({
+export async function handleTemplateRequest({
   product,
   productAnalytics,
   request,
@@ -148,12 +147,12 @@ export function handleTemplateRequest({
   request: Request;
   templateId: string;
 }): Promise<Response> {
-  return withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
     try {
-      ensureStarterTemplate(product.workspaceControl, store, workspace.id);
+      await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
 
       if (templateId && request.method === "GET") {
-        const template = store.getTemplate(templateId);
+        const template = await store.getTemplate(templateId);
 
         if (!template) throw templateNotFound();
 
@@ -162,9 +161,9 @@ export function handleTemplateRequest({
 
       if (templateId && request.method === "PATCH") {
         const patch = parseJsonBody(await request.text());
-        assertAuthorized();
+        await assertAuthorized();
 
-        const updated = updateWorkspaceTemplate(store, templateId, patch);
+        const updated = await updateWorkspaceTemplate(store, templateId, patch);
 
         if (!updated) throw templateNotFound();
         productAnalytics?.record({
@@ -173,27 +172,27 @@ export function handleTemplateRequest({
           templateId: updated.template_id,
           templateVersion: updated.version,
           status: updated.status,
-          fieldCount: store.getTemplate(templateId)?.fields.length ?? 0,
+          fieldCount: (await store.getTemplate(templateId))?.fields.length ?? 0,
         });
 
         return Response.json(updated);
       }
 
       if (templateId && request.method === "DELETE") {
-        if (!store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
+        if (!await store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
 
         return new Response(null, { status: 204 });
       }
 
       if (!templateId && request.method === "GET") {
-        return Response.json({ templates: store.listTemplates() });
+        return Response.json({ templates: await store.listTemplates() });
       }
 
       if (!templateId && request.method === "POST") {
         const payload = parseJsonBody(await request.text());
-        assertAuthorized();
+        await assertAuthorized();
 
-        const created = createWorkspaceTemplate(store, payload);
+        const created = await createWorkspaceTemplate(store, payload);
 
         productAnalytics?.record({
           type: "template_created",
@@ -201,7 +200,7 @@ export function handleTemplateRequest({
           templateId: created.template_id,
           templateVersion: created.version,
           status: created.status,
-          fieldCount: store.getTemplate(created.template_id)?.fields.length ?? 0,
+          fieldCount: (await store.getTemplate(created.template_id))?.fields.length ?? 0,
         });
 
         return Response.json(created, { status: 201 });
@@ -215,7 +214,7 @@ export function handleTemplateRequest({
   });
 }
 
-export function handleTemplateTagRequest({
+export async function handleTemplateTagRequest({
   product,
   request,
   tagId,
@@ -224,9 +223,9 @@ export function handleTemplateTagRequest({
   request: Request;
   tagId: string;
 }): Promise<Response> {
-  return withAuthorizedProductStore(product, request, async ({ store }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store }) => {
     try {
-      if (!tagId && request.method === "GET") return Response.json({ tags: store.listTemplateTags() });
+      if (!tagId && request.method === "GET") return Response.json({ tags: await store.listTemplateTags() });
 
       if (tagId && request.method === "PATCH") {
         const body = parseJsonBody(await request.text());
@@ -238,7 +237,7 @@ export function handleTemplateTagRequest({
           throw new HttpError(400, "invalid_tags", error instanceof Error ? error.message : "Invalid Template tag");
         }
 
-        const tag = store.renameTemplateTag({ tagId, name, updatedAt: nowIso() });
+        const tag = await store.renameTemplateTag({ tagId, name, updatedAt: nowIso() });
 
         if (!tag) throw new HttpError(404, "tag_not_found", "Template tag not found");
 
@@ -246,7 +245,7 @@ export function handleTemplateTagRequest({
       }
 
       if (tagId && request.method === "DELETE") {
-        if (!store.deleteTemplateTag({ tagId, updatedAt: nowIso() }))
+        if (!await store.deleteTemplateTag({ tagId, updatedAt: nowIso() }))
           throw new HttpError(404, "tag_not_found", "Template tag not found");
 
         return new Response(null, { status: 204 });
@@ -262,7 +261,7 @@ export function handleTemplateTagRequest({
   });
 }
 
-export function handleLocalDocumentSubmission({
+export async function handleLocalDocumentSubmission({
   product,
   maxSourceFileBytes,
   liveUpdateHub,
@@ -281,37 +280,38 @@ export function handleLocalDocumentSubmission({
 }): Promise<Response> {
   const { sourceFileStore, sourceStorage, stateDirectory, workspaceControl } = product;
 
-  return withAuthorizedProductStore(
+  return await withAuthorizedProductStore(
     product,
     request,
     async ({ store: productStore, signal: workspaceSignal, workspace, assertAuthorized }) => {
       const workspaceId = workspace.id;
 
-      const accept = <T>(operation: () => T) => commitProductWrite(productStore, workspaceSignal, () => {
-        assertAuthorized();
+      const accept = async <T>(operation: () => T | Promise<T>) => {
+        workspaceSignal.throwIfAborted();
+        await assertAuthorized();
 
         return operation();
-      });
+      };
 
       // Captured once, when the server begins accepting the upload; later setting changes apply to later uploads.
-      const storage = sourceStorage(workspaceId);
+      const storage = await sourceStorage(workspaceId);
       const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
 
       // The bucket is fixed with the decision: this upload finishes there even if the settings change meanwhile.
       const destination =
-        sourceRetained && storage.provider === "s3" ? (product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
+        sourceRetained && storage.provider === "s3" ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
 
       const maximumBytes = workspace.max_source_file_bytes ?? maxSourceFileBytes;
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
 
       try {
-        const configuration = productStore.getModelConfiguration();
+        const configuration = await productStore.readModelConfiguration();
 
         if (!configuration) throw configurationMissing();
         // Refuse the upload early when the stored credential can no longer be used.
         createWorkspaceCredentialVault().decrypt(workspaceId, configuration.credential_ciphertext);
         assertKnownDocumentRequestBodyLength(request, maximumBytes);
-        ensureStarterTemplate(workspaceControl, productStore, workspaceId);
+        await ensureStarterTemplate(workspaceControl, productStore, workspaceId);
 
         let sourceMimeType: string;
         let sourceName: string | null;
@@ -323,7 +323,7 @@ export function handleLocalDocumentSubmission({
         let templateId: string | null;
         let templateTags: string[] = [];
         let pages: number[] | null = null;
-        const processingPolicy = effectiveDocumentProcessingPolicy(productStore.getDocumentProcessingSettings());
+        const processingPolicy = effectiveDocumentProcessingPolicy(await productStore.getDocumentProcessingSettings());
 
         if (sourceFileStore.promoteTemporary) {
           const streamed = await parseLocalMultipartSubmission({
@@ -354,7 +354,7 @@ export function handleLocalDocumentSubmission({
         }
 
         try {
-          const template = templateId ? productStore.getSubmissionTemplate(templateId) : null;
+          const template = templateId ? await productStore.getSubmissionTemplate(templateId) : null;
 
           if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
@@ -394,7 +394,7 @@ export function handleLocalDocumentSubmission({
           signal.throwIfAborted();
 
           const templateFieldCount = template
-            ? (productStore.getTemplate(template.template_id)?.fields.length ?? 0)
+            ? ((await productStore.getTemplate(template.template_id))?.fields.length ?? 0)
             : 0;
 
           const jobId = submissionId ?? newId(isPacket ? "pkt" : "job");
@@ -452,10 +452,10 @@ export function handleLocalDocumentSubmission({
 
           sourceBytes = new ArrayBuffer(0);
 
-          const acceptSubmission = <T>(operation: () => T) => accept(() => {
-            const result = operation();
+          const acceptSubmission = <T>(operation: () => Promise<T>) => accept(async () => {
+            const result = await operation();
 
-            if (pendingPublication && !productStore.commitWorkingSourcePublication({ jobId, sourceFileKey, committedAt: nowIso() })) {
+            if (pendingPublication && !await productStore.commitWorkingSourcePublication({ jobId, sourceFileKey, committedAt: nowIso() })) {
               throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
             }
 
@@ -482,8 +482,8 @@ export function handleLocalDocumentSubmission({
                 submittedAt,
               }));
             } catch (error) {
-              if (productStore.getProcessingSource(jobId)?.source_file_key !== sourceFileKey) {
-                if (retainedObjectKey) product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
+              if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
+                if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
                 await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
               }
 
@@ -492,7 +492,7 @@ export function handleLocalDocumentSubmission({
 
             if (retainedObjectKey) {
               try {
-                product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
+                await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
               } catch {
                 /* Durable reconciliation links accepted originals. */
               }
@@ -539,8 +539,8 @@ export function handleLocalDocumentSubmission({
             queued = await acceptSubmission(() => productStore.createQueuedExtractionJob(submission));
           } catch (error) {
             // Another submission with this ID may have committed a different attempt.
-            if (productStore.getProcessingSource(jobId)?.source_file_key !== sourceFileKey) {
-              if (retainedObjectKey) product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
+            if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
+              if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
               await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
             }
 
@@ -551,14 +551,14 @@ export function handleLocalDocumentSubmission({
           // which links stale entries itself, so later bookkeeping failures must not undo acceptance.
           if (retainedObjectKey) {
             try {
-              product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
+              await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
             } catch (error) {
               console.warn("Retained object manifest link failed; recovery will link it", error);
             }
           }
 
           try {
-            const queuedJob = liveUpdateHub?.observes(workspaceId) ? productStore.getExtractionJob(jobId) : null;
+            const queuedJob = liveUpdateHub?.observes(workspaceId) ? await productStore.getExtractionJob(jobId) : null;
 
             if (queuedJob) liveUpdateHub?.broadcastJob(workspaceId, queuedJob);
           } catch (error) {
@@ -591,7 +591,7 @@ export function handleLocalDocumentSubmission({
             let failed = false;
 
             try {
-              failed = productStore.failQueuedExtractionJob({
+              failed = await productStore.failQueuedExtractionJob({
                 jobId,
                 failedAt: nowIso(),
                 errorCode: "local_runner_schedule_failed",
@@ -599,7 +599,7 @@ export function handleLocalDocumentSubmission({
               });
 
               if (failed) {
-                const failedJob = liveUpdateHub?.observes(workspaceId) ? productStore.getExtractionJob(jobId) : null;
+                const failedJob = liveUpdateHub?.observes(workspaceId) ? await productStore.getExtractionJob(jobId) : null;
 
                 if (failedJob) liveUpdateHub?.broadcastJob(workspaceId, failedJob);
 
@@ -667,7 +667,7 @@ export function handleLocalDocumentSubmission({
   );
 }
 
-export function handleDocumentDeletion({
+export async function handleDocumentDeletion({
   product,
   jobId,
   request,
@@ -678,17 +678,17 @@ export function handleDocumentDeletion({
 }): Promise<Response> {
   const { operations, sourceFileStore } = product;
 
-  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store: productStore, workspace, assertAuthorized }) => {
     const workspaceId = workspace.id;
     let documentDeletionStarted = false;
 
     try {
       await operations.beginDocumentDeletion({ workspaceId, jobId });
       documentDeletionStarted = true;
-      assertAuthorized();
+      await assertAuthorized();
 
-      const deleted = commitDelegatedProductMutation(product.delegation, productStore, () => {
-        const removed = productStore.deleteExtractionJob({ jobId });
+      const deleted = await commitDelegatedProductMutation(product.delegation, productStore, async () => {
+        const removed = await productStore.deleteExtractionJob({ jobId });
 
         if (!removed && product.delegation?.receipt) throw new HttpError(404, "not_found", "Document not found.");
 
@@ -699,14 +699,14 @@ export function handleDocumentDeletion({
       // without object cleanup configured, the intent stays for the sweep to retry.
       const releasedRemote = !deleted?.retained_object_key || Boolean(product.sourceObjects);
 
-      if (deleted?.retained_object_key) product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
+      if (deleted?.retained_object_key) await product.sourceObjects?.manifest.markJobDeleting({ workspaceId, jobId });
 
       if (
         deleted &&
         releasedRemote &&
         (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
       ) {
-        productStore.markSourceFileCleaned({
+        await productStore.markSourceFileCleaned({
           jobId,
           sourceFileKey: deleted.source_file_key,
           cleanedAt: nowIso(),
@@ -731,7 +731,7 @@ export function handleDocumentDeletion({
   });
 }
 
-export function handleLocalJobRead({
+export async function handleLocalJobRead({
   product,
   jobId,
   jobCursorSecret,
@@ -744,12 +744,12 @@ export function handleLocalJobRead({
   jobPageSize: number;
   request: Request;
 }): Promise<Response> {
-  return withAuthorizedProductStore(product, request, async ({ store: productStore, workspace }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store: productStore, workspace }) => {
     const workspaceId = workspace.id;
 
     try {
       if (jobId === "counts") {
-        return Response.json(productStore.getExtractionJobCounts(), { headers: { "cache-control": "no-store" } });
+        return Response.json(await productStore.getExtractionJobCounts(), { headers: { "cache-control": "no-store" } });
       }
 
       if (!jobId) {
@@ -773,17 +773,17 @@ export function handleLocalJobRead({
         });
 
         if (groupPackets) {
-          const candidates = productStore.listDocumentEntries({ search, ...filters, cursor, limit: jobPageSize + 1 });
+          const candidates = await productStore.listDocumentEntries({ search, ...filters, cursor, limit: jobPageSize + 1 });
           const entries = candidates.slice(0, jobPageSize);
           const last = entries.at(-1);
           const hasMore = candidates.length > jobPageSize;
 
           // Hydrate the whole page with a fixed number of queries rather than per entry.
-          const summaries = productStore.getExtractionJobSummaries(
+          const summaries = await productStore.getExtractionJobSummaries(
             entries.flatMap((entry) => (entry.kind === "document" ? [entry.id] : [])),
           );
 
-          const packets = productStore.getDocumentPackets(
+          const packets = await productStore.getDocumentPackets(
             entries.flatMap((entry) => (entry.kind === "packet" ? [entry.id] : [])),
           );
 
@@ -799,7 +799,7 @@ export function handleLocalJobRead({
 
                 return packet ? [publicDocumentPacket(packet)] : [];
               }),
-              ...productStore.getExtractionJobCounts(),
+              ...await productStore.getExtractionJobCounts(),
               next_cursor:
                 hasMore && last
                   ? encodeJobCursor({
@@ -817,14 +817,14 @@ export function handleLocalJobRead({
           );
         }
 
-        const candidates = productStore.listExtractionJobs({ search, ...filters, cursor, limit: jobPageSize + 1 });
+        const candidates = await productStore.listExtractionJobs({ search, ...filters, cursor, limit: jobPageSize + 1 });
         const hasMore = candidates.length > jobPageSize;
         const jobs = hasMore ? candidates.slice(0, jobPageSize) : candidates;
         const finalJob = jobs.at(-1);
 
         return Response.json({
           jobs: jobs.map((job) => ({ ...job, results: [] })),
-          ...productStore.getExtractionJobCounts(),
+          ...await productStore.getExtractionJobCounts(),
           next_cursor:
             hasMore && finalJob
               ? encodeJobCursor({
@@ -839,7 +839,7 @@ export function handleLocalJobRead({
         });
       }
 
-      const jobSummary = productStore.getExtractionJobSummary(jobId);
+      const jobSummary = await productStore.getExtractionJobSummary(jobId);
 
       if (!jobSummary) return errorResponse(404, "not_found", "Job not found", { "cache-control": "no-store" });
       const entityTag = extractionJobEntityTag(workspaceId, jobSummary);
@@ -854,7 +854,7 @@ export function handleLocalJobRead({
       return Response.json(
         {
           ...jobSummary,
-          results: jobSummary.status === "completed" ? productStore.getExtractionJobResults(jobId) : [],
+          results: jobSummary.status === "completed" ? await productStore.getExtractionJobResults(jobId) : [],
         },
         { headers },
       );
@@ -890,7 +890,7 @@ export async function handleLocalJobExport(product: ProductServices, request: Re
         let jobs;
 
         try {
-          jobs = productStore.getExtractionJobExports(jobIds);
+          jobs = await productStore.getExtractionJobExports(jobIds);
         } catch (error) {
           if (error instanceof RangeError) throw new HttpError(413, "export_too_large", error.message);
           throw error;
@@ -943,8 +943,8 @@ export async function handleLocalJobExport(product: ProductServices, request: Re
     });
 }
 
-export function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageResolver, workspace: AuthorizedWorkspace) {
-  const storage = sourceStorage(workspace.id);
+export async function sourceRetentionSettings(sourceStorage: WorkspaceSourceStorageResolver, workspace: AuthorizedWorkspace) {
+  const storage = await sourceStorage(workspace.id);
 
   return {
     workspace_id: workspace.id,
@@ -1003,14 +1003,14 @@ async function publishRetainedOriginal({
   });
 }
 
-function ensureStarterTemplate(
+async function ensureStarterTemplate(
   workspaceControl: LocalWorkspaceControl,
   store: LocalWorkspaceProductStoreHandle,
   workspaceId: string,
-): void {
-  if (!workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId })) return;
-  store.ensureStarterInvoiceTemplate({ createdAt: nowIso() });
-  workspaceControl.completeStarterTemplateBootstrap({ workspaceId });
+): Promise<void> {
+  if (!await workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId })) return;
+  await store.ensureStarterInvoiceTemplate({ createdAt: nowIso() });
+  await workspaceControl.completeStarterTemplateBootstrap({ workspaceId });
 }
 
 function extractionJobEntityTag(workspaceId: string, job: LocalWorkspaceExtractionJobSummary): string {

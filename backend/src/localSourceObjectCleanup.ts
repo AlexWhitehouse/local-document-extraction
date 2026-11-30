@@ -1,4 +1,4 @@
-import type { EvaluationDocumentStore } from "./localEvaluationDocumentStore";
+import type { EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import type { LocalSourceObjectManifest, SourceObjectManifestEntry } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
@@ -32,7 +32,7 @@ export type LocalSourceObjectCleanupSnapshot = {
 
 export type LocalSourceObjectCleanup = {
   run(): Promise<void>;
-  snapshot(): LocalSourceObjectCleanupSnapshot & ReturnType<LocalSourceObjectManifest["counts"]>;
+  snapshot(): Promise<LocalSourceObjectCleanupSnapshot & Awaited<ReturnType<LocalSourceObjectManifest["counts"]>>>;
 };
 
 /**
@@ -52,25 +52,27 @@ export function createLocalSourceObjectCleanup({
   destinations,
   heldDestinations = () => new Set<string>(),
   productStoreRegistry,
+  evaluationStoreFor,
   workspaceControl,
   now = Date.now,
   random = Math.random,
 }: {
   manifest: LocalSourceObjectManifest;
   /** The store an entry's destination ID names; throws when that bucket cannot be reached. */
-  storeFor: (destinationId: string) => Pick<SourceObjectStore, "delete">;
+  storeFor: (destinationId: string) => Promise<Pick<SourceObjectStore, "delete">>;
   /** Retired Workspace buckets are forgotten, with their credentials, once nothing depends on them. */
   destinations?: Pick<LocalSourceStorageDestinations, "pruneRetired">;
   /** Buckets in-flight uploads hold before they have recorded any object there. */
   heldDestinations?: () => ReadonlySet<string>;
   productStoreRegistry: {
     acquire(input: { workspaceId: string; mode: "existing" }): {
-      store: Pick<EvaluationDocumentStore, "getEvaluationDocumentSource"> & {
-        getRetainedSourceFile(id: string): { retained_object_key: string | null } | null;
+      store: {
+        getRetainedSourceFile(id: string): { retained_object_key: string | null } | null | Promise<{ retained_object_key: string | null } | null>;
       };
       release(): void;
     } | null;
   };
+  evaluationStoreFor?: EvaluationDocumentStoreFor;
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists">;
   now?: () => number;
   random?: () => number;
@@ -85,61 +87,56 @@ export function createLocalSourceObjectCleanup({
     lastCompletedAt: null,
   };
 
-  const settlePreparing = (entry: SourceObjectManifestEntry) => {
-    if (!workspaceControl.workspaceExists({ workspaceId: entry.workspace_id })) {
-      manifest.markDeleting({ objectKey: entry.object_key });
-
-      return;
-    }
-
-    let lease;
-
-    try {
-      lease = productStoreRegistry.acquire({ workspaceId: entry.workspace_id, mode: "existing" });
-    } catch (error) {
-      console.warn("Retained object recovery could not read Workspace product data", error);
-
-      return;
-    }
-
-    if (!lease) {
-      // A Workspace with no product database has no owners, so nothing can reference the object.
-      manifest.markDeleting({ objectKey: entry.object_key });
+  const settlePreparing = async (entry: SourceObjectManifestEntry) => {
+    if (!await workspaceControl.workspaceExists({ workspaceId: entry.workspace_id })) {
+      await manifest.markDeleting({ objectKey: entry.object_key });
 
       return;
     }
 
     try {
-      // Packet originals have their own source_files row under the packet ID;
-      // children reference separate derived sources and cannot release it.
-      const referencedKey =
-        entry.owner_kind === "evaluation_document"
-          ? lease.store.getEvaluationDocumentSource(entry.owner_id)?.retained_object_key
-          : lease.store.getRetainedSourceFile(entry.owner_id)?.retained_object_key;
+      const referencedKey = entry.owner_kind === "evaluation_document"
+        ? await evaluationReference(entry.workspace_id, entry.owner_id)
+        : await documentReference(entry.workspace_id, entry.owner_id);
 
       if (referencedKey === entry.object_key) {
-        if (manifest.link({ objectKey: entry.object_key })) snapshot.linkedAfterRecovery += 1;
+        if (await manifest.link({ objectKey: entry.object_key })) snapshot.linkedAfterRecovery += 1;
       } else {
         // The owner is absent or references a different attempt's object: nothing committed uses this one.
-        manifest.markDeleting({ objectKey: entry.object_key });
+        await manifest.markDeleting({ objectKey: entry.object_key });
       }
     } catch (error) {
       console.warn("Retained object recovery could not read Workspace product data", error);
-    } finally {
-      lease.release();
     }
   };
+
+  async function evaluationReference(workspaceId: string, ownerId: string) {
+    if (!evaluationStoreFor) throw new Error("Evaluation document storage is unavailable");
+
+    return (await evaluationStoreFor(workspaceId).getEvaluationDocumentSource(ownerId))?.retained_object_key;
+  }
+
+  async function documentReference(workspaceId: string, ownerId: string) {
+    const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+
+    try {
+      // Packet originals also have a source_files row under their packet ID.
+      return (await lease?.store.getRetainedSourceFile(ownerId))?.retained_object_key;
+    } finally {
+      lease?.release();
+    }
+  }
 
   const deleteObject = async (entry: SourceObjectManifestEntry) => {
     const at = now();
 
     try {
-      await storeFor(entry.destination_id).delete(entry.object_key);
+      await (await storeFor(entry.destination_id)).delete(entry.object_key);
     } catch (error) {
       snapshot.failures += 1;
       console.warn("Retained object deletion failed; it will be retried", error);
       const backoff = Math.min(MAX_RETRY_MS, MIN_RETRY_MS * 2 ** Math.min(entry.attempts, 16));
-      manifest.deferDeletion({
+      await manifest.deferDeletion({
         objectKey: entry.object_key,
         failed: true,
         nextAttemptAt: new Date(at + backoff / 2 + (random() * backoff) / 2).toISOString(),
@@ -151,7 +148,7 @@ export function createLocalSourceObjectCleanup({
     const lateWritesPossibleUntil = Date.parse(entry.created_at) + LATE_WRITE_GRACE_MS;
 
     if (at < lateWritesPossibleUntil) {
-      manifest.deferDeletion({
+      await manifest.deferDeletion({
         objectKey: entry.object_key,
         failed: false,
         nextAttemptAt: new Date(lateWritesPossibleUntil).toISOString(),
@@ -160,7 +157,7 @@ export function createLocalSourceObjectCleanup({
       return true;
     }
 
-    manifest.remove({ objectKey: entry.object_key });
+    await manifest.remove({ objectKey: entry.object_key });
     snapshot.deleted += 1;
 
     return true;
@@ -169,14 +166,14 @@ export function createLocalSourceObjectCleanup({
   const sweepDestination = async (destinationId: string, at: string) => {
     lastSwept.set(destinationId, now());
 
-    for (const entry of manifest.listDueDeletions({ now: at, destinationId, limit: BATCH_SIZE })) {
+    for (const entry of await manifest.listDueDeletions({ now: at, destinationId, limit: BATCH_SIZE })) {
       if (!(await deleteObject(entry))) return;
     }
   };
 
   /** Due buckets, least recently swept first; ties keep the earliest-due order. */
-  const destinationsInTurn = (at: string) => {
-    const due = manifest.dueDestinations({ now: at });
+  const destinationsInTurn = async (at: string) => {
+    const due = await manifest.dueDestinations({ now: at });
     const dueSet = new Set(due);
 
     for (const destinationId of lastSwept.keys()) {
@@ -191,15 +188,15 @@ export function createLocalSourceObjectCleanup({
   };
 
   const sweep = async () => {
-    for (const entry of manifest.listStalePreparing({
+    for (const entry of await manifest.listStalePreparing({
       before: new Date(now() - PREPARING_GRACE_MS).toISOString(),
       limit: BATCH_SIZE,
     })) {
-      settlePreparing(entry);
+      await settlePreparing(entry);
     }
 
     const at = new Date(now()).toISOString();
-    const queue = destinationsInTurn(at);
+    const queue = await destinationsInTurn(at);
 
     const worker = async () => {
       for (let destinationId = queue.shift(); destinationId !== undefined; destinationId = queue.shift())
@@ -208,21 +205,21 @@ export function createLocalSourceObjectCleanup({
 
     await Promise.all(Array.from({ length: Math.min(DESTINATION_CONCURRENCY, queue.length) }, worker));
     // A bucket stays while any object or in-flight upload depends on it, and for a grace period after retirement.
-    const pending = manifest.countsByDestination();
+    const pending = await manifest.countsByDestination();
 
     for (const destinationId of heldDestinations()) pending.set(destinationId, (pending.get(destinationId) ?? 0) + 1);
-    destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - PREPARING_GRACE_MS).toISOString() });
+    await destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - PREPARING_GRACE_MS).toISOString() });
     snapshot.lastCompletedAt = new Date(now()).toISOString();
   };
 
   return {
-    run: () => {
+    run: async () => {
       activeRun ??= sweep().finally(() => {
         activeRun = null;
       });
 
       return activeRun;
     },
-    snapshot: () => ({ ...snapshot, ...manifest.counts() }),
+    snapshot: async () => ({ ...snapshot, ...await manifest.counts() }),
   };
 }

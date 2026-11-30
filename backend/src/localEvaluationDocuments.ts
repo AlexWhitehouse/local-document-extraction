@@ -28,7 +28,6 @@ import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./sourceFileStore";
-import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
   createLocalWorkspaceProductDataAccess,
@@ -37,11 +36,11 @@ import {
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type {
   EvaluationDocumentStore,
+  EvaluationDocumentStoreFor,
   LocalEvaluationDocumentDeletionIntent,
   LocalEvaluationDocumentSaveReceipt,
   LocalEvaluationDocumentSummary,
 } from "./localEvaluationDocumentStore";
-import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { publishLocalRetainedSourceObject } from "./localRetainedSourceObjectPublication";
 import type { HeldRetainedObjectDestination, LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { openRetainedSource } from "./localRetainedSourceRead";
@@ -82,7 +81,8 @@ class SourceUnavailableError extends Error {}
 export function createLocalEvaluationDocuments({
   auth,
   workspaceControl,
-  productStoreRegistry,
+  storeFor,
+  listCleanupWorkspaces,
   operations,
   sourceFileStore,
   sourceStorage,
@@ -95,7 +95,8 @@ export function createLocalEvaluationDocuments({
 }: {
   auth: LocalAuth;
   workspaceControl: Pick<LocalWorkspaceControl, "getAcceptedWorkspaceContext" | "workspaceExists">;
-  productStoreRegistry: LocalWorkspaceProductStoreRegistry;
+  storeFor: EvaluationDocumentStoreFor;
+  listCleanupWorkspaces(): Promise<string[]>;
   operations: LocalWorkspaceProductOperations;
   sourceFileStore: LocalSourceFileStore;
   /** The installation's storage; Workspaces with their own bucket override it for new saves. */
@@ -107,7 +108,11 @@ export function createLocalEvaluationDocuments({
   maxSourceFileBytes: number;
   now?: () => number;
 }) {
-  const access = createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations });
+  const access = createLocalWorkspaceProductDataAccess({
+    registry: { acquire: ({ workspaceId }) => ({ store: storeFor(workspaceId), release() {} }) },
+    operations,
+  });
+
   const staging = createEvaluationStaging(stateDirectory, "evaluation-document");
   const evaluationDirectory = evaluationStagingDirectory(stateDirectory, "evaluation");
   const storageFor = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
@@ -144,39 +149,22 @@ export function createLocalEvaluationDocuments({
   ) => {
     if (intent.retained_object_key) {
       if (!sourceObjects) throw new Error("A remote library original cannot be released without object cleanup");
-      sourceObjects.manifest.markOwnerDeleting({ workspaceId, ownerKind: OWNER_KIND, ownerId: intent.document_id });
+      await sourceObjects.manifest.markOwnerDeleting({ workspaceId, ownerKind: OWNER_KIND, ownerId: intent.document_id });
     }
 
     if (intent.source_file_key) await sourceFileStore.delete(intent.source_file_key);
-    store.completeEvaluationDocumentDeletionIntent(intent.document_id);
+    await store.completeEvaluationDocumentDeletionIntent(intent.document_id);
     snapshot.deletionsCompleted += 1;
   };
 
   const sources: EvaluationDocumentSourceAccess = {
-    exists: ({ workspaceId, documentId }) => {
-      const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
-
-      if (!lease) return false;
-
-      try {
-        return Boolean(lease.store.getEvaluationDocumentSource(documentId));
-      } finally {
-        lease.release();
-      }
-    },
+    exists: async ({ workspaceId, documentId }) => Boolean(await storeFor(workspaceId).getEvaluationDocumentSource(documentId)),
     copyToTemporary: async ({ workspaceId, documentId, destinationPath, maxBytes, signal }) => {
       const path = relative(evaluationDirectory, resolve(destinationPath));
 
       if (!path || path.startsWith(".."))
         throw new Error("Evaluation working copies must stay in temporary Evaluation storage");
-      const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
-      let source;
-
-      try {
-        source = lease?.store.getEvaluationDocumentSource(documentId) ?? null;
-      } finally {
-        lease?.release();
-      }
+      const source = await storeFor(workspaceId).getEvaluationDocumentSource(documentId);
 
       if (!source) return { ok: false, reason: "not_found" };
 
@@ -203,17 +191,17 @@ export function createLocalEvaluationDocuments({
     },
   };
 
-  const save = (
+  const save = async (
     request: Request,
     workspace: LocalWorkspace,
-    current: () => LocalWorkspace | null,
+    current: () => Promise<LocalWorkspace | null>,
     author: { userId: string; name: string },
   ) => {
     // Captured once, when the server begins accepting the save; later setting changes apply to later saves.
-    const storage = storageFor(workspace.id);
+    const storage = await storageFor(workspace.id);
     const status = saveStatus(storage, workspace);
     // The bucket is fixed with the decision: this save finishes there even if the settings change meanwhile.
-    const destination = storage.provider === "s3" ? (sourceObjects?.destinationFor(workspace.id) ?? null) : null;
+    const destination = storage.provider === "s3" ? (await sourceObjects?.destinationFor(workspace.id) ?? null) : null;
     const workspaceId = workspace.id;
 
     return access.run({ workspaceId, mode: "create" }, async ({ store, signal: workspaceSignal }) => {
@@ -256,7 +244,7 @@ export function createLocalEvaluationDocuments({
           .digest("hex");
 
         // A retry after a lost response recovers the original operation even if saving is now unavailable.
-        const receipt = store.getEvaluationDocumentSaveReceipt(metadata.operationId);
+        const receipt = await store.getEvaluationDocumentSaveReceipt(metadata.operationId);
 
         if (receipt) return replay(store, receipt, digest);
 
@@ -277,7 +265,7 @@ export function createLocalEvaluationDocuments({
         let objectKey: string | null = null;
 
         const release = async () => {
-          if (objectKey) sourceObjects?.manifest.markDeleting({ objectKey });
+          if (objectKey) await sourceObjects?.manifest.markDeleting({ objectKey });
 
           // A leftover directory is reclaimed by the orphan sweep.
           if (sourceFileKey)
@@ -314,7 +302,7 @@ export function createLocalEvaluationDocuments({
           temporaryPath = null;
         }
 
-        if (!current() || signal.aborted) {
+        if (!await current() || signal.aborted) {
           await release();
           signal.throwIfAborted();
 
@@ -325,7 +313,7 @@ export function createLocalEvaluationDocuments({
         let committed;
 
         try {
-          committed = store.insertEvaluationDocument({
+          committed = await store.insertEvaluationDocument({
             document: {
               id: documentId,
               name: metadata.name,
@@ -345,7 +333,7 @@ export function createLocalEvaluationDocuments({
           });
         } catch (error) {
           // Only an uncommitted entry may release its original; a committed one owns it.
-          if (!store.getEvaluationDocumentSource(documentId)) await release();
+          if (!await store.getEvaluationDocumentSource(documentId)) await release();
           throw error;
         }
 
@@ -358,7 +346,7 @@ export function createLocalEvaluationDocuments({
         // The entry transaction is the durable save. Linking only records it for recovery, which links stale entries itself.
         if (objectKey) {
           try {
-            sourceObjects!.manifest.link({ objectKey });
+            await sourceObjects!.manifest.link({ objectKey });
           } catch (error) {
             console.warn("Library object manifest link failed; recovery will link it", error);
           }
@@ -411,10 +399,10 @@ export function createLocalEvaluationDocuments({
       return failure(400, "invalid_evaluation_document", "The update could not be read.");
     }
 
-    return access.run({ workspaceId, mode: "existing" }, ({ store }) => {
+    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
       if (!store) return notFound();
 
-      const result = store.updateEvaluationDocument({
+      const result = await store.updateEvaluationDocument({
         documentId,
         expectedRevision: input.expectedRevision,
         name: input.name,
@@ -448,7 +436,7 @@ export function createLocalEvaluationDocuments({
   const remove = (workspaceId: string, documentId: string) =>
     access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
       if (!store) return notFound();
-      const intent = store.deleteEvaluationDocument({ documentId, deletedAt: nowIso() });
+      const intent = await store.deleteEvaluationDocument({ documentId, deletedAt: nowIso() });
 
       if (!intent) return notFound();
       broadcast(workspaceId, documentId, null);
@@ -465,7 +453,7 @@ export function createLocalEvaluationDocuments({
 
   const download = (request: Request, workspaceId: string, documentId: string) =>
     access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const source = store?.getEvaluationDocumentSource(documentId);
+      const source = await store?.getEvaluationDocumentSource(documentId);
 
       if (!source) return notFound();
       const read = await openRetainedSource(source, { sourceObjects, sourceFileStore });
@@ -507,8 +495,8 @@ export function createLocalEvaluationDocuments({
     if (cursor === false)
       return failure(400, "invalid_cursor", "The library cursor is invalid or does not match this search.");
 
-    return access.run({ workspaceId, mode: "existing" }, ({ store }) => {
-      const candidates = store?.listEvaluationDocuments({ cursor, search, limit: limit + 1 }) ?? [];
+    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
+      const candidates = (await store?.listEvaluationDocuments({ cursor, search, limit: limit + 1 })) ?? [];
       const documents = candidates.slice(0, limit);
       const last = documents.at(-1);
 
@@ -520,8 +508,8 @@ export function createLocalEvaluationDocuments({
   };
 
   const read = (workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, ({ store }) => {
-      const document = store?.getEvaluationDocument(documentId);
+    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
+      const document = await store?.getEvaluationDocument(documentId);
 
       return document
         ? respond({ document: summary(document), reference: JSON.parse(document.reference_json) })
@@ -529,24 +517,15 @@ export function createLocalEvaluationDocuments({
     });
 
   const retryDeletions = async () => {
-    for (const workspaceId of await discoverWorkspaceProductDatabaseIds(stateDirectory)) {
-      if (!workspaceControl.workspaceExists({ workspaceId })) continue;
-      let lease;
+    for (const workspaceId of await listCleanupWorkspaces()) {
+      if (!await workspaceControl.workspaceExists({ workspaceId })) continue;
 
       try {
-        lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
-      } catch (error) {
-        snapshot.failures += 1;
-        console.warn("Library cleanup could not read Workspace product data", error);
-        continue;
-      }
+        const store = storeFor(workspaceId);
 
-      if (!lease) continue;
-
-      try {
-        for (const intent of lease.store.listEvaluationDocumentDeletionIntents({ limit: SWEEP_BATCH_SIZE })) {
+        for (const intent of await store.listEvaluationDocumentDeletionIntents({ limit: SWEEP_BATCH_SIZE })) {
           try {
-            await releaseDeletedSource(workspaceId, lease.store, intent);
+            await releaseDeletedSource(workspaceId, store, intent);
           } catch (error) {
             snapshot.failures += 1;
             console.warn("Library original cleanup failed; it will be retried", error);
@@ -555,8 +534,6 @@ export function createLocalEvaluationDocuments({
       } catch (error) {
         snapshot.failures += 1;
         console.warn("Library cleanup could not read Workspace product data", error);
-      } finally {
-        lease.release();
       }
     }
   };
@@ -579,17 +556,11 @@ export function createLocalEvaluationDocuments({
       if (directory.modifiedAtMs > before) continue;
 
       // Workspace erasure removes a deleted Workspace's files.
-      if (!workspaceControl.workspaceExists({ workspaceId: directory.workspaceId })) continue;
+      if (!await workspaceControl.workspaceExists({ workspaceId: directory.workspaceId })) continue;
       let committed: boolean;
 
       try {
-        const lease = productStoreRegistry.acquire({ workspaceId: directory.workspaceId, mode: "existing" });
-
-        try {
-          committed = Boolean(lease?.store.getEvaluationDocumentSource(directory.documentId));
-        } finally {
-          lease?.release();
-        }
+        committed = Boolean(await storeFor(directory.workspaceId).getEvaluationDocumentSource(directory.documentId));
       } catch (error) {
         snapshot.failures += 1;
         console.warn("Library orphan recovery could not read Workspace product data", error);
@@ -661,17 +632,17 @@ export function createLocalEvaluationDocuments({
       const workspaceId = request.headers.get("x-workspace-id")?.trim() || "";
 
       // Membership is re-read on every request and again before a save commits.
-      const current = () => {
+      const current = async () => {
         try {
-          if (!session || !(session.isActive?.() ?? true) || !workspaceId) return null;
+          if (!session || !(await session.isActive?.() ?? true) || !workspaceId) return null;
 
-          return workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id });
+          return await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id });
         } catch {
           return null;
         }
       };
 
-      const workspace = current();
+      const workspace = await current();
 
       if (!workspace) return failure(403, "workspace_access_denied", "Workspace access is unavailable.");
       const author = { userId: session!.id, name: session!.name || session!.email };
@@ -683,7 +654,7 @@ export function createLocalEvaluationDocuments({
             : routeNotFound();
 
         if (documentId === "status")
-          return method === "GET" ? respond(saveStatus(storageFor(workspace.id), workspace)) : routeNotFound();
+          return method === "GET" ? respond(saveStatus(await storageFor(workspace.id), workspace)) : routeNotFound();
 
         if (!documentId) {
           if (method === "GET") return await list(url, workspaceId);
@@ -727,11 +698,11 @@ export function createLocalEvaluationDocuments({
     return failure(404, "not_found", "Evaluation library route not found.");
   }
 
-  function replay(
+  async function replay(
     store: Pick<EvaluationDocumentStore, "getEvaluationDocument">,
     receipt: LocalEvaluationDocumentSaveReceipt,
     digest: string,
-  ): Response {
+  ): Promise<Response> {
     if (receipt.digest !== digest) {
       return failure(
         409,
@@ -740,7 +711,7 @@ export function createLocalEvaluationDocuments({
       );
     }
 
-    const document = receipt.outcome === "saved" ? store.getEvaluationDocument(receipt.document_id) : null;
+    const document = receipt.outcome === "saved" ? await store.getEvaluationDocument(receipt.document_id) : null;
 
     if (!document)
       return failure(410, "document_deleted", "This saved document was deleted from the Evaluation library.");

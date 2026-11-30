@@ -419,10 +419,11 @@ export function useWorkspaceController({
         hasSessionRef.current;
 
       try {
-        const [workspaceData, invitationData] = await Promise.all([
-          requestRef.current("/workspaces", { method: "GET" }, true, false),
-          requestRef.current("/invitations", { method: "GET" }, true, false),
-        ]);
+        // The Workspace request can accept invitations on first sign-in for an invite-only account.
+        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, true, false);
+
+        if (!isCurrent()) return null;
+        const invitationData = await requestRef.current("/invitations", { method: "GET" }, true, false);
 
         if (!isCurrent()) return null;
         const workspaces = Array.isArray(workspaceData?.workspaces) ? workspaceData.workspaces : [];

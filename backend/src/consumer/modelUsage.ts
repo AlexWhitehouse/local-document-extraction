@@ -15,8 +15,8 @@ export type ModelCallUsage = {
 };
 
 export type ModelCallObserver = {
-  started(): string;
-  finished(callId: string, usage: ModelCallUsage): void;
+  started(): string | Promise<string>;
+  finished(callId: string, usage: ModelCallUsage): void | Promise<void>;
 };
 
 const record = (value: JsonValue | undefined): JsonObject => (isJsonObject(value) ? value : {});

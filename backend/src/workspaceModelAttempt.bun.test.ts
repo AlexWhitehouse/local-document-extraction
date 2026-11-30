@@ -1,15 +1,21 @@
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
 test("each claimed attempt checks configuration before reading Source bytes, without gateway retries or outcomes", async () => {
-  const stateDirectory = mkdtempSync(`${tmpdir()}/workspace-model-attempt-`);
+  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`);
   const workspaceId = "workspace_a";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  await store.createTemplate({
+    templateId: "tpl", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-09-01T00:00:00.000Z",
+  });
   let sourceReads = 0;
   let extractions = 0;
   let retries = 0;
@@ -44,11 +50,11 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
       ["unreadable", "workspace_model_configuration_unavailable"],
     ]) {
       if (id === "unreadable") {
-        configureTestWorkspace({ stateDirectory, workspaceId });
+        await configureTestWorkspace({ stateDirectory, workspaceId });
         process.env.MODEL_CREDENTIAL_KEY = "b2".repeat(32);
       }
 
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId: id!,
         templateId: "tpl",
         templateVersion: 1,
@@ -65,7 +71,7 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
         template_version: 1,
         enqueued_at: "2026-09-02T00:00:00Z",
       });
-      expect(store.getExtractionJob(id!)).toMatchObject({
+      expect(await store.getExtractionJob(id!)).toMatchObject({
         status: "failed",
         error_code: errorCode,
         current_attempt: 1,
@@ -79,7 +85,7 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
       retries: 0,
       gatewayOutcomes: [],
     });
-    expect(store.listRetainedTerminalSourceFiles({ failedBefore: "9999-01-01" })).toHaveLength(2);
+    expect(await store.listRetainedTerminalSourceFiles({ failedBefore: "9999-01-01" })).toHaveLength(2);
   } finally {
     process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32);
     store.close();
@@ -88,13 +94,18 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
 });
 
 test("an in-flight attempt keeps its configuration snapshot when the Workspace is cleared", async () => {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "workspace-model-snapshot-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-snapshot-"));
   const workspaceId = "workspace_a";
-  const initial = configureTestWorkspace({ stateDirectory, workspaceId, modelName: "initial/model" });
+  const initial = await configureTestWorkspace({ stateDirectory, workspaceId, modelName: "initial/model" });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  await store.createTemplate({
+    templateId: "tpl", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-09-01T00:00:00.000Z",
+  });
 
   try {
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId: "job",
       templateId: "tpl",
       templateVersion: 1,
@@ -109,7 +120,7 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
       stateDirectory,
       sourceFileStore: {
         read: async () => {
-          expect(store.clearModelConfiguration(initial.revision)).toBe(true);
+          expect(await store.clearModelConfiguration(initial!.revision)).toBe(true);
 
           return new Uint8Array([1]);
         },
@@ -127,11 +138,11 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
       template_version: 1,
       enqueued_at: "2026-09-02T00:00:00Z",
     });
-    expect(store.getModelConfiguration()).toBeNull();
-    expect(store.getExtractionJob("job")).toMatchObject({
+    expect(await store.getModelConfiguration()).toBeNull();
+    expect(await store.getExtractionJob("job")).toMatchObject({
       status: "completed",
       model_name: "initial/model",
-      model_configuration_revision: initial.revision,
+      model_configuration_revision: initial!.revision,
     });
   } finally {
     process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32);

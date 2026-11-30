@@ -32,14 +32,14 @@
     "lint:docs": "bun scripts/checkDocumentationPaths.ts",
     "test:tooling": "bun test scripts/checkCssTokens.bun.test.ts scripts/generateDependencyGraph.bun.test.ts scripts/sourceStorageSetup.bun.test.ts scripts/checkDocumentationPaths.bun.test.ts",
     "test": "bun run test:tooling && bun run build:go && bun run --cwd backend test && bun run --cwd frontend test",
-    "test:e2e": "bun run services && bun run build && bun test e2e/support/browserEvidence.bun.test.ts && playwright test",
+    "test:e2e": "bun run build && bun test e2e/support/browserEvidence.bun.test.ts && bun --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" x playwright test",
     "test:services": "bun --no-env-file --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" test backend/src/managedServicesIntegration.bun.test.ts",
     "test:installer": "bun test scripts/installer.bun.test.ts scripts/installerConfiguration.bun.test.ts scripts/installationDirectories.bun.test.ts --timeout 180000",
     "typecheck": "bun run --cwd backend typecheck && bun run typecheck:e2e && bun run typecheck:scripts",
     "typecheck:scripts": "bun check -p scripts/tsconfig.json",
     "typecheck:e2e": "bun check -p e2e/tsconfig.json",
     "build:go": "bun scripts/buildGo.ts",
-    "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test --preload ./backend/src/testing/installationSecretsPreload.ts backend/src/goProcessor.bun.test.ts backend/src/localProductWriteBatch.bun.test.ts"
+    "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test --preload ./backend/src/testing/installationSecretsPreload.ts backend/src/goProcessor.bun.test.ts"
   },
   "overrides": {
     "uuid": "11.1.1"

@@ -10,7 +10,7 @@ export function workspaceControlFixture(overrides: Partial<LocalWorkspaceControl
     invitationEmailAttempts: unexpectedControlCall,
     recordInvitationEmailAttempt: unexpectedControlCall,
     refreshInvitation: unexpectedControlCall,
-    canCreateWorkspaces: () => true,
+    canCreateWorkspaces: async () => true,
     acceptInvitation: unexpectedControlCall,
     applyWorkspaceMemberAction: unexpectedControlCall,
     assertWorkspaceDeletion: unexpectedControlCall,

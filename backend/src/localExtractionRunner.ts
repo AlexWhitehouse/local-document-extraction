@@ -2,17 +2,13 @@ import type { LocalProcessingCapacity, LocalQueuedExtractionJob } from "./localE
 import type { GoProcessingContext } from "./goProcessingSession";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { nowIso } from "./lib/ids";
-import type { LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 import {
-  createEphemeralLocalWorkspaceProductStoreRegistry,
-  createLocalWorkspaceProductStoreRegistry,
   LocalWorkspaceProductStoreRegistryError,
   type LocalWorkspaceProductStoreRegistry,
 } from "./localWorkspaceProductStoreRegistry";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductDataAccess, LocalWorkspaceProductDataAccessError } from "./localWorkspaceProductDataAccess";
-import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
 
 export type LocalExtractionRunner = {
   /**
@@ -21,6 +17,7 @@ export type LocalExtractionRunner = {
    * visit only Workspaces that may have pending work.
    */
   recover(workspaceId?: string): Promise<void>;
+  noteWorkspaceEnqueued(workspaceId: string): void;
   run(job: LocalQueuedExtractionJob, capacity?: LocalProcessingCapacity): Promise<void>;
 };
 
@@ -31,21 +28,21 @@ const STARTUP_STALE_PROCESSING_BEFORE = "9999-12-31T23:59:59.999Z";
 export function createLocalExtractionRunner({
   execute,
   fullReconcileIntervalMs = 15 * 60 * 1000,
+  listRecoveryWorkspaces,
   maxAttempts = EXTRACTION_MAX_ATTEMPTS,
   now = nowIso,
   pendingWorkspaceIds = new Set<string>(),
-  productStoreOpener,
   productStoreRegistry,
   recoveryBatchSize = 1000,
   scheduleJob = async () => {},
   staleProcessingAfterMs = 5 * 60 * 1000,
-  stateDirectory,
   workspaceControl,
   workspaceProductOperations,
 }: {
   execute: (context: GoProcessingContext) => Promise<void>;
   /** How often an untargeted recovery sweeps every Workspace instead of only pending ones. */
   fullReconcileIntervalMs?: number;
+  listRecoveryWorkspaces: () => Promise<string[]>;
   maxAttempts?: number;
   now?: () => string;
   /**
@@ -54,40 +51,23 @@ export function createLocalExtractionRunner({
    * nothing because the first recovery in a process sweeps every Workspace.
    */
   pendingWorkspaceIds?: Set<string>;
-  productStoreOpener?: (input: { stateDirectory: string; workspaceId: string }) => LocalWorkspaceProductStore | null;
-  productStoreRegistry?: LocalWorkspaceProductStoreRegistry;
+  productStoreRegistry: LocalWorkspaceProductStoreRegistry;
   recoveryBatchSize?: number;
   scheduleJob?: (job: LocalQueuedExtractionJob) => void | Promise<void>;
   /** Periodic passes re-queue processing rows unchanged for this long. Startup re-queues them all. */
   staleProcessingAfterMs?: number;
-  stateDirectory: string;
   workspaceControl?: Pick<LocalWorkspaceControl, "workspaceExists">;
   workspaceProductOperations?: LocalWorkspaceProductOperations;
 }): LocalExtractionRunner {
-  const localProductStoreRegistry =
-    productStoreRegistry ??
-    (productStoreOpener
-      ? createEphemeralLocalWorkspaceProductStoreRegistry({
-          stateDirectory,
-          createStore: (input) => {
-            const store = productStoreOpener(input);
-
-            if (!store) throw new Error("Workspace product store does not exist");
-
-            return store;
-          },
-          openStore: productStoreOpener,
-        })
-      : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
-
   const productDataAccess = createLocalWorkspaceProductDataAccess({
-    registry: localProductStoreRegistry,
+    registry: productStoreRegistry,
     operations: workspaceProductOperations ?? createLocalWorkspaceProductOperations(),
   });
 
   const normalizedRecoveryBatchSize =
     Number.isSafeInteger(recoveryBatchSize) && recoveryBatchSize > 0 ? recoveryBatchSize : 1000;
 
+  const admissions = new Map<string, symbol>();
   const recoveries = new Map<string, Promise<void>>();
   const activeJobs = new Map<string, Set<string>>();
 
@@ -110,7 +90,7 @@ export function createLocalExtractionRunner({
     const workspaceIds = targetWorkspaceId
       ? [targetWorkspaceId]
       : full
-        ? await discoverWorkspaceProductDatabaseIds(stateDirectory)
+        ? await listRecoveryWorkspaces()
         : [...pendingWorkspaceIds];
 
     const staleProcessingBefore = startup
@@ -118,15 +98,16 @@ export function createLocalExtractionRunner({
       : new Date(recoveredAtMs - Math.max(0, staleProcessingAfterMs)).toISOString();
 
     for (const workspaceId of workspaceIds) {
-      if (!workspaceExists(workspaceControl, workspaceId)) {
+      if (!await workspaceExists(workspaceControl, workspaceId)) {
         pendingWorkspaceIds.delete(workspaceId);
+        admissions.delete(workspaceId);
         continue;
       }
 
       let productStoreLease;
 
       try {
-        productStoreLease = localProductStoreRegistry.acquire({ workspaceId, mode: "existing" });
+        productStoreLease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
       } catch (error) {
         // Keep the Workspace pending so a later pass retries it.
         if (error instanceof LocalWorkspaceProductStoreRegistryError) continue;
@@ -135,6 +116,7 @@ export function createLocalExtractionRunner({
 
       if (!productStoreLease) {
         pendingWorkspaceIds.delete(workspaceId);
+        admissions.delete(workspaceId);
         continue;
       }
 
@@ -142,29 +124,32 @@ export function createLocalExtractionRunner({
       let packets;
 
       try {
-        recovered = productStoreLease.store.recoverExtractionJobs({
+        recovered = await productStoreLease.store.recoverExtractionJobs({
           limit: normalizedRecoveryBatchSize,
           maxAttempts,
           recoveredAt,
           staleProcessingBefore,
           isJobActive: (jobId) => activeJobs.get(workspaceId)?.has(jobId) ?? false,
         });
-        packets = productStoreLease.store.recoverDocumentPackets({
+        packets = await productStoreLease.store.recoverDocumentPackets({
           limit: normalizedRecoveryBatchSize,
           staleProcessingBefore,
           isJobActive: (packetId) => activeJobs.get(workspaceId)?.has(packetId) ?? false,
         });
 
-        // Checked and updated synchronously: admission adds the Workspace after its row commits,
-        // so this cannot drop a Workspace whose new work it did not see.
-        if (productStoreLease.store.hasPendingExtractionWork()) pendingWorkspaceIds.add(workspaceId);
-        else if (!activeJobs.has(workspaceId)) pendingWorkspaceIds.delete(workspaceId);
+        const admission = admissions.get(workspaceId);
+
+        if (await productStoreLease.store.hasPendingExtractionWork()) pendingWorkspaceIds.add(workspaceId);
+        else if (!activeJobs.has(workspaceId) && admission === admissions.get(workspaceId)) {
+          pendingWorkspaceIds.delete(workspaceId);
+          admissions.delete(workspaceId);
+        }
       } finally {
         productStoreLease.release();
       }
 
       for (const job of [...recovered, ...packets]) {
-        if (!workspaceExists(workspaceControl, workspaceId)) break;
+        if (!await workspaceExists(workspaceControl, workspaceId)) break;
 
         const scheduled: LocalQueuedExtractionJob = {
           job_id: job.job_id,
@@ -184,6 +169,10 @@ export function createLocalExtractionRunner({
   };
 
   return {
+    noteWorkspaceEnqueued: (workspaceId) => {
+      admissions.set(workspaceId, Symbol());
+      pendingWorkspaceIds.add(workspaceId);
+    },
     recover: (workspaceId) => {
       const key = workspaceId ?? "*";
       const existing = recoveries.get(key);
@@ -199,7 +188,7 @@ export function createLocalExtractionRunner({
       return recovery;
     },
     run: async (job, capacity) => {
-      if (!workspaceExists(workspaceControl, job.workspace_id)) return;
+      if (!await workspaceExists(workspaceControl, job.workspace_id)) return;
       const owned = activeJobs.get(job.workspace_id) ?? new Set<string>();
 
       if (owned.has(job.job_id)) return;
@@ -237,9 +226,9 @@ export function createLocalExtractionRunner({
   };
 }
 
-function workspaceExists(
+async function workspaceExists(
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists"> | undefined,
   workspaceId: string,
-): boolean {
+): Promise<boolean> {
   return workspaceControl?.workspaceExists({ workspaceId }) ?? true;
 }

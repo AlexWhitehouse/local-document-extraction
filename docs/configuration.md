@@ -9,17 +9,19 @@ The default settings provide a private app on your machine, with email and passw
 
 ## How settings work
 
-The app reads environment variables once during startup. **Restart the app after you change these settings.**
+The app loads both machine configuration and installation settings at startup. **Restart each app process after changing settings.**
 
 | Setup | Settings file |
 | --- | --- |
-| Installer | `config.env` in the config folder (`~/.config/document-extraction/` by default). The installer's [setup questions](setup.md#first-time-setup-questions) write this file for you. |
-| Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. |
+| Installer | `config.env` holds machine settings, connection details and the installation secrets. The installer's [setup questions](setup.md#first-time-setup-questions) seed PostgreSQL with installation-wide settings. |
+| Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. The first `bun run migrate` seeds PostgreSQL with installation settings. |
+
+Use `document-extraction config set NAME=value` for sign-in providers, sign-up rules, email, upload limits, MCP and analytics. You can supply several assignments in one command. From a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value`.
 
 Use these rules for all settings:
 
 - The file uses dotenv syntax. Do not `source` it as a shell script.
-- A shell environment variable overrides the settings file. If the app ignores a file value, look for an exported variable with the same name.
+- A shell environment variable overrides the machine settings file. PostgreSQL supplies installation-wide values after migration.
 - An empty optional value has the same effect as an unset value.
 - Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
 - Never put secrets in frontend files, source code, issue reports, or Git.
@@ -28,10 +30,12 @@ To validate settings without starting the app, run the launcher’s `doctor` com
 
 ## Installation data and secrets
 
+The runtime uses a restricted PostgreSQL role and a shared pool sized to the maximum processing permits plus eight connections for HTTP and background work. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through `postgresConnection.ts`. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
+
 | Setting | Meaning |
 | --- | --- |
 | `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
-| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Remote PostgreSQL must be 16 or later. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
 | `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
 | `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
 | `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
@@ -228,7 +232,7 @@ Notes:
 - Without `AUTH_REQUIRE_EMAIL_VERIFICATION=true`, anyone who knows an admin or invited email address could register it first. Require email verification on shared installations.
 - The app has no built-in admin account or default password. Set `DOCUMENT_EXTRACTION_ADMIN_EMAILS` to allow those emails to register even in invite-only mode.
 - Passwords require at least eight characters, including an uppercase letter, a number, and a special character. Password reset links expire after one hour. A password change signs out the account’s other sessions.
-- The app generates its session signing key in `data/better-auth-secret`. Include this file in backups. The app does not use `BETTER_AUTH_SECRET`.
+- Setup generates `BETTER_AUTH_SECRET` and saves it in the private settings file. Include that file in backups.
 
 ### Email
 
@@ -265,8 +269,7 @@ benchmark. The 288 MiB upload reservation accommodates 24 uploads at the default
 without a Content-Length. Local processing and rendering still scale
 with CPU and RAM, and adaptive slowdown remains enabled. Lower
 `GO_MODEL_CONCURRENCY` when your provider supports fewer simultaneous requests.
-The 10,000-job memory buffer can overflow into durable SQLite-backed work; the
-benchmark's offered-load backlog is not a production queue limit.
+Jobs that exceed the 10,000-job memory buffer stay queued in PostgreSQL. The benchmark uses a separate offered-load backlog.
 
 Some limits are fixed in the code rather than configurable:
 
@@ -293,13 +296,13 @@ Some limits are fixed in the code rather than configurable:
 | `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
 | `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
 | `LOCAL_SHUTDOWN_TIMEOUT_MS` | `10000` | How long to wait for work to finish when stopping. |
-| `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to local files. Nothing is sent anywhere. |
+| `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to the installation database. |
 
 Notes:
 
 - Ratios must be greater than 0 and no greater than 1. Other values must be positive whole numbers. The disk reserve and failed-file retention also permit 0.
 - Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
-- Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app does not automatically remove job records, results, accounts, saved emails, or analytics. Delete old `mail/` and `analytics/` files manually when necessary.
+- Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app keeps installation mail and analytics until deleted. Deleted PostgreSQL records can remain in write-ahead logs and backups until their retention periods expire.
 
 #### Object storage capacity
 

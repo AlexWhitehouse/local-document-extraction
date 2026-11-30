@@ -6,7 +6,7 @@ Tests must fail when behavior required by a user or operator breaks. They must s
 
 Select the broadest level that clearly verifies the behavior:
 
-1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, SQLite, and filesystem together. Only the model gateway uses a fake.
+1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, PostgreSQL, and filesystem together. Only the model gateway uses a fake.
 2. **HTTP integration tests** (`backend/src/*.bun.test.ts`) verify API behavior, permissions, and errors. They also cover cases that are difficult to reach in a browser.
 3. **Focused tests** verify complex state changes, parsing, security rules, concurrency, and recovery. Use them when a smaller test makes the rule clearer. Frontend component and hook tests use `*.test.js(x)` files beside the code.
 

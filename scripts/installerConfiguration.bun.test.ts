@@ -85,6 +85,8 @@ describe("first-install configuration", () => {
         }
 
         if (request.method === "PUT") {
+          if (request.headers.get("if-none-match") === "*" && objects.has(pathname)) return new Response(null, { status: 412 });
+
           objects.set(pathname, await request.text());
 
           return new Response(null);

@@ -1,11 +1,54 @@
 import { expect, test } from "bun:test";
+import { betterAuth } from "better-auth";
 import { readLocalConfiguration } from "./localConfiguration";
-import { checkPostgres } from "./postgresConnection";
+import { installationSettingsMigration, readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
+import { migratePostgresInstallation } from "./localPostgresMigrations";
+import { createLocalPostgresTelemetry, postgresTelemetryMigration, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
+import { checkPostgres, createApplicationPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
+import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
-const { postgresUrl, objectStorage } = readLocalConfiguration();
+const { auth, postgresUrl, objectStorage } = readLocalConfiguration();
+
+test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can persist a Better Auth session and Workspace membership", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 2);
+
+  try {
+    await migratePostgresInstallation(fixture.url, auth.secret!, {});
+    await migratePostgresInstallation(fixture.url, auth.secret!, {});
+
+    const accounts = betterAuth({
+      database: app,
+      secret: auth.secret!,
+      baseURL: "http://localhost:8787",
+      emailAndPassword: { enabled: true },
+    });
+
+    const { user, token } = await accounts.api.signUpEmail({
+      body: { name: "Workspace Owner", email: "owner@example.test", password: "Test-password-123" },
+    });
+
+    expect(token).toBeTruthy();
+    const session = await app.query<{ userId: string }>('SELECT "userId" FROM "session" WHERE token = $1', [token]);
+    expect(session.rows).toEqual([{ userId: user.id }]);
+
+    await app.query("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, $2, $3, $4)", [
+      "workspace_test", "Test Workspace", new Date().toISOString(), user.id,
+    ]);
+    await app.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)", [
+      "workspace_test", user.id, new Date().toISOString(),
+    ]);
+    const membership = await app.query<{ role: string }>("SELECT role FROM workspace_memberships WHERE user_id = $1", [user.id]);
+    expect(membership.rows).toEqual([{ role: "owner" }]);
+    await expect(app.query("SELECT * FROM installation_schema_migrations")).rejects.toMatchObject({ code: "42501" });
+  } finally {
+    await app.end();
+    await fixture.close();
+  }
+});
 
 test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports private test schemas", async () => {
   await checkPostgres(postgresUrl!);
@@ -28,4 +71,235 @@ test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports pr
 test.skipIf(!objectStorage)("RustFS passes the installation storage check and rejects a duplicate conditional PUT", async () => {
   await checkS3BucketPolicy(objectStorage!);
   await probeS3SourceStorage(objectStorage!, { writeOnce: true });
+});
+
+test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforce reads, writes and references", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+
+  try {
+    const migrations: PostgresMigration[] = [{
+      version: 1,
+      async up(client, { protectWorkspaceTable }) {
+        await client.query(`
+          CREATE TABLE parent (
+            workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+            id text NOT NULL,
+            PRIMARY KEY (workspace_id, id)
+          );
+          CREATE TABLE child (
+            workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+            id text NOT NULL,
+            parent_id text NOT NULL,
+            PRIMARY KEY (workspace_id, id),
+            FOREIGN KEY (workspace_id, parent_id) REFERENCES parent (workspace_id, id)
+          )
+        `);
+        await protectWorkspaceTable("parent");
+        await protectWorkspaceTable("child");
+      },
+    }];
+
+    await Promise.all([
+      runPostgresMigrations(fixture.url, auth.secret!, migrations),
+      runPostgresMigrations(fixture.url, auth.secret!, migrations),
+    ]);
+
+    await withWorkspaceTransaction(app, "first", async (client) => {
+      await client.query("INSERT INTO parent (id) VALUES ('first-parent')");
+      await client.query("INSERT INTO child (id, parent_id) VALUES ('first-child', 'first-parent')");
+    });
+    await withWorkspaceTransaction(app, "second", async (client) => {
+      await client.query("INSERT INTO parent (id) VALUES ('second-parent')");
+      await client.query("INSERT INTO child (id, parent_id) VALUES ('second-child', 'second-parent')");
+    });
+
+    await withWorkspaceTransaction(app, "first", async (client) => {
+      expect((await client.query("SELECT id FROM parent")).rows).toEqual([{ id: "first-parent" }]);
+      expect((await client.query("SELECT id FROM child")).rows).toEqual([{ id: "first-child" }]);
+      expect((await client.query("DELETE FROM child WHERE id = 'second-child'")).rowCount).toBe(0);
+    });
+    expect((await app.query("SELECT id FROM parent")).rows).toEqual([]);
+    expect((await fixture.pool.query("SELECT id FROM parent ORDER BY id")).rows).toEqual([
+      { id: "first-parent" },
+      { id: "second-parent" },
+    ]);
+    await expect(withWorkspaceTransaction(app, "first", (client) =>
+      client.query("INSERT INTO parent (workspace_id, id) VALUES ('second', 'forbidden')"),
+    )).rejects.toMatchObject({ code: "42501" });
+    await expect(withWorkspaceTransaction(app, "first", (client) =>
+      client.query("INSERT INTO child (id, parent_id) VALUES ('cross-workspace', 'second-parent')"),
+    )).rejects.toMatchObject({ code: "23503" });
+  } finally {
+    await app.end();
+    await fixture.close();
+  }
+});
+
+test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail and analytics use shared PostgreSQL state", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+
+  const environment = {
+    DOCUMENT_EXTRACTION_POSTGRES_URL: fixture.url.href,
+    BETTER_AUTH_SECRET: auth.secret,
+    AUTH_SIGNUP_ENABLED: "false",
+  };
+
+  try {
+    await runPostgresMigrations(fixture.url, auth.secret!, [
+      installationSettingsMigration(environment),
+      postgresTelemetryMigration,
+    ]);
+    const anotherMachine = { ...environment, AUTH_SIGNUP_ENABLED: "stale-setting" };
+    expect((await readInstallationConfiguration(anotherMachine)).auth.signupEnabled).toBe(false);
+    await expect(setInstallationSettings(["AUTH_SIGNUP_ENABLED=invalid"], anotherMachine)).rejects.toThrow("AUTH_SIGNUP_ENABLED");
+    expect((await readInstallationConfiguration(anotherMachine)).auth.signupEnabled).toBe(false);
+    await setInstallationSettings(["AUTH_SIGNUP_ENABLED=true"], environment);
+    expect((await readInstallationConfiguration(environment)).auth.signupEnabled).toBe(true);
+    const telemetry = createLocalPostgresTelemetry(app);
+    const occurredAt = "2026-07-09T12:34:56.000Z";
+    const mail = { to: "test@example.test", from: "local@example.test", subject: "Invitation", text: "Body", occurred_at: occurredAt };
+    await telemetry.captureMail({ ...mail, type: "account_email_verification", subject: "Verify" });
+
+    for (const workspace of ["first", "second"]) {
+      await telemetry.captureMail({ ...mail, type: "workspace_invitation", to: `${workspace}@example.test` }, workspace);
+      await telemetry.appendAnalytics(workspace, [JSON.stringify({ occurred_at: occurredAt, workspace_id: workspace })]);
+    }
+
+    await withWorkspaceTransaction(app, "second", async (client) => {
+      expect((await client.query("SELECT recipient FROM workspace_mail")).rows).toEqual([{ recipient: "second@example.test" }]);
+      expect((await client.query("SELECT workspace_id FROM product_analytics")).rows).toEqual([{ workspace_id: "second" }]);
+      expect((await client.query("DELETE FROM workspace_mail WHERE recipient = 'first@example.test'")).rowCount).toBe(0);
+      expect((await client.query("DELETE FROM product_analytics WHERE workspace_id = 'first'")).rowCount).toBe(0);
+    });
+    await withWorkspaceTransaction(app, "first", (client) => client.query(`
+      INSERT INTO product_analytics (occurred_at, event)
+      SELECT now(), '{}' FROM generate_series(1, 1000)
+    `));
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceTelemetryTables);
+    const captured = await readCapturedPostgresMail(fixture.url);
+    expect(captured.map(({ recipient }) => recipient).sort()).toEqual(["second@example.test", "test@example.test"]);
+    expect((await fixture.pool.query("SELECT workspace_id FROM product_analytics")).rows).toEqual([{ workspace_id: "second" }]);
+  } finally {
+    await app.end();
+    await fixture.close();
+  }
+});
+
+test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualified reads to one Workspace", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+
+  try {
+    await runPostgresMigrations(fixture.url, auth.secret!, [postgresWorkspaceProductMigration]);
+
+    for (const workspaceId of ["first", "second"]) {
+      await withWorkspaceTransaction(app, workspaceId, (client) => client.query(`
+        INSERT INTO templates (id, name, current_version, created_at, updated_at) VALUES ('template', 'Template', 1, '', '');
+        INSERT INTO template_fields (template_id, version, field_id, name, description, data_type, position)
+          VALUES ('template', 1, 'field', 'Field', '', 'string', 0);
+        INSERT INTO template_tags (id, name) VALUES ('tag', 'Tag');
+        INSERT INTO template_tag_assignments (template_id, tag_id) VALUES ('template', 'tag');
+        INSERT INTO source_files (key, job_id, mime_type, created_at) VALUES
+          ('source', 'job', 'application/pdf', ''), ('packet-source', 'packet', 'application/pdf', '');
+        INSERT INTO source_file_deletion_intents (job_id, source_file_key) VALUES ('deleted-job', 'old-source');
+        INSERT INTO jobs (id, template_id, template_version, status, source_file_key, source_mime_type, created_at, updated_at)
+          VALUES ('job', 'template', 1, 'queued', 'source', 'application/pdf', '', '');
+        INSERT INTO job_results (job_id, field_id, status, created_at, updated_at) VALUES ('job', 'field', 'ok', '', '');
+        INSERT INTO job_field_values (job_id, template_id, template_version, field_id, field_name, data_type, value_state)
+          VALUES ('job', 'template', 1, 'field', 'Field', 'string', 'missing');
+        INSERT INTO document_packets (id, status, source_file_key, source_mime_type, source_file_page_count,
+          template_id, template_version, template_tags, selected_pages, processing_policy, created_at, updated_at)
+          VALUES ('packet', 'queued', 'packet-source', 'application/pdf', 1, 'template', 1, '[]', '[1]', '{}', '', '');
+        INSERT INTO document_routing (job_id, template_tags, selection_mode, routing_status, parent_packet_id)
+          VALUES ('job', '[]', 'explicit', 'resolved', 'packet');
+        INSERT INTO document_packet_children (packet_id, job_id, position, pages, state)
+          VALUES ('packet', 'job', 0, '[1]', 'materialized');
+        INSERT INTO workspace_model_configuration (singleton, gateway_url, model_name, credential_ciphertext,
+          sequential_calls, supports_pdf_input, supports_structured_output, revision, created_at, updated_at)
+          VALUES (1, 'https://example.test', 'model', 'ciphertext', 0, 1, 1, 1, '', '');
+        INSERT INTO workspace_model_revision (singleton, revision) VALUES (1, 1);
+        INSERT INTO workspace_document_processing_settings (singleton) VALUES (1);
+        INSERT INTO workspace_model_costs (id, purpose, started_at) VALUES ('model-cost', 'search', '');
+        INSERT INTO model_call_costs (id, owner_id, packet_id, stage, started_at)
+          VALUES ('call-cost', 'job', 'packet', 'extraction', '');
+        INSERT INTO cost_uploads (id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text)
+          VALUES ('packet', '2026-01-01', '', 1, 0, 0, '{}', '{}', '');
+        INSERT INTO cost_documents (id, upload_id, day, created_at, eligible, sample_key, data)
+          VALUES ('job', 'packet', '2026-01-01', '', 1, 'sample', '{}');
+        INSERT INTO cost_buckets (bucket, data) VALUES ('bucket', '{}');
+        INSERT INTO evaluation_documents (id, name, source_mime_type, source_byte_size, source_file_key,
+          reference_json, reference_fields_json, revision, created_at, updated_at,
+          created_by_user_id, created_by_name, updated_by_user_id, updated_by_name)
+          VALUES ('evaluation', 'Evaluation', 'application/pdf', 1, 'evaluation-source', '{}', '[]', 1, '', '', 'user', '', 'user', '');
+        INSERT INTO evaluation_document_save_receipts (operation_id, digest, document_id, outcome, created_at)
+          VALUES ('save', 'digest', 'evaluation', 'saved', '');
+        INSERT INTO evaluation_document_deletion_intents (document_id, created_at) VALUES ('old-evaluation', '');
+        INSERT INTO mcp_operation_receipts (id, input_hash, result_json, created_at) VALUES ('operation', 'hash', '{}', '');
+        UPDATE jobs SET status = 'processing';
+      `));
+    }
+
+    const tables = await fixture.pool.query<{ name: string; forced: boolean }>(`
+      SELECT quote_ident(relname) AS name, relrowsecurity AND relforcerowsecurity AS forced
+      FROM pg_class
+      WHERE relkind = 'r' AND relnamespace = current_schema()::regnamespace
+        AND relname <> 'installation_schema_migrations'
+      ORDER BY relname
+    `);
+
+    expect(tables.rowCount).toBe(26);
+
+    const keys = await fixture.pool.query<{ kind: string; origin: string; target: string | null }>(`
+      SELECT pg_constraint.contype AS kind, origin.attname AS origin, target.attname AS target
+      FROM pg_constraint
+      JOIN pg_attribute origin ON origin.attrelid = conrelid AND origin.attnum = conkey[1]
+      LEFT JOIN pg_attribute target ON target.attrelid = confrelid AND target.attnum = confkey[1]
+      WHERE connamespace = current_schema()::regnamespace AND contype IN ('p', 'f')
+        AND conrelid <> 'installation_schema_migrations'::regclass
+    `);
+
+    expect(keys.rows.filter(({ kind }) => kind === "p")).toHaveLength(26);
+
+    for (const { kind, origin, target } of keys.rows) {
+      expect(origin).toBe("workspace_id");
+
+      if (kind === "f") expect(target).toBe("workspace_id");
+    }
+
+    await withWorkspaceTransaction(app, "first", async (client) => {
+      for (const { name, forced } of tables.rows) {
+        expect(forced).toBe(true);
+        expect((await client.query(`SELECT DISTINCT workspace_id FROM ${name}`)).rows).toEqual([{ workspace_id: "first" }]);
+      }
+
+      expect((await client.query("SELECT status, count FROM job_status_totals ORDER BY status")).rows).toEqual([
+        { status: "processing", count: 1 },
+        { status: "queued", count: 0 },
+      ]);
+    });
+
+    for (const { name } of tables.rows) {
+      await expect(withWorkspaceTransaction(app, "first", (client) =>
+        client.query(`UPDATE ${name} SET workspace_id = 'second'`),
+      )).rejects.toMatchObject({ code: "42501" });
+    }
+
+    await withWorkspaceTransaction(app, "first", (client) =>
+      client.query("INSERT INTO templates (id, name, current_version, created_at, updated_at) VALUES ('first-only', '', 1, '', '')"),
+    );
+    await expect(withWorkspaceTransaction(app, "second", (client) =>
+      client.query(`INSERT INTO template_fields (template_id, version, field_id, name, description, data_type, position)
+        VALUES ('first-only', 1, 'field', '', '', 'string', 0)`),
+    )).rejects.toMatchObject({ code: "23503" });
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceProductTables);
+
+    for (const { name } of tables.rows) {
+      expect((await fixture.pool.query(`SELECT DISTINCT workspace_id FROM ${name}`)).rows).toEqual([{ workspace_id: "second" }]);
+    }
+  } finally {
+    await app.end();
+    await fixture.close();
+  }
 });

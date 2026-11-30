@@ -1,28 +1,31 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
+
 import { createLocalAuth } from "./localAuth";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { createFetchRequest } from "./testing/localAuthTestClient";
 
 test("the Workspace deletion adapter preserves policy errors and hard-erases an idle Workspace before success", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-workspace-delete-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-delete-"));
+  const database = await createTestControlDatabase();
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -69,7 +72,7 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
 
     const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
     const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
-    const doomedWorkspace = workspaceControl.listAcceptedWorkspaces({ userId: session!.id })[0]!;
+    const doomedWorkspace = (await workspaceControl.listAcceptedWorkspaces({ userId: session!.id }))[0]!;
     const adapter = createWorkspaceRequestAdapter({ request: createFetchRequest(application, cookie) });
 
     await expect(adapter.deleteWorkspace(doomedWorkspace.id)).rejects.toMatchObject({
@@ -77,21 +80,21 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
       status: 409,
     });
 
-    workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session!.id }).api_key;
+    await workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session!.id })).api_key;
 
-    const invitation = workspaceControl.createInvitation({
+    const invitation = await workspaceControl.createInvitation({
       workspaceId: doomedWorkspace.id,
       inviterUserId: session!.id,
       email: "grace@example.com",
     });
 
-    workspaceControl.recordInvitationEmailAttempt({
+    await workspaceControl.recordInvitationEmailAttempt({
       id: "retained_attempt", workspace_id: doomedWorkspace.id, invitation_id: invitation.id,
       actor_user_id: session!.id, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString(),
     });
     const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: doomedWorkspace.id });
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -107,9 +110,6 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    const databasePath = join(stateDirectory, "data", "workspaces", `${doomedWorkspace.id}.sqlite`);
-    await writeFile(`${databasePath}-wal`, "sidecar");
-    await writeFile(`${databasePath}-shm`, "sidecar");
     productAnalytics.record({
       type: "template_created",
       workspaceId: doomedWorkspace.id,
@@ -125,20 +125,18 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
       workspace_id: doomedWorkspace.id,
     });
 
-    expect(workspaceControl.invitationEmailAttempts(invitation.id, doomedWorkspace.id, session!.id, 0)).toHaveLength(1);
-    expect(workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
-    expect(workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
-    expect(workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
+    expect(await workspaceControl.invitationEmailAttempts(invitation.id, doomedWorkspace.id, session!.id, 0)).toHaveLength(1);
+    expect(await workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
+    expect(await workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
+    expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
     expect(await sourceFiles.read(sourceFileKey)).toBeNull();
-    await expectPathMissing(databasePath);
-    await expectPathMissing(`${databasePath}-wal`);
-    await expectPathMissing(`${databasePath}-shm`);
+    expect(await testProductQueries({ stateDirectory, workspaceId: doomedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
     await expectPathMissing(join(stateDirectory, "source-files", "workspaces", doomedWorkspace.id));
     await expect(readFile(join(stateDirectory, "analytics", "2026-07-10.jsonl"), "utf8")).resolves.toContain(
       doomedWorkspace.id,
     );
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

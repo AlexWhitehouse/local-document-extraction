@@ -1,30 +1,31 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
+
 import { createLocalAuth } from "./localAuth";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalSourceFileRetention } from "./localSourceFileRetention";
+
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
 
 test("terminal Document deletion crosses the adapter and Fetch application without affecting other product data", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-document-delete-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-document-delete-"));
+  const database = await createTestControlDatabase();
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -62,14 +63,14 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
       verificationLinks,
     });
 
-    const workspace = workspaceControl.listAcceptedWorkspaces({
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: owner.session.id,
       userName: owner.session.name,
-    })[0]!;
+    }))[0]!;
 
     const sourceKeys = await createTerminalJobs({ sourceFiles, stateDirectory, workspaceId: workspace.id });
     const beforeDeletion = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
-    expect(beforeDeletion.getExtractionJob("job_completed")).toEqual(expect.objectContaining({ status: "completed" }));
+    expect(await beforeDeletion.getExtractionJob("job_completed")).toEqual(expect.objectContaining({ status: "completed" }));
     beforeDeletion.close();
 
     const ownerAdapter = createDocumentRequestAdapter({
@@ -83,21 +84,17 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     });
     await expect(sourceFiles.read(sourceKeys.completed)).resolves.toBeNull();
     const afterCompleted = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
-    expect(afterCompleted.getExtractionJob("job_completed")).toBeNull();
-    expect(afterCompleted.getExtractionJob("job_failed")).toEqual(expect.objectContaining({ status: "failed" }));
-    expect(afterCompleted.getExtractionJob("job_queued")).toEqual(expect.objectContaining({ status: "queued" }));
-    expect(afterCompleted.getTemplate("tpl_invoice")).toEqual(expect.objectContaining({ id: "tpl_invoice" }));
+    expect(await afterCompleted.getExtractionJob("job_completed")).toBeNull();
+    expect(await afterCompleted.getExtractionJob("job_failed")).toEqual(expect.objectContaining({ status: "failed" }));
+    expect(await afterCompleted.getExtractionJob("job_queued")).toEqual(expect.objectContaining({ status: "queued" }));
+    expect(await afterCompleted.getTemplate("tpl_invoice")).toEqual(expect.objectContaining({ id: "tpl_invoice" }));
     afterCompleted.close();
-    const productDatabase = new Database(join(stateDirectory, "data", "workspaces", `${workspace.id}.sqlite`));
+    const productDatabase = testProductQueries({ stateDirectory, workspaceId: workspace.id });
 
-    try {
-      expect(productDatabase.query("SELECT job_id FROM job_results WHERE job_id = ?").all("job_completed")).toEqual([]);
-      expect(productDatabase.query("SELECT job_id FROM source_files WHERE job_id = ?").all("job_completed")).toEqual(
-        [],
-      );
-    } finally {
-      productDatabase.close();
-    }
+    expect(await productDatabase.all("SELECT job_id FROM job_results WHERE job_id = $1", "job_completed")).toEqual([]);
+    expect(await productDatabase.all("SELECT job_id FROM source_files WHERE job_id = $1", "job_completed")).toEqual(
+      [],
+    );
 
     await expect(ownerAdapter.deleteDocument("job_failed")).resolves.toEqual({
       deleted: true,
@@ -123,7 +120,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
       status: 403,
     });
 
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id }).api_key;
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id })).api_key;
     const collectionUrl = "http://127.0.0.1:8787/v1/jobs";
 
     const anonymousCollectionDeletion = await application(new Request(collectionUrl, { method: "DELETE" }));
@@ -146,17 +143,17 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     expect(apiKeyResponse.status).toBe(200);
     await expect(sourceFiles.read(sourceKeys.apiKey)).resolves.toBeNull();
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives restart after %s", async (failure) => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-delete-recovery-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-delete-recovery-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
-    database,
+    pool: database.pool,
     baseURL: "http://127.0.0.1:8787",
     requireEmailVerification: false,
     secret: "01234567890123456789012345678901",
@@ -178,8 +175,8 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
     );
 
     const { user } = await readUserResponse(signup);
-    const workspace = control.createWorkspace({ userId: user.id, name: "Recovery" });
-    const apiKey = control.rotateApiKey({ workspaceId: workspace.workspace_id, userId: user.id }).api_key;
+    const workspace = await control.createWorkspace({ userId: user.id, name: "Recovery" });
+    const apiKey = (await control.rotateApiKey({ workspaceId: workspace.workspace_id, userId: user.id })).api_key;
     const keys = await createTerminalJobs({ sourceFiles: files, stateDirectory, workspaceId: workspace.workspace_id });
 
     if (failure === "failed unlink") {
@@ -206,7 +203,7 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
       expect(response.status).toBe(200);
     } else {
       const lease = registry.acquire({ workspaceId: workspace.workspace_id })!;
-      lease.store.deleteExtractionJob({ jobId: "job_failed" });
+      await lease.store.deleteExtractionJob({ jobId: "job_failed" });
       lease.release(); // Simulate process exit after committing metadata deletion.
     }
 
@@ -216,8 +213,8 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
     const lease = restarted.acquire({ workspaceId: workspace.workspace_id, mode: "existing" })!;
 
     try {
-      expect(lease.store.getExtractionJob("job_failed")).toBeNull();
-      expect(lease.store.listRetainedTerminalSourceFiles({ failedBefore: "2000-01-01T00:00:00.000Z" })).toContainEqual({
+      expect(await lease.store.getExtractionJob("job_failed")).toBeNull();
+      expect(await lease.store.listRetainedTerminalSourceFiles({ failedBefore: "2000-01-01T00:00:00.000Z" })).toContainEqual({
         job_id: "job_failed",
         source_file_key: keys.failed,
         retained_object_key: null,
@@ -239,7 +236,7 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
   } finally {
     registry.closeAll();
     restarted?.closeAll();
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
@@ -263,7 +260,7 @@ async function createTerminalJobs({
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -277,7 +274,7 @@ async function createTerminalJobs({
       ["job_queued", sourceKeys.queued],
       ["job_api_key", sourceKeys.apiKey],
     ]) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "tpl_invoice",
         templateVersion: 1,
@@ -289,12 +286,12 @@ async function createTerminalJobs({
       });
     }
 
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_completed",
       attempt: 1,
       claimedAt: "2026-07-10T12:01:00.000Z",
     });
-    store.completeExtractionJob({
+    await store.completeExtractionJob({
       jobId: "job_completed",
       attempt: 1,
       completedAt: "2026-07-10T12:02:00.000Z",
@@ -313,12 +310,12 @@ async function createTerminalJobs({
     });
 
     for (const jobId of ["job_failed", "job_api_key"]) {
-      store.claimExtractionJobForProcessing({
+      await store.claimExtractionJobForProcessing({
         jobId,
         attempt: 1,
         claimedAt: "2026-07-10T12:01:00.000Z",
       });
-      store.failExtractionJob({
+      await store.failExtractionJob({
         jobId,
         attempt: 1,
         failedAt: "2026-07-10T12:02:00.000Z",

@@ -1,5 +1,5 @@
-import { isJsonObject, isString, parseJson } from "../shared/json";
-import { type SQLQueryBindings, Database } from "bun:sqlite";
+import { parseJson } from "../shared/json";
+import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseConfigurationValues } from "./sourceStorageSetup";
 import { inTerminal } from "./installerTestSupport";
@@ -23,8 +23,15 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createLocalWorkspaceControl } from "../backend/src/localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "../backend/src/localWorkspaceProductStore";
+import { createPostgresWorkspaceModelConfigurationStore } from "../backend/src/workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
+import { renderInstallerConfiguration } from "./installerConfiguration";
+
+function installerPool(configuration: string) {
+  const values = parseConfigurationValues(configuration);
+
+  return createApplicationPostgresPool(new URL(values.DOCUMENT_EXTRACTION_POSTGRES_URL!), values.BETTER_AUTH_SECRET!, 1);
+}
 
 const repository = resolve(import.meta.dir, "..");
 
@@ -43,6 +50,8 @@ let state: string;
 let config: string;
 
 let launcher: string;
+
+let installerVerificationLink: string;
 
 let path = process.env.PATH || "/usr/bin:/bin";
 
@@ -275,9 +284,8 @@ describe("macOS/Linux release installer", () => {
     });
 
     // The remaining installation and backup checks need an unverified account with an immediate session.
+    passed(await command([launcher, "config", "set", "AUTH_REQUIRE_EMAIL_VERIFICATION=false"]));
     passed(await command([launcher, "stop"]));
-    const configFile = join(config, "config.env");
-    await writeFile(configFile, (await readFile(configFile, "utf8")).replace("AUTH_REQUIRE_EMAIL_VERIFICATION=true", "AUTH_REQUIRE_EMAIL_VERIFICATION=false"));
     passed(await command([launcher, "start"]));
     running = JSON.parse(await readFile(join(root, "running.json"), "utf8"));
 
@@ -311,7 +319,11 @@ describe("macOS/Linux release installer", () => {
     expect((await stat(state)).mode & 0o777).toBe(0o700);
     expect((await stat(join(config, "config.env"))).mode & 0o777).toBe(0o600);
     passed(await command([launcher, "doctor"]));
-    passed(await command([launcher, "mail"]));
+    const mail = await command([launcher, "mail"]);
+    passed(mail);
+    expect(mail.output).toContain("installer@example.test");
+    installerVerificationLink = mail.output.match(/https?:\/\/\S+/)?.[0] ?? "";
+    expect(installerVerificationLink).toContain("/api/auth/verify-email");
     path = `${join(metadata.bun, "..")}:/usr/bin:/bin:/usr/sbin:/sbin`;
     const pinned = JSON.parse(await readFile(join(repository, "package.json"), "utf8")).packageManager.slice(4);
     expect((await command([metadata.bun, "--version"])).output.trim()).toBe(pinned);
@@ -337,7 +349,7 @@ describe("macOS/Linux release installer", () => {
           ["reverse proxy? [y/N]: ", "\n"],
           ["Google sign-in? [y/N]: ", "\n"],
           ["with Cloudflare? [y/N]: ", "\n"],
-          ["Keep original documents? (none, local or s3) [none]: ", "\n"],
+          ["Keep original documents? [y/N]: ", "\n"],
         ],
         {
           cwd: repository,
@@ -436,7 +448,7 @@ describe("macOS/Linux release installer", () => {
     const runningConfig = parseConfigurationValues(await readFile(join(config, "config.env"), "utf8"));
 
     const remoteSettings = Object.fromEntries(Object.entries(runningConfig).filter(([key]) =>
-      key.startsWith("DOCUMENT_EXTRACTION_S3_") || key === "DOCUMENT_EXTRACTION_POSTGRES_URL"
+      key.startsWith("DOCUMENT_EXTRACTION_S3_") || ["DOCUMENT_EXTRACTION_POSTGRES_URL", "BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"].includes(key)
     ));
 
     const fixture = join(temporary, "remote");
@@ -524,13 +536,16 @@ describe("macOS/Linux release installer", () => {
       const savedPath = join(configRoot, "config.env");
       const saved = await readFile(savedPath, "utf8");
       expect((await stat(savedPath)).mode & 0o777).toBe(0o600);
+      expect(saved).not.toContain(googleSecret);
+      expect(saved).not.toContain(emailToken);
       const metadata = JSON.parse(await readFile(join(installRoot, "installation.json"), "utf8"));
+      passed(await command([installedLauncher, "start"]));
 
       const configuration = await command([
         metadata.bun,
         `--env-file=${savedPath}`,
         "-e",
-        `import {readLocalConfiguration} from ${JSON.stringify(join(metadata.release, "backend/src/localConfiguration.ts"))}; const c=readLocalConfiguration(); console.log(JSON.stringify({origin:c.auth.baseURL,google:c.auth.googleEnabled,verify:c.auth.requireEmailVerification,provider:c.email.provider,storage:c.sourceStorage,secret:process.env.GOOGLE_CLIENT_SECRET,token:process.env.CLOUDFLARE_EMAIL_API_TOKEN}));`,
+        `import {readInstallationConfiguration} from ${JSON.stringify(join(metadata.release, "backend/src/localInstallationSettings.ts"))}; const c=await readInstallationConfiguration(); console.log(JSON.stringify({origin:c.auth.baseURL,google:c.auth.googleEnabled,verify:c.auth.requireEmailVerification,provider:c.email.provider,storage:c.sourceStorage,secret:c.auth.googleClientSecret,token:c.email.cloudflareApiToken}));`,
       ]);
 
       passed(configuration);
@@ -544,6 +559,7 @@ describe("macOS/Linux release installer", () => {
         token: emailToken,
       });
       // Even --interactive without a terminal skips the wizard when config already exists.
+      passed(await command([installedLauncher, "stop"]));
       const upgraded = await command([...args, "--interactive"]);
       passed(upgraded);
       expect(upgraded.output).toContain("setup questions are skipped on upgrades");
@@ -682,41 +698,28 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
   }, 60_000);
 
   test("preserves config and state, backs up before migration, and can leave the app stopped", async () => {
-    const configFile = join(config, "config.env");
-    await writeFile(
-      configFile,
-      (await readFile(configFile, "utf8")).replace(
-        "AUTH_REQUIRE_EMAIL_VERIFICATION=false",
-        "AUTH_REQUIRE_EMAIL_VERIFICATION=true",
-      ),
-    );
+    passed(await command([launcher, "start"]));
+    passed(await command([launcher, "config", "set", "AUTH_REQUIRE_EMAIL_VERIFICATION=true"]));
     await appendFile(join(config, "config.env"), "\n# preserved custom configuration\n");
     await writeFile(join(state, "operator-marker"), "preserve me");
     const original = await readFile(join(config, "config.env"), "utf8");
     const modelKey = Buffer.from(parseConfigurationValues(original).MODEL_CREDENTIAL_KEY!, "hex");
-    const control = new Database(join(state, "data/control.sqlite"));
+    const pool = installerPool(original);
+    const control = postgresDatabase(pool);
     let workspaceId: string;
-
-    try {
-      const account = control
-        .query<{ id: string }, SQLQueryBindings[]>('SELECT id FROM "user" WHERE email = ?')
-        .get("installer@example.test")!;
-
-      workspaceId = createLocalWorkspaceControl(control).createWorkspace({
-        userId: account.id,
-        name: "Backup preservation",
-      }).workspace_id;
-    } finally {
-      control.close();
-    }
-
     const credential = "installer-backup-dummy-credential";
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory: state, workspaceId });
 
     try {
+      const account = await control.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', "installer@example.test");
+      workspaceId = (await createLocalWorkspaceControl(control).createWorkspace({
+        userId: account!.id,
+        name: "Backup preservation",
+      })).workspace_id;
+
+      const productStore = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(pool, workspaceId));
       const vault = createWorkspaceCredentialVault({ key: modelKey });
 
-      const saved = productStore.putModelConfiguration({
+      const saved = await productStore.put({
         expectedRevision: null,
         configuration: {
           gateway_url: "http://127.0.0.1:1/v1",
@@ -732,74 +735,82 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
       expect(saved).not.toBeNull();
       expect(saved!.credential_ciphertext).not.toContain(credential);
     } finally {
-      productStore.close();
+      await pool.end();
+      passed(await command([launcher, "stop"]));
     }
 
-    const mailFiles = (await readdir(join(state, "mail"))).filter((file) => file.endsWith(".jsonl")).sort();
-
-    const mail = (await readFile(join(state, "mail", mailFiles.at(-1)!), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => parseJson(line))
-      .find((entry) => isJsonObject(entry) && entry.to === "installer@example.test" && entry.action_url);
-
-    if (!isJsonObject(mail) || !isString(mail.action_url))
-      throw new Error("Verification mail is missing its action URL.");
-    expect(mail.action_url).toBeTruthy();
+    expect(installerVerificationLink).toBeTruthy();
     passed(await install(["--no-start"]));
     expect(await readFile(join(config, "config.env"), "utf8")).toBe(original);
     expect(await readFile(join(state, "operator-marker"), "utf8")).toBe("preserve me");
     expect(await Bun.file(join(state, "data/better-auth-secret")).exists()).toBe(false);
     expect(await Bun.file(join(state, "secrets/model-gateway.key")).exists()).toBe(false);
-    const upgradedStore = createLocalWorkspaceProductStore({ stateDirectory: state, workspaceId });
+    passed(await command([launcher, "start"]));
+    const database = installerPool(original);
 
     try {
-      const saved = upgradedStore.getModelConfiguration();
+      const upgradedStore = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database, workspaceId));
+      const saved = await upgradedStore.get();
       expect(saved).not.toBeNull();
       expect(createWorkspaceCredentialVault({ key: modelKey }).decrypt(workspaceId, saved!.credential_ciphertext)).toBe(credential);
-    } finally {
-      upgradedStore.close();
-    }
-
-    const database = new Database(join(state, "data/control.sqlite"), { readonly: true });
-
-    try {
-      expect(database.query('SELECT email FROM "user" WHERE email = ?').get("installer@example.test")).toEqual({
+      expect(await postgresDatabase(database).get('SELECT email FROM "user" WHERE email = $1', "installer@example.test")).toEqual({
         email: "installer@example.test",
       });
     } finally {
-      database.close();
+      await database.end();
+      passed(await command([launcher, "stop"]));
     }
 
-    const backups = await readdir(join(root, "backups"));
+    const backups = (await readdir(join(root, "backups"))).sort();
     expect(backups.length).toBeGreaterThan(0);
-    expect(await readFile(join(root, "backups", backups[0]!, "operator-marker"), "utf8")).toBe("preserve me");
+    const backup = join(root, "backups", backups.at(-1)!);
+    expect(await readFile(join(backup, "operator-marker"), "utf8")).toBe("preserve me");
     expect((await command([launcher, "status"])).code).toBe(3);
 
     const restoredState = join(temporary, "restored backup state");
-    await cp(join(root, "backups", backups[0]!), restoredState, { recursive: true, errorOnExist: true, force: false });
+    await cp(backup, restoredState, { recursive: true, errorOnExist: true, force: false });
     const installed = JSON.parse(await readFile(join(root, "installation.json"), "utf8"));
     const restoredConfig = join(temporary, "restored config.env");
-    await writeFile(restoredConfig, original.replace(/^DOCUMENT_EXTRACTION_MANAGED_SERVICES=.*$/m, "DOCUMENT_EXTRACTION_MANAGED_SERVICES="));
+    const originalPostgres = new URL(parseConfigurationValues(original).DOCUMENT_EXTRACTION_POSTGRES_URL!);
+    const restoredService = await managedServiceSettings(restoredState, ["postgres"]);
+    const restoredSocket = new URL(restoredService.DOCUMENT_EXTRACTION_POSTGRES_URL!).searchParams.get("host")!;
+    originalPostgres.searchParams.set("host", restoredSocket);
+    await writeFile(restoredConfig, renderInstallerConfiguration(original, {
+      DOCUMENT_EXTRACTION_MANAGED_SERVICES: "postgres",
+      DOCUMENT_EXTRACTION_POSTGRES_URL: originalPostgres.href,
+    }));
     const restored = { ...installed, root: join(temporary, "restored runtime"), state: restoredState, configFile: restoredConfig };
     const restoreScript = join(temporary, "verify-restored-backup.ts");
     await writeFile(
       restoreScript,
       `
-import { privateDirectory, runApplicationCommand, startInstallation, stopInstallation } from ${JSON.stringify(join(installed.release, "scripts/manageInstallation.ts"))};
-import { createLocalWorkspaceProductStore } from ${JSON.stringify(join(installed.release, "backend/src/localWorkspaceProductStore.ts"))};
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { privateDirectory, runApplicationCommand, runServiceCommand, startInstallation, stopInstallation } from ${JSON.stringify(join(installed.release, "scripts/manageInstallation.ts"))};
+import { bindPostgresWorkspace, createApplicationPostgresPool } from ${JSON.stringify(join(installed.release, "backend/src/postgresConnection.ts"))};
+import { readLocalConfiguration } from ${JSON.stringify(join(installed.release, "backend/src/localConfiguration.ts"))};
+import { createPostgresWorkspaceModelConfigurationStore } from ${JSON.stringify(join(installed.release, "backend/src/workspaceModelConfigurationStore.ts"))};
 import { createWorkspaceCredentialVault } from ${JSON.stringify(join(installed.release, "backend/src/workspaceModelConfiguration.ts"))};
 const installation = ${JSON.stringify(restored)};
 await privateDirectory(installation.root);
-runApplicationCommand(installation, "backend/src/migrate.ts");
-const store = createLocalWorkspaceProductStore({ stateDirectory: installation.state, workspaceId: ${JSON.stringify(workspaceId)} });
+await symlink(${JSON.stringify(join(root, "service-binaries"))}, join(installation.root, "service-binaries"), "dir");
 try {
-  const saved = store.getModelConfiguration();
-  if (!saved || createWorkspaceCredentialVault().decrypt(${JSON.stringify(workspaceId)}, saved.credential_ciphertext) !== ${JSON.stringify(credential)}) throw new Error("Restored gateway credential is unusable.");
-} finally { store.close(); }
-try {
+  runServiceCommand(installation, "start");
+  runApplicationCommand(installation, "backend/src/migrate.ts");
+  const configuration = readLocalConfiguration();
+  const pool = createApplicationPostgresPool(configuration.postgresUrl!, configuration.auth.secret!, 1);
+
+  try {
+    const workspace = bindPostgresWorkspace(pool, ${JSON.stringify(workspaceId)});
+    const saved = await createPostgresWorkspaceModelConfigurationStore(workspace).get();
+    const vault = createWorkspaceCredentialVault();
+    if (!saved || vault.decrypt(${JSON.stringify(workspaceId)}, saved.credential_ciphertext) !== ${JSON.stringify(credential)}) throw new Error("Restored gateway credential is unusable.");
+  } finally {
+    await pool.end();
+  }
+
   const { origin } = await startInstallation(installation);
-  const originalVerification = new URL(${JSON.stringify(mail!.action_url)});
+  const originalVerification = new URL(${JSON.stringify(installerVerificationLink)});
   const verified = await fetch(origin + originalVerification.pathname + originalVerification.search, { redirect: "manual" });
   if (verified.status !== 302) throw new Error("The original account verification token is unusable after restore.");
   const signIn = await fetch(origin + "/api/auth/sign-in/email", {
@@ -808,7 +819,7 @@ try {
   });
   if (!signIn.ok) throw new Error("The restored account cannot sign in with its original password.");
   console.log("RESTORED_BACKUP_VERIFIED");
-} finally { await stopInstallation(installation.root); }
+} finally { await stopInstallation(installation.root, installation.state); }
 `,
     );
     const restoredResult = await command([installed.bun, "--no-env-file", `--env-file=${restoredConfig}`, restoreScript]);
@@ -942,14 +953,16 @@ esac
     passed(await command([launcher, "stop"]));
     expect(await readFile(join(config, "config.env"), "utf8")).toBe(originalConfig);
     expect(await readFile(join(state, "operator-marker"), "utf8")).toBe("preserve me");
-    const database = new Database(join(state, "data/control.sqlite"), { readonly: true });
+    passed(await command([launcher, "start"]));
+    const database = installerPool(originalConfig);
 
     try {
-      expect(database.query('SELECT email FROM "user" WHERE email = ?').get("installer@example.test")).toEqual({
+      expect(await postgresDatabase(database).get('SELECT email FROM "user" WHERE email = $1', "installer@example.test")).toEqual({
         email: "installer@example.test",
       });
     } finally {
-      database.close();
+      await database.end();
+      passed(await command([launcher, "stop"]));
     }
   }, 180_000);
 });

@@ -91,12 +91,12 @@ export async function handleSearchInterpretation({
       }
 
       const input = validateSearchInterpretationRequest(body);
-      const configuration = store.getModelConfiguration();
+      const configuration = await store.readModelConfiguration();
 
       if (!configuration) throw configurationMissing();
 
       // The server's own catalogue: a client can't offer the model fields from elsewhere.
-      const catalog = { ...store.getSearchCatalog(), capabilities: { cost: canReadCosts() } };
+      const catalog = { ...await store.getSearchCatalog(), capabilities: { cost: await canReadCosts() } };
 
       const credential = createWorkspaceCredentialVault().decrypt(
         workspace.id,
@@ -114,7 +114,6 @@ export async function handleSearchInterpretation({
         {
           ...environment,
           modelCallObserver: store.workspaceModelCallObserver({
-            purpose: "search",
             model: environment.model_name,
             configurationRevision: configuration.revision,
             now: () => new Date().toISOString(),

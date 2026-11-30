@@ -45,9 +45,9 @@ A new installation asks these questions:
 
 Press Enter to accept each default. Google and Cloudflare default to off. The installer hides secrets as you type. It saves answers only after all questions are complete. Ctrl+C cancels without saving answers.
 
-The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and writes, reads, and deletes a temporary S3 object before it saves remote settings. PostgreSQL and RustFS are provisioned in this release. Working uploads use the installation bucket. Accounts and results still use the current databases.
+The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and verifies a conditional write, read and delete of a temporary S3 object before it saves remote settings. During setup, `migrate` provisions the shared PostgreSQL schema. PostgreSQL stores accounts, Workspace access, installation settings, captured mail, analytics and Workspace product data, including Templates, extraction jobs, results and the Evaluation library. Working Sources and staged uploads use the installation bucket.
 
-To change settings later, edit `config.env`. Then restart the app. For document storage, use `storage configure`. See [Configuration](configuration.md).
+To change machine settings later, edit `config.env`. Use `document-extraction config set NAME=value` for installation-wide settings, then restart each app process. For document storage, use `storage configure`. [Configuration](configuration.md)
 
 ### Installer options
 
@@ -103,8 +103,9 @@ The installer prints the full launcher path. At the default location, start the 
 | `start` | Start managed PostgreSQL, then RustFS, then the app. |
 | `stop` | Stop the app, then managed RustFS and PostgreSQL. |
 | `status` | Show the app and both service processes, or indicate which services run elsewhere. |
-| `doctor` | Validate settings, test PostgreSQL and managed RustFS connections, check versioning and Object Lock on remote S3, and check the running app. |
-| `mail` | Display locally saved verification and password-reset links when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
+| `doctor` | Validate settings, test connections to PostgreSQL and S3, and check the running app. |
+| `mail` | Read captured verification, reset and invitation links from the installation's PostgreSQL database when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
+| `config set NAME=value` | Save installation settings in PostgreSQL. Restart each app process to apply them. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
 | `storage configure` | Change whether the installation keeps new originals. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
 
@@ -145,9 +146,9 @@ Backups contain accounts, sessions, documents, results, account-action links, an
 
 ### Make a backup
 
-1. Stop the app and its managed services.
-2. Make sure no other process uses the data folder.
-3. Copy the complete data folder and settings file.
+1. Stop every app process that uses the installation. Stop its managed services before copying their data directories.
+2. Copy the complete state folder and the matching settings file. The state folder includes managed PostgreSQL and RustFS data and the per-machine Source cache, which can be discarded.
+3. For remote PostgreSQL, take a PostgreSQL backup with your provider or use a compatible `pg_dump` client. Back up remote buckets, including Workspace buckets, with the provider’s tools.
 
 For a default installation:
 
@@ -161,16 +162,14 @@ cp "${XDG_CONFIG_HOME:-$HOME/.config}/document-extraction/config.env" "$backup/c
 
 For a source checkout, copy `.local/` or the custom data folder, and `.env`.
 
-The state folder includes managed RustFS data. The reusable Source cache can be discarded. Back up remotely hosted buckets, including Workspace buckets, separately with the provider's tools.
-
-Copy the **whole** data folder with its matching `config.env`. Its `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY` preserve sessions and saved model credentials. Exported Workspace jobs are not a backup.
+Keep the matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY` with each backup so the restored app can verify sessions and decrypt saved model credentials.
 
 ### Restore a backup
 
-1. Stop the app.
-2. Move the current data folder to a safe location.
-3. Copy the complete backup into the data folder.
-4. Restore the matching settings file.
+1. Stop all app processes and managed services.
+2. Move the current state folder to a safe location.
+3. Copy the backed-up state folder into place and restore its matching settings file.
+4. If using remote services, restore PostgreSQL and the bucket data from the same backup window. Verify that the configured service addresses and credentials match the restored services.
 5. Start the app version used for the backup, or a newer version.
 
 Do not combine database files from different backups. An older app might not read a database upgraded by a newer version. Before a downgrade, restore a backup from before the upgrade. If moving to another machine, verify the address settings in `config.env`.

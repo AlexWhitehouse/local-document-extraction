@@ -1,5 +1,5 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
@@ -9,13 +9,13 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
 
 test("the Workspace member-list adapter uses the real session-only HTTP interface", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -54,18 +54,18 @@ test("the Workspace member-list adapter uses the real session-only HTTP interfac
       verificationLinks,
     });
 
-    const workspace = workspaceControl.listAcceptedWorkspaces({
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: owner.session.id,
       userName: owner.session.name,
-    })[0]!;
+    }))[0]!;
 
-    const invitation = workspaceControl.createInvitation({
+    const invitation = await workspaceControl.createInvitation({
       workspaceId: workspace.id,
       inviterUserId: owner.session.id,
       email: member.session.email,
     });
 
-    workspaceControl.acceptInvitation({
+    await workspaceControl.acceptInvitation({
       invitationId: invitation.id,
       userId: member.session.id,
       userEmail: member.session.email,
@@ -95,7 +95,7 @@ test("the Workspace member-list adapter uses the real session-only HTTP interfac
       code: "forbidden",
       status: 403,
     });
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id }).api_key;
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id })).api_key;
 
     const apiKeyResponse = await application(
       new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/users`, {
@@ -135,6 +135,6 @@ test("the Workspace member-list adapter uses the real session-only HTTP interfac
       }),
     ).rejects.toMatchObject({ code: "forbidden", status: 403 });
   } finally {
-    database.close();
+    await database.close();
   }
 });

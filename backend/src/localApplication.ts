@@ -36,15 +36,10 @@ import {
 import { createLocalSubmissionAdmission } from "./localSubmissionAdmission";
 import { handleTemplateAssistance, handleTemplateSuggestions } from "./localTemplateAssistance";
 import { LocalWorkspaceControlError, type LocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceDeletion, type LocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+import type { LocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { createLocalWorkspaceProductDataAccess } from "./localWorkspaceProductDataAccess";
 import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import type { LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import {
-  createEphemeralLocalWorkspaceProductStoreRegistry,
-  createLocalWorkspaceProductStoreRegistry,
-  type LocalWorkspaceProductStoreRegistry,
-} from "./localWorkspaceProductStoreRegistry";
+import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createMcpApplication } from "./mcp/server";
 import { handleSearchInterpretation } from "./searchInterpretationHttp";
 import { handleWorkspaceCosts } from "./workspaceCostsHttp";
@@ -73,7 +68,6 @@ export function createLocalApplication({
   liveUpdateHub,
   onWorkspaceModelConfigurationChanged,
   productAnalytics,
-  productStoreFactory,
   productStoreRegistry,
   scheduleQueuedJob = async () => {},
   sourceFileStore,
@@ -86,6 +80,7 @@ export function createLocalApplication({
   invitationEmails,
   workspaceDeletion,
   workspaceProductOperations,
+  readSharedProcessingSettings,
   submissionAdmission,
 }: {
   evaluations?: { handle(request: Request): Promise<Response> };
@@ -101,7 +96,6 @@ export function createLocalApplication({
   /** Runs after a Workspace model configuration save or clear commits. */
   onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void;
   productAnalytics?: LocalProductAnalytics;
-  productStoreFactory?: (input: { stateDirectory: string; workspaceId: string }) => LocalWorkspaceProductStore;
   productStoreRegistry?: LocalWorkspaceProductStoreRegistry;
   scheduleQueuedJob?: (job: LocalQueuedExtractionJob) => void | Promise<void>;
   sourceFileStore?: LocalSourceFileStore;
@@ -116,40 +110,24 @@ export function createLocalApplication({
   invitationEmails?: WorkspaceInvitationEmails;
   workspaceDeletion?: LocalWorkspaceDeletion;
   workspaceProductOperations?: LocalWorkspaceProductOperations;
+  readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 } = {}): FetchApplication & { maintainMcp(): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
   let product: ProductServices | null = null;
-  let localWorkspaceDeletion = workspaceDeletion ?? null;
+  const localWorkspaceDeletion = workspaceDeletion ?? null;
 
-  if (stateDirectory && workspaceControl && sourceFileStore) {
-    // The fetch handler has no shutdown hook. Inject an owned registry for idle stores and background cost updates.
-    const registry =
-      productStoreRegistry ??
-      (productStoreFactory
-        ? createEphemeralLocalWorkspaceProductStoreRegistry({ stateDirectory, createStore: productStoreFactory })
-        : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
-
+  if (stateDirectory && workspaceControl && productStoreRegistry && sourceFileStore) {
     const operations = workspaceProductOperations ?? createLocalWorkspaceProductOperations();
-    const files = sourceFileStore;
-    localWorkspaceDeletion ??= createLocalWorkspaceDeletion({
-      sourceFileStore: files,
-      stateDirectory,
-      workspaceControl,
-      workspaceProductOperations: operations,
-      productStoreRegistry: registry,
-      sourceObjectManifest: sourceObjects?.manifest,
-      onWorkspaceAccessRevoked: liveUpdateHub?.broadcastWorkspaceContextInvalidation,
-    });
 
     if (auth) {
       product = {
         auth,
-        access: createLocalWorkspaceProductDataAccess({ registry, operations }),
+        access: createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations }),
         operations,
-        sourceFileStore: files,
+        sourceFileStore,
         sourceStorage: workspaceSourceStorage,
         sourceObjects,
         stateDirectory,
@@ -239,7 +217,7 @@ export function createLocalApplication({
     if (costsMatch && (!costsMatch[3] || costsMatch[2] === "documents")) {
       if (!product) return productStoreUnavailable();
 
-      return handleWorkspaceCosts({
+      return await handleWorkspaceCosts({
         request,
         workspaceId: decodeURIComponent(costsMatch[1]!),
         resource: costsMatch[2]!,
@@ -255,20 +233,21 @@ export function createLocalApplication({
     if (processingSettingsMatch) {
       if (!product) return productStoreUnavailable();
 
-      return handleWorkspaceDocumentProcessingSettings({
+      return await handleWorkspaceDocumentProcessingSettings({
         request,
         workspaceId: decodeURIComponent(processingSettingsMatch[1]!),
         auth: product.auth,
         workspaceControl: product.workspaceControl,
         access: product.access,
+        readSharedSettings: readSharedProcessingSettings,
       });
     }
 
     if (pathname === "/v1/document-processing-settings" && request.method === "GET") {
       if (!product) return productStoreUnavailable();
 
-      return withAuthorizedProductStore(product, request, ({ store }) =>
-        Response.json(store.getDocumentProcessingSettings(), { headers: { "cache-control": "no-store" } }),
+      return await withAuthorizedProductStore(product, request, async ({ store }) =>
+        Response.json(await store.getDocumentProcessingSettings(), { headers: { "cache-control": "no-store" } }),
       );
     }
 
@@ -287,9 +266,11 @@ export function createLocalApplication({
     if (modelConfigurationMatch) {
       if (!product) return productStoreUnavailable();
 
+      const workspaceId = decodeURIComponent(modelConfigurationMatch[1]!);
+
       return handleWorkspaceModelConfiguration({
         request,
-        workspaceId: decodeURIComponent(modelConfigurationMatch[1]!),
+        workspaceId,
         test: Boolean(modelConfigurationMatch[2]),
         auth: product.auth,
         workspaceControl: product.workspaceControl,
@@ -335,7 +316,7 @@ export function createLocalApplication({
     if (request.method === "POST" && pathname === "/v1/templates/generate") {
       if (!product) return productStoreUnavailable();
 
-      return handleTemplateGeneration({ product, request, maxSourceFileBytes, modelGatewayRequestTimeoutMs });
+      return await handleTemplateGeneration({ product, request, maxSourceFileBytes, modelGatewayRequestTimeoutMs });
     }
 
     if (request.method === "POST" && pathname === "/v1/templates/assist/suggestions") {
@@ -387,7 +368,7 @@ export function createLocalApplication({
     if (templateTagMatch) {
       if (!product) return productStoreUnavailable();
 
-      return handleTemplateTagRequest({
+      return await handleTemplateTagRequest({
         product,
         request,
         tagId: templateTagMatch[1] ? decodeURIComponent(templateTagMatch[1]) : "",
@@ -399,7 +380,7 @@ export function createLocalApplication({
     if (templateMatch) {
       if (!product) return productStoreUnavailable();
 
-      return handleTemplateRequest({
+      return await handleTemplateRequest({
         product,
         productAnalytics,
         request,
@@ -410,7 +391,7 @@ export function createLocalApplication({
     if (request.method === "POST" && pathname === "/v1/extract") {
       if (!product) return productStoreUnavailable();
 
-      return handleLocalDocumentSubmission({
+      return await handleLocalDocumentSubmission({
         product,
         maxSourceFileBytes,
         liveUpdateHub,
@@ -429,26 +410,26 @@ export function createLocalApplication({
     if (request.method === "POST" && pathname === "/v1/jobs/search") {
       if (!product) return productStoreUnavailable();
 
-      return handleJobSearch({ product, request, jobCursorSecret });
+      return await handleJobSearch({ product, request, jobCursorSecret });
     }
 
     if (request.method === "POST" && pathname === "/v1/jobs/retry") {
       if (!product) return productStoreUnavailable();
 
-      return handleJobRetry({ product, request, scheduleQueuedJob, liveUpdateHub });
+      return await handleJobRetry({ product, request, scheduleQueuedJob, liveUpdateHub });
     }
 
     if (request.method === "GET" && pathname === "/v1/search/catalog") {
       if (!product) return productStoreUnavailable();
 
-      return handleSearchCatalog({ product, request });
+      return await handleSearchCatalog({ product, request });
     }
 
     if (request.method === "GET" && pathname === "/v1/jobs/filter-options") {
       if (!product) return productStoreUnavailable();
 
-      return withAuthorizedProductStore(product, request, ({ store }) =>
-        Response.json({ available_models: store.listExtractionJobModels() }),
+      return await withAuthorizedProductStore(product, request, async ({ store }) =>
+        Response.json({ available_models: await store.listExtractionJobModels() }),
       );
     }
 
@@ -457,7 +438,7 @@ export function createLocalApplication({
     if ((request.method === "GET" || request.method === "HEAD") && sourceMatch) {
       if (!product) return productStoreUnavailable();
 
-      return handleRetainedSourceFileRead({ product, jobId: decodeURIComponent(sourceMatch[1]!), request });
+      return await handleRetainedSourceFileRead({ product, jobId: decodeURIComponent(sourceMatch[1]!), request });
     }
 
     const jobMatch = pathname.match(/^\/v1\/jobs(?:\/([^/]+))?$/);
@@ -468,9 +449,9 @@ export function createLocalApplication({
       // A collection DELETE enters the same missing-job path with an empty ID.
       const jobId = jobMatch[1] ? decodeURIComponent(jobMatch[1]) : "";
 
-      if (request.method === "DELETE") return handleDocumentDeletion({ product, jobId, request });
+      if (request.method === "DELETE") return await handleDocumentDeletion({ product, jobId, request });
 
-      return handleLocalJobRead({
+      return await handleLocalJobRead({
         product,
         jobId,
         jobCursorSecret,
@@ -500,7 +481,7 @@ async function handleControlRequest(
 
   if (pathname === "/v1/invitations") {
     return method === "GET"
-      ? Response.json({ invitations: workspaceControl.listPendingInvitations({ email: session.email }) })
+      ? Response.json({ invitations: await workspaceControl.listPendingInvitations({ email: session.email }) })
       : routeNotFound();
   }
 
@@ -511,16 +492,16 @@ async function handleControlRequest(
 
     return Response.json(
       invitationResponse[2] === "accept"
-        ? workspaceControl.acceptInvitation({ invitationId, userId: session.id, userEmail: session.email })
-        : workspaceControl.declineInvitation({ invitationId, userEmail: session.email }),
+        ? await workspaceControl.acceptInvitation({ invitationId, userId: session.id, userEmail: session.email })
+        : await workspaceControl.declineInvitation({ invitationId, userEmail: session.email }),
     );
   }
 
   if (pathname === "/v1/workspaces") {
     if (method === "GET") {
       return Response.json({
-        can_create_workspaces: workspaceControl.canCreateWorkspaces(session.id),
-        workspaces: workspaceControl.listAcceptedWorkspaces({ userId: session.id, userName: session.name }),
+        can_create_workspaces: await workspaceControl.canCreateWorkspaces(session.id),
+        workspaces: await workspaceControl.listAcceptedWorkspaces({ userId: session.id, userName: session.name }),
       });
     }
 
@@ -533,7 +514,7 @@ async function handleControlRequest(
 
       if (isString(name)) input.name = name;
 
-      return Response.json(workspaceControl.createWorkspace(input), { status: 201 });
+      return Response.json(await workspaceControl.createWorkspace(input), { status: 201 });
     }
 
     return routeNotFound();
@@ -548,19 +529,19 @@ async function handleControlRequest(
 
   switch ([method, resource, resourceId === undefined ? undefined : ":id"].filter(Boolean).join(" ")) {
     case "GET context": {
-      const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
+      const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
 
       return workspace ? Response.json({ workspace }) : forbidden();
     }
 
     case "POST api-key":
-      return Response.json(workspaceControl.rotateApiKey({ workspaceId, userId }));
+      return Response.json(await workspaceControl.rotateApiKey({ workspaceId, userId }));
     case "GET users":
-      return Response.json({ users: workspaceControl.listWorkspaceUsers({ workspaceId, userId }) });
+      return Response.json({ users: await workspaceControl.listWorkspaceUsers({ workspaceId, userId }) });
     case "POST users :id": {
       const { action } = await readJsonObject(request);
 
-      const result = workspaceControl.applyWorkspaceMemberAction({
+      const result = await workspaceControl.applyWorkspaceMemberAction({
         workspaceId,
         actorUserId: userId,
         targetUserId: resourceId!,
@@ -579,9 +560,9 @@ async function handleControlRequest(
     }
 
     case "POST leave":
-      return Response.json(workspaceControl.leaveWorkspace({ workspaceId, userId, userName: session.name }));
+      return Response.json(await workspaceControl.leaveWorkspace({ workspaceId, userId, userName: session.name }));
     case "GET invitations":
-      return Response.json({ invitations: workspaceControl.listWorkspaceInvitations({ workspaceId, userId }) });
+      return Response.json({ invitations: await workspaceControl.listWorkspaceInvitations({ workspaceId, userId }) });
     case "POST invitations": {
       const { email, role } = await readJsonObject(request);
 
@@ -596,7 +577,7 @@ async function handleControlRequest(
 
       if (isString(role)) invitation.role = role;
 
-      return Response.json(invitationEmails ? await invitationEmails.create(invitation) : workspaceControl.createInvitation(invitation), { status: 201 });
+      return Response.json(invitationEmails ? await invitationEmails.create(invitation) : await workspaceControl.createInvitation(invitation), { status: 201 });
     }
 
     case "POST invitations :id": {
@@ -610,7 +591,7 @@ async function handleControlRequest(
     }
 
     case "DELETE invitations :id":
-      return Response.json(workspaceControl.cancelInvitation({ workspaceId, invitationId: resourceId!, userId }));
+      return Response.json(await workspaceControl.cancelInvitation({ workspaceId, invitationId: resourceId!, userId }));
     case "GET source-storage":
     case "PUT source-storage":
     case "DELETE source-storage":
@@ -628,9 +609,9 @@ async function handleControlRequest(
 
       return sourceStorageControl.handle({ request, workspaceId, userId, resource: "test" });
     case "GET source-retention": {
-      const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
+      const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
 
-      return workspace ? Response.json(sourceRetentionSettings(sourceStorage, workspace)) : forbidden();
+      return workspace ? Response.json(await sourceRetentionSettings(sourceStorage, workspace)) : forbidden();
     }
 
     case "PUT source-retention": {
@@ -638,7 +619,7 @@ async function handleControlRequest(
 
       if (!isBoolean(disabled)) return errorResponse(400, "invalid_source_retention", "disabled must be true or false");
 
-      if (disabled === false && sourceStorage(workspaceId).provider === "none") {
+      if (disabled === false && (await sourceStorage(workspaceId)).provider === "none") {
         return errorResponse(
           409,
           "source_storage_not_configured",
@@ -646,10 +627,10 @@ async function handleControlRequest(
         );
       }
 
-      workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled });
-      const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
+      await workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled });
+      const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
 
-      return workspace ? Response.json(sourceRetentionSettings(sourceStorage, workspace)) : forbidden();
+      return workspace ? Response.json(await sourceRetentionSettings(sourceStorage, workspace)) : forbidden();
     }
 
     case "PATCH": {
@@ -657,7 +638,7 @@ async function handleControlRequest(
 
       if (!isString(name) || !name.trim()) return invalidName();
 
-      return Response.json(workspaceControl.renameWorkspace({ workspaceId, userId, name: name.trim() }));
+      return Response.json(await workspaceControl.renameWorkspace({ workspaceId, userId, name: name.trim() }));
     }
 
     case "DELETE":

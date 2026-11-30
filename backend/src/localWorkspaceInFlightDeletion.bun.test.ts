@@ -1,28 +1,31 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
-import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
 test("Workspace deletion aborts and drains in-flight extraction before hard erasure", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-in-flight-delete-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-in-flight-delete-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -52,13 +55,13 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
 
     const user = await readUserResponse(signUp);
 
-    const deletedWorkspace = workspaceControl.listAcceptedWorkspaces({
+    const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: user.user.id,
       userName: user.user.name,
-    })[0]!;
+    }))[0]!;
 
-    workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
+    await workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
+    const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
 
     const sourceFileKey = await sourceFiles.write({
       workspaceId: deletedWorkspace.id,
@@ -67,14 +70,14 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
       fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_in_flight",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -137,11 +140,9 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
     expect(lifecycleUpdates.map((job) => job.status)).toEqual(["processing"]);
     expect(scheduledJobs).toEqual([]);
     expect(analyticsEvents).toEqual([]);
-    await expect(
-      stat(join(stateDirectory, "data", "workspaces", `${deletedWorkspace.id}.sqlite`)),
-    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

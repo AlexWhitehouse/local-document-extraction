@@ -1,5 +1,4 @@
 import { isJsonArray, parseJson } from "../../shared/json";
-import type { SQLQueryBindings, Database } from "bun:sqlite";
 import {
   allocateCost,
   costAmount,
@@ -9,212 +8,69 @@ import {
   type ProcessingCosts,
   type ProcessingCostStage,
 } from "../../shared/processingCosts";
-import type { ModelCallObserver, ModelCallUsage } from "./consumer/modelUsage";
+import type { ModelCallObserver } from "./consumer/modelUsage";
 import { newId } from "./lib/ids";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
-/** Minimal accounting records, without request/response content or credentials. */
-export const MODEL_COST_SCHEMA_MIGRATIONS: ReadonlyArray<[number, (database: Database) => void]> = [
-  [
-    12,
-    (database) => {
-      database.exec(`
-      CREATE TABLE model_call_costs (
-        id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, packet_id TEXT,
-        stage TEXT NOT NULL CHECK (stage IN ('split','auto_template','extraction')),
-        model TEXT, configuration_revision INTEGER, request_id TEXT,
-        amount REAL CHECK (amount IS NULL OR amount >= 0), currency TEXT, cost_source TEXT,
-        input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER,
-        started_at TEXT NOT NULL, finished_at TEXT
-      );
-      CREATE INDEX idx_model_call_costs_owner ON model_call_costs(owner_id,stage);
-      CREATE INDEX idx_model_call_costs_packet ON model_call_costs(packet_id,stage);
-      INSERT INTO model_call_costs(id,owner_id,packet_id,stage,started_at,finished_at)
-        SELECT 'legacy-extraction-' || j.id,j.id,r.parent_packet_id,'extraction',j.created_at,j.updated_at
-        FROM jobs j LEFT JOIN document_routing r ON r.job_id=j.id
-        WHERE j.current_attempt > 0 OR j.status IN ('completed','failed');
-      INSERT INTO model_call_costs(id,owner_id,packet_id,stage,started_at,finished_at)
-        SELECT 'legacy-routing-' || j.id,j.id,r.parent_packet_id,'auto_template',j.created_at,j.updated_at
-        FROM jobs j JOIN document_routing r ON r.job_id=j.id WHERE r.routing_rounds > 0;
-      INSERT INTO model_call_costs(id,owner_id,packet_id,stage,started_at,finished_at)
-        SELECT 'legacy-split-' || id,id,id,'split',created_at,updated_at FROM document_packets WHERE assessment_rounds > 0;
-    `);
-    },
-  ],
-];
+function summary(costs: StageCosts): ProcessingCosts {
+  return { currency: "USD", ...costs, total: totalStageCost(costs) };
+}
 
 type Aggregate = { stage: ProcessingCostStage; amount: number; reported: number; unreported: number };
 
-export function createModelCostStore(database: Database) {
-  function summary(costs: StageCosts): ProcessingCosts {
-    return { currency: "USD", ...costs, total: totalStageCost(costs) };
-  }
+type Lineage = { job_id: string; packet_id: string; source_pages: string; selected_pages: string };
 
-  return {
-    modelCallObserver(input: {
-      ownerId: string;
-      stage: ProcessingCostStage;
-      model: string;
-      configurationRevision: number;
-      now(): string;
-    }): ModelCallObserver {
-      return {
-        started: () => {
-          const packet =
-            input.stage === "split"
-              ? database
-                  .query<{ packet_id: string }, SQLQueryBindings[]>(
-                    "SELECT id AS packet_id FROM document_packets WHERE id=?",
-                  )
-                  .get(input.ownerId)
-              : database
-                  .query<{ packet_id: string | null }, SQLQueryBindings[]>(
-                    "SELECT r.parent_packet_id AS packet_id FROM jobs j LEFT JOIN document_routing r ON r.job_id=j.id WHERE j.id=?",
-                  )
-                  .get(input.ownerId);
+type PacketCostPages = { id: string; selected_pages: string; exclusions_json: string };
 
-          if (!packet) throw new Error("Cost owner is no longer available");
-          const id = newId("call");
-          database
-            .query(
-              `INSERT INTO model_call_costs(id,owner_id,packet_id,stage,model,configuration_revision,started_at) VALUES (?,?,?,?,?,?,?)`,
-            )
-            .run(
-              id,
-              input.ownerId,
-              packet.packet_id,
-              input.stage,
-              input.model,
-              input.configurationRevision,
-              input.now(),
-            );
+function documentCostSummaries(
+  jobIds: readonly string[], owned: Map<string, StageCosts>, lineages: Lineage[], packetStages: Map<string, StageCosts>,
+) {
+  const lineageByJob = new Map(lineages.map((lineage) => [lineage.job_id, lineage]));
+  const result = new Map<string, ProcessingCosts>();
 
-          return id;
-        },
-        finished: (id: string, usage: ModelCallUsage) => {
-          // A receipt is written once. Replaying it cannot add spend or overwrite it.
-          database
-            .query(
-              `UPDATE model_call_costs SET amount=?,currency=?,cost_source=?,request_id=?,input_tokens=?,output_tokens=?,cached_input_tokens=?,finished_at=?
-            WHERE id=? AND owner_id=? AND finished_at IS NULL`,
-            )
-            .run(
-              usage.cost,
-              usage.currency,
-              usage.cost_source,
-              usage.request_id,
-              usage.input_tokens,
-              usage.output_tokens,
-              usage.cached_input_tokens,
-              input.now(),
-              id,
-              input.ownerId,
-            );
-        },
-      };
-    },
-    getDocumentCosts: (jobId: string): ProcessingCosts => documentCosts([jobId]).get(jobId)!,
-    getDocumentCostsBatch: documentCosts,
-    getPacketCosts: (packetId: string): ProcessingCosts => packetCosts([packetId]).get(packetId)!,
-    getPacketCostsBatch: packetCosts,
-  };
+  for (const jobId of jobIds) {
+    const costs = owned.get(jobId) ?? emptyStageCosts();
+    const lineage = lineageByJob.get(jobId);
 
-  /** Costs for every requested Document, with packet split shares, in a fixed number of queries. */
-  function documentCosts(jobIds: readonly string[]): Map<string, ProcessingCosts> {
-    const owned = stagesByOwner("owner_id", jobIds);
-
-    const lineages = database
-      .query<
-        { job_id: string; packet_id: string; source_pages: string; selected_pages: string },
-        SQLQueryBindings[]
-      >(
-        `SELECT r.job_id,r.parent_packet_id AS packet_id,r.source_pages,p.selected_pages FROM document_routing r
-        JOIN document_packets p ON p.id=r.parent_packet_id WHERE r.job_id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(jobIds));
-
-    const packetStages = lineages.length
-      ? stagesByOwner("owner_id", [...new Set(lineages.map((lineage) => lineage.packet_id))])
-      : new Map<string, StageCosts>();
-
-    const lineageByJob = new Map(lineages.map((lineage) => [lineage.job_id, lineage]));
-    const result = new Map<string, ProcessingCosts>();
-
-    for (const jobId of jobIds) {
-      const costs = owned.get(jobId) ?? emptyStageCosts();
-      const lineage = lineageByJob.get(jobId);
-
-      if (!lineage) {
-        result.set(jobId, summary(costs));
-        continue;
-      }
-
-      const documentPages = pageCount(lineage.source_pages);
-      const packetPages = pageCount(lineage.selected_pages);
-      costs.split = allocateCost(
-        (packetStages.get(lineage.packet_id) ?? emptyStageCosts()).split,
-        documentPages,
-        packetPages,
-      );
-      result.set(jobId, {
-        ...summary(costs),
-        split_allocation: { document_pages: documentPages, packet_pages: packetPages },
-      });
+    if (!lineage) {
+      result.set(jobId, summary(costs));
+      continue;
     }
 
-    return result;
-  }
-
-  /** Costs for every requested Document packet in a fixed number of queries. */
-  function packetCosts(packetIds: readonly string[]): Map<string, ProcessingCosts> {
-    const owned = stagesByOwner("packet_id", packetIds);
-
-    const packets = new Map(
-      database
-        .query<{ id: string; selected_pages: string; exclusions_json: string }, SQLQueryBindings[]>(
-          "SELECT id,selected_pages,exclusions_json FROM document_packets WHERE id IN (SELECT value FROM json_each(?))",
-        )
-        .all(JSON.stringify(packetIds))
-        .map((packet) => [packet.id, packet]),
+    const documentPages = pageCount(lineage.source_pages);
+    const packetPages = pageCount(lineage.selected_pages);
+    costs.split = allocateCost(
+      (packetStages.get(lineage.packet_id) ?? emptyStageCosts()).split,
+      documentPages,
+      packetPages,
     );
-
-    const result = new Map<string, ProcessingCosts>();
-
-    for (const packetId of packetIds) {
-      const costs = owned.get(packetId) ?? emptyStageCosts();
-      const packet = packets.get(packetId);
-      const total = summary(costs);
-
-      if (packet)
-        total.excluded_pages_cost = allocateCost(
-          costs.split,
-          pageCount(packet.exclusions_json),
-          pageCount(packet.selected_pages),
-        );
-      result.set(packetId, total);
-    }
-
-    return result;
+    result.set(jobId, {
+      ...summary(costs),
+      split_allocation: { document_pages: documentPages, packet_pages: packetPages },
+    });
   }
 
-  function stagesByOwner(column: "owner_id" | "packet_id", ids: readonly string[]) {
-    const costs = new Map<string, StageCosts>();
+  return result;
+}
 
-    if (!ids.length) return costs;
+function packetCostSummaries(packetIds: readonly string[], owned: Map<string, StageCosts>, packets: Map<string, PacketCostPages>) {
+  const result = new Map<string, ProcessingCosts>();
 
-    for (const row of database
-      .query<Aggregate & { id: string }, SQLQueryBindings[]>(
-        `SELECT ${column} AS id,stage,COALESCE(SUM(amount),0) AS amount,
-      COUNT(amount) AS reported,COUNT(*)-COUNT(amount) AS unreported
-      FROM model_call_costs WHERE ${column} IN (SELECT value FROM json_each(?)) GROUP BY ${column},stage`,
-      )
-      .all(JSON.stringify(ids))) {
-      const stages = costs.get(row.id) ?? emptyStageCosts();
-      stages[row.stage] = costAmount(row.amount, row.reported, row.unreported);
-      costs.set(row.id, stages);
-    }
+  for (const packetId of packetIds) {
+    const costs = owned.get(packetId) ?? emptyStageCosts();
+    const packet = packets.get(packetId);
+    const total = summary(costs);
 
-    return costs;
+    if (packet)
+      total.excluded_pages_cost = allocateCost(
+        costs.split,
+        pageCount(packet.exclusions_json),
+        pageCount(packet.selected_pages),
+      );
+    result.set(packetId, total);
   }
+
+  return result;
 }
 
 function pageCount(encoded: string): number {
@@ -223,4 +79,100 @@ function pageCount(encoded: string): number {
   if (!isJsonArray(pages)) throw new Error("Stored page list is invalid");
 
   return pages.length;
+}
+
+async function postgresStagesByOwner(db: PostgresDatabase, column: "owner_id" | "packet_id", ids: readonly string[]) {
+  const costs = new Map<string, StageCosts>();
+
+  if (!ids.length) return costs;
+
+  const rows = await db.all<Aggregate & { id: string }>(
+    `SELECT ${column} AS id, stage, COALESCE(SUM(amount), 0) AS amount, COUNT(amount)::integer AS reported,
+       (COUNT(*) - COUNT(amount))::integer AS unreported
+     FROM model_call_costs WHERE ${column} = ANY($1) GROUP BY ${column}, stage`,
+    ids,
+  );
+
+  for (const row of rows) {
+    const stages = costs.get(row.id) ?? emptyStageCosts();
+    stages[row.stage] = costAmount(row.amount, row.reported, row.unreported);
+    costs.set(row.id, stages);
+  }
+
+  return costs;
+}
+
+export async function readPostgresDocumentCosts(db: PostgresDatabase, jobIds: readonly string[]) {
+  const owned = await postgresStagesByOwner(db, "owner_id", jobIds);
+
+  const lineages = await db.all<Lineage>(
+    `SELECT r.job_id, r.parent_packet_id AS packet_id, r.source_pages, p.selected_pages FROM document_routing r
+     JOIN document_packets p ON (p.workspace_id, p.id) = (r.workspace_id, r.parent_packet_id) WHERE r.job_id = ANY($1)`,
+    jobIds,
+  );
+
+  const packetStages = await postgresStagesByOwner(db, "owner_id", [...new Set(lineages.map((lineage) => lineage.packet_id))]);
+
+  return documentCostSummaries(jobIds, owned, lineages, packetStages);
+}
+
+export async function readPostgresPacketCosts(db: PostgresDatabase, packetIds: readonly string[]) {
+  const owned = await postgresStagesByOwner(db, "packet_id", packetIds);
+
+  const rows = await db.all<PacketCostPages>(
+    "SELECT id, selected_pages, exclusions_json FROM document_packets WHERE id = ANY($1)",
+    packetIds,
+  );
+
+  return packetCostSummaries(packetIds, owned, new Map(rows.map((row) => [row.id, row])));
+}
+
+type ModelCostObserverInput = {
+  ownerId: string;
+  stage: ProcessingCostStage;
+  model: string;
+  configurationRevision: number;
+  now: () => string;
+};
+
+export function createPostgresModelCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
+    return workspace.transaction((client) => work(postgresDatabase(client)));
+  }
+
+  return {
+    modelCallObserver(input: ModelCostObserverInput): ModelCallObserver {
+      return {
+        started: () => transaction(async (db) => {
+          const id = newId("call");
+
+          const owner = input.stage === "split"
+            ? "SELECT id AS packet_id FROM document_packets WHERE id = $2"
+            : `SELECT r.parent_packet_id AS packet_id FROM jobs j
+               LEFT JOIN document_routing r ON (r.workspace_id, r.job_id) = (j.workspace_id, j.id) WHERE j.id = $2`;
+
+          const inserted = await db.run(
+            `INSERT INTO model_call_costs (id, owner_id, packet_id, stage, model, configuration_revision, started_at)
+             SELECT $1, $2, owner.packet_id, $3, $4, $5, $6 FROM (${owner}) owner`,
+            id, input.ownerId, input.stage, input.model, input.configurationRevision, input.now(),
+          );
+
+          if (!inserted) throw new Error("Cost owner is no longer available");
+
+          return id;
+        }),
+        finished: (id, usage) => transaction(async (db) => {
+          await db.run(
+            `UPDATE model_call_costs SET amount = $3, currency = $4, cost_source = $5, request_id = $6,
+               input_tokens = $7, output_tokens = $8, cached_input_tokens = $9, finished_at = $10
+             WHERE id = $1 AND owner_id = $2 AND finished_at IS NULL`,
+            id, input.ownerId, usage.cost, usage.currency, usage.cost_source, usage.request_id, usage.input_tokens,
+            usage.output_tokens, usage.cached_input_tokens, input.now(),
+          );
+        }),
+      };
+    },
+    getDocumentCostsBatch: (jobIds: readonly string[]) => transaction((db) => readPostgresDocumentCosts(db, jobIds)),
+    getPacketCostsBatch: (packetIds: readonly string[]) => transaction((db) => readPostgresPacketCosts(db, packetIds)),
+  };
 }

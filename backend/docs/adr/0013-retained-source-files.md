@@ -1,6 +1,8 @@
 # Retained Source Files
 
-An installation stores every **Source file** in its S3-compatible installation bucket. It can also keep the original after processing so authorized users can view it beside the extraction results or download it. [Workspace-owned storage](0029-workspace-owned-source-storage.md) can hold a Workspace's retained originals.
+The current database and Source manifest design is recorded in [Shared PostgreSQL and object storage for multi-machine installations](../../../docs/adr/0005-shared-postgresql-and-object-storage.md).
+
+An installation can keep each Document's original **Source file**. Authorized users can view it beside the Extraction results or download it. Retention is an installation capability. Each Workspace can disable retention. [Workspace-owned Source storage](0029-workspace-owned-source-storage.md) later let a Workspace use its own S3-compatible bucket.
 
 ## Retention and publication
 

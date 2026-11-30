@@ -1,5 +1,5 @@
+import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
 import { MAX_ACCOUNT_PASSWORD_LENGTH, MIN_ACCOUNT_PASSWORD_LENGTH } from "../../shared/accountPasswordPolicy";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
@@ -57,12 +57,12 @@ function post(path: string, fields: Record<string, string>, encoding: Encoding =
   }
 }
 
-async function passwordContractFixture(database: Database) {
+async function passwordContractFixture(database: TestControlDatabase) {
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     baseURL,
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -90,7 +90,7 @@ const signUpCases = [
 ] as const;
 
 test.each(signUpCases)("sign-up accepts or rejects %s", async (_name, encoding, password, status, error) => {
-  using database = new Database(":memory:");
+  await using database = await createTestControlDatabase();
   const { application } = await passwordContractFixture(database);
   const response = await application(post("/api/auth/sign-up/email", { name: "Ada Lovelace", email, password }, encoding));
 
@@ -111,7 +111,7 @@ const resetCases = [
 ] as const;
 
 test.each(resetCases)("password reset accepts or rejects %s", async (_name, encoding, newPassword, status, error) => {
-  using database = new Database(":memory:");
+  await using database = await createTestControlDatabase();
   const { application, messages } = await passwordContractFixture(database);
   const signUp = await application(post("/api/auth/sign-up/email", { name: "Ada Lovelace", email, password: "Strong1!" }));
   expect(signUp.status).toBe(200);

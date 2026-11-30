@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
@@ -79,22 +79,6 @@ function isHealthyService(value: unknown): value is { ok: true; service: "docume
     value.ok === true &&
     "service" in value &&
     value.service === "document-extraction-api"
-  );
-}
-
-function isCapturedMail(
-  value: unknown,
-): value is { occurred_at: string; to: string; subject: string; action_url?: string } {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "occurred_at" in value &&
-    typeof value.occurred_at === "string" &&
-    "to" in value &&
-    typeof value.to === "string" &&
-    "subject" in value &&
-    typeof value.subject === "string" &&
-    (!("action_url" in value) || typeof value.action_url === "string")
   );
 }
 
@@ -206,10 +190,10 @@ function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
   };
 }
 
-export function runApplicationCommand(installation: Installation, script: string) {
+export function runApplicationCommand(installation: Installation, script: string, args: string[] = []) {
   const result = spawnSync(
     installation.bun,
-    [`--env-file=${installation.configFile}`, join(installation.release, script)],
+    [`--env-file=${installation.configFile}`, join(installation.release, script), ...args],
     {
       cwd: installation.release,
       env: applicationEnvironment(installation),
@@ -388,37 +372,6 @@ async function stopApplication(root: string) {
   throw new Error("Graceful shutdown is still pending; inspect the server log. No forced shutdown was performed.");
 }
 
-async function showMail(installation: Installation) {
-  const directory = join(installation.state, "mail");
-
-  const files = (await readdir(directory).catch(() => []))
-    .filter((file) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(file))
-    .sort();
-
-  const recent = files.slice(-2);
-
-  const lines = (await Promise.all(recent.map((file) => readFile(join(directory, file), "utf8"))))
-    .join("\n")
-    .split("\n")
-    .filter(Boolean)
-    .slice(-10);
-
-  if (!lines.length) {
-    console.log("No captured local mail. Sign up first, or check your configured external mailbox.");
-
-    return;
-  }
-
-  console.log("Recent local mail (private verification/reset links; do not share):");
-
-  for (const line of lines) {
-    const record = JSON.parse(line);
-
-    if (!isCapturedMail(record)) throw new Error("Captured mail record is invalid.");
-    console.log(`${record.occurred_at} | ${record.to} | ${record.subject}\n${record.action_url || "No action link"}`);
-  }
-}
-
 async function manage() {
   const [rootArgument, command = "status", ...args] = process.argv.slice(2);
 
@@ -477,17 +430,7 @@ async function manage() {
       if (await runningInstallation(root))
         throw new Error("Stop the application before configuring storage: document-extraction stop");
 
-      const result = spawnSync(
-        installation.bun,
-        [join(installation.release, "scripts/sourceStorageSetup.ts"), root],
-        {
-          cwd: installation.release,
-          env: applicationEnvironment(installation),
-          stdio: "inherit",
-        },
-      );
-
-      process.exitCode = result.status ?? 1;
+      runApplicationCommand(installation, "scripts/sourceStorageSetup.ts", [root]);
     });
 
     return;
@@ -529,10 +472,14 @@ async function manage() {
       }
 
       case "mail":
-        await showMail(installation);
+        runApplicationCommand(installation, "backend/src/showCapturedMail.ts");
+        break;
+      case "config":
+        if (args[0] !== "set") throw new Error("Usage: document-extraction config set NAME=value [NAME=value ...]");
+        runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, doctor, mail, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

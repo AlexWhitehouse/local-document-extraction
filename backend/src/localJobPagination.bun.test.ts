@@ -1,26 +1,27 @@
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, responseError, readUserResponse } from "./testing/responseFixture";
 
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
+
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 
 test("the Document adapter traverses stable, opaque, search-bound job pages without duplicates", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-job-pagination-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-pagination-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -37,11 +38,11 @@ test("the Document adapter traverses stable, opaque, search-bound job pages with
     );
 
     const user = await readUserResponse(signUp);
-    const workspace = workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-    const isolatedWorkspace = workspaceControl.createWorkspace({ userId: user.user.id, name: "Isolated Workspace" });
-    createJobs({ stateDirectory, workspaceId: workspace.id });
-    createJobs({ stateDirectory, workspaceId: isolatedWorkspace.workspace_id, ids: ["job_999"] });
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+    const isolatedWorkspace = await workspaceControl.createWorkspace({ userId: user.user.id, name: "Isolated Workspace" });
+    await createJobs({ stateDirectory, workspaceId: workspace.id });
+    await createJobs({ stateDirectory, workspaceId: isolatedWorkspace.workspace_id, ids: ["job_999"] });
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
     const application = createLocalApplication({ auth, jobPageSize: 2, stateDirectory, workspaceControl });
     const adapter = createDocumentRequestAdapter({ request: createApiKeyRequest(application, apiKey) });
 
@@ -119,12 +120,12 @@ test("the Document adapter traverses stable, opaque, search-bound job pages with
       status_counts: { ...statusCounts, completed: 0 },
     });
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
-function createJobs({
+async function createJobs({
   stateDirectory,
   workspaceId,
   ids = ["job_1", "job_2", "job_3", "job_4", "job_5"],
@@ -136,14 +137,14 @@ function createJobs({
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
       fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_report",
       name: "Report",
       description: null,
@@ -153,7 +154,7 @@ function createJobs({
 
     for (const jobId of ids) {
       const isInvoice = ["job_1", "job_3", "job_5"].includes(jobId);
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: isInvoice ? "tpl_invoice" : "tpl_report",
         templateVersion: 1,
@@ -165,11 +166,11 @@ function createJobs({
       });
 
       if (jobId === "job_1" || jobId === "job_3") {
-        store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: "2026-07-10T12:01:00.000Z" });
+        await store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: "2026-07-10T12:01:00.000Z" });
       }
 
       if (jobId === "job_1") {
-        store.completeExtractionJob({
+        await store.completeExtractionJob({
           jobId,
           attempt: 1,
           completedAt: "2026-07-10T12:02:00.000Z",
@@ -180,7 +181,7 @@ function createJobs({
       }
 
       if (jobId === "job_2") {
-        store.failQueuedExtractionJob({
+        await store.failQueuedExtractionJob({
           jobId,
           failedAt: "2026-07-10T12:02:00.000Z",
           errorCode: "test",
@@ -192,56 +193,6 @@ function createJobs({
     store.close();
   }
 }
-
-test("status count migration backfills existing jobs and remains correct after reopening and retrying", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-status-counts-"));
-  const workspaceId = "workspace_counts";
-
-  try {
-    createJobs({ stateDirectory, workspaceId });
-    const db = new Database(join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`));
-
-    try {
-      db.exec(`DROP TRIGGER jobs_status_count_insert; DROP TRIGGER jobs_status_count_delete;
-        DROP TRIGGER jobs_status_count_update; DROP TABLE job_status_totals;
-        DELETE FROM product_schema_version WHERE version = 5;`);
-    } finally {
-      db.close();
-    }
-
-    for (let pass = 0; pass < 2; pass++) {
-      const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-
-      try {
-        expect(store.getExtractionJobCounts()).toEqual({
-          total: 5,
-          status_counts: { awaiting_template: 0, queued: 2, processing: 1, completed: 1, failed: 1 },
-        });
-
-        if (pass === 1) {
-          expect(
-            store.requeueExtractionJob({
-              jobId: "job_3",
-              attempt: 1,
-              requeuedAt: "2026-07-10T12:03:00.000Z",
-              nextRetryAt: "2026-07-10T12:04:00.000Z",
-              errorCode: "timeout",
-              errorMessage: "test",
-            }),
-          ).toBe(true);
-          expect(store.getExtractionJobCounts()).toEqual({
-            total: 5,
-            status_counts: { awaiting_template: 0, queued: 3, processing: 0, completed: 1, failed: 1 },
-          });
-        }
-      } finally {
-        store.close();
-      }
-    }
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
-});
 
 function createApiKeyRequest(application: (request: Request) => Response | Promise<Response>, apiKey: string) {
   return async (path: string, options: RequestInit = {}) => {

@@ -1,0 +1,15 @@
+import { postgresControlMigration } from "./postgresControlMigration";
+import { installationSettingsMigration } from "./localInstallationSettings";
+import { postgresTelemetryMigration } from "./localPostgresTelemetry";
+import { runPostgresMigrations } from "./postgresConnection";
+import { postgresSourceLifecycleMigration, postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
+
+export function migratePostgresInstallation(url: URL, installationSecret: string, environment: NodeJS.ProcessEnv) {
+  return runPostgresMigrations(url, installationSecret, [
+    installationSettingsMigration(environment),
+    postgresTelemetryMigration,
+    postgresWorkspaceProductMigration,
+    postgresControlMigration,
+    postgresSourceLifecycleMigration,
+  ]);
+}

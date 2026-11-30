@@ -1,25 +1,23 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication, createLocalSourceFileRetention, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readTextFieldsResponse, readJobAdmission } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
-
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
-import { createLocalSourceFileRetention } from "./localSourceFileRetention";
+
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { startFakeS3Server } from "./testing/fakeS3Server";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
@@ -38,7 +36,7 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
-  const stateDirectory = await mkdtemp(join(tmpdir(), "retained-source-objects-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-objects-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
 
   const workspace = workspaceFixture({
@@ -51,11 +49,11 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
-  configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
   const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
   try {
-    lease.store.createTemplate({
+    await lease.store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -66,8 +64,8 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
     lease.release();
   }
 
-  const controlDatabase = new Database(":memory:");
-  cleanups.push(() => controlDatabase.close());
+  const controlDatabase = await createTestControlDatabase();
+  cleanups.push(async () => await controlDatabase.close());
   const manifest = createLocalSourceObjectManifest(controlDatabase);
 
   const configuration: S3SourceStorageConfiguration = {
@@ -81,13 +79,13 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
   };
 
   const store = createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 });
-  const namespace = manifest.namespace();
+  const namespace = await manifest.namespace();
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
 
   const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
-    hasPendingStarterTemplateBootstrap: () => false,
-    workspaceExists: () => workspaceExists,
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
+    hasPendingStarterTemplateBootstrap: async () => false,
+    workspaceExists: async () => workspaceExists,
   });
 
   const application = createLocalApplication({
@@ -101,7 +99,7 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
       manifest: failLink
         ? {
             ...manifest,
-            link: () => {
+            link: async () => {
               throw new Error("control database I/O error");
             },
           }
@@ -132,18 +130,18 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
   const cleanupAt = (at: number) =>
     createLocalSourceObjectCleanup({
       manifest,
-      storeFor: () => store,
+      storeFor: async () => store,
       productStoreRegistry: registry,
       workspaceControl,
       now: () => at,
       random: () => 0.5,
     });
 
-  const retained = (jobId: string) => {
+  const retained = async (jobId: string) => {
     const current = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
     try {
-      return current.store.getRetainedSourceFile(jobId);
+      return await current.store.getRetainedSourceFile(jobId);
     } finally {
       current.release();
     }
@@ -187,16 +185,16 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
   expect(response.status).toBe(202);
   const { job_id: jobId } = await readJobAdmission(response);
 
-  const retained = harness.retained(jobId)!;
+  const retained = (await harness.retained(jobId))!;
   expect(retained.retained_object_key).toMatch(
     new RegExp(
-      `^document-extraction/${harness.manifest.namespace()}/workspaces/workspace_a/jobs/${jobId}/[0-9a-f-]{36}\\.pdf$`,
+      `^document-extraction/${await harness.manifest.namespace()}/workspaces/workspace_a/jobs/${jobId}/[0-9a-f-]{36}\\.pdf$`,
     ),
   );
   expect(harness.s3.objects.get(retained.retained_object_key!)?.bytes).toEqual(new Uint8Array(original));
   expect(harness.s3.objects.get(retained.retained_object_key!)?.type).toBe("application/pdf");
   expect(harness.s3.state.multipartRequests).toBe(0);
-  expect(harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
 
   await createLocalExtractionRunner({
     extract: async () => [{ field_id: "total", status: "ok", answer: 1, confidence: 0.9, evidence: "Total" }],
@@ -224,7 +222,7 @@ test("failed extraction releases its S3 working copy through the sweep while kee
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
   const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  lease.store.failQueuedExtractionJob({
+  await lease.store.failQueuedExtractionJob({
     jobId,
     failedAt: new Date().toISOString(),
     errorCode: "test_failure",
@@ -248,23 +246,23 @@ test("a storage outage rejects the upload without accepting a job and leaves onl
   expect(response.headers.get("retry-after")).toBe("5");
   expect(await response.json()).toMatchObject({ error: { code: "source_storage_unavailable" } });
   const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  expect(lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
+  expect(await lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
   lease.release();
   expect(await harness.workingFiles()).toEqual([]);
-  expect(harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
 
   // Cleanup waits out the late-write window, then confirms absence and forgets the attempt.
   harness.s3.state.down = false;
   await harness.cleanupAt(Date.now()).run();
-  expect(harness.manifest.counts().deleting).toBe(1);
+  expect((await harness.manifest.counts()).deleting).toBe(1);
   await harness.cleanupAt(Date.now() + LATER).run();
-  expect(harness.manifest.counts().deleting).toBe(0);
+  expect((await harness.manifest.counts()).deleting).toBe(0);
 });
 
 test("retrieval reports a confirmed missing object separately from an unreachable store", async () => {
   const harness = await s3Harness({ maxConcurrentReads: 1 });
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
-  const key = harness.retained(jobId)!.retained_object_key!;
+  const key = (await harness.retained(jobId))!.retained_object_key!;
   const object = harness.s3.objects.get(key)!;
   harness.s3.state.down = true;
   const unavailable = await harness.call(`/jobs/${jobId}/source`);
@@ -301,38 +299,38 @@ test("cancelling an original download releases the read slot, and HEAD leaves it
 test("Document deletion hands the S3 original to background cleanup that retries until removal is confirmed", async () => {
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
-  const key = harness.retained(jobId)!.retained_object_key!;
+  const key = (await harness.retained(jobId))!.retained_object_key!;
   harness.s3.state.down = true;
   expect((await harness.call(`/jobs/${jobId}`, { method: "DELETE" })).status).toBe(200);
-  expect(harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
   expect((await harness.call(`/jobs/${jobId}/source`)).status).toBe(404);
 
   await harness.cleanupAt(Date.now() + LATER).run();
-  expect(harness.manifest.counts().deleting).toBe(1);
+  expect((await harness.manifest.counts()).deleting).toBe(1);
   expect(harness.s3.objects.has(key)).toBe(true);
 
   harness.s3.state.down = false;
   await harness.cleanupAt(Date.now() + 2 * LATER).run();
   expect(harness.s3.objects.has(key)).toBe(false);
-  expect(harness.manifest.counts().deleting).toBe(0);
+  expect((await harness.manifest.counts()).deleting).toBe(0);
 });
 
 test("recovery links stale uploads an accepted job references and releases unreferenced ones", async () => {
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
-  const key = harness.retained(jobId)!.retained_object_key!;
+  const key = (await harness.retained(jobId))!.retained_object_key!;
   // Simulate a crash between the job commit and the manifest link, plus an orphaned attempt.
-  const database = new Database(":memory:");
-  cleanups.push(() => database.close());
+  const database = await createTestControlDatabase();
+  cleanups.push(async () => await database.close());
   const crashed = createLocalSourceObjectManifest(database);
-  crashed.prepare({
+  await crashed.prepare({
     objectKey: key,
     destinationId: INSTALLATION_DESTINATION_ID,
     workspaceId: "workspace_a",
     ownerKind: "job",
     ownerId: jobId,
   });
-  crashed.prepare({
+  await crashed.prepare({
     objectKey: `${key}.orphan`,
     destinationId: INSTALLATION_DESTINATION_ID,
     workspaceId: "workspace_a",
@@ -343,17 +341,17 @@ test("recovery links stale uploads an accepted job references and releases unref
   const recovery = (at: number) =>
     createLocalSourceObjectCleanup({
       manifest: crashed,
-      storeFor: () => harness.store,
+      storeFor: async () => harness.store,
       productStoreRegistry: harness.registry,
-      workspaceControl: { workspaceExists: () => true },
+      workspaceControl: { workspaceExists: async () => true },
       now: () => at,
     });
 
   await recovery(Date.now()).run();
-  expect(crashed.counts()).toEqual({ preparing: 2, linked: 0, deleting: 0 });
+  expect(await crashed.counts()).toEqual({ preparing: 2, linked: 0, deleting: 0 });
   // The referenced upload is linked and kept; the orphan is released and, once absent, forgotten.
   await recovery(Date.now() + LATER).run();
-  expect(crashed.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
+  expect(await crashed.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
   expect(harness.s3.objects.has(key)).toBe(true);
 });
 
@@ -370,64 +368,64 @@ test("Workspace deletion releases every remote original without waiting on objec
     productStoreRegistry: harness.registry,
     sourceObjectManifest: harness.manifest,
     workspaceControl: workspaceControlFixture({
-      assertWorkspaceDeletion: () => {},
-      recordWorkspaceDeletionIntent: () => {},
-      deleteWorkspace: () => {
+      assertWorkspaceDeletion: async () => {},
+      recordWorkspaceDeletionIntent: async () => {},
+      deleteWorkspace: async () => {
         revoked = true;
       },
-      completeWorkspaceDeletionIntent: () => {},
+      completeWorkspaceDeletionIntent: async () => {},
     }),
   });
 
   await deletion.deleteWorkspace({ workspaceId: "workspace_a", userId: "owner" });
   expect(revoked).toBe(true);
-  expect(harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 2 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 2 });
 
   harness.s3.state.down = false;
   harness.setWorkspaceExists(false);
   await harness.cleanupAt(Date.now() + LATER).run();
   expect(harness.s3.objects.size).toBe(0);
-  expect(harness.manifest.counts().deleting).toBe(0);
+  expect((await harness.manifest.counts()).deleting).toBe(0);
 });
 
-test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", () => {
-  const database = new Database(":memory:");
-  cleanups.push(() => database.close());
+test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", async () => {
+  const database = await createTestControlDatabase();
+  cleanups.push(async () => await database.close());
   const manifest = createLocalSourceObjectManifest(database);
-  manifest.assertDestination(null);
-  expect(manifest.recordedDestination()).toBeNull();
-  manifest.assertDestination("s3|http://rustfs:9000|documents|app/|path");
-  const namespace = manifest.namespace();
+  await manifest.assertDestination(null);
+  expect(await manifest.recordedDestination()).toBeNull();
+  await manifest.assertDestination("s3|http://rustfs:9000|documents|app/|path");
+  const namespace = await manifest.namespace();
   // Nothing depends on it yet, so a different destination may replace it.
-  manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
-  expect(manifest.recordedDestination()).toBe("s3|aws|documents|app/|virtual-hosted");
+  await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
+  expect(await manifest.recordedDestination()).toBe("s3|aws|documents|app/|virtual-hosted");
 
   // Objects in a Workspace's own bucket never pin the installation's destination.
-  manifest.prepare({
+  await manifest.prepare({
     objectKey: "tenant/key.pdf",
     destinationId: "dst_tenant",
     workspaceId: "workspace_a",
     ownerKind: "job",
     ownerId: "job_tenant",
   });
-  manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
+  await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
 
-  manifest.prepare({
+  await manifest.prepare({
     objectKey: "app/key.pdf",
     destinationId: INSTALLATION_DESTINATION_ID,
     workspaceId: "workspace_a",
     ownerKind: "job",
     ownerId: "job_a",
   });
-  expect(() => manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("1 retained original(s)");
-  expect(() => manifest.assertDestination(null)).toThrow("still depend on the previous destination");
-  manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
+  expect(async () => await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("1 retained original(s)");
+  expect(async () => await manifest.assertDestination(null)).toThrow("still depend on the previous destination");
+  await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
 
-  manifest.markDeleting({ objectKey: "app/key.pdf" });
-  expect(() => manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("unfinished deletion");
-  manifest.remove({ objectKey: "app/key.pdf" });
-  manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted");
-  expect(manifest.namespace()).toBe(namespace);
+  await manifest.markDeleting({ objectKey: "app/key.pdf" });
+  expect(async () => await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("unfinished deletion");
+  await manifest.remove({ objectKey: "app/key.pdf" });
+  await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted");
+  expect(await manifest.namespace()).toBe(namespace);
 });
 
 test("a bookkeeping failure after the job commits keeps the accepted job and its working copy", async () => {
@@ -436,9 +434,9 @@ test("a bookkeeping failure after the job commits keeps the accepted job and its
   expect(response.status).toBe(202);
   const { job_id: jobId } = await readJobAdmission(response);
   expect(await harness.workingFiles()).toHaveLength(1);
-  expect(harness.s3.objects.has(harness.retained(jobId)!.retained_object_key!)).toBe(true);
+  expect(harness.s3.objects.has((await harness.retained(jobId))!.retained_object_key!)).toBe(true);
   // Recovery later links the stale entry because the accepted job references it.
-  expect(harness.manifest.counts()).toEqual({ preparing: 1, linked: 0, deleting: 0 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 1, linked: 0, deleting: 0 });
   await harness.cleanupAt(Date.now() + LATER).run();
-  expect(harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
 });

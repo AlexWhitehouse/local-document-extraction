@@ -17,10 +17,10 @@ export function mcpClient(grant: McpGrant) {
   return { id: grant.client_id, name: grant.client_name, uri: grant.client_uri, provenance: "dynamic" as const };
 }
 
-export function assertMcpBrowserSession(session: LocalSession): void {
+export async function assertMcpBrowserSession(session: LocalSession): Promise<void> {
   if (session.impersonatedBy) throw new HttpError(403, "mcp_impersonation_not_allowed", "Stop impersonating before managing connected apps.");
 
-  if (session.isActive && !session.isActive()) throw new HttpError(401, "unauthorized", "Sign in again to continue.");
+  if (session.isActive && !await session.isActive()) throw new HttpError(401, "unauthorized", "Sign in again to continue.");
 }
 
 export function createMcpManagement(input: {
@@ -40,26 +40,26 @@ export function createMcpManagement(input: {
         const originFailure = localRequestOriginFailure(request, auth);
 
         if (originFailure) return originFailure;
-        assertMcpBrowserSession(session);
+        await assertMcpBrowserSession(session);
       }
 
       if (path === "/v1/mcp/connections" && request.method === "GET") {
         return Response.json({
           enabled: authorization.configuration.enabled, mcp_url: authorization.resource, scopes: MCP_SCOPE_DESCRIPTIONS,
-          connections: authorization.grants.list(session.id).map((grant) => {
-            const workspace = workspaceControl.getAcceptedWorkspaceContext({ userId: session.id, workspaceId: grant.workspace_id });
+          connections: await Promise.all((await authorization.grants.list(session.id)).map(async (grant) => {
+            const workspace = await workspaceControl.getAcceptedWorkspaceContext({ userId: session.id, workspaceId: grant.workspace_id });
 
             return { id: grant.id, client: mcpClient(grant),
               workspace: { id: grant.workspace_id, name: workspace?.name ?? "Unavailable workspace", accessible: Boolean(workspace) },
               scopes: grant.scopes, created_at: grant.created_at, last_used_at: grant.last_used_at, revoked_at: grant.revoked_at };
-          }),
+          })),
         });
       }
 
       const connectionMatch = /^\/v1\/mcp\/connections\/([^/]+)$/.exec(path);
 
       if (connectionMatch && request.method === "DELETE") {
-        authorization.grants.revoke(decodeURIComponent(connectionMatch[1]!), session.id);
+        await authorization.grants.revoke(decodeURIComponent(connectionMatch[1]!), session.id);
 
         return Response.json({ ok: true });
       }
@@ -77,7 +77,7 @@ export function createMcpManagement(input: {
         return Response.json({ client: info.client, redirect_uri: info.redirectUri, requested_scopes: info.requestedScopes,
           scopes: MCP_SCOPE_DESCRIPTIONS.filter((scope) => info.requestedScopes.includes(scope.id)),
           expires_at: info.expiresAt, login_required: loginRequired,
-          workspaces: workspaceControl.listAcceptedWorkspaces({ userId: session.id }).map(({ id, name, role }) => ({ id, name, role })),
+          workspaces: (await workspaceControl.listAcceptedWorkspaces({ userId: session.id })).map(({ id, name, role }) => ({ id, name, role })),
         });
       }
 
@@ -95,12 +95,12 @@ export function createMcpManagement(input: {
           throw new HttpError(400, "mcp_scope_invalid", "Choose a workspace and requested permissions.");
         }
 
-        const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId: body.workspace_id, userId: session.id });
+        const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId: body.workspace_id, userId: session.id });
 
         if (!workspace) throw new HttpError(403, "mcp_workspace_unavailable", "You no longer have access to this workspace.");
-        assertMcpBrowserSession(session);
+        await assertMcpBrowserSession(session);
 
-        const grant = authorization.grants.create({ userId: session.id, sessionId: session.sessionId!, clientId: info.client.id,
+        const grant = await authorization.grants.create({ userId: session.id, sessionId: session.sessionId!, clientId: info.client.id,
           clientName: info.client.name, clientUri: info.client.uri, workspaceId: workspace.id,
           scopes: body.scopes, oauthQuery: body.oauth_query });
 
@@ -110,12 +110,12 @@ export function createMcpManagement(input: {
 
           // A stale login prompt may send the browser back to sign-in instead of
           // returning a code. It must not leave behind a usable connection.
-          if (!redirect.searchParams.has("code")) authorization.grants.revoke(grant.id, session.id);
-          else authorization.grants.audit({ actor: actorFor(grant), action: "connection.create", requestId: grant.id, outcome: "completed" });
+          if (!redirect.searchParams.has("code")) await authorization.grants.revoke(grant.id, session.id);
+          else await authorization.grants.audit({ actor: actorFor(grant), action: "connection.create", requestId: grant.id, outcome: "completed" });
 
           return Response.json({ redirect_uri: redirectUri });
         } catch (error) {
-          authorization.grants.revoke(grant.id, session.id);
+          await authorization.grants.revoke(grant.id, session.id);
           throw error;
         }
       }

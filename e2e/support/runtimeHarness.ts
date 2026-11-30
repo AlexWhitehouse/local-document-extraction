@@ -1,6 +1,5 @@
 import { testInstallationSecrets } from "../../backend/src/testing/installationSecrets";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
-import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +7,10 @@ import { join, resolve } from "node:path";
 import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "../../backend/src/testSupport/localRuntimeProcess";
 import { sanitizeConsoleText } from "./browserEvidence";
 import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
+import { readLocalConfiguration } from "../../backend/src/localConfiguration";
+import { migratePostgresInstallation } from "../../backend/src/localPostgresMigrations";
+import { readCapturedPostgresMail } from "../../backend/src/postgresConnection";
+import { createPostgresSchemaFixture } from "../../backend/src/testing/postgresFixture";
 
 const rootDirectory = resolve(import.meta.dir, "../..");
 
@@ -22,6 +25,25 @@ try {
     await rm(stateDirectory, { recursive: true, force: true });
     console.log("E2E_CLEANUP state_done");
   });
+
+  const { postgresUrl, auth } = readLocalConfiguration();
+
+  const runtimeEnvironment = {
+    ...process.env,
+    ...testInstallationSecrets,
+    BETTER_AUTH_SECRET: auth.secret ?? "browser-journey-auth-secret-at-least-32-characters",
+    DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
+    DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
+    LOCAL_SHUTDOWN_TIMEOUT_MS: "5000",
+    NODE_ENV: "test",
+  };
+
+  if (!postgresUrl) throw new Error("Start the development services before running Playwright.");
+
+  const postgres = await createPostgresSchemaFixture(postgresUrl);
+  cleanup.defer(postgres.close);
+  await migratePostgresInstallation(postgres.url, runtimeEnvironment.BETTER_AUTH_SECRET, runtimeEnvironment);
+  Object.assign(runtimeEnvironment, { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres.url.href });
 
   let requestShutdown!: () => void;
 
@@ -41,20 +63,33 @@ try {
         return new Response(null, { status: 202 });
       }
 
+      if (url.pathname === runtimeHarnessProtocol.mailPath) {
+        const recipient = url.searchParams.get("recipient");
+        const type = url.searchParams.get("type");
+
+        if (!recipient || !type) return new Response(null, { status: 400 });
+
+        return Response.json(await readCapturedPostgresMail(postgres.url, { recipient, type }));
+      }
+
       // Journeys can't wait out the 10-minute resend cooldown, so this moves every recorded
       // invitation email attempt 11 minutes back. Quotas still count them.
       if (url.pathname === runtimeHarnessProtocol.invitationEmailCooldownPath && request.method === "POST") {
-        const control = new Database(join(stateDirectory, "data", "control.sqlite"));
-
-        try {
-          control
-            .query("UPDATE workspace_invitation_email_attempts SET attempted_at = ?")
-            .run(new Date(Date.now() - 11 * 60 * 1000).toISOString());
-        } finally {
-          control.close();
-        }
+        await postgres.pool.query("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", [
+          new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+        ]);
 
         return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === runtimeHarnessProtocol.expireUploadPath && request.method === "POST") {
+        const uploadId = url.searchParams.get("id");
+
+        const expired = await postgres.pool.query("UPDATE mcp_uploads SET expires_at = $1 WHERE id = $2", [
+          new Date(Date.now() - 60_000).toISOString(), uploadId,
+        ]);
+
+        return new Response(null, { status: expired.rowCount ? 204 : 404 });
       }
 
       if (url.pathname !== "/chat/completions" || request.method !== "POST") {
@@ -304,15 +339,7 @@ try {
   const runtime = await startLocalRuntimeSmokeProcess({
     backendDirectory: resolve(rootDirectory, "backend"),
     timeoutMs: 15_000,
-    env: {
-      ...process.env,
-      ...testInstallationSecrets,
-      BETTER_AUTH_SECRET: "browser-journey-auth-secret-at-least-32-characters",
-      DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
-      DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-      LOCAL_SHUTDOWN_TIMEOUT_MS: "5000",
-      NODE_ENV: "test",
-    },
+    env: runtimeEnvironment,
   });
 
   cleanup.defer(async () => {

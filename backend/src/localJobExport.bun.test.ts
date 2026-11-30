@@ -1,24 +1,24 @@
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import ExcelJS from "exceljs";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 
 test("job export returns a best-effort authenticated workbook for terminal jobs", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-job-export-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-export-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -40,17 +40,17 @@ test("job export returns a best-effort authenticated workbook for terminal jobs"
 
     const user = await readUserResponse(signUp);
 
-    const workspace = workspaceControl.listAcceptedWorkspaces({
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: user.user.id,
       userName: user.user.name,
-    })[0]!;
+    }))[0]!;
 
-    seedJobs({ stateDirectory, workspaceId: workspace.id });
+    await seedJobs({ stateDirectory, workspaceId: workspace.id });
 
-    const apiKey = workspaceControl.rotateApiKey({
+    const apiKey = (await workspaceControl.rotateApiKey({
       workspaceId: workspace.id,
       userId: user.user.id,
-    }).api_key;
+    })).api_key;
 
     const application = createLocalApplication({
       auth,
@@ -151,16 +151,16 @@ test("job export returns a best-effort authenticated workbook for terminal jobs"
 
     expect(invalidResponse.status).toBe(400);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
-function seedJobs({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }): void {
+async function seedJobs({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }): Promise<void> {
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -189,7 +189,7 @@ function seedJobs({ stateDirectory, workspaceId }: { stateDirectory: string; wor
     });
 
     for (const [index, jobId] of ["job_completed", "job_failed", "job_queued"].entries()) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "tpl_invoice",
         templateVersion: 1,
@@ -201,12 +201,12 @@ function seedJobs({ stateDirectory, workspaceId }: { stateDirectory: string; wor
       });
     }
 
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_completed",
       attempt: 1,
       claimedAt: "2026-08-16T09:10:00.000Z",
     });
-    store.completeExtractionJob({
+    await store.completeExtractionJob({
       jobId: "job_completed",
       attempt: 1,
       completedAt: "2026-08-16T09:11:00.000Z",
@@ -231,12 +231,12 @@ function seedJobs({ stateDirectory, workspaceId }: { stateDirectory: string; wor
         },
       ],
     });
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_failed",
       attempt: 1,
       claimedAt: "2026-08-16T09:12:00.000Z",
     });
-    store.failExtractionJob({
+    await store.failExtractionJob({
       jobId: "job_failed",
       attempt: 1,
       failedAt: "2026-08-16T09:13:00.000Z",

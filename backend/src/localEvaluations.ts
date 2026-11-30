@@ -44,8 +44,8 @@ export const EVALUATION_METADATA_BYTES = 1024 * 1024 + 8192;
 /** Saved Evaluation library originals, as seen by the temporary runner. */
 export type EvaluationDocumentSourceAccess = {
   /** true while the entry exists (not logically deleted) in the Workspace. Must be cheap (one indexed read). */
-  exists(input: { workspaceId: string; documentId: string }): boolean;
-  /** Copies the saved original into a private scratch file, bounded by maxBytes. */
+  exists(input: { workspaceId: string; documentId: string }): Promise<boolean>;
+  /** Copies the saved original into a new private temporary file under temporary/evaluations, bounded by maxBytes. */
   copyToTemporary(input: {
     workspaceId: string;
     documentId: string;
@@ -343,32 +343,32 @@ export function createLocalEvaluations({
         const session = await auth.getSession(request);
         const workspaceId = request.headers.get("x-workspace-id") || "";
 
-        const authorized = () => {
+        const authorized = async () => {
           try {
             return Boolean(
               session &&
-              (session.isActive?.() ?? true) &&
-              workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id }),
+              (await session.isActive?.() ?? true) &&
+              await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id }),
             );
           } catch {
             return false;
           }
         };
 
-        if (!authorized()) throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
-        const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session!.id })!;
+        if (!await authorized()) throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+        const workspace = (await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session!.id }))!;
         // Actions and run ownership belong to one signed-in browser session; membership stays per user.
         const sessionOwner = session!.sessionId ?? session!.id;
 
-        const readStore = <T>(
-          read: (store: NonNullable<ReturnType<typeof productStoreRegistry.acquire>>["store"]) => T,
+        const readStore = async <T>(
+          read: (store: NonNullable<ReturnType<typeof productStoreRegistry.acquire>>["store"]) => T | Promise<T>,
         ) => {
           const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
 
           if (!lease) throw configurationMissing();
 
           try {
-            return read(lease.store);
+            return await read(lease.store);
           } finally {
             lease.release();
           }
@@ -377,7 +377,7 @@ export function createLocalEvaluations({
         const url = new URL(request.url);
 
         if (request.method === "GET" && url.pathname === "/v1/evaluations/setup") {
-          const configuration = readStore((store) => store.getModelConfiguration());
+          const configuration = await readStore((store) => store.readModelConfiguration());
           // Service-derived pacing for browser staging; not a selection cap.
           const staging = { document_concurrency: Math.max(1, queue.snapshot().maxConcurrent) };
 
@@ -401,7 +401,7 @@ export function createLocalEvaluations({
           const body = await readJson(request, 4096);
 
           if (!isJsonObject(body) || !isId(body.evaluation_id) || !Number.isSafeInteger(body.revision)) throw invalid();
-          const configuration = readStore((store) => store.getModelConfiguration());
+          const configuration = await readStore((store) => store.readModelConfiguration());
 
           if (!configuration) throw configurationMissing();
 
@@ -445,7 +445,7 @@ export function createLocalEvaluations({
 
         if (request.method === "GET" && templateMatch) {
           const version = url.searchParams.has("version") ? Number(url.searchParams.get("version")) : undefined;
-          const template = readStore((store) => store.getTemplate(templateMatch[1], version));
+          const template = await readStore(async (store) => await store.getTemplate(templateMatch[1], version));
 
           if (!template) throw new HttpError(404, "template_not_found", "Template field version not found.");
 
@@ -498,7 +498,7 @@ export function createLocalEvaluations({
 
         if (submission.id !== submissionHeader) throw invalid();
 
-        if (!authorized() || request.signal.aborted)
+        if (!await authorized() || request.signal.aborted)
           throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
         let captured: Captured;
         let action: Action | undefined;
@@ -515,7 +515,7 @@ export function createLocalEvaluations({
             throw new HttpError(409, "action_expired", "This run expired. Run again.");
           captured = action.captured;
         } else {
-          const configuration = readStore((store) => store.getModelConfiguration());
+          const configuration = await readStore((store) => store.readModelConfiguration());
 
           if (!configuration) throw configurationMissing();
 
@@ -532,11 +532,11 @@ export function createLocalEvaluations({
         const documentId = submission.savedDocumentId;
 
         // An unreadable library is uncertainty, not proof of deletion; later checks still stop deleted work.
-        const deleted = () => {
+        const deleted = async () => {
           if (!documentId) return false;
 
           try {
-            return !libraryDocuments!.exists({ workspaceId, documentId });
+            return !await libraryDocuments!.exists({ workspaceId, documentId });
           } catch {
             return false;
           }
@@ -546,7 +546,7 @@ export function createLocalEvaluations({
           if (!libraryDocuments)
             throw new HttpError(503, "source_unavailable", "Saved Evaluation documents are unavailable.");
 
-          if (deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
+          if (await deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
           const destinationPath = staging.reserve();
           path = destinationPath;
           let copied: Awaited<ReturnType<EvaluationDocumentSourceAccess["copyToTemporary"]>>;
@@ -578,16 +578,10 @@ export function createLocalEvaluations({
           validateSourceFileMetadata(copied.mimeType, copied.size, maxBytes);
           mimeType = copied.mimeType;
 
-          if (sourceStaging) {
-            const key = await sourceStaging.put({ workspaceId, purpose: "evaluation", file: Bun.file(destinationPath), mimeType });
-            stagedObjectKey = key;
-            releaseStagedObject = () => sourceStaging.delete(key);
-          }
-
-          if (!authorized() || request.signal.aborted)
+          if (!await authorized() || request.signal.aborted)
             throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
 
-          if (deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
+          if (await deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
         }
 
         const sourcePath = path!;
@@ -631,10 +625,10 @@ export function createLocalEvaluations({
           close();
         };
 
-        const send = (event: JsonObject) => {
+        const send = async (event: JsonObject) => {
           if (abandoned || streamClosed) return;
 
-          if (!authorized()) {
+          if (!await authorized()) {
             abandon();
 
             return;
@@ -674,13 +668,13 @@ export function createLocalEvaluations({
 
           staging.release(sourcePath);
           submissions.delete(submissionKey!);
-          send({ type: "cleanup", status: cleaned ? "complete" : "pending" });
+          await send({ type: "cleanup", status: cleaned ? "complete" : "pending" });
           clearTimeout(timeout);
           clearInterval(heartbeat);
           clearInterval(deletionPoll);
           request.signal.removeEventListener("abort", abandon);
           abandonments.delete(abandon);
-          send({ type: "complete" });
+          await send({ type: "complete" });
           close();
 
           if (action) {
@@ -692,20 +686,26 @@ export function createLocalEvaluations({
         // Library deletion stops queued and retry-delayed work promptly; dispatched calls may still settle.
         let removed = false;
 
-        const removal = () => {
-          if (!removed && deleted()) {
-            removed = true;
-            queue.discardTransient(owner);
-          }
+        let removalCheck: Promise<boolean> | undefined;
 
-          return removed;
+        const removal = () => {
+          if (removed) return Promise.resolve(true);
+
+          return removalCheck ??= deleted().then((entryWasDeleted) => {
+            if (entryWasDeleted) {
+              removed = true;
+              queue.discardTransient(owner);
+            }
+
+            return removed;
+          }).finally(() => { removalCheck = undefined; });
         };
 
-        const heartbeat = setInterval(() => send({ type: "heartbeat" }), 2000);
+        const heartbeat = setInterval(async () => await send({ type: "heartbeat" }), 2000);
         const deletionPoll = documentId ? setInterval(removal, deletionPollMs) : undefined;
 
-        const timeout = setTimeout(() => {
-          send({ type: "interrupted", message: "Evaluation operation timed out. Run again manually." });
+        const timeout = setTimeout(async () => {
+          await send({ type: "interrupted", message: "Evaluation operation timed out. Run again manually." });
           deadline.abort();
           abandon();
         }, operationMs);
@@ -715,7 +715,7 @@ export function createLocalEvaluations({
 
         const stream = new ReadableStream<Uint8Array>(
           {
-            start(c) {
+            async start(c) {
               controller = c;
 
               for (const candidate of submission.candidates) {
@@ -742,23 +742,23 @@ export function createLocalEvaluations({
                   if (--remaining === 0) void finish();
                 };
 
-                const event = (type: string, attempt: number, extra: JsonObject = {}) =>
-                  send({ type, candidateId: candidate.id, revision: candidate.revision, attempt, ...extra });
+                const event = async (type: string, attempt: number, extra: JsonObject = {}) =>
+                  await send({ type, candidateId: candidate.id, revision: candidate.revision, attempt, ...extra });
 
-                const deletedFailure = (attempt: number, extra: JsonObject = {}) => {
-                  event("failure", attempt, { code: "document_deleted", message: deletedMessage, ...extra });
+                const deletedFailure = async (attempt: number, extra: JsonObject = {}) => {
+                  await event("failure", attempt, { code: "document_deleted", message: deletedMessage, ...extra });
                   terminal();
                 };
 
-                const schedule = (attempt: number, delay = 0) => {
-                  if (abandoned || !authorized() || deadline.signal.aborted) {
+                const schedule = async (attempt: number, delay = 0) => {
+                  if (abandoned || !await authorized() || deadline.signal.aborted) {
                     terminal();
 
                     return;
                   }
 
-                  if (removal()) {
-                    deletedFailure(attempt);
+                  if (await removal()) {
+                    await deletedFailure(attempt);
 
                     return;
                   }
@@ -766,7 +766,7 @@ export function createLocalEvaluations({
                   const queuedAt = Date.now();
 
                   if (delay > expiresAt - queuedAt) {
-                    event("failure", attempt, { message: "Retry delay exceeds this run’s deadline. Try again later." });
+                    await event("failure", attempt, { message: "Retry delay exceeds this run’s deadline. Try again later." });
                     terminal();
 
                     return;
@@ -780,28 +780,28 @@ export function createLocalEvaluations({
                     attempt,
                     enqueued_at: new Date(queuedAt).toISOString(),
                     not_before: new Date(queuedAt + delay).toISOString(),
-                    discard: () => {
-                      if (removed) deletedFailure(attempt);
+                    discard: async () => {
+                      if (removed) await deletedFailure(attempt);
                       else {
-                        event("failure", attempt, { message: "Run interrupted. Run again manually." });
+                        await event("failure", attempt, { message: "Run interrupted. Run again manually." });
                         terminal();
                       }
                     },
                     async run() {
-                      if (abandoned || !authorized() || deadline.signal.aborted) {
+                      if (abandoned || !await authorized() || deadline.signal.aborted) {
                         terminal();
 
                         return;
                       }
 
-                      if (removal()) {
-                        deletedFailure(attempt);
+                      if (await removal()) {
+                        await deletedFailure(attempt);
 
                         return;
                       }
 
                       queueMs += Date.now() - queuedAt;
-                      event("running", attempt);
+                      await event("running", attempt);
                       const startedAt = Date.now();
 
                       try {
@@ -821,7 +821,9 @@ export function createLocalEvaluations({
                             supports_structured_output: candidate.structured,
                             modelCallObserver: {
                               started: () => String(receipts.length),
-                              finished: (_, receipt) => receipts.push(receipt),
+                              finished: (_, receipt) => {
+                                receipts.push(receipt);
+                              },
                             },
                           },
                           candidate.fields,
@@ -860,7 +862,7 @@ export function createLocalEvaluations({
                         if (JSON.stringify(raw).length > 1024 * 1024) throw new Error("Result limit exceeded");
                         processingMs += Date.now() - startedAt;
                         outcome("success");
-                        event("success", attempt, {
+                        await event("success", attempt, {
                           result: {
                             raw,
                             fields: candidate.fields,
@@ -886,21 +888,21 @@ export function createLocalEvaluations({
                               : "failed",
                         );
 
-                        if (removal()) deletedFailure(attempt, { queueMs, processingMs });
+                        if (await removal()) await deletedFailure(attempt, { queueMs, processingMs });
                         else if (
                           !abandoned &&
-                          authorized() &&
+                          await authorized() &&
                           !deadline.signal.aborted &&
                           error instanceof RetryableError &&
                           attempt < EXTRACTION_MAX_ATTEMPTS
                         ) {
-                          event("retrying", attempt, { queueMs, processingMs });
-                          schedule(
+                          await event("retrying", attempt, { queueMs, processingMs });
+                          await schedule(
                             attempt + 1,
                             extractionRetryDelay(attempt, Math.max(0, retryDelayMs), error.retryAfterMs),
                           );
                         } else {
-                          event("failure", attempt, {
+                          await event("failure", attempt, {
                             message:
                               error instanceof ModelResponseFormatError
                                 ? "The model response could not be parsed as valid extraction JSON. Try again or choose another model."
@@ -915,9 +917,9 @@ export function createLocalEvaluations({
                   });
 
                   if (admission === "accepted")
-                    event(delay ? "retrying" : "queued", attempt, { admission: "accepted" });
+                    await event(delay ? "retrying" : "queued", attempt, { admission: "accepted" });
                   else {
-                    event("failure", attempt, {
+                    await event("failure", attempt, {
                       admission,
                       message: admission === "full" ? "Queue full—try again" : "Run unavailable. Try again.",
                     });
@@ -926,7 +928,7 @@ export function createLocalEvaluations({
                 };
 
                 if (outstanding.has(key)) {
-                  event("failure", 0, {
+                  await event("failure", 0, {
                     admission: "duplicate",
                     message: "This candidate already has an outstanding run.",
                   });
@@ -934,7 +936,7 @@ export function createLocalEvaluations({
                 } else {
                   outstanding.add(key);
                   ownsKey = true;
-                  schedule(1);
+                  await schedule(1);
                 }
               }
             },

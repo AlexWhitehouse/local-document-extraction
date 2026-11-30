@@ -1,14 +1,9 @@
+import { createLocalWorkspaceProductStoreRegistry, createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-import { createLocalExtractionRunner } from "./localExtractionRunner";
-import {
-  createLocalWorkspaceProductStore,
-  openLocalWorkspaceProductStore,
-  type LocalWorkspaceProductStore,
-} from "./localWorkspaceProductStore";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -19,7 +14,7 @@ afterEach(async () => {
 const minute = (value: number) => new Date(Date.parse("2026-07-09T12:00:00.000Z") + value * 60_000).toISOString();
 
 async function stateDirectory() {
-  const directory = await mkdtemp(join(tmpdir(), "document-extraction-reconciliation-"));
+  const directory = await createTestProductDirectory(join(tmpdir(), "document-extraction-reconciliation-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
 
   return directory;
@@ -35,9 +30,9 @@ function withStore<T>(directory: string, workspaceId: string, use: (store: Local
   }
 }
 
-function queue(store: LocalWorkspaceProductStore, jobId: string, at: string) {
-  if (!store.getSubmissionTemplate("tpl_invoice")) {
-    store.createTemplate({
+async function queue(store: LocalWorkspaceProductStore, jobId: string, at: string) {
+  if (!await store.getSubmissionTemplate("tpl_invoice")) {
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -46,7 +41,7 @@ function queue(store: LocalWorkspaceProductStore, jobId: string, at: string) {
     });
   }
 
-  store.createQueuedExtractionJob({
+  await store.createQueuedExtractionJob({
     jobId,
     templateId: "tpl_invoice",
     templateVersion: 1,
@@ -62,11 +57,11 @@ test("the first recovery after start re-queues interrupted processing work at on
   const directory = await stateDirectory();
   let clock = minute(10);
 
-  withStore(directory, "workspace_a", (store) => {
+  await withStore(directory, "workspace_a", async (store) => {
     for (const jobId of ["job_one", "job_two"]) {
-      queue(store, jobId, minute(0));
+      await queue(store, jobId, minute(0));
       // Claimed a minute before the crash: far newer than the five-minute stale threshold.
-      store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: minute(9) });
+      await store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: minute(9) });
     }
   });
 
@@ -87,9 +82,9 @@ test("the first recovery after start re-queues interrupted processing work at on
     { job_id: "job_two", attempt: 2 },
   ]);
 
-  withStore(directory, "workspace_a", (store) => {
-    expect(store.getExtractionJobSummary("job_one")).toMatchObject({ status: "queued", error_code: "stale_processing" });
-    store.claimExtractionJobForProcessing({ jobId: "job_one", attempt: 2, claimedAt: minute(10) });
+  await withStore(directory, "workspace_a", async (store) => {
+    expect(await store.getExtractionJobSummary("job_one")).toMatchObject({ status: "queued", error_code: "stale_processing" });
+    await store.claimExtractionJobForProcessing({ jobId: "job_one", attempt: 2, claimedAt: minute(10) });
   });
 
   scheduled.splice(0);
@@ -97,8 +92,8 @@ test("the first recovery after start re-queues interrupted processing work at on
   await runner.recover();
   // job_two is still queued; job_one is processing again and not yet stale.
   expect(scheduled).toEqual([{ job_id: "job_two", attempt: 2 }]);
-  withStore(directory, "workspace_a", (store) => {
-    expect(store.getExtractionJobSummary("job_one")?.status).toBe("processing");
+  await withStore(directory, "workspace_a", async (store) => {
+    expect((await store.getExtractionJobSummary("job_one"))?.status).toBe("processing");
   });
 
   scheduled.splice(0);
@@ -114,11 +109,11 @@ test("periodic reconciliation opens only Workspaces with pending work, with an i
   const scheduled: string[] = [];
   const pendingWorkspaceIds = new Set<string>();
 
-  withStore(directory, "workspace_busy", (store) => queue(store, "job_busy", minute(0)));
-  withStore(directory, "workspace_idle", (store) => {
-    queue(store, "job_done", minute(0));
-    store.claimExtractionJobForProcessing({ jobId: "job_done", attempt: 1, claimedAt: minute(0) });
-    store.completeExtractionJob({
+  await withStore(directory, "workspace_busy", async (store) => await queue(store, "job_busy", minute(0)));
+  await withStore(directory, "workspace_idle", async (store) => {
+    await queue(store, "job_done", minute(0));
+    await store.claimExtractionJobForProcessing({ jobId: "job_done", attempt: 1, claimedAt: minute(0) });
+    await store.completeExtractionJob({
       jobId: "job_done",
       attempt: 1,
       completedAt: minute(0),
@@ -128,15 +123,20 @@ test("periodic reconciliation opens only Workspaces with pending work, with an i
     });
   });
 
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory: directory });
+
   const runner = createLocalExtractionRunner({
     execute: async () => {},
     fullReconcileIntervalMs: 10 * 60_000,
     now: () => clock,
     pendingWorkspaceIds,
-    productStoreOpener: (input) => {
-      opened.push(input.workspaceId);
+    productStoreRegistry: {
+      ...registry,
+      acquire(input) {
+        opened.push(input.workspaceId);
 
-      return openLocalWorkspaceProductStore(input);
+        return registry.acquire(input);
+      },
     },
     scheduleJob: (job) => {
       scheduled.push(job.job_id);
@@ -145,11 +145,11 @@ test("periodic reconciliation opens only Workspaces with pending work, with an i
   });
 
   await runner.recover();
-  expect(opened.sort()).toEqual(["workspace_busy", "workspace_idle"]);
+  expect(opened).toEqual(["workspace_busy"]);
   expect([...pendingWorkspaceIds]).toEqual(["workspace_busy"]);
 
-  // Work written only to SQLite, outside any admission path, waits for the safety net.
-  withStore(directory, "workspace_idle", (store) => queue(store, "job_late", minute(1)));
+  // Work written directly to PostgreSQL, outside any admission path, waits for the safety net.
+  await withStore(directory, "workspace_idle", async (store) => await queue(store, "job_late", minute(1)));
   opened.splice(0);
   clock = minute(1);
   await runner.recover();
@@ -164,7 +164,7 @@ test("periodic reconciliation opens only Workspaces with pending work, with an i
   expect([...pendingWorkspaceIds].sort()).toEqual(["workspace_busy", "workspace_idle"]);
 
   // Admission records its Workspace; recovery drops a Workspace once it has no pending work.
-  withStore(directory, "workspace_idle", (store) => store.deleteExtractionJob({ jobId: "job_late" }));
+  await withStore(directory, "workspace_idle", async (store) => await store.deleteExtractionJob({ jobId: "job_late" }));
   opened.splice(0);
   clock = minute(12);
   await runner.recover();

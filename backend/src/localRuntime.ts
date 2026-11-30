@@ -1,7 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { ensurePrivateStateDirectory } from "./localStatePaths";
-import { WORKSPACE_PRODUCT_DATABASE_DIRECTORY } from "./localWorkspaceProductDatabaseFiles";
 
 export type FetchApplication = (request: Request) => Response | Promise<Response>;
 
@@ -12,7 +11,6 @@ export async function ensureLocalStateDirectories(stateDirectory: string): Promi
 
   for (const directory of [
     "data",
-    WORKSPACE_PRODUCT_DATABASE_DIRECTORY,
     "mail",
     "analytics",
   ]) {

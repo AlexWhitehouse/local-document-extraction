@@ -29,7 +29,7 @@ export async function openRetainedSource(
   { missingLocalOpen = "unavailable" }: { missingLocalOpen?: "missing" | "unavailable" } = {},
 ): Promise<RetainedSourceRead> {
   if (source.retained_object_key) {
-    const release = sourceObjects?.acquireRead(source.retained_object_key);
+    const release = await sourceObjects?.acquireRead(source.retained_object_key);
 
     if (!sourceObjects || !release) return { ok: false, reason: "unavailable" };
 

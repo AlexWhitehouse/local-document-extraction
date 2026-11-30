@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+
 export interface CoverageBaseline {
   functions: number;
   lines: number;
@@ -102,8 +104,15 @@ export function sanitizeArtifact(text: string, sensitiveValues: string[]) {
 
 /** Environment for Bun test children: an allowlist of host variables and no credentials. */
 export function sanitizedTestEnvironment(overrides: Record<string, string> = {}) {
+  const serviceState = process.env.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR?.trim() ||
+    process.env.DOCUMENT_EXTRACTION_STATE_DIR?.trim() || ".local";
+
   const environment: Record<string, string> = {};
-  Object.assign(environment, { NODE_ENV: "test", ...overrides });
+  Object.assign(environment, {
+    NODE_ENV: "test",
+    DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: resolve(import.meta.dir, "../..", serviceState),
+    ...overrides,
+  });
 
   for (const name of [
     "BACKEND_TEST_SERVICES_CONFIG_FILE",

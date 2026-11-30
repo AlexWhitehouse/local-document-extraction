@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Database } from "bun:sqlite";
+import type { PostgresDatabase } from "../postgresConnection";
 import { z } from "zod";
 import { HttpError } from "../lib/http";
 import type { LocalWorkspaceControl, LocalWorkspace } from "../localWorkspaceControl";
@@ -42,72 +42,48 @@ function readGrant(row: GrantRow): McpGrant {
   return { ...grant, scopes: scopesSchema.parse(JSON.parse(scopes_json)) };
 }
 
-export function createMcpGrantStore(database: Database, requireEmailVerification = false) {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS mcp_grants (
-      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-      session_id TEXT, client_id TEXT NOT NULL, client_name TEXT NOT NULL, client_uri TEXT,
-      workspace_id TEXT NOT NULL, scopes_json TEXT NOT NULL, query_hash TEXT NOT NULL UNIQUE,
-      created_at TEXT NOT NULL, last_used_at TEXT, expires_at TEXT NOT NULL, revoked_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS mcp_grants_user ON mcp_grants(user_id);
-    CREATE TABLE IF NOT EXISTS mcp_security_activity (
-      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT NOT NULL, grant_id TEXT NOT NULL,
-      workspace_id TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, request_id TEXT NOT NULL,
-      approval_id TEXT, outcome TEXT NOT NULL, created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS mcp_activity_time ON mcp_security_activity(created_at);
-  `);
-
-  if (!database.query<{ name: string }, []>("PRAGMA table_info(mcp_grants)").all().some((column) => column.name === "session_id")) {
-    database.exec("ALTER TABLE mcp_grants ADD COLUMN session_id TEXT");
-  }
-
-  function get(id: string): McpGrant | null {
-    const row = database.query<GrantRow, [string]>("SELECT * FROM mcp_grants WHERE id = ?").get(id);
+export function createMcpGrantStore(database: PostgresDatabase, requireEmailVerification = false) {
+  async function get(id: string): Promise<McpGrant | null> {
+    const row = await database.get<GrantRow>("SELECT * FROM mcp_grants WHERE id = $1", id);
 
     return row ? readGrant(row) : null;
   }
 
-  function assertEligibleUser(userId: string): void {
-    const user = database.query<{ banned: number | null; banExpires: string | null; emailVerified: number }, [string]>(
-      "SELECT banned, banExpires, emailVerified FROM user WHERE id = ?",
-    ).get(userId);
+  async function assertEligibleUser(userId: string): Promise<void> {
+    const user = await database.get<{ banned: boolean | null; banExpires: Date | null; emailVerified: boolean }>("SELECT banned, \"banExpires\", \"emailVerified\" FROM \"user\" WHERE id = $1", userId);
 
-    if (!user || (requireEmailVerification && !user.emailVerified) || (user.banned && (!user.banExpires || user.banExpires > new Date().toISOString()))) {
+    if (!user || (requireEmailVerification && !user.emailVerified) || (user.banned && (!user.banExpires || user.banExpires > new Date()))) {
       throw new HttpError(403, "mcp_account_unavailable", "This account cannot use connected apps.");
     }
   }
 
-  function active(id: string): McpGrant {
-    const grant = get(id);
+  async function active(id: string): Promise<McpGrant> {
+    const grant = await get(id);
 
     if (!grant || grant.revoked_at || grant.expires_at <= new Date().toISOString()) {
       throw new HttpError(403, "mcp_connection_revoked", "This connection has expired or been revoked. Connect the app again.");
     }
 
-    assertEligibleUser(grant.user_id);
-    const client = database.query<{ disabled: number | null }, [string]>("SELECT disabled FROM oauthClient WHERE clientId = ?").get(grant.client_id);
+    await assertEligibleUser(grant.user_id);
+    const client = await database.get<{ disabled: boolean | null }>("SELECT disabled FROM \"oauthClient\" WHERE \"clientId\" = $1", grant.client_id);
 
     if (!client || client.disabled) throw new HttpError(403, "mcp_connection_revoked", "This app is no longer available.");
 
-    if (!grant.scopes.includes("offline_access") && !database.query(
-      "SELECT 1 FROM session WHERE id = ? AND userId = ? AND expiresAt > ?",
-    ).get(grant.session_id, grant.user_id, new Date().toISOString())) {
+    if (!grant.scopes.includes("offline_access") && !await database.get("SELECT 1 FROM \"session\" WHERE id = $1 AND \"userId\" = $2 AND \"expiresAt\" > $3", grant.session_id, grant.user_id, new Date().toISOString())) {
       throw new HttpError(403, "mcp_connection_revoked", "The authorizing browser session ended. Connect the app again.");
     }
 
     return grant;
   }
 
-  function authorize(actor: DelegatedActor, control: LocalWorkspaceControl, scope: McpScope): LocalWorkspace {
-    const grant = active(actor.grantId);
+  async function authorize(actor: DelegatedActor, control: LocalWorkspaceControl, scope: McpScope): Promise<LocalWorkspace> {
+    const grant = await active(actor.grantId);
 
     if (grant.user_id !== actor.userId || grant.client_id !== actor.clientId || grant.workspace_id !== actor.workspaceId) {
       throw new HttpError(403, "mcp_grant_mismatch", "This connection does not permit that workspace.");
     }
 
-    const workspace = control.getAcceptedWorkspaceContext({ workspaceId: grant.workspace_id, userId: grant.user_id });
+    const workspace = await control.getAcceptedWorkspaceContext({ workspaceId: grant.workspace_id, userId: grant.user_id });
 
     if (!workspace) throw new HttpError(403, "mcp_workspace_unavailable", "You no longer have access to this workspace.");
 
@@ -118,45 +94,39 @@ export function createMcpGrantStore(database: Database, requireEmailVerification
     return workspace;
   }
 
-  function audit(input: {
+  async function audit(input: {
     actor: DelegatedActor; action: string; requestId: string; outcome: string;
     targetId?: string; approvalId?: string;
-  }): void {
-    database.query(`INSERT INTO mcp_security_activity
+  }): Promise<void> {
+    await database.run(`INSERT INTO mcp_security_activity
       (id,user_id,client_id,grant_id,workspace_id,action,target_id,request_id,approval_id,outcome,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
-      randomUUID(), input.actor.userId, input.actor.clientId, input.actor.grantId, input.actor.workspaceId,
-      input.action, input.targetId ?? null, input.requestId, input.approvalId ?? null, input.outcome, new Date().toISOString(),
-    );
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, randomUUID(), input.actor.userId, input.actor.clientId, input.actor.grantId, input.actor.workspaceId, input.action, input.targetId ?? null, input.requestId, input.approvalId ?? null, input.outcome, new Date().toISOString());
   }
 
-  function revoke(id: string, userId: string): void {
-    database.transaction(() => {
-      const grant = get(id);
+  function revoke(id: string, userId: string): Promise<void> {
+    return database.transaction(async (database) => {
+      const grant = await get(id);
 
       if (!grant || grant.user_id !== userId) throw new HttpError(404, "mcp_connection_not_found", "Connection not found.");
 
-      database.query("UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
-        .run(new Date().toISOString(), id);
+      await database.run("UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2", new Date().toISOString(), id);
       // Provider records carry the immutable grant ID as their consent reference.
-      database.query('DELETE FROM oauthRefreshToken WHERE referenceId = ?').run(id);
-      database.query('DELETE FROM oauthAccessToken WHERE referenceId = ?').run(id);
-      database.query('DELETE FROM oauthConsent WHERE referenceId = ?').run(id);
-      audit({ actor: actorFor(grant), action: "connection.revoke", requestId: randomUUID(), outcome: "completed" });
-    })();
+      await database.run('DELETE FROM "oauthRefreshToken" WHERE "referenceId" = $1', id);
+      await database.run('DELETE FROM "oauthAccessToken" WHERE "referenceId" = $1', id);
+      await database.run('DELETE FROM "oauthConsent" WHERE "referenceId" = $1', id);
+      await audit({ actor: actorFor(grant), action: "connection.revoke", requestId: randomUUID(), outcome: "completed" });
+    });
   }
 
   return {
     get, active, authorize, audit, revoke, assertEligibleUser,
-    create(input: {
+    async create(input: {
       userId: string; sessionId: string; clientId: string; clientName: string; clientUri: string | null;
       workspaceId: string; scopes: McpScope[]; oauthQuery: string;
-    }): McpGrant {
-      assertEligibleUser(input.userId);
+    }): Promise<McpGrant> {
+      await assertEligibleUser(input.userId);
 
-      const activeCount = database.query<{ count: number }, [string, string]>(
-        "SELECT COUNT(*) AS count FROM mcp_grants WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?",
-      ).get(input.userId, new Date().toISOString())?.count ?? 0;
+      const activeCount = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2", input.userId, new Date().toISOString()))?.count ?? 0;
 
       if (activeCount >= 100) throw new HttpError(429, "mcp_connection_limit", "Disconnect an unused app before adding another connection.");
 
@@ -164,29 +134,25 @@ export function createMcpGrantStore(database: Database, requireEmailVerification
       const now = new Date().toISOString();
       const queryHash = createHash("sha256").update(input.oauthQuery).digest("hex");
 
-      if (database.query("SELECT 1 FROM mcp_grants WHERE query_hash = ?").get(queryHash)) {
+      if (await database.get("SELECT 1 FROM mcp_grants WHERE query_hash = $1", queryHash)) {
         throw new HttpError(409, "mcp_consent_consumed", "This request was already used. Connect the app again.");
       }
 
-      database.query(`INSERT INTO mcp_grants
+      await database.run(`INSERT INTO mcp_grants
         (id,user_id,session_id,client_id,client_name,client_uri,workspace_id,scopes_json,query_hash,created_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
-        id, input.userId, input.sessionId, input.clientId, input.clientName, input.clientUri, input.workspaceId,
-        JSON.stringify(input.scopes), queryHash, now, new Date(Date.now() + 30 * 86400_000).toISOString(),
-      );
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, id, input.userId, input.sessionId, input.clientId, input.clientName, input.clientUri, input.workspaceId, JSON.stringify(input.scopes), queryHash, now, new Date(Date.now() + 30 * 86400_000).toISOString());
 
-      return active(id);
+      return await active(id);
     },
-    list(userId: string): McpGrant[] {
-      return database.query<GrantRow, [string]>("SELECT * FROM mcp_grants WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 100")
-        .all(userId).map(readGrant);
+    async list(userId: string): Promise<McpGrant[]> {
+      return (await database.all<GrantRow>("SELECT * FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 100", userId)).map(readGrant);
     },
-    touch(id: string): void {
-      database.query("UPDATE mcp_grants SET last_used_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+    async touch(id: string): Promise<void> {
+      await database.run("UPDATE mcp_grants SET last_used_at = $1 WHERE id = $2", new Date().toISOString(), id);
     },
-    revokeUser(userId: string): void {
-      for (const grant of database.query<GrantRow, [string]>("SELECT * FROM mcp_grants WHERE user_id = ? AND revoked_at IS NULL").all(userId)) {
-        revoke(grant.id, userId);
+    async revokeUser(userId: string): Promise<void> {
+      for (const grant of await database.all<GrantRow>("SELECT * FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL", userId)) {
+        await revoke(grant.id, userId);
       }
     },
   };

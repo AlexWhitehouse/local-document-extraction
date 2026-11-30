@@ -1,8 +1,9 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
@@ -13,13 +14,13 @@ import {
 } from "./testing/workspaceModelFixture";
 
 test("the local extraction runner completes a queued job with normalized results and Source file cleanup", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-"));
   const workspaceId = "workspace_research";
-  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
 
   try {
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -34,7 +35,7 @@ test("the local extraction runner completes a queued job with normalized results
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_invoice",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -61,7 +62,7 @@ test("the local extraction runner completes a queued job with normalized results
       enqueued_at: "2026-07-09T12:01:00.000Z",
     });
 
-    expect(productStore.getExtractionJob("job_invoice")).toMatchObject({
+    expect(await productStore.getExtractionJob("job_invoice")).toMatchObject({
       job_id: "job_invoice",
       status: "completed",
       completed_attempt: 1,
@@ -85,12 +86,12 @@ test("the local extraction runner completes a queued job with normalized results
 });
 
 test("the local extraction runner resolves current model settings for each extraction attempt", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-dynamic-model-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-dynamic-model-"));
   const workspaceId = "workspace_dynamic_model";
-  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
-  configureTestWorkspace({
+  await configureTestWorkspace({
     stateDirectory,
     workspaceId,
     modelName: "initial/model",
@@ -98,7 +99,7 @@ test("the local extraction runner resolves current model settings for each extra
   });
 
   try {
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_dynamic",
       name: "Dynamic model",
       description: null,
@@ -113,7 +114,7 @@ test("the local extraction runner resolves current model settings for each extra
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_dynamic",
       templateId: "tpl_dynamic",
       templateVersion: 1,
@@ -134,7 +135,7 @@ test("the local extraction runner resolves current model settings for each extra
       stateDirectory,
     });
 
-    configureTestWorkspace({
+    await configureTestWorkspace({
       stateDirectory,
       workspaceId,
       modelName: "updated/model",
@@ -155,24 +156,18 @@ test("the local extraction runner resolves current model settings for each extra
         modelName: "updated/model",
       }),
     ]);
-    expect(productStore.getExtractionJob("job_dynamic")).toMatchObject({
+    expect(await productStore.getExtractionJob("job_dynamic")).toMatchObject({
       model_name: "updated/model",
     });
 
-    const database = new Database(join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`), {
-      readonly: true,
-    });
+    const database = testProductQueries({ stateDirectory, workspaceId });
 
-    try {
-      expect(
-        database.query("SELECT model_name, model_gateway_route FROM jobs WHERE id = ?").get("job_dynamic"),
-      ).toEqual({
-        model_name: "updated/model",
-        model_gateway_route: "127.0.0.1",
-      });
-    } finally {
-      database.close();
-    }
+    expect(
+      await database.get("SELECT model_name, model_gateway_route FROM jobs WHERE id = $1", "job_dynamic"),
+    ).toEqual({
+      model_name: "updated/model",
+      model_gateway_route: "127.0.0.1",
+    });
   } finally {
     productStore.close();
     await rm(stateDirectory, { recursive: true, force: true });
@@ -180,9 +175,9 @@ test("the local extraction runner resolves current model settings for each extra
 });
 
 test("the local extraction runner records durable failures for missing Source files and model errors", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-runner-failures-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-failures-"));
   const workspaceId = "workspace_research";
-  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
 
@@ -192,14 +187,14 @@ test("the local extraction runner records durable failures for missing Source fi
   };
 
   try {
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
       fields: [{ id: "total_amount", name: "Total Amount", description: "Invoice total.", data_type: "number" }],
       createdAt: "2026-07-09T12:00:00.000Z",
     });
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_missing_source",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -217,7 +212,7 @@ test("the local extraction runner records durable failures for missing Source fi
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_model_failure",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -228,7 +223,7 @@ test("the local extraction runner records durable failures for missing Source fi
       submittedAt: "2026-07-09T12:02:00.000Z",
     });
 
-    configureTestWorkspace({
+    await configureTestWorkspace({
       stateDirectory,
       workspaceId,
       modelName: "failure/model",
@@ -259,14 +254,14 @@ test("the local extraction runner records durable failures for missing Source fi
       enqueued_at: "2026-07-09T12:02:00.000Z",
     });
 
-    expect(productStore.getExtractionJob("job_missing_source")).toMatchObject({
+    expect(await productStore.getExtractionJob("job_missing_source")).toMatchObject({
       status: "failed",
       error_code: "missing_source_file",
       error_message: "Source file is missing from storage",
       model_name: "failure/model",
       results: [],
     });
-    expect(productStore.getExtractionJob("job_model_failure")).toMatchObject({
+    expect(await productStore.getExtractionJob("job_model_failure")).toMatchObject({
       status: "failed",
       error_code: "processing_error",
       error_message: "LiteLLM is unavailable",
@@ -293,15 +288,15 @@ test("the local extraction runner records durable failures for missing Source fi
 });
 
 test("a Source file cleanup failure leaves completed results intact", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-runner-cleanup-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-cleanup-"));
   const workspaceId = "workspace_research";
-  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const originalConsoleError = console.error;
   console.error = () => {};
 
   try {
-    productStore.createTemplate({
+    await productStore.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -316,7 +311,7 @@ test("a Source file cleanup failure leaves completed results intact", async () =
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    productStore.createQueuedExtractionJob({
+    await productStore.createQueuedExtractionJob({
       jobId: "job_cleanup_failure",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -348,7 +343,7 @@ test("a Source file cleanup failure leaves completed results intact", async () =
       enqueued_at: "2026-07-09T12:01:00.000Z",
     });
 
-    expect(productStore.getExtractionJob("job_cleanup_failure")).toMatchObject({
+    expect(await productStore.getExtractionJob("job_cleanup_failure")).toMatchObject({
       status: "completed",
       results: [expect.objectContaining({ field_id: "total_amount", answer: 12.5 })],
     });

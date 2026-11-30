@@ -1,7 +1,7 @@
 import { parseJson, type JsonValue } from "../../shared/json";
 import { errorResponse, HttpError } from "./lib/http";
 import type { LocalAuth } from "./localAuth";
-import { commitDelegatedProductMutation, authorizeWorkspaceUser, type DelegatedProductAccess } from "./localActor";
+import { authorizeWorkspaceUser, type DelegatedProductAccess } from "./localActor";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { workspaceSettingsErrorResponse } from "./localProductHttpAccess";
@@ -16,6 +16,8 @@ import {
   type WorkspaceModelDraft,
   type StoredWorkspaceModelConfiguration,
 } from "./workspaceModelConfiguration";
+
+import type { ModelConfigurationInput } from "./workspaceModelConfigurationStore";
 
 const noStore = { "cache-control": "no-store" };
 
@@ -57,9 +59,12 @@ export async function handleWorkspaceModelConfiguration(input: {
     return await input.access.run(
       { workspaceId, mode: request.method === "PUT" ? "create" : "existing" },
       async ({ store }) => {
-        assertAuthorized();
+        await assertAuthorized();
 
-        if (store) input.delegation?.assertCurrent?.(store);
+        if (store) await input.delegation?.assertCurrent?.(store);
+        const configuration = store?.postgresModelConfiguration;
+        const read = () => configuration?.get() ?? null;
+
         const vault = createWorkspaceCredentialVault();
 
         const represent = (record: StoredWorkspaceModelConfiguration | null, status = 200) => {
@@ -70,21 +75,21 @@ export async function handleWorkspaceModelConfiguration(input: {
           return Response.json(publicModelConfiguration(record, workspaceId, canManage, vault), { status, headers });
         };
 
-        if (request.method === "GET") return represent(store?.getModelConfiguration() ?? null);
+        if (request.method === "GET") return represent(await read());
         const ifMatch = request.headers.get("if-match");
         const ifNoneMatch = request.headers.get("if-none-match");
 
         if (request.method === "DELETE") {
           if (!ifMatch && !ifNoneMatch) throw missingCondition();
-          const current = store?.getModelConfiguration();
+          const current = await read();
 
-          if (
-            !current ||
-            ifNoneMatch ||
-            ifMatch !== modelConfigurationETag(current.revision) ||
-            !commitDelegatedProductMutation(input.delegation, store!, () => store!.clearModelConfiguration(current.revision))
-          )
-            throw failedCondition();
+          if (!current || ifNoneMatch || ifMatch !== modelConfigurationETag(current.revision)) throw failedCondition();
+
+          if (store) await input.delegation?.assertCurrent?.(store);
+
+          const cleared = await configuration?.clear(current.revision, input.delegation?.receipt);
+
+          if (!cleared) throw failedCondition();
           input.onModelConfigurationChanged?.(workspaceId);
           input.liveUpdateHub?.broadcastWorkspaceContextInvalidation({
             workspaceId,
@@ -108,15 +113,15 @@ export async function handleWorkspaceModelConfiguration(input: {
         }
 
         const draft = validateWorkspaceModelDraft(body);
-        assertAuthorized();
+        await assertAuthorized();
 
-        if (store) input.delegation?.assertCurrent?.(store);
+        if (store) await input.delegation?.assertCurrent?.(store);
 
         if (input.test && draft.credential !== undefined) {
           return await testWorkspaceModelConnection(draft, draft.credential, request.signal);
         }
 
-        const current = store?.getModelConfiguration() ?? null;
+        const current = await read();
 
         if (!ifMatch && !ifNoneMatch) throw missingCondition();
         const creating = request.method === "PUT" && ifNoneMatch === "*" && !ifMatch;
@@ -147,14 +152,18 @@ export async function handleWorkspaceModelConfiguration(input: {
         // Checking usability before preserving ciphertext keeps replacement-with-a-new-key and clear as repair paths.
         if (!credential) vault.decrypt(workspaceId, current!.credential_ciphertext);
 
-        const saved = commitDelegatedProductMutation(input.delegation, store!, () => store!.putModelConfiguration({
+        const update: ModelConfigurationInput = {
           expectedRevision: current?.revision ?? null,
           configuration: {
             ...fields,
             credential_ciphertext: credential ? vault.encrypt(workspaceId, credential) : current!.credential_ciphertext,
           },
           updatedAt: new Date().toISOString(),
-        }));
+        };
+
+        if (store) await input.delegation?.assertCurrent?.(store);
+
+        const saved = await configuration?.put(update, input.delegation?.receipt);
 
         if (!saved) throw failedCondition();
         input.onModelConfigurationChanged?.(workspaceId);

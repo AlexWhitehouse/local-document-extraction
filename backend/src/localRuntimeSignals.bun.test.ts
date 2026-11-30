@@ -1,3 +1,4 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { testInstallationSecrets } from "./testing/installationSecrets";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -12,10 +13,14 @@ for (const watch of [false, true]) {
     test(`${signal} exits the real server${watch ? " in watch mode" : ""} and releases its port`, async () => {
       const stateDirectory = await mkdtemp(join(tmpdir(), "local-runtime-signals-"));
 
+      await using database = await createTestControlDatabase();
+
       const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), entrypoint], {
         cwd: stateDirectory,
         env: {
           ...testInstallationSecrets,
+          DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href,
+          BETTER_AUTH_SECRET: database.secret,
           PATH: process.env.PATH,
           PORT: "0",
           DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,

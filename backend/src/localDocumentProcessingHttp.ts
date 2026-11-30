@@ -43,10 +43,10 @@ export async function handleDocumentProcessingRequest({
   const noStore = { "cache-control": "private, no-store" };
 
   if (packetId && packetMatch?.[2] === "source" && ["GET", "HEAD"].includes(request.method)) {
-    return handleRetainedSourceFileRead({ product, request, jobId: packetId, packet: true });
+    return await handleRetainedSourceFileRead({ product, request, jobId: packetId, packet: true });
   }
 
-  return withAuthorizedProductStore(
+  return await withAuthorizedProductStore(
     product,
     request,
     async ({ store, workspace, signal: workspaceSignal, assertAuthorized }) => {
@@ -57,15 +57,15 @@ export async function handleDocumentProcessingRequest({
           const jobId = decodeURIComponent(templateMatch[1]!);
 
           const body = parseJson(await request.text());
-          assertAuthorized();
+          await assertAuthorized();
 
           if (!isJsonObject(body) || !isString(body.template_id) || !body.template_id.trim())
             throw new HttpError(400, "invalid_template_id", "Choose a valid template");
 
-          if (!store.getExtractionJobSummary(jobId)) throw new HttpError(404, "not_found", "Document not found");
+          if (!await store.getExtractionJobSummary(jobId)) throw new HttpError(404, "not_found", "Document not found");
 
           if (
-            !store.bindDocumentTemplate({
+            !await store.bindDocumentTemplate({
               jobId,
               templateId: body.template_id.trim(),
               manual: true,
@@ -77,7 +77,9 @@ export async function handleDocumentProcessingRequest({
               "template_resolution_conflict",
               "This document is no longer awaiting a template, or the template is not available",
             );
-          const job = store.getExtractionJobSummary(jobId)!;
+          const job = await store.getExtractionJobSummary(jobId);
+
+          if (!job) throw new HttpError(404, "not_found", "Document not found");
           liveUpdateHub?.broadcastJob(workspace.id, job);
 
           try {
@@ -119,7 +121,7 @@ export async function handleDocumentProcessingRequest({
             }
           }
 
-          const packets = store.listDocumentPackets({ limit: 51, cursor }),
+          const packets = await store.listDocumentPackets({ limit: 51, cursor }),
             hasMore = packets.length > 50;
 
           const visible = packets.slice(0, 50),
@@ -140,7 +142,7 @@ export async function handleDocumentProcessingRequest({
           );
         }
 
-        const packet = packetId ? store.getDocumentPacket(packetId) : null;
+        const packet = packetId ? await store.getDocumentPacket(packetId) : null;
 
         if (!packet || !packetId) throw new HttpError(404, "not_found", "Packet not found");
 
@@ -228,9 +230,9 @@ export async function handleDocumentProcessingRequest({
           );
 
           signal.throwIfAborted();
-          assertAuthorized();
+          await assertAuthorized();
 
-          const accepted = store.acceptDocumentPacketPlan({
+          const accepted = await store.acceptDocumentPacketPlan({
             packetId,
             revision: body.revision,
             ...plan,
@@ -268,10 +270,10 @@ export async function handleDocumentProcessingRequest({
               started.push(jobId);
             }
 
-            assertAuthorized();
+            await assertAuthorized();
 
-            const deleted = commitDelegatedProductMutation(product.delegation, store, () => {
-              const removed = store.deleteDocumentPacket({ packetId });
+            const deleted = await commitDelegatedProductMutation(product.delegation, store, async () => {
+              const removed = await store.deleteDocumentPacket({ packetId });
 
               if (!removed) throw new HttpError(404, "not_found", "Packet not found.");
 
@@ -284,11 +286,11 @@ export async function handleDocumentProcessingRequest({
               if (source.retained_object_key && !product.sourceObjects) continue;
 
               if (source.retained_object_key)
-                product.sourceObjects!.manifest.markDeleting({ objectKey: source.retained_object_key });
+                await product.sourceObjects!.manifest.markDeleting({ objectKey: source.retained_object_key });
 
               try {
                 await product.sourceFileStore.delete(source.source_file_key);
-                store.markSourceFileCleaned({
+                await store.markSourceFileCleaned({
                   jobId: source.job_id,
                   sourceFileKey: source.source_file_key,
                   cleanedAt: nowIso(),

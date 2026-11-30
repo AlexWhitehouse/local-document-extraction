@@ -1,4 +1,5 @@
 import { testServiceConfigurationFile } from "../testing/installationObjectStorage";
+import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { testInstallationSecrets } from "../testing/installationSecrets";
 import { isJsonObject, parseJson } from "../../../shared/json";
 
@@ -22,6 +23,7 @@ export async function startLocalRuntimeSmokeProcess({
   env: Record<string, string | undefined>;
   timeoutMs?: number;
 }): Promise<LocalRuntimeSmokeProcess> {
+  const database = env.DOCUMENT_EXTRACTION_POSTGRES_URL ? undefined : await createTestControlDatabase(env);
   const startedAt = performance.now();
   const output: CapturedOutput = { stderr: "", stdout: "" };
   let reportedOrigin: string | null = null;
@@ -39,6 +41,7 @@ export async function startLocalRuntimeSmokeProcess({
     env: {
       ...testInstallationSecrets,
       ...env,
+      ...(database && { DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href, BETTER_AUTH_SECRET: database.secret }),
       PORT: "0",
     },
     stderr: "pipe",
@@ -79,6 +82,8 @@ export async function startLocalRuntimeSmokeProcess({
     output.stderr += text;
   });
 
+  let closeDatabase: Promise<void> | undefined;
+
   const stop = async (signal: NodeJS.Signals = "SIGTERM"): Promise<number> => {
     if (!stopped) {
       stopped = true;
@@ -86,7 +91,8 @@ export async function startLocalRuntimeSmokeProcess({
     }
 
     const exitCode = await child.exited;
-    await Promise.all([stdoutDone, stderrDone]);
+    closeDatabase ??= database?.close();
+    await Promise.all([stdoutDone, stderrDone, closeDatabase]);
 
     return exitCode;
   };

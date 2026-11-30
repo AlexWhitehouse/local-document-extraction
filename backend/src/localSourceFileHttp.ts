@@ -14,7 +14,7 @@ import { SourceObjectMissingError } from "./s3SourceObjectStore";
  * Streams a retained original. Workspace access is checked on every request; only the product
  * store's retained flag grants retrieval, so processing-only files are never served.
  */
-export function handleRetainedSourceFileRead({
+export async function handleRetainedSourceFileRead({
   product,
   jobId,
   request,
@@ -27,8 +27,8 @@ export function handleRetainedSourceFileRead({
 }): Promise<Response> {
   const noStore = { "cache-control": "private, no-store" };
 
-  return withAuthorizedProductStore(product, request, async ({ store }) => {
-    const owner = packet ? store.getDocumentPacket(jobId) : store.getExtractionJobSummary(jobId);
+  return await withAuthorizedProductStore(product, request, async ({ store }) => {
+    const owner = packet ? await store.getDocumentPacket(jobId) : await store.getExtractionJobSummary(jobId);
 
     if (!owner) return errorResponse(404, "not_found", "Document not found", noStore);
 
@@ -36,7 +36,7 @@ export function handleRetainedSourceFileRead({
       ? ["queued", "processing", "awaiting_review", "materializing"].includes(owner.status)
       : owner.status === "awaiting_template";
 
-    const retained = held ? store.getProcessingSource(jobId) : store.getRetainedSourceFile(jobId);
+    const retained = held ? await store.getProcessingSource(jobId) : await store.getRetainedSourceFile(jobId);
 
     if (!retained) return errorResponse(404, "source_not_retained", "The original document was not retained", noStore);
 

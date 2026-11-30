@@ -1,8 +1,8 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
-import { SOURCE_OBJECT_MOVE_ITEMS_SCHEMA, type LocalSourceObjectManifest, type SourceObjectOwnerKind } from "./localSourceObjectManifest";
+import { type LocalSourceObjectManifest, type SourceObjectOwnerKind } from "./localSourceObjectManifest";
 
 export type SourceObjectMoveStatus = "running" | "completed" | "cancelled" | "stopped";
 
@@ -52,55 +52,18 @@ export type SourceObjectMoveItem = {
   created_at: string;
 };
 
-const SCHEMA = `
-  ${SOURCE_OBJECT_MOVE_ITEMS_SCHEMA}
-  CREATE TABLE IF NOT EXISTS source_object_moves (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'cancelled', 'stopped')),
-    total INTEGER NOT NULL,
-    moved INTEGER NOT NULL DEFAULT 0,
-    bytes_moved INTEGER NOT NULL DEFAULT 0,
-    failed INTEGER NOT NULL DEFAULT 0,
-    waiting INTEGER NOT NULL DEFAULT 0,
-    pass INTEGER NOT NULL DEFAULT 1,
-    cursor_kind TEXT,
-    cursor_id TEXT,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TEXT NOT NULL,
-    message TEXT,
-    started_by_user_id TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    finished_at TEXT
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_source_object_moves_running
-    ON source_object_moves(workspace_id) WHERE status = 'running';
-  CREATE INDEX IF NOT EXISTS idx_source_object_moves_workspace ON source_object_moves(workspace_id, started_at);
-  CREATE TABLE IF NOT EXISTS source_object_move_failures (
-    move_id TEXT NOT NULL,
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    name TEXT,
-    message TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (move_id, owner_kind, owner_id)
-  );
-`;
-
 export class SourceObjectMoveRunningError extends Error {}
 
 export type LocalSourceObjectMoves = {
   /** Starts a move, replacing the Workspace's previous report. Throws while another move is running. */
-  start(input: { workspaceId: string; targetId: string; total: number; userId: string }): SourceObjectMove;
+  start(input: { workspaceId: string; targetId: string; total: number; userId: string }): Promise<SourceObjectMove>;
   /** The running move, or the most recent finished one. */
-  latest(workspaceId: string): SourceObjectMove | null;
-  get(moveId: string): SourceObjectMove | null;
-  failures(moveId: string, limit: number): SourceObjectMoveFailure[];
-  hasFailed(input: { moveId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): boolean;
-  cancel(workspaceId: string): boolean;
-  listDue(input: { now: string; limit: number }): SourceObjectMove[];
+  latest(workspaceId: string): Promise<SourceObjectMove | null>;
+  get(moveId: string): Promise<SourceObjectMove | null>;
+  failures(moveId: string, limit: number): Promise<SourceObjectMoveFailure[]>;
+  hasFailed(input: { moveId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): Promise<boolean>;
+  cancel(workspaceId: string): Promise<boolean>;
+  listDue(input: { now: string; limit: number }): Promise<SourceObjectMove[]>;
   /** Records one original's outcome and advances the cursor past it; an original that finished after a cancel still counts. */
   advance(input: {
     moveId: string;
@@ -112,155 +75,104 @@ export type LocalSourceObjectMoves = {
       | { kind: "failed"; failure: Omit<SourceObjectMoveFailure, "owner_kind" | "owner_id"> };
     ownerKind: SourceObjectOwnerKind;
     ownerId: string;
-  }): void;
+  }): Promise<void>;
   /** Starts another pass after a delay, for originals that were busy or unreachable. */
-  repeat(input: { moveId: string; nextAttemptAt: string }): void;
+  repeat(input: { moveId: string; nextAttemptAt: string }): Promise<void>;
   /** Pauses after an outage; the cursor stays on the original that could not move. */
-  pause(input: { moveId: string; nextAttemptAt: string; message: string }): void;
-  finish(input: { moveId: string; status: "completed" | "stopped"; message?: string | null }): void;
+  pause(input: { moveId: string; nextAttemptAt: string; message: string }): Promise<void>;
+  finish(input: { moveId: string; status: "completed" | "stopped"; message?: string | null }): Promise<void>;
   /** Commits the in-flight record and the new copy's manifest entry together. */
-  beginItem(input: SourceObjectMoveItem & { destinationId: string; byteSize: number }): void;
-  listItems(limit: number): SourceObjectMoveItem[];
+  beginItem(input: SourceObjectMoveItem & { destinationId: string; byteSize: number }): Promise<void>;
+  listItems(limit: number): Promise<SourceObjectMoveItem[]>;
   /** Records that the owner references the new copy while the item stays for work still to do. */
-  linkItem(newKey: string): void;
+  linkItem(newKey: string): Promise<void>;
   /** Drops an in-flight record, optionally handing copies to cleanup in the same transaction. */
-  endItem(input: { newKey: string; release?: Array<{ objectKey: string; notBefore?: string }>; link?: string }): void;
+  endItem(input: { newKey: string; release?: Array<{ objectKey: string; notBefore?: string }>; link?: string }): Promise<void>;
 };
 
 export function createLocalSourceObjectMoves({
   database,
   manifest,
 }: {
-  database: Database;
+  database: PostgresDatabase;
   manifest: Pick<LocalSourceObjectManifest, "prepare" | "link" | "markDeleting">;
 }): LocalSourceObjectMoves {
-  database.exec(SCHEMA);
 
-  const get = (moveId: string) =>
-    database.query<SourceObjectMove, SQLQueryBindings[]>("SELECT * FROM source_object_moves WHERE id = ?").get(moveId);
+  const get = async (moveId: string) =>
+    await database.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE id = $1", moveId);
 
-  const update = (moveId: string, assignments: string, ...parameters: Array<string | number | null>) =>
-    database
-      .query(`UPDATE source_object_moves SET ${assignments}, updated_at = ? WHERE id = ? AND status = 'running'`)
-      .run(...parameters, nowIso(), moveId).changes > 0;
+  const update = async (moveId: string, assignments: string, ...parameters: Array<string | number | null>) =>
+    await database.run(`UPDATE source_object_moves SET ${assignments}, updated_at = $${parameters.length + 1} WHERE id = $${parameters.length + 2} AND status = 'running'`, ...parameters, nowIso(), moveId) > 0;
 
   return {
     start: ({ workspaceId, targetId, total, userId }) =>
       database
-        .transaction(() => {
+        .transaction(async (database) => {
+          await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
+
           if (
-            database
-              .query("SELECT 1 FROM source_object_moves WHERE workspace_id = ? AND status = 'running'")
-              .get(workspaceId)
+            await database.get("SELECT 1 FROM source_object_moves WHERE workspace_id = $1 AND status = 'running'", workspaceId)
           )
             throw new SourceObjectMoveRunningError("A move is already running");
 
           // Only the latest report is kept: the next move replaces it.
-          database
-            .query(
-              "DELETE FROM source_object_move_failures WHERE move_id IN (SELECT id FROM source_object_moves WHERE workspace_id = ?)",
-            )
-            .run(workspaceId);
-          database.query("DELETE FROM source_object_moves WHERE workspace_id = ?").run(workspaceId);
+          await database.run("DELETE FROM source_object_move_failures WHERE move_id IN (SELECT id FROM source_object_moves WHERE workspace_id = $1)", workspaceId);
+          await database.run("DELETE FROM source_object_moves WHERE workspace_id = $1", workspaceId);
           const id = `mov_${randomBytes(12).toString("hex")}`;
           const at = nowIso();
-          database
-            .query(
-              `INSERT INTO source_object_moves (id, workspace_id, target_id, status, total, next_attempt_at, started_by_user_id, started_at, updated_at)
-               VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
-            )
-            .run(id, workspaceId, targetId, total, at, userId, at, at);
+          await database.run(`INSERT INTO source_object_moves (id, workspace_id, target_id, status, total, next_attempt_at, started_by_user_id, started_at, updated_at)
+               VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8)`, id, workspaceId, targetId, total, at, userId, at, at);
 
-          return get(id)!;
-        })
-        .immediate(),
-    latest: (workspaceId) =>
-      database
-        .query<SourceObjectMove, SQLQueryBindings[]>(
-          "SELECT * FROM source_object_moves WHERE workspace_id = ? ORDER BY status = 'running' DESC, started_at DESC LIMIT 1",
-        )
-        .get(workspaceId),
+          return (await get(id))!;
+        }),
+    latest: async (workspaceId) =>
+      await database.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE workspace_id = $1 ORDER BY status = 'running' DESC, started_at DESC LIMIT 1", workspaceId),
     get,
-    failures: (moveId, limit) =>
-      database
-        .query<SourceObjectMoveFailure, SQLQueryBindings[]>(
-          "SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = ? ORDER BY created_at DESC, owner_id LIMIT ?",
-        )
-        .all(moveId, limit),
-    hasFailed: ({ moveId, ownerKind, ownerId }) =>
+    failures: async (moveId, limit) =>
+      await database.all<SourceObjectMoveFailure>("SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = $1 ORDER BY created_at DESC, owner_id LIMIT $2", moveId, limit),
+    hasFailed: async ({ moveId, ownerKind, ownerId }) =>
       Boolean(
-        database
-          .query("SELECT 1 FROM source_object_move_failures WHERE move_id = ? AND owner_kind = ? AND owner_id = ?")
-          .get(moveId, ownerKind, ownerId),
+        await database.get("SELECT 1 FROM source_object_move_failures WHERE move_id = $1 AND owner_kind = $2 AND owner_id = $3", moveId, ownerKind, ownerId),
       ),
-    cancel: (workspaceId) =>
-      database
-        .query(
-          "UPDATE source_object_moves SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE workspace_id = ? AND status = 'running'",
-        )
-        .run(nowIso(), nowIso(), workspaceId).changes > 0,
-    listDue: ({ now, limit }) =>
-      database
-        .query<SourceObjectMove, SQLQueryBindings[]>(
-          "SELECT * FROM source_object_moves WHERE status = 'running' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?",
-        )
-        .all(now, limit),
+    cancel: async (workspaceId) =>
+      await database.run("UPDATE source_object_moves SET status = 'cancelled', finished_at = $1, updated_at = $2 WHERE workspace_id = $3 AND status = 'running'", nowIso(), nowIso(), workspaceId) > 0,
+    listDue: async ({ now, limit }) =>
+      await database.all<SourceObjectMove>("SELECT * FROM source_object_moves WHERE status = 'running' AND next_attempt_at <= $1 ORDER BY next_attempt_at LIMIT $2", now, limit),
     advance: ({ moveId, cursor, outcome, ownerKind, ownerId }) =>
-      database.transaction(() => {
+      database.transaction(async (database) => {
         const counters =
           outcome.kind === "moved"
-            ? "moved = moved + 1, bytes_moved = bytes_moved + ?,"
+            ? "moved = moved + 1, bytes_moved = bytes_moved + $5,"
             : outcome.kind === "waiting"
               ? "waiting = waiting + 1,"
               : outcome.kind === "failed"
                 ? "failed = failed + 1,"
                 : "";
 
-        database
-          .query(
-            `UPDATE source_object_moves SET ${counters} cursor_kind = ?, cursor_id = ?, attempts = 0,
-             message = CASE WHEN status = 'running' THEN NULL ELSE message END, updated_at = ? WHERE id = ?`,
-          )
-          .run(...(outcome.kind === "moved" ? [outcome.bytes] : []), cursor.kind, cursor.id, nowIso(), moveId);
+        await database.run(`UPDATE source_object_moves SET ${counters} cursor_kind = $1, cursor_id = $2, attempts = 0,
+             message = CASE WHEN status = 'running' THEN NULL ELSE message END, updated_at = $3 WHERE id = $4`, cursor.kind, cursor.id, nowIso(), moveId, ...(outcome.kind === "moved" ? [outcome.bytes] : []));
 
         if (outcome.kind === "failed")
-          database
-            .query(
-              "INSERT OR REPLACE INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .run(moveId, ownerKind, ownerId, outcome.failure.name, outcome.failure.message, nowIso());
-      })(),
-    repeat: ({ moveId, nextAttemptAt }) => {
-      update(
+          await database.run("INSERT INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (move_id, owner_kind, owner_id) DO UPDATE SET name = excluded.name, message = excluded.message, created_at = excluded.created_at", moveId, ownerKind, ownerId, outcome.failure.name, outcome.failure.message, nowIso());
+      }),
+    repeat: async ({ moveId, nextAttemptAt }) => {
+      await update(
         moveId,
-        "pass = pass + 1, waiting = 0, cursor_kind = NULL, cursor_id = NULL, next_attempt_at = ?",
+        "pass = pass + 1, waiting = 0, cursor_kind = NULL, cursor_id = NULL, next_attempt_at = $1",
         nextAttemptAt,
       );
     },
-    pause: ({ moveId, nextAttemptAt, message }) => {
-      update(moveId, "attempts = attempts + 1, next_attempt_at = ?, message = ?", nextAttemptAt, message);
+    pause: async ({ moveId, nextAttemptAt, message }) => {
+      await update(moveId, "attempts = attempts + 1, next_attempt_at = $1, message = $2", nextAttemptAt, message);
     },
-    finish: ({ moveId, status, message = null }) => {
-      update(moveId, "status = ?, finished_at = ?, message = COALESCE(?, message)", status, nowIso(), message);
+    finish: async ({ moveId, status, message = null }) => {
+      await update(moveId, "status = $1, finished_at = $2, message = COALESCE($3, message)", status, nowIso(), message);
     },
     beginItem: ({ destinationId, byteSize, ...item }) =>
-      database.transaction(() => {
-        database
-          .query(
-            `INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            item.new_key,
-            item.move_id,
-            item.workspace_id,
-            item.owner_kind,
-            item.owner_id,
-            item.old_key,
-            item.old_local_key,
-            item.created_at,
-          );
-        manifest.prepare({
+      database.transaction(async (database) => {
+        await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.old_local_key, item.created_at);
+        await manifest.prepare({
           objectKey: item.new_key,
           destinationId,
           workspaceId: item.workspace_id,
@@ -268,22 +180,18 @@ export function createLocalSourceObjectMoves({
           ownerId: item.owner_id,
           byteSize,
         });
-      })(),
-    listItems: (limit) =>
-      database
-        .query<SourceObjectMoveItem, SQLQueryBindings[]>(
-          "SELECT new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at FROM source_object_move_items ORDER BY created_at LIMIT ?",
-        )
-        .all(limit),
-    linkItem: (newKey) => {
-      manifest.link({ objectKey: newKey });
+      }),
+    listItems: async (limit) =>
+      await database.all<SourceObjectMoveItem>("SELECT new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at FROM source_object_move_items ORDER BY created_at LIMIT $1", limit),
+    linkItem: async (newKey) => {
+      await manifest.link({ objectKey: newKey });
     },
     endItem: ({ newKey, release = [], link }) =>
-      database.transaction(() => {
-        if (link) manifest.link({ objectKey: link });
+      database.transaction(async (database) => {
+        if (link) await manifest.link({ objectKey: link });
 
-        for (const entry of release) manifest.markDeleting(entry);
-        database.query("DELETE FROM source_object_move_items WHERE new_key = ?").run(newKey);
-      })(),
+        for (const entry of release) await manifest.markDeleting(entry);
+        await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", newKey);
+      }),
   };
 }

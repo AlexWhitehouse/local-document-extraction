@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
-import { createMcpGrantStore } from "./mcp/grants";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError } from "./s3SourceObjectStore";
 import { SOURCE_ACTIVE_DIRECTORY, SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -45,7 +44,9 @@ test("the scratch cache evicts the least recently used file and refetches after 
     const resolve = (key: string) => f.sources.resolveProcessingSource(key, f.active);
     const firstPath = (await resolve(first)).path;
     const secondPath = (await resolve(second)).path;
+    await Bun.sleep(10);
     await resolve(first);
+    await Bun.sleep(10);
     await resolve(third);
 
     const cached = await Promise.all((await readdir(f.cache)).map((name) => stat(join(f.cache, name))));
@@ -75,39 +76,38 @@ test("the scratch cache evicts the least recently used file and refetches after 
 
 test("a second process with empty scratch can resolve a job and a staged MCP Source", async () => {
   const f = await fixture();
-  const controlPath = join(f.stateDirectory, "control.sqlite");
-  const control = new Database(controlPath);
+  await using control = await createTestControlDatabase();
 
   try {
     const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
-    createMcpGrantStore(control);
     const uploads = createMcpUploadStore(control, f.sources.staging);
-    const upload = uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
-    expect(uploads.claim(upload.id)).toBe(true);
+    const upload = await uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
+    expect(await uploads.claim(upload.id)).toBe(true);
     const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "mcp-upload", file: new Blob(["MCP"]), mimeType: "application/pdf" });
-    expect(uploads.save(upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
+    expect(await uploads.save(upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
     const readerDirectory = join(f.stateDirectory, "other-machine");
 
     const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
-      import { Database } from "bun:sqlite";
+      import { createPostgresPool, postgresDatabase } from "./postgresConnection";
       import { mkdir } from "node:fs/promises";
       import { join } from "node:path";
       import { createInstallationSourceFiles } from "./installationSourceFiles";
-      import { createMcpGrantStore } from "./mcp/grants";
+      import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
       import { testObjectStorage } from "./testing/installationObjectStorage";
-      const [namespace, stateDirectory, key, controlPath, uploadId] = process.argv.slice(1);
+      const [namespace, stateDirectory, key, uploadId] = process.argv.slice(1);
       const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
-      const control = new Database(controlPath);
-      const uploads = createMcpUploadStore(control, sources.staging);
+      const pool = createPostgresPool(new URL(process.env.TEST_SOURCE_CONTROL_URL));
+      const uploads = createMcpUploadStore(postgresDatabase(pool), sources.staging);
       const active = join(stateDirectory, "scratch", "active");
       await mkdir(active, { recursive: true });
       const { path } = await sources.resolveProcessingSource(key, active);
       const job = Array.from(await Bun.file(path).bytes());
-      const upload = await (await uploads.open(uploads.get(uploadId))).text();
-      control.close();
+      const row = await uploads.get(uploadId);
+      const upload = await (await uploads.open(row)).text();
+      await pool.end();
       process.stdout.write(JSON.stringify({ job, upload }));
-    `, f.namespace, readerDirectory, key, controlPath, upload.id], { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+    `, f.namespace, readerDirectory, key, upload.id], { env: { ...process.env, TEST_SOURCE_CONTROL_URL: control.url.href }, cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
 
     const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(code, errors).toBe(0);
@@ -117,7 +117,6 @@ import { createMcpUploadStore } from "./mcp/uploads";
     expect(await f.sources.read(key)).toBeNull();
     expect(await f.sources.staging.open(staged)).toBeNull();
   } finally {
-    control.close();
     await f.cleanup();
   }
 }, 15_000);

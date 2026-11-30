@@ -1,6 +1,7 @@
 import { isJsonObject, type JsonValue, isBoolean } from "../../shared/json";
-import type { SQLQueryBindings, Database } from "bun:sqlite";
 import { HttpError } from "./lib/http";
+import { createPostgresMcpProductReceipts } from "./mcp/operations";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 export type WorkspaceDocumentProcessingSettings = {
   enable_smart_splitting: boolean;
@@ -13,14 +14,6 @@ export const DEFAULT_DOCUMENT_PROCESSING_SETTINGS: Readonly<WorkspaceDocumentPro
 });
 
 /** Added by the Workspace product migration; missing settings keep existing upload behavior. */
-export const DOCUMENT_PROCESSING_SETTINGS_SCHEMA = `
-  CREATE TABLE workspace_document_processing_settings (
-    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    enable_smart_splitting INTEGER NOT NULL DEFAULT 0 CHECK (enable_smart_splitting IN (0, 1)),
-    exclude_blank_pages INTEGER NOT NULL DEFAULT 0 CHECK (exclude_blank_pages IN (0, 1))
-  );
-`;
-
 export function validateDocumentProcessingSettings(value: JsonValue | undefined): WorkspaceDocumentProcessingSettings {
   if (!isJsonObject(value)) throw invalidSettings();
   const settings = value;
@@ -53,33 +46,70 @@ export function effectiveDocumentProcessingPolicy(
   };
 }
 
-export function createWorkspaceDocumentProcessingSettingsStore(database: Database) {
+export type DocumentProcessingSettingsApproval = {
+  id: string;
+  inputHash: string;
+  expected: WorkspaceDocumentProcessingSettings;
+};
+
+function assertProcessingSettingsMatch(
+  current: WorkspaceDocumentProcessingSettings,
+  expected: WorkspaceDocumentProcessingSettings,
+) {
+  if (current.enable_smart_splitting !== expected.enable_smart_splitting || current.exclude_blank_pages !== expected.exclude_blank_pages) {
+    throw new HttpError(409, "mcp_approval_stale", "The target changed. Request approval again.");
+  }
+}
+
+export function createPostgresWorkspaceProcessingSettingsStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  const transaction = <T>(work: (database: PostgresDatabase) => Promise<T>) =>
+    workspace.transaction((client) => work(postgresDatabase(client)));
+
+  async function readSettings(database: PostgresDatabase, lock: boolean): Promise<WorkspaceDocumentProcessingSettings> {
+    const row = await database.get<{ enable_smart_splitting: number; exclude_blank_pages: number }>(
+      `SELECT enable_smart_splitting, exclude_blank_pages FROM workspace_document_processing_settings
+       WHERE singleton = 1${lock ? " FOR UPDATE" : ""}`,
+    );
+
+    return row ? {
+      enable_smart_splitting: Boolean(row.enable_smart_splitting),
+      exclude_blank_pages: Boolean(row.exclude_blank_pages),
+    } : { ...DEFAULT_DOCUMENT_PROCESSING_SETTINGS };
+  }
+
+  async function writeSettings(database: PostgresDatabase, settings: WorkspaceDocumentProcessingSettings) {
+    await database.run(
+      `INSERT INTO workspace_document_processing_settings (singleton, enable_smart_splitting, exclude_blank_pages)
+       VALUES (1, $1, $2) ON CONFLICT (workspace_id, singleton) DO UPDATE SET
+       enable_smart_splitting = excluded.enable_smart_splitting, exclude_blank_pages = excluded.exclude_blank_pages`,
+      Number(settings.enable_smart_splitting), Number(settings.exclude_blank_pages),
+    );
+
+    return settings;
+  }
+
   return {
-    getDocumentProcessingSettings(): WorkspaceDocumentProcessingSettings {
-      const row = database
-        .query<{ enable_smart_splitting: number; exclude_blank_pages: number }, SQLQueryBindings[]>(
-          "SELECT enable_smart_splitting, exclude_blank_pages FROM workspace_document_processing_settings WHERE singleton = 1",
-        )
-        .get();
-
-      return row
-        ? {
-            enable_smart_splitting: Boolean(row.enable_smart_splitting),
-            exclude_blank_pages: Boolean(row.exclude_blank_pages),
-          }
-        : { ...DEFAULT_DOCUMENT_PROCESSING_SETTINGS };
-    },
-    putDocumentProcessingSettings(input: WorkspaceDocumentProcessingSettings): WorkspaceDocumentProcessingSettings {
+    getDocumentProcessingSettings: () => transaction((database) => readSettings(database, false)),
+    putDocumentProcessingSettings(input: WorkspaceDocumentProcessingSettings, approval?: DocumentProcessingSettingsApproval) {
       const settings = validateDocumentProcessingSettings(input);
-      database
-        .query(
-          `INSERT INTO workspace_document_processing_settings (singleton, enable_smart_splitting, exclude_blank_pages)
-        VALUES (1, ?, ?) ON CONFLICT(singleton) DO UPDATE SET
-        enable_smart_splitting = excluded.enable_smart_splitting, exclude_blank_pages = excluded.exclude_blank_pages`,
-        )
-        .run(Number(settings.enable_smart_splitting), Number(settings.exclude_blank_pages));
 
-      return settings;
+      if (!approval) return transaction((database) => writeSettings(database, settings));
+
+      return transaction(async (database) => {
+        const result = await createPostgresMcpProductReceipts(database).runMcpProductOperation(approval.id, approval.inputHash, async () => {
+          // Lock a row even if the Workspace was using the defaults before this approval.
+          await database.run(
+            `INSERT INTO workspace_document_processing_settings (singleton) VALUES (1)
+             ON CONFLICT (workspace_id, singleton) DO NOTHING`,
+          );
+          assertProcessingSettingsMatch(await readSettings(database, true), approval.expected);
+
+          return await writeSettings(database, settings);
+        });
+
+        return validateDocumentProcessingSettings(result);
+      });
     },
+    getMcpOperationReceipt: (id: string) => transaction((database) => createPostgresMcpProductReceipts(database).getMcpOperationReceipt(id)),
   };
 }

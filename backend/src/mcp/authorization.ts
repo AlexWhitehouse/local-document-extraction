@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mcp, type McpOptions, type requireMcpAuth } from "@better-auth/mcp";
 import { verifyOAuthQueryParams } from "@better-auth/oauth-provider";
 import { APIError } from "better-auth/api";
-import type { Database } from "bun:sqlite";
+import type { PostgresDatabase } from "../postgresConnection";
 import { z } from "zod";
 import { HttpError } from "../lib/http";
 import { createMcpGrantStore, actorFor, type DelegatedActor, type McpGrantStore } from "./grants";
@@ -19,7 +19,7 @@ export type McpAuthorization = {
   configuration: McpConfiguration;
   resource: string;
   grants: McpGrantStore;
-  database: Database;
+  database: PostgresDatabase;
   consentInfo(oauthQuery: string): Promise<{ client: McpClient; redirectUri: string; requestedScopes: McpScope[]; expiresAt: string }>;
   consent(input: { request: Request; oauthQuery: string; accept: boolean; grantId?: string; scopes?: McpScope[] }): Promise<string>;
   protect(request: Request, handler: (request: Request, actor: DelegatedActor) => Promise<Response>): Promise<Response>;
@@ -35,7 +35,7 @@ type PublicOAuthClient = z.infer<typeof clientSchema>;
 
 type VerifiedMcpClaims = Parameters<Parameters<typeof requireMcpAuth>[1]>[1];
 
-export function createMcpProviderPolicy(input: { database: Database; secret: string; baseURL: string; configuration: McpConfiguration; requireEmailVerification?: boolean }) {
+export function createMcpProviderPolicy(input: { database: PostgresDatabase; secret: string; baseURL: string; configuration: McpConfiguration; requireEmailVerification?: boolean }) {
   const { database, secret, configuration } = input;
   const origin = new URL(input.baseURL);
 
@@ -71,11 +71,11 @@ export function createMcpProviderPolicy(input: { database: Database; secret: str
         return consentContext.getStore() ?? randomUUID();
       },
     },
-    customAccessTokenClaims: ({ referenceId, user }) => {
+    customAccessTokenClaims: async ({ referenceId, user }) => {
       if (!referenceId || !user) throw new APIError("FORBIDDEN", { message: "An active connection is required." });
 
       try {
-        const grant = grants.active(referenceId);
+        const grant = await grants.active(referenceId);
 
         if (grant.user_id !== user.id) throw new Error("Grant user mismatch");
 
@@ -118,11 +118,11 @@ export function createMcpProviderPolicy(input: { database: Database; secret: str
         expiresAt: new Date(Number(query.get("exp")) * 1000).toISOString(),
       };
     },
-    actor(claims: VerifiedMcpClaims): DelegatedActor {
+    async actor(claims: VerifiedMcpClaims): Promise<DelegatedActor> {
       const parsed = tokenClaimsSchema.safeParse(claims);
 
       if (!parsed.success) throw new HttpError(403, "mcp_invalid_grant", "The token is not bound to a connection.");
-      const grant = grants.active(parsed.data.grant_id);
+      const grant = await grants.active(parsed.data.grant_id);
 
       if (grant.user_id !== parsed.data.sub || grant.client_id !== parsed.data.client_id) {
         throw new HttpError(403, "mcp_invalid_grant", "The token does not belong to this connection.");
@@ -143,7 +143,7 @@ export function createMcpProviderPolicy(input: { database: Database; secret: str
 
       if (path.endsWith("/oauth2/register") && request.method === "POST") {
         const body = registrationSchema.safeParse(await request.clone().json().catch(() => null));
-        const count = database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM oauthClient").get()?.count ?? 0;
+        const count = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM \"oauthClient\""))?.count ?? 0;
 
         if (!body.success || count >= 1000) {
           return Response.json({ error: "invalid_redirect_uri", error_description: "Client registration is not allowed for this callback." }, { status: 400 });

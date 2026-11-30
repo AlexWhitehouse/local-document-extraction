@@ -23,8 +23,6 @@ export type BunRuntimeRun = {
   queuePeak: number;
   repetition: number;
   runnerPeak: number;
-  sqliteBusyOutcomes: number;
-  sqliteBusyRetries: number;
 };
 
 type MetricSummary = {
@@ -43,8 +41,6 @@ type BunRuntimeAggregate = {
   normalizedCpuFraction: MetricSummary;
   peakRssBytes: MetricSummary;
   repetitions: number;
-  sqliteBusyOutcomes: number;
-  sqliteBusyRetries: number;
   throughputJobsPerSecond: MetricSummary;
 };
 
@@ -120,8 +116,6 @@ type PrototypeResult = {
       normalizedCpuFraction: number;
       peakRssBytes: number;
       queue: { peakActive: number; peakPending: number };
-      sqliteBusyOutcomes: number;
-      sqliteBusyRetries: number;
       timing: {
         lifecycleLatencyMs: number[];
         measurementElapsedMs: number;
@@ -183,8 +177,6 @@ export function aggregateRuntimeRuns(runs: BunRuntimeRun[]): BunRuntimeAggregate
     normalizedCpuFraction: summarize(runs.map((run) => run.normalizedCpuFraction)),
     peakRssBytes: summarize(runs.map((run) => run.peakRssBytes)),
     repetitions: runs.length,
-    sqliteBusyOutcomes: sum(runs.map((run) => run.sqliteBusyOutcomes)),
-    sqliteBusyRetries: sum(runs.map((run) => run.sqliteBusyRetries)),
     throughputJobsPerSecond: summarize(runs.map((run) => run.completed / (run.elapsedMs / 1_000))),
   };
 }
@@ -240,10 +232,10 @@ export function evaluateRuntimeRegression(
     ),
   );
   checks.push({
-    actual: `${candidate.failedTotal} failed, ${candidate.sqliteBusyOutcomes} SQLite busy outcomes`,
-    metric: "Completion and SQLite integrity",
-    passed: candidate.failedTotal === 0 && candidate.sqliteBusyOutcomes === 0,
-    threshold: "No failed jobs and no observed SQLITE_BUSY outcome",
+    actual: `${candidate.failedTotal} failed`,
+    metric: "Successful completion",
+    passed: candidate.failedTotal === 0,
+    threshold: "No failed jobs",
   });
 
   return { checks, passed: checks.every((check) => check.passed) };
@@ -351,23 +343,23 @@ function renderBunRuntimeComparison(evidence: BunRuntimeComparisonEvidence): str
     "",
     "## Runtime and aggregate results",
     "",
-    "| Runtime | Revision | Completed | Failed | Jobs/s mean (CV) | Lifecycle p50 mean | Lifecycle p95 mean | Peak RSS mean | CPU mean | Max lag mean | SQLite busy/retry |",
+    "| Runtime | Revision | Completed | Failed | Jobs/s mean (CV) | Lifecycle p50 mean | Lifecycle p95 mean | Peak RSS mean | CPU mean | Max lag mean |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...evidence.runtimes.map((runtime) => {
       const first = runtime.runs[0]!;
       const aggregate = runtime.aggregate;
 
-      return `| Bun ${runtime.version} | \`${first.bunRevision}\` | ${aggregate.completedTotal} | ${aggregate.failedTotal} | ${formatNumber(aggregate.throughputJobsPerSecond.mean)} (${formatPercent(aggregate.throughputJobsPerSecond.coefficientOfVariation)}) | ${formatNumber(aggregate.lifecycleP50Ms.mean)} ms | ${formatNumber(aggregate.lifecycleP95Ms.mean)} ms | ${formatBytes(aggregate.peakRssBytes.mean)} | ${formatPercent(aggregate.normalizedCpuFraction.mean)} | ${formatNumber(aggregate.maxEventLoopLagMs.mean)} ms | ${aggregate.sqliteBusyOutcomes}/${aggregate.sqliteBusyRetries} |`;
+      return `| Bun ${runtime.version} | \`${first.bunRevision}\` | ${aggregate.completedTotal} | ${aggregate.failedTotal} | ${formatNumber(aggregate.throughputJobsPerSecond.mean)} (${formatPercent(aggregate.throughputJobsPerSecond.coefficientOfVariation)}) | ${formatNumber(aggregate.lifecycleP50Ms.mean)} ms | ${formatNumber(aggregate.lifecycleP95Ms.mean)} ms | ${formatBytes(aggregate.peakRssBytes.mean)} | ${formatPercent(aggregate.normalizedCpuFraction.mean)} | ${formatNumber(aggregate.maxEventLoopLagMs.mean)} ms |`;
     }),
     "",
     "Coefficient of variation (CV) is population standard deviation divided by the mean across steady repetitions. Min/max and each individual result remain below so agents can see noisy or bimodal runs rather than relying on one average.",
     "",
-    "| Runtime | Rep | Completed/failed | Jobs/s | Lifecycle p50/p95 | Peak/baseline RSS | CPU | Max lag | Admission rejected/retried | Runner/queue/gateway peak | SQLite busy/retry |",
+    "| Runtime | Rep | Completed/failed | Jobs/s | Lifecycle p50/p95 | Peak/baseline RSS | CPU | Max lag | Admission rejected/retried | Runner/queue/gateway peak |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...evidence.runtimes.flatMap((runtime) =>
       runtime.runs.map(
         (run) =>
-          `| Bun ${runtime.version} | ${run.repetition} | ${run.completed}/${run.failed} | ${formatNumber(run.completed / (run.elapsedMs / 1_000))} | ${formatNumber(percentile(run.lifecycleLatencyMs, 0.5))}/${formatNumber(percentile(run.lifecycleLatencyMs, 0.95))} ms | ${formatBytes(run.peakRssBytes)}/${formatBytes(run.baselineRssBytes)} | ${formatPercent(run.normalizedCpuFraction)} | ${formatNumber(run.maxEventLoopLagMs)} ms | ${run.admissionRejected}/${run.admissionRetries} | ${run.runnerPeak}/${run.queuePeak}/${run.gatewayPeakActive} | ${run.sqliteBusyOutcomes}/${run.sqliteBusyRetries} |`,
+          `| Bun ${runtime.version} | ${run.repetition} | ${run.completed}/${run.failed} | ${formatNumber(run.completed / (run.elapsedMs / 1_000))} | ${formatNumber(percentile(run.lifecycleLatencyMs, 0.5))}/${formatNumber(percentile(run.lifecycleLatencyMs, 0.95))} ms | ${formatBytes(run.peakRssBytes)}/${formatBytes(run.baselineRssBytes)} | ${formatPercent(run.normalizedCpuFraction)} | ${formatNumber(run.maxEventLoopLagMs)} ms | ${run.admissionRejected}/${run.admissionRetries} | ${run.runnerPeak}/${run.queuePeak}/${run.gatewayPeakActive} |`,
       ),
     ),
     "",
@@ -379,7 +371,7 @@ function renderBunRuntimeComparison(evidence: BunRuntimeComparisonEvidence): str
     "",
     "## Acceptable-regression policy",
     "",
-    "Throughput may fall by at most 10%. Mean lifecycle p95 may grow by at most 15%. Peak RSS, normalized CPU, and event-loop lag may grow by at most 15%, with 32 MiB, two normalized-CPU percentage points, and 10 ms practical noise floors respectively. Candidate runs must complete every job without an observed SQLite busy outcome.",
+    "Throughput may fall by at most 10%. Mean lifecycle p95 may grow by at most 15%. Peak RSS, normalized CPU, and event-loop lag may grow by at most 15%, with 32 MiB, two normalized-CPU percentage points, and 10 ms practical noise floors respectively. Candidate runs must complete every job.",
     "",
     "| Check | Actual | Threshold | Result |",
     "| --- | --- | --- | --- |",
@@ -606,8 +598,6 @@ async function runRuntimeInvocation({
     queuePeak: bounded.server.queue.peakPending,
     repetition,
     runnerPeak: bounded.server.queue.peakActive,
-    sqliteBusyOutcomes: bounded.server.sqliteBusyOutcomes,
-    sqliteBusyRetries: bounded.server.sqliteBusyRetries,
   };
 }
 
@@ -874,8 +864,6 @@ function isPrototypeResult(value: JsonValue | undefined): value is PrototypeResu
         isJsonObject(entry1.server.queue) &&
         isNumber(entry1.server.queue.peakActive) &&
         isNumber(entry1.server.queue.peakPending) &&
-        isNumber(entry1.server.sqliteBusyOutcomes) &&
-        isNumber(entry1.server.sqliteBusyRetries) &&
         isJsonObject(entry1.server.timing) &&
         Array.isArray(entry1.server.timing.lifecycleLatencyMs) &&
         entry1.server.timing.lifecycleLatencyMs.every((entry5) => isNumber(entry5)) &&

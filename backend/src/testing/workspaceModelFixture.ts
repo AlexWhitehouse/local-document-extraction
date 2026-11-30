@@ -1,4 +1,4 @@
-import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
+import { createLocalWorkspaceProductStore } from "./productDatabaseFixture";
 import { createWorkspaceCredentialVault, type WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 
 export const testModelSnapshot = {
@@ -10,33 +10,35 @@ export const testModelSnapshot = {
   revision: 1,
 };
 
-/** Explicit dummy configuration for existing extraction tests. Never used by production bootstrap. */
-export function configureTestWorkspace(input: {
-  stateDirectory: string;
+type TestWorkspaceModel = {
   workspaceId: string;
   modelName?: string;
   gatewayUrl?: string;
   assistantModel?: WorkspaceAssistantModel;
-}) {
+};
+
+export function testWorkspaceModelConfiguration(input: TestWorkspaceModel) {
+  return {
+    model_name: input.modelName ?? "test/model",
+    gateway_url: input.gatewayUrl ?? "http://127.0.0.1:1/v1",
+    credential_ciphertext: createWorkspaceCredentialVault().encrypt(input.workspaceId, "dummy-test-key"),
+    sequential_calls: false,
+    supports_pdf_input: true,
+    supports_structured_output: true,
+    assistant_model: input.assistantModel ?? null,
+  };
+}
+
+/** Explicit dummy configuration for existing extraction tests. Never used by production bootstrap. */
+export async function configureTestWorkspace(input: TestWorkspaceModel & { stateDirectory: string }) {
   const store = createLocalWorkspaceProductStore(input);
 
   try {
-    const current = store.getModelConfiguration();
+    const current = await store.getModelConfiguration();
 
-    return store.putModelConfiguration({
+    return await store.putModelConfiguration({
       expectedRevision: current?.revision ?? null,
-      configuration: {
-        model_name: input.modelName ?? "test/model",
-        gateway_url: input.gatewayUrl ?? "http://127.0.0.1:1/v1",
-        credential_ciphertext: createWorkspaceCredentialVault().encrypt(
-          input.workspaceId,
-          "dummy-test-key",
-        ),
-        sequential_calls: false,
-        supports_pdf_input: true,
-        supports_structured_output: true,
-        assistant_model: input.assistantModel ?? null,
-      },
+      configuration: testWorkspaceModelConfiguration(input),
       updatedAt: new Date().toISOString(),
     })!;
   } finally {
@@ -44,8 +46,8 @@ export function configureTestWorkspace(input: {
   }
 }
 
-export function createConfiguredTestProductStore(input: { stateDirectory: string; workspaceId: string }) {
-  configureTestWorkspace(input);
+export async function createConfiguredTestProductStore(input: { stateDirectory: string; workspaceId: string }) {
+  await configureTestWorkspace(input);
 
   return createLocalWorkspaceProductStore(input);
 }

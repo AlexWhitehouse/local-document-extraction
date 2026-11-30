@@ -1,12 +1,10 @@
 import { createWorkspaceInvitationEmails, type WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
-import { assertRegularStateFile } from "./localStatePaths";
-import { constants as fsConstants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { Database, constants as sqliteConstants } from "bun:sqlite";
+import type { Pool } from "pg";
+import { postgresDatabase } from "./postgresConnection";
 
 import { createLocalAuth, type LocalAuth, type LocalAuthSettings } from "./localAuth";
-import { createLocalMailSink, type LocalMailLogger } from "./localMailSink";
+import { createLocalMailSink, type CapturedLocalMail, type LocalMailLogger } from "./localMailSink";
 import { createLocalSourceObjectManifest, type LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { createLocalSourceObjectMoves, type LocalSourceObjectMoves } from "./localSourceObjectMoves";
 import {
@@ -23,7 +21,6 @@ import { ensureLocalStateDirectories } from "./localRuntime";
 export type LocalAuthRuntime = {
   auth: LocalAuth;
   invitationEmails: WorkspaceInvitationEmails;
-  close(): void;
   workspaceControl: LocalWorkspaceControl;
   sourceObjectManifest: LocalSourceObjectManifest;
   sourceObjectMoves: LocalSourceObjectMoves;
@@ -36,6 +33,8 @@ export async function createLocalAuthRuntime({
   googleClientId,
   googleClientSecret,
   logger = console,
+  pool,
+  storeMail,
   stateDirectory,
   secret,
   email = { provider: "local", fromAddress: "no-reply@example.com", fromName: "Document Extraction" },
@@ -46,85 +45,51 @@ export async function createLocalAuthRuntime({
   googleClientId?: string;
   googleClientSecret?: string;
   logger?: LocalMailLogger & { error(message: string, cause: unknown): void };
+  storeMail?: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
   stateDirectory: string;
+  pool: Pool;
   secret: string;
   email?: LocalEmailConfiguration;
 }): Promise<LocalAuthRuntime> {
   const mailDirectory = join(stateDirectory, "mail");
   await ensureLocalStateDirectories(stateDirectory);
-  // SQLite NOFOLLOW checks the entire path; resolve legitimate OS aliases only
-  // after the owned state directories have been checked for symbolic links.
-  const dataDirectory = await realpath(join(stateDirectory, "data"));
+  const database = postgresDatabase(pool);
 
-  const databasePath = join(dataDirectory, "control.sqlite");
+  const mailSink = email.provider === "cloudflare"
+    ? createCloudflareMailSink({ accountId: email.cloudflareAccountId ?? "", apiToken: email.cloudflareApiToken ?? "" })
+    : createLocalMailSink({ directory: mailDirectory, logger, write: storeMail });
 
-  for (const path of [
-    databasePath,
-    ...["-journal", "-wal", "-shm"].map((suffix) => databasePath + suffix),
-  ]) {
-    await assertRegularStateFile(path);
-  }
+  const auth = await createLocalAuth({
+    ...settings,
+    adminEmails,
+    baseURL,
+    pool,
+    googleClientId,
+    googleClientSecret,
+    logger,
+    emailFrom: { email: email.fromAddress, name: email.fromName },
+    mailSink,
+    secret,
+  });
 
-  const databaseFile = await open(
-    databasePath,
-    fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW,
-    0o600,
-  );
+  const workspaceControl = createLocalWorkspaceControl(database, { signupEnabled: settings.signupEnabled, adminEmails, baseURL });
+  const invitationEmails = createWorkspaceInvitationEmails({ database, control: workspaceControl, mailSink, provider: email.provider, from: { email: email.fromAddress, name: email.fromName } });
 
-  try {
-    await databaseFile.chmod(0o600);
-  } finally {
-    await databaseFile.close();
-  }
+  const sourceObjectManifest = createLocalSourceObjectManifest(database);
 
-  const database = new Database(
-    databasePath,
-    sqliteConstants.SQLITE_OPEN_READWRITE | sqliteConstants.SQLITE_OPEN_CREATE | sqliteConstants.SQLITE_OPEN_NOFOLLOW,
-  );
-
-  try {
-    database.exec("PRAGMA foreign_keys = ON;");
-
-    const mailSink = email.provider === "cloudflare"
-      ? createCloudflareMailSink({ accountId: email.cloudflareAccountId ?? "", apiToken: email.cloudflareApiToken ?? "" })
-      : createLocalMailSink({ directory: mailDirectory, logger });
-
-    const auth = await createLocalAuth({
-      ...settings,
-      adminEmails,
-      baseURL,
+  return {
+    auth,
+    workspaceControl,
+    invitationEmails,
+    sourceObjectManifest,
+    sourceObjectMoves: createLocalSourceObjectMoves({ database, manifest: sourceObjectManifest }),
+    sourceStorageDestinations: createLocalSourceStorageDestinations({
       database,
-      googleClientId,
-      googleClientSecret,
-      logger,
-      emailFrom: { email: email.fromAddress, name: email.fromName },
-      mailSink,
-      secret,
-    });
-
-    const workspaceControl = createLocalWorkspaceControl(database, { signupEnabled: settings.signupEnabled, adminEmails, baseURL });
-    const invitationEmails = createWorkspaceInvitationEmails({ database, control: workspaceControl, mailSink, provider: email.provider, from: { email: email.fromAddress, name: email.fromName } });
-
-    const sourceObjectManifest = createLocalSourceObjectManifest(database);
-
-    return {
-      auth,
-      close: () => database.close(),
-      workspaceControl,
-      invitationEmails,
-      sourceObjectManifest,
-      sourceObjectMoves: createLocalSourceObjectMoves({ database, manifest: sourceObjectManifest }),
-      sourceStorageDestinations: createLocalSourceStorageDestinations({
-        database,
-        // The purpose keeps source-storage ciphertext separate from model credentials.
-        vault: createWorkspaceCredentialVault({
-          purpose: "source-storage-credential",
-          unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
-        }),
+      // The purpose keeps source-storage ciphertext separate from model credentials.
+      vault: createWorkspaceCredentialVault({
+        purpose: "source-storage-credential",
+        unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
       }),
-    };
-  } catch (error) {
-    database.close();
-    throw error;
-  }
+    }),
+  };
 }

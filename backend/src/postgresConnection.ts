@@ -1,4 +1,6 @@
-import { Pool } from "pg";
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
 export function parsePostgresUrl(value: string): URL {
   try {
@@ -24,7 +26,12 @@ export function createPostgresPool(
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
   }: { max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void } = {},
 ) {
-  const pool = new Pool({ connectionString: url.href, max, connectionTimeoutMillis, query_timeout: 10_000 });
+  // Explicit URL options take precedence over ambient PGOPTIONS.
+  const connection = new URL(url);
+
+  if (!connection.searchParams.get("options"))
+    connection.searchParams.set("options", "-c application_name=document-extraction");
+  const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000 });
   pool.on("error", onIdleError);
 
   return pool;
@@ -45,4 +52,348 @@ export async function checkPostgres(url: URL, connectionTimeoutMillis?: number) 
   }
 
   if (!(version >= 160000)) throw new Error("PostgreSQL 16 or later is required.");
+}
+
+function scramVerifier(password: string) {
+  const salt = randomBytes(16);
+  const iterations = 4096;
+  const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, "sha256");
+  const clientKey = createHmac("sha256", saltedPassword).update("Client Key").digest();
+  const storedKey = createHash("sha256").update(clientKey).digest("base64");
+  const serverKey = createHmac("sha256", saltedPassword).update("Server Key").digest("base64");
+
+  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey}:${serverKey}`;
+}
+
+export async function provisionManagedPostgres(adminUrl: URL, ownerUrl: URL) {
+  const pool = createPostgresPool(adminUrl, { max: 1, connectionTimeoutMillis: 400 });
+  const user = decodeURIComponent(ownerUrl.username);
+  const database = decodeURIComponent(ownerUrl.pathname.slice(1));
+  const owner = escapeIdentifier(user);
+
+  try {
+    const client = await pool.connect();
+
+    try {
+      await client.query("SET log_statement = none; SET log_min_duration_statement = -1; SET log_parameter_max_length = 0");
+      const existingRole = await client.query<{ rolcreaterole: boolean }>("SELECT rolcreaterole FROM pg_roles WHERE rolname = $1", [user]);
+
+      if (!existingRole.rowCount) {
+        const password = escapeLiteral(scramVerifier(decodeURIComponent(ownerUrl.password)));
+        await client.query(`CREATE ROLE ${owner} LOGIN CREATEROLE PASSWORD ${password}`);
+      } else if (!existingRole.rows[0]?.rolcreaterole) {
+        await client.query(`ALTER ROLE ${owner} CREATEROLE`);
+      }
+
+      const existingDatabase = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [database]);
+
+      if (!existingDatabase.rowCount) await client.query(`CREATE DATABASE ${escapeIdentifier(database)} OWNER ${owner}`);
+    } finally {
+      client.release();
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
+export async function withWorkspaceTransaction<T>(
+  pool: Pool,
+  workspaceId: string,
+  operation: (client: PoolClient) => Promise<T>,
+  { synchronousCommit = true }: { synchronousCommit?: boolean } = {},
+): Promise<T> {
+  const durability = synchronousCommit ? "" : "; SET LOCAL synchronous_commit = off";
+
+  return transact(pool, `BEGIN; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, operation);
+}
+
+export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
+  const activeTransaction = new AsyncLocalStorage<{ client: PoolClient; active: boolean }>();
+
+  return {
+    transaction<T>(operation: (client: PoolClient) => Promise<T>, options?: { synchronousCommit?: boolean }) {
+      const current = activeTransaction.getStore();
+
+      if (current?.active) return operation(current.client);
+
+      return withWorkspaceTransaction(pool, workspaceId, async (client) => {
+        const scope = { client, active: true };
+
+        try {
+          return await activeTransaction.run(scope, () => operation(client));
+        } finally {
+          scope.active = false;
+        }
+      }, options);
+    },
+  };
+}
+
+async function transact<T>(pool: Pool, begin: string, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  let discardConnection = false;
+
+  try {
+    await client.query(begin);
+    const result = await operation(client);
+    await client.query("COMMIT");
+
+    return result;
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      discardConnection = true;
+    }
+
+    throw error;
+  } finally {
+    client.release(discardConnection);
+  }
+}
+
+function scopedConnection(ownerUrl: URL, installationSecret: string) {
+  const identity = `${decodeURIComponent(ownerUrl.username)}\0${decodeURIComponent(ownerUrl.pathname.slice(1))}`;
+  const hash = createHash("sha256").update(identity).digest("hex").slice(0, 32);
+  const url = new URL(ownerUrl);
+  url.username = `de_app_${hash}`;
+  url.password = createHmac("sha256", installationSecret).update("postgres-app-role\0").update(identity).digest("hex");
+
+  return url;
+}
+
+export function createApplicationPostgresPool(ownerUrl: URL, installationSecret: string, max: number) {
+  const url = scopedConnection(ownerUrl, installationSecret);
+  const options = url.searchParams.get("options");
+  url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
+
+  return createPostgresPool(url, { max });
+}
+
+export async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  return transact(pool, "BEGIN", operation);
+}
+
+type PostgresParameter = string | number | boolean | bigint | null | Uint8Array | Date | readonly string[];
+
+export type PostgresDatabase = {
+  all<Row extends object>(sql: string, ...parameters: PostgresParameter[]): Promise<Row[]>;
+  get<Row extends object>(sql: string, ...parameters: PostgresParameter[]): Promise<Row | null>;
+  run(sql: string, ...parameters: PostgresParameter[]): Promise<number>;
+  transaction<T>(work: (database: PostgresDatabase) => Promise<T>): Promise<T>;
+};
+
+const controlTransaction = new AsyncLocalStorage<{ pool: Pool; client: PoolClient; active: boolean }>();
+
+export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabase {
+  if ("release" in connection) return postgresQueries(() => connection);
+
+  function activeClient() {
+    const scope = controlTransaction.getStore();
+
+    return scope?.pool === connection && scope.active ? scope.client : undefined;
+  }
+
+  const database = postgresQueries(() => activeClient() ?? connection, async (work) => {
+    if (activeClient()) return work(database);
+
+    return transaction(connection, async (client) => {
+      const scope = { pool: connection, client, active: true };
+
+      try {
+        return await controlTransaction.run(scope, () => work(database));
+      } finally {
+        scope.active = false;
+      }
+    });
+  });
+
+  return database;
+}
+
+function postgresQueries(
+  connection: () => Pool | PoolClient,
+  runInTransaction?: PostgresDatabase["transaction"],
+): PostgresDatabase {
+  const database: PostgresDatabase = {
+    async all<Row extends object>(sql: string, ...parameters: PostgresParameter[]) {
+      const result = await connection().query<Row>(sql, parameters);
+
+      return result.rows;
+    },
+    async get<Row extends object>(sql: string, ...parameters: PostgresParameter[]) {
+      const result = await connection().query<Row>(sql, parameters);
+
+      return result.rows[0] ?? null;
+    },
+    async run(sql, ...parameters) {
+      const result = await connection().query(sql, parameters);
+
+      return result.rowCount ?? 0;
+    },
+    transaction: runInTransaction ?? ((work) => work(database)),
+  };
+
+  return database;
+}
+
+export async function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipient: string; type: string }) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    const result = await pool.query<{ occurred_at: string; recipient: string; subject: string; action_url: string | null; type: string }>(`
+      SELECT to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at,
+             recipient, subject, action_url, type
+      FROM (
+        (SELECT id, occurred_at, recipient, subject, action_url, message->>'type' AS type FROM installation_mail
+         WHERE ($1::text IS NULL OR recipient = $1) AND ($2::text IS NULL OR message->>'type' = $2)
+         ORDER BY occurred_at DESC, id DESC LIMIT 10)
+        UNION ALL
+        (SELECT id, occurred_at, recipient, subject, action_url, message->>'type' AS type FROM workspace_mail
+         WHERE ($1::text IS NULL OR recipient = $1) AND ($2::text IS NULL OR message->>'type' = $2)
+         ORDER BY occurred_at DESC, id DESC LIMIT 10)
+      ) recent
+      ORDER BY recent.occurred_at DESC, recent.id DESC LIMIT 10
+    `, [filter?.recipient, filter?.type]);
+
+    return result.rows.reverse();
+  } finally {
+    await pool.end();
+  }
+}
+
+/** Maintenance enumerates scopes, then each store works through the restricted app pool. */
+export async function listPostgresProductWorkspaces(ownerUrl: URL, work: "extraction" | "source-cleanup") {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  const query = work === "extraction"
+    ? `SELECT workspace_id FROM jobs WHERE status IN ('queued', 'processing')
+       UNION SELECT workspace_id FROM document_packets WHERE status IN ('queued', 'processing', 'materializing')`
+    : `SELECT workspace_id FROM source_file_deletion_intents
+       UNION SELECT workspace_id FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)`;
+
+  try {
+    const result = await pool.query<{ workspace_id: string }>(`${query} ORDER BY workspace_id`);
+
+    return result.rows.map((row) => row.workspace_id);
+  } finally {
+    await pool.end();
+  }
+}
+
+/** Only maintenance can discover Evaluation cleanup work across Workspaces. */
+export async function listEvaluationCleanupWorkspaces(ownerUrl: URL): Promise<string[]> {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    const result = await pool.query<{ workspace_id: string }>(
+      "SELECT DISTINCT workspace_id FROM evaluation_document_deletion_intents ORDER BY workspace_id",
+    );
+
+    return result.rows.map((row) => row.workspace_id);
+  } finally {
+    await pool.end();
+  }
+}
+
+/** Tables are supplied in dependent-first order by the migrations that own them. */
+export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[]) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  const batchSize = 1000;
+
+  try {
+    await pool.query("SET synchronous_commit = on");
+
+    for (const table of tables) {
+      const name = escapeIdentifier(table);
+      let deleted = 0;
+      let affected = false;
+
+      do {
+        const result = await pool.query(`
+          WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
+          DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
+        `, [workspaceId, batchSize]);
+
+        deleted = result.rowCount ?? 0;
+        affected ||= deleted > 0;
+      } while (deleted === batchSize);
+
+      if (affected) await pool.query(`VACUUM ${name}`);
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
+export type PostgresMigration = {
+  version: number;
+  up(client: PoolClient, access: {
+    grantApplicationAccess(table: string, privileges: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[]): Promise<void>;
+    protectWorkspaceTable(table: string): Promise<void>;
+  }): Promise<void>;
+};
+
+export async function runPostgresMigrations(ownerUrl: URL, installationSecret: string, migrations: readonly PostgresMigration[]) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(114758413, 1)");
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS installation_schema_migrations (
+          version integer PRIMARY KEY,
+          applied_at timestamptz NOT NULL DEFAULT now()
+        )
+      `);
+      const scopedUrl = scopedConnection(ownerUrl, installationSecret);
+      const role = escapeIdentifier(scopedUrl.username);
+      const existing = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [scopedUrl.username]);
+
+      if (!existing.rowCount) {
+        await client.query(`CREATE ROLE ${role} LOGIN PASSWORD ${escapeLiteral(scramVerifier(decodeURIComponent(scopedUrl.password)))}`);
+      }
+
+      const identities = await client.query<{ schema: string; owner: string; database: string }>(
+        "SELECT current_schema() AS schema, current_user AS owner, current_database() AS database",
+      );
+
+      const identity = identities.rows[0];
+
+      if (!identity) throw new Error("PostgreSQL connection has no database identity.");
+
+      const schema = escapeIdentifier(identity.schema);
+      const owner = escapeIdentifier(identity.owner);
+      const database = escapeIdentifier(identity.database);
+      await client.query(`GRANT CONNECT ON DATABASE ${database} TO ${role}; GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
+
+      const grantApplicationAccess: Parameters<PostgresMigration["up"]>[1]["grantApplicationAccess"] = async (table, privileges) => {
+        await client.query(`GRANT ${privileges.join(", ")} ON ${schema}.${escapeIdentifier(table)} TO ${role}`);
+      };
+
+      async function protectWorkspaceTable(table: string) {
+        const name = `${schema}.${escapeIdentifier(table)}`;
+        await client.query(`
+          ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE ${name} FORCE ROW LEVEL SECURITY;
+          CREATE POLICY workspace_scope ON ${name} TO ${role}
+            USING (workspace_id = current_setting('app.workspace_id', true))
+            WITH CHECK (workspace_id = current_setting('app.workspace_id', true));
+          CREATE POLICY installation_maintenance ON ${name} TO ${owner} USING (true) WITH CHECK (true)
+        `);
+        await grantApplicationAccess(table, ["SELECT", "INSERT", "UPDATE", "DELETE"]);
+      }
+
+      const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
+      const versions = new Set(applied.rows.map(({ version }) => version));
+
+      for (const migration of migrations) {
+        if (versions.has(migration.version)) continue;
+        await migration.up(client, { grantApplicationAccess, protectWorkspaceTable });
+        await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
+      }
+    });
+  } finally {
+    await pool.end();
+  }
 }

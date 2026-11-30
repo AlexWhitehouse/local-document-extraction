@@ -1,22 +1,25 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
+import { bindPostgresWorkspace, listEvaluationCleanupWorkspaces } from "./postgresConnection";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonArray, jsonText } from "./testing/jsonFixture";
 import { isNumber, isString, type JsonValue } from "../../shared/json";
 import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
 
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createSignedInUser } from "./testing/localAuthTestClient";
 
 function evaluationDocument(value: JsonValue | undefined) {
@@ -65,16 +68,16 @@ type Change = {
 };
 
 async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "evaluation-documents-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-documents-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = new Database(":memory:");
-  cleanups.push(() => database.close());
+  const database = await createTestControlDatabase();
+  cleanups.push(async () => await database.close());
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: ORIGIN,
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -95,10 +98,13 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
   const sourceStorage: LocalSourceStorageConfiguration = { provider: "local", originalRetentionEnabled: true, workspaceOverridesEnabled: false };
   const changes: Change[] = [];
 
+  const storeFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(database.pool, workspaceId));
+
   const library = createLocalEvaluationDocuments({
     auth,
     workspaceControl,
-    productStoreRegistry,
+    storeFor,
+    listCleanupWorkspaces: () => listEvaluationCleanupWorkspaces(database.url),
     operations,
     sourceFileStore,
     sourceStorage,
@@ -128,15 +134,15 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
   const owner = await signUp("ada@example.com", "Ada Lovelace");
   const member = await signUp("grace@example.com", "Grace Hopper");
   const stranger = await signUp("linus@example.com", "Linus Torvalds");
-  const workspace = workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id })[0]!;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id }))[0]!;
 
-  const invitation = workspaceControl.createInvitation({
+  const invitation = await workspaceControl.createInvitation({
     workspaceId: workspace.id,
     inviterUserId: owner.session.id,
     email: member.session.email,
   });
 
-  workspaceControl.acceptInvitation({
+  await workspaceControl.acceptInvitation({
     invitationId: invitation.id,
     userId: member.session.id,
     userEmail: member.session.email,
@@ -217,7 +223,7 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
     saveForm,
     patch,
     libraryFiles,
-    productStoreRegistry,
+    store: storeFor(workspace.id),
   };
 }
 
@@ -277,8 +283,8 @@ test("an accepted member saves, lists, reads and downloads a Workspace entry wit
 test("API keys, missing sessions, other Workspaces, departed members and untrusted origins are refused before any data is exposed", async () => {
   const h = await harness();
   const { document } = await h.saved(h.member);
-  const apiKey = h.workspaceControl.rotateApiKey({ workspaceId: h.workspace.id, userId: h.owner.session.id }).api_key;
-  const strangerWorkspace = h.workspaceControl.listAcceptedWorkspaces({ userId: h.stranger.session.id })[0]!;
+  const apiKey = (await h.workspaceControl.rotateApiKey({ workspaceId: h.workspace.id, userId: h.owner.session.id })).api_key;
+  const strangerWorkspace = (await h.workspaceControl.listAcceptedWorkspaces({ userId: h.stranger.session.id }))[0]!;
 
   const refusals: Array<[Response, string]> = [
     [await h.call(null, `/${document.id}`), "workspace_access_denied"],
@@ -309,7 +315,7 @@ test("API keys, missing sessions, other Workspaces, departed members and untrust
   }
 
   // The creator leaves: the entry stays with the Workspace, and the departed member loses access.
-  h.workspaceControl.leaveWorkspace({ workspaceId: h.workspace.id, userId: h.member.session.id });
+  await h.workspaceControl.leaveWorkspace({ workspaceId: h.workspace.id, userId: h.member.session.id });
   expect((await h.call(h.member, `/${document.id}`)).status).toBe(403);
   expect((await h.call(h.member, `/${document.id}/source`)).status).toBe(403);
   expect((await h.patch(h.member, document.id, { expected_revision: 1, name: "Mine" })).status).toBe(403);
@@ -381,7 +387,11 @@ test("another member renames, updates and deletes a shared entry with conditiona
 test("a retried save returns the committed entry, a changed payload conflicts, and a deleted entry is never recreated", async () => {
   const h = await harness();
   const operationId = "save_7f3a";
-  const first = await h.saved(h.owner, { operationId });
+  const responses = await Promise.all([h.save(h.owner, { operationId }), h.save(h.member, { operationId })]);
+  expect(responses.map((response) => response.status).sort()).toEqual([200, 201]);
+
+  const first = await readDocumentResponse(responses.find((response) => response.status === 201)!);
+  expect(await responses.find((response) => response.status === 200)!.json()).toEqual(first);
   // The response was lost; the tab retries the same operation.
   const replay = await h.save(h.owner, { operationId });
   expect(replay.status).toBe(200);
@@ -413,18 +423,12 @@ test("a retried save returns the committed entry, a changed payload conflicts, a
   expect(await readdir(join(h.stateDirectory, "scratch", "active", "evaluation-documents"))).toEqual([]);
 
   // Receipts hold only identities and a digest: no document name, answers or file content.
-  const lease = h.productStoreRegistry.acquire({ workspaceId: h.workspace.id, mode: "existing" })!;
-
-  try {
-    expect(lease.store.getEvaluationDocumentSaveReceipt(operationId)).toEqual({
-      operation_id: operationId,
-      digest: expect.stringMatching(/^[0-9a-f]{64}$/),
-      document_id: first.document.id,
-      outcome: "deleted",
-    });
-  } finally {
-    lease.release();
-  }
+  expect(await h.store.getEvaluationDocumentSaveReceipt(operationId)).toEqual({
+    operation_id: operationId,
+    digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+    document_id: first.document.id,
+    outcome: "deleted",
+  });
 });
 
 test("without effective retention new saves are refused while existing entries stay readable and editable", async () => {
@@ -445,13 +449,13 @@ test("without effective retention new saves are refused while existing entries s
     ).toBe(200);
   };
 
-  h.workspaceControl.setWorkspaceSourceRetention({
+  await h.workspaceControl.setWorkspaceSourceRetention({
     workspaceId: h.workspace.id,
     userId: h.owner.session.id,
     disabled: true,
   });
   await refusedWith("workspace_opted_out");
-  h.workspaceControl.setWorkspaceSourceRetention({
+  await h.workspaceControl.setWorkspaceSourceRetention({
     workspaceId: h.workspace.id,
     userId: h.owner.session.id,
     disabled: false,
@@ -560,7 +564,7 @@ test("the temporary runner copies saved originals only while the entry exists", 
   const input = { workspaceId: h.workspace.id, documentId: document.id, signal: new AbortController().signal };
   const destination = (name: string) => join(h.stateDirectory, "scratch", "active", "evaluations", name);
   await Bun.write(destination(".keep"), "");
-  expect(h.library.sources.exists(input)).toBe(true);
+  expect(await h.library.sources.exists(input)).toBe(true);
   expect(
     await h.library.sources.copyToTemporary({ ...input, destinationPath: destination("copy.upload"), maxBytes: 1024 }),
   ).toEqual({ ok: true, mimeType: "image/png", size: bytes.byteLength, name: "scan.png" });
@@ -579,13 +583,13 @@ test("the temporary runner copies saved originals only while the entry exists", 
   ).rejects.toThrow();
 
   expect((await h.call(h.owner, `/${document.id}`, { method: "DELETE" })).status).toBe(204);
-  expect(h.library.sources.exists(input)).toBe(false);
+  expect(await h.library.sources.exists(input)).toBe(false);
   expect(
     await h.library.sources.copyToTemporary({ ...input, destinationPath: destination("late.upload"), maxBytes: 1024 }),
   ).toEqual({ ok: false, reason: "not_found" });
   // Deleting the library original leaves a working copy already handed to processing.
   expect(await Bun.file(destination("copy.upload")).exists()).toBe(true);
-  expect(h.library.sources.exists({ workspaceId: "workspace_without_data", documentId: document.id })).toBe(false);
+  expect(await h.library.sources.exists({ workspaceId: "workspace_without_data", documentId: document.id })).toBe(false);
 });
 
 test("invalid saves are rejected without creating an entry or keeping an upload", async () => {

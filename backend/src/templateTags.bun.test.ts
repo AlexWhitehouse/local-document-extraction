@@ -1,18 +1,21 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectList, readObjectResponse, readTemplateCreation, readJobAdmission } from "./testing/responseFixture";
 
 import { fixtureRequestInit } from "./testing/requestFixture";
 import type { JsonValue } from "../../shared/json";
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+
+import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
+
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import type { LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
@@ -30,25 +33,24 @@ const template = {
   fields: [{ name: "Total", description: "Amount due", data_type: "number" }],
 };
 
-const now = "2026-10-02T12:00:00.000Z";
 
 const origin = "http://127.0.0.1:8787";
 
-function temporaryDirectory() {
-  const directory = mkdtempSync(join(tmpdir(), "template-tags-"));
+async function temporaryDirectory() {
+  const directory = await createTestProductDirectory(join(tmpdir(), "template-tags-"));
   cleanups.push(() => rmSync(directory, { force: true, recursive: true }));
 
   return directory;
 }
 
 async function fixture(streamed = true) {
-  const stateDirectory = temporaryDirectory();
-  const database = new Database(join(stateDirectory, "control.sqlite"));
+  const stateDirectory = await temporaryDirectory();
+  const database = await createTestControlDatabase();
   cleanups.push(() => database.close());
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
-    database,
+    pool: database.pool,
     baseURL: origin,
     requireEmailVerification: true,
     secret: "01234567890123456789012345678901",
@@ -84,29 +86,29 @@ async function fixture(streamed = true) {
   const owner = await signUp("owner@example.com", "Owner");
   const member = await signUp("member@example.com", "Member");
   const stranger = await signUp("stranger@example.com", "Stranger");
-  const workspaceId = workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id })[0]!.id;
-  const otherWorkspaceId = workspaceControl.listAcceptedWorkspaces({ userId: stranger.session.id })[0]!.id;
+  const workspaceId = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id }))[0]!.id;
+  const otherWorkspaceId = (await workspaceControl.listAcceptedWorkspaces({ userId: stranger.session.id }))[0]!.id;
 
-  const invitation = workspaceControl.createInvitation({
+  const invitation = await workspaceControl.createInvitation({
     workspaceId,
     inviterUserId: owner.session.id,
     email: member.session.email,
   });
 
-  workspaceControl.acceptInvitation({
+  await workspaceControl.acceptInvitation({
     invitationId: invitation.id,
     userId: member.session.id,
     userEmail: member.session.email,
   });
-  const key = workspaceControl.rotateApiKey({ workspaceId, userId: owner.session.id }).api_key;
+  const key = (await workspaceControl.rotateApiKey({ workspaceId, userId: owner.session.id })).api_key;
 
-  const otherKey = workspaceControl.rotateApiKey({
+  const otherKey = (await workspaceControl.rotateApiKey({
     workspaceId: otherWorkspaceId,
     userId: stranger.session.id,
-  }).api_key;
+  })).api_key;
 
-  configureTestWorkspace({ stateDirectory, workspaceId });
-  configureTestWorkspace({ stateDirectory, workspaceId: otherWorkspaceId });
+  await configureTestWorkspace({ stateDirectory, workspaceId });
+  await configureTestWorkspace({ stateDirectory, workspaceId: otherWorkspaceId });
   const memberHeaders = { cookie: member.cookie, "x-workspace-id": workspaceId };
   const strangerHeaders = { cookie: stranger.cookie, "x-workspace-id": workspaceId };
   const otherKeyHeaders = { authorization: `Bearer ${otherKey}` };
@@ -208,15 +210,9 @@ test("tags are reusable metadata with atomic saves, global management, and unuse
   expect((await f.request(`/templates/${first}`, "DELETE")).status).toBe(204);
   expect(await f.tags()).toEqual([{ ...business, template_count: 0 }]);
 
-  const persisted = new Database(join(f.stateDirectory, "data", "workspaces", `${f.workspaceId}.sqlite`), {
-    readonly: true,
-  });
+  const persisted = testProductQueries({ stateDirectory: f.stateDirectory, workspaceId: f.workspaceId });
 
-  try {
-    expect(persisted.query("SELECT * FROM template_tag_assignments").all()).toEqual([]);
-  } finally {
-    persisted.close();
-  }
+  expect(await persisted.all("SELECT * FROM template_tag_assignments")).toEqual([]);
 
   expect(JSON.stringify(f.analytics)).not.toContain("confidential");
   expect(JSON.stringify(f.analytics)).not.toContain("business invoice");
@@ -253,44 +249,6 @@ test("tag mutations enforce template access, Workspace isolation, and validation
     current_version: 1,
   });
   expect((await f.tags()).map(({ name }) => name)).toEqual(["member edit"]);
-});
-
-test("existing product databases migrate idempotently, and failed saves roll back tags with templates", () => {
-  const stateDirectory = temporaryDirectory();
-
-  const input = {
-    templateId: "legacy",
-    name: "Legacy",
-    description: null,
-    fields: [{ id: "total", name: "Total", description: "Total", data_type: "number" as const }],
-    createdAt: now,
-  };
-
-  let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "old" });
-  store.createTemplate(input);
-  store.close();
-  const database = new Database(join(stateDirectory, "data", "workspaces", "old.sqlite"));
-  database.exec(
-    "DROP TABLE template_tag_assignments; DROP TABLE template_tags; DELETE FROM product_schema_version WHERE version = 10",
-  );
-  database.close();
-
-  for (let iteration = 0; iteration < 2; iteration += 1) {
-    store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "old" });
-
-    try {
-      expect(store.getTemplate("legacy")).toMatchObject({ tags: [], current_version: 1 });
-      expect(() => store.createTemplate({ ...input, templateId: "bad", tags: ["valid", ""] })).toThrow();
-      expect(store.getTemplate("bad")).toBeNull();
-      expect(() =>
-        store.updateTemplate({ templateId: "legacy", name: "Bad", tags: ["valid", ""], updatedAt: now }),
-      ).toThrow();
-      expect(store.getTemplate("legacy")).toMatchObject({ name: "Legacy", tags: [], current_version: 1 });
-      expect(store.listTemplateTags()).toEqual([]);
-    } finally {
-      store.close();
-    }
-  }
 });
 
 for (const streamed of [true, false]) {

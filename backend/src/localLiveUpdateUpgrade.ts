@@ -4,7 +4,7 @@ import { localRequestOriginFailure } from "./localRequestOrigin";
 import { bearerApiKey, errorResponse } from "./lib/http";
 
 type LocalLiveUpdateUpgradeServer = {
-  upgrade(request: Request, options: { data: { workspaceId: string; isAuthorized: () => boolean } }): boolean;
+  upgrade(request: Request, options: { data: { workspaceId: string; isAuthorized: () => Promise<boolean> } }): boolean;
 };
 
 export async function upgradeLocalLiveUpdate({
@@ -47,15 +47,15 @@ export async function upgradeLocalLiveUpdate({
 
   if (originFailure) return originFailure;
   const workspaceId = decodeURIComponent(match[1] || "");
-  const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id });
+  const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id });
 
   if (!workspace) {
     return errorResponse(403, "forbidden", "You do not have access to this workspace");
   }
 
-  const isAuthorized = () =>
-    (session.isActive?.() ?? true) &&
-    Boolean(workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: session.id }));
+  const isAuthorized = async () =>
+    (await session.isActive?.() ?? true) &&
+    Boolean(await workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: session.id }));
 
   if (server.upgrade(request, { data: { workspaceId: workspace.id, isAuthorized } })) {
     return undefined;

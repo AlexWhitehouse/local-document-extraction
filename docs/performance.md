@@ -5,21 +5,19 @@ This guide describes performance controls as job, document, and user counts incr
 ## Job lists and search
 
 - **Paging** uses a cursor, also called keyset pagination. Later pages remain as fast as the first.
-- **Totals and per-status counts** update through SQLite triggers. The server does not recount them for every request. Job lists include `total` and `status_counts`. `/v1/jobs/counts` returns only the counts.
-- **Search** uses a SQLite FTS5 trigram index to find candidates. Each candidate must then match a literal substring without case sensitivity. Results match a plain substring search, including `%`, `_`, quotes, and backslashes. Searches shorter than three characters and very broad searches use an ordered scan. The grouped Document list (`group_packets=true`) uses the same candidate step for jobs and a matching index of packet names and IDs.
-- A grouped page loads its jobs, packets and packet children with a fixed number of queries. Reading a page or a packet never writes to SQLite.
-- The migration fills these indexes from existing jobs. On large databases, the first start after an upgrade takes longer and requires more disk space.
+- **Totals and per-status counts** update through PostgreSQL triggers. Job lists include `total` and `status_counts`. `/v1/jobs/counts` returns only the counts.
+- **Search** uses PostgreSQL trigram indexes for Document and packet metadata and indexed typed values for extracted fields. Metadata searches match literal characters, including `%`, `_`, quotes and backslashes.
+- A grouped page loads its jobs, packets and packet children with a fixed number of queries. Page and packet reads leave the stored rows untouched.
 
 ## Extraction queue
 
 - By default, extraction starts with 16 simultaneous jobs and can adapt up to 32. Explicit environment settings replace these defaults. Changes apply after server restart.
 - Within a Workspace, packet processing and ready extraction alternate when both stages are waiting. FIFO order is preserved within each stage so a packet backlog cannot starve its child Documents.
 - Before each job starts, the queue checks the Workspace's sequential-calls setting. The setting is cached in memory, and saving or clearing the model configuration refreshes it. Jobs waiting for a sequential Workspace keep only a small amount of queue metadata in memory.
-- An empty Workspace queue refills from SQLite. Queue overflow also causes recovery from SQLite.
-- The runtime reconciles the queue with SQLite every minute (`EXTRACTION_RECONCILE_INTERVAL_MS`) to recover missed work. That pass opens only Workspaces that may have queued, retrying or processing work. A full sweep of every Workspace runs at startup and then every 15 minutes. Recovery does not take over running attempts. It orders jobs by `COALESCE(next_retry_at, updated_at)`, then ID.
+- An empty Workspace queue refills from PostgreSQL. Queue overflow also uses durable recovery.
+- The runtime reconciles the queue with PostgreSQL every minute (`EXTRACTION_RECONCILE_INTERVAL_MS`) to recover missed work. That pass opens only Workspaces that may have queued, retrying or processing work. Startup and the 15-minute sweep discover Workspaces with outstanding work across the installation. Recovery does not take over running attempts. It orders jobs by `COALESCE(next_retry_at, updated_at)`, then ID.
 - After a crash or restart, interrupted `processing` work is re-queued immediately at startup. While the server runs, recovery waits until such work has been unchanged for five minutes.
-- Opening a Workspace database whose schema is current runs no schema statements.
-- The diagnostic Source byte total in `/v1/health` is sampled every 15 minutes. Database file sizes are still sampled every minute.
+- The diagnostic Source byte total in `/v1/health` is sampled every 15 minutes.
 
 ## Memory for preparing documents
 
@@ -55,16 +53,14 @@ Preparation renders PDF pages and encodes the model request. A shared budget res
 
 Analytics writes use batches of at most 64 KiB. At most 1 MiB can wait for storage. If the disk cannot keep up, the runtime drops events and reports their count in a warning. Extraction data remains unchanged. Shutdown writes all accepted events.
 
-## Static files and SQLite
+## Static files and database durability
 
 - Frontend files with content hashes in their names use permanent caching. HTML and other files require revalidation.
-- SQLite uses `FULL` durability. WAL requires SQLite 3.51.3 or newer, which includes [the WAL reset fix](https://sqlite.org/wal.html#walreset). Older versions use rollback journaling. On Linux, Bun 1.4.5 bundles SQLite 3.54.1, so WAL is enabled. On macOS, Bun uses the system SQLite instead; macOS 27 reports 3.54.0. The runtime checks the actual SQLite version rather than inferring it from the Bun version.
-
-References: [Bun Workers](https://bun.sh/docs/runtime/workers), [SQLite FTS5 trigram tokenizer](https://sqlite.org/fts5.html#the_trigram_tokenizer).
+- PostgreSQL uses synchronous commit for product transitions. Each Go stage groups its related writes into a transaction scoped to its Workspace. Working Sources, staging and immutable PDF views use the installation bucket. The per-machine scratch cache supplies local paths. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
 
 ## Benchmark measurements
 
-From the repository root, run `bun run services` and `bun run build:go` before `bun run benchmark:loopback-saturation`. The benchmark uses the built processor at `backend-go/bin/document-extraction` and exercises preparation, automatic selection, splitting, and extraction with simulated model replies. Set `LOOPBACK_BENCH_KEEP_ORIGINALS=true` to exercise retained uploads. Enable CPU profiling with `LOOPBACK_BENCH_CPU_PROFILE=true` for diagnostics. Use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once. [Bun 1.4.2 profiler issue](https://github.com/oven-sh/bun/issues/42377)
+From the repository root, start the development services with `bun run services` and run `bun run build:go` before `bun run benchmark:loopback-saturation`. The benchmark creates a private PostgreSQL schema and uses the built processor at `backend-go/bin/document-extraction`. It exercises preparation, automatic selection, splitting, and extraction with simulated model replies. Enable CPU profiling with `LOOPBACK_BENCH_CPU_PROFILE=true` for diagnostics. Use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once. [Bun 1.4.2 profiler issue](https://github.com/oven-sh/bun/issues/42377)
 
 ### Installation bucket throughput
 
@@ -113,7 +109,46 @@ With zero model delay on the Mac, two 30-second runs of the final path measured 
 
 To reproduce the standalone Source storage probe from the repository root, run `bun --no-env-file --env-file=.local/services/config.env backend/benchmarks/sourceStorage.bench.ts <fixture.pdf> 64 2`. It compares native, conditional and presigned PUTs, reads each object, and deletes the test objects.
 
-### PDF preparation and processing on Linux
+### PostgreSQL bridge experiment
+
+On 2026-11-30, Apple M2 Ultra (macOS arm64, 24 logical CPUs, 64 GiB, Bun 1.4.5) ran the explicit-Template inline-PDF scenario from revision `edbcddd`. Runs used a 1 MiB fixture, 24 runners, 48 submitters, a backlog of 96 and 60 seconds with a 10-second warm-up. All accepted uploads completed.
+
+| Database and Source path | Simulated model latency | Completed uploads/s | Upload p95 |
+| --- | ---: | ---: | ---: |
+| SQLite, local Sources | 100 ms | 176.09 | 695 ms |
+| PostgreSQL bridge prototype, local Sources | 100 ms | 213.55 | 567 ms |
+| PostgreSQL bridge prototype, RustFS retained originals | 100 ms | 44.44 | 3,044 ms |
+| SQLite, RustFS retained originals | 100 ms | 27.75 | 9,010 ms |
+| SQLite product stores, PostgreSQL settings and analytics, local Sources | 100 ms | 192.74 | 623 ms |
+| SQLite, local Sources | 2 s | 11.04 | 12,827 ms |
+| PostgreSQL bridge prototype, RustFS retained originals | 2 s | 7.44 | 24,919 ms |
+| SQLite product stores, PostgreSQL settings and analytics, local Sources | 2 s | 12.00 | 12,026 ms |
+
+The PostgreSQL bridge prototype moved job-stage writes to scoped transactions over a Unix socket with synchronous commit. SQLite still handled submission, configuration, metadata and listing publication. The 15% budget requires 149.67 uploads/s with local Sources. The RustFS runs used the retained-original path, which also wrote a local working copy. [Database migration](https://github.com/AlexWhitehouse/local-document-extraction/issues/114) · [Source storage migration](https://github.com/AlexWhitehouse/local-document-extraction/issues/115)
+
+### Store migration checkpoint
+
+Two back-to-back pairs per latency on the same M2 Ultra used the explicit-Template inline PDF scenario, local Sources, 24 runners, 48 submitters, a 96-item backlog, 1 MiB inline payloads, and 60-second runs with a 10-second warm-up. Every accepted upload completed. The baseline was `edbcddd`. The checkpoint used the runtime at `13141ea` and the benchmark launcher at `592892e`.
+
+| Simulated model latency | SQLite baseline uploads/s | Checkpoint uploads/s | Mean change |
+| --- | ---: | ---: | ---: |
+| 100 ms | 188.42, 190.28 | 191.90, 192.08 | +1.39% |
+| 2 s | 12.00, 12.00 | 12.00, 12.00 | 0.00% |
+
+The checkpoint runs put control data, Workspace settings and the Evaluation library in PostgreSQL. The core Go bridge writes, Templates, packet data, search and Document accounting still use SQLite. Both 100 ms repeats cleared 149.67 uploads/s at this checkpoint. [Database migration](https://github.com/AlexWhitehouse/local-document-extraction/issues/114)
+
+### PostgreSQL cutover acceptance
+
+On 2026-11-30, two back-to-back SQLite and PostgreSQL pairs per latency ran on the same M2 Ultra with Bun 1.4.5. The SQLite baseline was `edbcddd` and the PostgreSQL cutover was `b6b32f2`. Both ran the explicit-Template inline PDF scenario with local Sources, 24 runners, 48 submitters, a 96-item backlog, 1 MiB inline payloads, and 60-second runs with a 10-second warm-up. Throughput counts completed uploads during the measurement window. Every accepted upload completed, with zero extraction failures.
+
+| Simulated model latency | SQLite uploads/s | PostgreSQL uploads/s | Mean change |
+| --- | ---: | ---: | ---: |
+| 100 ms | 197.65, 162.28 | 213.80, 168.76 | +6.29% |
+| 2 s | 12.00, 12.00 | 12.00, 12.00 | 0.00% at reported precision |
+
+Both PostgreSQL repeats exceeded the 149.67 uploads/s floor at 100 ms. The application ran the Go processor and the restricted PostgreSQL pool against the managed Unix socket. [Database migration](https://github.com/AlexWhitehouse/local-document-extraction/issues/114)
+
+### Previous baseline
 
 Revision `9491794` records a 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM. It used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB. Eight inspectors and four page-operation workers used a five-second idle timeout.
 

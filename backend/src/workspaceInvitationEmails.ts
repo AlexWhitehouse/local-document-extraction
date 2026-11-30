@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { PostgresDatabase } from "./postgresConnection";
 import type { LocalWorkspaceControl, LocalWorkspaceInvitation, InvitationEmailAttempt } from "./localWorkspaceControl";
 import { invitationEmailResendPolicy, LocalWorkspaceControlError } from "./localWorkspaceControl";
 import type { LocalMailSink } from "./localMailSink";
@@ -19,15 +19,15 @@ export type WorkspaceInvitationEmails = ReturnType<typeof createWorkspaceInvitat
 type InvitationInput = Parameters<LocalWorkspaceControl["createInvitation"]>[0];
 
 export function createWorkspaceInvitationEmails(input: {
-  database: Database; control: LocalWorkspaceControl; mailSink: LocalMailSink;
+  database: PostgresDatabase; control: LocalWorkspaceControl; mailSink: LocalMailSink;
   provider: "local" | "cloudflare"; from: { email: string; name: string };
 }) {
   let analytics: LocalProductAnalytics | undefined;
   const { control } = input;
 
-  function limit(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", actorUserId: string, now: number): number | null | undefined {
+  async function limit(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", actorUserId: string, now: number): Promise<number | null | undefined> {
     const cutoff = now - INVITATION_EMAIL_QUOTA_WINDOW_MS;
-    const attempts = control.invitationEmailAttempts(invitation.id, invitation.workspace_id, actorUserId, cutoff);
+    const attempts = await control.invitationEmailAttempts(invitation.id, invitation.workspace_id, actorUserId, cutoff);
     const waits: number[] = [];
 
     if (trigger === "resend") {
@@ -60,18 +60,18 @@ export function createWorkspaceInvitationEmails(input: {
       actor_user_id: userId, trigger, outcome: "failed", attempted_at: new Date(now).toISOString(),
     };
 
-    const retry = limit(invitation, trigger, userId, now);
+    const retry = await limit(invitation, trigger, userId, now);
 
     if (retry !== undefined) {
       attempt.outcome = "rate_limited";
-      control.recordInvitationEmailAttempt(attempt);
+      await control.recordInvitationEmailAttempt(attempt);
       analytics?.record({ type: "workspace_invitation_email_rate_limited", workspaceId: invitation.workspace_id, trigger, provider: input.provider });
 
       if (trigger === "resend") throw new InvitationEmailRateLimitError(retry);
     } else {
-      if (trigger === "resend") invitation = control.refreshInvitation({ workspaceId: invitation.workspace_id, invitationId: invitation.id, userId });
-      control.recordInvitationEmailAttempt(attempt);
-      const existing = input.database.query("SELECT 1 FROM user WHERE lower(email) = ?").get(invitation.email);
+      if (trigger === "resend") invitation = await control.refreshInvitation({ workspaceId: invitation.workspace_id, invitationId: invitation.id, userId });
+      await control.recordInvitationEmailAttempt(attempt);
+      const existing = await input.database.get("SELECT 1 FROM \"user\" WHERE lower(email) = $1", invitation.email);
       const url = new URL(invitation.invite_url);
       url.searchParams.set("auth", existing ? "signin" : "signup");
 
@@ -82,30 +82,30 @@ export function createWorkspaceInvitationEmails(input: {
       });
 
       try {
-        await input.mailSink.capture({ ...message, type: "workspace_invitation", to: invitation.email });
+        await input.mailSink.capture({ ...message, type: "workspace_invitation", to: invitation.email }, invitation.workspace_id);
         attempt.outcome = input.provider === "local" ? "captured" : "sent";
       } catch {
         attempt.outcome = "failed";
       }
 
-      control.recordInvitationEmailAttempt(attempt);
+      await control.recordInvitationEmailAttempt(attempt);
       analytics?.record({ type: attempt.outcome === "failed" ? "workspace_invitation_email_failed" : "workspace_invitation_email_sent", workspaceId: invitation.workspace_id, trigger, provider: input.provider });
     }
 
-    const refreshed = control.listWorkspaceInvitations({ workspaceId: invitation.workspace_id, userId }).find((item) => item.id === invitation.id) ?? invitation;
+    const refreshed = (await control.listWorkspaceInvitations({ workspaceId: invitation.workspace_id, userId })).find((item) => item.id === invitation.id) ?? invitation;
 
     return { ...refreshed, email_delivery: { status: attempt.outcome } };
   }
 
   return {
     setAnalytics(value: LocalProductAnalytics | undefined) { analytics = value; },
-    create: async (value: InvitationInput, create = () => control.createInvitation(value)) => deliver(create(), "create"),
+    create: async (value: InvitationInput, create = async () => await control.createInvitation(value)) => await deliver(await create(), "create"),
     async resend(value: { workspaceId: string; invitationId: string; userId: string }) {
-      const invitation = control.listWorkspaceInvitations(value).find((item) => item.id === value.invitationId);
+      const invitation = (await control.listWorkspaceInvitations(value)).find((item) => item.id === value.invitationId);
 
       if (!invitation) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-      return deliver(invitation, "resend", value.userId);
+      return await deliver(invitation, "resend", value.userId);
     },
   };
 }

@@ -737,7 +737,7 @@ export async function runViaModelGateway(
   let callId: string | undefined;
 
   try {
-    callId = configuration.modelCallObserver?.started();
+    callId = await configuration.modelCallObserver?.started();
   } catch {
     throw new ModelGatewayRequestError("Model call accounting is temporarily unavailable");
   }
@@ -821,9 +821,9 @@ export async function runViaModelGateway(
 
     if (callId) {
       try {
-        configuration.modelCallObserver?.finished(callId, readModelCallUsage(responseBody, responseHeaders));
+        await configuration.modelCallObserver?.finished(callId, readModelCallUsage(responseBody, responseHeaders));
       } catch {
-        /* Keep the pending receipt JsonValue | undefined; an accounting error must not repeat a billable call. */
+        /* Keep the pending receipt; an accounting error must not repeat a billable call. */
       }
     }
   }

@@ -1,0 +1,334 @@
+import { readPostgresPacketCosts } from "./localModelCosts";
+import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessmentContract";
+import { newId } from "./lib/ids";
+import {
+  decodeColumn, decodePacket, isPageList, isStringList, type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketRow,
+} from "./localDocumentProcessingStore";
+import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
+import { readPostgresJobSummaries } from "./postgresExtractionReads";
+import { emptyCosts } from "./workspaceCostProjection";
+
+type RetainPacketCosts = (db: PostgresDatabase, packetId: string) => Promise<void>;
+
+type ChildRow = Omit<PacketChildSlot, "pages"> & { packet_id: string; pages: string };
+
+async function readChild(db: PostgresDatabase, packetId: string, jobId: string) {
+  const row = await db.get<
+    Pick<PacketRow, "status" | "template_id" | "template_version" | "template_tags" | "source_name"> & Pick<ChildRow, "state" | "pages" | "source_file_key" | "retained_object_key">
+  >(
+    `SELECT p.status, p.template_id, p.template_version, p.template_tags, p.source_name, c.pages, c.state, c.source_file_key, c.retained_object_key
+     FROM document_packets p JOIN document_packet_children c ON (c.workspace_id, c.packet_id) = (p.workspace_id, p.id)
+     WHERE p.id = $1 AND c.job_id = $2`,
+    packetId, jobId,
+  );
+
+  return row && {
+    ...row, template_tags: decodeColumn(row.template_tags, "document_packets.template_tags", isStringList),
+    pages: decodeColumn(row.pages, "document_packet_children.pages", isPageList),
+  };
+}
+
+function lockPacket(db: PostgresDatabase, packetId: string) {
+  return db.get<Pick<PacketRow, "id" | "status">>("SELECT id, status FROM document_packets WHERE id = $1 FOR NO KEY UPDATE", packetId);
+}
+
+async function storeAbandonedChildIntents(db: PostgresDatabase, packetId: string) {
+  await db.run(
+    `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key)
+     SELECT job_id, source_file_key, retained_object_key FROM document_packet_children
+     WHERE packet_id = $1 AND state = 'reserved' AND source_file_key IS NOT NULL
+     ON CONFLICT (workspace_id, job_id, source_file_key) DO UPDATE SET retained_key = excluded.retained_key`,
+    packetId,
+  );
+}
+
+export async function deletePostgresDocumentPacket(
+  db: PostgresDatabase,
+  packetId: string,
+  retainCosts: RetainPacketCosts,
+): Promise<ReturnType<DocumentProcessingStore["deleteDocumentPacket"]>> {
+  if (!await lockPacket(db, packetId)) return null;
+  await retainCosts(db, packetId);
+
+  const slots = await db.all<Pick<ChildRow, "job_id" | "source_file_key" | "retained_object_key">>(
+    `SELECT job_id, source_file_key, retained_object_key FROM document_packet_children
+     WHERE packet_id = $1 ORDER BY position`,
+    packetId,
+  );
+
+  const sources: { job_id: string; source_file_key: string; retained_object_key: string | null }[] = [];
+
+  for (const slot of slots) {
+    const deleted = await deletePostgresExtractionJob(db, { jobId: slot.job_id, settlePacket: false });
+
+    if (deleted) sources.push(deleted);
+    else if (slot.source_file_key) {
+      const source = { ...slot, source_file_key: slot.source_file_key };
+      await upsertPostgresSourceDeletionIntent(db, source);
+      sources.push(source);
+    }
+  }
+
+  const original = await db.get<(typeof sources)[number]>(
+    "SELECT job_id, key AS source_file_key, retained_key AS retained_object_key FROM source_files WHERE job_id = $1",
+    packetId,
+  );
+
+  if (original) {
+    await upsertPostgresSourceDeletionIntent(db, original);
+    sources.push(original);
+  }
+
+  await db.run("DELETE FROM document_packets WHERE id = $1", packetId);
+  await db.run("DELETE FROM source_files WHERE job_id = $1", packetId);
+
+  return { packet_id: packetId, sources };
+}
+
+export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
+    return workspace.transaction((client) => work(postgresDatabase(client)));
+  }
+
+  async function readPackets(db: PostgresDatabase, ids: readonly string[]) {
+    const packets = new Map<string, DocumentPacket>();
+
+    if (!ids.length) return packets;
+
+    const rows = await db.all<PacketRow & { retained: boolean }>(
+      `SELECT p.*, COALESCE(${RETAINED_SOURCE_AVAILABLE_SQL}, false) AS retained FROM document_packets p
+       LEFT JOIN source_files s ON (s.workspace_id, s.key) = (p.workspace_id, p.source_file_key) WHERE p.id = ANY($1)`,
+      ids,
+    );
+
+    if (!rows.length) return packets;
+
+    const children = await db.all<ChildRow>(
+      `SELECT packet_id, job_id, pages, state, source_file_key, retained_object_key FROM document_packet_children
+       WHERE packet_id = ANY($1) ORDER BY packet_id, position`,
+      ids,
+    );
+
+    const slotsByPacket = new Map<string, PacketChildSlot[]>();
+
+    for (const { packet_id, pages, ...slot } of children) {
+      const slots = slotsByPacket.get(packet_id) ?? [];
+      slots.push({ ...slot, pages: decodeColumn(pages, "document_packet_children.pages", isPageList) });
+      slotsByPacket.set(packet_id, slots);
+    }
+
+    const childIds = children.map((child) => child.job_id);
+    const summaries = await readPostgresJobSummaries(db, childIds);
+    const costs = await readPostgresPacketCosts(db, ids);
+
+    for (const row of rows) {
+      packets.set(row.id, decodePacket(row, slotsByPacket.get(row.id) ?? [], summaries, row.retained, costs.get(row.id) ?? emptyCosts()));
+    }
+
+    return packets;
+  }
+
+  async function readPacket(db: PostgresDatabase, id: string) {
+    return (await readPackets(db, [id])).get(id) ?? null;
+  }
+
+  return {
+    createDocumentPacket: (input: Parameters<DocumentProcessingStore["createDocumentPacket"]>[0]) =>
+      transaction(async (db) => {
+        await insertPostgresSubmittedSourceFile(db, input.packetId, input);
+        await db.run(
+          `INSERT INTO document_packets (
+             id, status, source_file_key, source_mime_type, source_name, source_file_page_count, template_id,
+             template_version, template_tags, selected_pages, processing_policy, created_at, updated_at
+           ) VALUES ($1, 'queued', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
+          input.packetId, input.sourceFileKey, input.sourceMimeType, input.sourceName, input.sourceFilePageCount,
+          input.templateId, input.templateVersion, JSON.stringify(input.templateTags), JSON.stringify(input.selectedPages),
+          JSON.stringify(input.processingPolicy), input.submittedAt,
+        );
+        const packet = await readPacket(db, input.packetId);
+
+        if (!packet) throw new Error("The submitted packet is missing");
+
+        return packet;
+      }),
+    getDocumentPacket: (id: string) => transaction((db) => readPacket(db, id)),
+    getDocumentPackets: (ids: readonly string[]) => transaction((db) => readPackets(db, ids)),
+    getDocumentPacketChild: (packetId: string, jobId: string) => transaction((db) => readChild(db, packetId, jobId)),
+    listDocumentPackets: (input: Parameters<DocumentProcessingStore["listDocumentPackets"]>[0] = {}) =>
+      transaction(async (db) => {
+        const cursor = input.cursor;
+
+        const rows = await db.all<{ id: string }>(
+          `SELECT id FROM document_packets WHERE $2::text IS NULL OR (created_at, id) < ($2, $3)
+           ORDER BY created_at DESC, id DESC LIMIT $1`,
+          input.limit ?? 50, cursor?.createdAt ?? null, cursor?.packetId ?? null,
+        );
+
+        const packets = await readPackets(db, rows.map((row) => row.id));
+
+        return rows.flatMap((row) => {
+          const packet = packets.get(row.id);
+
+          return packet ? [packet] : [];
+        });
+      }),
+    claimPacketRound: (input: Parameters<DocumentProcessingStore["claimPacketRound"]>[0]) =>
+      transaction(async (db) => {
+        const changed = await db.run(
+          `UPDATE document_packets SET status = 'processing', assessment_rounds = assessment_rounds + 1,
+             configuration_snapshot = $2, updated_at = $3, next_retry_at = NULL WHERE id = $1 AND status IN ('queued', 'processing')
+             AND assessment_rounds < 3 AND plan_accepted = 0 AND (next_retry_at IS NULL OR next_retry_at <= $3)`,
+          input.packetId, JSON.stringify(input.configurationSnapshot), input.updatedAt,
+        );
+
+        return changed ? readPacket(db, input.packetId) : null;
+      }),
+    recordPacketAssessment: (input: Parameters<DocumentProcessingStore["recordPacketAssessment"]>[0]) =>
+      transaction(async (db) => await db.run(
+        `UPDATE document_packets SET reason = $3, evidence = $4, groups_json = COALESCE($5, groups_json),
+           exclusions_json = COALESCE($6, exclusions_json), updated_at = $7
+         WHERE id = $1 AND assessment_rounds = $2 AND status = 'processing'`,
+        input.packetId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
+        input.groups ? JSON.stringify(input.groups) : null, input.exclusions ? JSON.stringify(input.exclusions) : null, input.updatedAt,
+      ) > 0),
+    failDocumentPacket: (input: Parameters<DocumentProcessingStore["failDocumentPacket"]>[0]) =>
+      transaction(async (db) => {
+        const changed = await db.run(
+          `UPDATE document_packets SET status = 'failed', error_code = $4, error_message = $2, updated_at = $3
+           WHERE id = $1 AND status NOT IN ('completed', 'failed') AND ($5::text IS NULL OR status = $5)`,
+          input.packetId, input.reason.slice(0, 2000), input.updatedAt, input.errorCode ?? 'packet_processing_failed', input.expectedStatus ?? null,
+        );
+
+        if (!changed) return false;
+        await storeAbandonedChildIntents(db, input.packetId);
+        await db.run("UPDATE document_packet_children SET state = 'deleted' WHERE packet_id = $1 AND state = 'reserved'", input.packetId);
+
+        return true;
+      }),
+    holdDocumentPacket: (input: Parameters<DocumentProcessingStore["holdDocumentPacket"]>[0]) =>
+      transaction(async (db) => await db.run(
+        `UPDATE document_packets SET status = 'awaiting_review', reason = $2, updated_at = $3
+         WHERE id = $1 AND plan_accepted = 0 AND status IN ('queued', 'processing')`,
+        input.packetId, input.reason.slice(0, 2000), input.updatedAt,
+      ) > 0),
+    acceptDocumentPacketPlan: (input: Parameters<DocumentProcessingStore["acceptDocumentPacketPlan"]>[0]) =>
+      transaction(async (db) => {
+        if (!await lockPacket(db, input.packetId)) return null;
+        const packet = await readPacket(db, input.packetId);
+
+        if (!packet || packet.plan_accepted || packet.plan_revision !== input.revision ||
+          (input.manual ? packet.status !== "awaiting_review" : !["queued", "processing"].includes(packet.status))) return null;
+
+        if (!input.manual && (input.expectedRound === undefined || input.expectedRound < 1 || packet.assessment_rounds !== input.expectedRound)) return null;
+
+        const plan = validateSplitPlan(
+          input.groups,
+          input.exclusions.map((exclusion) => ({ ...exclusion, verified_blank: exclusion.verified_blank === true })),
+          packet.selected_pages,
+          packet.processing_policy.enable_smart_splitting && packet.processing_policy.exclude_blank_pages,
+          input.manual,
+        );
+
+        const noDocuments = plan.groups.length === 0;
+
+        if (noDocuments) {
+          const verified = new Set(input.manual && input.verifiedBlankPages
+            ? input.verifiedBlankPages
+            : packet.plan.exclusions.flatMap((exclusion) => exclusion.verified_blank ? [exclusion.page] : []));
+
+          if (plan.exclusions.some((exclusion) => !verified.has(exclusion.page))) {
+            throw new DocumentAssessmentValidationError("Zero-document completion requires independently verified blank pages");
+          }
+        }
+
+        await db.run(
+          `UPDATE document_packets SET status = $2, groups_json = $3, exclusions_json = $4, plan_accepted = 1,
+             plan_revision = plan_revision + 1, outcome = $5, updated_at = $6 WHERE id = $1`,
+          input.packetId, noDocuments ? "completed" : "materializing", JSON.stringify(plan.groups), JSON.stringify(plan.exclusions),
+          noDocuments ? "no_documents" : null, input.updatedAt,
+        );
+        const children = plan.groups.map((pages, position) => ({ id: newId("job"), position, pages: JSON.stringify(pages) }));
+        await db.run(
+          `INSERT INTO document_packet_children (packet_id, job_id, position, pages)
+           SELECT $1, id, position, pages FROM jsonb_to_recordset($2::jsonb) AS children(id text, position integer, pages text)`,
+          input.packetId, JSON.stringify(children),
+        );
+
+        return readPacket(db, input.packetId);
+      }),
+    reservePacketChildSource: (input: Parameters<DocumentProcessingStore["reservePacketChildSource"]>[0]) =>
+      transaction(async (db) => {
+        if ((await lockPacket(db, input.packetId))?.status !== "materializing") return false;
+        const child = await readChild(db, input.packetId, input.jobId);
+
+        if (child?.state !== "reserved" || child.source_file_key !== input.expectedSourceFileKey) return false;
+
+        await db.run(
+          `UPDATE document_packet_children SET source_file_key = $3, retained_object_key = $4 WHERE packet_id = $1 AND job_id = $2`,
+          input.packetId, input.jobId, input.sourceFileKey, input.retainedObjectKey ?? null,
+        );
+
+        if (child.source_file_key && child.source_file_key !== input.sourceFileKey) {
+          // A superseded PUT can still arrive after the reservation changes.
+          const notBefore = new Date(Date.parse(input.updatedAt) + 10 * 60_000).toISOString();
+
+          await db.run(
+            `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key, not_before) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (workspace_id, job_id, source_file_key) DO NOTHING`,
+            input.jobId, child.source_file_key, child.retained_object_key, notBefore,
+          );
+        }
+
+        return true;
+      }),
+    materializePacketChild: (input: Parameters<DocumentProcessingStore["materializePacketChild"]>[0]) =>
+      transaction(async (db) => {
+        if ((await lockPacket(db, input.packetId))?.status !== "materializing") return null;
+        const child = await readChild(db, input.packetId, input.jobId);
+
+        if (child?.state !== "reserved") return null;
+
+        if (child.source_file_key !== null && (child.source_file_key !== input.sourceFileKey || child.retained_object_key !== (input.retainedObjectKey ?? null))) return null;
+
+        if (input.sourceFilePageCount !== child.pages.length) {
+          throw new DocumentAssessmentValidationError("Derived source page count does not match its committed group");
+        }
+
+        const source = await db.get<{ retained: boolean }>(
+          `SELECT (${RETAINED_SOURCE_AVAILABLE_SQL}) AS retained FROM source_files s WHERE s.job_id = $1`,
+          input.packetId,
+        );
+
+        const queued = await createPostgresQueuedExtractionJob(db, {
+          jobId: input.jobId, templateId: child.template_id, templateVersion: child.template_version,
+          templateTags: child.template_tags, parentPacketId: input.packetId, sourcePages: child.pages,
+          sourceFileKey: input.sourceFileKey, sourceMimeType: "application/pdf", sourceName: child.source_name,
+          sourceFilePageCount: input.sourceFilePageCount, sourceRetained: source?.retained,
+          retainedObjectKey: input.retainedObjectKey, submittedAt: input.updatedAt,
+        });
+
+        await db.run(
+          `UPDATE document_packet_children SET state = 'materialized', source_file_key = $2, retained_object_key = $3 WHERE job_id = $1`,
+          input.jobId, input.sourceFileKey, input.retainedObjectKey ?? null,
+        );
+
+        return queued;
+      }),
+    finishPacketMaterialization: (input: Parameters<DocumentProcessingStore["finishPacketMaterialization"]>[0]) =>
+      transaction(async (db) => {
+        if ((await lockPacket(db, input.packetId))?.status !== "materializing") return false;
+
+        const changed = await db.run(
+          `UPDATE document_packets SET status = 'processing_children', updated_at = $2 WHERE id = $1
+           AND NOT EXISTS (SELECT 1 FROM document_packet_children WHERE packet_id = $1 AND state = 'reserved')`,
+          input.packetId, input.updatedAt,
+        );
+
+        if (changed) await settlePostgresDocumentPacket(db, input.packetId, input.updatedAt);
+
+        return changed > 0;
+      }),
+  };
+}

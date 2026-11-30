@@ -1,7 +1,7 @@
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 
 export type LocalLiveUpdateSocket = {
-  data?: { workspaceId?: string; isAuthorized?: () => boolean };
+  data?: { workspaceId?: string; isAuthorized?: () => Promise<boolean> };
   close?(code?: number, reason?: string): void;
   send(message: string): number;
 };
@@ -49,24 +49,12 @@ export type LocalLiveUpdateHub = ReturnType<typeof createLocalLiveUpdateHub>;
 export function createLocalLiveUpdateHub() {
   const socketsByWorkspace = new Map<string, Set<LocalLiveUpdateSocket>>();
   const openSockets = new Set<LocalLiveUpdateSocket>();
+  const authorizationQueues = new Map<LocalLiveUpdateSocket, Promise<void>>();
   const pendingSockets = new Set<LocalLiveUpdateSocket>();
   const delivery = { backpressured: 0, delivered: 0, dropped: 0, failed: 0 };
   let connectionsClosed = 0;
   let connectionsOpened = 0;
   let closed = false;
-
-  function authorize(workspaceId: string, socket: LocalLiveUpdateSocket): boolean {
-    try {
-      if (socket.data?.isAuthorized?.() ?? true) return true;
-    } catch {
-      // A failed access check must never leak the pending event.
-    }
-
-    unsubscribe({ workspaceId, socket });
-    socket.close?.(1008, "Workspace access ended");
-
-    return false;
-  }
 
   function unsubscribe({ workspaceId, socket }: { workspaceId: string; socket: LocalLiveUpdateSocket }): void {
     const sockets = socketsByWorkspace.get(workspaceId);
@@ -76,37 +64,76 @@ export function createLocalLiveUpdateHub() {
 
     if (sockets.size === 0) socketsByWorkspace.delete(workspaceId);
     pendingSockets.delete(socket);
+    authorizationQueues.delete(socket);
 
     if (openSockets.delete(socket)) connectionsClosed += 1;
   }
 
-  function deliver(workspaceId: string, event: LocalLiveUpdateEvent): void {
+  function deliver(workspaceId: string, event: LocalLiveUpdateEvent) {
     const sockets = socketsByWorkspace.get(workspaceId);
 
     if (!sockets?.size) return;
     const message = JSON.stringify({ version: 1, events: [event] });
+    const pending: Promise<void>[] = [];
 
     for (const socket of sockets) {
-      if (!authorize(workspaceId, socket)) continue;
+      const authorize = socket.data?.isAuthorized;
 
-      try {
-        const status = socket.send(message);
+      if (!authorize) {
+        send(workspaceId, socket, message);
+        continue;
+      }
 
-        if (status > 0) {
-          delivery.delivered += 1;
-        } else if (status === -1) {
-          delivery.backpressured += 1;
-          pendingSockets.add(socket);
-        } else {
-          delivery.dropped += 1;
-          unsubscribe({ workspaceId, socket });
-          socket.close?.(1011, "Live update delivery failed");
+      const previous = authorizationQueues.get(socket);
+
+      const next = (previous ?? Promise.resolve()).then(async () => {
+        if (!openSockets.has(socket)) return;
+        let authorized = false;
+
+        try {
+          authorized = await authorize();
+        } catch {
+          // A failed access check must never leak the pending event.
         }
-      } catch {
-        delivery.failed += 1;
+
+        if (!openSockets.has(socket)) return;
+
+        if (authorized) {
+          send(workspaceId, socket, message);
+        } else {
+          unsubscribe({ workspaceId, socket });
+          socket.close?.(1008, "Workspace access ended");
+        }
+      });
+
+      authorizationQueues.set(socket, next);
+      pending.push(next);
+      void next.finally(() => {
+        if (authorizationQueues.get(socket) === next) authorizationQueues.delete(socket);
+      }).catch(() => {});
+    }
+
+    if (pending.length) return Promise.allSettled(pending);
+  }
+
+  function send(workspaceId: string, socket: LocalLiveUpdateSocket, message: string) {
+    try {
+      const status = socket.send(message);
+
+      if (status > 0) {
+        delivery.delivered += 1;
+      } else if (status === -1) {
+        delivery.backpressured += 1;
+        pendingSockets.add(socket);
+      } else {
+        delivery.dropped += 1;
         unsubscribe({ workspaceId, socket });
         socket.close?.(1011, "Live update delivery failed");
       }
+    } catch {
+      delivery.failed += 1;
+      unsubscribe({ workspaceId, socket });
+      socket.close?.(1011, "Live update delivery failed");
     }
   }
 
@@ -120,7 +147,7 @@ export function createLocalLiveUpdateHub() {
       reason: LocalWorkspaceContextInvalidationReason;
       occurredAt: string;
     }) => {
-      deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt });
+      return deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt });
     },
     /** Lets producers skip building events nobody can receive. */
     observes: (workspaceId: string) => Boolean(socketsByWorkspace.get(workspaceId)?.size),
@@ -164,6 +191,7 @@ export function createLocalLiveUpdateHub() {
       socketsByWorkspace.clear();
       openSockets.clear();
       pendingSockets.clear();
+      authorizationQueues.clear();
       connectionsClosed += sockets.size;
 
       for (const socket of sockets) {
@@ -198,8 +226,6 @@ export function createLocalLiveUpdateHub() {
 
         return () => {};
       }
-
-      if (!authorize(workspaceId, socket)) return () => {};
 
       const sockets = socketsByWorkspace.get(workspaceId) ?? new Set<LocalLiveUpdateSocket>();
 

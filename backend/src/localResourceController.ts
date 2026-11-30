@@ -5,7 +5,6 @@ import { join } from "node:path";
 
 import type { LocalExtractionQueueSnapshot } from "./localExtractionQueue";
 import type { LocalMemoryPressureLevel } from "./localMemoryPressure";
-import { measureWorkspaceProductDatabaseStorage } from "./localWorkspaceProductDatabaseFiles";
 
 type GatewayOutcome = "failed" | "success" | "throttled" | "timeout";
 
@@ -18,8 +17,6 @@ type LocalResourceControllerSnapshot = {
     availableBytes: number | null;
     reserveBytes: number;
     sourceBytes: number;
-    sqliteBytes: number;
-    walBytes: number;
   };
   eventLoopLagMs: number;
   gateway: Record<GatewayOutcome, number>;
@@ -154,8 +151,6 @@ export function createLocalResourceController({
       availableBytes: null,
       reserveBytes: Math.max(0, Math.trunc(diskReserveBytes)),
       sourceBytes: 0,
-      sqliteBytes: 0,
-      walBytes: 0,
     },
     eventLoopLagMs: 0,
     gateway,
@@ -299,25 +294,16 @@ export function createLocalResourceController({
     return capacitySampling;
   };
 
-  // Database files are one flat directory and cheap to stat every minute. The Source tree grows
-  // with retained history, so its diagnostic total is walked far less often.
+  // The Source tree grows with retained history, so inventory it less often than disk capacity.
   const refreshStorageSample = async () => {
     await refreshDiskCapacity();
     const startedAt = now();
-    const inventorySources = startedAt - sourceInventoryAt >= normalizedSourceInventoryIntervalMs;
 
-    const [sourceBytes, databaseBytes] = await Promise.all([
-      inventorySources ? directoryBytes(join(stateDirectory, SOURCE_CACHE_DIRECTORY)) : null,
-      measureWorkspaceProductDatabaseStorage(stateDirectory),
-    ]);
-
-    if (sourceBytes !== null) {
-      state.disk.sourceBytes = sourceBytes;
+    if (startedAt - sourceInventoryAt >= normalizedSourceInventoryIntervalMs) {
+      state.disk.sourceBytes = await directoryBytes(join(stateDirectory, SOURCE_CACHE_DIRECTORY));
       sourceInventoryAt = startedAt;
     }
 
-    state.disk.sqliteBytes = databaseBytes.sqliteBytes;
-    state.disk.walBytes = databaseBytes.walBytes;
     storageSampledAt = now();
   };
 

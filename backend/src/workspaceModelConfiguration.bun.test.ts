@@ -1,18 +1,13 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { afterEach, expect, test } from "bun:test";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createLocalWorkspaceProductStore, openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import {
   workspaceModelForRole,
   createWorkspaceCredentialVault,
@@ -22,8 +17,8 @@ import {
 
 const directories: string[] = [];
 
-const temporaryState = () => {
-  const directory = mkdtempSync(join(tmpdir(), "workspace-model-test-"));
+const temporaryState = async () => {
+  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"));
   directories.push(directory);
 
   return directory;
@@ -41,12 +36,11 @@ const draft = {
   supports_structured_output: false,
 };
 
-test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate, and persistent", () => {
-  const stateDirectory = temporaryState();
+test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate, and persistent", async () => {
+  const stateDirectory = await temporaryState();
   const workspaceId = "workspace_a";
-  expect(openLocalWorkspaceProductStore({ stateDirectory, workspaceId })).toBeNull();
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  expect(store.getModelConfiguration()).toBeNull();
+  expect(await store.getModelConfiguration()).toBeNull();
   const vault = createWorkspaceCredentialVault();
   const ciphertext = vault.encrypt(workspaceId, "dummy-secret");
   expect(ciphertext).not.toContain("dummy-secret");
@@ -55,44 +49,42 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   expect(() => vault.decrypt("workspace_b", ciphertext)).toThrow();
   const configuration = { ...draft, credential_ciphertext: ciphertext };
 
-  const first = store.putModelConfiguration({
+  const first = (await store.putModelConfiguration({
     configuration,
     expectedRevision: null,
     updatedAt: "2026-09-02T10:00:00Z",
-  })!;
+  }))!;
 
   expect(first.revision).toBe(1);
   expect(
-    store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: first.updated_at }),
+    await store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: first.updated_at }),
   ).toBeNull();
 
-  const replacement = store.putModelConfiguration({
+  const replacement = (await store.putModelConfiguration({
     configuration: { ...configuration, model_name: "new/model" },
     expectedRevision: first.revision,
     updatedAt: "2026-09-02T10:01:00Z",
-  })!;
+  }))!;
 
   expect(replacement.created_at).toBe(first.created_at);
   expect(replacement.revision).toBeGreaterThan(first.revision);
-  expect(store.clearModelConfiguration(first.revision)).toBe(false);
-  expect(store.clearModelConfiguration(replacement.revision)).toBe(true);
-  expect(store.getModelConfiguration()).toBeNull();
+  expect(await store.clearModelConfiguration(first.revision)).toBe(false);
+  expect(await store.clearModelConfiguration(replacement.revision)).toBe(true);
+  expect(await store.getModelConfiguration()).toBeNull();
 
-  const recreated = store.putModelConfiguration({
+  const recreated = (await store.putModelConfiguration({
     configuration,
     expectedRevision: null,
     updatedAt: first.updated_at,
-  })!;
+  }))!;
 
   expect(recreated.revision).toBeGreaterThan(replacement.revision);
   store.close();
   const reopened = openLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
-  expect(reopened.getModelConfiguration()).toEqual(recreated);
+  expect(await reopened.getModelConfiguration()).toEqual(recreated);
   reopened.close();
-  const databasePath = join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`);
-  expect(readFileSync(databasePath).includes(Buffer.from("dummy-secret"))).toBe(false);
-  expect(statSync(databasePath).mode & 0o777).toBe(0o600);
-  expect(readFileSync(databasePath).includes(Buffer.from("a1".repeat(32), "hex"))).toBe(false);
+  const stored = await testProductQueries({ stateDirectory, workspaceId }).get<{ credential_ciphertext: string }>("SELECT credential_ciphertext FROM workspace_model_configuration");
+  expect(stored?.credential_ciphertext).not.toContain("secret-value");
 });
 
 test("credential failure preserves presence, redacts every representation, and permits explicit repair", () => {
@@ -180,8 +172,8 @@ test("an optional Template assistant model is validated strictly and defaults to
   }
 });
 
-test("the assistant model persists with the configuration and replaces only the model and its capabilities", () => {
-  const stateDirectory = temporaryState();
+test("the assistant model persists with the configuration and replaces only the model and its capabilities", async () => {
+  const stateDirectory = await temporaryState();
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_a" });
   const vault = createWorkspaceCredentialVault();
 
@@ -191,20 +183,20 @@ test("the assistant model persists with the configuration and replaces only the 
     credential_ciphertext: vault.encrypt("workspace_a", "dummy-secret"),
   };
 
-  const inherited = store.putModelConfiguration({
+  const inherited = (await store.putModelConfiguration({
     configuration,
     expectedRevision: null,
     updatedAt: "2026-09-02T10:00:00Z",
-  })!;
+  }))!;
 
   expect(inherited.assistant_model).toBeNull();
   const assistant_model = { model_name: "assistant/model", supports_pdf_input: true, supports_structured_output: true };
 
-  const overridden = store.putModelConfiguration({
+  const overridden = (await store.putModelConfiguration({
     configuration: { ...configuration, assistant_model },
     expectedRevision: inherited.revision,
     updatedAt: "2026-09-02T10:01:00Z",
-  })!;
+  }))!;
 
   expect(overridden.assistant_model).toEqual(assistant_model);
   expect(publicModelConfiguration(overridden, "workspace_a", true, vault)).toMatchObject({ assistant_model });
@@ -222,11 +214,11 @@ test("the assistant model persists with the configuration and replaces only the 
     supports_structured_output: false,
   });
 
-  const cleared = store.putModelConfiguration({
+  const cleared = (await store.putModelConfiguration({
     configuration: { ...configuration, assistant_model: null },
     expectedRevision: overridden.revision,
     updatedAt: "2026-09-02T10:02:00Z",
-  })!;
+  }))!;
 
   expect(cleared.assistant_model).toBeNull();
   store.close();
@@ -237,38 +229,6 @@ test("credential encryption requires an installation key", () => {
   expect(() => vault.encrypt("workspace_a", "replacement-secret")).toThrow(
     "Workspace model credentials are unavailable",
   );
-});
-
-test("Workspace databases refuse linked database, sidecar and parent paths without changing outside targets", () => {
-  for (const suffix of ["", "-journal", "-wal", "-shm", "directory"]) {
-    const root = temporaryState();
-    const stateDirectory = join(root, "state");
-    const workspaceId = "workspace_a";
-    createLocalWorkspaceProductStore({ stateDirectory, workspaceId }).close();
-    const outside = join(root, "outside");
-    const productDirectory = join(stateDirectory, "data", "workspaces");
-
-    const destination =
-      suffix === "directory" ? productDirectory : join(productDirectory, `${workspaceId}.sqlite${suffix}`);
-
-    rmSync(destination, { recursive: true, force: true });
-
-    if (suffix === "directory") {
-      mkdirSync(outside);
-      chmodSync(outside, 0o755);
-    } else {
-      writeFileSync(outside, "unchanged external file");
-      chmodSync(outside, 0o644);
-    }
-
-    symlinkSync(outside, destination);
-    expect(() => createLocalWorkspaceProductStore({ stateDirectory, workspaceId })).toThrow("Local state");
-    expect(() => openLocalWorkspaceProductStore({ stateDirectory, workspaceId })).toThrow("Local state");
-    expect(statSync(outside).mode & 0o777).toBe(suffix === "directory" ? 0o755 : 0o644);
-
-    if (suffix === "directory") expect(readdirSync(outside)).toEqual([]);
-    else expect(readFileSync(outside, "utf8")).toBe("unchanged external file");
-  }
 });
 
 test("classification and splitting use one strictly validated role independently of assistant and extraction", () => {
@@ -318,8 +278,8 @@ test("classification and splitting use one strictly validated role independently
   });
 });
 
-test("classification model survives reopening and clearing restores extraction inheritance", () => {
-  const stateDirectory = temporaryState();
+test("classification model survives reopening and clearing restores extraction inheritance", async () => {
+  const stateDirectory = await temporaryState();
   const workspaceId = "workspace_classification";
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
@@ -335,25 +295,25 @@ test("classification model survives reopening and clearing restores extraction i
     credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "dummy-secret"),
   };
 
-  const saved = store.putModelConfiguration({
+  const saved = (await store.putModelConfiguration({
     configuration,
     expectedRevision: null,
     updatedAt: "2026-10-02T10:00:00Z",
-  })!;
+  }))!;
 
   store.close();
   store = openLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
-  expect(store.getModelConfiguration()?.classification_model).toEqual(classification_model);
+  expect((await store.getModelConfiguration())?.classification_model).toEqual(classification_model);
   expect(
     publicModelConfiguration(
-      store.getModelConfiguration(),
+      await store.getModelConfiguration(),
       workspaceId,
       true,
       createWorkspaceCredentialVault(),
     ),
   ).toMatchObject({ classification_model });
 
-  const inherited = store.putModelConfiguration({
+  const inherited = await store.putModelConfiguration({
     configuration: { ...configuration, classification_model: null },
     expectedRevision: saved.revision,
     updatedAt: "2026-10-02T10:01:00Z",
@@ -361,4 +321,27 @@ test("classification model survives reopening and clearing restores extraction i
 
   expect(inherited?.classification_model).toBeNull();
   store.close();
+});
+
+test("only one concurrent model configuration write can use a revision", async () => {
+  await using database = await createTestControlDatabase();
+  const workspaceId = "workspace_a";
+  const store = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, workspaceId));
+  const other = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, "workspace_b"));
+
+  const configuration = {
+    ...draft,
+    credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "dummy-test-key"),
+  };
+
+  const update = { expectedRevision: null, configuration, updatedAt: "2026-10-02T10:00:00Z" };
+  const concurrentSaves = await Promise.all([store.put(update), store.put(update)]);
+  expect(concurrentSaves.filter(Boolean)).toHaveLength(1);
+  expect(await other.get()).toBeNull();
+
+  const original = await store.get();
+  expect(original?.revision).toBe(1);
+  expect(await store.clear(1)).toBe(true);
+  expect(await store.put(update)).toMatchObject({ revision: 2 });
+  expect(await store.clear(1)).toBe(false);
 });

@@ -33,7 +33,7 @@ export async function publishLocalRetainedSourceObject({
   onUploadFailure: (failure: RetainedSourceObjectFailure) => never;
 }): Promise<string> {
   try {
-    manifest.prepare({ objectKey, destinationId: destination.id, workspaceId, ownerKind, ownerId, byteSize: file.size });
+    await manifest.prepare({ objectKey, destinationId: destination.id, workspaceId, ownerKind, ownerId, byteSize: file.size });
   } catch (error) {
     onPrepareFailure?.({ error });
     throw error;
@@ -43,7 +43,7 @@ export async function publishLocalRetainedSourceObject({
     await destination.store.put({ key: objectKey, file, mimeType });
     signal.throwIfAborted();
   } catch (error) {
-    manifest.markDeleting({ objectKey });
+    await manifest.markDeleting({ objectKey });
 
     return onUploadFailure({ error });
   }

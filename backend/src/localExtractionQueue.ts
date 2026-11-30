@@ -53,6 +53,7 @@ export type LocalExtractionQueue = {
   scheduleTransient(task: LocalTransientExtractionTask): TransientAdmission;
   discardTransient(owner: string): void;
   setMaxConcurrent(maxConcurrent: number): void;
+  recheckWorkspaceLimits(): void;
   snapshot(): LocalExtractionQueueSnapshot;
   subscribe(handler: (job: LocalQueuedExtractionJob, capacity: LocalProcessingCapacity) => void | Promise<void>): () => void;
   waitForIdle(): Promise<void>;
@@ -530,6 +531,7 @@ export function createLocalExtractionQueue({
       pump();
       settleIdle();
     },
+    recheckWorkspaceLimits: pump,
     setMaxConcurrent: (value) => {
       if (!Number.isSafeInteger(value) || value < 0) {
         throw new Error("Extraction concurrency must be a non-negative integer");

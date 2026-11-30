@@ -115,6 +115,9 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run lint
 
+      - name: Start managed PostgreSQL and RustFS
+        run: bun run services
+
       - name: Test development tooling
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run test:tooling
@@ -122,9 +125,6 @@ jobs:
       - name: Build application
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run build
-
-      - name: Start managed PostgreSQL and RustFS
-        run: bun run services
 
       - name: Check storage against managed services
         run: bun run test:services
@@ -456,6 +456,9 @@ jobs:
 
       - name: Install Chromium and system dependencies
         run: bunx playwright install --with-deps chromium
+
+      - name: Start managed PostgreSQL and RustFS
+        run: bun run services
 
       - name: Run isolated browser journey
         run: bun run test:e2e

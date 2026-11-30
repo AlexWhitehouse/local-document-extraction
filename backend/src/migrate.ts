@@ -1,23 +1,17 @@
-import { createLocalAuthRuntime } from "./localAuthRuntime";
-import { localBrowserOrigin, readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
-import { retireGlobalModelConfiguration } from "./retireGlobalModelConfiguration";
+import { ensureLocalStateDirectories } from "./localRuntime";
+import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
+import { migratePostgresInstallation } from "./localPostgresMigrations";
 
 const configuration = readLocalConfiguration();
 
 requireInstallationSecrets(configuration);
 
-const { stateDirectory } = configuration;
+const { postgresUrl, stateDirectory } = configuration;
 
-const runtime = await createLocalAuthRuntime({
-  ...configuration.auth,
-  // Migration does not bind a listener; ephemeral ports resolve at server startup.
-  baseURL: configuration.auth.baseURL || localBrowserOrigin(configuration.host, configuration.port),
-  email: configuration.email,
-  stateDirectory,
-});
+if (!postgresUrl) throw new Error("PostgreSQL must be configured before migrating the installation.");
 
-runtime.close();
+await ensureLocalStateDirectories(stateDirectory);
 
-await retireGlobalModelConfiguration(stateDirectory);
+await migratePostgresInstallation(postgresUrl, configuration.auth.secret, machineConfigurationEnvironment());
 
 console.info(`Local state is initialized at ${stateDirectory}`);

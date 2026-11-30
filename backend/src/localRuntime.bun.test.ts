@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, mock } from "bun:test";
 
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
-import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 const temporaryDirectories: string[] = [];
 
@@ -13,7 +14,7 @@ afterEach(async () => {
 });
 
 async function createTemporaryDirectory(prefix: string): Promise<string> {
-  const directory = await mkdtemp(join(tmpdir(), prefix));
+  const directory = await createTestProductDirectory(join(tmpdir(), prefix));
   temporaryDirectories.push(directory);
 
   return directory;
@@ -35,7 +36,7 @@ describe("local Bun runtime", () => {
 
     await ensureLocalStateDirectories(stateDirectory);
 
-    const directories = ["data", "data/workspaces", "mail", "analytics"];
+    const directories = ["data", "mail", "analytics"];
 
     await Promise.all(
       directories.map(async (directory) => {

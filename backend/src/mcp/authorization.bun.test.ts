@@ -1,8 +1,9 @@
 import { createInstallationSourceFiles } from "../installationSourceFiles";
 import { testObjectStorage } from "../testing/installationObjectStorage";
+import { createLocalWorkspaceProductStoreRegistry } from "../localWorkspaceProductStoreRegistry";
+import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { createWorkspaceInvitationEmails } from "../workspaceInvitationEmails";
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,6 @@ import type { LocalMailMessage } from "../localMailSink";
 import { createMcpOperationStore } from "./operations";
 import { actorFor } from "./grants";
 import { actorCanReadCosts } from "../localActor";
-import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
@@ -26,7 +26,7 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 async function fixture() {
   const stateDirectory = await mkdtemp(join(tmpdir(), "mcp-auth-test-"));
   await ensureLocalStateDirectories(stateDirectory);
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => fetchApplication(request) });
   const origin = server.url.origin;
@@ -34,16 +34,19 @@ async function fixture() {
 
   const messages: LocalMailMessage[] = [];
 
-  const auth = await createLocalAuth({ database, baseURL: origin,
+  const auth = await createLocalAuth({ pool: database.pool, baseURL: origin,
     secret: randomBytes(32).toString("hex"), mailSink: { capture: async (message) => { messages.push(message); } },
     mcp: { enabled: true, sensitiveActions: true },
   });
 
   const control = createLocalWorkspaceControl(database, { baseURL: origin });
   const invitationEmails = createWorkspaceInvitationEmails({ database, control, provider: "local", from: { email: "no-reply@example.com", name: "Document Extraction" }, mailSink: { capture: async (message) => { messages.push(message); } } });
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
+  cleanups.push(async () => registry.closeAll());
   const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
-  fetchApplication = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory, invitationEmails });
-  cleanups.push(async () => { await server.stop(true); database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
+  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory, invitationEmails, productStoreRegistry: registry });
+  fetchApplication = application;
+  cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string, method = body ? "POST" : "GET") {
     const headers = new Headers({ origin });
@@ -65,7 +68,7 @@ async function fixture() {
   expect(signup.status).toBe(200);
   const cookie = signup.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
   const signedUp = z.object({ user: z.object({ id: z.string() }) }).parse(await signup.json());
-  const workspace = control.listAcceptedWorkspaces({ userId: signedUp.user.id })[0]!;
+  const workspace = (await control.listAcceptedWorkspaces({ userId: signedUp.user.id }))[0]!;
 
   const registered = await request("/api/auth/oauth2/register", { client_name: "Test client", client_uri: "https://declared.example", redirect_uris: [callback],
     token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
@@ -116,7 +119,7 @@ async function fixture() {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
   }
 
-  return { auth, control, database, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, sourceFileStore, userId: signedUp.user.id };
+  return { sourceFileStore, auth, control, database, messages, request, authorize, connect, mcp, cookie, origin, client, callback, workspace, stateDirectory, registry, userId: signedUp.user.id };
 }
 
 test("real OAuth PKCE flow grants one workspace, rotates refresh, and revokes issued tokens immediately", async () => {
@@ -131,7 +134,7 @@ test("real OAuth PKCE flow grants one workspace, rotates refresh, and revokes is
 
   expect(refreshed.status).toBe(200);
   const next = z.object({ access_token: z.string(), refresh_token: z.string() }).parse(await refreshed.json());
-  const grants = app.auth.mcp!.grants.list(app.userId);
+  const grants = await app.auth.mcp!.grants.list(app.userId);
   expect(grants).toHaveLength(1);
   const revoked = await app.request(`/v1/mcp/connections/${grants[0]!.id}`, undefined, app.cookie, "DELETE");
   expect(revoked.status).toBe(200);
@@ -157,8 +160,9 @@ test("MCP discovery challenges have no workspace data and bearer tokens cannot b
   const token = await app.connect();
   const session = await app.auth.getSession(new Request(app.origin, { headers: { cookie: app.cookie, authorization: `Bearer ${token.access_token}` } }));
   expect(session).toBeNull();
+  const [original] = await app.auth.mcp!.grants.list(app.userId);
   const other = await app.connect();
-  app.auth.mcp!.grants.revoke(app.auth.mcp!.grants.list(app.userId).find((grant) => grant.id !== app.auth.mcp!.grants.list(app.userId)[0]!.id)!.id, app.userId);
+  await app.auth.mcp!.grants.revoke(original!.id, app.userId);
   expect((await app.mcp(other.access_token)).status).toBe(200);
 });
 
@@ -194,7 +198,7 @@ test("scopes are enforced on direct calls and a reduced grant cannot replay prio
   const denied = await app.mcp(token.access_token, "list_documents");
   expect(denied.status).toBe(403);
   expect(denied.headers.get("www-authenticate")).toContain('scope="documents:read"');
-  app.database.query("UPDATE mcp_grants SET scopes_json = ? WHERE user_id = ?").run('["workspace:read"]', app.userId);
+  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE user_id = $2", '["workspace:read"]', app.userId);
   expect((await app.mcp(token.access_token, "create_template", args)).status).toBe(403);
   expect((await app.mcp(token.access_token, "workspace_context", { workspace_id: "forged" })).status).toBe(200);
   const forged = await app.mcp(token.access_token, "workspace_context", { workspace_id: "forged" });
@@ -222,7 +226,7 @@ test("declining offline access issues only a five-minute token without widening 
   expect(token.expires_in).toBeLessThanOrEqual(300);
   expect(token.expires_in).toBeGreaterThan(0);
   expect(token.scope).toBe("workspace:read");
-  expect(app.auth.mcp!.grants.list(app.userId)[0]!.scopes).toEqual(["workspace:read"]);
+  expect((await app.auth.mcp!.grants.list(app.userId))[0]!.scopes).toEqual(["workspace:read"]);
 });
 
 test("expired persisted browser sessions stop session-bound tokens and captured browser authority", async () => {
@@ -230,11 +234,11 @@ test("expired persisted browser sessions stop session-bound tokens and captured 
   const online = await app.connect("workspace:read");
   const offline = await app.connect();
   const session = await app.auth.getSession(new Request(app.origin, { headers: { cookie: app.cookie } }));
-  expect(session?.isActive?.()).toBe(true);
+  expect(await session?.isActive?.()).toBe(true);
   expect((await app.mcp(online.access_token)).status).toBe(200);
-  expect(app.database.query<{ storage: string }, []>("SELECT typeof(expiresAt) AS storage FROM session LIMIT 1").get()!.storage).toBe("text");
-  app.database.query("UPDATE session SET expiresAt = ? WHERE userId = ?").run(new Date(Date.now() - 1000).toISOString(), app.userId);
-  expect(session?.isActive?.()).toBe(false);
+  expect((await app.database.get<{ storage: string }>("SELECT pg_typeof(\"expiresAt\")::text AS storage FROM \"session\" LIMIT 1"))!.storage).toBe("timestamp with time zone");
+  await app.database.run("UPDATE \"session\" SET \"expiresAt\" = $1 WHERE \"userId\" = $2", new Date(Date.now() - 1000).toISOString(), app.userId);
+  expect(await session?.isActive?.()).toBe(false);
   expect((await app.mcp(online.access_token)).status).toBe(403);
   expect((await app.mcp(offline.access_token)).status).toBe(200);
 });
@@ -243,17 +247,17 @@ test("timed bans block offline tokens, refresh and captured browser authority un
   const app = await fixture();
   const token = await app.connect();
   const session = await app.auth.getSession(new Request(app.origin, { headers: { cookie: app.cookie } }));
-  expect(session?.isActive?.()).toBe(true);
-  app.database.query("UPDATE user SET banned = 1, banExpires = ? WHERE id = ?").run(new Date(Date.now() + 60_000).toISOString(), app.userId);
-  expect(session?.isActive?.()).toBe(false);
+  expect(await session?.isActive?.()).toBe(true);
+  await app.database.run("UPDATE \"user\" SET banned = true, \"banExpires\" = $1 WHERE id = $2", new Date(Date.now() + 60_000).toISOString(), app.userId);
+  expect(await session?.isActive?.()).toBe(false);
   expect((await app.mcp(token.access_token)).status).toBe(403);
 
   const refresh = await app.request("/api/auth/oauth2/token", { grant_type: "refresh_token", client_id: app.client.client_id,
     refresh_token: token.refresh_token!, resource: `${app.origin}/mcp` });
 
   expect(refresh.ok).toBe(false);
-  app.database.query("UPDATE user SET banExpires = ? WHERE id = ?").run(new Date(Date.now() - 1000).toISOString(), app.userId);
-  expect(session?.isActive?.()).toBe(true);
+  await app.database.run("UPDATE \"user\" SET \"banExpires\" = $1 WHERE id = $2", new Date(Date.now() - 1000).toISOString(), app.userId);
+  expect(await session?.isActive?.()).toBe(true);
   expect((await app.mcp(token.access_token)).status).toBe(200);
 });
 
@@ -278,7 +282,7 @@ test("impersonated sessions cannot deny consent, approve or deny actions, or upl
 
   const upload = await output(await app.mcp(token.access_token, "request_document_upload"));
   const authorization = await app.authorize("workspace:read");
-  app.database.query("UPDATE session SET impersonatedBy = ? WHERE userId = ?").run("admin-reviewer", app.userId);
+  await app.database.run("UPDATE \"session\" SET \"impersonatedBy\" = $1 WHERE \"userId\" = $2", "admin-reviewer", app.userId);
 
   for (const decision of ["approve", "deny"]) {
     const response = await app.request(`/v1/mcp/approvals/${z.string().parse(proposal.request_id)}`, { decision }, app.cookie);
@@ -296,11 +300,11 @@ test("impersonated sessions cannot deny consent, approve or deny actions, or upl
 test("live bans, membership loss and the off switch reject already-issued tokens", async () => {
   const app = await fixture();
   const token = await app.connect();
-  app.database.query("UPDATE user SET banned = 1 WHERE id = ?").run(app.userId);
+  await app.database.run("UPDATE \"user\" SET banned = true WHERE id = $1", app.userId);
   expect((await app.mcp(token.access_token)).status).toBe(403);
-  app.database.query("UPDATE user SET banned = 0 WHERE id = ?").run(app.userId);
+  await app.database.run("UPDATE \"user\" SET banned = false WHERE id = $1", app.userId);
   expect((await app.mcp(token.access_token)).status).toBe(200);
-  app.database.query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
+  await app.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect((await app.mcp(token.access_token)).status).toBe(403);
   app.auth.mcp!.configuration.enabled = false;
   expect((await app.mcp(token.access_token)).status).toBe(404);
@@ -308,7 +312,7 @@ test("live bans, membership loss and the off switch reject already-issued tokens
   const connections = await app.request("/v1/mcp/connections", undefined, app.cookie);
   expect(connections.status).toBe(200);
   expect(z.object({ enabled: z.boolean() }).parse(await connections.json()).enabled).toBe(false);
-  const grant = app.auth.mcp!.grants.list(app.userId)[0]!;
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
   expect((await app.request(`/v1/mcp/connections/${grant.id}`, undefined, app.cookie, "DELETE")).status).toBe(200);
 });
 
@@ -335,9 +339,9 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   expect(retry.status).toBe("completed");
   const changed = await app.mcp(token.access_token, "request_action_approval", { operation_id: "rename-exact-input", request: { action: "workspace.rename", name: "Approved name" } });
   const staleId = z.string().parse((await output(changed)).request_id);
-  app.control.renameWorkspace({ workspaceId: app.workspace.id, userId: app.userId, name: "Someone else's edit" });
+  await app.control.renameWorkspace({ workspaceId: app.workspace.id, userId: app.userId, name: "Someone else's edit" });
   expect((await app.request(`/v1/mcp/approvals/${staleId}`, { decision: "approve" }, app.cookie)).status).toBe(409);
-  const audit = JSON.stringify(app.database.query("SELECT * FROM mcp_security_activity").all());
+  const audit = JSON.stringify(await app.database.all("SELECT * FROM mcp_security_activity"));
   expect(audit).not.toContain(secret);
   expect(audit).not.toContain(token.access_token);
 });
@@ -346,13 +350,14 @@ test("Document deletion approval erases the Document and commits the job_id rece
   const app = await fixture();
   const token = await app.connect("workspace:read documents:delete");
   const jobId = "job_approved_deletion";
-  const { stateDirectory, workspace: { id: workspaceId } } = app;
+  const { workspace: { id: workspaceId } } = app;
   const files = app.sourceFileStore;
   const sourceFileKey = await files.write({ workspaceId, jobId, mimeType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) });
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const lease = app.registry.acquire({ workspaceId })!;
+  const { store } = lease;
 
   try {
-    store.createQueuedExtractionJob({ jobId, templateId: null, templateVersion: null,
+    await store.createQueuedExtractionJob({ jobId, templateId: null, templateVersion: null,
       sourceFileKey, sourceMimeType: "image/png", sourceName: "approved.png",
       sourceFilePageCount: 1, submittedAt: new Date().toISOString() });
 
@@ -363,17 +368,17 @@ test("Document deletion approval erases the Document and commits the job_id rece
     const approvalId = z.string().parse(proposal.request_id);
     const path = `/v1/mcp/approvals/${approvalId}`;
     const receipt = { deleted: true, job_id: jobId };
-    expect(store.getExtractionJob(jobId)).not.toBeNull();
-    expect(store.getMcpOperationReceipt(approvalId)).toBeNull();
+    expect(await store.getExtractionJob(jobId)).not.toBeNull();
+    expect(await store.getMcpOperationReceipt(approvalId)).toBeNull();
 
     const approval = await app.request(path, { decision: "approve" }, app.cookie);
     expect(approval.status, await approval.clone().text()).toBe(200);
     expect(await approval.json()).toMatchObject({ status: "completed", result: receipt });
-    expect(store.getExtractionJob(jobId)).toBeNull();
-    expect(store.getMcpOperationReceipt(approvalId)).toEqual(receipt);
+    expect(await store.getExtractionJob(jobId)).toBeNull();
+    expect(await store.getMcpOperationReceipt(approvalId)).toEqual(receipt);
     await expect(files.read(sourceFileKey)).resolves.toBeNull();
   } finally {
-    store.close();
+    lease.release();
   }
 });
 
@@ -388,8 +393,8 @@ test("member approval preflight returns control errors and preserves successful 
     const signup = await app.request("/api/auth/sign-up/email", { name, email, password: "StrongPass1!" });
     expect(signup.status).toBe(200);
     const { user } = z.object({ user: z.object({ id: z.string() }) }).parse(await signup.json());
-    const invitation = app.control.createInvitation({ workspaceId, inviterUserId: actorUserId, email, role });
-    app.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email });
+    const invitation = await app.control.createInvitation({ workspaceId, inviterUserId: actorUserId, email, role });
+    await app.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email });
 
     return user.id;
   }
@@ -407,7 +412,7 @@ test("member approval preflight returns control errors and preserves successful 
   async function expectRefusal(operationId: string, targetUserId: string, action: string, code: string, message: string) {
     const result = await readToolResult(await requestApproval(operationId, targetUserId, action));
     expect(result).toMatchObject({ isError: true, structuredContent: { error: { code, message } } });
-    expect(app.database.query("SELECT 1 FROM mcp_operations WHERE idempotency_key = ?").get(operationId)).toBeNull();
+    expect(await app.database.get("SELECT 1 FROM mcp_operations WHERE idempotency_key = $1", operationId)).toBeNull();
   }
 
   const forbidden = "Workspace member action is not permitted";
@@ -419,17 +424,17 @@ test("member approval preflight returns control errors and preserves successful 
   expect(transferred.status).toBe(200);
   expect(await transferred.json()).toMatchObject({ status: "completed", result: { role: "owner" } });
 
-  const ownerAction = (targetUserId: string, action: string) => app.control.applyWorkspaceMemberAction({ workspaceId, actorUserId: newOwner, targetUserId, action });
-  ownerAction(member, "make_admin");
+  const ownerAction = async (targetUserId: string, action: string) => await app.control.applyWorkspaceMemberAction({ workspaceId, actorUserId: newOwner, targetUserId, action });
+  await ownerAction(member, "make_admin");
   await expectRefusal("remove-peer-admin", member, "remove_user", "forbidden", forbidden);
-  ownerAction(member, "make_member");
+  await ownerAction(member, "make_member");
   await expectRefusal("promote-as-admin", member, "make_admin", "forbidden", forbidden);
   await expectRefusal("transfer-as-admin", member, "make_owner", "forbidden", forbidden);
 
   const stale = await output(await requestApproval("remove-stale-member", member, "remove_user"));
-  ownerAction(member, "make_admin");
+  await ownerAction(member, "make_admin");
   expect((await app.request(`/v1/mcp/approvals/${stale.request_id}`, { decision: "approve" }, app.cookie)).status).toBe(409);
-  ownerAction(member, "make_member");
+  await ownerAction(member, "make_member");
 
   const proposal = await output(await requestApproval("remove-member", member, "remove_user"));
   const removed = await app.request(`/v1/mcp/approvals/${proposal.request_id}`, { decision: "approve" }, app.cookie);
@@ -437,7 +442,7 @@ test("member approval preflight returns control errors and preserves successful 
   expect(await removed.json()).toMatchObject({ status: "completed", result: { role: null } });
   expect(await output(await requestApproval("remove-member", member, "remove_user"))).toMatchObject({ status: "completed", request_id: proposal.request_id });
 
-  ownerAction(actorUserId, "make_member");
+  await ownerAction(actorUserId, "make_member");
   await expectRefusal("remove-as-member", newOwner, "remove_user", "forbidden", forbidden);
   expect(await output(await app.mcp(access_token, "list_members"))).toMatchObject({ members: expect.arrayContaining([
     expect.objectContaining({ user_id: actorUserId, role: "member" }),
@@ -455,7 +460,7 @@ test("approval details and repeated decisions require current grant, scope and w
   const path = `/v1/mcp/approvals/${approval.request_id}`;
   expect((await app.request(path, undefined, app.cookie)).status).toBe(200);
   expect((await app.request(path, { decision: "approve" }, app.cookie)).status).toBe(200);
-  const grant = app.auth.mcp!.grants.list(app.userId)[0]!;
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
 
   async function assertDenied() {
     for (const body of [undefined, { decision: "approve" }]) {
@@ -466,13 +471,13 @@ test("approval details and repeated decisions require current grant, scope and w
     }
   }
 
-  app.database.query("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
+  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   await assertDenied();
-  app.database.query("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
-  app.database.query("UPDATE mcp_grants SET scopes_json = ? WHERE id = ?").run(JSON.stringify(["workspace:read"]), grant.id);
+  await app.database.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
   await assertDenied();
-  app.database.query("UPDATE mcp_grants SET scopes_json = ? WHERE id = ?").run(JSON.stringify(grant.scopes), grant.id);
-  app.auth.mcp!.grants.revoke(grant.id, app.userId);
+  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(grant.scopes), grant.id);
+  await app.auth.mcp!.grants.revoke(grant.id, app.userId);
   await assertDenied();
 });
 
@@ -484,7 +489,7 @@ test("pending approval details are unavailable after workspace membership ends",
     operation_id: "approval-removed-member", request: { action: "workspace.rename", name: "Confidential project" },
   }));
 
-  app.database.query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
+  await app.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   const response = await app.request(`/v1/mcp/approvals/${approval.request_id}`, undefined, app.cookie);
   expect(response.status).toBe(403);
   expect(await response.text()).not.toContain("Confidential project");
@@ -528,7 +533,7 @@ test("registration rejects unsafe callback URLs and invalid callback lists", asy
     expect(await response.json()).toMatchObject({ error: "invalid_redirect_uri" });
   }
 
-  expect(app.database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM oauthClient").get()!.count).toBe(1);
+  expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM \"oauthClient\""))!.count).toBe(1);
 });
 
 test("OAuth requires the client's exact registered callback and PKCE after open registration", async () => {
@@ -614,7 +619,7 @@ test("two users and two workspaces cannot substitute grants, objects or approval
   const signup = await app.request("/api/auth/sign-up/email", { name: "Other", email: "other@example.com", password: "StrongPass1!" });
   const otherCookie = signup.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
   const otherUser = z.object({ user: z.object({ id: z.string() }) }).parse(await signup.json()).user;
-  const otherWorkspace = app.control.listAcceptedWorkspaces({ userId: otherUser.id })[0]!;
+  const otherWorkspace = (await app.control.listAcceptedWorkspaces({ userId: otherUser.id }))[0]!;
 
   const created = await fetch(`${app.origin}/v1/templates`, { method: "POST", headers: { cookie: otherCookie, origin: app.origin,
     "x-workspace-id": otherWorkspace.id, "content-type": "application/json" }, body: JSON.stringify({ name: "Private template", fields: [{ name: "amount", data_type: "number", description: "Amount" }] }) });
@@ -625,12 +630,12 @@ test("two users and two workspaces cannot substitute grants, objects or approval
   const proposal = await output(await app.mcp(owner.access_token, "request_action_approval", { operation_id: "owner-key-only", request: { action: "workspace.rotate_api_key" } }));
   const approval = `/v1/mcp/approvals/${z.string().parse(proposal.request_id)}`;
   expect((await app.request(approval, { decision: "approve" }, otherCookie)).status).toBe(404);
-  const grant = app.auth.mcp!.grants.list(app.userId)[0]!;
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
   expect((await app.request(`/v1/mcp/connections/${grant.id}`, undefined, otherCookie, "DELETE")).status).toBe(404);
-  app.database.query("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
+  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect((await app.request(approval, { decision: "approve" }, app.cookie)).status).toBe(403);
-  app.database.query("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
-  app.database.query("UPDATE mcp_operations SET expires_at = ? WHERE id = ?").run("2000-01-01T00:00:00.000Z", z.string().parse(proposal.request_id));
+  await app.database.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.run("UPDATE mcp_operations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", z.string().parse(proposal.request_id));
   expect(await (await app.request(approval, { decision: "approve" }, app.cookie)).text()).toContain("expired");
 });
 
@@ -639,37 +644,38 @@ test("a product commit survives a lost control completion and a restarted operat
   const token = await app.connect("workspace:read templates:read templates:write");
   const args = { operation_id: "restart-template-once", template: { name: "Receipt", fields: [{ name: "total", data_type: "number", description: "Total" }] } };
   const created = await output(await app.mcp(token.access_token, "create_template", args));
-  app.database.query("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'").run();
+  await app.database.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'");
   createMcpOperationStore(app.database);
   const recovered = await output(await app.mcp(token.access_token, "create_template", args));
   expect(z.string().parse(recovered.template_id)).toBe(z.string().parse(created.template_id));
   const templates = await output(await app.mcp(token.access_token, "list_templates"));
   expect(z.array(z.object({ id: z.string() })).parse(templates.templates)).toHaveLength(1);
-  expect(app.database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'").get()!.count).toBe(1);
+  expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
 });
 
 test("operation status recovers an accepted submission after restart without submitting again", async () => {
   const app = await fixture();
   const token = await app.connect("workspace:read documents:submit");
-  const grant = app.auth.mcp!.grants.list(app.userId)[0]!;
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
   const operations = createMcpOperationStore(app.database);
-  const operation = operations.prepare(actorFor(grant), "document.submit", "accepted-before-restart", { source_ref: "uploaded-source" }, false);
-  expect(operations.claim(operation.id)).toBe(true);
-  const store = createLocalWorkspaceProductStore({ stateDirectory: app.stateDirectory, workspaceId: app.workspace.id });
+  const operation = await operations.prepare(actorFor(grant), "document.submit", "accepted-before-restart", { source_ref: "uploaded-source" }, false);
+  expect(await operations.claim(operation.id)).toBe(true);
+  const lease = app.registry.acquire({ workspaceId: app.workspace.id })!;
+  const { store } = lease;
 
   try {
-    store.createQueuedExtractionJob({ jobId: operation.id, templateId: null, templateVersion: null,
+    await store.createQueuedExtractionJob({ jobId: operation.id, templateId: null, templateVersion: null,
       sourceFileKey: "private-source-key", sourceMimeType: "image/png", sourceName: "private-name.png",
       sourceFilePageCount: 1, submittedAt: new Date().toISOString() });
-  } finally { store.close(); }
+  } finally { lease.release(); }
 
   createMcpOperationStore(app.database);
   const recovered = await output(await app.mcp(token.access_token, "get_operation", { request_id: operation.id }));
   expect(recovered.status).toBe("completed");
   expect(recovered.result).toEqual({ job_id: operation.id, status: "queued" });
   expect(JSON.stringify(recovered)).not.toContain("private-");
-  expect(app.database.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'").get()!.count).toBe(1);
-  app.database.query("UPDATE mcp_grants SET scopes_json = ? WHERE id = ?").run(JSON.stringify(["workspace:read"]), grant.id);
+  expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
+  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
   expect(await (await app.mcp(token.access_token, "get_operation", { request_id: operation.id })).text()).toContain("mcp_scope_required");
 });
 
@@ -702,12 +708,12 @@ test("a delegated connection may read costs for search only with the costs scope
   const app = await fixture();
   await app.connect("workspace:read workspace:costs offline_access");
   const grants = app.auth.mcp!.grants;
-  const grant = grants.list(app.userId)[0]!;
+  const grant = (await grants.list(app.userId))[0]!;
 
-  const canRead = (scopes?: string[]) => {
+  const canRead = async (scopes?: string[]) => {
     const actor = actorFor(grant, scopes);
 
-    return actorCanReadCosts({
+    return await actorCanReadCosts({
       actor,
       workspaceId: app.workspace.id,
       workspaceControl: app.control,
@@ -715,13 +721,13 @@ test("a delegated connection may read costs for search only with the costs scope
     });
   };
 
-  expect(canRead()).toBe(true);
+  expect(await canRead()).toBe(true);
   // The token in use doesn't carry the costs scope.
-  expect(canRead(["workspace:read", "offline_access"])).toBe(false);
-  app.database.query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
-  expect(canRead()).toBe(true);
-  app.database.query("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = ? AND user_id = ?").run(app.workspace.id, app.userId);
-  expect(canRead()).toBe(false);
+  expect(await canRead(["workspace:read", "offline_access"])).toBe(false);
+  await app.database.run("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  expect(await canRead()).toBe(true);
+  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  expect(await canRead()).toBe(false);
 });
 
 test("MCP workspace invite returns email delivery and an inviter-safe URL", async () => {

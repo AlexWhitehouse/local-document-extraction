@@ -1,12 +1,8 @@
 import type { JsonValue } from "../../shared/json";
 import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { buildModelResponseFormat } from "../src/consumer/modelGateway";
 import { validateDocumentClassification, validateSplitPlan } from "../src/consumer/documentAssessmentContract";
-import { readPersistedTiming, resultFailures } from "./loopbackGatewaySaturation.bench";
+import { summarizePersistedTiming, resultFailures } from "./loopbackGatewaySaturation.bench";
 import {
   benchmarkModelName,
   benchmarkScenarios,
@@ -70,67 +66,31 @@ describe("simulated model contracts", () => {
   });
 });
 
-test("packet throughput counts uploads only after every expected child completes, using server timestamps", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "loopback-timing-"));
-  await mkdir(join(stateDirectory, "data", "workspaces"), { recursive: true });
-  const database = new Database(join(stateDirectory, "data", "workspaces", "test.sqlite"));
+test("packet throughput counts uploads only after every expected child completes, using server timestamps", () => {
   const at = (seconds: number) => new Date(seconds * 1_000).toISOString();
 
-  try {
-    database.exec(`CREATE TABLE jobs(id TEXT, status TEXT, created_at TEXT, completed_at TEXT);
-      CREATE TABLE document_packets(id TEXT, status TEXT, created_at TEXT);
-      CREATE TABLE document_packet_children(packet_id TEXT, job_id TEXT);`);
+  const jobs = [5, 8, 6, null].map((seconds) => ({
+    status: seconds === null ? "failed" : "completed",
+    created_at: at(4),
+    completed_at: seconds === null ? null : at(seconds),
+  }));
 
-    for (const id of ["complete", "incomplete", "failed"]) {
-      database.query("INSERT INTO document_packets VALUES (?, 'processing_children', ?)").run(id, at(0));
-    }
+  const packets = [
+    { children: 2, completed_children: 2, failed_children: 0, completed_at: at(8) },
+    { children: 1, completed_children: 1, failed_children: 0, completed_at: at(6) },
+    { children: 1, completed_children: 0, failed_children: 1, completed_at: null },
+  ].map((packet) => ({ ...packet, status: "processing_children", created_at: at(0) }));
 
-    for (const [id, packet, status, completed] of [
-      ["a", "complete", "completed", 5],
-      ["b", "complete", "completed", 8],
-      ["c", "incomplete", "completed", 6],
-      ["d", "failed", "failed", null],
-    ] as const) {
-      database
-        .query("INSERT INTO jobs VALUES (?, ?, ?, ?)")
-        .run(id, status, at(4), completed === null ? null : at(completed));
-      database.query("INSERT INTO document_packet_children VALUES (?, ?)").run(packet, id);
-    }
+  const window = { loadStartedAt: at(0), loadStoppedAt: at(7), warmupSeconds: 1 };
+  const timing = summarizePersistedTiming({ ...window, jobs, packets, jobsPerSubmission: 2 });
 
-    const timing = readPersistedTiming({
-      stateDirectory,
-      workspaceId: "test",
-      splitting: true,
-      jobsPerSubmission: 2,
-      loadStartedAt: at(0),
-      loadStoppedAt: at(7),
-      warmupSeconds: 1,
-    });
+  expect(timing).toMatchObject({ completed: 3, failed: 1, measurementCompleted: 2 });
+  expect(timing.submissions).toMatchObject({
+    completed: 1, failed: 1, other: 1, measurementCompleted: 0, lifecycleP95Ms: 8_000,
+  });
 
-    expect(timing).toMatchObject({ completed: 3, failed: 1, measurementCompleted: 2 });
-    expect(timing.submissions).toMatchObject({
-      completed: 1,
-      failed: 1,
-      other: 1,
-      measurementCompleted: 0,
-      lifecycleP95Ms: 8_000,
-    });
-
-    const unsplit = readPersistedTiming({
-      stateDirectory,
-      workspaceId: "test",
-      splitting: false,
-      jobsPerSubmission: 1,
-      loadStartedAt: at(0),
-      loadStoppedAt: at(7),
-      warmupSeconds: 1,
-    });
-
-    expect(unsplit.submissions.completed).toBe(unsplit.completed);
-  } finally {
-    database.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  const unsplit = summarizePersistedTiming({ ...window, jobs, packets: null, jobsPerSubmission: 1 });
+  expect(unsplit.submissions.completed).toBe(unsplit.completed);
 });
 
 test("measurement window excludes warm-up and drain while preserving full lifecycle latency", () => {

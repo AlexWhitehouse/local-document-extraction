@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Database } from "bun:sqlite";
+import type { PostgresDatabase } from "../postgresConnection";
 import { isJsonObject, parseJson, type JsonObject, type JsonValue } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import type { DelegatedActor } from "./grants";
@@ -40,55 +40,46 @@ function operation(row: OperationRow): McpOperation {
   return { ...rest, input: jsonObject(input_json), result: result_json ? jsonObject(result_json) : null };
 }
 
-export function createMcpOperationStore(database: Database) {
-  database.exec(`CREATE TABLE IF NOT EXISTS mcp_operations (
-    id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, workspace_id TEXT NOT NULL, action TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL, input_hash TEXT NOT NULL, input_json TEXT NOT NULL,
-    status TEXT NOT NULL, result_json TEXT, approval INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
-    UNIQUE(grant_id, workspace_id, action, idempotency_key)
-  );`);
+export function createMcpOperationStore(database: PostgresDatabase) {
+  async function recoverInterrupted() {
+    // Product receipts and deterministic submission IDs reconcile committed work.
+    await database.run(
+      "UPDATE mcp_operations SET status = 'failed', result_json = $1 WHERE status = 'executing'",
+      JSON.stringify({ error: { code: "mcp_outcome_unknown" } }),
+    );
+  }
 
-  // A fresh application instance owns no executions from the previous process.
-  // Product receipts and deterministic submission IDs reconcile committed work.
-  database.query("UPDATE mcp_operations SET status = 'failed', result_json = ? WHERE status = 'executing'")
-    .run(JSON.stringify({ error: { code: "mcp_outcome_unknown" } }));
-
-  function get(id: string): McpOperation | null {
-    const row = database.query<OperationRow, [string]>("SELECT * FROM mcp_operations WHERE id = ?").get(id);
+  async function get(id: string): Promise<McpOperation | null> {
+    const row = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE id = $1", id);
 
     return row ? operation(row) : null;
   }
 
   return {
-    get,
-    recover(actor: DelegatedActor, id: string, result: JsonObject): void {
-      database.transaction(() => {
-        const saved = get(id);
+    get, recoverInterrupted,
+    transaction: database.transaction,
+    recover(actor: DelegatedActor, id: string, result: JsonObject) {
+      return database.transaction(async (database) => {
+        const saved = await get(id);
 
         if (!saved || saved.grant_id !== actor.grantId || saved.workspace_id !== actor.workspaceId) throw new HttpError(404, "not_found", "Operation not found.");
 
-        const updated = database.query("UPDATE mcp_operations SET status = 'completed', result_json = ? WHERE id = ? AND status IN ('executing', 'failed')")
-          .run(JSON.stringify(result), id);
+        const updated = await database.run("UPDATE mcp_operations SET status = 'completed', result_json = $1 WHERE id = $2 AND status IN ('executing', 'failed')", JSON.stringify(result), id);
 
-        if (updated.changes) database.query(`INSERT INTO mcp_security_activity
+        if (updated) await database.run(`INSERT INTO mcp_security_activity
           (id,user_id,client_id,grant_id,workspace_id,action,request_id,approval_id,outcome,created_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), actor.userId, actor.clientId, actor.grantId, actor.workspaceId,
-            saved.action, id, saved.approval ? id : null, "recovered_commit", new Date().toISOString());
-      })();
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, randomUUID(), actor.userId, actor.clientId, actor.grantId, actor.workspaceId, saved.action, id, saved.approval ? id : null, "recovered_commit", new Date().toISOString());
+      });
     },
-    find(actor: DelegatedActor, action: string, key: string): McpOperation | null {
-      const row = database.query<OperationRow, [string, string, string, string]>(
-        "SELECT * FROM mcp_operations WHERE grant_id = ? AND workspace_id = ? AND action = ? AND idempotency_key = ?",
-      ).get(actor.grantId, actor.workspaceId, action, key);
+    async find(actor: DelegatedActor, action: string, key: string): Promise<McpOperation | null> {
+      const row = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4", actor.grantId, actor.workspaceId, action, key);
 
       return row ? operation(row) : null;
     },
-    prepare(actor: DelegatedActor, action: string, key: string, input: JsonObject, approval: boolean): McpOperation {
+    async prepare(actor: DelegatedActor, action: string, key: string, input: JsonObject, approval: boolean): Promise<McpOperation> {
       const hash = mcpInputHash(input);
 
-      const existing = database.query<OperationRow, [string, string, string, string]>(
-        "SELECT * FROM mcp_operations WHERE grant_id = ? AND workspace_id = ? AND action = ? AND idempotency_key = ?",
-      ).get(actor.grantId, actor.workspaceId, action, key);
+      const existing = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4", actor.grantId, actor.workspaceId, action, key);
 
       if (existing) {
         if (existing.input_hash !== hash) throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
@@ -98,77 +89,79 @@ export function createMcpOperationStore(database: Database) {
 
       const id = randomUUID();
 
-      database.query(`INSERT INTO mcp_operations
+      await database.run(`INSERT INTO mcp_operations
         (id,grant_id,workspace_id,action,idempotency_key,input_hash,input_json,status,approval,created_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,'pending',?,?,?)`).run(id, actor.grantId, actor.workspaceId, action, key, hash,
-          canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)`, id, actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
 
-      const saved = get(id);
+      const saved = await get(id);
 
       if (!saved) throw new Error("MCP operation was not persisted");
 
       return saved;
     },
-    claim(id: string): boolean {
-      return database.query("UPDATE mcp_operations SET status = 'executing' WHERE id = ? AND status = 'pending' AND expires_at > ?")
-        .run(id, new Date().toISOString()).changes === 1;
+    async claim(id: string): Promise<boolean> {
+      return await database.run("UPDATE mcp_operations SET status = 'executing' WHERE id = $1 AND status = 'pending' AND expires_at > $2", id, new Date().toISOString()) === 1;
     },
     /** Returns a claimed operation to pending when its product store holds no committed result. */
-    release(id: string): void {
-      database.query("UPDATE mcp_operations SET status = 'pending' WHERE id = ? AND status = 'executing'").run(id);
+    async release(id: string): Promise<void> {
+      await database.run("UPDATE mcp_operations SET status = 'pending' WHERE id = $1 AND status = 'executing'", id);
     },
-    deny(id: string): void {
-      database.query("UPDATE mcp_operations SET status = 'denied' WHERE id = ? AND status = 'pending'").run(id);
+    async deny(id: string): Promise<void> {
+      await database.run("UPDATE mcp_operations SET status = 'denied' WHERE id = $1 AND status = 'pending'", id);
     },
-    complete(id: string, result: JsonObject): void {
-      database.query("UPDATE mcp_operations SET status = 'completed', result_json = ? WHERE id = ? AND status = 'executing'")
-        .run(JSON.stringify(result), id);
+    async complete(id: string, result: JsonObject): Promise<void> {
+      await database.run("UPDATE mcp_operations SET status = 'completed', result_json = $1 WHERE id = $2 AND status = 'executing'", JSON.stringify(result), id);
     },
     /** Invitation creation commits before best-effort delivery; retain its final delivery result on replay. */
-    settleInvitationEmail(id: string, result: JsonObject): void {
-      database.query("UPDATE mcp_operations SET result_json = ? WHERE id = ? AND status = 'completed' AND action = 'workspace.invite'")
-        .run(JSON.stringify(result), id);
+    async settleInvitationEmail(id: string, result: JsonObject): Promise<void> {
+      await database.run("UPDATE mcp_operations SET result_json = $1 WHERE id = $2 AND status = 'completed' AND action = 'workspace.invite'", JSON.stringify(result), id);
     },
-    fail(id: string, code: string): void {
-      database.query("UPDATE mcp_operations SET status = 'failed', result_json = ? WHERE id = ? AND status = 'executing'")
-        .run(JSON.stringify({ error: { code } }), id);
+    async fail(id: string, code: string): Promise<void> {
+      await database.run("UPDATE mcp_operations SET status = 'failed', result_json = $1 WHERE id = $2 AND status = 'executing'", JSON.stringify({ error: { code } }), id);
     },
-    transaction<T>(work: () => T): T { return database.transaction(work)(); },
+
   };
 }
 
-/** Receipts commit with product mutations. A crash between databases can then
- * recover the result and finish the control audit without repeating the action. */
-export function createMcpProductReceipts(database: Database) {
-  database.exec(`CREATE TABLE IF NOT EXISTS mcp_operation_receipts (
-    id TEXT PRIMARY KEY, input_hash TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL
-  );`);
-
-  database.query("DELETE FROM mcp_operation_receipts WHERE created_at < ?").run(new Date(Date.now() - 90 * 86400_000).toISOString());
+/** Mutations and their recovery receipts share the same Workspace transaction. */
+export function createPostgresMcpProductReceipts(database: PostgresDatabase) {
+  const readReceipt = (id: string) => database.get<{ input_hash: string; result_json: string }>(
+    "SELECT input_hash, result_json FROM mcp_operation_receipts WHERE id = $1", id,
+  );
 
   return {
-    getMcpOperationReceipt(id: string): JsonObject | null {
-      const row = database.query<{ result_json: string }, [string]>("SELECT result_json FROM mcp_operation_receipts WHERE id = ?").get(id);
+    async getMcpOperationReceipt(id: string) {
+      const receipt = await readReceipt(id);
 
-      return row ? jsonObject(row.result_json) : null;
+      return receipt ? jsonObject(receipt.result_json) : null;
     },
-    runMcpProductOperation(id: string, inputHash: string, work: () => JsonObject): JsonObject {
-      return database.transaction(() => {
-        const prior = database.query<{ input_hash: string; result_json: string }, [string]>("SELECT input_hash, result_json FROM mcp_operation_receipts WHERE id = ?").get(id);
+    runMcpProductOperation(id: string, inputHash: string, work: () => Promise<JsonObject>) {
+      return database.transaction(async () => {
+        const claimed = await database.run(
+          `INSERT INTO mcp_operation_receipts (id, input_hash, result_json, created_at) VALUES ($1, $2, '{}', $3)
+           ON CONFLICT (workspace_id, id) DO NOTHING`, id, inputHash, new Date().toISOString(),
+        );
 
-        if (prior) {
+        if (!claimed) {
+          const prior = await readReceipt(id);
+
+          if (!prior) throw new Error("The delegated operation receipt is missing");
+
           if (prior.input_hash !== inputHash) throw new HttpError(409, "mcp_idempotency_conflict", "Operation inputs changed.");
 
           return jsonObject(prior.result_json);
         }
 
-        const result = work();
-
-        database.query("INSERT INTO mcp_operation_receipts (id,input_hash,result_json,created_at) VALUES (?,?,?,?)")
-          .run(id, inputHash, JSON.stringify(result), new Date().toISOString());
+        const result = await work();
+        await database.run("UPDATE mcp_operation_receipts SET result_json = $2 WHERE id = $1", id, JSON.stringify(result));
+        await database.run(
+          `DELETE FROM mcp_operation_receipts WHERE id IN (
+             SELECT id FROM mcp_operation_receipts WHERE created_at < $1 ORDER BY created_at, id LIMIT 100
+           )`, new Date(Date.now() - 90 * 86400_000).toISOString(),
+        );
 
         return result;
-      })();
+      });
     },
   };
 }

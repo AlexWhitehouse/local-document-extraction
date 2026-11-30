@@ -128,7 +128,7 @@ async function runEvidenceTests() {
         smoke: "include",
         noEnvFile: true,
         args: [
-          "--parallel",
+          "--parallel=2",
           "--randomize",
           `--seed=${deterministicSeed}`,
           "--coverage",

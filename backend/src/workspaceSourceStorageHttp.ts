@@ -80,7 +80,7 @@ export function createWorkspaceSourceStorageHttp({
   probe?: (configuration: S3SourceStorageConfiguration) => Promise<void>;
   resolveAddresses?: EndpointAddressLookup;
 }): WorkspaceSourceStorageHttp {
-  const represent = (workspaceId: string, current: WorkspaceSourceStorageDestination | null) => {
+  const represent = async (workspaceId: string, current: WorkspaceSourceStorageDestination | null) => {
     const headers = new Headers(noStore);
 
     if (current) headers.set("etag", sourceStorageETag(current.revision));
@@ -90,16 +90,16 @@ export function createWorkspaceSourceStorageHttp({
         workspace_id: workspaceId,
         overrides_enabled: overridesEnabled,
         installation_provider: installationProvider,
-        override: current && publicOverride(current, credentialStatus(destinations, current)),
-        previous_locations_pending: destinations.previousLocationsPending(workspaceId, manifest.countsByDestination()),
+        override: current && publicOverride(current, await credentialStatus(destinations, current)),
+        previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination()),
       },
       { headers },
     );
   };
 
-  const storedConfiguration = (current: WorkspaceSourceStorageDestination) => {
+  const storedConfiguration = async (current: WorkspaceSourceStorageDestination) => {
     try {
-      return destinations.configuration(current);
+      return await destinations.configuration(current);
     } catch {
       throw credentialsUnreadable();
     }
@@ -118,7 +118,7 @@ export function createWorkspaceSourceStorageHttp({
 
     const configuration: S3SourceStorageConfiguration = {
       ...location,
-      ...(credentials ?? pickCredentials(storedConfiguration(current!))),
+      ...(credentials ?? pickCredentials(await storedConfiguration(current!))),
     };
 
     try {
@@ -132,8 +132,8 @@ export function createWorkspaceSourceStorageHttp({
     return { location, credentials };
   };
 
-  const assertManager = (workspaceId: string, userId: string) => {
-    const workspace = workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
+  const assertManager = async (workspaceId: string, userId: string) => {
+    const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });
 
     if (!workspace) throw new HttpError(403, "forbidden", "Workspace access is unavailable.");
 
@@ -148,12 +148,12 @@ export function createWorkspaceSourceStorageHttp({
   return {
     async handle({ request, workspaceId, userId, resource }) {
       try {
-        assertManager(workspaceId, userId);
+        await assertManager(workspaceId, userId);
 
         if (resource === "move") {
           if (!moves) throw new HttpError(404, "not_found", "Route not found");
 
-          return moves.handle({ request, workspaceId, userId });
+          return await moves.handle({ request, workspaceId, userId });
         }
 
         const test = resource === "test";
@@ -161,14 +161,14 @@ export function createWorkspaceSourceStorageHttp({
 
         if (!allowed.includes(request.method))
           return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: allowed.join(", ") });
-        const current = destinations.current(workspaceId);
+        const current = await destinations.current(workspaceId);
 
-        if (request.method === "GET") return represent(workspaceId, current);
+        if (request.method === "GET") return await represent(workspaceId, current);
 
         if (request.method === "DELETE") {
           const revision = matchedRevision(request, current);
 
-          if (revision === null || !destinations.clear({ workspaceId, expectedRevision: revision }))
+          if (revision === null || !await destinations.clear({ workspaceId, expectedRevision: revision }))
             throw failedCondition();
 
           return new Response(null, { status: 204, headers: noStore });
@@ -201,18 +201,18 @@ export function createWorkspaceSourceStorageHttp({
           );
         const { location, credentials } = await testedConfiguration(body, current);
         // The bucket test can take many seconds; a member removed or demoted meanwhile must not save.
-        assertManager(workspaceId, userId);
+        await assertManager(workspaceId, userId);
         let saved: WorkspaceSourceStorageDestination | null;
 
         try {
-          saved = destinations.save({ workspaceId, location, credentials, expectedRevision });
+          saved = await destinations.save({ workspaceId, location, credentials, expectedRevision });
         } catch {
           throw credentialsUnreadable();
         }
 
         if (!saved) throw failedCondition();
 
-        return represent(workspaceId, saved);
+        return await represent(workspaceId, saved);
       } catch (error) {
         if (error instanceof ProbeFailure) return probeFailureResponse(error);
 
@@ -252,12 +252,12 @@ function publicOverride(destination: WorkspaceSourceStorageDestination, credenti
   };
 }
 
-function credentialStatus(
+async function credentialStatus(
   destinations: Pick<LocalSourceStorageDestinations, "configuration">,
   destination: WorkspaceSourceStorageDestination,
-): "configured" | "unavailable" {
+): Promise<"configured" | "unavailable"> {
   try {
-    destinations.configuration(destination);
+    await destinations.configuration(destination);
 
     return "configured";
   } catch {
