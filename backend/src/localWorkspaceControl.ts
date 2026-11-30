@@ -253,9 +253,9 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
     listWorkspaceDeletionIntents: async () =>
       (await database.all<{ workspace_id: string }>("SELECT workspace_id FROM list_pending_workspace_deletions()"))
         .map((row) => row.workspace_id),
-    recordWorkspaceDeletionIntent: async (input) => {
-      await scoped(input).run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", input.workspaceId, nowIso());
-    },
+    recordWorkspaceDeletionIntent: (input) => scoped(input).transaction(async (tx) => {
+      await recordWorkspaceDeletionIntent(tx, input.workspaceId);
+    }),
     listAcceptedWorkspaces: async (input) => {
       const memberships = await listMembershipWorkspaces(database, input.userId);
 
@@ -624,10 +624,16 @@ async function deleteWorkspace(database: PostgresDatabase, input: { workspaceId:
   await assertWorkspaceDeletion(database, input);
 
   if (input.enqueueDeletion) {
-    await database.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", input.workspaceId, nowIso());
+    await recordWorkspaceDeletionIntent(database, input.workspaceId);
   }
 
   await revokeWorkspaceForDeletion(database, input);
+}
+
+async function recordWorkspaceDeletionIntent(tx: PostgresDatabase, workspaceId: string) {
+  // Serialize the intent with late writes that hold a Workspace key-share lock.
+  await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+  await tx.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", workspaceId, nowIso());
 }
 
 async function revokeWorkspaceForDeletion(database: PostgresDatabase, input: { workspaceId: string }): Promise<boolean> {

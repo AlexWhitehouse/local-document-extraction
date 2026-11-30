@@ -34,13 +34,17 @@ function jsonObject(text: string): JsonObject {
   return value;
 }
 
+const operationFields = "id, grant_id, workspace_id, action, input_hash, input_json, status, result_json, expires_at, created_at, approval";
+
 function operation(row: OperationRow): McpOperation {
   const { input_json, result_json, ...rest } = row;
 
   return { ...rest, input: jsonObject(input_json), result: result_json ? jsonObject(result_json) : null };
 }
 
-export function createMcpOperationStore(database: PostgresDatabase) {
+export type McpOperationLeases = { machineId: string; leaseMs: number; renewalMs: number };
+
+export function createMcpOperationStore(database: PostgresDatabase, leases?: McpOperationLeases) {
   async function recoverInterrupted() {
     // Product receipts and deterministic submission IDs reconcile committed work.
     await database.run(
@@ -50,7 +54,7 @@ export function createMcpOperationStore(database: PostgresDatabase) {
   }
 
   async function get(id: string): Promise<McpOperation | null> {
-    const row = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE id = $1", id);
+    const row = await database.get<OperationRow>(`SELECT ${operationFields} FROM mcp_operations WHERE id = $1`, id);
 
     return row ? operation(row) : null;
   }
@@ -64,7 +68,7 @@ export function createMcpOperationStore(database: PostgresDatabase) {
 
         if (!saved || saved.grant_id !== actor.grantId || saved.workspace_id !== actor.workspaceId) throw new HttpError(404, "not_found", "Operation not found.");
 
-        const updated = await database.run("UPDATE mcp_operations SET status = 'completed', result_json = $1 WHERE id = $2 AND status IN ('executing', 'failed')", JSON.stringify(result), id);
+        const updated = await database.run("UPDATE mcp_operations SET status = 'completed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL WHERE id = $2 AND status IN ('executing', 'failed')", JSON.stringify(result), id);
 
         if (updated) await database.run(`INSERT INTO mcp_security_activity
           (id,user_id,client_id,grant_id,workspace_id,action,request_id,approval_id,outcome,created_at)
@@ -72,7 +76,7 @@ export function createMcpOperationStore(database: PostgresDatabase) {
       });
     },
     async find(actor: DelegatedActor, action: string, key: string): Promise<McpOperation | null> {
-      const row = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4", actor.grantId, actor.workspaceId, action, key);
+      const row = await database.get<OperationRow>(`SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`, actor.grantId, actor.workspaceId, action, key);
 
       return row ? operation(row) : null;
     },
@@ -83,11 +87,11 @@ export function createMcpOperationStore(database: PostgresDatabase) {
         (id,grant_id,workspace_id,action,idempotency_key,input_hash,input_json,status,approval,created_at,expires_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)
         ON CONFLICT (grant_id, workspace_id, action, idempotency_key) DO NOTHING
-        RETURNING *`, randomUUID(), actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
+        RETURNING ${operationFields}`, randomUUID(), actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
 
       // Read in a separate statement so READ COMMITTED can see the winning insert.
       const saved = inserted ?? await database.get<OperationRow>(
-        "SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4",
+        `SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`,
         actor.grantId, actor.workspaceId, action, key,
       );
 
@@ -97,25 +101,60 @@ export function createMcpOperationStore(database: PostgresDatabase) {
 
       return operation(saved);
     },
-    async claim(id: string): Promise<boolean> {
-      return await database.run("UPDATE mcp_operations SET status = 'executing' WHERE id = $1 AND status = 'pending' AND expires_at > $2", id, new Date().toISOString()) === 1;
+    async claim(id: string): Promise<(() => void) | null> {
+      if (!leases) throw new Error("MCP execution requires a machine lease");
+      const { machineId, leaseMs, renewalMs } = leases;
+
+      const claimed = await database.run(`
+        UPDATE mcp_operations
+        SET status = 'executing', claimed_by = $2, lease_expires_at = clock_timestamp() + $3 * interval '1 millisecond'
+        WHERE id = $1 AND status = 'pending' AND expires_at > $4
+      `, id, machineId, leaseMs, new Date().toISOString());
+
+      if (!claimed) return null;
+      let renewing = false;
+
+      const timer = setInterval(async () => {
+        if (renewing) return;
+        renewing = true;
+
+        try {
+          const renewed = await database.run(`
+            UPDATE mcp_operations SET lease_expires_at = clock_timestamp() + $3 * interval '1 millisecond'
+            WHERE id = $1 AND claimed_by = $2 AND status = 'executing' AND lease_expires_at > clock_timestamp()
+          `, id, machineId, leaseMs);
+
+          if (!renewed) clearInterval(timer);
+        } catch (error) {
+          console.warn("Could not renew MCP operation", error);
+        } finally {
+          renewing = false;
+        }
+      }, renewalMs);
+
+      timer.unref();
+
+      return () => clearInterval(timer);
     },
     /** Returns a claimed operation to pending when its product store holds no committed result. */
     async release(id: string): Promise<void> {
-      await database.run("UPDATE mcp_operations SET status = 'pending' WHERE id = $1 AND status = 'executing'", id);
+      await database.run(`UPDATE mcp_operations SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL
+        WHERE id = $1 AND status = 'executing' AND claimed_by = $2`, id, leases?.machineId ?? null);
     },
     async deny(id: string): Promise<void> {
       await database.run("UPDATE mcp_operations SET status = 'denied' WHERE id = $1 AND status = 'pending'", id);
     },
     async complete(id: string, result: JsonObject): Promise<void> {
-      await database.run("UPDATE mcp_operations SET status = 'completed', result_json = $1 WHERE id = $2 AND status = 'executing'", JSON.stringify(result), id);
+      await database.run(`UPDATE mcp_operations SET status = 'completed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
+        WHERE id = $2 AND status = 'executing' AND claimed_by = $3`, JSON.stringify(result), id, leases?.machineId ?? null);
     },
     /** Invitation creation commits before best-effort delivery; retain its final delivery result on replay. */
     async settleInvitationEmail(id: string, result: JsonObject): Promise<void> {
       await database.run("UPDATE mcp_operations SET result_json = $1 WHERE id = $2 AND status = 'completed' AND action = 'workspace.invite'", JSON.stringify(result), id);
     },
     async fail(id: string, code: string): Promise<void> {
-      await database.run("UPDATE mcp_operations SET status = 'failed', result_json = $1 WHERE id = $2 AND status = 'executing'", JSON.stringify({ error: { code } }), id);
+      await database.run(`UPDATE mcp_operations SET status = 'failed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
+        WHERE id = $2 AND status = 'executing' AND claimed_by = $3`, JSON.stringify({ error: { code } }), id, leases?.machineId ?? null);
     },
 
   };

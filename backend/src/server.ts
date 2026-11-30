@@ -20,6 +20,7 @@ import { scheduledInstallationExport } from "./localScheduledExport";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
+import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
@@ -503,10 +504,12 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   trackCallback: backgroundWork.track,
 });
 
+const processingLeases = createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs);
+
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
   queue: localExtractionQueue,
-  leases: createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs),
+  leases: processingLeases,
   productStoreRegistry: localProductStoreRegistry,
   operations: localWorkspaceProductOperations,
   maxWaiting: configuration.extractionMaxWaiting,
@@ -534,6 +537,10 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 });
 
 const localEvaluations = createLocalEvaluations({
+  actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
+  runWithProcessingPermit: (workspaceId, waitSignal, work) => processingLeases.runEvaluation({
+    workspaceId, waitSignal, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+  }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
   productStoreRegistry: localProductStoreRegistry,
@@ -548,6 +555,7 @@ const localEvaluations = createLocalEvaluations({
 });
 
 const application = createLocalApplication({
+  mcpOperationLeases: { machineId, leaseMs: coordination.leaseMs, renewalMs: coordination.renewalMs },
   readSharedProcessingSettings: (workspaceId) =>
     createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,
@@ -647,6 +655,7 @@ const recurringTasks = [
          LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
     );
+    await expirePostgresEvaluationActions(maintenancePostgres.db);
     await application.maintainMcp(runItem);
   } },
 ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));

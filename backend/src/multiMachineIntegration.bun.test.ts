@@ -9,11 +9,12 @@ import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { configureSourceStorage } from "../../scripts/sourceStorageSetup";
-import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
 import type { InstallationReleaseTarget } from "./installationRelease";
 import type { RollingPostgresMigration } from "./postgresMigrationCompatibility";
+import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { hasFilesystemErrorCode } from "./localStatePaths";
@@ -279,6 +280,19 @@ async function fixture({
       return { cookie, id: user.id };
     }
 
+    async function signIn() {
+      const response = await accounts.handler(new Request(authOrigin + "/api/auth/sign-in/email", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: owner, password: "Test-password-123" }),
+      }));
+
+      const cookie = response.headers.get("set-cookie")?.split(";")[0];
+
+      if (!cookie) throw new Error(`Could not sign in to the integration account: ${response.status}`);
+
+      return cookie;
+    }
+
     const user = await signUp(owner);
 
     if (mcp) await db.run('UPDATE "user" SET "emailVerified" = true WHERE id = $1', user.id);
@@ -406,6 +420,26 @@ async function fixture({
       return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
     }
 
+    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace }: {
+      actionId?: string; cookie?: string; workspaceId?: string;
+    } = {}) {
+      const id = crypto.randomUUID();
+      const form = new FormData();
+      form.append("document", pdf, "coordination.pdf");
+      form.append("evaluation", JSON.stringify({
+        id, evaluationId: "cross-machine", revision: 1, mode: "models", action_id: actionId,
+        candidates: [{
+          id: "candidate", revision: 1, model: "test/loopback", pdf: true, structured: true,
+          fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
+        }],
+      }));
+
+      return fetch(url + "/v1/evaluations/run", {
+        method: "POST", body: form,
+        headers: { cookie, origin: url, "x-workspace-id": workspaceId, "x-evaluation-submission": id },
+      });
+    }
+
     const submitRequest = (url: string) => fetch(uploadRequest(url));
 
     async function startUpload(url: string) {
@@ -451,7 +485,7 @@ async function fixture({
     }, "a completed job");
 
     return {
-      db, pg, machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close, environment,
+      db, pg, telemetry: createLocalPostgresTelemetry(app), machines, migrate, start, startUpload, evaluate, submit, submitRequest, job, completed, cookie: user.cookie, signIn, signUp, close, environment,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -1680,10 +1714,9 @@ integration("LISTEN loss and reconnection tell an open socket to recover a misse
   }
 }, 25_000);
 
-async function mcpToken(url: string, cookie: string) {
+async function mcpToken(url: string, cookie: string, scope = "workspace:read") {
   const callback = "https://client.example/callback";
   const resource = authOrigin + "/mcp";
-  const scope = "workspace:read";
   const publicHeaders = { origin: authOrigin, host: new URL(authOrigin).host };
   const headers = { ...publicHeaders, cookie };
   const jsonHeaders = { ...headers, "content-type": "application/json" };
@@ -1709,7 +1742,7 @@ async function mcpToken(url: string, cookie: string) {
 
   const consent = await fetch(url + "/v1/mcp/consent", {
     method: "POST", headers: jsonHeaders,
-    body: JSON.stringify({ oauth_query: oauthQuery, accept: true, workspace_id: workspace, scopes: [scope] }),
+    body: JSON.stringify({ oauth_query: oauthQuery, accept: true, workspace_id: workspace, scopes: scope.split(" ") }),
   });
 
   expect(consent.status, await consent.clone().text()).toBe(200);
@@ -1834,6 +1867,237 @@ integration("auth and MCP attempts consume shared rate limits on A and B", async
     const limited = await call(b.url);
     expect(limited.status).toBe(429);
     expect(await limited.json()).toEqual({ error: "mcp_rate_limited" });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
+  const f = await fixture({ mcp: true });
+  const lock = await f.pg.pool.connect();
+
+  try {
+    const overrides = { BETTER_AUTH_URL: authOrigin };
+    const a = await f.start("a", overrides);
+    const token = await mcpToken(a.url, f.cookie, "workspace:read templates:write");
+
+    const call = (url: string, method: string, params?: JsonObject) => fetch(url + "/mcp", {
+      method: "POST", headers: {
+        authorization: `Bearer ${token}`, host: new URL(authOrigin).host,
+        "content-type": "application/json", accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+
+    await lock.query("BEGIN");
+    await lock.query("LOCK TABLE templates IN SHARE MODE");
+
+    const creating = call(a.url, "tools/call", {
+      name: "create_template",
+      arguments: { operation_id: "active-on-machine-a", template: {
+        name: "Shared operation", fields: [{ name: "total", data_type: "number", description: "Total" }],
+      } },
+    });
+
+    const active = await until(() => f.db.get<{ id: string; claimed_by: string; lease_expires_at: Date }>(
+      "SELECT id, claimed_by, lease_expires_at FROM mcp_operations WHERE status = 'executing'",
+    ), "A to claim the operation");
+
+    expect(active.claimed_by).toBe(a.id);
+    const b = await f.start("b", overrides);
+    const list = await call(b.url, "tools/list");
+    expect(list.status, await list.text()).toBe(200);
+    await until(async () => {
+      const current = await f.db.get<{ lease_expires_at: Date }>(
+        "SELECT lease_expires_at FROM mcp_operations WHERE id = $1 AND status = 'executing'", active.id,
+      );
+
+      return !!current && current.lease_expires_at > active.lease_expires_at;
+    }, "A to renew the preserved operation");
+    await lock.query("COMMIT");
+    const created = await creating;
+    expect(created.status, await created.clone().text()).toBe(200);
+    await created.text();
+    expect(await f.db.get("SELECT status FROM mcp_operations WHERE id = $1", active.id)).toEqual({ status: "completed" });
+
+    await f.db.run(`UPDATE mcp_operations SET status = 'executing', result_json = NULL, claimed_by = $2,
+      lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1`, active.id, a.id);
+    await until(() => f.db.get("SELECT 1 FROM mcp_operations WHERE id = $1 AND status = 'failed'", active.id),
+      "the scheduled recovery of the expired operation");
+  } finally {
+    await lock.query("ROLLBACK").catch(() => {});
+    lock.release();
+    await f.close();
+  }
+}, 25_000);
+
+
+integration("delayed analytics and mail cannot survive a Workspace deletion", async () => {
+  const f = await fixture();
+
+  try {
+    const eraser = await f.start("eraser");
+    const occurred_at = new Date().toISOString();
+
+    const write = async (workspaceId: string) => {
+      await f.telemetry.appendAnalytics(workspaceId, [JSON.stringify({ occurred_at, workspace_id: workspaceId })]);
+      await f.telemetry.captureMail({
+        occurred_at, type: "workspace_invitation", to: "invitee@example.test",
+        from: "sender@example.test", subject: "Invitation", text: "Join this workspace.",
+      }, workspaceId);
+    };
+
+    const counts = (id: string) => f.db.get(`SELECT
+      (SELECT count(*)::int FROM product_analytics WHERE workspace_id = $1) AS analytics,
+      (SELECT count(*)::int FROM workspace_mail WHERE workspace_id = $1) AS mail`, id);
+
+    await write(workspace);
+    expect(await counts(workspace)).toEqual({ analytics: 1, mail: 1 });
+
+    // A committed intent may precede revocation when recovering a legacy deletion.
+    await f.db.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at, next_run_at) VALUES ($1, $2, 'infinity')", workspace, occurred_at);
+    await write(workspace);
+    expect(await counts(workspace)).toEqual({ analytics: 1, mail: 1 });
+    await f.db.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", workspace);
+
+    const response = await fetch(eraser.url + `/v1/workspaces/${workspace}`, {
+      method: "DELETE", headers: { cookie: f.cookie, origin: eraser.url },
+    });
+
+    expect(response.status).toBe(200);
+    await until(async () => !await f.db.get(
+      "SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    ), "Workspace erasure", 18_000);
+
+    await write(workspace);
+    await write("workspace_spare");
+    expect(await counts(workspace)).toEqual({ analytics: 0, mail: 0 });
+    expect(await counts("workspace_spare")).toEqual({ analytics: 1, mail: 1 });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+
+integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const headers = (url: string) => ({ cookie: f.cookie, origin: url, "x-workspace-id": workspace });
+
+    const created = await fetch(a.url + "/v1/evaluations/actions", {
+      method: "POST", headers: { ...headers(a.url), "content-type": "application/json" },
+      body: JSON.stringify({ evaluation_id: "cross-machine", revision: 1 }),
+    });
+
+    expect(created.status, await created.clone().text()).toBe(201);
+    const { action_id: actionId } = z.object({ action_id: z.string() }).parse(await created.json());
+
+    const snapshot = await f.db.get<{ credential_ciphertext: string }>(
+      "SELECT credential_ciphertext FROM evaluation_actions WHERE workspace_id = $1 AND id = $2", workspace, actionId,
+    );
+
+    expect(snapshot?.credential_ciphertext).toBeTruthy();
+    expect(snapshot?.credential_ciphertext).not.toContain("test-only");
+    // The captured gateway and encrypted key stay valid after a settings edit.
+    await f.db.run("UPDATE workspace_model_configuration SET gateway_url = 'http://127.0.0.1:1/v1', revision = 2 WHERE workspace_id = $1", workspace);
+
+    const otherCookie = await f.signIn();
+    expect(otherCookie).not.toBe(f.cookie);
+    const foreignSession = await f.evaluate(b.url, { actionId, cookie: otherCookie });
+    expect(foreignSession.status, await foreignSession.clone().text()).toBe(409);
+    expect(await foreignSession.text()).toContain("action_expired");
+    const foreignWorkspace = await f.evaluate(b.url, { actionId, workspaceId: "workspace_spare" });
+    expect(foreignWorkspace.status, await foreignWorkspace.clone().text()).toBe(409);
+    expect(await foreignWorkspace.text()).toContain("action_expired");
+
+    const run = await f.evaluate(b.url, { actionId });
+    expect(run.status, run.status === 200 ? "" : await run.clone().text()).toBe(200);
+    const call = await f.waitForCall(0);
+    call.resolve("captured-on-a");
+    expect(await run.text()).toContain("captured-on-a");
+
+    const released = await fetch(b.url + "/v1/evaluations/actions/" + actionId, {
+      method: "DELETE", headers: headers(b.url),
+    });
+
+    expect(released.status).toBe(204);
+    const retired = await f.evaluate(a.url, { actionId });
+    expect(retired.status, await retired.clone().text()).toBe(409);
+    expect(await retired.text()).toContain("action_expired");
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("sequential Document and Evaluation calls share one processing slot across machines", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    const a = await f.start("a");
+    const first = await f.submit(a.url);
+    const document = await f.waitForCall(0);
+    const b = await f.start("b");
+    const evaluation = await f.evaluate(b.url);
+
+    expect(evaluation.status, evaluation.status === 200 ? "" : await evaluation.text()).toBe(200);
+
+    const deadline = (machineId: string) => f.db.get<{ lease_expires_at: Date }>(
+      "SELECT lease_expires_at FROM workspace_processing_slots WHERE workspace_id = $1 AND claimed_by = $2", workspace, machineId,
+    );
+
+    const assertExclusive = async (machineId: string, calls: number) => {
+      const initial = await deadline(machineId);
+      expect(initial).not.toBeNull();
+      await until(async () => {
+        const renewed = await deadline(machineId);
+
+        return !!initial && !!renewed && renewed.lease_expires_at > initial.lease_expires_at;
+      }, "the holder to renew the sequential permit");
+      expect(f.callCount()).toBe(calls);
+    };
+
+    await assertExclusive(a.id, 1);
+    document.resolve("first-document");
+    await f.completed(first);
+    const candidate = await f.waitForCall(1);
+    const second = await f.submit(a.url);
+    await assertExclusive(b.id, 2);
+    expect(await f.job(second)).toMatchObject({ claim_token: null });
+
+    candidate.resolve("evaluation");
+    expect(await evaluation.text()).toContain('"type":"success"');
+    const nextDocument = await f.waitForCall(2);
+    nextDocument.resolve("second-document");
+    await f.completed(second);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const evaluation = await f.evaluate(b.url);
+
+    expect(evaluation.status, evaluation.status === 200 ? "" : await evaluation.text()).toBe(200);
+    const streamed = evaluation.text().catch(() => "");
+    await f.waitForCall(0);
+    expect(await f.db.get("SELECT claimed_by FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toEqual({ claimed_by: b.id });
+
+    const id = await f.submit(a.url);
+    await b.stop("SIGKILL");
+    await streamed;
+    expect(await f.job(id)).toMatchObject({ claim_token: null });
+    const next = await f.waitForCall(1);
+    expect(await f.job(id)).toMatchObject({ claimed_by: a.id });
+    next.resolve("document-after-expiry");
+    await f.completed(id);
   } finally {
     await f.close();
   }

@@ -1,4 +1,4 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
@@ -6,6 +6,7 @@ import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations, type EvaluationDocumentSourceAccess } from "./localEvaluations";
+import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -110,10 +111,13 @@ function library(documents: Record<string, "ok" | "missing" | "too_large" | "una
 }
 
 async function fixture(
-  options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {},
+  { actionIdleMs, ...options }: Partial<Parameters<typeof createLocalEvaluations>[0]> & { actionIdleMs?: number } = {},
   { sequentialQueue = false } = {},
 ) {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-batch-test-"));
+  const database = testProductDatabase(stateDirectory);
+  await database.admin.run(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('user', 'User', 'user@example.test', true)`);
+  await database.admin.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('workspace', 'Workspace', '', 'user')`);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
   const vault = createWorkspaceCredentialVault();
@@ -142,6 +146,7 @@ async function fixture(
   const docs = library();
 
   const service = createLocalEvaluations({
+    actions: createPostgresEvaluationActions(database, actionIdleMs),
     stateDirectory,
     productStoreRegistry,
     queue,

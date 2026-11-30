@@ -147,7 +147,7 @@ describe("Workspace action toast feedback", () => {
     expect(toastMock.success).not.toHaveBeenCalledWith("Switched to workspace: Remaining Workspace", expect.anything());
   });
 
-  it("revalidates a second browser's explicit Workspace route after a live access invalidation", async () => {
+  it.each(["an access invalidation", "a policy close"])("leaves a revoked Workspace after %s", async (event) => {
     const user = userEvent.setup();
     const sockets = [];
 
@@ -188,22 +188,29 @@ describe("Workspace action toast feedback", () => {
     expect(sockets[0].close).not.toHaveBeenCalled();
 
     await act(async () => {
-      sockets[0].onmessage({
-        data: JSON.stringify({
-          version: 1,
-          events: [
-            {
-              type: "workspace_context_invalidated",
-              reason: "workspace_access",
-              occurred_at: "2026-07-10T12:00:00.000Z",
-            },
-          ],
-        }),
-      });
+      if (event === "a policy close") {
+        sockets[0].onopen();
+        sockets[0].onclose({ code: 1008 });
+      } else {
+        sockets[0].onmessage({
+          data: JSON.stringify({
+            version: 1,
+            events: [
+              {
+                type: "workspace_context_invalidated",
+                reason: "workspace_access",
+                occurred_at: "2026-07-10T12:00:00.000Z",
+              },
+            ],
+          }),
+        });
+      }
+
       await Promise.resolve();
     });
 
     expect(await screen.findAllByRole("link", { name: /Remaining Workspace/ })).toBeTruthy();
+    expect(sockets).toHaveLength(1);
     expect(screen.getByText(/workspace or invitation is unavailable/)).toBeTruthy();
     expect(window.location.pathname).toBe("/workspaces/ws_1");
     expect(toastMock.success).not.toHaveBeenCalledWith("Switched to workspace: Remaining Workspace", expect.anything());

@@ -41,6 +41,7 @@ import type { LocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { createLocalWorkspaceProductDataAccess } from "./localWorkspaceProductDataAccess";
 import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import type { McpOperationLeases } from "./mcp/operations";
 import { createMcpApplication } from "./mcp/server";
 import { handleSearchInterpretation } from "./searchInterpretationHttp";
 import { handleWorkspaceCosts } from "./workspaceCostsHttp";
@@ -84,6 +85,7 @@ export function createLocalApplication({
   workspaceProductOperations,
   readSharedProcessingSettings,
   submissionAdmission,
+  mcpOperationLeases,
 }: {
   evaluations?: { handle(request: Request): Promise<Response> };
   /** The session-only Evaluation library; it applies its own origin, body and no-store rules. */
@@ -114,6 +116,7 @@ export function createLocalApplication({
   documentDeletion?: ProductServices["documentDeletion"];
   workspaceProductOperations?: LocalWorkspaceProductOperations;
   readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
+  mcpOperationLeases?: McpOperationLeases;
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 } = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
@@ -145,7 +148,7 @@ export function createLocalApplication({
 
   const mcpStaging = product?.sourceFileStore.staging;
 
-  const mcpApplication = product && auth?.mcp && mcpStaging ? createMcpApplication({ product, authorization: auth.mcp, staging: mcpStaging, runtime: {
+  const mcpApplication = product && auth?.mcp && mcpStaging && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: mcpStaging, leases: mcpOperationLeases, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;

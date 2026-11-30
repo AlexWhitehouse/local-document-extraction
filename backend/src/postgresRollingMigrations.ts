@@ -29,5 +29,56 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         relocation_id uuid NOT NULL
       )
     `],
+  }, {
+    version: 30,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE mcp_operations ADD COLUMN claimed_by uuid",
+      "ALTER TABLE mcp_operations ADD COLUMN lease_expires_at timestamptz",
+      "CREATE INDEX mcp_operations_executing ON mcp_operations (lease_expires_at) WHERE status = 'executing'",
+    ],
+    replaceOperation: {
+      signature: "recover_interrupted_mcp_operations(text)",
+      returns: "void",
+      sql: `
+        WITH abandoned AS (
+          SELECT workspace_id, id FROM mcp_operations o WHERE status = 'executing'
+            AND (lease_expires_at <= clock_timestamp()
+              OR (claimed_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM machines WHERE id = o.claimed_by))
+              OR (claimed_by IS NULL AND expires_at <= to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+          ORDER BY lease_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE mcp_operations o SET status = 'failed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
+        FROM abandoned a WHERE (o.workspace_id, o.id) = (a.workspace_id, a.id)`,
+    },
+  }, {
+    version: 31,
+    kind: "expand",
+    workspaceTables: ["evaluation_actions", "evaluation_action_runs"],
+    statements: [
+      `CREATE TABLE evaluation_actions (
+         workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+         id text NOT NULL,
+         session_id text NOT NULL,
+         evaluation_id text NOT NULL,
+         gateway_url text NOT NULL,
+         credential_ciphertext text NOT NULL,
+         sequential_calls boolean NOT NULL,
+         created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+         expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, id)
+       )`,
+      "CREATE INDEX evaluation_actions_by_session ON evaluation_actions (workspace_id, session_id, created_at DESC, id)",
+      "CREATE INDEX evaluation_actions_expiry ON evaluation_actions (expires_at)",
+      `CREATE TABLE evaluation_action_runs (
+         workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+         id uuid NOT NULL,
+         action_id text NOT NULL,
+         expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, id)
+       )`,
+      "CREATE INDEX evaluation_action_runs_by_action ON evaluation_action_runs (workspace_id, action_id, expires_at)",
+      "CREATE INDEX evaluation_action_runs_expiry ON evaluation_action_runs (expires_at)",
+    ],
   }];
 }

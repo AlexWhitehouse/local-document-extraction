@@ -238,14 +238,16 @@ export async function registerMcpUploadTools(server: McpServer, context: McpTool
       if (args.pages) form.set("pages", JSON.stringify(args.pages));
       const request = new Request(context.url("/v1/extract"), { method: "POST", body: form, signal: context.signal });
 
-      let claimed = false;
+      let stopRenewal: (() => void) | undefined;
 
       try {
         const response = await context.runtime.admission.run(request, async () => {
           await context.assert("documents:submit");
 
-          if (!await context.operations.claim(operation.id)) throw new HttpError(409, "mcp_operation_pending", "This submission is already being processed.");
-          claimed = true;
+          const claim = await context.operations.claim(operation.id);
+
+          if (!claim) throw new HttpError(409, "mcp_operation_pending", "This submission is already being processed.");
+          stopRenewal = claim;
 
           if (!await uploads.consume(upload.workspace_id, upload.id, operation.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
 
@@ -260,8 +262,10 @@ export async function registerMcpUploadTools(server: McpServer, context: McpTool
 
         return { ...output, request_id: operation.id, poll_after_seconds: 2 };
       } catch (error) {
-        if (claimed) await settleRejectedSubmission(context, uploads, upload, operation.id, error instanceof HttpError ? error.code : "mcp_submission_failed");
+        if (stopRenewal) await settleRejectedSubmission(context, uploads, upload, operation.id, error instanceof HttpError ? error.code : "mcp_submission_failed");
         throw error;
+      } finally {
+        stopRenewal?.();
       }
     }, true);
 

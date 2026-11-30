@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
 import { readLocalConfiguration } from "./localConfiguration";
-import { installationSettingsMigration, readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
+import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
-import { createLocalPostgresTelemetry, postgresTelemetryMigration, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
+import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
 import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
 import { postgresWorkspaceControlTables } from "./postgresControlMigration";
 import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
@@ -249,10 +249,7 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
   };
 
   try {
-    await runPostgresMigrations(fixture.url, auth.secret!, [
-      installationSettingsMigration(environment),
-      postgresTelemetryMigration,
-    ]);
+    await migratePostgresInstallation(fixture.url, auth.secret!, environment);
     await app.query(`
       UPDATE installation_settings SET settings = settings || '{"FUTURE_SETTING":{"mode":"next"}}'::jsonb WHERE id = 1
     `);
@@ -269,7 +266,10 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
     const mail = { to: "test@example.test", from: "local@example.test", subject: "Invitation", text: "Body", occurred_at: occurredAt };
     await telemetry.captureMail({ ...mail, type: "account_email_verification", subject: "Verify" });
 
+    await fixture.pool.query(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('owner', 'Owner', 'owner@example.test', true)`);
+
     for (const workspace of ["first", "second"]) {
+      await fixture.pool.query(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, $1, $2, 'owner')`, [workspace, occurredAt]);
       await telemetry.captureMail({ ...mail, type: "workspace_invitation", to: `${workspace}@example.test` }, workspace);
       await telemetry.appendAnalytics(workspace, [JSON.stringify({ occurred_at: occurredAt, workspace_id: workspace })]);
     }

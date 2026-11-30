@@ -663,6 +663,13 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
   }
 }
 
+/** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
+export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
+  if (!await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR KEY SHARE", workspaceId)) return false;
+
+  return !await tx.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId);
+}
+
 export type PostgresMigration = {
   version: number;
   up(client: PoolClient, access: {
@@ -734,10 +741,10 @@ export async function runPostgresMigrations(
       }
 
       // Migrations supply fixed SQL. Keep owner privileges inside explicitly granted operations.
-      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string) {
+      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string, replace = false) {
         const name = `${schema}.${signature}`;
         await client.query(`
-          CREATE FUNCTION ${name} RETURNS ${returns}
+          CREATE ${replace ? "OR REPLACE " : ""}FUNCTION ${name} RETURNS ${returns}
             LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, ${schema}, pg_temp
             AS $operation$${sql}$operation$;
           REVOKE ALL ON FUNCTION ${name} FROM PUBLIC;
@@ -813,6 +820,17 @@ export async function runPostgresMigrations(
       for (const migration of pending) {
         if ("kind" in migration) {
           for (const statement of migration.statements) await client.query(statement);
+
+          if (migration.kind === "expand") {
+            for (const table of migration.workspaceTables ?? []) await protectWorkspaceTable(table);
+          }
+
+          if (migration.kind === "expand" && migration.replaceOperation) {
+            const { signature, returns, sql } = migration.replaceOperation;
+            // PostgreSQL checks the existing signature and return type on replacement.
+            await client.query("SELECT $1::regprocedure", [`${schema}.${signature}`]);
+            await exposeWorkspaceOperation(signature, returns, sql, true);
+          }
         } else {
           await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
         }

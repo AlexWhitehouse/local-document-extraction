@@ -324,7 +324,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     hasApiAccess,
     isWorkspaceDeletionInProgress: workspaceContext.isDeletingWorkspace,
     onWorkspaceCapacityRefresh: refreshSelectedWorkspaceContext,
-    onWorkspaceAccessRevalidation: recoverForbiddenWorkspaceAccess,
+    onWorkspaceAccessRevalidation: () => recoverForbiddenWorkspaceAccess({ background: true }),
     onModelConfigurationInvalidation: workspaceModel.invalidate,
     onEvaluationLibraryRevalidation: evaluation.revalidateLibrary,
     onEvaluationDocumentChanged: evaluation.documentChanged,

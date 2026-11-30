@@ -1,6 +1,7 @@
 import { createInstallationSourceFiles } from "../installationSourceFiles";
 import { testObjectStorage } from "../testing/installationObjectStorage";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "../testing/productDatabaseFixture";
+import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
 import { createLocalApplication } from "../testing/productRuntimeFixture";
 import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
@@ -42,7 +43,12 @@ async function fixture() {
 
   const control = createLocalWorkspaceControl(database);
   const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
-  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory });
+  const machineId = crypto.randomUUID();
+  await createPostgresMachineRegistry(database.admin).register({ id: machineId, address: origin, release: "test" });
+
+  const application = createLocalApplication({
+    mcpOperationLeases: { machineId, leaseMs: 120_000, renewalMs: 30_000 }, sourceFileStore, auth, workspaceControl: control, stateDirectory });
+
   fetchApplication = application;
   cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 

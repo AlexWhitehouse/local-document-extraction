@@ -10,7 +10,7 @@ export async function pruneUnusedMcpClients(database: PostgresDatabase, now = Da
 }
 
 /** One bounded sweep for the runtime scheduler. */
-export function createMcpMaintenance(authorization: McpAuthorization, uploads: McpUploadStore) {
+export function createMcpMaintenance(authorization: McpAuthorization, uploads: McpUploadStore, recoverInterrupted: () => Promise<void>) {
   let running: Promise<void> | null = null;
 
   return async (runItem = runUnclaimedScheduledItem) => {
@@ -24,6 +24,7 @@ export function createMcpMaintenance(authorization: McpAuthorization, uploads: M
         await runItem(`grant/${grant.id}`, async () => { await grants.revoke(grant.id, grant.user_id); });
       }
 
+      await recoverInterrupted();
       await uploads.sweep(runItem);
       const cutoff = new Date(Date.now() - 90 * 86400_000).toISOString();
       await database.transaction(async (database) => {

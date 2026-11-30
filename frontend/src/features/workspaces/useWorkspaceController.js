@@ -498,7 +498,8 @@ export function useWorkspaceController({
         return resolvedWorkspace;
       } catch (error) {
         if (!isCurrent()) return null;
-        setWorkspaceResolutionStatus("error");
+
+        if (!options.background) setWorkspaceResolutionStatus("error");
         throw error;
       }
     },
@@ -559,7 +560,7 @@ export function useWorkspaceController({
     }
   }
 
-  async function recoverForbiddenWorkspaceAccess() {
+  async function recoverForbiddenWorkspaceAccess({ background = false } = {}) {
     if (isRecoveringForbiddenWorkspaceRef.current) {
       return;
     }
@@ -567,15 +568,15 @@ export function useWorkspaceController({
     isRecoveringForbiddenWorkspaceRef.current = true;
 
     try {
-      const nextWorkspace = await listWorkspaces();
+      const nextWorkspace = await listWorkspaces({ background });
 
-      if (nextWorkspace?.id) {
+      if (!background && nextWorkspace?.id) {
         showActionToast("workspace.access.changed", "success", {
           targetName: nextWorkspace.name || nextWorkspace.id,
         });
       }
     } catch {
-      // listWorkspaces already records the retryable resolution failure.
+      // Live reconnects retry in the background. Foreground failures use the resolution error state.
     } finally {
       isRecoveringForbiddenWorkspaceRef.current = false;
     }
