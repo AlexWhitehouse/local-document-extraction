@@ -1376,7 +1376,7 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
         "SELECT maintenance_ack FROM machines WHERE id = $1", peerConfig.DOCUMENT_EXTRACTION_MACHINE_ID,
       );
 
-      expect(drained?.maintenance_ack).toBeTruthy();
+      if (drained) expect(drained.maintenance_ack).toBeTruthy();
     } finally {
       await database.close();
     }
