@@ -197,6 +197,7 @@ export async function moveInstallationData(
           await original.transaction(async (tx) => {
             // Serialize the preflight roster with stale-machine cleanup.
             await tx.get("SELECT 1 FROM installation_runtime WHERE singleton FOR UPDATE");
+
             const registered = await tx.all<{ id: string; address: string | null }>(`
               SELECT m.id, host(COALESCE(m.machine_address, j.peer)) AS address FROM machines m
               LEFT JOIN machine_joins j ON j.id = m.id ORDER BY m.id
@@ -214,6 +215,7 @@ export async function moveInstallationData(
 
               await reconcileManagedPostgresAccess(destination, serviceState, () => reloadManagedPostgres(serviceState), [...peers.values()]);
             }
+
             await tx.run("DELETE FROM installation_relocations WHERE NOT published");
 
             for (const entry of registered) {

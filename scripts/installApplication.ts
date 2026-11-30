@@ -1,6 +1,6 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
-import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
+import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, shouldPromptForConfiguration } from "./installerConfiguration";
 import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
@@ -9,7 +9,6 @@ import { installationDataBinaries } from "./installationDataBinaries";
 import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
-import { machineConfigurationEnvironment, readLocalConfiguration } from "../backend/src/localConfiguration";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
 import { requireSupportedPlatform } from "./pdfium";
 import { constants } from "node:fs";
@@ -285,8 +284,9 @@ async function installPrepared(
 
         const settings = { ...data, ...secrets };
 
-        if (environment.HOST !== undefined) settings.HOST = environment.HOST;
-        if (environment.PORT !== undefined) settings.PORT = environment.PORT;
+        if (environment.HOST !== undefined) Object.assign(settings, { HOST: environment.HOST });
+
+        if (environment.PORT !== undefined) Object.assign(settings, { PORT: environment.PORT });
 
         await writePrivateFile(installation.configFile, renderInstallerConfiguration(
           await readFile(join(release, ".env.example"), "utf8"), settings,

@@ -25,8 +25,9 @@ try {
     const data = await collectDataConfiguration({ state, environment, prompt: terminal });
     const answers = { ...data, ...secrets };
 
-    if (environment.HOST !== undefined) answers.HOST = environment.HOST;
-    if (environment.PORT !== undefined) answers.PORT = environment.PORT;
+    if (environment.HOST !== undefined) Object.assign(answers, { HOST: environment.HOST });
+
+    if (environment.PORT !== undefined) Object.assign(answers, { PORT: environment.PORT });
 
     if (provisioning === "provisioned") {
       for (const name of [
