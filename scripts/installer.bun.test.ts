@@ -1,11 +1,15 @@
-import { isJsonObject, parseJson } from "../shared/json";
+import { isJsonObject, isString, parseJson } from "../shared/json";
 import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseConfigurationValues } from "./sourceStorageSetup";
-import { X509Certificate } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { inTerminal } from "./installerTestSupport";
 import { detectedMachineAddress, addressWithPort, waitForMachineAddresses } from "../backend/src/machineAddresses";
 import { serviceCertificateFiles, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
+import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
+import { readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { checkS3Bucket } from "../backend/src/s3Client";
+import { createPostgresWorkspaceProductStore } from "../backend/src/postgresWorkspaceProductStore";
 import { issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
 import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
 import { readJoinFile } from "./machineJoinBundle";
@@ -1000,7 +1004,7 @@ esac
 
 
 test("installed machines join with managed TLS on a separate interface, admit only joined peers, and revoke on removal", async () => {
-  const peer = detectedMachineAddress();
+  const peer = process.env.INSTALLER_TEST_MACHINE_ADDRESS ?? detectedMachineAddress();
 
   if (peer === "127.0.0.1") throw new Error("This test requires a non-loopback interface.");
 
@@ -1054,6 +1058,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(installed.output).toMatch(/Add 127\.0\.0\.1:[1-9]\d* to your load balancer/);
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
     await verifyCertificateRenewal(first, peer, pg);
+    const rotatedCaFingerprint = await verifyCertificateRotation(first, second, peer, pg);
     await expect(fetchJoinBundle(code)).rejects.toThrow();
     expect(await Bun.file(join(second.state, "tls/services-ca.key")).exists()).toBe(false);
     expect((await command([first.launcher, "leave", "--confirm-recovery-kit"])).output).toContain("Run move-data");
@@ -1064,6 +1069,8 @@ test("installed machines join with managed TLS on a separate interface, admit on
     ], await testJoinPort());
 
     passed(forwarded);
+    expect(parseJson(Buffer.from(printedJoinCode(forwarded.output), "base64url").toString("utf8")))
+      .toMatchObject({ serviceCaFingerprint: rotatedCaFingerprint });
     passed(await command(joinInstallArgs(third, ["--non-interactive", "--join", printedJoinCode(forwarded.output)])));
     const thirdSettings = parseConfigurationValues(await readFile(join(third.config, "config.env"), "utf8"));
     const status = await command([second.launcher, "status"]);
@@ -1088,6 +1095,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     const opened = await readJoinFile(bundlePath, passphrase);
     expect(opened.bundle.serviceCa).toContain("BEGIN CERTIFICATE");
     expect(opened.bundle.serviceCa).not.toContain("PRIVATE KEY");
+    expect(opened.bundle.serviceCaFingerprint).toBe(rotatedCaFingerprint);
 
     passed(await joinTerminal(joinInstallArgs(fileJoin, ["--non-interactive", "--join-file", bundlePath]), [
       ["Join bundle passphrase: ", passphrase + "\n"],
@@ -1111,7 +1119,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
       if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
     }
   }
-}, 180_000);
+}, 220_000);
 
 async function verifyCertificateRenewal(first: ReturnType<typeof joinPaths>, peer: string, pg: URL) {
   const config = join(first.config, "config.env");
@@ -1177,6 +1185,245 @@ async function verifyCertificateRenewal(first: ReturnType<typeof joinPaths>, pee
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
     passed(await command([first.launcher, "doctor"]));
   } finally {
+    await database.close();
+  }
+}
+
+async function waitForRotationTest<T>(probe: () => Promise<T | false>, description: string): Promise<T> {
+  const deadline = Date.now() + 20_000;
+
+  do {
+    const value = await probe();
+
+    if (value) return value;
+    await Bun.sleep(100);
+  } while (Date.now() < deadline);
+
+  throw new Error(`Timed out waiting for ${description}.`);
+}
+
+async function interruptRotation(machine: ReturnType<typeof joinPaths>, marker: string, args: string[] = []) {
+  const child = Bun.spawn([machine.launcher, "rotate-ca", ...args], {
+    cwd: repository,
+    env: { HOME: process.env.HOME!, PATH: path, TMPDIR: tmpdir() },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const errors = new Response(child.stderr).text();
+  const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  const timer = setTimeout(() => child.kill("SIGTERM"), 24_000);
+  let output = "";
+
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+
+      if (chunk.done) break;
+      output += chunk.value;
+
+      if (output.includes(marker)) child.kill("SIGTERM");
+    }
+
+    if (!output.includes(marker) || await child.exited !== 143)
+      throw new Error(`Could not interrupt CA rotation at ${marker}:\n${output}\n${await errors}`);
+  } finally {
+    clearTimeout(timer);
+    child.kill("SIGTERM");
+    await reader.cancel();
+    await child.exited;
+  }
+}
+
+async function verifyCertificateRotation(
+  first: ReturnType<typeof joinPaths>, second: ReturnType<typeof joinPaths>, peer: string, pg: URL,
+) {
+  const originalCa = await readFile(servicesCaFile(first.state), "utf8");
+  const oldCaPath = join(first.state, "original-ca.pem");
+  await writeFile(oldCaPath, originalCa, { mode: 0o600 });
+  const originalPg = new URL(pg);
+  originalPg.searchParams.set("sslrootcert", oldCaPath);
+  const settings = parseConfigurationValues(await readFile(join(first.config, "config.env"), "utf8"));
+  const local = readLocalConfiguration({ environment: { ...settings, DOCUMENT_EXTRACTION_STATE_DIR: first.state } });
+  requireInstallationSecrets(local);
+
+  if (!local.postgresUrl || !local.objectStorage) throw new Error("Missing managed service test configuration.");
+  const storage = local.objectStorage;
+  const initialKey = await readFile(join(first.state, "tls/services-ca.key"), "utf8");
+  const firstApp = JSON.parse(await readFile(join(first.root, "running.json"), "utf8"));
+  const secondApp = JSON.parse(await readFile(join(second.root, "running.json"), "utf8"));
+  const apps = [firstApp, secondApp];
+  const database = createPostgresMaintenanceDatabase(local.postgresUrl);
+  const pool = createApplicationPostgresPool(local.postgresUrl, local.auth.secret, 1);
+  const release = Promise.withResolvers<void>();
+  let gatewayCalls = 0;
+
+  const gateway = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    await request.arrayBuffer();
+    gatewayCalls += 1;
+    await release.promise;
+
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      results: [{ field_id: "reference", status: "ok", answer: "rotated", confidence: 1, evidence: "Reference" }],
+    }) } }] });
+  } });
+
+  let traffic: Promise<void> | undefined;
+  let stopTraffic = false;
+  const errors: string[] = [];
+
+  try {
+    await interruptRotation(first, "Waiting for machines to install");
+    await waitForRotationTest(async () => (await readFile(servicesCaFile(second.state), "utf8")) !== originalCa, "the overlap bundle");
+    await checkPostgres(originalPg);
+    await checkS3Bucket(storage, originalCa);
+
+    await interruptRotation(first, "Waiting for machines to restore", ["--abort"]);
+    passed(await command([first.launcher, "rotate-ca", "--abort"]));
+    expect(await readFile(servicesCaFile(first.state), "utf8")).toBe(originalCa);
+    expect(await readFile(servicesCaFile(second.state), "utf8")).toBe(originalCa);
+    expect(await readFile(join(first.state, "tls/services-ca.key"), "utf8") === initialKey).toBe(true);
+    await checkPostgres(originalPg);
+    await checkS3Bucket(storage, originalCa);
+
+    const workspace = "rotation-workspace";
+    const user = "rotation-user";
+    const apiKey = "rotation-workspace-api-key";
+    const template = "rotation-template";
+    const timestamp = new Date().toISOString();
+    await database.db.run('INSERT INTO "user" (id, name, email, "emailVerified") VALUES ($1, $1, $2, true)', user, "rotation@example.test");
+    await database.db.run(`
+      INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash) VALUES ($1, $1, $2, $3, $4)
+    `, workspace, timestamp, user, createHash("sha256").update(apiKey).digest("hex"));
+    await database.db.run("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+      workspace, user, timestamp);
+    const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(pool, workspace));
+
+    try {
+      await store.createTemplate({
+        templateId: template, name: template, description: template, tags: [], createdAt: timestamp,
+        fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
+      });
+      await store.putModelConfiguration({
+        expectedRevision: null,
+        updatedAt: timestamp,
+        configuration: {
+          gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/rotation",
+          credential_ciphertext: createWorkspaceCredentialVault({ key: local.modelCredentialKey }).encrypt(workspace, "test-only"),
+          sequential_calls: false, supports_pdf_input: true, supports_structured_output: true,
+        },
+      });
+    } finally {
+      await store.close();
+    }
+
+    const image = new Blob([Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64",
+    )], { type: "image/png" });
+
+    const authorization = `Bearer ${apiKey}`;
+
+    const submit = async (origin: string) => {
+      const body = new FormData();
+      body.append("document", image, "rotation.png");
+      body.append("template_id", template);
+      const response = await fetch(origin + "/v1/extract", { method: "POST", body, headers: { authorization } });
+      const result = parseJson(await response.text());
+
+      if (!response.ok || !isJsonObject(result) || !isString(result.job_id))
+        throw new Error(`Could not submit a job during rotation: ${response.status} ${JSON.stringify(result)}`);
+
+      return result.job_id;
+    };
+
+    const job = await submit(secondApp.origin);
+    await waitForRotationTest(() => Promise.resolve(gatewayCalls > 0), "the first job to reach the gateway");
+
+    traffic = (async () => {
+      while (!stopTraffic) {
+        await Promise.all(apps.map(async ({ origin }) => {
+          try {
+            const [ready, status] = await Promise.all([
+              fetch(origin + "/v1/ready"),
+              fetch(origin + `/v1/jobs/${job}`, { headers: { authorization } }),
+            ]);
+
+            if (!ready.ok || !status.ok) errors.push(`${origin}: readiness ${ready.status}, job ${status.status}`);
+            await Promise.all([ready.body?.cancel(), status.body?.cancel()]);
+          } catch (error) {
+            errors.push(String(error));
+          }
+        }));
+        await Bun.sleep(50);
+      }
+    })();
+
+    await interruptRotation(first, "Waiting for machines to install");
+    const replacement = await database.db.get<{ new_ca: string }>("SELECT new_ca FROM service_ca_rotation");
+
+    if (!replacement) throw new Error("The replacement CA was not published.");
+    const fingerprint = new X509Certificate(replacement.new_ca).fingerprint256.replaceAll(":", "").toLowerCase();
+
+    const issued = await joinTerminal([first.launcher, "add-machine"], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    passed(issued);
+    const code = printedJoinCode(issued.output);
+
+    expect(parseJson(Buffer.from(code, "base64url").toString("utf8"))).toMatchObject({ serviceCaFingerprint: fingerprint });
+    const overlapJoin = await fetchJoinBundle(code);
+
+    expect(overlapJoin.serviceCa).toBe(`${replacement.new_ca.trimEnd()}\n${originalCa}`);
+    await revokeMachineJoin(database.db, overlapJoin.id);
+
+    await interruptRotation(first, "Reissuing the managed service certificates");
+    const rejected = await command([first.launcher, "rotate-ca", "--abort"]);
+    expect(rejected.code).toBe(1);
+    expect(rejected.output).toContain("Server certificate reissue has started");
+
+    await interruptRotation(first, "Waiting for machines to verify connections");
+    const secondJob = await submit(secondApp.origin);
+    release.resolve();
+    await interruptRotation(first, "Waiting for machines to remove the old CA");
+    passed(await command([first.launcher, "rotate-ca"]));
+
+    for (const jobId of [job, secondJob]) {
+      await waitForRotationTest(async () => {
+        const row = await database.db.get<{ status: string; completed_attempt: number }>(
+          "SELECT status, completed_attempt FROM jobs WHERE id = $1", jobId,
+        );
+
+        if (row?.status === "failed") throw new Error(`Job ${jobId} failed during CA rotation.`);
+
+        return row?.status === "completed" && row.completed_attempt === 1;
+      }, `job ${jobId} to complete on its first attempt`);
+    }
+
+    expect(gatewayCalls).toBe(2);
+    expect(errors).toEqual([]);
+    expect(await readFile(servicesCaFile(first.state), "utf8")).toBe(replacement.new_ca);
+    expect(await readFile(servicesCaFile(second.state), "utf8")).toBe(replacement.new_ca);
+    expect(await readFile(join(first.state, "tls/services-ca.key"), "utf8") === initialKey).toBe(false);
+    expect(await database.db.get("SELECT phase, old_ca FROM service_ca_rotation")).toEqual({ phase: "complete", old_ca: null });
+    await expect(checkPostgres(originalPg)).rejects.toThrow("Could not connect to PostgreSQL");
+    await expect(checkS3Bucket(storage, originalCa)).rejects.toThrow("Could not reach the S3 bucket");
+    await checkPostgres(pg);
+    await checkS3Bucket(storage, replacement.new_ca);
+
+    for (const [index, machine] of [first, second].entries()) {
+      const current = JSON.parse(await readFile(join(machine.root, "running.json"), "utf8"));
+      expect(current.pid).toBe(apps[index].pid);
+    }
+
+    return fingerprint;
+  } finally {
+    stopTraffic = true;
+    release.resolve();
+    await traffic;
+    await gateway.stop(true);
+    await pool.end();
     await database.close();
   }
 }
