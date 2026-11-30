@@ -41,3 +41,27 @@ test("closing runtime request handling waits for active work and rejects new han
   expect(closed).toBe(true);
   expect(drain.snapshot()).toEqual({ accepting: false, active: 0 });
 });
+
+test("requests admitted during maintenance still count toward shutdown", async () => {
+  const drain = createLocalRuntimeRequestDrain();
+  const admission = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<Response>();
+
+  const request = drain.run(async (allowMaintenance) => {
+    await admission.promise;
+    allowMaintenance();
+
+    return response.promise;
+  }, true);
+
+  expect(drain.hasMaintenanceBlockers()).toBe(true);
+  admission.resolve();
+  await admission.promise;
+  expect(drain.hasMaintenanceBlockers()).toBe(false);
+
+  const closing = drain.close();
+  expect(drain.snapshot()).toEqual({ accepting: false, active: 1 });
+  response.resolve(new Response());
+  await Promise.all([request, closing]);
+  expect(drain.snapshot()).toEqual({ accepting: false, active: 0 });
+});

@@ -34,7 +34,7 @@ try {
     BETTER_AUTH_SECRET: auth.secret ?? "browser-journey-auth-secret-at-least-32-characters",
     DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
     DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-    LOCAL_SHUTDOWN_TIMEOUT_MS: "5000",
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "5000",
     NODE_ENV: "test",
   };
 

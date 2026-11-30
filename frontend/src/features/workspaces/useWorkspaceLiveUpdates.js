@@ -57,6 +57,7 @@ export function useWorkspaceLiveUpdates({
   useLayoutEffect(() => {
     const lifetime = {
       reconnectTimer: null,
+      revalidateAfterReconnect: false,
       capacityRefreshTimer: null,
       lastCapacityRefreshAt: 0,
       accessRevalidationPending: false,
@@ -132,18 +133,23 @@ export function useWorkspaceLiveUpdates({
       if (!isCurrent()) return;
       setConnection({ scope, status: "open" });
       void callbacks.current.onModelConfigurationInvalidation?.();
+
+      if (lifetime.revalidateAfterReconnect) {
+        lifetime.revalidateAfterReconnect = false;
+        void documentSubscriber.current?.refresh();
+      }
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (event) => {
       if (!isCurrent()) return;
       active = false;
+      lifetime.revalidateAfterReconnect = true;
       setConnection({ scope, status: "waiting" });
       lifetime.reconnectTimer = window.setTimeout(() => {
         if (lifetimeRef.current !== lifetime) return;
         lifetime.reconnectTimer = null;
         setConnection({ scope, status: "reconnecting" });
-        void documentSubscriber.current?.refresh();
-      }, RECONNECT_DELAY_MS);
+      }, event?.code === 1012 ? 0 : RECONNECT_DELAY_MS);
     };
 
     socket.onclose = scheduleReconnect;

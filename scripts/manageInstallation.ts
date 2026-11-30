@@ -11,6 +11,7 @@ import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { retiredServiceCaFiles } from "./installationMoveFinish";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
+import { isNumber } from "../shared/json";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
 export type Installation = {
@@ -24,7 +25,9 @@ export type Installation = {
   sha256: string;
 };
 
-type Running = { pid: number; server: string; origin: string };
+type Running = { pid: number; server: string; origin: string; drainTimeoutMs?: number };
+
+type Readiness = Pick<Running, "origin" | "drainTimeoutMs">;
 
 export const UPGRADE_INCOMPLETE_FILE = "upgrade-incomplete.json";
 
@@ -61,8 +64,7 @@ function isInstallation(value: unknown): value is Installation {
 
 function isRunning(value: unknown): value is Running {
   return (
-    value !== null &&
-    typeof value === "object" &&
+    isReadiness(value) &&
     "pid" in value &&
     typeof value.pid === "number" &&
     Number.isSafeInteger(value.pid) &&
@@ -70,14 +72,13 @@ function isRunning(value: unknown): value is Running {
     "server" in value &&
     typeof value.server === "string" &&
     value.server.length > 0 &&
-    "origin" in value &&
-    typeof value.origin === "string" &&
     value.origin.length > 0
   );
 }
 
-function hasOrigin(value: unknown): value is { origin: string } {
-  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string";
+function isReadiness(value: unknown): value is Readiness {
+  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string" &&
+    (!("drainTimeoutMs" in value) || (isNumber(value.drainTimeoutMs) && Number.isSafeInteger(value.drainTimeoutMs) && value.drainTimeoutMs > 0));
 }
 
 function isHealthyService(value: unknown): value is { ok: true; service: "document-extraction-api" } {
@@ -315,10 +316,12 @@ async function startApplication(installation: Installation): Promise<Running> {
       if (match) {
         const readiness = JSON.parse(match[1]!);
 
-        if (!hasOrigin(readiness)) throw new Error("Server readiness message is invalid.");
+        if (!isReadiness(readiness)) throw new Error("Server readiness message is invalid.");
         const { origin } = readiness;
         await assertReady(origin);
         ready = { pid: child.pid!, server, origin };
+
+        if (readiness.drainTimeoutMs !== undefined) ready.drainTimeoutMs = readiness.drainTimeoutMs;
         await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(ready)}\n`);
         child.unref();
 
@@ -343,7 +346,7 @@ export async function stopInstallation(root: string, state?: string, services?: 
   if (state) await stopManagedServices(state, services);
 }
 
-export async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SIGTERM") {
+export async function stopApplication(root: string) {
   const running = await runningInstallation(root);
 
   if (!running) {
@@ -353,7 +356,7 @@ export async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2
   }
 
   try {
-    process.kill(running.pid, signal);
+    process.kill(running.pid, "SIGTERM");
   } catch (error) {
     if (!hasSystemErrorCode(error, "ESRCH")) throw error;
     await rm(join(root, "running.json"), { force: true });
@@ -361,7 +364,9 @@ export async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2
     return;
   }
 
-  for (let attempt = 0; attempt < 150; attempt += 1) {
+  const deadline = performance.now() + (running.drainTimeoutMs ?? 0) + 30_000;
+
+  while (performance.now() < deadline) {
     // Identity was verified before our only signal. Linux may clear argv while
     // exiting, so command text is no longer a reliable shutdown observation.
     if (processFinished(running.pid)) {
@@ -529,7 +534,7 @@ async function manage() {
 
       case "leave":
         runApplicationCommand(installation, "scripts/machineRegistry.ts", ["check-leave", (await runningInstallation(root))?.origin ?? "", ...args]);
-        await stopApplication(root, "SIGUSR2");
+        await stopApplication(root);
         runApplicationCommand(installation, "scripts/machineRegistry.ts", ["leave"]);
         console.log("Application left the installation.");
         break;

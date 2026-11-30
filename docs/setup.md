@@ -156,6 +156,48 @@ Move the data services before removing a services host that other machines still
 
 Autoscaling requires shared remote PostgreSQL and S3. Supply the same installation connection details and secrets to every machine, with a separate scratch directory on each. [Installation data and secrets](configuration.md#installation-data-and-secrets)
 
+### Drain on scale-in
+
+Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it immediately returns `503` and the machine stops claiming jobs and scheduled tasks. The machine finishes active requests, uploads and jobs for up to `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` (two minutes by default). At the deadline, it expires any remaining processing leases so another machine can resume the jobs. Interrupted attempts keep their retry budget and any model usage already reported by the gateway. The machine closes live connections with code `1012`, which prompts browsers to reconnect through the load balancer and refresh job state, then deregisters. A second `SIGTERM` or `SIGKILL` leaves other machines to wait for the original leases to expire.
+
+Set the platform's grace period longer than the drain timeout. Include time for load balancer propagation, lifecycle hooks, lease release and process cleanup. A model request can run for up to `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` (five minutes by default). A shorter drain lets you scale in sooner, but an interrupted call may already be billable and the next machine may pay for a replacement call. Usage the gateway never returned stays unknown.
+
+Replace `LOCAL_SHUTDOWN_TIMEOUT_MS` with `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` in existing deployment configuration.
+
+For Kubernetes, use a `preStop` hook to allow terminating endpoints to propagate before the kubelet sends `SIGTERM`. Kubernetes counts time spent in `preStop` toward `terminationGracePeriodSeconds`. These fragments illustrate a 5-second propagation allowance and a 160-second grace period for the default drain. Adjust the allowance for your load balancer. [Kubernetes container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
+
+```yaml
+# Under the Deployment's spec.template.spec
+terminationGracePeriodSeconds: 160
+containers:
+  - name: document-extraction
+    # Add the image and deployment environment here.
+    readinessProbe:
+      httpGet: {path: /v1/ready, port: 8787}
+      periodSeconds: 2
+      failureThreshold: 1
+    lifecycle:
+      preStop:
+        sleep: {seconds: 5}
+```
+
+Apply a PodDisruptionBudget to preserve one ready Pod during voluntary evictions in a two-replica Deployment. Use the Deployment's labels in the selector. Keep the autoscaler's minimum replica count and scale-in rate configured separately because the budget does not limit replica reductions by the autoscaler. [Kubernetes PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: document-extraction
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: document-extraction}
+```
+
+For an AWS Auto Scaling group, add an `autoscaling:EC2_INSTANCE_TERMINATING` lifecycle hook. In the hook handler, remove the instance from new load balancer traffic, ask the service manager to send `SIGTERM`, and complete the lifecycle action after the process exits. Configure the hook's heartbeat timeout and the service manager's stop timeout above the drain timeout with room for cleanup. Allow established connections to the target to remain open during the drain. [EC2 Auto Scaling lifecycle hooks](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks.html)
+
+For systemd, set `KillMode=mixed` to send the initial `SIGTERM` to the Bun main process, which coordinates shutdown of its workers. Set `TimeoutStopSec` above the drain timeout with room for cleanup.
+
 ### Private metrics listener
 
 Set these machine settings in `config.env` or the process environment, then restart the app. For machines added manually, set them in the new machine's configuration as well.

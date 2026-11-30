@@ -364,7 +364,7 @@ export function readLocalConfiguration({
     localDiskReserveBytes: integer("LOCAL_DISK_RESERVE_BYTES", 1024 * 1024 * 1024, 0),
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
     failedSourceRetentionMs: integer("FAILED_SOURCE_RETENTION_MS", 604800000, 0, 8640000000000000),
-    shutdownTimeoutMs: integer("LOCAL_SHUTDOWN_TIMEOUT_MS", 10000, 1, 2147483647),
+    drainTimeoutMs: integer("DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS", 120_000, 1, 2147483647),
     modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS, 1, 2147483647),
     analyticsEnabled: boolean("LOCAL_ANALYTICS_ENABLED", true),
     sourceStorage,
