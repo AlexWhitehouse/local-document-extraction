@@ -227,7 +227,7 @@ test("cached Workspace concurrency follows committed saves and clears without re
 test("reloading over HTTP supplies a usable version for changing the model", async () => {
   const { application, request } = await fixture();
   expect((await request("PUT", draft, { "if-none-match": "*" })).status).toBe(201);
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: application });
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => application(request) });
   cleanups.push(() => {
     void server.stop(true);
   });

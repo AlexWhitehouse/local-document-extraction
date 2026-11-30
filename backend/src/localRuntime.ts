@@ -2,7 +2,7 @@ import { realpath, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { ensurePrivateStateDirectory } from "./localStatePaths";
 
-export type FetchApplication = (request: Request) => Response | Promise<Response>;
+export type FetchApplication = (request: Request, readOnly?: boolean) => Response | Promise<Response>;
 
 export async function ensureLocalStateDirectories(stateDirectory: string): Promise<void> {
   // Restrict the root first: existing databases and captured action links must
@@ -39,10 +39,10 @@ export function createLocalRuntimeFetchHandler({
     return canonicalAssetsDirectory;
   };
 
-  return async (request) => {
+  return async (request, readOnly) => {
     const url = new URL(request.url);
 
-    if (isApiPath(url.pathname)) return api(request);
+    if (isApiPath(url.pathname)) return readOnly ? api(request, true) : api(request);
 
     if (request.method !== "GET" && request.method !== "HEAD") return new Response("Not found", { status: 404 });
 
@@ -56,7 +56,7 @@ export function createLocalRuntimeFetchHandler({
   };
 }
 
-function isApiPath(pathname: string): boolean {
+export function isApiPath(pathname: string): boolean {
   return (
     pathname === "/mcp" || pathname.startsWith("/.well-known/") ||
     pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/api/auth" || pathname.startsWith("/api/auth/")

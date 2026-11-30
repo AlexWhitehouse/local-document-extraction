@@ -64,18 +64,19 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
   const timeoutMs = 360_000;
   const acquireSlot = createPostgresMcpLimiter(authorization.database, timeoutMs);
 
-  const handle = async (request: Request): Promise<Response> => {
-    recovery ??= operations.recoverInterrupted().catch((error) => {
-      recovery = undefined;
-      throw error;
-    });
-    await recovery;
-
+  const handle = async (request: Request, readOnly = false): Promise<Response> => {
+    if (!readOnly) {
+      recovery ??= operations.recoverInterrupted().catch((error) => {
+        recovery = undefined;
+        throw error;
+      });
+      await recovery;
+    }
 
     const path = new URL(request.url).pathname;
 
     if (path.startsWith("/v1/mcp/") && !path.startsWith("/v1/mcp/sources/")) {
-      const response = await management(request);
+      const response = await management(request, readOnly);
       response.headers.set("cache-control", "private, no-store");
 
       return response;

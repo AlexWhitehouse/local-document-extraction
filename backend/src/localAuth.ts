@@ -28,7 +28,7 @@ type LocalAuthLogger = {
 export type LocalAuth = {
   mcp?: McpAuthorization;
   getSession(request: Request): Promise<LocalSession | null>;
-  handler(request: Request): Promise<Response>;
+  handler(request: Request, readOnly?: boolean): Promise<Response>;
   isTrustedOrigin?(origin: string): boolean;
 };
 
@@ -135,6 +135,7 @@ export async function createLocalAuth({
     baseURL,
     database: pool,
     secret,
+    session: { deferSessionRefresh: true },
     disabledPaths: ["/token"],
     rateLimit: { enabled: true, customStorage: createLocalAuthRateLimitStorage(database) },
     trustedOrigins: allowedOrigins,
@@ -243,14 +244,21 @@ export async function createLocalAuth({
 
   await auth.$context;
 
+  const readSession = (headers: Headers) => auth.api.getSession({
+    headers, query: { disableRefresh: true, disableCookieCache: true },
+  });
+
+  const sessionAllowed = async (session: NonNullable<Awaited<ReturnType<typeof readSession>>>) =>
+    Boolean("impersonatedBy" in session.session && session.session.impersonatedBy) || await access.qualifies(session.user.id);
+
   const localAuth: LocalAuth = {
     isTrustedOrigin: (origin) => allowedOrigins.includes(origin),
     getSession: async (request) => {
       // OAuth credentials never acquire browser authority, even with cookies.
       if (request.headers.has("authorization")) return null;
-      const session = await auth.api.getSession({ headers: localAuthRequestHeaders(request, trustedIpHeaders) });
+      const session = await readSession(localAuthRequestHeaders(request, trustedIpHeaders));
 
-      if (!session?.user?.id || (!("impersonatedBy" in session.session && session.session.impersonatedBy) && !await access.qualifies(session.user.id))) {
+      if (!session?.user?.id || !await sessionAllowed(session)) {
         return null;
       }
 
@@ -274,14 +282,20 @@ export async function createLocalAuth({
 
       return localSession;
     },
-    handler: async (request) => {
+    handler: async (request, readOnly) => {
+      if (readOnly) {
+        const session = await readSession(localAuthRequestHeaders(request, trustedIpHeaders));
+
+        return Response.json(session && await sessionAllowed(session) ? session : null, { headers: { "cache-control": "no-store" } });
+      }
+
       request = new Request(request, { headers: localAuthRequestHeaders(request, trustedIpHeaders) });
       const mcpRejection = await mcpPolicy?.guardAuthRequest(request);
 
       if (mcpRejection) return mcpRejection;
-      const session = await auth.api.getSession({ headers: request.headers });
+      const session = await readSession(request.headers);
 
-      if (session && !("impersonatedBy" in session.session && session.session.impersonatedBy) && !await access.qualifies(session.user.id)) {
+      if (session && !await sessionAllowed(session)) {
         const path = new URL(request.url).pathname;
 
         if (path === "/api/auth/get-session") return Response.json(null);

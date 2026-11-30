@@ -80,7 +80,7 @@ describe("local Bun runtime", () => {
     await writeFile(join(assetsDirectory, "app.js"), "console.log('ready')");
     const api = mock(async () => new Response(null, { status: 404 }));
     const handler = createLocalRuntimeFetchHandler({ assetsDirectory, api });
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => handler(request) });
     const assetUrl = `http://127.0.0.1:${server.port}/app.js`;
 
     try {

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { betterAuth } from "better-auth";
+import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
@@ -85,7 +86,7 @@ async function openLive(url: string, cookie: string) {
   };
 }
 
-async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } = {}) {
+async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true } = {}) {
   const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
@@ -149,6 +150,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false } =
     MODEL_CREDENTIAL_KEY: modelCredentialKey.toString("hex"),
     BETTER_AUTH_SECRET: auth.secret,
     MCP_ENABLED: String(mcp),
+    AUTH_SIGNUP_ENABLED: String(signupEnabled),
     EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
     EXTRACTION_MAX_CONCURRENCY: "2",
     TEST_WORK_LEASE_MS: String(leaseMs),
@@ -781,6 +783,73 @@ async function mcpToken(url: string, cookie: string) {
 
   return z.object({ access_token: z.string() }).parse(await issued.json()).access_token;
 }
+
+integration("maintenance blocks mutating GETs and serves sessions and Workspaces without writing", async () => {
+  const f = await fixture({ mcp: true, signupEnabled: false });
+
+  try {
+    const a = await f.start("maintenance", { BETTER_AUTH_URL: authOrigin });
+    const token = await mcpToken(a.url, f.cookie);
+    const email = "maintenance-invitee@example.test";
+    const invitee = await f.signUp(email);
+
+    const invited = await fetch(a.url + `/v1/workspaces/${workspace}/invitations`, {
+      method: "POST",
+      headers: { cookie: f.cookie, origin: authOrigin, "content-type": "application/json" },
+      body: JSON.stringify({ email, role: "member" }),
+    });
+
+    expect(invited.status, await invited.clone().text()).toBe(201);
+
+    const verification = await createEmailVerificationToken(configuration.auth.secret!, email);
+    const verificationPath = `/api/auth/verify-email?token=${encodeURIComponent(verification)}`;
+    const verified = () => f.db.get('SELECT "emailVerified" FROM "user" WHERE id = $1', invitee.id);
+    const invitation = () => f.db.get("SELECT status FROM workspace_invitations WHERE email = $1", email);
+    const sessions = () => f.db.all('SELECT id, "expiresAt", "updatedAt" FROM "session" WHERE "userId" = $1 ORDER BY id', invitee.id);
+    await f.db.run(`UPDATE "session" SET "expiresAt" = clock_timestamp() + interval '1 day' WHERE "userId" = $1`, invitee.id);
+    const before = await sessions();
+    await f.machines.setMaintenance(true);
+
+    const denied = [
+      new Request(a.url + verificationPath),
+      new Request(a.url + "/api/auth/callback/google?code=example"),
+      new Request(a.url + "/v1/mcp/sources/missing", {
+        headers: { authorization: `Bearer ${token}`, host: new URL(authOrigin).host },
+      }),
+    ];
+
+    for (const request of denied) {
+      const response = await fetch(request, { redirect: "manual" });
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("15");
+      expect(await response.json()).toMatchObject({ error: { code: "maintenance" } });
+    }
+
+    const headers = { cookie: invitee.cookie };
+    const session = await fetch(a.url + "/api/auth/get-session", { headers });
+    expect(session.status).toBe(200);
+    expect(await session.json()).toMatchObject({ user: { id: invitee.id, emailVerified: false } });
+    const workspaces = await fetch(a.url + "/v1/workspaces", { headers });
+    expect(workspaces.status).toBe(200);
+    expect(await workspaces.json()).toMatchObject({ workspaces: [] });
+    expect(await verified()).toEqual({ emailVerified: false });
+    expect(await invitation()).toEqual({ status: "pending" });
+    expect(await sessions()).toEqual(before);
+    expect(await f.db.get("SELECT 1 FROM workspace_memberships WHERE user_id = $1", invitee.id)).toBeNull();
+    expect(await f.db.get("SELECT 1 FROM mcp_request_slots")).toBeNull();
+    expect(await f.db.get("SELECT 1 FROM request_rate_limits WHERE budget = 'mcp'")).toBeNull();
+
+    await f.machines.setMaintenance(false);
+    expect((await fetch(a.url + verificationPath, { redirect: "manual" })).status).toBe(200);
+    expect(await verified()).toEqual({ emailVerified: true });
+    expect(await (await fetch(a.url + "/v1/workspaces", { headers })).json()).toMatchObject({
+      workspaces: [{ id: workspace, role: "member" }],
+    });
+    expect(await invitation()).toEqual({ status: "accepted" });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
 
 integration("auth and MCP attempts consume shared rate limits on A and B", async () => {
   const f = await fixture({ mcp: true });

@@ -43,7 +43,7 @@ import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMai
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
-import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
+import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories, isApiPath } from "./localRuntime";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
@@ -110,6 +110,17 @@ let shutdownObserved = false;
 
 const maintenanceRetryHeaders = { "retry-after": "15", "cache-control": "no-store" };
 
+function allowsMaintenanceRequest(method: string, pathname: string) {
+  if (pathname === "/api/auth/get-session") return method === "GET";
+
+  // Better Auth callbacks and MCP Source downloads can write even on GET.
+  if (!pathname.startsWith("/v1/") || pathname.startsWith("/v1/mcp/sources/")) return false;
+
+  if (method === "POST") return pathname === "/v1/jobs/search" || pathname === "/v1/jobs/export";
+
+  return method === "GET" || method === "HEAD" || method === "OPTIONS";
+}
+
 const server = Bun.serve<{ workspaceId: string }>({
   fetch: async (request, bunServer) => {
     const { pathname } = new URL(request.url);
@@ -123,7 +134,7 @@ const server = Bun.serve<{ workspaceId: string }>({
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
     const read = ["GET", "HEAD", "OPTIONS"].includes(request.method);
-    const api = pathname.startsWith("/v1/") || pathname.startsWith("/api/auth/") || pathname === "/mcp" || pathname.startsWith("/mcp/");
+    const api = isApiPath(pathname);
 
     if (read && pathname === "/v1/ready") {
       const state = await machineRegistry.readiness(machineId).catch(() => null);
@@ -144,9 +155,9 @@ const server = Bun.serve<{ workspaceId: string }>({
       );
     }
 
-    const readOnlyPost = request.method === "POST" && ["/v1/jobs/search", "/v1/jobs/export"].includes(pathname);
+    const maintenance = api && await machineRegistry.maintenance();
 
-    if (!read && !readOnlyPost && api && await machineRegistry.maintenance()) {
+    if (maintenance && !allowsMaintenanceRequest(request.method, pathname)) {
       return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
     }
 
@@ -169,7 +180,7 @@ const server = Bun.serve<{ workspaceId: string }>({
         });
       }
 
-      return runtimeFetch(request);
+      return runtimeFetch(request, maintenance);
     });
   },
   hostname: configuration.host,

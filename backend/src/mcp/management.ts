@@ -29,7 +29,7 @@ export function createMcpManagement(input: {
 }) {
   const { auth, authorization, workspaceControl } = input;
 
-  return async (request: Request): Promise<Response> => {
+  return async (request: Request, readOnly = false): Promise<Response> => {
     try {
       const session = await auth.getSession(request);
 
@@ -77,7 +77,7 @@ export function createMcpManagement(input: {
         return Response.json({ client: info.client, redirect_uri: info.redirectUri, requested_scopes: info.requestedScopes,
           scopes: MCP_SCOPE_DESCRIPTIONS.filter((scope) => info.requestedScopes.includes(scope.id)),
           expires_at: info.expiresAt, login_required: loginRequired,
-          workspaces: (await workspaceControl.listAcceptedWorkspaces({ userId: session.id })).map(({ id, name, role }) => ({ id, name, role })),
+          workspaces: (await workspaceControl.listAcceptedWorkspaces({ userId: session.id, readOnly })).map(({ id, name, role }) => ({ id, name, role })),
         });
       }
 
