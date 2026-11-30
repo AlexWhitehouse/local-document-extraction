@@ -26,7 +26,10 @@ const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture(maxConnections?: number) {
+async function fixture({ maxConnections, beforeWorkspaceRead }: {
+  maxConnections?: number;
+  beforeWorkspaceRead?: () => Promise<void>;
+} = {}) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "mcp-auth-test-"));
   await ensureLocalStateDirectories(stateDirectory);
   const database = await createTestControlDatabase({}, maxConnections);
@@ -47,7 +50,17 @@ async function fixture(maxConnections?: number) {
   const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   cleanups.push(async () => registry.closeAll());
   const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
-  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl: control, stateDirectory, invitationEmails, productStoreRegistry: registry });
+
+  const workspaceControl = beforeWorkspaceRead ? {
+    ...control,
+    async getAcceptedWorkspaceContext(input: Parameters<typeof control.getAcceptedWorkspaceContext>[0]) {
+      await beforeWorkspaceRead();
+
+      return control.getAcceptedWorkspaceContext(input);
+    },
+  } : control;
+
+  const application = createLocalApplication({ sourceFileStore, auth, workspaceControl, stateDirectory, invitationEmails, productStoreRegistry: registry });
   fetchApplication = application;
   cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
@@ -320,18 +333,45 @@ test("live bans, membership loss and the off switch reject already-issued tokens
 });
 
 test("exact-action approval executes once, rejects stale inputs, and never persists a rotated key", async () => {
-  const app = await fixture();
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let pauseNextRead = false;
+
+  const app = await fixture({
+    beforeWorkspaceRead: async () => {
+      if (!pauseNextRead) return;
+      pauseNextRead = false;
+      paused.resolve();
+      await resume.promise;
+    },
+  });
+
   const token = await app.connect("workspace:read workspace:api-key workspace:settings");
   const args = { operation_id: "rotate-api-key-once", request: { action: "workspace.rotate_api_key" } };
   const proposal = await output(await app.mcp(token.access_token, "request_action_approval", args));
   const approvalId = z.string().parse(proposal.request_id);
   const path = `/v1/mcp/approvals/${approvalId}`;
-  const [a, b] = await Promise.all([app.request(path, { decision: "approve" }, app.cookie), app.request(path, { decision: "approve" }, app.cookie)]);
-  expect(a.status).toBe(200);
-  expect(b.status).toBe(200);
-  const results = z.array(z.object({ status: z.string(), result: z.object({ api_key: z.string().optional() }).nullable() })).parse([await a.json(), await b.json()]);
-  expect(results.filter((item) => item.result?.api_key)).toHaveLength(1);
-  const secret = results.find((item) => item.result?.api_key)!.result!.api_key!;
+  const approve = () => app.request(path, { decision: "approve" }, app.cookie);
+  // The retry has read a pending operation, but the other request commits before its snapshot.
+  pauseNextRead = true;
+  const retrying = approve();
+  let secret: string;
+
+  try {
+    await Promise.race([paused.promise, retrying.then(() => { throw new Error("Approval finished before reaching the Workspace read"); })]);
+    const approved = await approve();
+    expect(approved.status, await approved.clone().text()).toBe(200);
+    const result = z.object({ status: z.literal("completed"), result: z.object({ api_key: z.string() }) }).parse(await approved.json());
+    secret = result.result.api_key;
+  } finally {
+    resume.resolve();
+    await retrying;
+  }
+
+  const replay = await retrying;
+  expect(replay.status, await replay.clone().text()).toBe(200);
+  const replayed = z.object({ status: z.literal("completed"), result: z.json() }).parse(await replay.json());
+  expect(replayed.result).toEqual({ workspace_id: app.workspace.id, rotated: true });
   const status = await app.mcp(token.access_token, "get_operation", { request_id: approvalId });
   const statusText = await status.text();
   expect(statusText).toContain("completed");
@@ -398,7 +438,7 @@ test.each(["template", "tag"] as const)("destructive approval rechecks the %s af
 });
 
 test("Document deletion approval commits the receipt and erases the Document with a one-client pool", async () => {
-  const app = await fixture(1);
+  const app = await fixture({ maxConnections: 1 });
   const token = await app.connect("workspace:read documents:delete");
   const jobId = "job_approved_deletion";
   const { workspace: { id: workspaceId } } = app;

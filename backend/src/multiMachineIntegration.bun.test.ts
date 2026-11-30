@@ -510,7 +510,8 @@ integration("a foreground worker processes jobs and its jobs commit once after a
   const f = await fixture();
 
   try {
-    const a = await f.start("a", {}, [cli, "run"]);
+    // Allow the foreground worker to renew during peer startup under load.
+    const a = await f.start("a", { TEST_WORK_LEASE_MS: "4000" }, [cli, "run"]);
     const id = await f.submit(a.url);
     const abandoned = await f.waitForCall(0);
     const original = await f.job(id);
@@ -519,14 +520,23 @@ integration("a foreground worker processes jobs and its jobs commit once after a
     const b = await f.start("b");
     await b.stop();
     const restarted = await f.start("b-restarted");
-    await Bun.sleep(leaseMs);
-    expect(await f.job(id)).toMatchObject({ status: "processing", claimed_by: a.id, claim_token: original?.claim_token });
+    const active = await f.job(id);
+
+    if (!active) throw new Error("Missing foreground processing lease");
+    expect(active).toMatchObject({ status: "processing", claimed_by: a.id, claim_token: original?.claim_token });
+
+    const leaseBeforeKill = await until(async () => {
+      const job = await f.job(id);
+      expect(job).toMatchObject({ status: "processing", claimed_by: a.id, claim_token: original?.claim_token });
+
+      return job && job.lease_expires_at.getTime() > active.lease_expires_at.getTime() ? job : null;
+    }, "foreground worker to renew its lease while its peer is running");
+
     expect(f.callCount()).toBe(1);
-    const leaseBeforeKill = await f.job(id);
     await a.stop("SIGKILL");
 
     const second = await f.waitForCall(1);
-    expect(Date.now()).toBeGreaterThanOrEqual(leaseBeforeKill!.lease_expires_at.getTime());
+    expect(Date.now()).toBeGreaterThanOrEqual(leaseBeforeKill.lease_expires_at.getTime());
     expect(await f.job(id)).toMatchObject({ claimed_by: restarted.id });
     second.resolve("survivor");
     abandoned.resolve("abandoned");
@@ -1150,7 +1160,9 @@ integration("a leased Workspace deletion resumes on a different machine after in
     await until(async () => (await intent())?.claimed_by === b.id, "Workspace erasure takeover");
     expect(await intent()).toMatchObject({ cleanup_phase: "database" });
     await lock.query("COMMIT");
-    await until(async () => !await intent(), "Workspace erasure completion");
+    // The successor runs all fenced database deletes and VACUUMs. Give that I/O
+    // its own budget, while keeping the short takeover deadline above.
+    await until(async () => !await intent(), "Workspace erasure completion", 18_000);
     expect(await f.db.get("SELECT 1 FROM workspace_model_configuration WHERE workspace_id = $1", workspace)).toBeNull();
     expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
   } finally {

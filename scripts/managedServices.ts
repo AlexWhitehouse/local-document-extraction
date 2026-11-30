@@ -23,21 +23,21 @@ function postgresDirectory(state: string) {
 
 const database = "document_extraction";
 
-const postgresPort = "5432";
+const defaultPostgresPort = 5432;
 
-function socketDirectory(state: string) {
+function socketDirectory(state: string, port: number) {
   const physical = join(postgresDirectory(state), "socket");
 
   // sockaddr_un is 104 bytes on macOS, including the final NUL.
-  if (Buffer.byteLength(join(physical, ".s.PGSQL.5432")) < 104 && !/[\s,"]/.test(physical)) return physical;
+  if (Buffer.byteLength(join(physical, `.s.PGSQL.${port}`)) < 104 && !/[\s,"]/.test(physical)) return physical;
   const id = createHash("sha256").update(state).digest("hex").slice(0, 24);
 
   return `/tmp/document-extraction-pg-${userInfo().uid}-${id}/socket`;
 }
 
-async function prepareSocket(state: string) {
+async function prepareSocket(state: string, port: number) {
   const physical = join(postgresDirectory(state), "socket");
-  const socket = socketDirectory(state);
+  const socket = socketDirectory(state, port);
   await ensurePrivateStateDirectory(physical);
 
   if (socket === physical) return;
@@ -52,34 +52,41 @@ async function prepareSocket(state: string) {
   });
 }
 
-function postgresUrl(state: string, username: string, name: string, password?: string) {
+function postgresUrl(state: string, port: number, username: string, name: string, password?: string) {
   const url = new URL(`postgresql://localhost/${name}`);
   url.username = username;
 
   if (password) url.password = password;
-  url.searchParams.set("host", socketDirectory(state));
-  url.searchParams.set("port", postgresPort);
+  url.searchParams.set("host", socketDirectory(state, port));
+  url.searchParams.set("port", String(port));
 
   return url;
 }
 
 type ManagedServiceSettings = Record<string, string>;
 
-export async function managedServiceSettings(state: string, services: ManagedService[]) {
+export async function managedServiceSettings(state: string, services: ManagedService[], { postgresPort = defaultPostgresPort, objectsPort }: {
+  postgresPort?: number;
+  objectsPort?: number;
+} = {}) {
   const settings: ManagedServiceSettings = {};
   settings.DOCUMENT_EXTRACTION_MANAGED_SERVICES = services.join(",");
 
   if (services.includes("postgres")) {
     const password = randomBytes(32).toString("hex");
     settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgresUrl(
-      state, `de_${randomBytes(8).toString("hex")}`, database, password,
+      state, postgresPort, `de_${randomBytes(8).toString("hex")}`, database, password,
     ).href;
   }
 
   if (services.includes("objects")) {
-    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
-    settings.DOCUMENT_EXTRACTION_S3_ENDPOINT = `http://127.0.0.1:${listener.port}`;
-    await listener.stop(true);
+    if (objectsPort === undefined) {
+      const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+      objectsPort = listener.port;
+      await listener.stop(true);
+    }
+
+    settings.DOCUMENT_EXTRACTION_S3_ENDPOINT = `http://127.0.0.1:${objectsPort}`;
     settings.DOCUMENT_EXTRACTION_S3_REGION = "us-east-1";
     settings.DOCUMENT_EXTRACTION_S3_BUCKET = "document-extraction";
     settings.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID = randomBytes(12).toString("hex");
@@ -100,7 +107,7 @@ export function postgresMemorySettings(memoryBytes: number) {
   return { sharedBuffers, maxConnections, workMem };
 }
 
-async function initializePostgres(state: string, binaryDirectory: string) {
+async function initializePostgres(state: string, binaryDirectory: string, port: number) {
   const directory = postgresDirectory(state);
   const data = join(directory, "data");
 
@@ -128,7 +135,7 @@ async function initializePostgres(state: string, binaryDirectory: string) {
     await writeFile(join(stage, "postgresql.conf"), [
       "listen_addresses = ''",
       "unix_socket_permissions = 0700",
-      `port = ${postgresPort}`,
+      `port = ${port}`,
       `shared_buffers = '${sharedBuffers}MB'`,
       `work_mem = '${workMem}MB'`,
       `max_connections = ${maxConnections}`,
@@ -230,11 +237,12 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
   if (networkAddress && !bindAddress) throw new Error("The machine-to-machine address is unavailable.");
 
   if (managedServices.includes("postgres") && url) {
-    const expected = postgresUrl(state, url.username, database);
+    const port = Number(url.searchParams.get("port"));
     const user = decodeURIComponent(url.username);
 
-    if (url.searchParams.get("host") !== socketDirectory(state) || url.searchParams.get("port") !== postgresPort ||
-        url.pathname !== expected.pathname || url.hostname !== "localhost" || url.port ||
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || url.searchParams.get("port") !== String(port) ||
+        url.searchParams.get("host") !== socketDirectory(state, port) ||
+        url.pathname !== `/${database}` || url.hostname !== "localhost" || url.port ||
         !/^de_[a-f0-9]{16}$/.test(user) || !/^[a-f0-9]{64}$/.test(decodeURIComponent(url.password)))
       throw new Error("Managed PostgreSQL requires the Unix-socket URL generated during setup.");
 
@@ -242,13 +250,14 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
     const binaries = join(binaryDirectory, "postgres/bin");
     const log = join(directory, "postgres.log");
     await ensurePrivateStateDirectory(directory);
-    await prepareSocket(state);
-    await initializePostgres(state, binaries);
+    await prepareSocket(state, port);
+    await initializePostgres(state, binaries, port);
 
-    const adminUrl = postgresUrl(state, postgresAdminUser(), "postgres");
+    const adminUrl = postgresUrl(state, port, postgresAdminUser(), "postgres");
 
     if (!managedServiceProcess(state, "postgres")) {
-      await preparePostgresLocks(state, join(socketDirectory(state), `.s.PGSQL.${postgresPort}.lock`));
+      const socket = socketDirectory(state, port);
+      await preparePostgresLocks(state, join(socket, `.s.PGSQL.${port}.lock`));
 
       const tls = serviceCertificateFiles(state, "postgres");
 
@@ -257,7 +266,7 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
       const { child } = await launch(launches, "postgres", join(binaries, "postgres"), [
         "-c", `listen_addresses=${bindAddress ?? ""}`,
         ...(bindAddress ? ["-c", "ssl=on", "-c", `ssl_cert_file=${tls.certificate}`, "-c", `ssl_key_file=${tls.key}`] : []),
-        "-k", socketDirectory(state), "-D", join(directory, "data"),
+        "-p", String(port), "-k", socket, "-D", join(directory, "data"),
       ], log, { environment: { PATH: process.env.PATH, HOME: process.env.HOME } });
 
       await waitForService(() => provisionManagedPostgres(managedPostgresSession(adminUrl), url), log, () => childRunning(child));

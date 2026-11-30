@@ -474,9 +474,22 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
     return await represent();
   }
 
-  const current = await snapshot(context, action);
+  try {
+    const current = await snapshot(context, action);
 
-  if (current.revision !== operation.input.revision) throw new HttpError(409, "mcp_approval_stale", "The target changed. Ask the app to request approval again.");
+    if (current.revision !== operation.input.revision) throw new HttpError(409, "mcp_approval_stale", "The target changed. Ask the app to request approval again.");
+  } catch (error) {
+    // Another decision may have claimed this approval and changed or removed the target.
+    if (!(error instanceof HttpError) || !["mcp_approval_stale", "not_found"].includes(error.code)) throw error;
+    const latest = await context.operations.get(operation.id);
+
+    if (!latest || latest.status === "pending") throw error;
+    await assertMcpBrowserSession(session);
+    await assertAction(context, action);
+
+    return await represent();
+  }
+
   await assertMcpBrowserSession(session);
   await assertAction(context, action);
 

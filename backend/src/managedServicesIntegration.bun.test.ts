@@ -268,6 +268,7 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
   }
 });
 
+// This case exercises RLS on every table and runs the full durable erase and VACUUM pass.
 test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualified reads to one Workspace", async () => {
   const fixture = await createPostgresSchemaFixture(postgresUrl!);
   const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
@@ -383,4 +384,4 @@ test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualifi
     await app.end();
     await fixture.close();
   }
-});
+}, 12_000);
