@@ -29,7 +29,7 @@ export type InstallationEventPublisher = (event: InstallationEvent) => Promise<v
 
 export type InstallationEventSubscriber = {
   event(event: InstallationEvent): void | Promise<void>;
-  reconnected(): void | Promise<void>;
+  subscribed(): void | Promise<void>;
 };
 
 export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">): InstallationEventPublisher {
@@ -88,8 +88,6 @@ export function startInstallationEvents(
   };
 
   const run = async () => {
-    let reconnecting = false;
-
     while (!stop.signal.aborted) {
       try {
         listener = await openPostgresListener(url, secret, machineId, Object.values(eventChannels), (channel, payload) => {
@@ -99,7 +97,7 @@ export function startInstallationEvents(
         });
         if (stop.signal.aborted) break;
 
-        if (reconnecting) dispatch(subscriber.reconnected);
+        dispatch(subscriber.subscribed);
         await listener.disconnected;
       } catch {
         if (!stop.signal.aborted) console.warn("Could not subscribe to PostgreSQL installation events.");
@@ -107,8 +105,6 @@ export function startInstallationEvents(
         await listener?.close();
         listener = undefined;
       }
-
-      reconnecting = true;
 
       if (!stop.signal.aborted) {
         await new Promise<void>((resolve) => {

@@ -91,6 +91,7 @@ export function createLocalExtractionRunner({
     if (!controller) return;
 
     try {
+      if (controller.signal.aborted) return;
       await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
         if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
       });
@@ -106,7 +107,7 @@ export function createLocalExtractionRunner({
 
   const polling = setInterval(notify, pollMs);
 
-  const renewal = setInterval(() => {
+  function renewActiveClaims() {
     if (renewing || !active.size) return;
     const tokens = [...active.keys()];
     renewing = leases.renew(tokens).then((renewed) => {
@@ -114,13 +115,21 @@ export function createLocalExtractionRunner({
         if (!renewed.has(token)) active.get(token)?.controller.abort(new Error("Processing lease expired or was transferred"));
       }
     }).catch((error) => console.warn("Extraction lease renewal failed", error)).finally(() => { renewing = undefined; });
-  }, renewalMs);
+  }
+
+  const renewal = setInterval(renewActiveClaims, renewalMs);
 
   notify();
 
   return {
     notify,
     wake,
+    renewActiveClaims,
+    abort({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) {
+      for (const { job, controller } of active.values()) {
+        if (job.workspace_id === workspaceId && (!documentId || documentId === job.job_id)) controller.abort();
+      }
+    },
     mayHaveBacklog: () => filledCapacity,
     async stopClaiming() {
       accepting = false;

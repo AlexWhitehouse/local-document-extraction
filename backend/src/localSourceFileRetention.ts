@@ -1,3 +1,4 @@
+import { isNumber } from "../../shared/json";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
@@ -23,7 +24,7 @@ export type LocalSourceFileRetention = {
 };
 
 export function createLocalSourceFileRetention({
-  failedSourceRetentionMs = DEFAULT_FAILED_SOURCE_RETENTION_MS,
+  failedSourceRetentionMs = () => DEFAULT_FAILED_SOURCE_RETENTION_MS,
   now = Date.now,
   listCleanupWorkspaces,
   productStoreRegistry,
@@ -31,7 +32,7 @@ export function createLocalSourceFileRetention({
   sourceFileStore,
   workspaceControl,
 }: {
-  failedSourceRetentionMs?: number;
+  failedSourceRetentionMs?: number | (() => number);
   now?: () => number;
   listCleanupWorkspaces: () => Promise<string[]>;
   productStoreRegistry: LocalWorkspaceProductStoreRegistry;
@@ -54,7 +55,8 @@ export function createLocalSourceFileRetention({
     const startedAt = now();
     snapshot.lastStartedAt = new Date(startedAt).toISOString();
     snapshot.runs += 1;
-    const failedBefore = new Date(startedAt - failedSourceRetentionMs).toISOString();
+    const retentionMs = isNumber(failedSourceRetentionMs) ? failedSourceRetentionMs : failedSourceRetentionMs();
+    const failedBefore = new Date(startedAt - retentionMs).toISOString();
     const workspaceIds = await listCleanupWorkspaces();
     let visited = 0;
 

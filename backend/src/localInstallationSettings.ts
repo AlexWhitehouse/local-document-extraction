@@ -87,6 +87,10 @@ function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings
   return { ...environment, ...settings };
 }
 
+export async function loadInstallationConfiguration(database: Pool, machineEnvironment = machineConfigurationEnvironment()) {
+  return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, await readSettings(database)) });
+}
+
 export async function readInstallationConfiguration(machineEnvironment = machineConfigurationEnvironment()) {
   const { postgresUrl, authSecret } = readPostgresConfiguration(machineEnvironment);
 
@@ -94,9 +98,7 @@ export async function readInstallationConfiguration(machineEnvironment = machine
   const database = createApplicationPostgresPool(postgresUrl, authSecret, 1);
 
   try {
-    const settings = await readSettings(database);
-
-    return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, settings) });
+    return await loadInstallationConfiguration(database, machineEnvironment);
   } finally {
     await database.end();
   }

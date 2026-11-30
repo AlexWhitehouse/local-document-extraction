@@ -30,7 +30,7 @@ type OperationState = {
 
 type WorkspaceOperationState = OperationState & { jobs: Map<string, OperationState> };
 
-export function createLocalWorkspaceProductOperations({ waitForLocalDrain = true } = {}): LocalWorkspaceProductOperations {
+export function createLocalWorkspaceProductOperations({ waitForLocalDrain = true } = {}) {
   const states = new Map<string, WorkspaceOperationState>();
 
   const workspaceState = (workspaceId: string): WorkspaceOperationState => {
@@ -106,6 +106,12 @@ export function createLocalWorkspaceProductOperations({ waitForLocalDrain = true
         },
       };
     },
+    abort: ({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) => {
+      const workspace = states.get(workspaceId);
+      const target = documentId ? workspace?.jobs.get(documentId) : workspace;
+
+      for (const controller of target?.abortControllers ?? []) controller.abort();
+    },
     beginDocumentDeletion: async ({ workspaceId, jobId }) => {
       const idle = markDeleting(jobState(workspaceState(workspaceId), jobId), waitForLocalDrain);
 
@@ -124,6 +130,8 @@ export function createLocalWorkspaceProductOperations({ waitForLocalDrain = true
     failDeletion: () => {
       // Keep the Workspace closed to new product work after a failed deletion.
     },
+  } satisfies LocalWorkspaceProductOperations & {
+    abort(input: { workspaceId: string; documentId?: string }): void;
   };
 }
 

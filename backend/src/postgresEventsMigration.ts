@@ -48,6 +48,16 @@ export const postgresEventsMigration: PostgresMigration = {
           OR OLD.deletion_requested IS DISTINCT FROM NEW.deletion_requested)
         EXECUTE FUNCTION notify_installation_event('${eventChannels.job}', 'workspaceId', 'workspace_id', 'jobId', 'id');
 
+      CREATE TRIGGER deletion_requested_job AFTER UPDATE OF deletion_requested ON jobs FOR EACH ROW
+        WHEN (NEW.deletion_requested AND NOT OLD.deletion_requested)
+        EXECUTE FUNCTION notify_installation_event('${eventChannels.deletion}', 'workspaceId', 'workspace_id', 'documentId', 'id');
+      CREATE TRIGGER packet_lifecycle_insert_delete AFTER INSERT OR DELETE ON document_packets
+        FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.job}', 'workspaceId', 'workspace_id', 'jobId', 'id');
+      CREATE TRIGGER packet_lifecycle_update AFTER UPDATE ON document_packets FOR EACH ROW
+        WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.updated_at IS DISTINCT FROM NEW.updated_at
+          OR OLD.deletion_requested IS DISTINCT FROM NEW.deletion_requested)
+        EXECUTE FUNCTION notify_installation_event('${eventChannels.job}', 'workspaceId', 'workspace_id', 'jobId', 'id');
+
       CREATE TRIGGER workspace_membership_changed AFTER INSERT OR DELETE OR UPDATE OF role ON workspace_memberships
         FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.workspace}', 'workspaceId', 'workspace_id');
       CREATE TRIGGER workspace_settings_changed AFTER UPDATE ON workspaces
