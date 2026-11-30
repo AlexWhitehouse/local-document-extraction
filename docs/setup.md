@@ -428,7 +428,7 @@ When the release pins a newer managed PostgreSQL major, run the update from a te
 
 If `pg_upgrade` fails, the previous application release and PostgreSQL cluster are available through `document-extraction start`. You can also restore the encrypted export into fresh installation directories with `install.sh --restore FILE`. After a successful upgrade, verify the app and run `document-extraction update --finish-postgres-upgrade` to delete the previous PostgreSQL cluster and binaries. The command asks for confirmation and keeps the export. For PostgreSQL you manage separately, follow your provider's upgrade procedure. The application requires PostgreSQL 16 or later.
 
-**If an update fails partway**, the launcher writes `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. Correct the problem and rerun the update. Alternatively, restore your encrypted export into fresh installation directories. Do not delete the file to bypass recovery. The database might already be upgraded.
+**If an update fails partway**, the installer leaves `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. If `postgres-upgrade-incomplete.json` is present, restore the encrypted export named in that file into fresh installation directories. For other interrupted updates, correct the problem and rerun the update, or restore your encrypted export. Keep the marker files during recovery because the database might already be upgraded.
 
 ### Source checkout
 
