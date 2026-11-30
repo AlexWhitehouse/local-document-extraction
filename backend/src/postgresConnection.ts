@@ -166,6 +166,27 @@ function scopedConnection(ownerUrl: URL, installationSecret: string) {
   return url;
 }
 
+export async function readPostgresApplicationConnectionLimit(ownerUrl: URL, machineLimit: number) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    const result = await pool.query<{ usable: number }>(`
+      SELECT current_setting('max_connections')::integer
+        - current_setting('superuser_reserved_connections')::integer
+        - current_setting('reserved_connections')::integer AS usable
+    `);
+    const usable = result.rows[0]?.usable ?? 0;
+    // Leave slots for maintenance, migrations and a live-update listener per machine.
+    const available = usable - Math.max(4, Math.ceil(usable * 0.1));
+
+    if (available < 1) throw new Error("PostgreSQL has no connection capacity for the application pool.");
+
+    return Math.min(machineLimit, available);
+  } finally {
+    await pool.end();
+  }
+}
+
 export function createApplicationPostgresPool(ownerUrl: URL, installationSecret: string, max: number) {
   const url = scopedConnection(ownerUrl, installationSecret);
   const options = url.searchParams.get("options");

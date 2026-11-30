@@ -4,7 +4,7 @@ import { readLocalConfiguration } from "./localConfiguration";
 import { installationSettingsMigration, readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createLocalPostgresTelemetry, postgresTelemetryMigration, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
-import { checkPostgres, createApplicationPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
+import { checkPostgres, createApplicationPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
 import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
@@ -63,6 +63,22 @@ test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports pr
     await fixture.pool.query("CREATE TABLE fixture (id integer)");
     const table = await fixture.pool.query("SELECT table_schema FROM information_schema.tables WHERE table_name = 'fixture'");
     expect(table.rows).toEqual([{ table_schema: expect.stringMatching(/^test_[0-9a-f]+$/) }]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test.skipIf(!postgresUrl)("the PostgreSQL pool respects the machine cap and leaves server headroom", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+
+  try {
+    const { rows: [settings] } = await fixture.pool.query<{ name: string; setting: string }>(
+      "SELECT name, setting FROM pg_settings WHERE name = 'max_connections'",
+    );
+    const capacity = Number(settings?.setting);
+
+    expect(await readPostgresApplicationConnectionLimit(fixture.url, 3)).toBe(3);
+    expect(await readPostgresApplicationConnectionLimit(fixture.url, 264)).toBeLessThanOrEqual(capacity - 4);
   } finally {
     await fixture.close();
   }

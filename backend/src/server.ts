@@ -29,7 +29,7 @@ import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
 import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -169,7 +169,8 @@ const serverOrigin = localBrowserOrigin(configuration.host, server.port!);
 
 if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
 
-const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, extractionMaximumConcurrency + 8);
+const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl, configuration.postgresPoolMax);
+const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
 
 const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);
 

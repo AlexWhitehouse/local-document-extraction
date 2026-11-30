@@ -294,6 +294,7 @@ export function readLocalConfiguration({
     memoryLimits,
     managedServices,
     postgresUrl,
+    postgresPoolMax: integer("DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX", 40),
     objectStorage,
     modelCredentialKey,
     serviceStateDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory),
