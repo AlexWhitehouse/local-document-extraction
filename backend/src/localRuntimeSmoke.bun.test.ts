@@ -56,7 +56,7 @@ test("the Bun server supports the complete local product path", async () => {
         DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href,
         BETTER_AUTH_SECRET: database.secret,
         DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-        LOCAL_SHUTDOWN_TIMEOUT_MS: "50",
+        DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "50",
         LOCAL_MEMORY_LIMIT_RATIO: "0.5",
         MODEL_PREPARATION_MAX_BYTES: String(512 * 1024 * 1024),
       },

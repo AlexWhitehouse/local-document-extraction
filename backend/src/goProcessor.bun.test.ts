@@ -170,20 +170,22 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
 
     const shutdown = createLocalRuntimeShutdown({
       backgroundWork,
-      closeAdmission: async () => {},
       closeAuth: () => {},
       closePdfPools: async () => {
         poolsClosing = Promise.all([pages.close(), inspection.close()]).then(() => {});
         await poolsClosing;
       },
+      closeProcessor: async () => {},
       closeProductStores: () => {},
       closeQueue: async () => {
         await f.processor.close();
         await run;
         bridgeStopped.resolve();
       },
+      drainRequests: async () => {},
+      drainTimeoutMs: 250,
       flushAnalytics: async () => {},
-      forceAfterMs: 250,
+      interruptWork: async () => {},
       scheduleTimeout: (handler, delayMs) => {
         expect(delayMs).toBe(250);
         expire = handler;
@@ -191,7 +193,7 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
         return undefined;
       },
       stopRecurringWork: () => {},
-      stopServer: () => {},
+      stopServer: async () => {},
     });
 
     const completed = shutdown.request();

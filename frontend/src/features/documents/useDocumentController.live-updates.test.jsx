@@ -832,7 +832,7 @@ describe("Workspace live updates with Document reconciliation", () => {
     expect(documentIds()).toEqual(["job_newer_1", "job_processing_1", "job_older_1"]);
   });
 
-  it("revalidates job and model configuration state over HTTP after reconnecting live updates", async () => {
+  it.each([{ code: 1012, delay: 0 }, { code: 1006, delay: 1000 }])("revalidates over HTTP after reconnecting from close code $code", async ({ code, delay }) => {
     vi.useFakeTimers();
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
@@ -846,14 +846,12 @@ describe("Workspace live updates with Document reconciliation", () => {
       request.mockClear();
 
       act(() => {
-        WebSocketStub.instances[0].onclose();
+        WebSocketStub.instances[0].onclose({ code });
       });
-      await act(async () => {
-        vi.runOnlyPendingTimers();
-        await Promise.resolve();
-      });
+      await act(() => vi.advanceTimersByTimeAsync(delay));
 
       expect(WebSocketStub.instances).toHaveLength(2);
+      expect(request).not.toHaveBeenCalled();
       act(() => {
         WebSocketStub.instances[1].onopen();
       });

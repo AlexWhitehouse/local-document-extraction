@@ -164,7 +164,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     TEST_WORK_POLL_MS: "35",
     TEST_TASK_POLL_MS: "40",
     TEST_TASK_INTERVAL_MS: String(taskIntervalMs),
-    LOCAL_SHUTDOWN_TIMEOUT_MS: String(shutdownMs),
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: String(shutdownMs),
   };
 
   try {
@@ -255,7 +255,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
       const logs = Promise.all([child.stdout, child.stderr].map(async (stream) => {
         for await (const chunk of stream) {
           output = (output + new TextDecoder().decode(chunk)).slice(-5_000);
-          const ready = output.match(/LOCAL_RUNTIME_READY \{"origin":"([^"]+)"(?:,"metricsPort":(\d+))?\}/);
+          const ready = output.match(/LOCAL_RUNTIME_READY \{"origin":"([^"]+)","drainTimeoutMs":\d+(?:,"metricsPort":(\d+))?\}/);
           origin ??= ready?.[1];
           metricsPort ??= ready?.[2];
         }
