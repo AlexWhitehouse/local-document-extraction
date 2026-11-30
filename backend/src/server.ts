@@ -1,3 +1,4 @@
+import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import type { RunScheduledItem } from "./scheduledTaskItem";
@@ -548,6 +549,7 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+    { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(
         `WITH expired AS (

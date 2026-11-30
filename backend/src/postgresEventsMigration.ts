@@ -6,11 +6,22 @@ export const postgresEventsMigration: PostgresMigration = {
   async up(client, { grantApplicationAccess }) {
     await client.query(`
       CREATE TABLE request_rate_limits (
-        bucket_key text PRIMARY KEY,
+        budget text NOT NULL,
+        bucket_key text NOT NULL,
         attempts integer NOT NULL,
-        expires_at timestamptz NOT NULL
+        expires_at timestamptz NOT NULL,
+        PRIMARY KEY (budget, bucket_key)
       );
       CREATE INDEX request_rate_limits_expiry ON request_rate_limits (expires_at);
+      CREATE INDEX request_rate_limits_active_budget ON request_rate_limits (budget, expires_at);
+
+      CREATE TABLE mcp_request_slots (
+        bucket_key text NOT NULL,
+        id uuid NOT NULL,
+        expires_at timestamptz NOT NULL,
+        PRIMARY KEY (bucket_key, id)
+      );
+      CREATE INDEX mcp_request_slots_expiry ON mcp_request_slots (expires_at);
 
       CREATE FUNCTION notify_installation_event() RETURNS trigger
       LANGUAGE plpgsql SET search_path = pg_catalog AS $$
@@ -53,5 +64,6 @@ export const postgresEventsMigration: PostgresMigration = {
         FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.deletion}', 'workspaceId', 'workspace_id', 'documentId', 'id');
     `);
     await grantApplicationAccess("request_rate_limits", ["SELECT", "INSERT", "UPDATE", "DELETE"]);
+    await grantApplicationAccess("mcp_request_slots", ["SELECT", "INSERT", "DELETE"]);
   },
 };

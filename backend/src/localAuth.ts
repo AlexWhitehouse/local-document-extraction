@@ -136,7 +136,7 @@ export async function createLocalAuth({
     database: pool,
     secret,
     disabledPaths: ["/token"],
-    rateLimit: { enabled: true, customStorage: createLocalAuthRateLimitStorage() },
+    rateLimit: { enabled: true, customStorage: createLocalAuthRateLimitStorage(database) },
     trustedOrigins: allowedOrigins,
     emailAndPassword: {
       enabled: emailPasswordEnabled,

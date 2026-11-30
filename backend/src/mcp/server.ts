@@ -1,3 +1,4 @@
+import { createPostgresMcpLimiter } from "../postgresRateLimits";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isJsonObject, parseJson } from "../../../shared/json";
@@ -60,7 +61,8 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
   });
 
   let recovery: Promise<void> | undefined;
-  const active = new Map<string, { count: number; used: number; resetAt: number }>();
+  const timeoutMs = 360_000;
+  const acquireSlot = createPostgresMcpLimiter(authorization.database, timeoutMs);
 
   const handle = async (request: Request): Promise<Response> => {
     recovery ??= operations.recoverInterrupted().catch((error) => {
@@ -94,28 +96,20 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
     return authorization.protect(request, async (verifiedRequest, actor) => {
       await authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
 
-      const now = Date.now();
+      const slot = await acquireSlot([actor.userId, actor.clientId, actor.workspaceId]);
 
-      for (const [key, bucket] of active) if (bucket.resetAt <= now && bucket.count === 0) active.delete(key);
-      const key = `${actor.userId}:${actor.clientId}:${actor.workspaceId}`;
-      const bucket = active.get(key) ?? { count: 0, used: 0, resetAt: now + 60_000 };
-
-      if (bucket.count >= 4 || bucket.used >= 120 || (!active.has(key) && active.size >= 1000)) {
-        return Response.json({ error: "mcp_rate_limited" }, { status: 429, headers: { "retry-after": "5" } });
+      if ("retryAfter" in slot) {
+        return Response.json({ error: "mcp_rate_limited" }, { status: 429, headers: { "retry-after": String(slot.retryAfter) } });
       }
 
-      active.set(key, bucket);
-      bucket.count++;
-      bucket.used++;
-
       let streamed = false;
-      const signal = AbortSignal.any([verifiedRequest.signal, AbortSignal.timeout(360_000)]);
+      const signal = AbortSignal.any([verifiedRequest.signal, AbortSignal.timeout(timeoutMs)]);
       verifiedRequest = new Request(verifiedRequest, { signal });
 
       const finish = (response: Response) => {
         streamed = true;
 
-        return retainResponseSlot(response, signal, () => { bucket.count--; });
+        return retainResponseSlot(response, signal, slot.release);
       };
 
       try {
@@ -178,7 +172,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
           clientId: actor.clientId, scopes: [...actor.scopes], resource: new URL(authorization.resource),
         } }));
       } finally {
-        if (!streamed) bucket.count--;
+        if (!streamed) slot.release();
       }
     });
   };
