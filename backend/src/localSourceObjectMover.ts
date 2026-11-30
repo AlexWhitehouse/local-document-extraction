@@ -1,4 +1,4 @@
-import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
+import { runUnclaimedScheduledItem, type RunScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
 import { createHash } from "node:crypto";
 
 import type { LocalSourceFileStore } from "./sourceFileStore";
@@ -36,7 +36,7 @@ const PER_DESTINATION_LIMIT = 2;
 const GLOBAL_LIMIT = 4;
 
 export type LocalSourceObjectMover = {
-  run(): Promise<void>;
+  run(runItem?: RunScheduledItem): Promise<void>;
 };
 
 class TargetUnavailable extends Error {}
@@ -116,7 +116,7 @@ export function createLocalSourceObjectMover({
    * Resolves an in-flight item from what its owner references. The new copy survives only when the owner
    * points at it; a copy nobody references, old or new, goes to cleanup. Returns false to retry later.
    */
-  const settleItem = async (item: SourceObjectMoveItem): Promise<boolean> => {
+  const settleItem = async (item: SourceObjectMoveItem, claim?: ScheduledItemClaim): Promise<boolean> => {
     const owner = await readOwner(item.workspace_id, item);
 
     if (owner === undefined) return false;
@@ -130,22 +130,17 @@ export function createLocalSourceObjectMover({
     if (owner?.retained_object_key === item.new_key) {
       if (localLeftBehind) {
         // Reads that opened the local file before the swap get the same grace as remote old copies.
-        if (Date.parse(item.created_at) + READ_GRACE_MS > now()) {
-          await moves.linkItem(item.new_key);
-
-          return true;
-        }
+        if (Date.parse(item.created_at) + READ_GRACE_MS > now())
+          return moves.endItem({ item, link: true, keep: true }, claim);
 
         if (!(await deleteLocal(localLeftBehind))) return false;
       }
 
-      await moves.endItem({
-        newKey: item.new_key,
-        link: item.new_key,
+      return moves.endItem({
+        item,
+        link: true,
         release: item.old_key ? [{ objectKey: item.old_key, notBefore: iso(READ_GRACE_MS) }] : [],
-      });
-
-      return true;
+      }, claim);
     }
 
     const release = [{ objectKey: item.new_key }];
@@ -154,9 +149,8 @@ export function createLocalSourceObjectMover({
     if (item.old_key && owner?.retained_object_key !== item.old_key) release.push({ objectKey: item.old_key });
 
     if (localLeftBehind && !(await deleteLocal(localLeftBehind))) return false;
-    await moves.endItem({ newKey: item.new_key, release });
 
-    return true;
+    return moves.endItem({ item, release }, claim);
   };
 
   const deleteLocal = async (sourceFileKey: string) => {
@@ -211,6 +205,7 @@ export function createLocalSourceObjectMover({
     move: SourceObjectMove,
     target: RetainedObjectDestination,
     original: LocalRetainedOriginal,
+    claim?: ScheduledItemClaim,
   ): Promise<Outcome> => {
     let sourceDestination: string | null = null;
 
@@ -276,10 +271,13 @@ export function createLocalSourceObjectMover({
         created_at: iso(),
       };
 
-      await moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength });
       const store = await sourceObjects.storeFor(target.id);
 
+      if (!await moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength }, claim))
+        return { kind: "waiting" };
+
       try {
+        claim?.signal.throwIfAborted();
         await store.put({
           key: newKey,
           file: new Blob([Uint8Array.from(bytes)], { type: original.mime_type }),
@@ -292,21 +290,21 @@ export function createLocalSourceObjectMover({
 
         if (sha256(await readBody(copy.stream(), { expectedSize: copy.size })) !== digest) throw mismatch;
       } catch (error) {
-        await moves.endItem({ newKey, release: [{ objectKey: newKey }] });
+        await moves.endItem({ item, release: [{ objectKey: newKey }] }, claim);
 
         if (error instanceof OriginalFailed) throw error;
         throw new TargetUnavailable("The new location could not be reached", { cause: error });
       }
 
-      const replaced = await originals.replace(move.workspace_id, {
+      const replaced = await moves.promoteItem(item, () => originals.replace(move.workspace_id, {
         ownerKind: original.owner_kind,
         ownerId: original.owner_id,
         from: { objectKey: original.retained_object_key, sourceFileKey: original.source_file_key },
         objectKey: newKey,
-      });
+      }), claim);
 
       // Settling re-reads the owner, so a crash here and a restart take the same path.
-      if (!(await settleItem(item))) return { kind: "waiting" };
+      if (!(await settleItem(item, claim))) return { kind: "waiting" };
 
       if (replaced) return { kind: "moved", bytes: bytes.byteLength };
 
@@ -330,18 +328,18 @@ export function createLocalSourceObjectMover({
     return null;
   };
 
-  const runMove = async (move: SourceObjectMove) => {
+  const runMove = async (move: SourceObjectMove, claim?: ScheduledItemClaim) => {
     // Held for the whole batch, so cleanup can't forget the target before a copy there is recorded.
     const target = await sourceObjects.destinationFor(move.workspace_id);
 
     try {
-      await runBatch(move, target);
+      await runBatch(move, target, claim);
     } finally {
       target?.release();
     }
   };
 
-  const runBatch = async (move: SourceObjectMove, target: RetainedObjectDestination | null) => {
+  const runBatch = async (move: SourceObjectMove, target: RetainedObjectDestination | null, claim?: ScheduledItemClaim) => {
     const reason = await stopReason(move, target);
 
     if (reason || !target) {
@@ -381,7 +379,7 @@ export function createLocalSourceObjectMover({
       }
 
       try {
-        const outcome = await moveOriginal(current, target, original);
+        const outcome = await moveOriginal(current, target, original, claim);
 
         await moves.advance({ ...owner, outcome });
       } catch (error) {
@@ -431,15 +429,15 @@ export function createLocalSourceObjectMover({
     }
 
     for (const [id, items] of interrupted) {
-      await runItem(id, async () => {
-        for (const item of items) await settleItem(item);
+      await runItem(id, async (claim) => {
+        for (const item of items) await settleItem(item, claim);
       });
     }
 
     await Promise.all(
       (await moves.listDue({ now: iso(), limit: 16 })).map(async (move) => {
         try {
-          await runItem(move.id, () => runMove(move));
+          await runItem(move.id, (claim) => runMove(move, claim));
         } catch (error) {
           console.warn("Original move failed", error);
         }

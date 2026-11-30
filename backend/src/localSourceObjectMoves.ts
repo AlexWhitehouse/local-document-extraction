@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
 import { type LocalSourceObjectManifest, type SourceObjectOwnerKind } from "./localSourceObjectManifest";
+import { lockScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
 
 export type SourceObjectMoveStatus = "running" | "completed" | "cancelled" | "stopped";
 
@@ -54,6 +55,8 @@ export type SourceObjectMoveItem = {
 
 export class SourceObjectMoveRunningError extends Error {}
 
+class DestinationCopyUnavailable extends Error {}
+
 export type LocalSourceObjectMoves = {
   /** Starts a move, replacing the Workspace's previous report. Throws while another move is running. */
   start(input: { workspaceId: string; targetId: string; total: number; userId: string }): Promise<SourceObjectMove>;
@@ -82,12 +85,17 @@ export type LocalSourceObjectMoves = {
   pause(input: { moveId: string; nextAttemptAt: string; message: string }): Promise<void>;
   finish(input: { moveId: string; status: "completed" | "stopped"; message?: string | null }): Promise<void>;
   /** Commits the in-flight record and the new copy's manifest entry together. */
-  beginItem(input: SourceObjectMoveItem & { destinationId: string; byteSize: number }): Promise<void>;
+  beginItem(input: SourceObjectMoveItem & { destinationId: string; byteSize: number }, claim?: ScheduledItemClaim): Promise<boolean>;
   listItems(limit: number): Promise<SourceObjectMoveItem[]>;
-  /** Records that the owner references the new copy while the item stays for work still to do. */
-  linkItem(newKey: string): Promise<void>;
+  /** Swaps the owner reference and links the destination in one transaction. */
+  promoteItem(item: SourceObjectMoveItem, replace: () => Promise<boolean>, claim?: ScheduledItemClaim): Promise<boolean>;
   /** Drops an in-flight record, optionally handing copies to cleanup in the same transaction. */
-  endItem(input: { newKey: string; release?: Array<{ objectKey: string; notBefore?: string }>; link?: string }): Promise<void>;
+  endItem(input: {
+    item: SourceObjectMoveItem;
+    release?: Array<{ objectKey: string; notBefore?: string }>;
+    link?: boolean;
+    keep?: boolean;
+  }, claim?: ScheduledItemClaim): Promise<boolean>;
 };
 
 export function createLocalSourceObjectMoves({
@@ -111,6 +119,15 @@ export function createLocalSourceObjectMoves({
 
   const update = async (moveId: string, assignments: string, ...parameters: Array<string | number | null>) =>
     await (await forMove(moveId))?.run(`UPDATE source_object_moves SET ${assignments}, updated_at = $${parameters.length + 1} WHERE id = $${parameters.length + 2} AND status = 'running'`, ...parameters, nowIso(), moveId);
+
+  async function lockItem(db: PostgresDatabase, item: SourceObjectMoveItem, claim?: ScheduledItemClaim) {
+    if (!await lockScheduledItem(db, item.move_id, claim)) return false;
+
+    return Boolean(await db.get(
+      "SELECT new_key FROM source_object_move_items WHERE new_key = $1 AND move_id = $2 FOR UPDATE",
+      item.new_key, item.move_id,
+    ));
+  }
 
   return {
     start: ({ workspaceId, targetId, total, userId }) =>
@@ -179,8 +196,9 @@ export function createLocalSourceObjectMoves({
     finish: async ({ moveId, status, message = null }) => {
       await update(moveId, "status = $1, finished_at = $2, message = COALESCE($3, message)", status, nowIso(), message);
     },
-    beginItem: ({ destinationId, byteSize, ...item }) =>
+    beginItem: ({ destinationId, byteSize, ...item }, claim) =>
       database.forWorkspace(item.workspace_id).transaction(async (database) => {
+        if (!await lockScheduledItem(database, item.move_id, claim)) return false;
         await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.old_local_key, item.created_at);
         await manifest.prepare({
@@ -191,25 +209,45 @@ export function createLocalSourceObjectMoves({
           ownerId: item.owner_id,
           byteSize,
         });
+
+        return true;
       }),
     listItems: async (limit) =>
       await database.all<SourceObjectMoveItem>("SELECT * FROM list_source_move_items($1)", limit),
-    linkItem: async (newKey) => {
-      await manifest.link({ objectKey: newKey });
+    promoteItem: async (item, replace, claim) => {
+      try {
+        return await database.forWorkspace(item.workspace_id).transaction(async (database) => {
+          if (!await lockItem(database, item, claim)) return false;
+
+          const preparing = await database.get(
+            "SELECT object_key FROM source_object_manifest WHERE object_key = $1 AND phase = 'preparing'",
+            item.new_key,
+          );
+
+          if (!preparing || !await replace()) return false;
+
+          // Owner deletion can change the manifest while the compare-and-swap waits for the owner.
+          if (!await manifest.link({ objectKey: item.new_key, workspaceId: item.workspace_id }))
+            throw new DestinationCopyUnavailable();
+
+          return true;
+        });
+      } catch (error) {
+        if (error instanceof DestinationCopyUnavailable) return false;
+        throw error;
+      }
     },
-    endItem: async ({ newKey, release = [], link }) => {
-      const scope = await database.get<{ workspace_id: string | null }>(
-        "SELECT source_move_item_workspace($1) AS workspace_id", newKey,
-      );
+    endItem: ({ item, release = [], link, keep }, claim) =>
+      database.forWorkspace(item.workspace_id).transaction(async (database) => {
+        if (!await lockItem(database, item, claim)) return false;
 
-      if (!scope?.workspace_id) return;
+        if (link) await manifest.link({ objectKey: item.new_key, workspaceId: item.workspace_id });
 
-      await database.forWorkspace(scope.workspace_id).transaction(async (database) => {
-        if (link) await manifest.link({ objectKey: link });
+        for (const entry of release) await manifest.markDeleting({ ...entry, workspaceId: item.workspace_id });
 
-        for (const entry of release) await manifest.markDeleting(entry);
-        await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", newKey);
-      });
-    },
+        if (!keep) await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", item.new_key);
+
+        return true;
+      }),
   };
 }

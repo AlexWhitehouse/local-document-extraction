@@ -65,7 +65,7 @@ export async function startLocalScheduledTasks({
 
       try {
         signal.throwIfAborted();
-        await work();
+        await work({ taskName: claim.name, token: claim.claim_token, signal });
 
         return true;
       } finally {

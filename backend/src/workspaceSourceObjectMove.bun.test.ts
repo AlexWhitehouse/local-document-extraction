@@ -1,10 +1,9 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { bindPostgresWorkspace } from "./postgresConnection";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -64,7 +63,7 @@ async function harness({
   cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
 
-  withStore(registry, async (store) =>
+  await withStore(registry, async (store) =>
     await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
@@ -74,10 +73,9 @@ async function harness({
     }),
   );
 
-  const controlDatabase = await createTestControlDatabase();
+  const controlDatabase = testProductDatabase(stateDirectory);
   const evaluationStoreFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(controlDatabase.pool, workspaceId));
   const originals = createLocalRetainedOriginals({ productStoreRegistry: registry, evaluationStoreFor });
-  cleanups.push(async () => await controlDatabase.close());
   const manifest = createLocalSourceObjectManifest(controlDatabase);
   const moves = createLocalSourceObjectMoves({ database: controlDatabase, manifest });
 
@@ -548,6 +546,37 @@ test("a restart settles each interrupted original from what its owner references
   expect(h.installationS3.objects.has(afterSwap.oldKey)).toBe(false);
   expect(bucket.objects.has(beforeSwap.newKey)).toBe(false);
   expect(h.installationS3.objects.has(beforeSwap.oldKey)).toBe(true);
+});
+
+test("a mover cannot link a destination copy already queued for deletion", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobId = await h.submit();
+  const original = await h.original("job", jobId);
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const targetId = (await h.moves.latest(WORKSPACE_ID))!.target_id;
+
+  const sourceObjects = {
+    ...h.sourceObjects,
+    async storeFor(id: string): Promise<SourceObjectStore> {
+      const store = await h.sourceObjects.storeFor(id);
+
+      if (id !== targetId) return store;
+
+      return {
+        ...store,
+        async put(input) {
+          await store.put(input);
+          await h.manifest.markDeleting({ objectKey: input.key });
+        },
+      };
+    },
+  };
+
+  await h.mover({ sourceObjects }).run();
+  expect(await h.original("job", jobId)).toEqual(original);
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ moved: 0 });
 });
 
 test("deleting a Document, packet or library entry mid-move leaves no orphaned copy and no dangling reference", async () => {

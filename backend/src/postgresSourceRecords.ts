@@ -14,8 +14,8 @@ const RETAINED_ORIGINALS = `SELECT CASE WHEN p.id IS NULL THEN 'job' ELSE 'packe
   WHERE ${RETAINED_SOURCE_AVAILABLE_SQL} AND (j.id IS NOT NULL OR p.id IS NOT NULL)`;
 
 export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
+  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) {
+    return workspace.transaction((client) => work(postgresDatabase(client)), options);
   }
 
   return {
@@ -77,7 +77,7 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         }
 
         return replaced > 0;
-      }),
+      }, { joinWorkspaceTransaction: true }),
     prepareWorkingSourcePublication: (input: { jobId: string; sourceFileKey: string; startedAt: string }) =>
       transaction(async (db) => {
         const expiresAt = new Date(Date.parse(input.startedAt) + 15 * 60_000).toISOString();
