@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
-import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
+import { createGoProcessingSession, processingSourceError, type GoProcessingOptions } from "../goProcessingSession";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
 import { workspaceProductDatabasePath } from "../localWorkspaceProductDatabaseFiles";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
@@ -160,8 +160,9 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
       }
 
       throw new Error("Adapter fixture exceeded decision rounds");
-    } catch (error) {
+    } catch (cause) {
       if (context.signal.aborted) return;
+      const error = cause instanceof Error ? processingSourceError(cause) ?? cause : cause;
       const failure: Failure = { message: error instanceof Error ? error.message : "Processing failed", retryable: error instanceof RetryableError };
 
       if (error instanceof HttpError) failure.code = error.code;

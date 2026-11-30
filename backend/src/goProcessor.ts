@@ -7,8 +7,7 @@ import { join } from "node:path";
 import { isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
-import { SourceObjectMissingError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
-import { createGoProcessingSession, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
+import { createGoProcessingSession, processingSourceError, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
 import type { LocalConfiguration } from "./localConfiguration";
 import { SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
 
@@ -207,14 +206,8 @@ async function handleCallback(
     const result = await session(operation, body);
 
     return Response.json(result);
-  } catch (error) {
-    if (error instanceof SourceObjectUnavailableError) {
-      return Response.json({ message: "Source storage is temporarily unavailable", code: "source_storage_unavailable" }, { status: 409 });
-    }
-
-    if (error instanceof SourceObjectMissingError) {
-      return Response.json({ message: "Source file is missing from storage", code: "missing_source_file" }, { status: 409 });
-    }
+  } catch (cause) {
+    const error = cause instanceof Error ? processingSourceError(cause) ?? cause : cause;
 
     return Response.json({
       message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",

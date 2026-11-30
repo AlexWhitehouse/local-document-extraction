@@ -57,6 +57,16 @@ export type GoProcessingOptions = {
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
 
+export function processingSourceError(error: Error): HttpError | null {
+  if (error instanceof SourceObjectUnavailableError)
+    return new HttpError(503, "source_storage_unavailable", "Source storage is temporarily unavailable");
+
+  if (error instanceof SourceObjectMissingError)
+    return new HttpError(404, "missing_source_file", "Source file is missing from storage");
+
+  return null;
+}
+
 function decodeReceiptUsage(receipt: JsonObject): ModelCallUsage {
   const headers = new Headers();
 

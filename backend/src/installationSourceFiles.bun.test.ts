@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
+import { createMcpGrantStore } from "./mcp/grants";
 import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError } from "./s3SourceObjectStore";
 import { SOURCE_ACTIVE_DIRECTORY, SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -79,6 +80,7 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
 
   try {
     const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
+    createMcpGrantStore(control);
     const uploads = createMcpUploadStore(control, f.sources.staging);
     const upload = uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
     expect(uploads.claim(upload.id)).toBe(true);
@@ -91,7 +93,8 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
       import { mkdir } from "node:fs/promises";
       import { join } from "node:path";
       import { createInstallationSourceFiles } from "./installationSourceFiles";
-      import { createMcpUploadStore } from "./mcp/uploads";
+      import { createMcpGrantStore } from "./mcp/grants";
+import { createMcpUploadStore } from "./mcp/uploads";
       import { testObjectStorage } from "./testing/installationObjectStorage";
       const [namespace, stateDirectory, key, controlPath, uploadId] = process.argv.slice(1);
       const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
