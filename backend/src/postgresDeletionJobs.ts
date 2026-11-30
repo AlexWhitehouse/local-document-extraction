@@ -71,8 +71,9 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
 
         return await tx.run(
           `UPDATE ${table} SET lease_expires_at = clock_timestamp() + $3 * interval '1 millisecond'
-           WHERE workspace_id = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()`,
-          claim.workspace_id, claim.claim_token, leaseMs,
+           WHERE workspace_id = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()
+             AND claimed_by = $4 AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $4)`,
+          claim.workspace_id, claim.claim_token, leaseMs, machineId,
         ) > 0;
       });
     },

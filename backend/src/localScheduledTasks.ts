@@ -137,7 +137,8 @@ export async function startLocalScheduledTasks({
 
       const renewed = await tx.all<TaskClaim>(
         `UPDATE scheduled_tasks SET claim_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-         WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND claim_expires_at > clock_timestamp() RETURNING name, claim_token`,
+         WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND claim_expires_at > clock_timestamp()
+           AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1) RETURNING name, claim_token`,
         machineId, leaseMs, tasks.map(({ claim }) => claim.claim_token),
       );
 

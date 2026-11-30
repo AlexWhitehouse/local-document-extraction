@@ -2,6 +2,7 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../shared/sourceFileTypes.t
 import { isBoolean } from "../../../shared/json.ts";
 
 export const DEFAULT_RUNTIME_CONFIGURATION = Object.freeze({
+  maintenance: false,
   auth: Object.freeze({
     emailPasswordEnabled: true,
     googleEnabled: false,
@@ -37,6 +38,7 @@ export async function fetchRuntimeConfiguration(signal) {
 
   return {
     ...configuration,
+    maintenance: configuration.maintenance === true,
     sourceStorage: {
       configured: sourceStorage?.configured === true,
       retainsOriginals: sourceStorage?.retainsOriginals === true,

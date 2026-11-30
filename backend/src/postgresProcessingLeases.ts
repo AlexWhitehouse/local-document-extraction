@@ -18,13 +18,14 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       const rows = await db.all<ClaimedJob>(
         `WITH candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, (m.sequential_calls = 1) IS TRUE AS serial,
-             clock_timestamp() + $2 * interval '1 millisecond' AS expires
+             COALESCE(j.next_retry_at, j.created_at) AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
            FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
            WHERE j.status IN (${statuses}) AND NOT j.deletion_requested
              AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
              AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= clock_timestamp())
-             AND (j.next_retry_at IS NULL OR j.next_retry_at <= $4)
+             AND (j.next_retry_at IS NULL OR j.next_retry_at <=
+               to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
              AND EXISTS (
                SELECT 1 FROM machines machine JOIN installation_runtime runtime ON runtime.schema_release = machine.release
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
@@ -42,7 +43,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
          ), slots AS (
            INSERT INTO workspace_processing_slots AS s (workspace_id, claimed_by, claim_token, lease_expires_at)
            SELECT DISTINCT ON (workspace_id) workspace_id, $1, token, expires
-           FROM candidates WHERE serial ORDER BY workspace_id, id
+           FROM candidates WHERE serial ORDER BY workspace_id, due, id
            ON CONFLICT (workspace_id) DO UPDATE
              SET claimed_by = excluded.claimed_by, claim_token = excluded.claim_token, lease_expires_at = excluded.lease_expires_at
              WHERE s.lease_expires_at <= clock_timestamp()
@@ -53,7 +54,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
            AND (NOT c.serial OR c.token IN (SELECT claim_token FROM slots))
          RETURNING j.workspace_id, j.id AS job_id, j.template_id, j.template_version, j.created_at AS enqueued_at,
            ${attempt} AS attempt, j.claim_token`,
-        machineId, leaseMs, limit, new Date().toISOString(),
+        machineId, leaseMs, limit,
       );
 
       if (packets) for (const job of rows) job.kind = "packet";
@@ -69,6 +70,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         const slots = await tx.all<ProcessingLease>(
           `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
            WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
            RETURNING claim_token`,
           machineId, leaseMs, tokens,
         );
@@ -80,6 +82,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
           const rows = await tx.all<ProcessingLease>(
             `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
              WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
                AND (claim_token = ANY($4::uuid[]) OR NOT EXISTS (
                  SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
                ))

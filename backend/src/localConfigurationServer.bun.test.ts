@@ -31,6 +31,7 @@ test("the real server publishes runtime capabilities and keeps analytics disable
     expect(response.headers.get("cache-control")).toBe("no-store");
     const config = await response.json();
     expect(config).toEqual({
+      maintenance: false,
       auth: {
         emailPasswordEnabled: true,
         googleEnabled: false,

@@ -78,6 +78,10 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
         claim_expires_at timestamptz NOT NULL,
         PRIMARY KEY (task_name, item_id)
       );
+      CREATE INDEX jobs_installation_due ON jobs (COALESCE(next_retry_at, created_at), id)
+        WHERE status IN ('queued', 'processing') AND NOT deletion_requested;
+      CREATE INDEX document_packets_installation_due ON document_packets (COALESCE(next_retry_at, created_at), id)
+        WHERE status IN ('queued', 'processing', 'materializing') AND NOT deletion_requested;
       CREATE INDEX jobs_deletion_requested ON jobs (workspace_id, status) WHERE deletion_requested;
       CREATE INDEX scheduled_task_items_expiry ON scheduled_task_items (claim_expires_at);
       ALTER TABLE document_packets ADD COLUMN round_pending boolean NOT NULL DEFAULT false;
