@@ -177,7 +177,7 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
       },
       closeProcessor: async () => {},
       closeProductStores: () => {},
-      closeQueue: async () => {
+      drainQueue: async () => {
         await f.processor.close();
         await run;
         bridgeStopped.resolve();

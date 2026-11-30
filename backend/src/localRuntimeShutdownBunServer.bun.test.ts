@@ -3,9 +3,8 @@ import { expect, test } from "bun:test";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
 import { createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 
-test("runtime shutdown serves an in-flight request before closing the listener", async () => {
+test("runtime shutdown serves an in-flight stream after the handler has returned", async () => {
   const activeRequest = Promise.withResolvers<void>();
-  const requestStarted = Promise.withResolvers<void>();
   const events: string[] = [];
   const requestDrain = createLocalRuntimeRequestDrain();
 
@@ -15,12 +14,18 @@ test("runtime shutdown serves an in-flight request before closing the listener",
     fetch: (request) => {
       const pathname = new URL(request.url).pathname;
 
-      return requestDrain.run(async () => {
+      return requestDrain.run(() => {
         if (pathname === "/slow") {
-          requestStarted.resolve();
-          await activeRequest.promise;
+          const encoder = new TextEncoder();
 
-          return new Response("completed");
+          return new Response(new ReadableStream({
+            async start(controller) {
+              controller.enqueue(encoder.encode("com"));
+              await activeRequest.promise;
+              controller.enqueue(encoder.encode("pleted"));
+              controller.close();
+            },
+          }));
         }
 
         return new Response("idle");
@@ -32,8 +37,7 @@ test("runtime shutdown serves an in-flight request before closing the listener",
 
   try {
     expect(await (await fetch(`${origin}/idle`)).text()).toBe("idle");
-    const slowResponse = fetch(`${origin}/slow`);
-    await requestStarted.promise;
+    const slowResponse = await fetch(`${origin}/slow`);
 
     const shutdown = createLocalRuntimeShutdown({
       closeAuth: () => {
@@ -44,7 +48,7 @@ test("runtime shutdown serves an in-flight request before closing the listener",
       closeProductStores: () => {
         events.push("stores:closed");
       },
-      closeQueue: async () => {},
+      drainQueue: async () => {},
       drainRequests: (signal) => requestDrain.waitForIdle(server, signal),
       drainTimeoutMs: 1_000,
       flushAnalytics: async () => {
@@ -60,10 +64,11 @@ test("runtime shutdown serves an in-flight request before closing the listener",
     });
 
     const completed = shutdown.request();
-    expect(requestDrain.snapshot()).toEqual({ accepting: true, active: 1 });
+    expect(requestDrain.snapshot()).toEqual({ accepting: true, active: 0 });
+    expect(server.pendingRequests).toBe(1);
     activeRequest.resolve();
 
-    expect(await (await slowResponse).text()).toBe("completed");
+    expect(await slowResponse.text()).toBe("completed");
     await completed;
     expect(events).toEqual(["server:graceful", "analytics:flushed", "auth:closed", "stores:closed"]);
   } finally {

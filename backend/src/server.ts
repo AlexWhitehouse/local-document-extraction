@@ -731,8 +731,10 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     await localExtractionRunner.close();
   },
   closeProductStores: localProductStoreRegistry.closeAll,
-  closeQueue: async () => {
-    await Promise.all([localExtractionRunner.stopClaiming(), localExtractionQueue.close()]);
+  drainQueue: async () => {
+    await localExtractionRunner.stopClaiming();
+    // An admitted HTTP stream can still enqueue local Evaluation steps during drain.
+    await localExtractionQueue.waitForIdle();
   },
   drainRequests: (signal) => localRuntimeRequestDrain.waitForIdle(server, signal),
   drainTimeoutMs,
@@ -744,20 +746,21 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     if (failures.length) throw new AggregateError(failures, "Could not release interrupted work");
   },
   stopRecurringWork: async () => {
-    removeMemoryPressureListener();
-    localResourceController.stop();
     await Promise.all([
       scheduledTasks.stop(), deletionWorker.stop(),
       machineRegistry.drain(machineId).catch((error) => console.warn("Could not record machine drain", error)),
     ]);
   },
   stopServer: async (force) => {
+    removeMemoryPressureListener();
+    localResourceController.stop();
     const requestsClosed = localRuntimeRequestDrain.close();
     const admissionClosed = localSubmissionAdmission.close();
+    const queueClosed = localExtractionQueue.close();
     localLiveUpdateHub.closeAll();
     await server.stop(force);
 
-    if (!force) await Promise.all([requestsClosed, admissionClosed]);
+    if (!force) await Promise.all([requestsClosed, admissionClosed, queueClosed]);
     localEvaluations.close();
   },
 });

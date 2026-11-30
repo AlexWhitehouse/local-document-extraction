@@ -10,7 +10,7 @@ function shutdownFixture(overrides: Partial<Parameters<typeof createLocalRuntime
     closePdfPools: async () => { events.push("pdf:closed"); },
     closeProcessor: async () => { events.push("processor:closed"); },
     closeProductStores: () => { events.push("stores:closed"); },
-    closeQueue: async () => { events.push("queue:closed"); },
+    drainQueue: async () => { events.push("queue:closed"); },
     drainRequests: async () => { events.push("requests:drained"); },
     drainTimeoutMs: 1_000,
     flushAnalytics: async () => { events.push("analytics:flushed"); },
@@ -28,7 +28,7 @@ test("the runtime drains jobs, tasks and requests before closing the server and 
   const recurring = Promise.withResolvers<void>();
 
   const { events, shutdown } = shutdownFixture({
-    closeQueue: () => extraction.promise,
+    drainQueue: () => extraction.promise,
     stopRecurringWork: () => recurring.promise,
   });
 
@@ -88,7 +88,7 @@ test("after the deadline, the runtime waits for lease release before closing soc
 
 test("shutdown attempts every cleanup and reports all failures", async () => {
   const { events, shutdown } = shutdownFixture({
-    closeQueue: async () => { throw new Error("queue drain failed"); },
+    drainQueue: async () => { throw new Error("queue drain failed"); },
     closeAuth: () => { throw new Error("auth close failed"); },
   });
 

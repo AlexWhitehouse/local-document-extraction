@@ -19,7 +19,7 @@ export function createLocalRuntimeShutdown({
   closePdfPools,
   closeProcessor,
   closeProductStores,
-  closeQueue,
+  drainQueue,
   drainRequests,
   drainTimeoutMs,
   flushAnalytics,
@@ -33,7 +33,7 @@ export function createLocalRuntimeShutdown({
   closePdfPools: () => Promise<void>;
   closeProcessor: () => Promise<void>;
   closeProductStores: () => void | Promise<void>;
-  closeQueue: () => Promise<void>;
+  drainQueue: () => Promise<void>;
   drainRequests: (signal: AbortSignal) => Promise<void>;
   drainTimeoutMs: number;
   flushAnalytics: () => Promise<void>;
@@ -60,7 +60,7 @@ export function createLocalRuntimeShutdown({
     const waitingForRequests = new AbortController();
 
     const finishActiveWork = async () => {
-      await settle([closeQueue, stopRecurringWork]);
+      await settle([drainQueue, stopRecurringWork]);
 
       if (waitingForRequests.signal.aborted) return false;
 
