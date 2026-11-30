@@ -33,6 +33,7 @@ import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProduct
 import type { LocalExtractionQueue } from "./localExtractionQueue";
 import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
+import type { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import {
   configurationMissing,
   createWorkspaceCredentialVault,
@@ -79,18 +80,7 @@ type Submission = {
 };
 
 /** Captured gateway settings; memory only, never serialized or sent in events. */
-type Captured = { revision: number; gateway_url: string; sequential_calls: boolean; credential: string };
-
-type Action = {
-  session: string;
-  workspaceId: string;
-  evaluationId: string;
-  captured: Captured;
-  open: number;
-  timer?: ReturnType<typeof setTimeout>;
-};
-
-const MAX_ACTIONS_PER_SESSION = 16;
+type Captured = { gateway_url: string; sequential_calls: boolean; credential: string };
 
 const invalid = () => new HttpError(400, "invalid_evaluation", "Provide one to eight valid Evaluation candidates.");
 
@@ -230,7 +220,7 @@ export function createLocalEvaluations({
   onGatewayOutcome,
   libraryDocuments,
   sourceStaging,
-  actionIdleMs = 600000,
+  actions,
   deletionPollMs = 2000,
 }: {
   auth: LocalAuth;
@@ -246,33 +236,15 @@ export function createLocalEvaluations({
   onGatewayOutcome?: (outcome: "failed" | "success" | "throttled" | "timeout") => void;
   libraryDocuments?: EvaluationDocumentSourceAccess;
   sourceStaging?: SourceStaging;
-  actionIdleMs?: number;
+  actions: ReturnType<typeof createPostgresEvaluationActions>;
   deletionPollMs?: number;
 }) {
   const staging = createEvaluationStaging(stateDirectory, "evaluation");
   const outstanding = new Set<string>();
   const submissions = new Set<string>();
   const abandonments = new Set<() => void>();
-  // Run actions: session-scoped configuration snapshots. Lost on restart; never an authorization grant.
-  const actions = new Map<string, Action>();
-
-  const releaseAction = (id: string) => {
-    const action = actions.get(id);
-
-    if (action) {
-      clearTimeout(action.timer);
-      actions.delete(id);
-    }
-  };
-
-  const idleAction = (id: string, action: Action) => {
-    clearTimeout(action.timer);
-
-    if (!action.open && actions.get(id) === action) {
-      action.timer = setTimeout(() => releaseAction(id), actionIdleMs);
-      action.timer.unref?.();
-    }
-  };
+  // Bound gateway attempts, preparation, queue waits and retry delays.
+  const operationMs = Math.max(60_000, requestTimeoutMs * 4 + 120_000);
 
   let closed = false;
 
@@ -289,8 +261,7 @@ export function createLocalEvaluations({
 
   timer.unref();
 
-  const capture = (configuration: StoredWorkspaceModelConfiguration, workspaceId: string): Captured => ({
-    revision: configuration.revision,
+  const capture = (configuration: Pick<StoredWorkspaceModelConfiguration, "gateway_url" | "sequential_calls" | "credential_ciphertext">, workspaceId: string): Captured => ({
     gateway_url: configuration.gateway_url,
     sequential_calls: configuration.sequential_calls,
     credential: createWorkspaceCredentialVault().decrypt(
@@ -318,8 +289,6 @@ export function createLocalEvaluations({
       closed = true;
       clearInterval(timer);
 
-      for (const id of [...actions.keys()]) releaseAction(id);
-
       for (const abandon of abandonments) abandon();
     },
     async handle(request: Request): Promise<Response> {
@@ -329,6 +298,7 @@ export function createLocalEvaluations({
       let transferred = false;
       let submissionKey: string | undefined;
       let ownsSubmission = false;
+      let finishActionRun: (() => Promise<void>) | undefined;
 
       try {
         await ready;
@@ -359,6 +329,7 @@ export function createLocalEvaluations({
         const workspace = (await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session!.id }))!;
         // Actions and run ownership belong to one signed-in browser session; membership stays per user.
         const sessionOwner = session!.sessionId ?? session!.id;
+        const actionScope = { workspaceId, sessionId: sessionOwner };
 
         const readStore = async <T>(
           read: (store: NonNullable<ReturnType<typeof productStoreRegistry.acquire>>["store"]) => T | Promise<T>,
@@ -411,22 +382,7 @@ export function createLocalEvaluations({
               "configuration_changed",
               "Workspace model settings changed. Start a fresh Evaluation.",
             );
-          const captured = capture(configuration, workspaceId);
-          const own = [...actions].filter(([, action]) => action.session === sessionOwner);
-
-          for (const [id] of own.slice(0, Math.max(0, own.length - MAX_ACTIONS_PER_SESSION + 1))) releaseAction(id);
-          const actionId = randomUUID();
-
-          const action: Action = {
-            session: sessionOwner,
-            workspaceId,
-            evaluationId: body.evaluation_id,
-            captured,
-            open: 0,
-          };
-
-          actions.set(actionId, action);
-          idleAction(actionId, action);
+          const actionId = await actions.create(actionScope, body.evaluation_id, configuration);
 
           return Response.json({ action_id: actionId }, { status: 201, headers: { "cache-control": "no-store" } });
         }
@@ -434,9 +390,7 @@ export function createLocalEvaluations({
         const actionMatch = url.pathname.match(/^\/v1\/evaluations\/actions\/([a-zA-Z0-9_-]{1,80})$/);
 
         if (request.method === "DELETE" && actionMatch) {
-          const action = actions.get(actionMatch[1]);
-
-          if (action?.session === sessionOwner && action.workspaceId === workspaceId) releaseAction(actionMatch[1]);
+          await actions.release(actionScope, actionMatch[1]);
 
           return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
         }
@@ -501,19 +455,13 @@ export function createLocalEvaluations({
         if (!await authorized() || request.signal.aborted)
           throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
         let captured: Captured;
-        let action: Action | undefined;
 
         if (submission.actionId) {
-          action = actions.get(submission.actionId);
+          const action = await actions.open(actionScope, submission.actionId, submission.evaluationId, operationMs);
 
-          if (
-            !action ||
-            action.session !== sessionOwner ||
-            action.workspaceId !== workspaceId ||
-            action.evaluationId !== submission.evaluationId
-          )
-            throw new HttpError(409, "action_expired", "This run expired. Run again.");
-          captured = action.captured;
+          if (!action) throw new HttpError(409, "action_expired", "This run expired. Run again.");
+          finishActionRun = action.finish;
+          captured = capture(action.snapshot, workspaceId);
         } else {
           const configuration = await readStore((store) => store.readModelConfiguration());
 
@@ -596,9 +544,6 @@ export function createLocalEvaluations({
         const sourceMimeType = mimeType!;
         const owner = randomUUID();
         const deadline = new AbortController();
-        // Three gateway attempts, bounded preparation/queue waits, and two backoffs.
-        // This expires only a submitted operation, never an idle browser Evaluation.
-        const operationMs = Math.max(60000, requestTimeoutMs * 4 + 120000);
         const expiresAt = Date.now() + operationMs;
         let abandoned = false;
         let streamClosed = false;
@@ -674,13 +619,9 @@ export function createLocalEvaluations({
           clearInterval(deletionPoll);
           request.signal.removeEventListener("abort", abandon);
           abandonments.delete(abandon);
+          await finishActionRun?.().catch(() => {});
           await send({ type: "complete" });
           close();
-
-          if (action) {
-            action.open--;
-            idleAction(submission.actionId!, action);
-          }
         };
 
         // Library deletion stops queued and retry-delayed work promptly; dispatched calls may still settle.
@@ -947,11 +888,6 @@ export function createLocalEvaluations({
 
         transferred = true;
 
-        if (action) {
-          action.open++;
-          clearTimeout(action.timer);
-        }
-
         if (request.signal.aborted) abandon();
 
         return new Response(stream, {
@@ -962,7 +898,10 @@ export function createLocalEvaluations({
       } finally {
         if (!transferred && ownsSubmission && submissionKey) submissions.delete(submissionKey);
 
-        if (!transferred) await releaseStagedObject?.().catch(() => {});
+        if (!transferred) {
+          await finishActionRun?.().catch(() => {});
+          await releaseStagedObject?.().catch(() => {});
+        }
 
         if (path && !transferred) {
           await remove(path).catch(() => {});

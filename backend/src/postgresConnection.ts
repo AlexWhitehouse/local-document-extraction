@@ -796,6 +796,10 @@ export async function runPostgresMigrations(
         if ("kind" in migration) {
           for (const statement of migration.statements) await client.query(statement);
 
+          if (migration.kind === "expand") {
+            for (const table of migration.workspaceTables ?? []) await protectWorkspaceTable(table);
+          }
+
           if (migration.kind === "expand" && migration.replaceOperation) {
             const { signature, returns, sql } = migration.replaceOperation;
             // PostgreSQL checks the existing signature and return type on replacement.

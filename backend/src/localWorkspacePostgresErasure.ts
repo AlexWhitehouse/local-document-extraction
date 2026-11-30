@@ -14,6 +14,8 @@ export async function erasePostgresWorkspaceData(ownerUrl: URL, workspaceId: str
     ...postgresWorkspaceTelemetryTables,
     ...postgresWorkspaceProductTables,
     ...controlTables,
+    "evaluation_action_runs",
+    "evaluation_actions",
     "document_deletion_jobs",
     "workspace_processing_slots",
     "processing_attempt_interruptions",

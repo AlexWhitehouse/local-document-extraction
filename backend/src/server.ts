@@ -20,6 +20,7 @@ import { scheduledInstallationExport } from "./localScheduledExport";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
+import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
@@ -532,6 +533,7 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 });
 
 const localEvaluations = createLocalEvaluations({
+  actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
   productStoreRegistry: localProductStoreRegistry,
@@ -646,6 +648,7 @@ const recurringTasks = [
          LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
     );
+    await expirePostgresEvaluationActions(maintenancePostgres.db);
     await application.maintainMcp(runItem);
   } },
 ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));

@@ -26,4 +26,33 @@ export const postgresRollingMigrations: readonly RollingPostgresMigration[] = [{
       UPDATE mcp_operations o SET status = 'failed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
       FROM abandoned a WHERE (o.workspace_id, o.id) = (a.workspace_id, a.id)`,
   },
+}, {
+  version: 31,
+  kind: "expand",
+  workspaceTables: ["evaluation_actions", "evaluation_action_runs"],
+  statements: [
+    `CREATE TABLE evaluation_actions (
+       workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+       id text NOT NULL,
+       session_id text NOT NULL,
+       evaluation_id text NOT NULL,
+       gateway_url text NOT NULL,
+       credential_ciphertext text NOT NULL,
+       sequential_calls boolean NOT NULL,
+       created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+       expires_at timestamptz NOT NULL,
+       PRIMARY KEY (workspace_id, id)
+     )`,
+    "CREATE INDEX evaluation_actions_by_session ON evaluation_actions (workspace_id, session_id, created_at DESC, id)",
+    "CREATE INDEX evaluation_actions_expiry ON evaluation_actions (expires_at)",
+    `CREATE TABLE evaluation_action_runs (
+       workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+       id uuid NOT NULL,
+       action_id text NOT NULL,
+       expires_at timestamptz NOT NULL,
+       PRIMARY KEY (workspace_id, id)
+     )`,
+    "CREATE INDEX evaluation_action_runs_by_action ON evaluation_action_runs (workspace_id, action_id, expires_at)",
+    "CREATE INDEX evaluation_action_runs_expiry ON evaluation_action_runs (expires_at)",
+  ],
 }];

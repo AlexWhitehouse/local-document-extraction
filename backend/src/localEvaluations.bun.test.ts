@@ -1,4 +1,4 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
@@ -7,6 +7,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations } from "./localEvaluations";
+import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalRuntimeBackgroundWork } from "./localRuntimeShutdown";
 
@@ -60,6 +61,7 @@ async function fixture(options: Partial<Parameters<typeof createLocalEvaluations
   const queue = options.queue || createLocalExtractionQueue({ maxConcurrent: 2 });
 
   const service = createLocalEvaluations({
+    actions: createPostgresEvaluationActions(testProductDatabase(stateDirectory)),
     stateDirectory,
     productStoreRegistry,
     queue,

@@ -238,6 +238,19 @@ async function fixture({
       return { cookie, id: user.id };
     }
 
+    async function signIn() {
+      const response = await accounts.handler(new Request(authOrigin + "/api/auth/sign-in/email", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: owner, password: "Test-password-123" }),
+      }));
+
+      const cookie = response.headers.get("set-cookie")?.split(";")[0];
+
+      if (!cookie) throw new Error(`Could not sign in to the integration account: ${response.status}`);
+
+      return cookie;
+    }
+
     const user = await signUp(owner);
 
     if (mcp) await db.run('UPDATE "user" SET "emailVerified" = true WHERE id = $1', user.id);
@@ -365,6 +378,26 @@ async function fixture({
       return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
     }
 
+    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace }: {
+      actionId?: string; cookie?: string; workspaceId?: string;
+    } = {}) {
+      const id = crypto.randomUUID();
+      const form = new FormData();
+      form.append("document", pdf, "coordination.pdf");
+      form.append("evaluation", JSON.stringify({
+        id, evaluationId: "cross-machine", revision: 1, mode: "models", action_id: actionId,
+        candidates: [{
+          id: "candidate", revision: 1, model: "test/loopback", pdf: true, structured: true,
+          fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
+        }],
+      }));
+
+      return fetch(url + "/v1/evaluations/run", {
+        method: "POST", body: form,
+        headers: { cookie, origin: url, "x-workspace-id": workspaceId, "x-evaluation-submission": id },
+      });
+    }
+
     const submitRequest = (url: string) => fetch(uploadRequest(url));
 
     async function startUpload(url: string) {
@@ -410,7 +443,7 @@ async function fixture({
     }, "a completed job");
 
     return {
-      db, pg, telemetry: createLocalPostgresTelemetry(app), machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, telemetry: createLocalPostgresTelemetry(app), machines, migrate, start, startUpload, evaluate, submit, submitRequest, job, completed, cookie: user.cookie, signIn, signUp, close,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -1820,6 +1853,60 @@ integration("delayed analytics and mail cannot survive a Workspace deletion", as
     await write("workspace_spare");
     expect(await counts(workspace)).toEqual({ analytics: 0, mail: 0 });
     expect(await counts("workspace_spare")).toEqual({ analytics: 1, mail: 1 });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+
+integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const headers = (url: string) => ({ cookie: f.cookie, origin: url, "x-workspace-id": workspace });
+
+    const created = await fetch(a.url + "/v1/evaluations/actions", {
+      method: "POST", headers: { ...headers(a.url), "content-type": "application/json" },
+      body: JSON.stringify({ evaluation_id: "cross-machine", revision: 1 }),
+    });
+
+    expect(created.status, await created.clone().text()).toBe(201);
+    const { action_id: actionId } = z.object({ action_id: z.string() }).parse(await created.json());
+
+    const snapshot = await f.db.get<{ credential_ciphertext: string }>(
+      "SELECT credential_ciphertext FROM evaluation_actions WHERE workspace_id = $1 AND id = $2", workspace, actionId,
+    );
+
+    expect(snapshot?.credential_ciphertext).toBeTruthy();
+    expect(snapshot?.credential_ciphertext).not.toContain("test-only");
+    // The captured gateway and encrypted key stay valid after a settings edit.
+    await f.db.run("UPDATE workspace_model_configuration SET gateway_url = 'http://127.0.0.1:1/v1', revision = 2 WHERE workspace_id = $1", workspace);
+
+    const otherCookie = await f.signIn();
+    expect(otherCookie).not.toBe(f.cookie);
+    const foreignSession = await f.evaluate(b.url, { actionId, cookie: otherCookie });
+    expect(foreignSession.status, await foreignSession.clone().text()).toBe(409);
+    expect(await foreignSession.text()).toContain("action_expired");
+    const foreignWorkspace = await f.evaluate(b.url, { actionId, workspaceId: "workspace_spare" });
+    expect(foreignWorkspace.status, await foreignWorkspace.clone().text()).toBe(409);
+    expect(await foreignWorkspace.text()).toContain("action_expired");
+
+    const run = await f.evaluate(b.url, { actionId });
+    expect(run.status, run.status === 200 ? "" : await run.clone().text()).toBe(200);
+    const call = await f.waitForCall(0);
+    call.resolve("captured-on-a");
+    expect(await run.text()).toContain("captured-on-a");
+
+    const released = await fetch(b.url + "/v1/evaluations/actions/" + actionId, {
+      method: "DELETE", headers: headers(b.url),
+    });
+
+    expect(released.status).toBe(204);
+    const retired = await f.evaluate(a.url, { actionId });
+    expect(retired.status, await retired.clone().text()).toBe(409);
+    expect(await retired.text()).toContain("action_expired");
   } finally {
     await f.close();
   }
