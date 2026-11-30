@@ -1,7 +1,7 @@
 import type { PostgresMigration } from "./postgresConnection";
 
 export const postgresServiceCaRotationMigration: PostgresMigration = {
-  version: 19,
+  version: 21,
   async up(client) {
     await client.query(`
       CREATE TABLE service_ca_rotation (
