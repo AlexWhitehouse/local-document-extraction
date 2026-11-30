@@ -537,6 +537,11 @@ export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: Abor
 
 export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
 
+/** A fenced Source delete can await object storage for up to 60 seconds. */
+export async function allowPostgresSourceDeletionIo(db: PostgresDatabase) {
+  await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
+}
+
 /** Call inside the transaction that will use the deletion lease. */
 export async function lockPostgresWorkspaceDeletionLease(
   db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease, { erasesSources = false } = {},
@@ -546,8 +551,7 @@ export async function lockPostgresWorkspaceDeletionLease(
   // query. Bound the server statement below the client query timeout as well.
   await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
 
-  // A fenced Source delete can await object storage for up to 60 seconds.
-  if (erasesSources) await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
+  if (erasesSources) await allowPostgresSourceDeletionIo(db);
 
   const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
     `WITH locked AS MATERIALIZED (

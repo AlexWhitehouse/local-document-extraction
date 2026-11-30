@@ -14,6 +14,7 @@ import {
   InvalidPdfSourceFileError,
 } from "./lib/sourceFilePageCount";
 import { nowIso } from "./lib/ids";
+import { isPostgresLockUnavailable } from "./postgresConnection";
 
 let activePacketSourceOperations = 0;
 
@@ -327,6 +328,8 @@ export async function handleDocumentProcessingRequest({
           return Response.json(publicDocumentPacket(packet), { headers: noStore });
         throw new HttpError(404, "not_found", "Route not found");
       } catch (error) {
+        if (isPostgresLockUnavailable(error)) throw error;
+
         if (error instanceof HttpError) return httpErrorResponse(error);
 
         if (

@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { allowPostgresSourceDeletionIo, type PostgresDatabase } from "./postgresConnection";
 import type { RunScheduledItem } from "./scheduledTaskItem";
 
 const objectCleanupTasks = [
@@ -42,6 +42,7 @@ export function protectInstallationObjectDelete(db: PostgresDatabase, key: strin
     if (await workspaceObjectCleanupIsHeld(tx)) {
       await tx.run("INSERT INTO installation_object_deletions (object_key) VALUES ($1) ON CONFLICT DO NOTHING", key);
     } else {
+      await allowPostgresSourceDeletionIo(tx);
       await remove();
     }
   });

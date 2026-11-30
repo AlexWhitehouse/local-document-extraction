@@ -3,6 +3,7 @@ import {
   deleteDeferredInstallationObjects, holdInstallationObjectCleanup, protectInstallationObjectDelete,
 } from "./postgresInstallationObjects";
 import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectWriter } from "./s3Client";
+import { createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { testObjectStorage } from "./testing/installationObjectStorage";
@@ -16,6 +17,7 @@ test("conditional object writes preserve the first contents and an export holds 
   const immediate = prefix + "immediate.txt";
   const objects = createManagedS3ObjectClient(storage, 5_000, 5_000);
   const writeOnce = createS3ObjectWriter(storage);
+  const runtime = createPostgresMaintenanceDatabase(database.url, { runtime: true });
 
   const write = (contents: string) => writeOnce({
     key, file: new Blob([contents]), mimeType: "text/plain", deadlineMs: 5_000,
@@ -57,9 +59,13 @@ test("conditional object writes preserve the first contents and an export holds 
     await expect(objects.stat(key)).rejects.toMatchObject({ code: "NoSuchKey" });
 
     expect(await objects.write(immediate, new Blob(["temporary"]), { type: "text/plain" })).toBe(9);
-    await protectInstallationObjectDelete(admin, immediate, () => objects.delete(immediate));
+    await protectInstallationObjectDelete(runtime.db, immediate, async () => {
+      // Object storage can take longer than the runtime's normal idle transaction timeout.
+      await Bun.sleep(2_200);
+      await objects.delete(immediate);
+    });
     expect((await objects.list({ prefix, continuationToken: undefined })).contents).toEqual([]);
   } finally {
-    await Promise.all([objects.delete(key), objects.delete(immediate)]);
+    await Promise.all([objects.delete(key), objects.delete(immediate), runtime.close()]);
   }
-});
+}, 10_000);
