@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createPostgresModelCostStore } from "./localModelCosts";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
 import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
-import { retainDeletedPostgresCostDocument } from "./postgresCostProjection";
+import { processPostgresCostUpdates, retainDeletedPostgresCostDocument } from "./postgresCostProjection";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
@@ -96,4 +96,38 @@ test("PostgreSQL MCP receipts and product mutations commit together", async () =
     return result;
   })).toEqual(result);
   expect(await run(async () => { throw new Error("duplicate mutation"); })).toEqual(result);
+});
+
+test("Cost projection preserves a refresh requested after the dirty row was selected", async () => {
+  await using database = await createTestControlDatabase();
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const writerWorkspace = bindPostgresWorkspace(database.pool, "first");
+  const writer = createPostgresExtractionQueueStore(writerWorkspace);
+  const jobId = "concurrent-cost";
+  const submittedAt = "2026-01-01T00:00:00.000Z";
+
+  await writer.createQueuedExtractionJob({
+    jobId, templateId: null, templateVersion: null, sourceFileKey: "source.pdf", sourceMimeType: "application/pdf",
+    sourceName: "source.pdf", sourceFilePageCount: 1, submittedAt,
+  });
+
+  const pending = await workspace.transaction(async (client) => {
+    const db = postgresDatabase(client);
+
+    return processPostgresCostUpdates({
+      ...db,
+      async run(sql, ...parameters) {
+        if (sql.startsWith("DELETE FROM cost_dirty")) {
+          await writerWorkspace.transaction((writerClient) =>
+            postgresDatabase(writerClient).run("UPDATE jobs SET status = 'failed' WHERE id = $1", jobId),
+          );
+        }
+
+        return db.run(sql, ...parameters);
+      },
+    });
+  });
+
+  expect(pending).toBe(true);
+  expect(await workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client)))).toBe(false);
 });

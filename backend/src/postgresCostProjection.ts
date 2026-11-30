@@ -287,12 +287,11 @@ export async function processPostgresCostUpdates(db: PostgresDatabase, maximum =
 
   if (!locked?.acquired) return true;
   const deadline = performance.now() + budgetMs;
-  const rows = await db.all<{ id: string }>("SELECT id FROM cost_dirty ORDER BY id LIMIT $1", maximum);
+  const rows = await db.all<{ id: string; generation: string }>("SELECT id, generation FROM cost_dirty ORDER BY id LIMIT $1", maximum);
 
-  for (const { id } of rows) {
-    // Remove first so a concurrent write re-enqueues the upload after this transaction.
-    await db.run("DELETE FROM cost_dirty WHERE id = $1", id);
+  for (const { id, generation } of rows) {
     await refresh(db, id);
+    await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", id, generation);
 
     if (performance.now() >= deadline) break;
   }

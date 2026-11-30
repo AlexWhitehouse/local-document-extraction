@@ -39,6 +39,41 @@ export const postgresWorkspaceProductMigration: PostgresMigration = {
   },
 };
 
+function markWorkspaceCostDirty(onConflict: string) {
+  return `
+  CREATE OR REPLACE FUNCTION mark_workspace_cost_dirty() RETURNS trigger
+  LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+  DECLARE
+    upload text;
+  BEGIN
+    CASE TG_TABLE_NAME
+      WHEN 'jobs' THEN
+        SELECT parent_packet_id INTO upload FROM document_routing
+        WHERE workspace_id = NEW.workspace_id AND job_id = NEW.id;
+        upload := COALESCE(upload, NEW.id);
+      WHEN 'document_routing' THEN upload := COALESCE(NEW.parent_packet_id, NEW.job_id);
+      WHEN 'document_packets' THEN upload := NEW.id;
+      WHEN 'document_packet_children' THEN upload := NEW.packet_id;
+      WHEN 'model_call_costs' THEN upload := COALESCE(NEW.packet_id, NEW.owner_id);
+    END CASE;
+    INSERT INTO cost_dirty (workspace_id, id) VALUES (NEW.workspace_id, upload)
+      ON CONFLICT (workspace_id, id) ${onConflict};
+    RETURN NULL;
+  END;
+  $$;
+`;
+}
+
+export const postgresCostGenerationMigration: PostgresMigration = {
+  version: 6,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE cost_dirty ADD COLUMN generation bigint NOT NULL DEFAULT 1;
+      ${markWorkspaceCostDirty("DO UPDATE SET generation = cost_dirty.generation + 1")}
+    `);
+  },
+};
+
 const workspaceProductSchema = `
   CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
@@ -516,26 +551,7 @@ const workspaceProductSchema = `
   CREATE TRIGGER jobs_status_totals AFTER INSERT OR UPDATE OF status OR DELETE ON jobs
     FOR EACH ROW EXECUTE FUNCTION update_workspace_job_status_totals();
 
-  CREATE FUNCTION mark_workspace_cost_dirty() RETURNS trigger
-  LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
-  DECLARE
-    upload text;
-  BEGIN
-    CASE TG_TABLE_NAME
-      WHEN 'jobs' THEN
-        SELECT parent_packet_id INTO upload FROM document_routing
-        WHERE workspace_id = NEW.workspace_id AND job_id = NEW.id;
-        upload := COALESCE(upload, NEW.id);
-      WHEN 'document_routing' THEN upload := COALESCE(NEW.parent_packet_id, NEW.job_id);
-      WHEN 'document_packets' THEN upload := NEW.id;
-      WHEN 'document_packet_children' THEN upload := NEW.packet_id;
-      WHEN 'model_call_costs' THEN upload := COALESCE(NEW.packet_id, NEW.owner_id);
-    END CASE;
-    INSERT INTO cost_dirty (workspace_id, id) VALUES (NEW.workspace_id, upload)
-      ON CONFLICT (workspace_id, id) DO NOTHING;
-    RETURN NULL;
-  END;
-  $$;
+  ${markWorkspaceCostDirty("DO NOTHING")}
   CREATE TRIGGER jobs_cost_dirty AFTER INSERT OR UPDATE OF status, template_id, current_attempt ON jobs
     FOR EACH ROW EXECUTE FUNCTION mark_workspace_cost_dirty();
   CREATE TRIGGER routing_cost_dirty AFTER INSERT OR UPDATE OF source_pages ON document_routing
