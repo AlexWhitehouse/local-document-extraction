@@ -138,7 +138,7 @@ export type LocalWorkspaceControl = {
   listWorkspaceUsers(input: { workspaceId: string; userId: string }): Promise<LocalWorkspaceMember[]>;
   listWorkspaceDeletionIntents(): Promise<string[]>;
   recordWorkspaceDeletionIntent(input: { workspaceId: string }): Promise<void>;
-  listAcceptedWorkspaces(input: { userId: string; userName?: string | null }): Promise<LocalWorkspace[]>;
+  listAcceptedWorkspaces(input: { userId: string; userName?: string | null; readOnly?: boolean }): Promise<LocalWorkspace[]>;
   renameWorkspace(input: { workspaceId: string; userId: string; name: string }): Promise<{ workspace_id: string; name: string }>;
   setWorkspaceSourceRetention(input: { workspaceId: string; userId: string; disabled: boolean }): Promise<{
     workspace_id: string;
@@ -255,7 +255,7 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
     listAcceptedWorkspaces: async (input) => {
       const memberships = await listMembershipWorkspaces(database, input.userId);
 
-      if (memberships.length) return memberships;
+      if (input.readOnly || memberships.length) return memberships;
 
       return changeWorkspaceControl(database, async (database) => {
         if (await access.canCreateWorkspaces(input.userId)) return listAcceptedWorkspaces(database, input);

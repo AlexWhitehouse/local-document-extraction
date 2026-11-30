@@ -89,3 +89,19 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
     `);
   },
 };
+
+export const postgresScheduledItemFenceMigration: PostgresMigration = {
+  version: 12,
+  async up(_client, { exposeWorkspaceOperation }) {
+    await exposeWorkspaceOperation("lock_scheduled_item(text, text, uuid)", "boolean", `
+      WITH task_owner AS MATERIALIZED (
+        SELECT name FROM scheduled_tasks WHERE name = $1 AND claim_token = $3
+          AND claim_expires_at > clock_timestamp() FOR SHARE
+      )
+      SELECT EXISTS (
+        SELECT i.item_id FROM task_owner t JOIN scheduled_task_items i ON i.task_name = t.name
+        WHERE i.item_id = $2 AND i.claim_token = $3 AND i.claim_expires_at > clock_timestamp() FOR UPDATE OF i
+      )
+    `);
+  },
+};

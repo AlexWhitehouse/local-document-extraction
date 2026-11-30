@@ -150,12 +150,12 @@ export function createLocalApplication({
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
 
-  const handle: FetchApplication = async (request) => {
+  const handle: FetchApplication = async (request, readOnly = false) => {
     const url = new URL(request.url);
     const { pathname } = url;
 
     if (pathname === "/mcp" || pathname.startsWith("/v1/mcp/")) {
-      return mcpApplication ? mcpApplication.handle(request) : errorResponse(404, "mcp_disabled", "Connected apps are turned off for this installation.");
+      return mcpApplication ? mcpApplication.handle(request, readOnly) : errorResponse(404, "mcp_disabled", "Connected apps are turned off for this installation.");
     }
 
     if (pathname.startsWith("/.well-known/")) return auth ? auth.handler(request) : routeNotFound();
@@ -204,7 +204,7 @@ export function createLocalApplication({
       if (!auth)
         return errorResponse(503, "local_auth_unavailable", "Local authentication has not finished initializing.");
 
-      return auth.handler(request);
+      return auth.handler(request, readOnly);
     }
 
     if (request.method === "GET" && pathname === "/v1/health") {
@@ -309,6 +309,7 @@ export function createLocalApplication({
           workspaceControl,
           localWorkspaceDeletion,
           workspaceSourceStorage,
+          readOnly,
           sourceStorageControl,
           liveUpdateHub,
           invitationEmails,
@@ -389,6 +390,7 @@ export function createLocalApplication({
         product,
         productAnalytics,
         request,
+        readOnly,
         templateId: templateMatch[1] ? decodeURIComponent(templateMatch[1]) : "",
       });
     }
@@ -478,6 +480,7 @@ async function handleControlRequest(
   workspaceControl: LocalWorkspaceControl,
   workspaceDeletion: LocalWorkspaceDeletion | null,
   sourceStorage: WorkspaceSourceStorageResolver,
+  readOnly: boolean,
   sourceStorageControl: WorkspaceSourceStorageHttp | undefined,
   liveUpdateHub?: LocalLiveUpdateHub,
   invitationEmails?: WorkspaceInvitationEmails,
@@ -506,7 +509,7 @@ async function handleControlRequest(
     if (method === "GET") {
       return Response.json({
         can_create_workspaces: await workspaceControl.canCreateWorkspaces(session.id),
-        workspaces: await workspaceControl.listAcceptedWorkspaces({ userId: session.id, userName: session.name }),
+        workspaces: await workspaceControl.listAcceptedWorkspaces({ userId: session.id, userName: session.name, readOnly }),
       });
     }
 

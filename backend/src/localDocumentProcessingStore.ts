@@ -151,12 +151,21 @@ export type DocumentProcessingStore = {
     expectedRound?: number;
     verifiedBlankPages?: number[];
   }): DocumentPacket | null;
-  reservePacketChildSource(input: { packetId: string; jobId: string; sourceFileKey: string; expectedSourceFileKey: string | null; retainedObjectKey?: string | null; updatedAt: string }): boolean;
+  reservePacketChildSource(input: {
+    packetId: string;
+    jobId: string;
+    sourceFileKey: string;
+    expectedSourceFileKey: string | null;
+    retainedObjectKey?: string | null;
+    uploads?: { objectKey: string; destinationId: string; byteSize: number }[];
+    updatedAt: string;
+  }): boolean;
   materializePacketChild(input: {
     packetId: string;
     jobId: string;
     sourceFileKey: string;
     sourceFilePageCount: number;
+    workingObjectKey?: string;
     retainedObjectKey?: string | null;
     updatedAt: string;
   }): ReturnType<DocumentProcessingJobs["createQueuedExtractionJob"]> | null;

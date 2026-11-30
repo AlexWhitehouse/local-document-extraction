@@ -87,8 +87,8 @@ const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS ow
     source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
 export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
-    workspace.transaction((client) => work(postgresDatabase(client)));
+  const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) =>
+    workspace.transaction((client) => work(postgresDatabase(client)), options);
 
   return {
     /** A concurrent retry waits for the winning save's receipt, then returns it without inserting an entry. */
@@ -219,7 +219,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
          WHERE id = $2 AND retained_object_key IS NOT DISTINCT FROM $3
            AND (retained_object_key IS NOT NULL OR source_file_key IS NOT DISTINCT FROM $4)`,
         objectKey, id, from.objectKey, from.sourceFileKey,
-      )) === 1;
+      ), { joinWorkspaceTransaction: true }) === 1;
     },
   };
 }

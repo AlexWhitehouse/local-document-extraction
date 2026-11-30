@@ -28,7 +28,7 @@ import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
-import type { PacketChildSlot, DocumentPacket, ProcessingSource } from "./localDocumentProcessingStore";
+import type { PacketChildSlot, DocumentPacket, DocumentProcessingStore, ProcessingSource } from "./localDocumentProcessingStore";
 
 export type GoProcessingContext = {
   capacity?: LocalProcessingCapacity;
@@ -492,8 +492,12 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           const packetSource = await store.getProcessingSource(ownerId);
           const objects = options.sourceObjects;
+
           // Child originals stay beside the packet's, so they never depend on a later settings change.
-          const destination = packetSource?.retained_object_key && await objects?.destinationOf(packetSource.retained_object_key, workspaceId);
+          const destination = packetSource?.source_retained && packetSource.retained_object_key
+            ? await objects?.destinationOf(packetSource.retained_object_key, workspaceId)
+            : null;
+
           const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
           const artifactFile = Bun.file(temporaryPath);
 
@@ -501,54 +505,68 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
             : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
 
-          const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey };
+          const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey?.(sourceFileKey) : undefined;
+
+          if (packetSource?.source_retained && packetSource.retained_object_key && !destination) {
+            throw new Error("Retained document storage unavailable");
+          }
+
+          const retainedObjectKey = destination?.keyFor({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf" }) ?? null;
+          const uploads: NonNullable<Parameters<DocumentProcessingStore["reservePacketChildSource"]>[0]["uploads"]> = [];
+
+          if (workingObjectKey) uploads.push({ objectKey: workingObjectKey, destinationId: INSTALLATION_DESTINATION_ID, byteSize: info.size });
+
+          if (destination && retainedObjectKey) uploads.push({ objectKey: retainedObjectKey, destinationId: destination.id, byteSize: info.size });
+
+          // Start each bounded PUT while its manifest still has ample late-write grace.
+          const uploadDeadline = performance.now() + 5 * 60_000;
+
+          const assertUploadWindow = () => {
+            signal.throwIfAborted();
+
+            if (performance.now() >= uploadDeadline) throw new Error("Packet child Source upload window expired");
+          };
+
+          const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey };
 
           if (!await write(() => store.reservePacketChildSource({
-            ...reservation, expectedSourceFileKey: slot.source_file_key, updatedAt: now(),
+            ...reservation, expectedSourceFileKey: slot.source_file_key, updatedAt: now(), uploads,
           }))) continue;
-          let retainedObjectKey: string | null = null;
           let accepted = false;
 
           try {
             if (!reuseOriginal) {
-              if (options.sourceFiles.promoteTemporary) await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
-              else await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes: await artifactFile.arrayBuffer(), destinationKey: sourceFileKey });
+              if (options.sourceFiles.promoteTemporary) {
+                assertUploadWindow();
+                await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
+              } else {
+                const bytes = await artifactFile.arrayBuffer();
+                assertUploadWindow();
+                await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes, destinationKey: sourceFileKey });
+              }
             }
 
-            signal.throwIfAborted();
-
-            const current = await store.getDocumentPacketChild(ownerId, slot.job_id);
-
-            if (current?.state !== "reserved" || current.source_file_key !== sourceFileKey) continue;
-
-            if (packetSource?.source_retained && packetSource.retained_object_key) {
-              if (!objects || !destination) throw new Error("Retained document storage unavailable");
-              retainedObjectKey = destination.keyFor({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf" });
+            if (destination && retainedObjectKey) {
               const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey);
 
               if (!file) throw new Error("Working document Source is missing");
-              await objects.manifest.prepare({ objectKey: retainedObjectKey, destinationId: destination.id, workspaceId, ownerKind: "job", ownerId: slot.job_id, byteSize: file.size });
-
-              if (!await write(() => store.reservePacketChildSource({ ...reservation, expectedSourceFileKey: sourceFileKey, retainedObjectKey, updatedAt: now() }))) continue;
+              assertUploadWindow();
               await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
             }
 
-            signal.throwIfAborted();
-            const queued = await write(() => store.materializePacketChild({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, sourceFilePageCount: slot.pages.length, retainedObjectKey, updatedAt: now() }));
+            assertUploadWindow();
+            const publication = { ...reservation, sourceFilePageCount: slot.pages.length, updatedAt: now() };
+            const queued = await write(() => store.materializePacketChild(workingObjectKey ? { ...publication, workingObjectKey } : publication));
             accepted = Boolean(queued);
 
             if (!accepted) continue;
-
-            if (retainedObjectKey) {
-              try { await options.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId }); } catch { /* Reconciliation links accepted originals. */ }
-            }
 
             await notify(slot.job_id);
 
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
           } finally {
             if (!accepted) {
-              if (retainedObjectKey) await options.sourceObjects?.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
+              for (const { objectKey } of uploads) await objects?.manifest.markDeleting({ objectKey, workspaceId });
 
               // Legacy stores can reuse the same path. Never unlink a queued child's bytes.
               if (options.sourceFiles.newJobKey || !await store.getExtractionJobSummary(slot.job_id)) {

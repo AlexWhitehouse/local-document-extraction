@@ -140,16 +140,18 @@ export async function handleTemplateRequest({
   product,
   productAnalytics,
   request,
+  readOnly = false,
   templateId,
 }: {
   product: ProductServices;
   productAnalytics?: LocalProductAnalytics;
   request: Request;
+  readOnly?: boolean;
   templateId: string;
 }): Promise<Response> {
   return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
     try {
-      await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
+      if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
 
       if (templateId && request.method === "GET") {
         const template = await store.getTemplate(templateId);

@@ -163,6 +163,7 @@ export function createInstallationSourceFiles({
   return {
     objects,
     newJobKey,
+    workingObjectKey: qualified,
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
       const key = newJobKey({ workspaceId, jobId, extension: "retained" });
 

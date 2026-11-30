@@ -7,6 +7,7 @@ export type LocalEvaluationDocumentDirectory = {
 };
 
 export type LocalSourceFileStore = {
+  workingObjectKey?(sourceFileKey: string): string;
   newJobKey?(input: { workspaceId: string; jobId: string; extension: string }): string;
   /** Records a working reference whose bytes are already being published as an installation original. */
   referenceRetainedOriginal?(input: { workspaceId: string; jobId: string; temporaryPath: string | null; size: number }): Promise<string>;

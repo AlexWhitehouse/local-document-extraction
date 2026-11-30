@@ -1,10 +1,9 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { bindPostgresWorkspace } from "./postgresConnection";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -24,6 +23,7 @@ import { createLocalSourceObjectMover, readBody } from "./localSourceObjectMover
 import { createLocalSourceObjectMoves } from "./localSourceObjectMoves";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspace } from "./localWorkspaceControl";
+import type { RunScheduledItem } from "./scheduledTaskItem";
 
 import { createS3SourceObjectStore, SourceObjectUnavailableError, type SourceObjectStore } from "./s3SourceObjectStore";
 import { startFakeS3Server } from "./testing/fakeS3Server";
@@ -64,7 +64,7 @@ async function harness({
   cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
 
-  withStore(registry, async (store) =>
+  await withStore(registry, async (store) =>
     await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
@@ -74,10 +74,9 @@ async function harness({
     }),
   );
 
-  const controlDatabase = await createTestControlDatabase();
+  const controlDatabase = testProductDatabase(stateDirectory);
   const evaluationStoreFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(controlDatabase.pool, workspaceId));
   const originals = createLocalRetainedOriginals({ productStoreRegistry: registry, evaluationStoreFor });
-  cleanups.push(async () => await controlDatabase.close());
   const manifest = createLocalSourceObjectManifest(controlDatabase);
   const moves = createLocalSourceObjectMoves({ database: controlDatabase, manifest });
 
@@ -548,6 +547,102 @@ test("a restart settles each interrupted original from what its owner references
   expect(h.installationS3.objects.has(afterSwap.oldKey)).toBe(false);
   expect(bucket.objects.has(beforeSwap.newKey)).toBe(false);
   expect(h.installationS3.objects.has(beforeSwap.oldKey)).toBe(true);
+});
+
+test("a mover cannot link a destination copy already queued for deletion", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobId = await h.submit();
+  const original = await h.original("job", jobId);
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const targetId = (await h.moves.latest(WORKSPACE_ID))!.target_id;
+
+  const sourceObjects = {
+    ...h.sourceObjects,
+    async storeFor(id: string): Promise<SourceObjectStore> {
+      const store = await h.sourceObjects.storeFor(id);
+
+      if (id !== targetId) return store;
+
+      return {
+        ...store,
+        async put(input) {
+          await store.put(input);
+          await h.manifest.markDeleting({ objectKey: input.key });
+        },
+      };
+    },
+  };
+
+  await h.mover({ sourceObjects }).run();
+  expect(await h.original("job", jobId)).toEqual(original);
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ moved: 0 });
+});
+
+test("an original-move runner cannot change cursor or counters after another machine takes over", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobIds = [await h.submit(), await h.submit()].sort();
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const move = (await h.moves.latest(WORKSPACE_ID))!;
+  const db = testProductDatabase(h.stateDirectory).admin;
+  const firstToken = crypto.randomUUID();
+  const nextToken = crypto.randomUUID();
+
+  const runner = (token: string): RunScheduledItem => async (_id, work) => {
+    await work({ taskName: "original-moves", token, signal: new AbortController().signal });
+
+    return true;
+  };
+
+  await db.run("INSERT INTO scheduled_tasks (name, claim_token, claim_expires_at) VALUES ('original-moves', $1, clock_timestamp() + interval '1 hour')", firstToken);
+  await db.run("INSERT INTO scheduled_task_items (task_name, item_id, claim_token, claim_expires_at) VALUES ('original-moves', $1, $2, clock_timestamp() + interval '1 hour')", move.id, firstToken);
+
+  const sourceObjects = {
+    ...h.sourceObjects,
+    async storeFor(id: string): Promise<SourceObjectStore> {
+      const store = await h.sourceObjects.storeFor(id);
+
+      if (id !== move.target_id) return store;
+
+      return {
+        ...store,
+        async put(input) {
+          await store.put(input);
+          await db.transaction(async (tx) => {
+            await tx.run("UPDATE scheduled_tasks SET claim_token = $1 WHERE name = 'original-moves'", nextToken);
+            await tx.run("UPDATE scheduled_task_items SET claim_token = $1 WHERE task_name = 'original-moves' AND item_id = $2", nextToken, move.id);
+          });
+          await h.mover().run(runner(nextToken));
+          expect(await h.manifest.entry(input.key)).toMatchObject({ phase: "deleting" });
+        },
+      };
+    },
+  };
+
+  await h.mover({ sourceObjects }).run(runner(firstToken));
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({
+    status: "completed", moved: 2, waiting: 0, cursor_kind: "job", cursor_id: jobIds[1],
+  });
+});
+
+test("replaying an original outcome in the same pass leaves progress unchanged", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobId = await h.submit();
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const move = (await h.moves.latest(WORKSPACE_ID))!;
+  const cursor = { kind: "job" as const, id: jobId };
+  const outcome = { kind: "waiting" as const };
+
+  expect(await h.moves.advance({ move, cursor, outcome })).toBe(true);
+  expect(await h.moves.advance({ move, cursor, outcome })).toBe(false);
+  const advanced = (await h.moves.latest(WORKSPACE_ID))!;
+  expect(await h.moves.advance({ move: advanced, cursor, outcome })).toBe(false);
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ waiting: 1, cursor_id: jobId });
 });
 
 test("deleting a Document, packet or library entry mid-move leaves no orphaned copy and no dangling reference", async () => {

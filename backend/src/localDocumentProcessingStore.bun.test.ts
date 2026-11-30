@@ -1,4 +1,6 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
+import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
@@ -547,4 +549,68 @@ test("a stale packet child reservation cannot replace or publish another attempt
   expect(await h.store.listRetainedTerminalSourceFiles({ failedBefore: earlier, now: "2026-10-02T12:11:00.000Z" })).toEqual([
     { job_id: second!.job_id, source_file_key: "interrupted", retained_object_key: null },
   ]);
+});
+
+test("packet deletion preserves cleanup records for both uploads that can still land", async () => {
+  const h = await harness();
+  await packet(h.store);
+  await round(h.store);
+  const [first, second] = (await accept(h.store))!.child_slots;
+  const db = testProductDatabase(h.path.stateDirectory);
+  const manifest = createLocalSourceObjectManifest(db);
+  const input = { packetId: "packet", sourceFilePageCount: 1, updatedAt: at };
+
+  const reserve = async (jobId: string) => {
+    const publication = {
+      ...input, jobId, sourceFileKey: `${jobId}/working.pdf`, workingObjectKey: `${jobId}/object/working.pdf`,
+      retainedObjectKey: `${jobId}/original.pdf`,
+    };
+
+    expect(await h.store.reservePacketChildSource({
+      ...publication, expectedSourceFileKey: null,
+      uploads: [publication.workingObjectKey, publication.retainedObjectKey].map((objectKey) =>
+        ({ objectKey, destinationId: INSTALLATION_DESTINATION_ID, byteSize: 8 })),
+    })).toBe(true);
+
+    return publication;
+  };
+
+  const accepted = await reserve(first!.job_id);
+  expect(await h.store.materializePacketChild(accepted)).not.toBeNull();
+  expect(await manifest.entry(accepted.workingObjectKey)).toBeNull();
+  expect(await manifest.entry(accepted.retainedObjectKey)).toMatchObject({ phase: "linked" });
+
+  const inFlight = await reserve(second!.job_id);
+  const keys = [inFlight.workingObjectKey, inFlight.retainedObjectKey];
+
+  for (const objectKey of keys) expect(await manifest.entry(objectKey)).toMatchObject({ phase: "preparing" });
+  await h.store.deleteDocumentPacket({ packetId: input.packetId });
+  expect(await h.store.materializePacketChild(inFlight)).toBeNull();
+
+  // Model a fast cleanup pass before the blocked PUTs reach storage, followed by their late arrival.
+  const bucket = new Set<string>();
+  let now = Date.now();
+
+  const cleanup = createLocalSourceObjectCleanup({
+    manifest,
+    productStoreRegistry: { acquire: () => ({ store: h.store, release() {} }) },
+    workspaceControl: { workspaceExists: async () => true },
+    storeFor: async () => ({ delete: async (key) => { bucket.delete(key); } }),
+    now: () => now,
+  });
+
+  for (const objectKey of keys) await manifest.markDeleting({ objectKey, workspaceId: h.path.workspaceId });
+  now += 1_000;
+  await cleanup.run();
+
+  for (const objectKey of keys) {
+    expect(await manifest.entry(objectKey)).toMatchObject({ phase: "deleting" });
+    bucket.add(objectKey);
+  }
+
+  now += 11 * 60_000;
+  await cleanup.run();
+  expect(bucket.size).toBe(0);
+
+  for (const objectKey of keys) expect(await manifest.entry(objectKey)).toBeNull();
 });

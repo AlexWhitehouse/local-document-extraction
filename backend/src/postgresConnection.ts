@@ -136,10 +136,11 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   const binding = Symbol();
 
   return {
-    transaction<T>(operation: (client: PoolClient) => Promise<T>, options?: { synchronousCommit?: boolean }) {
+    transaction<T>(operation: (client: PoolClient) => Promise<T>, options?: { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean }) {
       const current = workspaceTransaction.getStore();
 
-      if (current?.active && current.binding === binding) return operation(current.client);
+      if (current?.active && current.pool === pool && current.workspaceId === workspaceId
+        && (current.binding === binding || options?.joinWorkspaceTransaction)) return operation(current.client);
 
       return withWorkspaceTransaction(pool, workspaceId, async (client) => {
         const scope = { pool, binding, workspaceId, client, active: true };
