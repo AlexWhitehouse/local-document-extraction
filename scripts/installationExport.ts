@@ -91,70 +91,77 @@ function parseExportMetadata(raw: string): ExportMetadata {
 export async function exportInstallationData(
   configuration: LocalConfiguration, binaries: string, output: string, passphrase: string, signal?: AbortSignal,
 ) {
+  if (!configuration.postgresUrl) throw new Error("PostgreSQL and object storage must be configured.");
+
+  await withPostgresDataOperation(configuration.postgresUrl, (db) =>
+    exportInstallationDataUnderLock(db, configuration, binaries, output, passphrase, signal));
+}
+
+export async function exportInstallationDataUnderLock(
+  db: PostgresDatabase, configuration: LocalConfiguration, binaries: string, output: string, passphrase: string, signal?: AbortSignal,
+) {
   requireInstallationSecrets(configuration);
 
   const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage) throw new Error("PostgreSQL and object storage must be configured.");
 
-  await withPostgresDataOperation(postgresUrl, async (db) => {
-    const renewalFailure = new AbortController();
-    const done = new AbortController();
-    const cancellation = signal ? AbortSignal.any([signal, renewalFailure.signal]) : renewalFailure.signal;
+  const renewalFailure = new AbortController();
+  const done = new AbortController();
+  const cancellation = signal ? AbortSignal.any([signal, renewalFailure.signal]) : renewalFailure.signal;
 
-    await holdInstallationObjectCleanup(db, true);
+  await holdInstallationObjectCleanup(db, true);
 
-    const keepHold = (async () => {
-      while (!done.signal.aborted) {
-        await wait(15_000, undefined, { signal: done.signal });
-        await holdInstallationObjectCleanup(db, true);
-      }
-    })().catch(() => {
-      if (!done.signal.aborted) renewalFailure.abort(new Error("Could not renew the object cleanup hold."));
-    });
-
-    try {
-      while (await installationObjectCleanupIsBusy(db)) await wait(200, undefined, { signal: cancellation });
-
-      await withPostgresExportSnapshot(postgresUrl, async (snapshotDb, snapshot) => {
-        const store = installationObjectStore(objectStorage);
-        const namespace = await installationObjectNamespace(snapshotDb);
-        const prefix = objectStorage.prefix + namespace + "/";
-        const keys = await snapshotObjectReferences(snapshotDb, prefix);
-        const tables = await installationTableCounts(snapshotDb);
-        const settings = await snapshotDb.get<{ settings: string }>("SELECT settings::text AS settings FROM installation_settings WHERE id = 1");
-
-        if (!settings) throw new Error("Installation settings are missing.");
-
-        const archivedSettings = settings.settings;
-        const archivePrefix = objectStorage.prefix;
-        const database = postgresUrl;
-
-        async function* entries() {
-          yield { name: metadataEntry, content: [Buffer.from(JSON.stringify({
-            version: 1, prefix: archivePrefix, namespace, authSecret: auth.secret,
-            modelCredentialKey: modelCredentialKey.toString("hex"), objects: keys.size, tables,
-          }))] };
-          yield { name: "settings.json", content: [Buffer.from(archivedSettings)] };
-          yield { name: databaseEntry, content: dumpInstallationPostgres(binaries, database, snapshot, cancellation) };
-
-          for (const key of keys) {
-            cancellation.throwIfAborted();
-
-            const object = await openSnapshotObject(store, key);
-
-            yield { name: objectDirectory + key, content: object.stream() };
-          }
-        }
-
-        await writeInstallationArchive(output, passphrase, entries(), cancellation);
-      });
-    } finally {
-      done.abort();
-      await keepHold;
-      await holdInstallationObjectCleanup(db, false);
+  const keepHold = (async () => {
+    while (!done.signal.aborted) {
+      await wait(15_000, undefined, { signal: done.signal });
+      await holdInstallationObjectCleanup(db, true);
     }
+  })().catch(() => {
+    if (!done.signal.aborted) renewalFailure.abort(new Error("Could not renew the object cleanup hold."));
   });
+
+  try {
+    while (await installationObjectCleanupIsBusy(db)) await wait(200, undefined, { signal: cancellation });
+
+    await withPostgresExportSnapshot(postgresUrl, async (snapshotDb, snapshot) => {
+      const store = installationObjectStore(objectStorage);
+      const namespace = await installationObjectNamespace(snapshotDb);
+      const prefix = objectStorage.prefix + namespace + "/";
+      const keys = await snapshotObjectReferences(snapshotDb, prefix);
+      const tables = await installationTableCounts(snapshotDb);
+      const settings = await snapshotDb.get<{ settings: string }>("SELECT settings::text AS settings FROM installation_settings WHERE id = 1");
+
+      if (!settings) throw new Error("Installation settings are missing.");
+
+      const archivedSettings = settings.settings;
+      const archivePrefix = objectStorage.prefix;
+      const database = postgresUrl;
+
+      async function* entries() {
+        yield { name: metadataEntry, content: [Buffer.from(JSON.stringify({
+          version: 1, prefix: archivePrefix, namespace, authSecret: auth.secret,
+          modelCredentialKey: modelCredentialKey.toString("hex"), objects: keys.size, tables,
+        }))] };
+        yield { name: "settings.json", content: [Buffer.from(archivedSettings)] };
+        yield { name: databaseEntry, content: dumpInstallationPostgres(binaries, database, snapshot, cancellation) };
+
+        for (const key of keys) {
+          cancellation.throwIfAborted();
+
+          const object = await openSnapshotObject(store, key);
+
+          yield { name: objectDirectory + key, content: object.stream() };
+        }
+      }
+
+      await writeInstallationArchive(output, passphrase, entries(), cancellation);
+    });
+  } finally {
+    done.abort();
+    await keepHold;
+    await holdInstallationObjectCleanup(db, false);
+  }
 }
 
 type ObjectFile = Awaited<ReturnType<typeof writeTransferObject>> & { key: string; path: string };

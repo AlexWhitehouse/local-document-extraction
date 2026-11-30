@@ -30,6 +30,8 @@ type Readiness = Pick<Running, "origin" | "drainTimeoutMs">;
 
 export const UPGRADE_INCOMPLETE_FILE = "upgrade-incomplete.json";
 
+export const POSTGRES_UPGRADE_INCOMPLETE_FILE = "postgres-upgrade-incomplete.json";
+
 export function parseInstallation(contents: string): Installation {
   const value = JSON.parse(contents);
 
@@ -416,6 +418,10 @@ async function manage() {
   const root = resolve(rootArgument);
   const installation = parseInstallation(await readFile(join(root, "installation.json"), "utf8"));
 
+  if (["start", "doctor", "update"].includes(command) && await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists()) {
+    throw new Error(`A PostgreSQL upgrade was interrupted. See ${join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)} for the pre-upgrade export to restore.`);
+  }
+
   if (
     (command === "start" || command === "doctor") &&
     (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
@@ -426,8 +432,16 @@ async function manage() {
   }
 
   if (command === "update") {
-    if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.-]+$/.test(args[0])))
-      throw new Error("Usage: document-extraction update [release-tag]");
+    if (args.length === 1 && args[0] === "--finish-postgres-upgrade") {
+      await withManagementLock(root, async () => {
+        runApplicationCommand(installation, "scripts/installationPostgresUpgrade.ts", [join(root, "installation.json")]);
+      });
+
+      return;
+    }
+
+    if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/.test(args[0])))
+      throw new Error("Usage: document-extraction update [release-tag | --finish-postgres-upgrade]");
 
     const managed = await installationManagedServices(installation);
 
@@ -580,7 +594,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, recovery-kit, move-data [--finish]");
     }
   });
 }

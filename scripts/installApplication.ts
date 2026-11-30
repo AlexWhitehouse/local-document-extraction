@@ -7,6 +7,7 @@ import { restoreInstallationData, withPreparedInstallationExport, type PreparedI
 import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries } from "./installationDataBinaries";
 import { requireEmptyInstallationDatabase } from "./installationPostgres";
+import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
 import { canonicalInstallationPath, resolveInstallationDirectories } from "./installationDirectories";
@@ -30,6 +31,7 @@ import {
   applicationEnvironment,
   checkInstallationPrerequisites,
   hasSystemErrorCode,
+  POSTGRES_UPGRADE_INCOMPLETE_FILE,
   privateDirectory,
   runApplicationCommand,
   runServiceCommand,
@@ -162,6 +164,12 @@ async function installPrepared(
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
+    const interruptedPostgresUpgrade = join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE);
+
+    if (await exists(interruptedPostgresUpgrade)) {
+      throw new Error(`A PostgreSQL upgrade was interrupted. See ${interruptedPostgresUpgrade} for the pre-upgrade export to restore.`);
+    }
+
     if (joining && (await exists(join(root, "installation.json")) || (await exists(state) && (await readdir(state)).length)))
       throw new Error("Joining requires fresh installation, config and state directories.");
 
@@ -306,22 +314,33 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
       if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
 
       if (!joining) {
+        const metadataPath = join(release, "release.json");
+        const previousMajor = await postgresMajorToUpgrade(installation, dataConfiguration, metadataPath);
+        const suppliedAssets = values.get("--service-assets");
+        const assetsDirectory = suppliedAssets ? resolve(suppliedAssets) : undefined;
         let releaseUrl = values.get("--release-url");
 
         if (releaseUrl && installation.version === "latest") {
-          const metadata = parseJson(await Bun.file(join(release, "release.json")).text());
+          const metadata = parseJson(await Bun.file(metadataPath).text());
 
           if (isJsonObject(metadata) && isString(metadata.version) && /^[A-Za-z0-9_.-]+$/.test(metadata.version))
             releaseUrl = `https://github.com/${installation.repo}/releases/download/${metadata.version}`;
         }
 
+        if (previousMajor !== undefined) {
+          if (await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
+          await upgradeManagedPostgres({ installation, configuration: dataConfiguration, previousMajor, assetsDirectory, releaseUrl });
+          migrationStarted = true;
+          serviceConfiguration = dataConfiguration;
+        }
+
         runServiceCommand(installation, "install", [
-          values.get("--service-assets") ? resolve(values.get("--service-assets")!) : "",
+          assetsDirectory ?? "",
           releaseUrl ?? "",
         ]);
         let backup: string | undefined;
 
-        if (!importData && (await readdir(state)).length) {
+        if (previousMajor === undefined && !importData && (await readdir(state)).length) {
           backup = join(root, "backups", `before-${identity}`);
           await privateDirectory(dirname(backup));
           await cp(state, backup, { recursive: true, errorOnExist: true, force: false });
@@ -329,9 +348,12 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
           console.log(`Pre-migration backup: ${backup}`);
         }
 
-        await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
-        migrationStarted = true;
-        serviceConfiguration = dataConfiguration;
+        if (previousMajor === undefined) {
+          await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
+          migrationStarted = true;
+          serviceConfiguration = dataConfiguration;
+        }
+
         runServiceCommand(installation, "start");
 
         const archive = importData?.archive;
@@ -344,7 +366,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.config
             runApplicationCommand(installation, "backend/src/migrate.ts");
             await restoreInstallationData(archive, dataConfiguration, binaries, db);
           });
-        } else {
+        } else if (previousMajor === undefined) {
           if (importData) {
             const database = createPostgresMaintenanceDatabase(postgresUrl);
 

@@ -716,7 +716,9 @@ export async function recoverAbandonedInstallationMaintenance(db: PostgresDataba
   });
 }
 
-export async function withPostgresDataOperation<T>(url: URL, work: (db: PostgresDatabase) => Promise<T>): Promise<T> {
+export async function withPostgresDataOperation<T>(
+  url: URL, work: (db: PostgresDatabase) => Promise<T>, stopPostgres?: () => Promise<void>,
+): Promise<T> {
   const pool = createPostgresPool(url, { max: 3 });
 
   try {
@@ -727,7 +729,15 @@ export async function withPostgresDataOperation<T>(url: URL, work: (db: Postgres
 
       if (!lock.rows[0]?.acquired) throw new Error("Another installation data operation is in progress.");
 
-      return await work(postgresDatabase(pool));
+      const result = await work(postgresDatabase(pool));
+
+      if (stopPostgres) {
+        // Keep the advisory lock until shutdown itself disconnects the session.
+        client.on("error", () => {});
+        await stopPostgres();
+      }
+
+      return result;
     } finally {
       // End the physical session so the operation lock is released even after an error.
       client.release(true);
