@@ -10,6 +10,7 @@ import { checkS3Bucket, ensureS3Bucket } from "./s3Client";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
   bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
@@ -493,9 +494,14 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
       DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
     };
 
+    const peerId = crypto.randomUUID();
+    const grant = { id: peerId, issuer: machineSettings.DOCUMENT_EXTRACTION_MACHINE_ID, kind: "online", secret: "hosted-peer", peer: null, now: new Date() } as const;
+
+    await issueMachineJoin(oldDb.db, grant);
+    expect(await useMachineJoin(oldDb.db, grant)).toBe(true);
     await writeFile(file, renderInstallerConfiguration("", machineSettings), { mode: 0o600 });
     await writeFile(peer, renderInstallerConfiguration("", {
-      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: crypto.randomUUID(),
+      ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: peerId,
     }), { mode: 0o600 });
     machines.push(await startTransferMachine(file, oldState));
     machines.push(await startTransferMachine(peer, join(directory, "peer")));
@@ -542,14 +548,26 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(joined.objectStorage.caFile).toBe(joined.serviceCaFile);
     await checkS3Bucket(joined.objectStorage);
     const peerDb = createPostgresMaintenanceDatabase(joined.postgresUrl);
+    const hostDb = createPostgresMaintenanceDatabase(current.postgresUrl!);
 
     try {
       expect(await peerDb.db.get("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")).toEqual({ ssl: true });
-      expect(await peerDb.db.get("SELECT host(managed_postgres_peer) AS address FROM machines WHERE managed_postgres_peer IS NOT NULL"))
+      expect(await peerDb.db.get("SELECT host(peer) AS address FROM relocated_postgres_peers WHERE machine_id = $1", peerId))
         .toEqual({ address: machineAddress });
+      await machines[1]!.stop();
+      expect(await hostDb.db.get("SELECT 1 FROM machines WHERE id = $1", peerId)).toBeNull();
+      const stoppedAt = new Date();
+
+      await waitFor(async () => Boolean(await hostDb.db.get(`
+        SELECT 1 FROM scheduled_tasks
+        WHERE name = 'managed-postgres-access' AND last_finished_at >= $1
+      `, stoppedAt)));
     } finally {
       await peerDb.close();
+      await hostDb.close();
     }
+
+    machines[1] = await startTransferMachine(peer, join(directory, "peer"));
 
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
 
@@ -577,7 +595,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     ], terminal);
 
     expect(returnMove.code, returnMove.output).toBe(0);
-    expect(machines.map(({ starts }) => starts.length)).toEqual([4, 4]);
+    expect(machines.map(({ starts }) => starts.length)).toEqual([4, 2]);
     const returned = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
 
     expect(returned.managedServices).toEqual([]);

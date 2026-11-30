@@ -264,9 +264,11 @@ export async function moveInstallationData(
             // Rotation receipts and trust belong to the old service endpoints.
             await tx.run("DELETE FROM service_ca_confirmations");
             await tx.run("DELETE FROM service_ca_rotation");
+            await tx.run("DELETE FROM relocated_postgres_peers WHERE revoked_at IS NULL");
             await tx.run("UPDATE machines SET managed_postgres_peer = NULL WHERE managed_postgres_peer IS NOT NULL");
 
             for (const [id, peer] of peers) {
+              await tx.run("INSERT INTO relocated_postgres_peers (machine_id, peer, admitted) VALUES ($1, $2, true)", id, peer);
               await tx.run("UPDATE machines SET managed_postgres_peer = $2 WHERE id = $1", id, peer);
             }
 

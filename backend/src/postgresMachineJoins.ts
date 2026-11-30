@@ -69,7 +69,8 @@ export async function claimMachineJoin(db: PostgresDatabase, id: string, machine
 
     if (id === machineId) return true;
 
-    if (await tx.get("SELECT 1 FROM machines WHERE id = $1 UNION ALL SELECT 1 FROM machine_joins WHERE id = $1", machineId))
+    if (await tx.get(`SELECT 1 FROM machines WHERE id = $1 UNION ALL SELECT 1 FROM machine_joins WHERE id = $1
+      UNION ALL SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1`, machineId))
       throw new Error("This machine ID is already in use. Choose a different DOCUMENT_EXTRACTION_MACHINE_ID.");
 
     // Keep the peer admission and revocation record under the ID used by registration and removal.
@@ -90,13 +91,19 @@ export function revokeMachineJoin(db: PostgresDatabase, id: string) {
   return db.transaction(async (tx) => {
     await lockMachineJoins(tx);
 
-    return tx.run("UPDATE machine_joins SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL", id);
+    const grant = await tx.run("UPDATE machine_joins SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL", id);
+    const relocation = await tx.run("UPDATE relocated_postgres_peers SET revoked_at = clock_timestamp() WHERE machine_id = $1 AND revoked_at IS NULL", id);
+
+    return grant || relocation;
   });
 }
 
 export function machineJoinAdmitted(db: PostgresDatabase, id: string) {
   return db.get<{ admitted: boolean; revoked: boolean }>(
-    "SELECT admitted_at IS NOT NULL AS admitted, revoked_at IS NOT NULL AS revoked FROM machine_joins WHERE id = $1", id,
+    `SELECT bool_or(admitted) AS admitted, bool_and(revoked) AS revoked FROM (
+      SELECT admitted_at IS NOT NULL AS admitted, revoked_at IS NOT NULL AS revoked FROM machine_joins WHERE id = $1
+      UNION ALL SELECT admitted, revoked_at IS NOT NULL FROM relocated_postgres_peers WHERE machine_id = $1
+    ) grants HAVING count(*) > 0`, id,
   );
 }
 
@@ -104,6 +111,7 @@ export function activeMachinePeers(db: PostgresDatabase) {
   return db.all<{ id: string; peer: string; admitted: boolean }>(`
     SELECT id, host(peer) AS peer, admitted_at IS NOT NULL AS admitted FROM machine_joins
     WHERE peer IS NOT NULL AND revoked_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM relocated_postgres_peers WHERE machine_id = machine_joins.id)
       AND (registered_at IS NOT NULL OR expires_at > clock_timestamp())
     ORDER BY id
   `);
