@@ -10,7 +10,7 @@ import { hasFilesystemErrorCode } from "../backend/src/localStatePaths";
 
 function processStatus(pid: number) {
   const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "stat=,lstart=,command="], {
-    encoding: "utf8", env: managedProcessEnvironment(),
+    encoding: "utf8", env: managedProcessEnvironment,
   });
 
   const line = /^(\S+)\s+(.+)$/.exec(result.stdout?.trim() ?? "");

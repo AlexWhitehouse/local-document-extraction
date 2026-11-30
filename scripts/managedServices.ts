@@ -373,7 +373,7 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
 
     if (failures.length) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new AggregateError([error, ...failures], `${message} Managed service startup cleanup also failed.`);
+      throw new AggregateError([error, ...failures], `${message} Managed service startup cleanup also failed.`, { cause: error });
     }
 
     throw error;

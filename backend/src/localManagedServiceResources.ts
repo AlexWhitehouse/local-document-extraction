@@ -56,9 +56,7 @@ const exec = promisify(execFile);
 
 const processTable = ["-axww", "-o", "pid=,ppid=,rss=,pcpu=,lstart=,command="];
 
-export function managedProcessEnvironment() {
-  return { ...process.env, LC_ALL: "C", TZ: "UTC" };
-}
+export const managedProcessEnvironment = { LC_ALL: "C", TZ: "UTC" };
 
 export function createManagedServiceResourceSampler(
   stateDirectory: string,
@@ -103,10 +101,10 @@ export function createManagedServiceResourceSampler(
 
   return {
     initial: () => services.length
-      ? collect(spawnSync("ps", processTable, { encoding: "utf8", env: managedProcessEnvironment(), timeout: 2_000 }).stdout ?? "")
+      ? collect(spawnSync("ps", processTable, { encoding: "utf8", env: managedProcessEnvironment, timeout: 2_000 }).stdout ?? "")
       : collect(""),
     sample: async () => services.length
-      ? collect((await exec("ps", processTable, { env: managedProcessEnvironment(), timeout: 2_000 }).catch(() => null))?.stdout ?? "")
+      ? collect((await exec("ps", processTable, { env: managedProcessEnvironment, timeout: 2_000 }).catch(() => null))?.stdout ?? "")
       : collect(""),
   };
 }
