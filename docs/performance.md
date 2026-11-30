@@ -35,7 +35,7 @@ Preparation renders PDF pages and encodes the model request. A shared budget res
 
 - Upload inspection, previews, blank-page checks and page copies run in isolated PDFium workers (`document-extraction-pdf`), the same engine the Go processor uses. Eight inspectors are reused for up to 2,048 requests and retire at 128 MiB sampled RSS; a breach of 256 MiB during an operation ends the inspector and rejects the upload with `pdf_source_file_limit_exceeded`. Four page-operation workers are reused for up to 128 requests, retire at 384 MiB and stop at 1 GiB. Workers also retire on errors and after five seconds idle. Memory is sampled every 25 milliseconds; it is not an operating-system limit.
 - If resource sampling fails, admission drains the upload and returns a retryable `503` before accepting work. A later retry can proceed after sampling recovers.
-- The free-space check does not scan old upload folders. File deletion removes empty job folders. A slower background task maintains storage totals.
+- A 512 MiB least-recently-used scratch cache keeps reusable Source bytes. The Go processor pins an active file with a hard link so eviction preserves its current input. A slower background task measures local storage totals.
 - Browser batch uploads send two files at a time. A file can have at most two retries. Retries apply only when the server reports temporary capacity exhaustion before acceptance.
 - Sign-out stops files that have not been sent. A Workspace change during a batch does not change its destination. Remaining files use the original Workspace.
 
@@ -64,7 +64,22 @@ References: [Bun Workers](https://bun.sh/docs/runtime/workers), [SQLite FTS5 tri
 
 ## Benchmark measurements
 
-From the repository root, run `bun run build:go` before `bun run benchmark:loopback-saturation`. The benchmark uses the built processor at `backend-go/bin/document-extraction` and exercises preparation, automatic selection, splitting, and extraction with simulated model replies. Enable CPU profiling with `LOOPBACK_BENCH_CPU_PROFILE=true` for diagnostics. Use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once. [Bun 1.4.2 profiler issue](https://github.com/oven-sh/bun/issues/42377)
+From the repository root, run `bun run services` and `bun run build:go` before `bun run benchmark:loopback-saturation`. The benchmark uses the built processor at `backend-go/bin/document-extraction` and exercises preparation, automatic selection, splitting, and extraction with simulated model replies. Set `LOOPBACK_BENCH_KEEP_ORIGINALS=true` to exercise retained uploads. Enable CPU profiling with `LOOPBACK_BENCH_CPU_PROFILE=true` for diagnostics. Use unprofiled runs for capacity and memory comparisons. Reports distinguish API RSS from the sum for its process tree, which includes PDF workers and may count shared pages more than once. [Bun 1.4.2 profiler issue](https://github.com/oven-sh/bun/issues/42377)
+
+### Installation bucket on macOS
+
+The #115 comparison ran on an Apple M2 Ultra with 24 logical CPUs, 64 GiB of RAM and Bun 1.4.5. Both runs used SQLite metadata, the explicit-Template scenario, two-page PDFs, a simulated model with zero delay, 64 runners, 128 submitters and a 256-item offered backlog. Each mode had a 60-second load, a 10-second warm-up and a separate drain. The RustFS 1.0.7 run used its default strict durability and disabled retention, matching the baseline's retention setting.
+
+| PDF mode | Local upload admissions/s | RustFS upload admissions/s | Local jobs/s | RustFS jobs/s | Jobs/s needed for the 15% budget |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inline PDF | 241.42 | 18.68 | 242.01 | 13.36 | 205.71 |
+| Rendered pages | 267.90 | 18.46 | 268.36 | 18.34 | 228.11 |
+
+Both RustFS modes missed the performance budget. All 2,483 accepted jobs drained successfully. The inline run reached 500 ms event-loop lag and temporarily paused extraction. The rendered-pages run kept all 64 permits. A separate probe of RustFS with 256 objects of 2,946 bytes measured up to 97 PUTs/s and 25–28 deletes/s, including when deletes were batched. The probe suggests provider-side I/O contributes to the shortfall. The comparison used the same durability rules throughout.
+
+The working Source upload uses a single conditional PUT. The processor reuses the inspected scratch file by hard link on the upload machine and fetches from S3 on a cache miss. With installation retention enabled, the retained object also supplies processing, so that path skips the second object write and preserves the original after successful processing.
+
+Repeating the same run with `LOOPBACK_BENCH_KEEP_ORIGINALS=true` measured 33.58 inline upload admissions/s and 32.97 jobs/s. The rendered-pages run measured 30.74 upload admissions/s and 29.50 jobs/s. Both kept all 64 permits and drained every accepted job. The earlier #114 probe with separate local working files and RustFS originals reported about 27.75 upload admissions/s and an extraction pause. These are separate runs on the same host.
 
 
 Revision `9491794` records a 2026-10-04 run on Bun 1.4.2, Linux x64, six logical CPUs and 11.4 GiB RAM. It used two-page PDFs, a 1 MiB inline attachment, 100 ms simulated model latency, 24 runners, 48 submitters and a 96-item offered backlog. Each pass ran for 60 seconds with a 10-second warm-up and a separate drain. Preparation was limited to 512 MiB. Eight inspectors and four page-operation workers used a five-second idle timeout.

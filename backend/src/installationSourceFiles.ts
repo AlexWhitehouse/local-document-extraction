@@ -42,6 +42,8 @@ export function createInstallationSourceFiles({
     return prefix + key;
   };
 
+  const cacheEntry = (key: string) => ({ key: qualified(key), scope: `${prefix}workspaces/${key.split("/")[1]}/` });
+
   const bytes = async (key: string) => {
     try {
       return await objects.bytes(qualified(key));
@@ -55,12 +57,12 @@ export function createInstallationSourceFiles({
     const object = qualified(key);
 
     if (!key.endsWith("/source.retained")) await objects.delete(object);
-    await cache.remove(object);
+    await cache.remove(cacheEntry(key));
 
     if (key.endsWith("/source.view")) {
       const backing = backingKey(key);
       await objects.delete(prefix + backing);
-      await cache.remove(prefix + backing);
+      await cache.remove(cacheEntry(backing));
     }
   };
 
@@ -74,20 +76,20 @@ export function createInstallationSourceFiles({
       throw error;
     }
 
-    if (localPath) await cache.remember(object, localPath, file.size).catch(() => {});
+    if (localPath) await cache.remember(cacheEntry(key), localPath, file.size).catch(() => {});
   };
 
   const fileFor = async (key: string, path: string): Promise<boolean> => {
-    const object = qualified(key);
+    const entry = cacheEntry(key);
 
-    if (await cache.pin(object, path)) return true;
+    if (await cache.pin(entry, path)) return true;
 
     if (key.endsWith("/source.retained")) return false;
     const value = await bytes(key);
 
     if (!value) return false;
     await writeFile(path, new Uint8Array(value), { mode: 0o600 });
-    await cache.remember(object, path, value.byteLength).catch(() => {});
+    await cache.remember(entry, path, value.byteLength).catch(() => {});
 
     return true;
   };
@@ -127,7 +129,6 @@ export function createInstallationSourceFiles({
   async function erasePrefix(relative: string) {
     for await (const item of objects.list(prefix + relative)) {
       await objects.delete(item.key);
-      await cache.remove(item.key);
     }
   }
 
@@ -137,7 +138,7 @@ export function createInstallationSourceFiles({
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
       const key = newJobKey({ workspaceId, jobId, extension: "retained" });
 
-      if (temporaryPath) await cache.remember(qualified(key), temporaryPath, size).catch(() => {});
+      if (temporaryPath) await cache.remember(cacheEntry(key), temporaryPath, size).catch(() => {});
 
       return key;
     },
@@ -192,6 +193,7 @@ export function createInstallationSourceFiles({
       const workspace = `workspaces/${identifier(workspaceId)}/`;
       await erasePrefix(workspace + "working/");
       await erasePrefix(workspace + "staging/");
+      await cache.eraseScope(prefix + workspace);
     },
     open,
     async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {

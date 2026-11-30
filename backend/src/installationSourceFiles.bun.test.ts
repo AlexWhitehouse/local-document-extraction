@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
+import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError } from "./s3SourceObjectStore";
 import { SOURCE_ACTIVE_DIRECTORY, SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { testObjectStorage } from "./testing/installationObjectStorage";
@@ -33,6 +35,7 @@ async function fixture(cacheBytes?: number) {
 
 test("the scratch cache evicts the least recently used file and refetches after removal during processing", async () => {
   const f = await fixture(8);
+  const otherWorkspace = "other-workspace";
 
   try {
     const first = await f.write("first", new Uint8Array([1, 1, 1, 1]));
@@ -56,33 +59,52 @@ test("the scratch cache evicts the least recently used file and refetches after 
     expect(await Bun.file(refetched.path).bytes()).toEqual(new Uint8Array([1, 1, 1, 1]));
     expect((await stat(refetched.path)).ino).not.toBe((await stat(firstPath)).ino);
     expect(await readdir(f.cache)).toHaveLength(1);
+
+    const other = await f.sources.write({ workspaceId: otherWorkspace, jobId: "other", mimeType: "image/png", bytes: new Uint8Array([4, 4, 4, 4]) });
+    const otherPath = (await resolve(other)).path;
+    await f.sources.eraseWorkspace(f.workspaceId);
+    const [remaining] = await readdir(f.cache);
+    expect(remaining).toBeDefined();
+    expect((await stat(join(f.cache, remaining!))).ino).toBe((await stat(otherPath)).ino);
   } finally {
+    await f.sources.eraseWorkspace(otherWorkspace);
     await f.cleanup();
   }
 });
 
 test("a second process with empty scratch can resolve a job and a staged MCP Source", async () => {
   const f = await fixture();
+  const controlPath = join(f.stateDirectory, "control.sqlite");
+  const control = new Database(controlPath);
 
   try {
     const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
+    const uploads = createMcpUploadStore(control, f.sources.staging);
+    const upload = uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
+    expect(uploads.claim(upload.id)).toBe(true);
     const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "mcp-upload", file: new Blob(["MCP"]), mimeType: "application/pdf" });
+    expect(uploads.save(upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
     const readerDirectory = join(f.stateDirectory, "other-machine");
 
     const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
+      import { Database } from "bun:sqlite";
       import { mkdir } from "node:fs/promises";
       import { join } from "node:path";
       import { createInstallationSourceFiles } from "./installationSourceFiles";
+      import { createMcpUploadStore } from "./mcp/uploads";
       import { testObjectStorage } from "./testing/installationObjectStorage";
-      const [namespace, stateDirectory, key, staged] = process.argv.slice(1);
+      const [namespace, stateDirectory, key, controlPath, uploadId] = process.argv.slice(1);
       const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
+      const control = new Database(controlPath);
+      const uploads = createMcpUploadStore(control, sources.staging);
       const active = join(stateDirectory, "scratch", "active");
       await mkdir(active, { recursive: true });
       const { path } = await sources.resolveProcessingSource(key, active);
       const job = Array.from(await Bun.file(path).bytes());
-      const upload = await (await sources.staging.open(staged)).text();
+      const upload = await (await uploads.open(uploads.get(uploadId))).text();
+      control.close();
       process.stdout.write(JSON.stringify({ job, upload }));
-    `, f.namespace, readerDirectory, key, staged], { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+    `, f.namespace, readerDirectory, key, controlPath, upload.id], { cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
 
     const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(code, errors).toBe(0);
@@ -92,6 +114,7 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
     expect(await f.sources.read(key)).toBeNull();
     expect(await f.sources.staging.open(staged)).toBeNull();
   } finally {
+    control.close();
     await f.cleanup();
   }
 }, 15_000);

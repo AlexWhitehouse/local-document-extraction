@@ -51,7 +51,8 @@ By default everything lives in `.local/`:
 | `data/workspaces/*.sqlite` | One database per Workspace: templates/tags, jobs/results, document packets and split plans, processing settings, and its encrypted model credential. |
 | `data/better-auth-secret` | Key that signs sessions. |
 | `secrets/model-gateway.key` | Key that encrypts model credentials. Created the first time a credential is saved. |
-| `source-files/` | Uploaded documents, kept only while they are needed. |
+| `scratch/source-cache/` | Evictable local copies of S3 Sources. Safe to remove while the app runs. |
+| `scratch/active/` | Private temporary files for uploads and active Go and PDF workers. |
 | `mail/YYYY-MM-DD.jsonl` | Captured verification and password-reset emails, when email is not sent through Cloudflare. |
 | `analytics/YYYY-MM-DD.jsonl` | Local usage events (see [Analytics](#analytics)). |
 

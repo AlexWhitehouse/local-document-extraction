@@ -25,6 +25,8 @@ Each attempt uses a fresh UUID. The installation's signed PUT sends `If-None-Mat
 
 `installationSourceFiles.ts` implements the working and staging interface, including `resolveProcessingSource`, `createPdfView`, `eraseWorkspace` and `sweepStaging`. `s3SourceObjectStore.ts` implements `put`, `bytes`, `open`, paginated `list` and `delete`. `s3Client.ts` owns S3 client creation and signing.
 
+An installation export should follow working and staging references in its metadata snapshot and retained references in the manifest. A referenced page view also needs its sibling backing object. A `source.retained` working reference is covered by the manifest entry. Originals in Workspace buckets can be exported by reference. A full bucket relocation can copy objects by key and reconcile additions and deletions at cutover because object contents are immutable.
+
 ## Scratch and deletion
 
 - Each machine caches up to 512 MiB of reusable Source data under `scratch/source-cache`. Least-recently-used files are evicted first. Go and PDF workers use private active files or hard links under `scratch/active`. Removing the reusable cache preserves active links and the next cache miss fetches from the bucket.

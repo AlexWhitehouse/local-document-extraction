@@ -41,11 +41,11 @@ A new installation asks these questions:
 3. **Do you want Google sign-in?** If yes, enter the Google client ID and secret. The installer shows the redirect address to register with Google. It then asks whether to keep email and password login.
 4. **Do you want to send email through Cloudflare?** If yes, enter the Cloudflare account ID, API token, and sender details. Otherwise, the app saves account email locally without sending it. See [Transactional email](configuration.md#transactional-email).
 5. **Require new accounts to verify their email?** This question appears only with Cloudflare email and email/password login enabled.
-6. **Keep original documents?** Select `none` (default) for extraction results only, `local` for the data folder, or `s3` to retain originals in the installation bucket. See [Keep original documents](configuration.md#keep-original-documents).
+6. **Keep original documents?** Choose **Yes** to keep originals in the installation bucket after processing. The default is **No**. See [Keep original documents](configuration.md#keep-original-documents).
 
 Press Enter to accept each default. Google and Cloudflare default to off. The installer hides secrets as you type. It saves answers only after all questions are complete. Ctrl+C cancels without saving answers.
 
-The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and writes, reads, and deletes a temporary S3 object before it saves remote settings. PostgreSQL and RustFS are provisioned in this release. Accounts, results, and working uploads continue to use the current app stores until their migrations land.
+The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and writes, reads, and deletes a temporary S3 object before it saves remote settings. PostgreSQL and RustFS are provisioned in this release. Working uploads use the installation bucket. Accounts and results still use the current databases.
 
 To change settings later, edit `config.env`. Then restart the app. For document storage, use `storage configure`. See [Configuration](configuration.md).
 
@@ -106,7 +106,7 @@ The installer prints the full launcher path. At the default location, start the 
 | `doctor` | Validate settings, test PostgreSQL and managed RustFS connections, check versioning and Object Lock on remote S3, and check the running app. |
 | `mail` | Display locally saved verification and password-reset links when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
-| `storage configure` | Select original storage, replace S3 credentials, or disable new retention. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
+| `storage configure` | Change whether the installation keeps new originals. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
 
 To use `document-extraction start` without the full path, add the launcher folder to `PATH`:
 
@@ -161,7 +161,7 @@ cp "${XDG_CONFIG_HOME:-$HOME/.config}/document-extraction/config.env" "$backup/c
 
 For a source checkout, copy `.local/` or the custom data folder, and `.env`.
 
-The state folder includes managed RustFS data and local originals. Back up remotely hosted buckets, including Workspace buckets, separately with the provider's tools.
+The state folder includes managed RustFS data. The reusable Source cache can be discarded. Back up remotely hosted buckets, including Workspace buckets, separately with the provider's tools.
 
 Copy the **whole** data folder with its matching `config.env`. Its `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY` preserve sessions and saved model credentials. Exported Workspace jobs are not a backup.
 

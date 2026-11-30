@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { SourceStaging } from "../sourceFileStore";
+import { SourceObjectUnavailableError } from "../s3SourceObjectStore";
 import type { Database } from "bun:sqlite";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -31,8 +32,10 @@ export function createMcpUploadStore(database: Database, staging: SourceStaging)
     status TEXT NOT NULL, name TEXT, mime_type TEXT, size INTEGER, expires_at TEXT NOT NULL, operation_id TEXT, object_key TEXT
   );`);
 
-  if (!database.query("SELECT 1 FROM pragma_table_info('mcp_uploads') WHERE name='object_key'").get())
-    database.exec("ALTER TABLE mcp_uploads ADD COLUMN object_key TEXT");
+  database.transaction(() => {
+    if (!database.query("SELECT 1 FROM pragma_table_info('mcp_uploads') WHERE name='object_key'").get())
+      database.exec("ALTER TABLE mcp_uploads ADD COLUMN object_key TEXT");
+  }).immediate();
 
   function get(id: string): Upload | null {
     return database.query<Upload, [string]>("SELECT * FROM mcp_uploads WHERE id = ?").get(id);
@@ -161,6 +164,9 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
     } catch (error) {
       if (objectKey) await uploads.staging.delete(objectKey).catch(() => {});
       uploads.release(upload.id);
+
+      if (error instanceof SourceObjectUnavailableError)
+        throw new HttpError(503, "source_storage_unavailable", "The file could not be saved. Please try again.");
       throw error;
     } finally {
       if (temporaryPath) await rm(temporaryPath, { force: true });
@@ -227,7 +233,7 @@ export function registerMcpUploadTools(server: McpServer, context: McpToolContex
 
         const output = await approvalResponse(response);
         context.operations.complete(operation.id, output);
-        await uploads.remove(upload);
+        await uploads.remove(upload).catch(() => {});
 
         return { ...output, request_id: operation.id, poll_after_seconds: 2 };
       } catch (error) {
@@ -318,7 +324,7 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   context.operations.fail(operationId, errorCode);
 
-  if (uploads.consumedBy(upload.id, operationId)) await uploads.remove(upload);
+  if (uploads.consumedBy(upload.id, operationId)) await uploads.remove(upload).catch(() => {});
 }
 
 function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {
@@ -328,7 +334,12 @@ function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "
 async function sourceForm(uploads: McpUploadStore, upload: Upload): Promise<FormData> {
   if (upload.status !== "uploaded" || !upload.mime_type) throw new HttpError(409, "mcp_upload_used", "Finish the file upload first.");
   const form = new FormData();
-  const file = await uploads.open(upload);
+
+  const file = await uploads.open(upload).catch((error) => {
+    if (error instanceof SourceObjectUnavailableError)
+      throw new HttpError(503, "source_storage_unavailable", "The file could not be read. Please try again.");
+    throw error;
+  });
 
   if (!file) throw new HttpError(410, "mcp_upload_expired", "This upload is no longer available.");
   form.set("document", file.slice(0, file.size, upload.mime_type), upload.name ?? "document");

@@ -13,6 +13,7 @@ bunx playwright install chromium
 Run the browser tests:
 
 ```bash
+bun run services
 bun run test:e2e
 ```
 

@@ -7,6 +7,12 @@ export const SOURCE_CACHE_DIRECTORY = "scratch/source-cache";
 
 export const SOURCE_ACTIVE_DIRECTORY = "scratch/active";
 
+type CacheEntry = { scope: string; key: string };
+
+function fingerprint(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
 /** Published files are immutable. A job pins one with a hard link in its own active directory. */
 export function createSourceScratchCache(stateDirectory: string, maxBytes: number) {
   const root = join(stateDirectory, SOURCE_CACHE_DIRECTORY);
@@ -28,8 +34,6 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
 
   // A previous process's entries count toward the limit, including files it never read again.
   const ready = update(async () => {
-    await mkdir(root, { recursive: true, mode: 0o700 });
-
     const names = await readdir(root).catch((error) => {
       if (hasFilesystemErrorCode(error, "ENOENT")) return [];
       throw error;
@@ -61,9 +65,9 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
     }
   }
 
-  const cachePath = (key: string) => join(root, createHash("sha256").update(key).digest("hex"));
+  const cachePath = ({ scope, key }: CacheEntry) => join(root, `${fingerprint(scope)}-${fingerprint(key)}`);
 
-  async function pin(key: string, path: string): Promise<boolean> {
+  async function pin(key: CacheEntry, path: string): Promise<boolean> {
     await ready;
     const cached = cachePath(key);
 
@@ -85,7 +89,7 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
     });
   }
 
-  async function remember(key: string, path: string, size: number) {
+  async function remember(key: CacheEntry, path: string, size: number) {
     await ready;
 
     if (size > maxBytes) return;
@@ -114,13 +118,25 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
   return {
     pin,
     remember,
-    async remove(key: string) {
+    async remove(key: CacheEntry) {
       await ready;
 
       await update(async () => {
         const path = cachePath(key);
         await rm(path, { force: true });
         forget(path);
+      });
+    },
+    async eraseScope(scope: string) {
+      await ready;
+      const prefix = join(root, fingerprint(scope) + "-");
+
+      await update(async () => {
+        for (const path of entries.keys()) {
+          if (!path.startsWith(prefix)) continue;
+          await rm(path, { force: true });
+          forget(path);
+        }
       });
     },
   };

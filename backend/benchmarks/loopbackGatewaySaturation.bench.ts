@@ -98,6 +98,7 @@ type BenchmarkSettings = {
   responseAnswerBytes: number;
   resultFields: number;
   inlinePayloadBytes: number;
+  keepOriginals: boolean;
   memoryLimitRatio: number;
   preparationMaxBytes: number;
   cpuProfile: boolean;
@@ -270,6 +271,7 @@ async function runCoordinator(): Promise<void> {
       `LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES=${settings.responseAnswerBytes}`,
       `LOOPBACK_BENCH_RESULT_FIELDS=${settings.resultFields}`,
       `LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES=${settings.inlinePayloadBytes}`,
+      `LOOPBACK_BENCH_KEEP_ORIGINALS=${settings.keepOriginals}`,
       `LOOPBACK_BENCH_CPU_PROFILE=${settings.cpuProfile ? "true" : "false"}`,
       `LOOPBACK_BENCH_MEMORY_LIMIT_RATIO=${settings.memoryLimitRatio}`,
       `LOOPBACK_BENCH_PREPARATION_MAX_BYTES=${settings.preparationMaxBytes}`,
@@ -1054,6 +1056,7 @@ async function startApplication({
           GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? String(settings.runnerConcurrency),
           DOCUMENT_EXTRACTION_ASSETS_DIR: resolve(repositoryRoot, "frontend", "dist"),
           DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
+          SOURCE_ORIGINAL_RETENTION_ENABLED: String(settings.keepOriginals),
           EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
           EXTRACTION_MAX_BUFFERED: String(Math.max(1_000, settings.backlog * 2)),
           EXTRACTION_MAX_CONCURRENCY: String(settings.runnerConcurrency),
@@ -1703,6 +1706,7 @@ function readSettings(): BenchmarkSettings {
 
   return {
     cpuProfile: process.env.LOOPBACK_BENCH_CPU_PROFILE === "true",
+    keepOriginals: process.env.LOOPBACK_BENCH_KEEP_ORIGINALS === "true",
     memoryLimitRatio,
     preparationMaxBytes: positiveInteger(
       process.env.LOOPBACK_BENCH_PREPARATION_MAX_BYTES,

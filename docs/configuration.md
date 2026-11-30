@@ -34,7 +34,7 @@ To validate settings without starting the app, run the launcher’s `doctor` com
 | `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Remote PostgreSQL must be 16 or later. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
 | `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
 | `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
-| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. |
+| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
 | `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style and object key prefix. Custom endpoints default to path-style. The default prefix is `document-extraction/`. |
 | `BETTER_AUTH_SECRET` | Session and verification signing secret with at least 32 characters. Generated during setup. |
 | `MODEL_CREDENTIAL_KEY` | 32-byte encryption key encoded as 64 hexadecimal characters. Generated during setup. |
@@ -150,44 +150,17 @@ If you use a reverse proxy, raise its upload limit too.
 
 ## Keep original documents
 
-By default, the app keeps extraction results and deletes successful working files. It keeps failed working files for seven days. Enable original retention to let users view documents beside their results and download them. Select a storage provider:
+The installation bucket stores working Sources and uploads. By default, the app keeps extraction results, deletes working files after successful processing, and keeps failed working files for seven days. Set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` to let users view and download originals after processing. The setting affects new uploads. Existing originals remain until their Document or Workspace is deleted.
 
-- `none` (default): originals are not kept.
-- `local`: originals stay in the private state directory, so backups of that directory include them.
-- `s3`: originals are stored in an S3-compatible bucket, such as AWS S3 or your RustFS server. The app also keeps a temporary local copy during processing.
+On an installed app, run `document-extraction stop`, `document-extraction storage configure` and `document-extraction start`. For a source checkout, set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` in `.env`.
 
-For an installed app, run these commands. The storage command asks for settings and tests S3 with a small file. It writes, reads, and deletes the test file. If a step fails, it saves no settings.
+Setup provisions RustFS or accepts an existing S3-compatible installation bucket. Configure it with the [installation data settings](#installation-data-and-secrets). The bucket needs versioning and Object Lock disabled, and the runtime needs permissions to list the bucket and read, write and delete objects. Credentials can rotate. Keep the endpoint, bucket, prefix and addressing style fixed while using this installation.
 
-```sh
-document-extraction stop
-document-extraction storage configure
-document-extraction start
-```
-
-For a source install, set the same values in `.env`:
-
-```dotenv
-SOURCE_STORAGE_PROVIDER=s3
-SOURCE_STORAGE_S3_ENDPOINT=http://rustfs.internal:9000   # leave unset for AWS S3
-SOURCE_STORAGE_S3_REGION=us-east-1
-SOURCE_STORAGE_S3_BUCKET=document-extraction
-SOURCE_STORAGE_S3_PREFIX=document-extraction/
-SOURCE_STORAGE_S3_FORCE_PATH_STYLE=true
-SOURCE_STORAGE_S3_ACCESS_KEY_ID=...
-SOURCE_STORAGE_S3_SECRET_ACCESS_KEY=...
-```
-
-Apply these storage requirements:
-
-- **The bucket must not use object versioning or Object Lock.** The app does not verify these settings. It deletes objects by key. Earlier copies can remain in a versioned or locked bucket. Confirm the bucket settings during `storage configure`. For scripted setup, supply `--confirm-unversioned-bucket`.
-- Workspace owners and admins can disable **Retain original documents** on the Workspace page. This setting and the installation setting `SOURCE_ORIGINAL_RETENTION_ENABLED=false` affect new uploads only. Existing originals remain available until you delete their Document or Workspace.
-- If the bucket is unavailable, the app starts and existing results remain available. Uploads that require original retention fail with a message to try again.
-- Document or Workspace deletion removes access immediately. The app then deletes the original in the background. It retries until storage confirms deletion.
-- You can rotate S3 credentials at any time. Keep the endpoint, bucket, prefix, and addressing style unchanged while originals or pending deletions depend on them. The app refuses startup if these values change. To leave an installation bucket, give each Workspace stored there its own bucket and move its originals (see [Moving originals](#moving-originals)), then let background cleanup finish.
+The runtime uses a 512 MiB reusable Source cache under `scratch/source-cache`. Removing this cache during operation causes a refetch the next time a file is needed. Working storage failures can prevent uploads and processing until the bucket returns. Existing results remain available.
 
 ### Workspace buckets
 
-Workspace owners and admins can store their Workspace's originals in its own S3-compatible bucket, under **Workspaces → Original document storage**. A Workspace bucket replaces installation storage for that Workspace's new uploads, document packets and Evaluation library saves. It works even when `SOURCE_STORAGE_PROVIDER` is `none`.
+Workspace owners and admins can store their Workspace's originals in its own S3-compatible bucket, under **Workspaces → Original document storage**. A Workspace bucket holds that Workspace's new retained uploads, packet originals and Evaluation library saves. Working Sources and staging remain in the installation bucket.
 
 - Before saving, the app writes, reads, and deletes a small test file in the bucket. If a step fails, it saves nothing. The admin must confirm that the bucket uses neither object versioning nor Object Lock.
 - A changed endpoint, bucket, prefix, or addressing style affects new uploads only. Originals already saved stay in their earlier location and remain available until they are moved or deleted. Changing only the access keys keeps the location.
@@ -201,17 +174,17 @@ A Workspace bucket keeps new originals unless the Workspace turns off **Retain o
 
 To turn Workspace buckets off, set `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=false`. Saved Workspace buckets then take no new originals. New uploads use installation storage instead, and existing originals stay readable.
 
-To require Workspaces to bring their own bucket before they can keep originals, set `SOURCE_STORAGE_PROVIDER=none` and leave Workspace buckets enabled. These are the defaults.
+With the default `SOURCE_ORIGINAL_RETENTION_ENABLED=false`, Workspaces can retain new originals by configuring their own bucket.
 
 ### Moving originals
 
-The same page shows how many originals each location holds: the local data folder, the installation bucket, earlier Workspace buckets and the current one. Owners and admins can move them all into the current location, which is the Workspace bucket or, without one, the installation bucket. Moving into the local data folder isn't supported.
+The same page shows how many originals each bucket holds. Owners and admins can move originals to the current destination, either the Workspace bucket or the installation bucket.
 
 - The move runs in the background, survives restarts and can be cancelled. Uploads, downloads and deletion keep working.
 - It covers Document, packet, packet child and Evaluation library originals. Documents still processing wait and are retried, up to six passes.
 - Each original is copied through the server, read back and compared by size and SHA-256. The Document is then pointed at the new copy, and the old copy is deleted by background cleanup about 10 minutes later. Providers may charge egress for data leaving the old bucket.
 - An unreachable bucket only holds back the originals in it. If the new location is unreachable, the move pauses and retries.
-- Emptied earlier Workspace buckets are forgotten automatically, along with their keys. Once no original depends on the installation bucket, you can change or remove `SOURCE_STORAGE_S3_*`.
+- Emptied earlier Workspace buckets are forgotten automatically, along with their keys.
 - Moves share each bucket with uploads and downloads, so each takes at most two requests per bucket at once and four overall. They don't count against `SUBMISSION_MAX_CONCURRENCY`.
 - MCP clients can't start moves.
 
@@ -317,10 +290,8 @@ Some limits are fixed in the code rather than configurable:
 | `LOCAL_DISK_RESERVE_BYTES` | 1 GiB (`1073741824`) | Free disk space to keep; uploads are refused below it. `0` turns this off. |
 | `SOURCE_RETENTION_SWEEP_INTERVAL_MS` | 1 hour (`3600000`) | How often uploaded files that are not kept as originals are cleaned up. |
 | `FAILED_SOURCE_RETENTION_MS` | 7 days (`604800000`) | How long to keep the uploaded file of a failed job when originals are not kept. `0` removes it at the next cleanup. |
-| `SOURCE_STORAGE_PROVIDER` | `none` | Where to keep original documents: `none`, `local` or `s3`. See [Keep original documents](#keep-original-documents). |
-| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `true` when storage is set | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
+| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
 | `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
-| `SOURCE_STORAGE_S3_*` | — | S3 endpoint, region, bucket, prefix (default `document-extraction/`), path-style addressing, access key ID, secret access key and optional session token. |
 | `LOCAL_SHUTDOWN_TIMEOUT_MS` | `10000` | How long to wait for work to finish when stopping. |
 | `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to local files. Nothing is sent anywhere. |
 
