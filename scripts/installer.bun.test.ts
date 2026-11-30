@@ -1,7 +1,7 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { parseConfigurationValues } from "./sourceStorageSetup";
+import { dataConfigurationValues, parseConfigurationValues } from "../backend/src/localConfigurationFile";
 import { inTerminal } from "./installerTestSupport";
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
@@ -875,7 +875,79 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
       });
 
       expect(signIn.ok).toBe(true);
-      expect(await Bun.file(join(restoredConfigDirectory, "recovery.dxa")).exists()).toBe(true);
+      const sessionCookie = signIn.headers.get("set-cookie")?.split(";")[0];
+
+      if (!sessionCookie) throw new Error("The restored account did not receive a session.");
+      const sessionHeaders = new Headers({ cookie: sessionCookie });
+      const recoveryKit = join(restoredConfigDirectory, "recovery.dxa");
+
+      expect(await Bun.file(recoveryKit).exists()).toBe(true);
+      passed(await command([restoredLauncher, "leave"]));
+
+      async function recover(label: string, withKit: boolean) {
+        const workspaceRoot = join(temporary, label);
+        const recoveryRoot = join(workspaceRoot, "app");
+        const configurationRoot = join(workspaceRoot, "config");
+        const recoveryLauncher = join(recoveryRoot, "document-extraction");
+
+        const questions: [string, string][] = [
+          ["Archive passphrase (hidden): ", passphrase + "\n"],
+          ["Repeat the passphrase (hidden): ", passphrase + "\n"],
+        ];
+
+        const args = ["bash", installerScript, "--archive", archive, "--sha256", checksum, "--recover"];
+
+        if (withKit) args.push(recoveryKit);
+        args.push("--install-dir", recoveryRoot, "--state-dir", join(workspaceRoot, "state"), "--config-dir", configurationRoot);
+
+        const { env } = terminalOptions;
+        const serviceSettings = dataConfigurationValues(parseConfigurationValues(restoredConfig));
+
+        const result = await inTerminal(args, [
+          ...(withKit ? questions.slice(0, 1) : []),
+          ["Recovery kit output path (Enter for ", "\n"],
+          ...questions,
+        ], { ...terminalOptions, env: withKit ? env : { ...env, ...serviceSettings } });
+
+        try {
+          passed(result);
+          expect(result.output).not.toContain(passphrase);
+          const running = parseJson(await readFile(join(recoveryRoot, "running.json"), "utf8"));
+
+          if (!isJsonObject(running) || !isString(running.origin)) throw new Error("Recovered runtime origin is missing.");
+          const session = await fetch(running.origin + "/api/auth/get-session", { headers: sessionHeaders });
+
+          expect(session.ok).toBe(true);
+
+          if (withKit) {
+            expect(await session.json()).toMatchObject({ user: { email: "installer@example.test" } });
+          } else {
+            expect(await session.json()).toBeNull();
+          }
+
+          const recoveredConfig = await readFile(join(configurationRoot, "config.env"), "utf8");
+          const pool = installerPool(recoveredConfig);
+
+          try {
+            const store = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(pool, workspaceId));
+            const model = await store.get();
+            const key = Buffer.from(parseConfigurationValues(recoveredConfig).MODEL_CREDENTIAL_KEY!, "hex");
+            const vault = createWorkspaceCredentialVault({ key });
+
+            expect(model).not.toBeNull();
+
+            if (withKit) expect(vault.decrypt(workspaceId, model!.credential_ciphertext)).toBe(credential);
+            else expect(() => vault.decrypt(workspaceId, model!.credential_ciphertext)).toThrow("Workspace model credentials are unavailable");
+          } finally {
+            await pool.end();
+          }
+        } finally {
+          if (await Bun.file(recoveryLauncher).exists()) passed(await command([recoveryLauncher, "leave"]));
+        }
+      }
+
+      await recover("recover with kit", true);
+      await recover("recover without kit", false);
     } finally {
       if (await Bun.file(restoredLauncher).exists()) passed(await command([restoredLauncher, "stop"]));
     }

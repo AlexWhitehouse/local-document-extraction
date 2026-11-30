@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
+import { parseConfigurationValues, renderInstallerConfiguration } from "./localConfigurationFile";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
@@ -12,10 +14,13 @@ import {
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "./workspaceModelConfiguration";
-import { generateInstallationSecrets } from "../../scripts/installerConfiguration";
+import { generateInstallationSecrets, type SetupPrompt } from "../../scripts/installerConfiguration";
 import { exportInstallationData, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
 import { installationObjectStore } from "../../scripts/installationObjects";
 import { startManagedServices, managedServiceSettings } from "../../scripts/managedServices";
+import { moveInstallationData } from "../../scripts/installationMove";
+import { finishInstallationMove } from "../../scripts/installationMoveFinish";
+import type { Installation } from "../../scripts/manageInstallation";
 import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 
 const development = readLocalConfiguration();
@@ -216,3 +221,180 @@ integration("failed and cancelled online exports clear their object cleanup hold
     await rm(directory, { recursive: true, force: true });
   }
 }, 60_000);
+
+async function startTransferMachine(file: string, state: string) {
+  const root = resolve(import.meta.dir, "../..");
+
+  const child = Bun.spawn([
+    process.execPath, "--no-env-file", "--env-file=" + file, join(root, "backend/src/server.ts"),
+  ], {
+    cwd: root,
+    env: { NODE_ENV: "test", PORT: "0", DOCUMENT_EXTRACTION_CONFIG_FILE: file, DOCUMENT_EXTRACTION_STATE_DIR: state },
+    stdout: "pipe", stderr: "ignore",
+  });
+
+  const starts: string[] = [];
+
+  async function readStartMessages() {
+    let buffered = "";
+
+    for await (const text of child.stdout.pipeThrough(new TextDecoderStream())) {
+      buffered += text;
+      const lines = buffered.split("\n");
+
+      buffered = lines.pop() ?? "";
+
+      for (const line of lines) {
+        const payload = /^LOCAL_RUNTIME_READY (.+)$/.exec(line)?.[1];
+
+        if (!payload) continue;
+        const value = parseJson(payload);
+
+        if (isJsonObject(value) && isString(value.origin)) starts.push(value.origin);
+      }
+    }
+  }
+
+  const messages = readStartMessages();
+
+  try {
+    await waitFor(async () => starts.length > 0);
+  } catch (error) {
+    child.kill("SIGTERM");
+    await child.exited;
+    await messages;
+    throw error;
+  }
+
+  const origin = starts[0]!;
+
+  return {
+    starts, origin,
+    async stop() {
+      child.kill("SIGTERM");
+      await child.exited;
+      await messages;
+    },
+  };
+}
+
+integration("two machines reconnect in both directions and old services survive a failed move and cutover", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "installation-move-"));
+  const oldState = join(directory, "old");
+  const remoteState = join(directory, "remote");
+  const file = join(directory, "config.env");
+  const peer = join(directory, "peer.env");
+  const secrets = generateInstallationSecrets({});
+  const sourceSettings = await managedServiceSettings(oldState, ["postgres", "objects"]);
+  const remoteSettings = await managedServiceSettings(remoteState, ["postgres", "objects"]);
+  const source = servicesConfiguration(oldState, { ...sourceSettings, ...secrets });
+  const remote = servicesConfiguration(remoteState, remoteSettings);
+
+  const installation: Installation = {
+    root: directory, release: resolve(import.meta.dir, "../.."), bun: process.execPath,
+    configFile: file, state: oldState, repo: "fixture", version: "fixture", sha256: "fixture",
+  };
+
+  if (!source.postgresUrl || !source.objectStorage || !remote.postgresUrl || !remote.objectStorage) {
+    throw new Error("The move fixture is incomplete.");
+  }
+
+  const sourceStore = installationObjectStore(source.objectStorage);
+  const remoteStore = installationObjectStore(remote.objectStorage);
+  const oldDb = createPostgresMaintenanceDatabase(source.postgresUrl);
+  const remoteDb = createPostgresMaintenanceDatabase(remote.postgresUrl);
+  const machines: Awaited<ReturnType<typeof startTransferMachine>>[] = [];
+  const estimate: string[] = [];
+  let current = source;
+
+  function prompt(destination: "remote" | "managed", cancellation?: AbortController): SetupPrompt {
+    return {
+      say(message) {
+        estimate.push(message);
+
+        if (message.startsWith("Maintenance started")) cancellation?.abort(new Error("Pre-switch fixture failure"));
+      },
+      async ask(question) {
+        if (question.startsWith("Choose 1 or 2")) return destination === "remote" ? "2" : "1";
+
+        if (question.startsWith("PostgreSQL URL")) return remoteSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!;
+
+        if (question.startsWith("S3 endpoint")) return remoteSettings.DOCUMENT_EXTRACTION_S3_ENDPOINT!;
+
+        if (question.startsWith("S3 region")) return remoteSettings.DOCUMENT_EXTRACTION_S3_REGION!;
+
+        if (question.startsWith("S3 bucket")) return remoteSettings.DOCUMENT_EXTRACTION_S3_BUCKET!;
+
+        if (question.startsWith("S3 access key ID")) return remoteSettings.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID!;
+
+        if (question.startsWith("S3 secret access key")) return remoteSettings.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY!;
+
+        if (question.startsWith("Move installation")) {
+          expect(estimate.some((message) => message.includes("Estimated maintenance"))).toBe(true);
+
+          return "y";
+        }
+
+        if (question.startsWith("Recovery kit")) return "";
+
+        if (question.startsWith("Delete the previous")) return "y";
+
+        throw new Error("Unexpected prompt: " + question);
+      },
+    };
+  }
+
+  try {
+    await startManagedServices(source, binaries);
+    await startManagedServices(remote, binaries);
+    await migratePostgresInstallation(source.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    await symlink(binaries, join(directory, "service-binaries"));
+    await writeFile(file, renderInstallerConfiguration("", { ...sourceSettings, ...secrets }), { mode: 0o600 });
+    await writeFile(peer, renderInstallerConfiguration("", {
+      ...sourceSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+    }), { mode: 0o600 });
+    machines.push(await startTransferMachine(file, oldState));
+    machines.push(await startTransferMachine(peer, join(directory, "peer")));
+    const identity = await oldDb.db.get<{ namespace: string }>("SELECT namespace FROM source_storage_installation");
+
+    if (!identity) throw new Error("The source has no object namespace.");
+    const key = source.objectStorage.prefix + identity.namespace + "/workspaces/fixture/source.pdf";
+
+    await sourceStore.put({ key, file: new Blob(["immutable Source"]), mimeType: "application/pdf" });
+    const cancellation = new AbortController();
+
+    await expect(moveInstallationData(installation, current, prompt("managed", cancellation), cancellation.signal)).rejects.toThrow("Pre-switch fixture failure");
+    expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
+
+    for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
+    await moveInstallationData(installation, current, prompt("remote"), new AbortController().signal);
+    current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
+    expect(current.postgresUrl?.href === remote.postgresUrl.href).toBe(true);
+    expect(machines.map(({ starts }) => starts.length)).toEqual([2, 2]);
+    expect(await oldDb.db.get("SELECT 1 FROM installation_relocations")).toBeNull();
+    expect((await sourceStore.open(key)).size).toBe(16);
+    expect((await remoteStore.open(key)).size).toBe(16);
+
+    await moveInstallationData(installation, current, prompt("managed"), new AbortController().signal);
+    current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
+    expect(current.managedServices).toEqual(["postgres", "objects"]);
+    expect(machines.map(({ starts }) => starts.length)).toEqual([3, 3]);
+
+    for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
+    await oldDb.close();
+    await finishInstallationMove(installation, current, prompt("managed"), new AbortController().signal);
+    expect(await remoteDb.db.get("SELECT 1 FROM installation_runtime")).toBeNull();
+    expect(await remoteStore.open(key).catch(() => null)).toBeNull();
+
+    if (!current.objectStorage) throw new Error("The new managed object store is unconfigured.");
+
+    expect((await installationObjectStore(current.objectStorage).open(key)).size).toBe(16);
+  } finally {
+    await Promise.allSettled(machines.map((machine) => machine.stop()));
+    await Promise.allSettled([oldDb.close(), remoteDb.close()]);
+    await stopManagedServices(current.serviceStateDirectory, current.managedServices);
+    await stopManagedServices(oldState);
+    await stopManagedServices(remoteState);
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 90_000);
