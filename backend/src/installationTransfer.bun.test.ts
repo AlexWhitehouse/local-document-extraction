@@ -34,6 +34,8 @@ const development = readLocalConfiguration();
 
 const binaries = join(development.serviceStateDirectory, "services/bin");
 
+const transferTools = join(binaries, "postgres/bin");
+
 function servicesConfiguration(state: string, environment: Record<string, string>) {
   return readLocalConfiguration({ environment: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state } });
 }
@@ -166,7 +168,7 @@ integration("online export retains its snapshot across deletion and restores pro
     await src.db.run(`INSERT INTO workspace_deletion_intents (workspace_id, requested_at, cleanup_phase)
       VALUES ('ws_erasing', $1, 'working_objects')`, now);
     const deletions = createPostgresDeletionJobs(src.db, machineId, 60_000);
-    const exportRun = exportInstallationData(source, binaries, path, "archive fixture");
+    const exportRun = exportInstallationData(source, transferTools, path, "archive fixture");
 
     const deleted = (async () => {
       await waitFor(async () => (await readdir(directory)).some((entry) => entry.endsWith(".partial")));
@@ -252,11 +254,11 @@ integration("failed and cancelled online exports clear their object cleanup hold
     await mkdir(state);
     await startManagedServices(configuration, binaries);
     await migratePostgresInstallation(configuration.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
-    await expect(exportInstallationData(configuration, binaries, join(directory, "failed.dxa"), "fixture")).rejects.toThrow("namespace");
+    await expect(exportInstallationData(configuration, transferTools, join(directory, "failed.dxa"), "fixture")).rejects.toThrow("namespace");
     expect(await connection.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     await connection.db.run("INSERT INTO source_storage_installation (singleton, namespace, created_at) VALUES (1, 'cancel_fixture', $1)",
       new Date().toISOString());
-    const pending = exportInstallationData(configuration, binaries, join(directory, "cancelled.dxa"), "fixture", controller.signal);
+    const pending = exportInstallationData(configuration, transferTools, join(directory, "cancelled.dxa"), "fixture", controller.signal);
 
     const cancellation = (async () => {
       await waitFor(async () => Boolean(await connection.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")));

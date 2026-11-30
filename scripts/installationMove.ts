@@ -278,7 +278,7 @@ export async function moveInstallationData(
             const rows = await installationTableCounts(snapshotDb);
 
             await restoreInstallationPostgres(binaries, targetUrl, destination,
-              dumpInstallationPostgres(binaries, sourceUrl, snapshot, signal), signal, true);
+              dumpInstallationPostgres(join(binaries, "postgres/bin"), sourceUrl, snapshot, signal), signal, true);
             verifyInstallationTableCounts(rows, await installationTableCounts(destination));
           });
           prompt.say("PostgreSQL copied. Verifying objects…");

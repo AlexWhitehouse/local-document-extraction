@@ -117,7 +117,7 @@ export function verifyInstallationTableCounts(expected: TableCount[], actual: Ta
 }
 
 function postgresTool(binaryDirectory: string, name: string) {
-  const path = join(binaryDirectory, "postgres/bin", name);
+  const path = join(binaryDirectory, name);
 
   if (!Bun.file(path).size) throw new Error("The installation's PostgreSQL transfer tools are missing.");
 
@@ -244,9 +244,10 @@ export async function restoreInstallationPostgres(
   moving = false,
 ) {
   const { before, after } = await restoreStatements(db, moving);
+  const tools = join(binaryDirectory, "postgres/bin");
 
   const restore = Bun.spawn([
-    postgresTool(binaryDirectory, "pg_restore"), "--data-only", "--no-owner", "--no-privileges", "--file=-",
+    postgresTool(tools, "pg_restore"), "--data-only", "--no-owner", "--no-privileges", "--file=-",
   ], { stdin: streamBytes(dump), stdout: "pipe", stderr: "ignore", signal });
 
   async function* script() {
@@ -289,7 +290,7 @@ export async function restoreInstallationPostgres(
     const { dbname, env } = postgresInvocation(connection);
 
     const apply = Bun.spawn([
-      postgresTool(binaryDirectory, "psql"), "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--no-password", "--dbname", dbname,
+      postgresTool(tools, "psql"), "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--no-password", "--dbname", dbname,
     ], { env, stdin: streamBytes(script()), stdout: "ignore", stderr: "ignore", signal });
 
     if (await apply.exited !== 0 || await restore.exited !== 0) {

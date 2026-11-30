@@ -13,6 +13,7 @@
 !frontend/**
 !scripts/
 !scripts/buildGo.ts
+!scripts/containerPostgresTools.ts
 !scripts/document-extraction
 !scripts/goBinaries.ts
 !scripts/installationArchive.ts
@@ -22,6 +23,7 @@
 !scripts/machineJoinBundle.ts
 !scripts/machineJoinTransport.ts
 !scripts/machineRegistry.ts
+!scripts/managedServiceAssets.ts
 !scripts/nativeSmoke.ts
 !scripts/runScheduledInstallationExport.ts
 !scripts/scheduledInstallationExport.ts

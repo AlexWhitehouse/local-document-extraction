@@ -209,7 +209,7 @@ export async function upgradeManagedPostgres({
     await startManagedServices(configuration, paths.binaries);
 
     const checksums = await withPostgresDataOperation(postgresUrl, async (db) => {
-      await exportInstallationDataUnderLock(db, configuration, paths.binaries, output, passphrase);
+      await exportInstallationDataUnderLock(db, configuration, join(paths.binaries, "postgres/bin"), output, passphrase);
       console.log(`Pre-upgrade export: ${output}`);
 
       binaryStage = await mkdtemp(join(paths.binaries, ".postgres-upgrade-"));
