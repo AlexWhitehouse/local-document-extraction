@@ -186,6 +186,16 @@ The app listens on port 8787 by default. Remote machines detect the network inte
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
 
+### Rolling deploys
+
+Upgrade one stable release at a time. The first release with rolling upgrade support establishes the compatibility baseline. Schedule a maintenance window when upgrading from a release that requires all machines to match the schema release.
+
+1. Run `document-extraction migrate` from the new release and wait for it to succeed. The previous release stays ready if it is the immediate predecessor recorded in the new package and was already migrated with rolling upgrade support.
+2. Start new machines with `document-extraction run` and wait for `/v1/ready` to return HTTP 200. Replace the old machines gradually, taking each out of load balancer rotation before stopping it. Keep healthy machines serving throughout the rollout.
+3. Run `document-extraction status` to see the supported releases and machines registered under each. Machines outside the supported range fail readiness and drain. Stop and remove leftover registrations before applying a contract migration that excludes their release.
+
+During the rollout you can start machines from either supported release against the migrated database. Run the migration job only from the new release. If a deployment skips a stable release, plan for the existing machines to drain after migration. A managed PostgreSQL major upgrade uses the maintenance procedure described under [Updating](#updating).
+
 ### Container image
 
 Use the `ghcr.io/alexwhitehouse/local-document-extraction@sha256:…` image reference in the GitHub release notes. The digest identifies the image for both Linux amd64 and arm64. The image runs as UID and GID 1000. Mount a writable temporary volume at `/scratch` for the app on a read-only filesystem. PostgreSQL and S3 keep installation data.

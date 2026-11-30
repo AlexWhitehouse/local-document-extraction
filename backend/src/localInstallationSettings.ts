@@ -1,6 +1,6 @@
 import { postgresEventPublisher } from "./installationEvents";
 import type { Pool } from "pg";
-import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
 import { createApplicationPostgresPool, postgresDatabase, transaction, type PostgresMigration } from "./postgresConnection";
 
@@ -85,10 +85,17 @@ async function readSettings(database: Pick<Pool, "query">, lock = false) {
   const stored = row && parseJson(row.settings);
 
   if (!isJsonObject(stored)) throw new Error("Installation settings are missing. Run the migrations before starting the app.");
+
+  return stored;
+}
+
+function knownSettings(stored: JsonObject) {
   const settings: Record<string, string> = {};
 
   for (const [name, value] of Object.entries(stored)) {
-    if (!names.has(name) || !isString(value)) throw new Error("Installation settings contain an invalid value.");
+    if (!names.has(name)) continue;
+
+    if (!isString(value)) throw new Error("Installation settings contain an invalid value.");
     settings[name] = value;
   }
 
@@ -106,7 +113,7 @@ function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings
 }
 
 export async function loadInstallationConfiguration(database: Pool, machineEnvironment = machineConfigurationEnvironment()) {
-  return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, await readSettings(database)) });
+  return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(await readSettings(database))) });
 }
 
 export async function readInstallationConfiguration(machineEnvironment = machineConfigurationEnvironment()) {
@@ -143,7 +150,7 @@ export async function setInstallationSettings(assignments: readonly string[], ma
   try {
     await transaction(database, async (client) => {
       const settings = { ...await readSettings(client, true), ...changes };
-      readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, settings) });
+      readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(settings)) });
       await client.query("UPDATE installation_settings SET settings = $1 WHERE id = 1", [JSON.stringify(settings)]);
       await postgresEventPublisher(postgresDatabase(client))({ kind: "settings", installationId: "1" });
     });

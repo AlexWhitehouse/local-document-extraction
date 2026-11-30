@@ -690,9 +690,13 @@ export async function runPostgresMigrations(
 
       if (target && applied.rows.some(({ version }) => !knownVersions.has(version))) throw new Error(newerSchema);
 
-      const current = target && versions.has(firstRollingMigrationVersion)
+      const hasRuntime = versions.has(9);
+      const supportsRolling = versions.has(firstRollingMigrationVersion);
+
+      const current = target && hasRuntime
         ? (await client.query<{ schema_release: string; oldest_supported_release: string | null }>(
-            "SELECT schema_release, oldest_supported_release FROM installation_runtime WHERE singleton",
+            `SELECT schema_release, ${supportsRolling ? "oldest_supported_release" : "NULL::text AS oldest_supported_release"}
+             FROM installation_runtime WHERE singleton`,
           )).rows[0]
         : undefined;
 
@@ -706,7 +710,11 @@ export async function runPostgresMigrations(
 
           if (order !== null && order <= 0) throw new Error(newerSchema);
 
-          if (order === 1 && target.previousRelease === current.schema_release) previousRelease = current.schema_release;
+          if (order === null && compareInstallationReleases(current.schema_release, current.schema_release) === 0) {
+            throw new Error("Run migrate from this installation's release or a newer stable release.");
+          }
+
+          if (supportsRolling && order === 1 && target.previousRelease === current.schema_release) previousRelease = current.schema_release;
         }
       }
 
@@ -722,13 +730,12 @@ export async function runPostgresMigrations(
         }
 
         checkRollingMigration(migration, { release: target?.release, previousRelease });
-
       }
 
       if (pending.some((migration) => "kind" in migration && migration.kind === "contract")) {
         if (!target) throw new Error("Contract migrations require an installation release.");
 
-        if (versions.has(9)) {
+        if (hasRuntime) {
           const incompatible = await client.query(
             "SELECT 1 FROM machines WHERE release <> ALL($1::text[]) LIMIT 1",
             [previousRelease ? [target.release, previousRelease] : [target.release]],

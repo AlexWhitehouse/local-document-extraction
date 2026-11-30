@@ -9,7 +9,7 @@ import { postgresDataOperationsMigration, postgresMachineRegistrationMigration, 
 import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
 import { installationPublicUrlMigration, installationSettingsMigration } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";
-import { postgresReleaseCompatibilityMigration } from "./postgresReleaseCompatibilityMigration";
+import { postgresRollingMigrations } from "./postgresRollingMigrations";
 import { runPostgresMigrations } from "./postgresConnection";
 import { postgresCostGenerationMigration, postgresSourceLifecycleMigration, postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 
@@ -46,7 +46,7 @@ export function migratePostgresInstallation(
     postgresServiceCaRotationMigration,
     postgresMachineRegistrationMigration,
     postgresScheduledExportMigration,
-    postgresReleaseCompatibilityMigration,
+    ...postgresRollingMigrations,
     ...extraMigrations,
   ], target);
 }
