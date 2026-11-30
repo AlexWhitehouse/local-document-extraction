@@ -242,6 +242,7 @@ test("Workspace product stores apply the safe SQLite policy and focused indexes"
       { version: 17 },
       { version: 18 },
       { version: 19 },
+      { version: 20 },
     ]);
   } finally {
     database.close();

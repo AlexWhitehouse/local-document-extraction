@@ -121,7 +121,7 @@ test("migration from the v10 jobs schema preserves rowids, search, counts, resul
       .all();
 
   const freshVersions = readMigrations(db).map(({ version }) => version);
-  expect(freshVersions).toEqual(Array.from({ length: 19 }, (_, index) => index + 1));
+  expect(freshVersions).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
   const rowid = db.query("SELECT rowid FROM jobs WHERE id='legacy'").get();
   // Recreate the previous nonnullable jobs schema and remove later feature tables.
   // Preserve the populated Template, Source, search and count data.
@@ -603,6 +603,8 @@ test("terminal packet failure cleans crash-left reserved artifacts without delet
     packetId: "packet",
     jobId: abandoned!.job_id,
     sourceFileKey: "abandoned/source.pdf",
+    expectedSourceFileKey: null,
+    updatedAt: at,
     retainedObjectKey: "abandoned-remote",
   });
   h.reopen();
@@ -623,4 +625,37 @@ test("terminal packet failure cleans crash-left reserved artifacts without delet
       updatedAt: at,
     }),
   ).toBeNull();
+});
+
+test("a stale packet child reservation cannot replace or publish another attempt's Source", async () => {
+  const h = await harness();
+  packet(h.store);
+  round(h.store);
+  const [first, second] = accept(h.store)!.child_slots;
+  const input = { packetId: "packet", updatedAt: at, sourceFilePageCount: 1 };
+
+  const reserved = h.store.reservePacketChildSource({
+    ...input, jobId: first!.job_id, sourceFileKey: "first-attempt", expectedSourceFileKey: null,
+  });
+
+  expect(reserved).toBe(true);
+  expect(h.store.materializePacketChild({ ...input, jobId: first!.job_id, sourceFileKey: "first-attempt" })).not.toBeNull();
+  expect(h.store.reservePacketChildSource({
+    ...input, jobId: first!.job_id, sourceFileKey: "stale", expectedSourceFileKey: "first-attempt",
+  })).toBe(false);
+
+  expect(h.store.reservePacketChildSource({
+    ...input, jobId: second!.job_id, sourceFileKey: "interrupted", expectedSourceFileKey: null,
+  })).toBe(true);
+  expect(h.reopen().reservePacketChildSource({
+    ...input, jobId: second!.job_id, sourceFileKey: "recovered", expectedSourceFileKey: "interrupted",
+  })).toBe(true);
+  expect(h.store.reservePacketChildSource({
+    ...input, jobId: second!.job_id, sourceFileKey: "stale", expectedSourceFileKey: "interrupted",
+  })).toBe(false);
+  expect(h.store.materializePacketChild({ ...input, jobId: second!.job_id, sourceFileKey: "interrupted" })).toBeNull();
+  expect(h.store.materializePacketChild({ ...input, jobId: second!.job_id, sourceFileKey: "recovered" })).not.toBeNull();
+  expect(h.store.listRetainedTerminalSourceFiles({ failedBefore: earlier, now: "2026-10-02T12:11:00.000Z" })).toEqual([
+    { job_id: second!.job_id, source_file_key: "interrupted", retained_object_key: null },
+  ]);
 });

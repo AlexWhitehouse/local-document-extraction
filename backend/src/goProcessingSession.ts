@@ -454,10 +454,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
             : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.${extension}`;
 
-          // A reserved slot can survive interruption after upload. Clear that attempt before recording a new key.
-          if (options.sourceFiles.newJobKey && slot.source_file_key) await options.sourceFiles.delete(slot.source_file_key);
+          const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey };
 
-          if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey }))) continue;
+          if (!await write(() => store.reservePacketChildSource({
+            ...reservation, expectedSourceFileKey: slot.source_file_key, updatedAt: now(),
+          }))) continue;
           let retainedObjectKey: string | null = null;
           let accepted = false;
 
@@ -470,7 +471,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
             signal.throwIfAborted();
 
-            if (store.getDocumentPacketChild(ownerId, slot.job_id)?.state !== "reserved") continue;
+            const current = store.getDocumentPacketChild(ownerId, slot.job_id);
+
+            if (current?.state !== "reserved" || current.source_file_key !== sourceFileKey) continue;
 
             if (packetSource?.source_retained && packetSource.retained_object_key) {
               if (!objects || !destination) throw new Error("Retained document storage unavailable");
@@ -480,13 +483,13 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
               if (!file) throw new Error("Working document Source is missing");
               objects.manifest.prepare({ objectKey: retainedObjectKey, destinationId: destination.id, workspaceId, ownerKind: "job", ownerId: slot.job_id, byteSize: file.size });
 
-              if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey }))) continue;
+              if (!await write(() => store.reservePacketChildSource({ ...reservation, expectedSourceFileKey: sourceFileKey, retainedObjectKey, updatedAt: now() }))) continue;
               await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
             }
 
             signal.throwIfAborted();
             const queued = await write(() => store.materializePacketChild({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, sourceFilePageCount: slot.pages.length, retainedObjectKey, updatedAt: now() }));
-            accepted = Boolean(queued || store.getExtractionJobSummary(slot.job_id));
+            accepted = Boolean(queued);
 
             if (!accepted) continue;
 
@@ -500,7 +503,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           } finally {
             if (!accepted) {
               if (retainedObjectKey) options.sourceObjects?.manifest.markDeleting({ objectKey: retainedObjectKey });
-              await options.sourceFiles.delete(sourceFileKey).catch(() => {});
+
+              // Legacy stores can reuse the same path. Never unlink a queued child's bytes.
+              if (options.sourceFiles.newJobKey || !store.getExtractionJobSummary(slot.job_id)) {
+                await options.sourceFiles.delete(sourceFileKey).catch(() => {});
+              }
             }
           }
         }

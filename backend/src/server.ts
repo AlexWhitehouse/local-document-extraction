@@ -315,7 +315,7 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
 const localSourceFileRetention = createLocalSourceFileRetention({
   failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
-  releaseRetainedObject: ({ workspaceId, jobId }) => sourceObjectManifest.markJobDeleting({ workspaceId, jobId }),
+  releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),
   sourceFileStore: localSourceFiles,
   stateDirectory,
   workspaceControl: localAuth.workspaceControl,

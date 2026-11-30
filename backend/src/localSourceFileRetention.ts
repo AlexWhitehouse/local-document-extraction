@@ -79,6 +79,7 @@ export function createLocalSourceFileRetention({
         while (visited < MAX_FILES_PER_RUN) {
           const due = lease.store.listRetainedTerminalSourceFiles({
             failedBefore,
+            now: new Date(now()).toISOString(),
             limit: Math.min(BATCH_SIZE, MAX_FILES_PER_RUN - visited),
           });
 

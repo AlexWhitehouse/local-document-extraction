@@ -282,7 +282,7 @@ export type LocalWorkspaceProductStore = DocumentProcessingStore &
       search?: string;
       status?: "completed";
     }): LocalWorkspaceExtractionJobSummary[];
-    listRetainedTerminalSourceFiles(input: { failedBefore: string; limit?: number }): LocalRetainedTerminalSourceFile[];
+    listRetainedTerminalSourceFiles(input: { failedBefore: string; now?: string; limit?: number }): LocalRetainedTerminalSourceFile[];
     /**
      * Records a deleted local working copy and clears the deletion intent this cleanup handled: the
      * local-only intent when `retainedObjectKey` is null, or the one naming that released remote original.
@@ -1416,9 +1416,9 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
 
       const deleted = database
         .query<LocalRetainedTerminalSourceFile, SQLQueryBindings[]>(
-          "SELECT job_id, source_file_key, retained_key AS retained_object_key FROM source_file_deletion_intents ORDER BY job_id LIMIT ?",
+          "SELECT job_id, source_file_key, retained_key AS retained_object_key FROM source_file_deletion_intents WHERE not_before IS NULL OR not_before <= ? ORDER BY job_id, source_file_key LIMIT ?",
         )
-        .all(limit);
+        .all(input.now ?? new Date().toISOString(), limit);
 
       if (deleted.length === limit) return deleted;
 
@@ -1473,7 +1473,12 @@ function createProductStore(database: Database): LocalWorkspaceProductStore {
             .query<{ status: string }, SQLQueryBindings[]>("SELECT status FROM jobs WHERE id = ?")
             .get(input.jobId);
 
-          if (job && job.status !== "completed" && job.status !== "failed") return false;
+          if (job && job.status !== "completed" && job.status !== "failed") {
+            // An older attempt can be released while the current Source is in use.
+            return Boolean(database.query(
+              "SELECT 1 FROM source_file_deletion_intents WHERE job_id = ? AND source_file_key = ? AND not_before <= ?",
+            ).get(input.jobId, input.sourceFileKey, input.cleanedAt));
+          }
 
           const claimed = database
             .query("UPDATE source_files SET deleted_at = COALESCE(deleted_at, ?) WHERE job_id = ? AND key = ?")
@@ -1634,6 +1639,23 @@ const LATE_PRODUCT_MIGRATIONS: Array<[version: number, migrate: (database: Datab
       DROP TRIGGER IF EXISTS jobs_count_insert;
       DROP TRIGGER IF EXISTS jobs_count_delete;
       DROP TABLE IF EXISTS job_totals;
+    `),
+  ],
+  [
+    20,
+    (database) =>
+      database.exec(`
+      ALTER TABLE source_file_deletion_intents RENAME TO previous_source_file_deletion_intents;
+      CREATE TABLE source_file_deletion_intents (
+        job_id TEXT NOT NULL,
+        source_file_key TEXT NOT NULL,
+        retained_key TEXT,
+        not_before TEXT,
+        PRIMARY KEY (job_id, source_file_key)
+      );
+      INSERT INTO source_file_deletion_intents(job_id,source_file_key,retained_key)
+        SELECT job_id,source_file_key,retained_key FROM previous_source_file_deletion_intents;
+      DROP TABLE previous_source_file_deletion_intents;
     `),
   ],
 ];

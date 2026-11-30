@@ -410,10 +410,10 @@ export function createDocumentProcessingStore(
   const getPacketChild = (packetId: string, jobId: string) => {
     const row = database
       .query<
-        Pick<PacketRow, "status" | "template_id" | "template_version" | "template_tags" | "source_name"> & Pick<PacketChildSlot, "state"> & { pages: string },
+        Pick<PacketRow, "status" | "template_id" | "template_version" | "template_tags" | "source_name"> & Pick<PacketChildSlot, "state" | "source_file_key" | "retained_object_key"> & { pages: string },
         SQLQueryBindings[]
       >(
-        "SELECT p.status,p.template_id,p.template_version,p.template_tags,p.source_name,c.pages,c.state FROM document_packets p JOIN document_packet_children c ON c.packet_id=p.id WHERE p.id=? AND c.job_id=?",
+        "SELECT p.status,p.template_id,p.template_version,p.template_tags,p.source_name,c.pages,c.state,c.source_file_key,c.retained_object_key FROM document_packets p JOIN document_packet_children c ON c.packet_id=p.id WHERE p.id=? AND c.job_id=?",
       )
       .get(packetId, jobId);
 
@@ -857,14 +857,32 @@ export function createDocumentProcessingStore(
       packetId: string;
       jobId: string;
       sourceFileKey: string;
+      expectedSourceFileKey: string | null;
       retainedObjectKey?: string | null;
+      updatedAt: string;
     }) =>
       database
-        .query(
-          "UPDATE document_packet_children SET source_file_key=?,retained_object_key=? WHERE packet_id=? AND job_id=? AND state='reserved' AND EXISTS(SELECT 1 FROM document_packets WHERE id=?)",
-        )
-        .run(input.sourceFileKey, input.retainedObjectKey ?? null, input.packetId, input.jobId, input.packetId)
-        .changes > 0,
+        .transaction(() => {
+          const slot = getPacketChild(input.packetId, input.jobId);
+
+          if (slot?.state !== "reserved" || slot.status !== "materializing" || slot.source_file_key !== input.expectedSourceFileKey) return false;
+
+          database
+            .query("UPDATE document_packet_children SET source_file_key=?,retained_object_key=? WHERE packet_id=? AND job_id=?")
+            .run(input.sourceFileKey, input.retainedObjectKey ?? null, input.packetId, input.jobId);
+
+          if (slot.source_file_key && slot.source_file_key !== input.sourceFileKey) {
+            // A superseded PUT can still arrive after the reservation changes.
+            const notBefore = new Date(Date.parse(input.updatedAt) + 10 * 60_000).toISOString();
+
+            database
+              .query("INSERT OR IGNORE INTO source_file_deletion_intents(job_id,source_file_key,retained_key,not_before) VALUES (?,?,?,?)")
+              .run(input.jobId, slot.source_file_key, slot.retained_object_key, notBefore);
+          }
+
+          return true;
+        })
+        .immediate(),
     materializePacketChild: (input: {
       packetId: string;
       jobId: string;
@@ -878,6 +896,8 @@ export function createDocumentProcessingStore(
           const packet = getPacketChild(input.packetId, input.jobId);
 
           if (!packet || packet.state !== "reserved" || packet.status !== "materializing") return null;
+
+          if (packet.source_file_key !== null && (packet.source_file_key !== input.sourceFileKey || packet.retained_object_key !== (input.retainedObjectKey ?? null))) return null;
 
           if (input.sourceFilePageCount !== packet.pages.length)
             throw new DocumentAssessmentValidationError("Derived source page count does not match its committed group");
