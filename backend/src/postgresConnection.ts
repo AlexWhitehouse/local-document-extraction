@@ -65,6 +65,27 @@ function scramVerifier(password: string) {
   return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey}:${serverKey}`;
 }
 
+const provisioningLogSettings = [
+  ["log_statement", "none"],
+  ["log_min_duration_statement", "-1"],
+  ["log_parameter_max_length", "0"],
+  ["log_min_duration_sample", "-1"],
+  ["log_transaction_sample_rate", "0"],
+  ["log_min_error_statement", "panic"],
+] as const;
+
+async function createPostgresLogin(client: PoolClient, url: URL, installerOwner = false) {
+  const role = escapeIdentifier(decodeURIComponent(url.username));
+  const verifier = escapeLiteral(scramVerifier(decodeURIComponent(url.password)));
+
+  await client.query(`
+    SELECT set_config(setting, value, $3)
+    FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
+    WHERE has_parameter_privilege(setting, 'SET')
+  `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value), !installerOwner]);
+  await client.query(`CREATE ROLE ${role} LOGIN ${installerOwner ? "CREATEROLE " : ""}PASSWORD ${verifier}`);
+}
+
 export async function provisionManagedPostgres(adminUrl: URL, ownerUrl: URL) {
   const pool = createPostgresPool(adminUrl, { max: 1, connectionTimeoutMillis: 400 });
   const user = decodeURIComponent(ownerUrl.username);
@@ -75,16 +96,16 @@ export async function provisionManagedPostgres(adminUrl: URL, ownerUrl: URL) {
     const client = await pool.connect();
 
     try {
-      await client.query("SET log_statement = none; SET log_min_duration_statement = -1; SET log_parameter_max_length = 0");
       const existingRole = await client.query<{ rolcreaterole: boolean }>("SELECT rolcreaterole FROM pg_roles WHERE rolname = $1", [user]);
 
       if (!existingRole.rowCount) {
-        const password = escapeLiteral(scramVerifier(decodeURIComponent(ownerUrl.password)));
-        await client.query(`CREATE ROLE ${owner} LOGIN CREATEROLE PASSWORD ${password}`);
+        await createPostgresLogin(client, ownerUrl, true);
       } else if (!existingRole.rows[0]?.rolcreaterole) {
         await client.query(`ALTER ROLE ${owner} CREATEROLE`);
       }
 
+      const logSettings = provisioningLogSettings.map(([name]) => escapeIdentifier(name)).join(", ");
+      await client.query(`GRANT SET ON PARAMETER ${logSettings} TO ${owner}`);
       const existingDatabase = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [database]);
 
       if (!existingDatabase.rowCount) await client.query(`CREATE DATABASE ${escapeIdentifier(database)} OWNER ${owner}`);
@@ -380,7 +401,7 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
       const existing = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [scopedUrl.username]);
 
       if (!existing.rowCount) {
-        await client.query(`CREATE ROLE ${role} LOGIN PASSWORD ${escapeLiteral(scramVerifier(decodeURIComponent(scopedUrl.password)))}`);
+        await createPostgresLogin(client, scopedUrl);
       }
 
       const identities = await client.query<{ schema: string; owner: string; database: string }>(
