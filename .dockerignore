@@ -16,10 +16,15 @@
 !scripts/document-extraction
 !scripts/goBinaries.ts
 !scripts/installationArchive.ts
+!scripts/installationExport.ts
+!scripts/installationObjects.ts
+!scripts/installationPostgres.ts
 !scripts/machineJoinBundle.ts
 !scripts/machineJoinTransport.ts
 !scripts/machineRegistry.ts
 !scripts/nativeSmoke.ts
+!scripts/runScheduledInstallationExport.ts
+!scripts/scheduledInstallationExport.ts
 !scripts/pdfium.ts
 !shared/
 !shared/**

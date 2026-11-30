@@ -232,12 +232,17 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
       installationSettingsMigration(environment),
       postgresTelemetryMigration,
     ]);
+    await app.query(`
+      UPDATE installation_settings SET settings = settings || '{"FUTURE_SETTING":{"mode":"next"}}'::jsonb WHERE id = 1
+    `);
     const anotherMachine = { ...environment, AUTH_SIGNUP_ENABLED: "stale-setting" };
     expect((await readInstallationConfiguration(anotherMachine)).auth.signupEnabled).toBe(false);
     await expect(setInstallationSettings(["AUTH_SIGNUP_ENABLED=invalid"], anotherMachine)).rejects.toThrow("AUTH_SIGNUP_ENABLED");
     expect((await readInstallationConfiguration(anotherMachine)).auth.signupEnabled).toBe(false);
     await setInstallationSettings(["AUTH_SIGNUP_ENABLED=true"], environment);
     expect((await readInstallationConfiguration(environment)).auth.signupEnabled).toBe(true);
+    const preserved = await app.query<{ mode: string }>("SELECT settings #>> '{FUTURE_SETTING,mode}' AS mode FROM installation_settings");
+    expect(preserved.rows).toEqual([{ mode: "next" }]);
     const telemetry = createLocalPostgresTelemetry(app);
     const occurredAt = "2026-07-09T12:34:56.000Z";
     const mail = { to: "test@example.test", from: "local@example.test", subject: "Invitation", text: "Body", occurred_at: occurredAt };

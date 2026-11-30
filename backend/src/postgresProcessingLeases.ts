@@ -102,7 +102,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
            WHERE ${waitingForClaim(table)}
              AND EXISTS (
-               SELECT 1 FROM machines machine JOIN installation_runtime runtime ON runtime.schema_release = machine.release
+               SELECT 1 FROM machines machine JOIN installation_runtime runtime ON machine.release IN (runtime.schema_release, runtime.oldest_supported_release)
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
                FOR SHARE OF runtime
              )

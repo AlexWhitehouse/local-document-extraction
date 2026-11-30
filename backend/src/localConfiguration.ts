@@ -4,6 +4,7 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
+import type { InstallationReleaseTarget } from "./installationRelease";
 import { detectedMachineAddress, isMachineAddress } from "./machineAddresses";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -656,17 +657,25 @@ export function publicLocalConfiguration(configuration: LocalConfiguration) {
 }
 
 export function installationRelease(environment: NodeJS.ProcessEnv) {
+  return installationReleaseTarget(environment).release;
+}
+
+export function installationReleaseTarget(environment: NodeJS.ProcessEnv): InstallationReleaseTarget {
   const override = configurationSecret(environment, "DOCUMENT_EXTRACTION_RELEASE");
 
-  if (override) return override;
+  if (override) return { release: override };
   const metadata = resolve(dirname(fileURLToPath(import.meta.url)), "../../release.json");
 
-  if (!existsSync(metadata)) return "development";
+  if (!existsSync(metadata)) return { release: "development" };
   const release = parseJson(readFileSync(metadata, "utf8"));
 
   if (!isJsonObject(release) || !isString(release.version) || !isString(release.revision)) {
     throw new Error("Application release metadata is invalid.");
   }
 
-  return `${release.version} (${release.revision})`;
+  const target: InstallationReleaseTarget = { release: `${release.version} (${release.revision})` };
+
+  if (isString(release.previousRelease)) target.previousRelease = release.previousRelease;
+
+  return target;
 }

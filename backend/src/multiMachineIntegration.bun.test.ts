@@ -10,6 +10,9 @@ import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
+import { eventChannels } from "./installationEvents";
+import type { InstallationReleaseTarget } from "./installationRelease";
+import type { RollingPostgresMigration } from "./postgresMigrationCompatibility";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
@@ -93,7 +96,9 @@ async function openLive(url: string, cookie: string) {
   };
 }
 
-async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true, streamGateway = false } = {}) {
+async function fixture({
+  sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true, streamGateway = false, release = "multi-machine-test",
+} = {}) {
   const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
@@ -173,7 +178,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     HOST: "127.0.0.1",
     DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
     DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX: "6",
-    DOCUMENT_EXTRACTION_RELEASE: "multi-machine-test",
+    DOCUMENT_EXTRACTION_RELEASE: release,
     MODEL_CREDENTIAL_KEY: modelCredentialKey.toString("hex"),
     BETTER_AUTH_SECRET: auth.secret,
     MCP_ENABLED: String(mcp),
@@ -188,8 +193,13 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: String(shutdownMs),
   };
 
+  const secret = auth.secret;
+
+  const migrate = (target?: InstallationReleaseTarget, extraMigrations?: readonly RollingPostgresMigration[]) =>
+    migratePostgresInstallation(pg.url, secret, environment, { target, extraMigrations });
+
   try {
-    await migratePostgresInstallation(pg.url, auth.secret, environment);
+    await migrate();
     await db.run(`
       CREATE TABLE test_result_commits (value text);
       CREATE FUNCTION test_result_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -392,7 +402,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     }, "a completed job");
 
     return {
-      db, pg, machines, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -846,6 +856,120 @@ integration("a due retry starts even when the machine wall clock is behind Postg
     })).toMatchObject({ job_id: job });
   } finally {
     await store.close();
+    await f.close();
+  }
+});
+
+integration("consecutive releases claim jobs, deliver live updates and erase Documents on a shared expanded schema", async () => {
+  const older = "v4.9.0 (older)";
+  const next = "v4.10.0 (next)";
+  const newest = "v4.10.1 (newest)";
+
+  const expand: RollingPostgresMigration = {
+    version: 26, kind: "expand", statements: ["ALTER TABLE jobs ADD COLUMN future_detail text"],
+  };
+
+  const f = await fixture({ release: older });
+
+  try {
+    await f.db.run(`
+      CREATE TABLE test_deletion_claims (document_id text, machine_id uuid);
+      CREATE FUNCTION test_deletion_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.claimed_by IS NOT NULL AND NEW.claimed_by IS DISTINCT FROM OLD.claimed_by THEN
+          INSERT INTO test_deletion_claims VALUES (NEW.id, NEW.claimed_by);
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER test_deletion_claimed AFTER UPDATE ON document_deletion_jobs
+        FOR EACH ROW EXECUTE FUNCTION test_deletion_claim();
+    `);
+
+    const a = await f.start("older");
+
+    await f.migrate({ release: next, previousRelease: older }, [expand]);
+    await f.migrate({ release: next, previousRelease: older }, [expand]);
+    expect(await f.machines.compatibility()).toEqual({ schema_release: next, oldest_supported_release: older });
+    expect((await fetch(a.url + "/v1/ready")).status).toBe(200);
+
+    const first = await f.submit(a.url);
+    const firstCall = await f.waitForCall(0);
+    expect(await f.job(first)).toMatchObject({
+      claimed_by: a.id, claim_token: expect.any(String), lease_expires_at: expect.any(Date), status: "processing",
+    });
+
+    const b = await f.start("next", { DOCUMENT_EXTRACTION_RELEASE: next });
+    expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
+    await Promise.all([until(() => f.listener(a.id), "the previous release listener"), until(() => f.listener(b.id), "the next release listener")]);
+    const [liveA, liveB] = await Promise.all([openLive(a.url, f.cookie), openLive(b.url, f.cookie)]);
+
+    const completed = (id: string) => (event: LiveEvent) => event.type === "extraction_job_lifecycle" &&
+      event.job?.job_id === id && event.job.status === "completed";
+
+    await f.db.run("SELECT pg_notify($1, $2)", eventChannels.model, JSON.stringify({
+      workspaceId: workspace, futureContext: { release: next },
+    }));
+    await liveA.waitFor((event) => event.type === "workspace_context_invalidated", "an event with an additional field");
+
+    firstCall.resolve("completed by the previous release");
+    await liveB.waitFor(completed(first), "the next release to receive the previous release's completion event");
+
+    async function erase(url: string, id: string, worker: string) {
+      const response = await fetch(url + `/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+
+      expect([200, 202]).toContain(response.status);
+      expect(await response.json()).toEqual({ deleted: true, job_id: id });
+      await until(async () => !await f.job(id), "the Document erasure");
+      expect(await f.db.get("SELECT machine_id FROM test_deletion_claims WHERE document_id = $1", id))
+        .toEqual({ machine_id: worker });
+    }
+
+    await f.machines.drain(b.id);
+    await erase(b.url, first, a.id);
+    await liveB.waitFor((event) => event.type === "extraction_jobs_revalidate", "the next release's deletion update");
+
+    await f.db.run("UPDATE machines SET draining = (id = $1)", a.id);
+    const second = await f.submit(a.url);
+    const secondCall = await f.waitForCall(1);
+    expect(await f.job(second)).toMatchObject({ claimed_by: b.id, status: "processing" });
+    secondCall.resolve("completed by the next release");
+    await liveA.waitFor(completed(second), "the previous release to receive the next release's completion event");
+    await erase(a.url, second, b.id);
+
+    await f.db.run("UPDATE machines SET draining = false");
+    await f.migrate({ release: newest, previousRelease: next }, [expand]);
+    expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
+    const status = await b.manage("status");
+
+    expect(status).toContain(`Schema release ${newest}`);
+    expect(status).toContain(`Also supports ${next}`);
+    expect(status).toContain(`${older} (1 machine)`);
+    expect(status).toContain(`${next} (1 machine)`);
+    expect(status).toContain("outside the supported release range fail readiness");
+    expect(status).toContain("update this machine");
+
+    const stale = await fetch(a.url + "/v1/ready");
+
+    expect(stale.status).toBe(503);
+    expect(await stale.json()).toMatchObject({ error: { code: "release_mismatch" } });
+    await expect(f.migrate({ release: next, previousRelease: older }, [expand])).rejects.toThrow("schema is newer");
+    expect(await f.machines.compatibility()).toEqual({ schema_release: newest, oldest_supported_release: next });
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("migrations never admit a skipped release or a different revision of the predecessor", async () => {
+  const f = await fixture({ release: "v4.8.0 (installed)" });
+
+  try {
+    await f.migrate({ release: "v4.9.0 (next)", previousRelease: "v4.8.0 (other-revision)" });
+    expect(await f.machines.compatibility()).toEqual({ schema_release: "v4.9.0 (next)", oldest_supported_release: null });
+
+    await f.migrate({ release: "v4.11.0 (latest)", previousRelease: "v4.10.0 (skipped)" });
+    await expect(f.migrate({ release: "development" })).rejects.toThrow("newer stable release");
+    expect(await f.machines.compatibility()).toEqual({ schema_release: "v4.11.0 (latest)", oldest_supported_release: null });
+  } finally {
     await f.close();
   }
 });

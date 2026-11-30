@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
 
 type Machine = {
   id: string;
@@ -15,6 +15,8 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
     async register(machine: { id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean }) {
       await db.transaction(async (tx) => {
+        await lockPostgresMachineRegistration(tx);
+
         const runtime = await tx.get<{ maintenance_id: string | null }>(
           "SELECT maintenance_id FROM installation_runtime WHERE singleton FOR SHARE",
         );
@@ -72,16 +74,21 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
         `, staleAfterMs);
       });
     },
+    compatibility() {
+      return db.get<{ schema_release: string; oldest_supported_release: string | null }>(
+        "SELECT schema_release, oldest_supported_release FROM installation_runtime WHERE singleton",
+      );
+    },
     list() {
       return db.all<Machine>(
-        `SELECT m.*, m.release IS DISTINCT FROM r.schema_release AS update_required
+        `SELECT m.*, (m.release IN (r.schema_release, r.oldest_supported_release)) IS NOT TRUE AS update_required
          FROM machines m CROSS JOIN installation_runtime r ORDER BY m.started_at, m.id`,
       );
     },
     async readiness(id: string, runtimeRelease: string) {
-      return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_matches: boolean }>(
+      return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean }>(
         `SELECT r.maintenance, m.id IS NOT NULL AS registered, COALESCE(m.draining, false) AS draining,
-           (m.release = $2 AND $2 = r.schema_release) IS TRUE AS release_matches
+           (m.release = $2 AND $2 IN (r.schema_release, r.oldest_supported_release)) IS TRUE AS release_supported
          FROM installation_runtime r LEFT JOIN machines m ON m.id = $1`,
         id, runtimeRelease,
       );

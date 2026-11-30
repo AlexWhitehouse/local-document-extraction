@@ -11,8 +11,6 @@ if (!postgresUrl) throw new Error("PostgreSQL must be configured to manage machi
 
 const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
-const registry = createPostgresMachineRegistry(connection.db);
-
 const [command, argument, ...rest] = process.argv.slice(2);
 
 async function removeMachine(id: string) {
@@ -32,11 +30,39 @@ async function removeMachine(id: string) {
 
 try {
   if (command === "status") {
-    const machines = await registry.list();
+    const { compatibility, machines } = await connection.db.transaction(async (tx) => {
+      await tx.run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const snapshot = createPostgresMachineRegistry(tx);
+
+      return { compatibility: await snapshot.compatibility(), machines: await snapshot.list() };
+    });
+
+    if (compatibility) {
+      console.log(`Schema release ${compatibility.schema_release}`);
+
+      if (compatibility.oldest_supported_release) console.log(`Also supports ${compatibility.oldest_supported_release}`);
+    }
+
+    const byRelease = new Map<string, typeof machines>();
 
     for (const machine of machines) {
-      const state = machine.update_required ? "update this machine" : machine.draining ? "draining" : "registered";
-      console.log(`${machine.operator_name ?? machine.id}  ${machine.address}  ${machine.release}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
+      const members = byRelease.get(machine.release);
+
+      if (members) members.push(machine);
+      else byRelease.set(machine.release, [machine]);
+    }
+
+    for (const [release, members] of byRelease) {
+      console.log(`${release} (${members.length} ${members.length === 1 ? "machine" : "machines"})`);
+
+      for (const machine of members) {
+        const state = machine.update_required ? "update this machine" : machine.draining ? "draining" : "registered";
+        console.log(`  ${machine.operator_name ?? machine.id}  ${machine.address}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
+      }
+    }
+
+    if (machines.some(({ update_required }) => update_required)) {
+      console.log("Warning — machines outside the supported release range fail readiness. Update or remove them.");
     }
 
     await reportExportSchedule(connection.db);
