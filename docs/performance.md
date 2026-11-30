@@ -15,7 +15,7 @@ This guide describes performance controls as job, document, and user counts incr
 - Within a Workspace, packet processing and ready extraction alternate when both stages are waiting. FIFO order is preserved within each stage so a packet backlog cannot starve its child Documents.
 - Before each job starts, the queue checks the Workspace's sequential-calls setting. The setting is cached in memory, and saving or clearing the model configuration refreshes it. Jobs waiting for a sequential Workspace keep only a small amount of queue metadata in memory.
 - An empty Workspace queue refills from PostgreSQL. Queue overflow also uses durable recovery.
-- The runtime reconciles the queue with PostgreSQL every minute (`EXTRACTION_RECONCILE_INTERVAL_MS`) to recover missed work. That pass opens only Workspaces that may have queued, retrying or processing work. Startup and the 15-minute sweep discover Workspaces with outstanding work across the installation. Recovery does not take over running attempts. It orders jobs by `COALESCE(next_retry_at, updated_at)`, then ID.
+- Each machine claims work from PostgreSQL as local processing capacity becomes available. Claims are ordered by retry or submission time. After a process stops renewing its leases, work can resume on another machine.
 - After a crash or restart, interrupted `processing` work is re-queued immediately at startup. While the server runs, recovery waits until such work has been unchanged for five minutes.
 - The diagnostic Source byte total in `/v1/health` is sampled every 15 minutes.
 

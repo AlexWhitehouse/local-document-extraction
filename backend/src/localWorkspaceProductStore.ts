@@ -85,6 +85,7 @@ export type LocalWorkspaceProductStore = {
       jobId: string;
       attempt: number;
       claimedAt: string;
+      claimToken?: string;
       model?: { modelName: string; route: string; configurationRevision: number };
     }): LocalClaimedExtractionJob | null;
     recordExtractionJobModel(input: {

@@ -5,6 +5,7 @@ export type LocalQueuedExtractionJob = {
   template_version: number | null;
   kind?: "packet";
   enqueued_at: string;
+  claim_token?: string;
   attempt?: number;
   not_before?: string;
 };
@@ -159,6 +160,7 @@ export function createLocalExtractionQueue({
   onWorkspaceIdle,
   onCapacityAvailable,
   trackTransientWork,
+  onProcessingCapacity,
 }: {
   maxBuffered?: number;
   maxConcurrent?: number;
@@ -170,6 +172,7 @@ export function createLocalExtractionQueue({
   getWorkspaceMaxConcurrent?: (workspaceId: string) => number;
   onWorkspaceIdle?: (workspaceId: string) => void | Promise<void>;
   onCapacityAvailable?: () => void | Promise<void>;
+  onProcessingCapacity?: () => void;
   trackTransientWork?: (work: Promise<void>) => Promise<void>;
 } = {}): LocalExtractionQueue {
   let currentMaxConcurrent = Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : 16;
@@ -328,6 +331,7 @@ export function createLocalExtractionQueue({
           waiting += 1;
           // Avoid recursively starting handlers which immediately suspend.
           queueMicrotask(pump);
+          onProcessingCapacity?.();
         },
         resume: () => {
           if (!suspended || finished) return Promise.resolve();
@@ -388,6 +392,7 @@ export function createLocalExtractionQueue({
           pump();
           settleIdle();
           settleClose();
+          onProcessingCapacity?.();
 
           if (!activeByWorkspace.has(workspaceId) && !workspaceQueues.has(workspaceId))
             lastWasPacket.delete(workspaceId);
@@ -539,6 +544,7 @@ export function createLocalExtractionQueue({
 
       currentMaxConcurrent = accepting ? value : 0;
       pump();
+      onProcessingCapacity?.();
     },
     snapshot: () => ({
       accepting,

@@ -262,7 +262,6 @@ Set both Cloudflare values or neither, even with local email.
 | `GO_MODEL_CONCURRENCY` | `96`, or explicit `EXTRACTION_MAX_CONCURRENCY` | Independent maximum simultaneous model requests, from 1 to 4096. An explicit value also limits jobs waiting on the provider. Startup fails when the value, or its fallback, is outside that range. An empty value counts as unset. |
 | `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Scale the number of simultaneous extractions up or down with the machine's load. |
 | `EXTRACTION_MAX_BUFFERED` | `10000` | How many queued jobs are held in memory. All jobs are also stored in the database. |
-| `EXTRACTION_RECONCILE_INTERVAL_MS` | 1 minute (`60000`) | How often the queue is checked against the database to pick up missed work. |
 
 The upload and model-call concurrency defaults match the measured throughput
 benchmark. The 288 MiB upload reservation accommodates 24 uploads at the default

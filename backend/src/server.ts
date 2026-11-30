@@ -1,4 +1,3 @@
-import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
@@ -22,6 +21,7 @@ import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { localDocumentRequestBodyLimit, localDocumentServerBodyLimit } from "./localDocumentBodyLimit";
 import { createLocalExtractionQueue, type LocalQueuedExtractionJob } from "./localExtractionQueue";
+import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
@@ -30,7 +30,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
@@ -42,7 +42,6 @@ import { createLocalSubmissionAdmission } from "./localSubmissionAdmission";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
 
 const configuration = await readInstallationConfiguration();
 
@@ -61,7 +60,7 @@ const {
   extractionRetryDelayMs,
   extractionMaxConcurrency,
   extractionMaxBuffered,
-  extractionReconcileIntervalMs,
+  coordination,
   submissionMaxConcurrency,
   submissionMaxReservedBytes,
   extractionAdaptiveConcurrency,
@@ -184,41 +183,27 @@ const localAuth = await createLocalAuthRuntime({
   storeMail: telemetry?.captureMail,
 });
 
-const sharedModelConfigurationFor = (workspaceId: string) =>
-  createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(applicationPostgres, workspaceId));
-
-// The scheduler uses a conservative limit until the first scoped read settles.
-const workspaceConcurrencyLimits = createLocalWorkspaceConcurrencyLimits({
-  read: async (workspaceId) => (await sharedModelConfigurationFor(workspaceId).get())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER,
-  onUpdated: () => localExtractionQueue.recheckWorkspaceLimits(),
-});
-
 const backgroundWork = createLocalRuntimeBackgroundWork();
 
 const localExtractionQueue = createLocalExtractionQueue({
   maxBuffered: extractionMaxBuffered,
   maxWaiting: configuration.extractionMaxWaiting,
   maxConcurrent: extractionMaxConcurrency,
-  getWorkspaceMaxConcurrent: workspaceConcurrencyLimits.get,
-  onWorkspaceIdle: (workspaceId) => refillExtraction(workspaceId),
-  onCapacityAvailable: () => refillExtraction(),
+  onProcessingCapacity: () => wakeExtraction(),
   trackTransientWork: backgroundWork.track,
 });
 
-// Workspaces that may hold queued, retrying or processing work, for periodic reconciliation.
-const pendingExtractionWorkspaceIds = new Set<string>();
+let wakeExtraction = () => {};
 
-// Every admission path records its Workspace before the memory queue, which may defer or drop it.
-const scheduleExtraction = (job: LocalQueuedExtractionJob) => {
-  localExtractionRunner.noteWorkspaceEnqueued(job.workspace_id);
+const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRunner.notify();
 
-  return localExtractionQueue.schedule(job);
-};
+const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 
-const forgetWorkspace = (workspaceId: string) => {
-  workspaceConcurrencyLimits.invalidate(workspaceId);
-  pendingExtractionWorkspaceIds.delete(workspaceId);
-};
+const machineId = crypto.randomUUID();
+
+await maintenancePostgres.db.run(
+  "INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)", machineId, serverOrigin, coordination.release,
+);
 
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
@@ -353,10 +338,8 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   sourceObjectManifest,
   sourceStorageDestinations,
   onWorkspaceAccessRevoked: (event) => {
-    workspaceConcurrencyLimits.invalidate(event.workspaceId);
     localLiveUpdateHub.broadcastWorkspaceContextInvalidation(event);
   },
-  onWorkspaceErased: forgetWorkspace,
 });
 
 const runRecurringWork = (description: string, work: () => Promise<void>) => {
@@ -388,27 +371,16 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
 
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
-  listRecoveryWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "extraction"),
-  pendingWorkspaceIds: pendingExtractionWorkspaceIds,
-  scheduleJob: localExtractionQueue.schedule,
-  workspaceControl: localAuth.workspaceControl,
-  workspaceProductOperations: localWorkspaceProductOperations,
+  queue: localExtractionQueue,
+  leases: createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs),
   productStoreRegistry: localProductStoreRegistry,
+  operations: localWorkspaceProductOperations,
+  maxWaiting: configuration.extractionMaxWaiting,
+  pollMs: coordination.pollMs,
+  renewalMs: coordination.renewalMs,
 });
 
-localExtractionQueue.subscribe((job, capacity) => localExtractionRunner.run(job, capacity));
-
-function refillExtraction(workspaceId?: string): Promise<void> {
-  if (!localExtractionQueue.snapshot().accepting) return Promise.resolve();
-
-  return backgroundWork.track(localExtractionRunner.recover(workspaceId));
-}
-
-
-// Retirement can write Workspace model configuration directly.
-workspaceConcurrencyLimits.clear();
-
-await localExtractionRunner.recover();
+wakeExtraction = localExtractionRunner.wake;
 
 localResourceController.start();
 
@@ -433,10 +405,6 @@ runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
 runRecurringWork("Evaluation library cleanup", localEvaluationDocuments.sweep);
 
 runRecurringWork("Source staging cleanup", localSourceFiles.sweepStaging);
-
-const extractionReconcileTimer = setInterval(() => {
-  runRecurringWork("Local extraction reconciliation", localExtractionRunner.recover);
-}, extractionReconcileIntervalMs);
 
 const sourceRetentionTimer = setInterval(() => {
   runRecurringWork("Local Source retention sweep", localSourceFileRetention.run);
@@ -509,10 +477,7 @@ const application = createLocalApplication({
   liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
   maxJsonRequestBytes,
-  onWorkspaceModelConfigurationChanged: (workspaceId) => {
-    workspaceConcurrencyLimits.invalidate(workspaceId);
-    localExtractionQueue.recheckWorkspaceLimits();
-  },
+  onWorkspaceModelConfigurationChanged: () => localExtractionRunner.notify(),
   productAnalytics: localProductAnalytics,
   scheduleQueuedJob: scheduleExtraction,
   sourceFileStore: localSourceFiles,
@@ -552,20 +517,21 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     await Promise.all([admissionClosed, requestsClosed]);
   },
   closeAuth: async () => {
-    await applicationPostgres.end();
+    await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
   },
   closePdfPools: async () => {
     await Promise.all([closePdfPageOperations(), closePdfInspection()]);
   },
   closeProductStores: localProductStoreRegistry.closeAll,
   closeQueue: async () => {
+    await localExtractionRunner.stopClaiming();
     await localExtractionQueue.close();
+    await localExtractionRunner.close();
     await goProcessor.close();
   },
   flushAnalytics: () => localProductAnalytics?.flush() ?? Promise.resolve(),
   forceAfterMs: shutdownTimeoutMs,
   stopRecurringWork: () => {
-    clearInterval(extractionReconcileTimer);
     clearInterval(sourceRetentionTimer);
 
     clearInterval(mcpMaintenanceTimer);

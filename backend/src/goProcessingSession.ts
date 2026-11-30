@@ -109,6 +109,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     const apply = async () => {
       signal.throwIfAborted();
 
+      if (job.claim_token && !await store.lockProcessingLease({ jobId: ownerId, packet: job.kind === "packet", token: job.claim_token })) {
+        throw new HttpError(409, "processing_lease_lost", "Processing lease expired or was transferred");
+      }
+
       if (usage) await usage.observer.finished(usage.id, usage.usage);
 
       return operation();
@@ -566,6 +570,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           try { resolved = await resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
 
           const claimInput: Parameters<typeof store.claimExtractionJobForProcessing>[0] = { jobId: ownerId, attempt, claimedAt: updatedAt };
+
+          if (job.claim_token) claimInput.claimToken = job.claim_token;
 
           if (resolved) {
             claimInput.model = {

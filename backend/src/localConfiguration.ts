@@ -286,7 +286,14 @@ export function readLocalConfiguration({
     extractionMaxWaiting,
     goProcessor,
     extractionMaxBuffered: integer("EXTRACTION_MAX_BUFFERED", 10000),
-    extractionReconcileIntervalMs: integer("EXTRACTION_RECONCILE_INTERVAL_MS", 60000, 1, 2147483647),
+    coordination: {
+      release: installationRelease(env),
+      leaseMs: env.NODE_ENV === "test" ? integer("TEST_WORK_LEASE_MS", 120_000) : 120_000,
+      renewalMs: env.NODE_ENV === "test" ? integer("TEST_WORK_RENEWAL_MS", 30_000) : 30_000,
+      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 250) : 250,
+      taskPollMs: env.NODE_ENV === "test" ? integer("TEST_TASK_POLL_MS", 3_000) : 3_000,
+      taskIntervalMs: env.NODE_ENV === "test" && env.TEST_TASK_INTERVAL_MS ? integer("TEST_TASK_INTERVAL_MS", 1_000) : null,
+    },
     submissionMaxConcurrency: integer("SUBMISSION_MAX_CONCURRENCY", 24),
     submissionMaxReservedBytes,
     extractionAdaptiveConcurrency: boolean("EXTRACTION_ADAPTIVE_CONCURRENCY", true),
@@ -560,4 +567,8 @@ export function publicLocalConfiguration(configuration: LocalConfiguration) {
         Boolean(configuration.objectStorage) && configuration.sourceStorage.originalRetentionEnabled,
     },
   };
+}
+
+export function installationRelease(environment: NodeJS.ProcessEnv) {
+  return environment.DOCUMENT_EXTRACTION_RELEASE || "development";
 }

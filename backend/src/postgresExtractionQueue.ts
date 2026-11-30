@@ -139,6 +139,21 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
   }
 
   return {
+    lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>
+      transaction(async (db) => {
+        if (!input.packet) await lockParent(db, input.jobId);
+        const table = input.packet ? "document_packets" : "jobs";
+
+        const locked = await db.get(
+          `SELECT 1 FROM ${table} WHERE id = $1 AND claim_token = $2 FOR NO KEY UPDATE`, input.jobId, input.token,
+        );
+
+        if (!locked) return false;
+
+        return Boolean(await db.get(
+          `SELECT 1 FROM ${table} WHERE id = $1 AND NOT deletion_requested AND lease_expires_at > clock_timestamp()`, input.jobId,
+        ));
+      }),
     createQueuedExtractionJob: (input: Parameters<DocumentProcessingJobs["createQueuedExtractionJob"]>[0]) =>
       transaction((db) => createPostgresQueuedExtractionJob(db, input)),
     claimExtractionJobForProcessing: (input: Parameters<LocalWorkspaceProductStore["claimExtractionJobForProcessing"]>[0]) =>
@@ -149,8 +164,10 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
              model_configuration_revision = $6
            FROM source_files s
            WHERE (s.workspace_id, s.job_id) = (j.workspace_id, j.id)
-             AND j.id = $1 AND j.status = 'queued' AND j.template_id IS NOT NULL AND j.template_version IS NOT NULL
-             AND j.current_attempt < $2 AND (j.next_retry_at IS NULL OR j.next_retry_at <= $3)
+             AND j.id = $1 AND j.template_id IS NOT NULL AND j.template_version IS NOT NULL
+             AND ((j.status = 'queued' AND j.current_attempt < $2)
+               OR (j.status = 'processing' AND j.current_attempt = $2 AND j.claim_token = $7))
+             AND (j.next_retry_at IS NULL OR j.next_retry_at <= $3)
            RETURNING j.workspace_id, j.id AS job_id, j.template_id, j.template_version, j.source_file_key,
              j.source_mime_type, s.retained = 1 AS source_retained, s.retained_key IS NOT NULL AS source_retained_remotely
          )
@@ -164,7 +181,7 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
            ), '[]'::jsonb) AS fields
          FROM claimed c`,
         input.jobId, input.attempt, input.claimedAt, input.model?.modelName ?? null,
-        input.model?.route ?? null, input.model?.configurationRevision ?? null,
+        input.model?.route ?? null, input.model?.configurationRevision ?? null, input.claimToken ?? null,
       )),
     recordExtractionJobModel: (input: Parameters<LocalWorkspaceProductStore["recordExtractionJobModel"]>[0]) =>
       transaction(async (db) => await db.run(

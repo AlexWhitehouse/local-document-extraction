@@ -1,5 +1,5 @@
 import { createLocalApplication as createApplication } from "../localApplication";
-import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
+import { createLocalExtractionRunner as createRunner } from "./extractionRunnerFixture";
 import { createLocalSourceFileRetention as createRetention } from "../localSourceFileRetention";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalWorkspaceDeletion as createDeletion } from "../localWorkspaceDeletion";

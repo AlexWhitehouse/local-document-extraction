@@ -1086,7 +1086,6 @@ async function startApplication({
     EXTRACTION_MAX_BUFFERED: String(Math.max(1_000, settings.backlog * 2)),
     EXTRACTION_MAX_CONCURRENCY: String(settings.runnerConcurrency),
     EXTRACTION_MAX_CONCURRENCY_LIMIT: String(settings.runnerConcurrency),
-    EXTRACTION_RECONCILE_INTERVAL_MS: "60000",
     EXTRACTION_RETRY_DELAY_MS: "100",
     FAILED_SOURCE_RETENTION_MS: "0",
     LOCAL_CPU_LIMIT_RATIO: "1",

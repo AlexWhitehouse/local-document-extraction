@@ -365,6 +365,13 @@ export async function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipie
   }
 }
 
+/** The worker's bounded cross-Workspace pool is separate from request transactions. */
+export function createPostgresMaintenanceDatabase(ownerUrl: URL) {
+  const pool = createPostgresPool(ownerUrl, { max: 4 });
+
+  return { db: postgresDatabase(pool), close: () => pool.end() };
+}
+
 /** Maintenance enumerates scopes, then each store works through the restricted app pool. */
 export async function listPostgresProductWorkspaces(ownerUrl: URL, work: "extraction" | "source-cleanup") {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
@@ -458,7 +465,7 @@ export type PostgresMigration = {
   }): Promise<void>;
 };
 
-export async function runPostgresMigrations(ownerUrl: URL, installationSecret: string, migrations: readonly PostgresMigration[]) {
+export async function runPostgresMigrations(ownerUrl: URL, installationSecret: string, migrations: readonly PostgresMigration[], release?: string) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
   try {
@@ -527,6 +534,15 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
         if (versions.has(migration.version)) continue;
         await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
         await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
+      }
+
+      if (release) {
+        await client.query(
+          `INSERT INTO installation_runtime (singleton, schema_release) VALUES (true, $1)
+           ON CONFLICT (singleton) DO UPDATE SET schema_release = excluded.schema_release
+           WHERE installation_runtime.schema_release IS DISTINCT FROM excluded.schema_release`,
+          [release],
+        );
       }
     });
   } finally {
