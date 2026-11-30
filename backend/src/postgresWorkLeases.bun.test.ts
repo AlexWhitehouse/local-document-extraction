@@ -1,0 +1,181 @@
+import { expect, test } from "bun:test";
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy } from "./postgresInstallationObjects";
+import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
+import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
+import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
+import { STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
+
+const release = "lease-test";
+
+const workspaceId = "lease-workspace";
+
+const submittedAt = "2026-01-01T00:00:00.000Z";
+
+async function prepareWork(database: TestControlDatabase) {
+  const { admin, pool } = database;
+  const machines = createPostgresMachineRegistry(admin);
+  const primary = crypto.randomUUID();
+  const standby = crypto.randomUUID();
+
+  for (const id of [primary, standby]) await machines.register({ id, address: "localhost", release });
+  await admin.run(`INSERT INTO "user" (id, name, email, "emailVerified")
+    VALUES ('owner', 'Owner', 'owner@example.test', true)`);
+  await admin.run("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, $1, $2, 'owner')",
+    workspaceId, submittedAt);
+
+  const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(pool, workspaceId));
+  await store.createTemplate({
+    templateId: "invoice", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: submittedAt,
+  });
+
+  return { primary, standby, store };
+}
+
+async function enqueueJob(store: Awaited<ReturnType<typeof prepareWork>>["store"], jobId: string) {
+  await store.createQueuedExtractionJob({
+    jobId, sourceFileKey: jobId + ".pdf", sourceMimeType: "application/pdf", sourceName: null,
+    sourceFilePageCount: 1, submittedAt, templateId: "invoice", templateVersion: 1,
+  });
+}
+
+test("only the current processing lease can commit results after failover", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin } = database;
+  const { primary, standby, store } = await prepareWork(database);
+
+  try {
+    const first = createPostgresProcessingLeases(admin, primary, 30_000);
+    const second = createPostgresProcessingLeases(admin, standby, 30_000);
+    const jobId = "extract";
+    await enqueueJob(store, jobId);
+    expect(await readPostgresScalingQueue(admin)).toMatchObject({ runnable: 1, held_back: 0 });
+
+    const [original] = await first.claim("job", 1);
+
+    if (!original) throw new Error("The first machine could not claim the queued job.");
+    expect(original).toMatchObject({ workspace_id: workspaceId, job_id: jobId, attempt: 1 });
+    expect(await store.claimExtractionJobForProcessing({
+      jobId, attempt: original.attempt, claimedAt: submittedAt, claimToken: original.claim_token,
+    })).not.toBeNull();
+    expect(await second.claim("job", 1)).toEqual([]);
+    expect((await second.renew([original.claim_token])).size).toBe(0);
+
+    await admin.run("UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1", jobId);
+    expect((await first.renew([original.claim_token])).get(original.claim_token)).toBeGreaterThan(performance.now() + 2_000);
+
+    const finish = (token: string, answer: string) => store.transaction(async () => {
+      if (!await store.lockProcessingLease({ jobId, packet: false, token })) return false;
+
+      return store.completeExtractionJob({
+        jobId, attempt: original.attempt, completedAt: new Date().toISOString(), modelName: "test", route: "/chat",
+        results: [{ field_id: "vendor_name", status: "ok", answer, normalized_value: answer, confidence: 1, evidence: null }],
+      });
+    });
+
+    // Simulate the passage of time without making the test depend on scheduling delays.
+    await admin.run("UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", jobId);
+    expect((await first.renew([original.claim_token])).size).toBe(0);
+    expect(await finish(original.claim_token, "expired")).toBe(false);
+
+    const [replacement] = await second.claim("job", 1);
+
+    if (!replacement) throw new Error("The second machine could not reclaim the expired job.");
+    expect(replacement).toMatchObject({ job_id: jobId, attempt: original.attempt });
+    expect(replacement.claim_token).not.toBe(original.claim_token);
+    await first.release(original, true);
+    expect(await finish(original.claim_token, "stale")).toBe(false);
+    expect(await finish(replacement.claim_token, "current")).toBe(true);
+    await second.release(replacement);
+    expect(await store.getExtractionJobSummary(jobId)).toMatchObject({ status: "completed" });
+    expect(await store.getExtractionJobResults(jobId)).toMatchObject([{ field_id: "vendor_name", answer: "current" }]);
+    expect(await second.claim("job", 1)).toEqual([]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("document deletion waits for processing and resumes under a fresh lease", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin } = database;
+  const { primary, standby, store } = await prepareWork(database);
+
+  try {
+    const jobId = "delete";
+    const document = { id: jobId, packet: false };
+    const processing = createPostgresProcessingLeases(admin, primary, 30_000);
+    const first = createPostgresDeletionJobs(admin, primary, 30_000);
+    const second = createPostgresDeletionJobs(admin, standby, 30_000);
+    await enqueueJob(store, jobId);
+
+    const [processingClaim] = await processing.claim("job", 1);
+
+    if (!processingClaim) throw new Error("Could not claim the job for processing.");
+    expect(await store.requestDocumentDeletion(document)).toBe(true);
+    expect(await first.claim("document")).toBeNull();
+    expect((await processing.renew([processingClaim.claim_token])).size).toBe(0);
+    await processing.release(processingClaim, true);
+
+    const claim = await first.claim("document");
+
+    if (!claim || claim.kind !== "document") throw new Error("Could not claim the document deletion.");
+    expect(claim).toMatchObject({ workspace_id: workspaceId, ...document });
+    expect(await first.renew(claim)).toBe(true);
+    expect(await second.renew(claim)).toBe(false);
+    expect(await second.claim("document")).toBeNull();
+
+    await admin.run(`UPDATE document_deletion_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
+      WHERE workspace_id = $1 AND id = $2`, workspaceId, jobId);
+    expect(await first.renew(claim)).toBe(false);
+
+    const resumed = await second.claim("document");
+
+    if (!resumed) throw new Error("Could not reclaim the document deletion.");
+    expect(resumed).toMatchObject({ workspace_id: workspaceId, ...document });
+    expect(resumed.claim_token).not.toBe(claim.claim_token);
+    expect(await first.retry(claim, 60_000)).toBe(0);
+    expect(await store.finishDocumentDeletion({ ...document, claimToken: claim.claim_token })).toBe(false);
+    expect(await store.documentDeletionPending(document)).toBe(true);
+    expect(await store.finishDocumentDeletion({ ...document, claimToken: resumed.claim_token })).toBe(true);
+    expect(await store.getExtractionJobSummary(jobId)).toBeNull();
+    expect(await store.documentDeletionPending(document)).toBe(false);
+  } finally {
+    await store.close();
+  }
+});
+
+test("workspace deletion resumes at its saved erasure phase after an export hold and a retry", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin } = database;
+  const machine = crypto.randomUUID();
+  await createPostgresMachineRegistry(admin).register({ id: machine, address: "localhost", release });
+  await admin.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at, cleanup_phase) VALUES ($1, $2, 'working_objects')",
+    workspaceId, submittedAt);
+
+  const deletions = createPostgresDeletionJobs(admin, machine, 30_000);
+  await holdInstallationObjectCleanup(admin, true);
+  expect(await deletions.claim("workspace")).toBeNull();
+  await holdInstallationObjectCleanup(admin, false);
+
+  const claim = await deletions.claim("workspace");
+
+  if (claim?.kind !== "workspace") throw new Error("Could not claim the workspace deletion.");
+  expect(claim).toMatchObject({ workspace_id: workspaceId, cleanup_phase: "working_objects" });
+  expect(await installationObjectCleanupIsBusy(admin)).toBe(true);
+
+  const signal = new AbortController().signal;
+  await expect(deletions.completeWorkspace(claim, signal)).rejects.toThrow("Workspace Source erasure has not finished");
+  expect(await deletions.retry(claim, 0)).toBe(1);
+
+  const resumed = await deletions.claim("workspace");
+
+  if (resumed?.kind !== "workspace") throw new Error("Could not reclaim the workspace deletion.");
+  expect(resumed.cleanup_phase).toBe("working_objects");
+  await expect(deletions.completeWorkspace(claim, signal)).rejects.toThrow("Workspace deletion lease expired or was transferred");
+  await admin.run("UPDATE workspace_deletion_intents SET cleanup_phase = 'database' WHERE workspace_id = $1", workspaceId);
+  await deletions.completeWorkspace(resumed, signal);
+  expect(await deletions.claim("workspace")).toBeNull();
+  expect(await installationObjectCleanupIsBusy(admin)).toBe(false);
+});

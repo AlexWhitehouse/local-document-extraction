@@ -1,0 +1,65 @@
+import { expect, test } from "bun:test";
+import {
+  deleteDeferredInstallationObjects, holdInstallationObjectCleanup, protectInstallationObjectDelete,
+} from "./postgresInstallationObjects";
+import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectWriter } from "./s3Client";
+import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { testObjectStorage } from "./testing/installationObjectStorage";
+
+test("conditional object writes preserve the first contents and an export holds cleanup until release", async () => {
+  await using database = await createTestControlDatabase();
+  const { admin } = database;
+  const storage = testObjectStorage();
+  const prefix = `${storage.prefix}installation-test-${crypto.randomUUID()}/`;
+  const key = prefix + "Source & receipt #1.txt";
+  const immediate = prefix + "immediate.txt";
+  const objects = createManagedS3ObjectClient(storage, 5_000, 5_000);
+  const writeOnce = createS3ObjectWriter(storage);
+
+  const write = (contents: string) => writeOnce({
+    key, file: new Blob([contents]), mimeType: "text/plain", deadlineMs: 5_000,
+  });
+
+  try {
+    await checkS3Bucket(storage);
+    await checkS3BucketPolicy(storage);
+    const attempts = ["first writer", "second writer"];
+    const statuses = await Promise.all(attempts.map(write));
+    expect(statuses.filter((status) => status === 200)).toHaveLength(1);
+    expect(statuses.some((status) => status === 409 || status === 412)).toBe(true);
+    expect(await write("later writer")).toBe(412);
+
+    const winner = attempts[statuses.indexOf(200)];
+    expect(new TextDecoder().decode(await objects.file(key).arrayBuffer())).toBe(winner);
+    expect(await new Response(objects.file(key).stream()).text()).toBe(winner);
+    expect(await objects.stat(key)).toEqual({ size: winner?.length, type: "text/plain" });
+    expect((await objects.list({ prefix, continuationToken: undefined })).contents).toMatchObject([{ key, size: winner?.length }]);
+
+    await holdInstallationObjectCleanup(admin, true);
+    await protectInstallationObjectDelete(admin, key, () => objects.delete(key));
+    await protectInstallationObjectDelete(admin, key, () => objects.delete(key));
+    const removed: string[] = [];
+
+    const clean = () => deleteDeferredInstallationObjects(admin, async (objectKey) => {
+      await objects.delete(objectKey);
+      removed.push(objectKey);
+    }, runUnclaimedScheduledItem);
+
+    await clean();
+    expect(removed).toEqual([]);
+    expect(await objects.stat(key)).toMatchObject({ size: winner?.length });
+
+    await holdInstallationObjectCleanup(admin, false);
+    await clean();
+    await clean();
+    expect(removed).toEqual([key]);
+    await expect(objects.stat(key)).rejects.toMatchObject({ code: "NoSuchKey" });
+
+    expect(await objects.write(immediate, new Blob(["temporary"]), { type: "text/plain" })).toBe(9);
+    await protectInstallationObjectDelete(admin, immediate, () => objects.delete(immediate));
+    expect((await objects.list({ prefix, continuationToken: undefined })).contents).toEqual([]);
+  } finally {
+    await Promise.all([objects.delete(key), objects.delete(immediate)]);
+  }
+});

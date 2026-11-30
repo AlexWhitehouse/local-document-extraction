@@ -457,7 +457,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
 
       const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
       await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
-      await writePrivateFile(join(root, "document-extraction"), launcher, 0o700);
+      await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
       await rm(upgradeMarker, { force: true });
       complete = true;
 
