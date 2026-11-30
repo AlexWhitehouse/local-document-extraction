@@ -36,7 +36,7 @@ The runtime uses a restricted PostgreSQL role and a shared pool sized to the max
 | --- | --- |
 | `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
 | `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For external servers, keep statement logging disabled on the migration connection or grant the owner permission to set the provisioning log parameters. Role creation sends a SCRAM verifier. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
-| `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Maximum application PostgreSQL connections per machine, default 40. The runtime also caps the pool at PostgreSQL's usable slots after reserved slots and maintenance headroom. When several machines share a database, divide the usable connection budget among the machines and leave at least 10% or four slots, whichever is greater, for maintenance and listeners. Account for any other clients sharing the server. |
+| `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Maximum application pool connections per machine, default 40. Each machine also needs one dedicated PostgreSQL listener connection. When machines share a database, budget for each machine's application pool, listener and maintenance connections, plus other clients. The runtime caps the local pool against PostgreSQL's usable slots after allowing for the listener and maintenance headroom. |
 | `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
 | `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
 | `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
@@ -58,6 +58,16 @@ By default, the app accepts connections only from its own machine. To allow acce
 3. Set `BETTER_AUTH_URL` to the public HTTPS address, for example `https://documents.example.com`. Account emails and Google sign-in use this address.
 4. Keep `HOST` at `127.0.0.1` if the proxy runs on the same machine. Use `HOST=0.0.0.0` only with firewall rules that control network access.
 5. If the proxy supplies the visitor’s IP address, specify its header in `AUTH_TRUSTED_IP_HEADERS`. The proxy must always overwrite this header to prevent forged addresses. Without a trusted header, all visitors share the proxy’s sign-in rate limit. Use `cf-connecting-ip` only when traffic comes through Cloudflare.
+
+### Load balancing across machines
+
+- Forward WebSocket upgrades on `/v1/workspaces/*/live`. Any ready machine can serve a WebSocket or HTTP request, so session affinity is optional.
+- Set the idle timeout above `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` for `/mcp`, `/v1/templates/generate`, `/v1/templates/assist` and `/v1/evaluations/run`.
+- Set the request body limit to at least `MAX_SOURCE_FILE_BYTES` plus multipart overhead.
+- Configure the load balancer to overwrite a header such as `X-Real-IP` with a single client IP address on every request, and set `AUTH_TRUSTED_IP_HEADERS=x-real-ip` on each machine. Restrict direct access to the backend so clients cannot bypass the load balancer and supply that header themselves.
+- Set `BETTER_AUTH_URL` on every machine to the load balancer's public HTTPS address.
+- Use `GET /v1/ready` for readiness. Remove a machine from rotation before sending it SIGTERM.
+- Prefer least-connections routing to account for long-lived WebSockets and model requests.
 
 ## Connected apps (MCP)
 
