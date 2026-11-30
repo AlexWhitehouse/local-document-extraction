@@ -1352,6 +1352,12 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
     passed(await command([machine.launcher, "stop"]));
 
     const upgraded = await joinTerminal(upgrade, exportQuestions, transport);
+
+    if (upgraded.code !== 0) {
+      const log = await readFile(join(machine.state, "services/postgres/postgres.log"), "utf8").catch(() => "");
+      upgraded.output += "\n" + log.split("\n").slice(-20).join("\n");
+    }
+
     passed(upgraded);
     expect(await verifyPostgresUpgradeData(machine, 19)).not.toBe(oldRelease);
     expect(await readFile(metadata, "utf8")).not.toBe(original);
