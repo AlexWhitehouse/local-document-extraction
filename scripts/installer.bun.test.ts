@@ -7,7 +7,7 @@ import { inTerminal } from "./installerTestSupport";
 import { detectedMachineAddress, waitForMachineAddresses } from "../backend/src/machineAddresses";
 import { serviceCertificateFiles, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
-import { readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { parseMachineIdentity, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
 import { checkS3Bucket } from "../backend/src/s3Client";
 import { createPostgresWorkspaceProductStore } from "../backend/src/postgresWorkspaceProductStore";
 import { issueMachineJoin, revokeMachineJoin, useMachineJoin } from "../backend/src/postgresMachineJoins";
@@ -1002,9 +1002,10 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
         ["Recovery kit output path (Enter for ", "\n"],
         ["Archive passphrase (hidden): ", passphrase + "\n"],
         ["Repeat the passphrase (hidden): ", passphrase + "\n"],
-      ], terminalOptions));
+      ], { ...terminalOptions, env: { ...terminalOptions.env, DOCUMENT_EXTRACTION_MACHINE_ID: "restored-machine" } }));
 
       const restoredConfig = await readFile(join(restoredConfigDirectory, "config.env"), "utf8");
+      expect(parseConfigurationValues(restoredConfig).DOCUMENT_EXTRACTION_MACHINE_ID).toBe("restored-machine");
       const restoredDatabase = installerPool(restoredConfig);
 
       try {
@@ -1058,11 +1059,15 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
 
         const { env } = terminalOptions;
         const serviceSettings = dataConfigurationValues(parseConfigurationValues(restoredConfig));
+        const recoveryMachineId = withKit ? "recovered-with-kit" : "recovered-without-kit";
+        const recoveryEnvironment = { ...env, DOCUMENT_EXTRACTION_MACHINE_ID: recoveryMachineId };
+
+        if (!withKit) Object.assign(recoveryEnvironment, serviceSettings);
 
         const result = await inTerminal(args, [
           ...(withKit ? questions.slice(0, 1) : []),
           ...(withKit ? [] : [["Recovery kit output path (Enter for ", "\n"], ...questions] satisfies [string, string][]),
-        ], { ...terminalOptions, env: withKit ? env : { ...env, ...serviceSettings } });
+        ], { ...terminalOptions, env: recoveryEnvironment });
 
         try {
           passed(result);
@@ -1081,6 +1086,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
           }
 
           const recoveredConfig = await readFile(join(configurationRoot, "config.env"), "utf8");
+          expect(parseConfigurationValues(recoveredConfig).DOCUMENT_EXTRACTION_MACHINE_ID).toBe(recoveryMachineId);
           const pool = installerPool(recoveredConfig);
 
           try {
@@ -1665,19 +1671,23 @@ test("installed machines join with managed TLS on a separate interface, admit on
 
     passed(await joinTerminal(joinInstallArgs(fileJoin, ["--non-interactive", "--join-file", bundlePath]), [
       ["Join bundle passphrase: ", passphrase + "\n"],
-    ]));
+    ], { DOCUMENT_EXTRACTION_MACHINE_ID: "offline-peer" }));
+    const offlineId = parseMachineIdentity("offline-peer").id;
     const database = createPostgresMaintenanceDatabase(new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!));
 
     try {
+      expect(await database.db.get(`SELECT operator_name FROM machines WHERE id = $1`, offlineId)).toEqual({ operator_name: "offline-peer" });
       expect(await useMachineJoin(database.db, {
-        id: opened.bundle.id, kind: "file", peer: null, secret: opened.secret, now: new Date(),
+        id: offlineId, kind: "file", peer: null, secret: opened.secret, now: new Date(),
       })).toBe(false);
       await verifyExpiredJoins(database.db, opened.bundle, first.state);
+      passed(await command([fileJoin.launcher, "leave"]));
+      expect(await database.db.get(`SELECT revoked_at IS NOT NULL AS revoked, admitted_at IS NOT NULL AS admitted
+        FROM machine_joins WHERE id = $1`, offlineId)).toEqual({ revoked: true, admitted: false });
     } finally {
       await database.close();
     }
 
-    passed(await command([fileJoin.launcher, "leave"]));
     expect((await command([first.launcher, "leave"])).output).toContain("current recovery kit");
     passed(await command([first.launcher, "leave", "--confirm-recovery-kit"]));
   } finally {
@@ -2089,7 +2099,9 @@ test("with external services, a loopback join can issue a join after its issuer 
       ["DOCUMENT_EXTRACTION_POSTGRES_URL", "BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"].includes(key),
     ));
 
-    passed(await command(joinInstallArgs(first, ["--non-interactive"]), external));
+    passed(await command(joinInstallArgs(first, ["--non-interactive"]), { ...external, DOCUMENT_EXTRACTION_MACHINE_ID: "issuing-machine" }));
+    const firstSettings = parseConfigurationValues(await readFile(join(first.config, "config.env"), "utf8"));
+    expect(firstSettings.DOCUMENT_EXTRACTION_MACHINE_ID).toBe("issuing-machine");
     passed(await command([first.launcher, "remove-machine", providerConfig.DOCUMENT_EXTRACTION_MACHINE_ID!]));
     const loopback = ["Machine-to-machine address [", "127.0.0.1\n"] satisfies [string, string];
     const loadBalancer = ["Load balancer address [", "127.0.0.1\n"] satisfies [string, string];
@@ -2099,12 +2111,26 @@ test("with external services, a loopback join can issue a join after its issuer 
     ], await testJoinPort());
 
     passed(invitation);
-    const secondInstall = await joinTerminal(joinInstallArgs(second, ["--join", printedJoinCode(invitation.output)]), [loadBalancer]);
-    passed(secondInstall);
-    expect(secondInstall.answered).toBe(1);
+    passed(await command(joinInstallArgs(second, ["--non-interactive", "--join", printedJoinCode(invitation.output)]), {
+      DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "127.0.0.1", DOCUMENT_EXTRACTION_MACHINE_ID: "mac-studio",
+    }));
+    const secondSettings = parseConfigurationValues(await readFile(join(second.config, "config.env"), "utf8"));
+    expect(secondSettings.DOCUMENT_EXTRACTION_MACHINE_ID).toBe("mac-studio");
+    const status = await command([first.launcher, "status"]);
+    passed(status);
+    expect(status.output).toMatch(/mac-studio\s+http:\/\//);
+    passed(await command([second.launcher, "stop"]));
+
+    const foreground = await joinTerminal([second.launcher, "run"], [["LOCAL_RUNTIME_READY ", "\x03"]], {
+      DOCUMENT_EXTRACTION_MACHINE_ID: "invalid/override",
+    });
+
+    passed(foreground);
+    expect(foreground.answered).toBe(1);
+    passed(await command([second.launcher, "start"]));
     passed(await command([first.launcher, "leave"]));
 
-    const next = await joinTerminal([second.launcher, "add-machine"], [loadBalancer, loopback], await testJoinPort());
+    const next = await joinTerminal([second.launcher, "add-machine"], [loopback], await testJoinPort());
     passed(next);
     passed(await command(joinInstallArgs(third, ["--non-interactive", "--join", printedJoinCode(next.output)])));
     expect(await Bun.file(join(third.state, "tls/services-ca.pem")).exists()).toBe(false);

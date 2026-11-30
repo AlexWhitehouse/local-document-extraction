@@ -21,7 +21,7 @@ Use `document-extraction config set NAME=value` for sign-in providers, sign-up r
 Use these rules for all settings:
 
 - The file uses dotenv syntax. Do not `source` it as a shell script.
-- A shell environment variable overrides the machine settings file. PostgreSQL supplies installation-wide values after migration.
+- The installed launcher uses saved machine settings before falling back to shell environment variables. In a source checkout, shell environment variables override the machine settings file. PostgreSQL supplies installation-wide values after migration.
 - An empty optional value has the same effect as an unset value.
 - Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
 - Never put secrets in frontend files, source code, issue reports, or Git.
@@ -66,7 +66,7 @@ By default, the app accepts connections only from its own machine. To allow acce
 | `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. `HOST` is also accepted when no listen address is set. |
 | `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Private address or hostname advertised in the machine registry. `add-machine` configures it and uses it for managed services and the join listener. |
 | `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port used while an online join is available. The default is 8788. |
-| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. The installer assigns one for normal installs. A provisioned machine can use a Pod name or instance ID, or let the runtime generate a UUID. |
+| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. Set a name or UUID when installing, joining, restoring or recovering to save it in `config.env`. The installer assigns an ID when this setting is omitted. A provisioned machine can leave it unset and supply a Pod name or instance ID at launch. |
 | `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Time since the last heartbeat after which a machine is eligible for cleanup. Defaults to 10 minutes (`600000`). |
 
 When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
