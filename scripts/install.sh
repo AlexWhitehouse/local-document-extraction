@@ -78,6 +78,18 @@ done
 if [ -n "$archive$ref" ]; then
   [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || fail 'Local/source archives require --sha256 with 64 hexadecimal characters'
 fi
+supported_platforms='Supported platforms are macOS arm64 and glibc Linux x64 or arm64'
+host="$(uname -s):$(uname -m)"
+case "$host" in
+  Darwin:arm64|Darwin:aarch64) platform=darwin; architecture=aarch64 ;;
+  Darwin:x86_64|Darwin:amd64) fail "Intel macOS is unsupported. $supported_platforms" ;;
+  Linux:arm64|Linux:aarch64) platform=linux; architecture=aarch64 ;;
+  Linux:x86_64|Linux:amd64) platform=linux; architecture=x64-baseline ;;
+  *) fail "Unsupported platform $host. $supported_platforms" ;;
+esac
+if [ "$platform" = linux ] && ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+  fail "Linux requires glibc. $supported_platforms"
+fi
 for prerequisite in curl tar unzip ps; do
   command -v "$prerequisite" >/dev/null 2>&1 || fail "Install prerequisite: $prerequisite"
 done
@@ -88,20 +100,6 @@ elif command -v shasum >/dev/null 2>&1; then
 else
   fail 'Install sha256sum or shasum'
 fi
-case "$(uname -s)" in
-  Darwin) platform=darwin ;;
-  Linux)
-    platform=linux
-    if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
-      fail 'This installer currently supports glibc Linux. Other Linux variants need manual qualification.'
-    fi ;;
-  *) fail 'Supported systems are macOS and glibc Linux' ;;
-esac
-case "$(uname -m)" in
-  arm64|aarch64) architecture=aarch64 ;;
-  x86_64|amd64) architecture=x64-baseline ;;
-  *) fail 'Supported architectures are x86_64 and ARM64' ;;
-esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/document-extraction-install.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 download() { curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 --max-time 300 "$1" -o "$2"; }

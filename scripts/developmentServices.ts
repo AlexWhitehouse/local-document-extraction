@@ -5,6 +5,7 @@ import { developmentServicePaths } from "./developmentConfiguration";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { withManagementLock, writePrivateFile } from "./manageInstallation";
 import { installManagedBinaries } from "./managedServiceAssets";
+import { requireSupportedPlatform } from "./pdfium";
 import { checkServiceConnections, managedServiceSettings, startManagedServices } from "./managedServices";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
@@ -19,6 +20,7 @@ try {
     throw new Error("Usage: bun run services [start|stop|status|doctor]");
 
   if (command === "start") {
+    requireSupportedPlatform(process.platform, process.arch);
     await ensurePrivateStateDirectory(state, { recursive: true });
     await ensurePrivateStateDirectory(directory);
   }
@@ -62,7 +64,6 @@ try {
     } else {
       await installManagedBinaries(configuration.managedServices, binaries, {
         developmentCache: join(repository, ".local/service-downloads"),
-        rustfsIntelDirectory: process.env.DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR,
       });
 
       await startManagedServices(configuration, binaries);

@@ -1,8 +1,9 @@
 import { copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { isJsonObject, isString, parseJson } from "../shared/json";
+import { isJsonObject, parseJson } from "../shared/json";
 import type { ManagedService } from "../backend/src/localConfiguration";
+import { requireSupportedPlatform } from "./pdfium";
 
 const POSTGRES_VERSION = "19.0.0";
 
@@ -21,11 +22,6 @@ const targets = [
     rustfsHash: "4b8c7cf06c9b1c640bf48efdb92f0ab6857cac2836f591f3642c81d2d2f0813f",
   },
   {
-    platform: "darwin", arch: "x64", postgres: "x86_64-apple-darwin", rustfs: "macos-x86_64",
-    postgresHash: "f255a9c1a3489b4125794c7d2221ff6d82466d5da24876a3a9655c5a596e2efd",
-    rustfsHash: null,
-  },
-  {
     platform: "linux", arch: "arm64", postgres: "aarch64-unknown-linux-gnu", rustfs: "linux-aarch64-gnu",
     postgresHash: "256ae47d0e9e0e6e22586643e10ed554b54d5679b6f401ef63d09a0fbc3368d2",
     rustfsHash: "147ef56079be712a242c4db43866ab269a6441a14214d66bac7ed22ef5db419e",
@@ -40,7 +36,7 @@ const targets = [
 type Asset = {
   service: ManagedService;
   name: string;
-  sha256: string | null;
+  sha256: string;
   upstream: string;
 };
 
@@ -55,6 +51,7 @@ function assetsFor(target: (typeof targets)[number]): Asset[] {
 }
 
 function currentAssets() {
+  requireSupportedPlatform(process.platform, process.arch);
   const target = targets.find(({ platform, arch }) => platform === process.platform && arch === process.arch);
 
   if (!target) throw new Error(`Managed services are unavailable for ${process.platform}-${process.arch}.`);
@@ -82,19 +79,7 @@ async function download(url: string, output: string) {
   if (result.status !== 0) throw new Error(`Managed service download failed: ${url}`);
 }
 
-async function stageUpstream(asset: Asset, destination: string, cache: string, rustfsIntelDirectory?: string) {
-  if (!asset.sha256) {
-    if (!rustfsIntelDirectory) throw new Error("Supply the pinned RustFS Intel build with --rustfs-intel-dir.");
-    const file = join(rustfsIntelDirectory, asset.name);
-    const sha256 = (await Bun.file(`${file}.sha256`).text()).trim().split(/\s+/)[0];
-
-    if (!sha256 || !/^[a-f0-9]{64}$/.test(sha256)) throw new Error("Invalid RustFS Intel build checksum.");
-    await copyFile(file, destination);
-    await verify(destination, sha256, asset.name);
-
-    return sha256;
-  }
-
+async function stageUpstream(asset: Asset, destination: string, cache: string) {
   const cached = join(cache, asset.name);
 
   if (await Bun.file(cached).exists()) {
@@ -113,13 +98,11 @@ async function stageUpstream(asset: Asset, destination: string, cache: string, r
       await rm(temporary, { recursive: true, force: true });
     }
   }
-
-  return asset.sha256;
 }
 
 export async function packageManagedServices({
-  output, cache, currentOnly, rustfsIntelDirectory,
-}: { output: string; cache: string; currentOnly: boolean; rustfsIntelDirectory?: string }) {
+  output, cache, currentOnly,
+}: { output: string; cache: string; currentOnly: boolean }) {
   await mkdir(cache, { recursive: true });
   const assets = currentOnly ? currentAssets() : targets.flatMap(assetsFor);
   const checksums: Record<string, string> = {};
@@ -128,7 +111,8 @@ export async function packageManagedServices({
   try {
     for (const asset of assets) {
       const archive = join(temporary, asset.name);
-      checksums[asset.name] = await stageUpstream(asset, archive, cache, rustfsIntelDirectory);
+      await stageUpstream(asset, archive, cache);
+      checksums[asset.name] = asset.sha256;
     }
 
     for (const asset of assets) await rename(join(temporary, asset.name), join(output, asset.name));
@@ -140,7 +124,7 @@ export async function packageManagedServices({
 }
 
 type BinarySource =
-  | { developmentCache: string; rustfsIntelDirectory?: string }
+  | { developmentCache: string }
   | { manifest: string; assetsDirectory?: string; releaseUrl?: string };
 
 export async function installManagedBinaries(
@@ -149,8 +133,8 @@ export async function installManagedBinaries(
   source: BinarySource,
 ) {
   if (!services.length) return;
-  await mkdir(destination, { recursive: true, mode: 0o700 });
   const assets = currentAssets();
+  await mkdir(destination, { recursive: true, mode: 0o700 });
 
   const manifest = "manifest" in source
     ? parseJson(await Bun.file(source.manifest).text())
@@ -160,30 +144,26 @@ export async function installManagedBinaries(
     if (!services.includes(asset.service)) continue;
     const target = join(destination, asset.service);
 
-    const checksum = isJsonObject(manifest) ? manifest[asset.name] : asset.sha256;
+    if ("manifest" in source && (!isJsonObject(manifest) || manifest[asset.name] !== asset.sha256))
+      throw new Error(`The application release has no valid checksum for ${asset.name}.`);
 
-    if (isString(checksum) &&
-        (await Bun.file(join(target, ".archive")).text().catch(() => "")) === `${asset.name} ${checksum}`)
+    const stamp = `${asset.name} ${asset.sha256}`;
+
+    if ((await Bun.file(join(target, ".archive")).text().catch(() => "")) === stamp)
       continue;
     const temporary = await mkdtemp(join(destination, ".extract-"));
 
     try {
       const archive = join(temporary, asset.name);
 
-      let sha256: string;
-
       if ("developmentCache" in source) {
         await mkdir(source.developmentCache, { recursive: true });
-        sha256 = await stageUpstream(asset, archive, source.developmentCache, source.rustfsIntelDirectory);
+        await stageUpstream(asset, archive, source.developmentCache);
       } else {
-        if (!isString(checksum) || !/^[a-f0-9]{64}$/.test(checksum) || (asset.sha256 && checksum !== asset.sha256))
-          throw new Error(`The application release has no valid checksum for ${asset.name}.`);
-
         if (source.assetsDirectory) await copyFile(join(source.assetsDirectory, asset.name), archive);
         else if (source.releaseUrl) await download(`${source.releaseUrl}/${asset.name}`, archive);
         else throw new Error("Supply the managed service release assets with --service-assets.");
-        sha256 = checksum;
-        await verify(archive, sha256, asset.name);
+        await verify(archive, asset.sha256, asset.name);
       }
 
       const unpacked = join(temporary, "unpacked");
@@ -194,7 +174,7 @@ export async function installManagedBinaries(
         : spawnSync("unzip", ["-q", archive, "-d", unpacked], { stdio: "inherit" });
 
       if (result.status !== 0) throw new Error(`Could not extract ${asset.name}.`);
-      await Bun.write(join(unpacked, ".archive"), `${asset.name} ${sha256}`);
+      await Bun.write(join(unpacked, ".archive"), stamp);
       await rm(target, { recursive: true, force: true });
       await rename(unpacked, target);
     } finally {

@@ -136,7 +136,6 @@ try {
     output,
     cache: join(root, ".local/service-downloads"),
     currentOnly: args.includes("--service-platform-current"),
-    rustfsIntelDirectory: args.includes("--rustfs-intel-dir") ? resolve(option("--rustfs-intel-dir", "")) : undefined,
   });
 
   await writeFile(join(staging, SERVICE_ASSET_MANIFEST), checksums);

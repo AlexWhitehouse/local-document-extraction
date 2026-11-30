@@ -167,30 +167,7 @@ jobs:
             .scratch/ci/frontend/coverage/coverage-summary.json
             .scratch/ci/frontend/coverage/lcov.info
 
-  rustfs-macos-intel:
-    name: Build pinned RustFS for Intel macOS
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: macos-15-intel
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-      - name: Build RustFS from verified source
-        run: |
-          mkdir -p "$RUNNER_TEMP/rustfs-intel"
-          bash scripts/buildRustfsIntel.sh "$RUNNER_TEMP/rustfs-intel"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustfs-macos-intel-${{ github.run_attempt }}
-          if-no-files-found: error
-          compression-level: 0
-          path: ${{ runner.temp }}/rustfs-intel/
-
   package-release:
-    needs: rustfs-macos-intel
     name: Package release assets
     if: >-
       github.event_name != 'schedule' &&
@@ -223,12 +200,8 @@ jobs:
           restore-keys: release-build-${{ runner.os }}-${{ hashFiles('backend-go/go.sum', 'scripts/pdfium.ts') }}-
       - name: Require the project license before packaging
         run: test -s LICENSE
-      - uses: actions/download-artifact@v5
-        with:
-          name: rustfs-macos-intel-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/rustfs-intel
       - name: Package source and managed service release assets
-        run: bun run package:release --version "$RELEASE_VERSION" --rustfs-intel-dir "$RUNNER_TEMP/rustfs-intel"
+        run: bun run package:release --version "$RELEASE_VERSION"
         env:
           RELEASE_VERSION: ${{ inputs.release-version || 'development' }}
       - name: Upload release assets
@@ -250,7 +223,6 @@ jobs:
           - ubuntu-24.04
           - ubuntu-24.04-arm
           - macos-15
-          - macos-15-intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:

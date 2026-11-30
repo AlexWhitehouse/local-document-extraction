@@ -23,17 +23,20 @@ export const pdfiumTargets = [
   },
   {
     platform: "darwin",
-    architecture: "x64",
-    asset: "pdfium-mac-x64.tgz",
-    sha256: "933a85a138f6027243c56bff8676375c33ceeb767401389415ffc44d689ca85d",
-  },
-  {
-    platform: "darwin",
     architecture: "arm64",
     asset: "pdfium-mac-arm64.tgz",
     sha256: "e98679e052c07edbb5a627980902abb823d4b3f35744d877bd21668bd9fc13ab",
   },
 ] as const;
+
+export function requireSupportedPlatform(platform: string, architecture: string) {
+  const target = pdfiumTargets.find((candidate) => candidate.platform === platform && candidate.architecture === architecture);
+
+  if (!target)
+    throw new Error(`Unsupported platform ${platform}-${architecture}. Supported platforms are macOS arm64 and glibc Linux x64 or arm64.`);
+
+  return target;
+}
 
 export function pdfiumLibraryName(platform: string) {
   return platform === "darwin" ? "libpdfium.dylib" : "libpdfium.so";
@@ -41,9 +44,7 @@ export function pdfiumLibraryName(platform: string) {
 
 /** Places the library and its third-party licenses in destination. Downloads are cached and verified. */
 export async function installPdfium(platform: string, architecture: string, destination: string, cacheDirectory: string) {
-  const archive = pdfiumTargets.find((target) => target.platform === platform && target.architecture === architecture);
-
-  if (!archive) throw new Error(`PDFium is not packaged for ${platform}-${architecture}`);
+  const archive = requireSupportedPlatform(platform, architecture);
   const library = pdfiumLibraryName(archive.platform);
   const licenseDirectory = join(destination, PDFIUM_LICENSES_DIRECTORY);
   await mkdir(cacheDirectory, { recursive: true });

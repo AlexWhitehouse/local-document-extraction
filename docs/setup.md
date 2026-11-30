@@ -14,7 +14,7 @@ This guide follows the quick installation in the [README](../README.md). It cove
 
 ### Supported systems
 
-The installer supports **macOS** and **Linux distributions with glibc 2.36 or later**, including Debian 12 and Ubuntu 24.04. Supported processors are Intel/AMD (x64) and ARM (arm64). Installation requires Bash, `curl`, `tar`, `unzip`, and `ps`. The installer downloads its own Bun runtime. Release archives include the Go document processor and its PDFium renderer; a Go compiler is not needed for release installations. Source builds download a pinned, checksum-verified PDFium library once.
+The installer supports **macOS arm64** and **Linux x64 and arm64 with glibc 2.36 or later**, including Debian 12 and Ubuntu 24.04. Intel macOS is unsupported. Installation requires Bash, `curl`, `tar`, `unzip`, and `ps`. The installer downloads its own Bun runtime. Release archives include the Go document processor and its PDFium renderer; a Go compiler is not needed for release installations. Source builds download a pinned, checksum-verified PDFium library once.
 
 The installer uses your user account. It does not use `sudo` or install a system service. The app does not start automatically at login.
 
@@ -140,7 +140,7 @@ bun run start
 
 Open http://127.0.0.1:8787. Startup, account creation, and Template editing do not require a model or API key. Each Workspace requires a configured model before extraction.
 
-`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to use a different folder for the app and its managed services. Intel macOS requires the RustFS asset and its checksum from the pinned build script. Set `DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR` to that artifact directory.
+`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to use a different folder for the app and its managed services.
 
 For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
 

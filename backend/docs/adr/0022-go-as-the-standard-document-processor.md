@@ -19,7 +19,8 @@ generator are removed. Historical benchmark evidence remains labeled as historic
 
 Normal build/dev/test commands build the processor. Startup requires it and reports
 a missing binary rather than accepting work with no engine. Release archives bundle
-Linux/macOS x64/ARM64 binaries; source builds require the Go version in go.mod. The
+binaries for macOS arm64 and glibc Linux x64 and arm64, as specified in
+[ADR-0033](0033-supported-release-platforms.md). Source builds require the Go version in go.mod. The
 GO_PROCESSOR_BINARY setting overrides a path, not the processing architecture.
 
 Local concurrency always derives from CPU/RAM unless explicitly overridden. Provider

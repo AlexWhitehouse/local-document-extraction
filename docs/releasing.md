@@ -8,12 +8,12 @@ A release is qualified only after every required check passes **for its exact co
 
 For the commit to be tagged, verify these conditions:
 
-- [ ] CI passes on Linux x64, Linux arm64, and macOS arm64. It includes typecheck, lint, tests, coverage, build, dependency hygiene, native PDF rendering, and installer tests. Intel macOS requires a separate manual qualification run.
+- [ ] CI passes on Linux x64, Linux arm64, and macOS arm64. It includes typecheck, lint, tests, coverage, build, dependency hygiene, native PDF rendering, and installer tests. Intel macOS is unsupported.
 - [ ] Browser journeys pass with `bun run test:e2e` or the Linux Chromium CI job.
 - [ ] The complete Git history passes the secret scan.
 - [ ] A clean checkout without `.env` or `.local/` installs frozen dependencies and passes the root checks.
 - [ ] Fixtures pass installation, migration, email verification, and Workspace model setup. PDF and image extraction, export, shutdown, and restart also pass.
-- [ ] The installer passes on macOS and glibc Linux. Cases include first and repeated installs, custom directories, and paths with spaces. They also include occupied ports, invalid archives or checksums, download or build failures, and upgrades that preserve data.
+- [ ] The installer passes on macOS arm64 and glibc Linux x64 and arm64. Cases include first and repeated installs, custom directories, and paths with spaces. They also include occupied ports, invalid archives or checksums, download or build failures, and upgrades that preserve data.
 - [ ] Native canvas and PDF rendering pass on **each** advertised architecture. Results for x64 do not qualify arm64, or the reverse.
 - [ ] Stop, backup, and restore checks pass. Upgrades preserve both generated secrets.
 - [ ] The README and configuration guides match the settings and installer.
@@ -28,10 +28,10 @@ CI results qualify only the operating systems used by their runners. Record the 
 ## 2. Build the release locally (optional)
 
 ```bash
-bun run package:release --version vX.Y.Z --rustfs-intel-dir /path/to/rustfs-intel
+bun run package:release --version vX.Y.Z
 ```
 
-This command requires a clean, committed checkout. It writes the installer, application archive and checksum, and the verified PostgreSQL and RustFS archives to `dist/release/`. Release CI supplies the Intel RustFS artifact built by [the pinned source build](../scripts/buildRustfsIntel.sh). See the [RustFS license](licenses/rustfs-1.0.7.txt).
+This command requires a clean, committed checkout. It writes the installer, application archive and checksum, and the verified PostgreSQL and RustFS archives to `dist/release/`. See the [RustFS license](licenses/rustfs-1.0.7.txt).
 
 Without `--version`, the release name is `development`. This mode permits uncommitted changes for local installer tests and records them in release metadata. Pass `--service-platform-current` to package managed service assets for this host only. Never publish a `development` build.
 
