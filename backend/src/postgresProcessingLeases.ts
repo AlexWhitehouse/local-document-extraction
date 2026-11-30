@@ -123,7 +123,8 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       const startedAt = performance.now();
 
       return db.transaction(async (tx) => {
-        await tx.run("SET LOCAL synchronous_commit = off");
+        // The worker may keep a provider request open based on this renewal.
+        await tx.run("SET LOCAL synchronous_commit = on");
 
         // Revocation deletes this row. Take the same lock used by admission
         // before inspecting deletion intents or extending any lease.
