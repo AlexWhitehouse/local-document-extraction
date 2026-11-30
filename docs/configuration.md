@@ -185,7 +185,7 @@ On an installed app, run `document-extraction stop`, `document-extraction storag
 
 Setup provisions RustFS or accepts an existing S3-compatible installation bucket. Configure it with the [installation data settings](#installation-data-and-secrets). The bucket needs versioning and Object Lock disabled, and the runtime needs permissions to list the bucket and read, write and delete objects. Credentials can rotate. Keep the endpoint, bucket, prefix and addressing style fixed while using this installation.
 
-The runtime uses a 512 MiB reusable Source cache under `scratch/source-cache`. Removing this cache during operation causes a refetch the next time a file is needed. Working storage failures can prevent uploads and processing until the bucket returns. Existing results remain available.
+Each machine keeps a 512 MiB reusable Source cache under `scratch/source-cache`. Workspace and Document deletions clear that Workspace's cache entries on connected machines. Each runtime clears its cache before serving and when its PostgreSQL event listener reconnects, so missed deletion notifications do not leave stale entries. Removing cached files causes any Sources still needed to be fetched from object storage. Working storage failures can prevent uploads and processing until the bucket returns. Existing results remain available.
 
 ### Workspace buckets
 
