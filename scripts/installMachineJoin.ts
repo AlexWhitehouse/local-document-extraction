@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
 import { detectedMachineAddress, localMachineAddress } from "../backend/src/machineAddresses";
-import { servicesCaFile } from "../backend/src/managedServiceCertificates";
+import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
 import { useMachineJoin } from "../backend/src/postgresMachineJoins";
@@ -45,7 +45,7 @@ async function checkJoin(bundle: JoinBundle, state: string, secret: string | und
 
     if (!grant?.accepted) throw new Error("This machine join expired, was used, or was revoked.");
     const latency = await postgresRoundTrip(postgresUrl);
-    await checkS3BucketPolicy(objectStorage, bundle.storageTls ? bundle.serviceCa ?? undefined : undefined);
+    await checkS3BucketPolicy(objectStorage);
 
     if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
 

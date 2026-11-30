@@ -1,5 +1,6 @@
 import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
 import { renewServiceCertificates } from "./managedServiceCertificates";
+import { createServicesTrustSync, registerWithServicesTrust } from "./managedServiceCaRotation";
 import { reloadManagedPostgres } from "./localManagedServiceResources";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
@@ -273,6 +274,13 @@ const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 const machineId = configuration.machineId ?? crypto.randomUUID();
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
+
+const usesServicesCa = configuration.joinedManagedPostgres || configuration.joinedManagedObjects ||
+  (configuration.machineAddress !== undefined && configuration.managedServices.length > 0);
+
+const syncServicesTrust = usesServicesCa
+  ? createServicesTrustSync(maintenancePostgres.db, configuration, machineId)
+  : undefined;
 
 async function currentMachineState() {
   const state = await machineRegistry.readiness(machineId, coordination.release);
@@ -616,12 +624,16 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
     workspaceConcurrencyLimits.clear();
     localExtractionQueue.recheckWorkspaceLimits();
     localExtractionRunner.renewActiveClaims();
-    await Promise.all([reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate()]);
+    await Promise.all([
+      reloadInstallationSettings(), localProductStoreRegistry.refresh(), localLiveUpdateHub.revalidate(), syncServicesTrust?.(),
+    ]);
   },
   async event(event) {
     const occurredAt = new Date().toISOString();
 
     switch (event.kind) {
+      case "servicesCa":
+        return syncServicesTrust?.();
       case "settings":
         return reloadInstallationSettings();
       case "model":
@@ -711,7 +723,11 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
   };
 });
 
-await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
+await registerWithServicesTrust(maintenancePostgres.db, stateDirectory, usesServicesCa, () =>
+  machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release }),
+);
+
+await syncServicesTrust?.().catch((error) => console.warn("Managed services trust synchronization failed", error));
 
 let interruptedDeparture: Promise<void> | undefined;
 
@@ -820,7 +836,7 @@ const machineHeartbeat = setInterval(() => {
   if (departing || shutdownObserved) return;
 
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
-    if (registered) await currentMachineState();
+    if (registered) await Promise.all([currentMachineState(), syncServicesTrust?.()]);
     else beginDeparture();
   }).catch((error) => console.warn("Machine heartbeat failed", error));
 }, 15_000);

@@ -3,7 +3,8 @@ import { X509Certificate } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureServicesCa, serviceCertificateWarnings, servicesCaFile } from "./managedServiceCertificates";
+import { ensureServicesCa, serviceCertificateWarnings } from "./managedServiceCertificates";
+import { servicesCaFile } from "./managedServiceTrustPath";
 
 test("warns about the services CA starting one year before it expires", async () => {
   const state = await mkdtemp(join(tmpdir(), "de-ca-expiry-"));

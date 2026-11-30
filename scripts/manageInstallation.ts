@@ -437,6 +437,27 @@ async function manage() {
     return;
   }
 
+  if (command === "rotate-ca") {
+    const child = spawn(installation.bun, [
+      "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/rotateServicesCa.ts"), ...args,
+    ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+    const interrupt = () => child.kill("SIGINT");
+    const terminate = () => child.kill("SIGTERM");
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
+
+    try {
+      const [status, signal] = await once(child, "exit");
+      process.exitCode = status ?? (signal === "SIGINT" ? 130 : 143);
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", terminate);
+    }
+
+    return;
+  }
+
   await withManagementLock(root, async () => {
     switch (command) {
       case "start":
@@ -510,7 +531,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

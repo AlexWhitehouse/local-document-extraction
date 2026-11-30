@@ -8,7 +8,7 @@ import { isMachineAddress } from "./machineAddresses";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
 import { parsePostgresUrl } from "./postgresConnection";
-import { servicesCaFile } from "./managedServiceCertificates";
+import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
 export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;

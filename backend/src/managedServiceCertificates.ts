@@ -2,11 +2,12 @@ import { execFile } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { ManagedService } from "./localConfiguration";
 import { isMachineAddress } from "./machineAddresses";
 import { ensurePrivateStateDirectory, hasFilesystemErrorCode } from "./localStatePaths";
+import { servicesCaFile } from "./managedServiceTrustPath";
 
 const openssl = promisify(execFile);
 
@@ -14,12 +15,22 @@ const renewalWindow = 30 * 24 * 60 * 60_000;
 
 const caRenewalWindow = 365 * 24 * 60 * 60_000;
 
-export function servicesCaFile(state: string) {
-  return join(state, "tls/services-ca.pem");
-}
-
 function caKeyFile(state: string) {
   return join(state, "tls/services-ca.key");
+}
+
+function rotationDirectory(state: string) {
+  return join(state, "tls/.ca-rotation");
+}
+
+function activeSigner(state: string) {
+  return { certificate: servicesCaFile(state), key: caKeyFile(state) };
+}
+
+function replacementSigner(state: string) {
+  const directory = rotationDirectory(state);
+
+  return { certificate: join(directory, "ca.pem"), key: join(directory, "ca.key") };
 }
 
 export function serviceCertificateFiles(state: string, service: ManagedService) {
@@ -64,9 +75,11 @@ export async function writeJoinCertificate(directory: string, address: string) {
   return { certificate: await readFile(certificate, "utf8"), key: await readFile(key, "utf8") };
 }
 
-export async function ensureServicesCa(state: string) {
-  const certificate = servicesCaFile(state);
-  const key = caKeyFile(state);
+export function ensureServicesCa(state: string) {
+  return ensureSigner(activeSigner(state), "Document Extraction Services CA");
+}
+
+async function ensureSigner({ certificate, key }: ReturnType<typeof activeSigner>, commonName: string) {
 
   if (await readCertificate(certificate)) {
     if (!(await Bun.file(key).exists())) throw new Error("The installation services CA private key is missing.");
@@ -74,7 +87,7 @@ export async function ensureServicesCa(state: string) {
     return;
   }
 
-  const directory = join(state, "tls");
+  const directory = dirname(certificate);
   await ensurePrivateStateDirectory(directory);
   const stage = await mkdtemp(join(directory, ".ca-"));
 
@@ -84,7 +97,7 @@ export async function ensureServicesCa(state: string) {
     const stagedCertificate = join(stage, "ca.pem");
     await writeFile(config, "[req]\ndistinguished_name=dn\nx509_extensions=extensions\n[dn]\n[extensions]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n");
     await runOpenSsl(["req", "-x509", "-newkey", "rsa:3072", "-nodes", "-sha256", "-days", "3650",
-      "-subj", "/CN=Document Extraction Services CA", "-config", config, "-keyout", stagedKey, "-out", stagedCertificate]);
+      "-subj", `/CN=${commonName}`, "-config", config, "-keyout", stagedKey, "-out", stagedCertificate]);
     await chmod(stagedKey, 0o600);
     await rename(stagedKey, key);
     await rename(stagedCertificate, certificate);
@@ -93,16 +106,82 @@ export async function ensureServicesCa(state: string) {
   }
 }
 
+export async function readServicesCa(state: string) {
+  return readOptionalCertificateFile(servicesCaFile(state));
+}
+
+async function readOptionalCertificateFile(path: string) {
+  return readFile(path, "utf8").catch((error) => {
+    if (hasFilesystemErrorCode(error, "ENOENT")) return null;
+    throw error;
+  });
+}
+
+export function readReplacementServicesCa(state: string) {
+  return readOptionalCertificateFile(replacementSigner(state).certificate);
+}
+
+export async function stageServicesCa(state: string) {
+  await ensureSigner(replacementSigner(state), `Document Extraction Services CA ${crypto.randomUUID()}`);
+
+  return readFile(replacementSigner(state).certificate, "utf8");
+}
+
+async function replacePrivateFile(path: string, contents: string) {
+  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
+
+  try {
+    await writeFile(temporary, contents, { mode: 0o600, flag: "wx", flush: true });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+export async function installServicesTrust(state: string, bundle: string) {
+  if (await readServicesCa(state) !== bundle) await replacePrivateFile(servicesCaFile(state), bundle);
+}
+
+export async function promoteServicesCaKey(state: string) {
+  await replacePrivateFile(caKeyFile(state), await readFile(replacementSigner(state).key, "utf8"));
+}
+
+export function discardReplacementServicesCa(state: string) {
+  return rm(rotationDirectory(state), { recursive: true, force: true });
+}
+
+export function hasServicesCaKey(state: string) {
+  return Bun.file(caKeyFile(state)).exists();
+}
+
 export async function renewServiceCertificates(
   state: string, services: ManagedService[], addresses: string[], now = Date.now(),
 ) {
+  // Rotation owns service certificate writes until its new signing key is promoted or discarded.
+  if (await readReplacementServicesCa(state)) return [];
+
+  return issueServiceCertificates(state, services, addresses, activeSigner(state), now, true);
+}
+
+export function reissueServiceCertificates(state: string, services: ManagedService[], addresses: string[]) {
+  return issueServiceCertificates(state, services, addresses, replacementSigner(state), Date.now(), false);
+}
+
+async function issueServiceCertificates(
+  state: string, services: ManagedService[], addresses: string[], signer: ReturnType<typeof activeSigner>, now: number,
+  checkForRotation: boolean,
+) {
   const renewed: ManagedService[] = [];
+  const ca = await readCertificate(signer.certificate);
+
+  if (!ca) throw new Error("The installation services CA certificate is missing.");
 
   for (const service of services) {
     const { directory, key, certificate } = serviceCertificateFiles(state, service);
     const current = await readCertificate(certificate);
 
-    if (current && await Bun.file(key).exists() && Date.parse(current.validTo) - now > renewalWindow && addresses.every((address) =>
+    if (current && current.verify(ca.publicKey) && await Bun.file(key).exists() &&
+      Date.parse(current.validTo) - now > renewalWindow && addresses.every((address) =>
       isIP(address) ? current.checkIP(address) : current.checkHost(address),
     )) continue;
     await ensurePrivateStateDirectory(directory);
@@ -118,7 +197,9 @@ export async function renewServiceCertificates(
       if (!existingKey) await runOpenSsl(["genrsa", "-out", signingKey, "2048"]);
       await runOpenSsl(["req", "-new", "-key", signingKey, "-subj", "/CN=Document Extraction Service", "-out", request]);
       await writeFile(extensions, `basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=${namesExtension(addresses)}\n`);
-      await runOpenSsl(["x509", "-req", "-in", request, "-CA", servicesCaFile(state), "-CAkey", caKeyFile(state),
+
+      if (checkForRotation && await readReplacementServicesCa(state)) return renewed;
+      await runOpenSsl(["x509", "-req", "-in", request, "-CA", signer.certificate, "-CAkey", signer.key,
         "-set_serial", `0x${crypto.randomUUID().replaceAll("-", "")}`, "-days", "365", "-sha256", "-extfile", extensions, "-out", next]);
 
       if (!existingKey) {
@@ -126,6 +207,7 @@ export async function renewServiceCertificates(
         await rename(signingKey, key);
       }
 
+      if (checkForRotation && await readReplacementServicesCa(state)) return renewed;
       await rename(next, certificate);
       renewed.push(service);
     } finally {

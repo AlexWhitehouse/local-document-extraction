@@ -9,6 +9,7 @@ export const eventChannels = {
   deletion: "de_deletion_abort",
   relocation: "de_relocation",
   settings: "de_installation_settings",
+  servicesCa: "de_services_ca",
 } as const;
 
 type EventIds = {
@@ -19,6 +20,7 @@ type EventIds = {
   deletion: { workspaceId: string; documentId?: string };
   relocation: { machineId: string };
   settings: { installationId: string };
+  servicesCa: { rotationId: string };
 };
 
 type EventKind = keyof EventIds;
@@ -48,11 +50,13 @@ function parseEvent(channel: string, payload: string): InstallationEvent | undef
   }
 
   if (!isJsonObject(ids)) return;
-  const { workspaceId, jobId, documentId, machineId, installationId } = ids;
+  const { workspaceId, jobId, documentId, machineId, installationId, rotationId } = ids;
 
   if (channel === eventChannels.relocation && isString(machineId)) return { kind: "relocation", machineId };
 
   if (channel === eventChannels.settings && isString(installationId)) return { kind: "settings", installationId };
+
+  if (channel === eventChannels.servicesCa && isString(rotationId)) return { kind: "servicesCa", rotationId };
 
   if (!isString(workspaceId)) return;
 
