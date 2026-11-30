@@ -1,3 +1,4 @@
+import { postgresJoinMigration } from "./postgresJoinMigration";
 import { postgresEventsMigration } from "./postgresEventsMigration";
 import { installationRelease } from "./localConfiguration";
 import { postgresRuntimeMigration, postgresScheduledItemsMigration } from "./postgresRuntimeMigration";
@@ -20,5 +21,6 @@ export function migratePostgresInstallation(url: URL, installationSecret: string
     postgresRuntimeMigration,
     postgresScheduledItemsMigration,
     postgresEventsMigration,
+    postgresJoinMigration,
   ], installationRelease(environment));
 }
