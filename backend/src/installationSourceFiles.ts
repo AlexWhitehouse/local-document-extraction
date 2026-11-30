@@ -31,6 +31,8 @@ export function createInstallationSourceFiles({
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
   deleteObjectImmediately: (key: string) => Promise<void>;
+  clearCache(): Promise<void>;
+  eraseWorkspaceCache(workspaceId: string): Promise<void>;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
   sweepStaging(runItem?: RunScheduledItem): Promise<void>;
 } {
@@ -47,6 +49,10 @@ export function createInstallationSourceFiles({
   };
 
   const cacheEntry = (key: string) => ({ key: qualified(key), scope: `${prefix}workspaces/${key.split("/")[1]}/` });
+
+  const workspaceScope = (workspaceId: string) => `workspaces/${identifier(workspaceId)}/`;
+
+  const eraseWorkspaceCache = (workspaceId: string) => cache.eraseScope(prefix + workspaceScope(workspaceId));
 
   const bytes = async (key: string) => {
     try {
@@ -72,6 +78,7 @@ export function createInstallationSourceFiles({
 
   const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
     const object = qualified(key);
+    const cacheRevision = cache.revision;
 
     try {
       await objects.put({ key: object, file, mimeType });
@@ -80,10 +87,10 @@ export function createInstallationSourceFiles({
       throw error;
     }
 
-    if (localPath) await cache.remember(cacheEntry(key), localPath, file.size).catch(() => {});
+    if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
   };
 
-  const fileFor = async (key: string, path: string): Promise<boolean> => {
+  const fileFor = async (key: string, path: string, cacheRevision: number): Promise<boolean> => {
     const entry = cacheEntry(key);
 
     if (await cache.pin(entry, path)) return true;
@@ -98,19 +105,20 @@ export function createInstallationSourceFiles({
     if (!value) return false;
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await writeFile(path, new Uint8Array(value), { mode: 0o600 });
-    await cache.remember(entry, path, value.byteLength).catch(() => {});
+    await cache.remember(entry, path, value.byteLength, cacheRevision).catch(() => {});
 
     return true;
   };
 
   const resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]> = async (key, directory) => {
     const path = join(directory, `source-${crypto.randomUUID()}`);
+    const cacheRevision = cache.revision;
 
     if (key.endsWith("/source.pdfview")) {
       const packedPath = `${path}.pdfview`;
 
       try {
-        if (!await fileFor(key, packedPath)) return { path, identity: key };
+        if (!await fileFor(key, packedPath, cacheRevision)) return { path, identity: key };
         const packed = unpackPdfView(await Bun.file(packedPath).arrayBuffer());
 
         await writeFile(path, packed.pdf, { mode: 0o600 });
@@ -122,7 +130,7 @@ export function createInstallationSourceFiles({
     }
 
     const view = await readLegacyView(key);
-    await fileFor(view ? backingKey(key) : key, path);
+    await fileFor(view ? backingKey(key) : key, path, cacheRevision);
 
     return view ? { path, ...view } : { path, identity: key };
   };
@@ -167,6 +175,8 @@ export function createInstallationSourceFiles({
   return {
     objects,
     deleteObjectImmediately: storage.delete,
+    clearCache: cache.clear,
+    eraseWorkspaceCache,
     newJobKey,
     workingObjectKey: qualified,
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
@@ -198,10 +208,10 @@ export function createInstallationSourceFiles({
     resolveProcessingSource,
     delete: remove,
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {
-      const workspace = `workspaces/${identifier(workspaceId)}/`;
+      const workspace = workspaceScope(workspaceId);
       await erasePrefix(workspace + "working/", run);
       await erasePrefix(workspace + "staging/", run);
-      await run(() => cache.eraseScope(prefix + workspace));
+      await run(() => eraseWorkspaceCache(workspaceId));
     },
     open,
     async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {

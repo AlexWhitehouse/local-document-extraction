@@ -18,7 +18,8 @@ function fingerprint(value: string) {
 /** Published files are immutable. A job pins one with a hard link in its own active directory. */
 export function createSourceScratchCache(stateDirectory: string, maxBytes: number) {
   const root = join(stateDirectory, SOURCE_CACHE_DIRECTORY);
-  let publications = Promise.resolve();
+  let mutations = Promise.resolve();
+  let revision = 0;
 
   const names = () => readdir(root).catch((error) => {
     if (hasFilesystemErrorCode(error, "ENOENT")) return [];
@@ -27,7 +28,12 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
 
   const cachePath = ({ scope, key }: CacheEntry) => join(root, `${fingerprint(scope)}-${fingerprint(key)}`);
 
-  const ready = evict();
+  function mutate(work: () => Promise<void>) {
+    const next = mutations.then(work);
+    mutations = next.catch(() => {});
+
+    return next;
+  }
 
   async function evict() {
     const inventory = await names();
@@ -67,8 +73,11 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
   }
 
   return {
+    get revision() {
+      return revision;
+    },
     async pin(key: CacheEntry, path: string): Promise<boolean> {
-      await ready;
+      await mutations;
 
       try {
         await link(cachePath(key), path);
@@ -80,12 +89,14 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
         throw error;
       }
     },
-    async remember(key: CacheEntry, path: string, size: number) {
+    async remember(key: CacheEntry, path: string, size: number, startedAt = revision) {
       if (size > maxBytes) return;
-      await ready;
       const cached = cachePath(key);
 
-      const publication = publications.then(async () => {
+      await mutate(async () => {
+        // A download or upload already in progress can outlast cache erasure.
+        if (startedAt !== revision) return;
+
         try {
           await mkdir(root, { recursive: true, mode: 0o700 });
           await link(path, cached).catch((error) => {
@@ -100,21 +111,23 @@ export function createSourceScratchCache(stateDirectory: string, maxBytes: numbe
         // after linking, so the last concurrent publisher accounts for all surviving entries.
         await evict();
       });
-
-      publications = publication.catch(() => {});
-      await publication;
     },
     async remove(key: CacheEntry) {
-      await ready;
-      await rm(cachePath(key), { force: true });
+      await mutate(() => rm(cachePath(key), { force: true }));
     },
     async eraseScope(scope: string) {
-      await ready;
+      revision++;
       const prefix = fingerprint(scope) + "-";
 
-      for (const name of await names()) {
-        if (name.startsWith(prefix)) await rm(join(root, name), { force: true });
-      }
+      await mutate(async () => {
+        for (const name of await names()) {
+          if (name.startsWith(prefix)) await rm(join(root, name), { force: true });
+        }
+      });
+    },
+    async clear() {
+      revision++;
+      await mutate(() => rm(root, { recursive: true, force: true }));
     },
   };
 }

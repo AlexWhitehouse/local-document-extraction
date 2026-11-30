@@ -1,3 +1,4 @@
+import { postgresEventPublisher } from "./installationEvents";
 import { workspaceObjectCleanupIsHeld } from "./postgresInstallationObjects";
 import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase } from "./postgresConnection";
 
@@ -103,6 +104,7 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
         if (phase !== "database") throw new Error("Workspace Source erasure has not finished");
 
         await tx.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", claim.workspace_id);
+        await postgresEventPublisher(tx)({ kind: "deletion", workspaceId: claim.workspace_id });
       });
     },
     retry(claim: DeletionClaim, delay: number) {

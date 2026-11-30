@@ -148,6 +148,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     const source = sourceMetadata ?? await store.getProcessingSource(ownerId);
 
     if (!source) throw new SourceObjectMissingError();
+    signal.throwIfAborted();
 
     const resolved = options.sourceFiles.resolveProcessingSource
       ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory)
@@ -500,6 +501,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
           const artifactFile = Bun.file(temporaryPath);
+          signal.throwIfAborted();
 
           const sourceFileKey = reuseOriginal
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
