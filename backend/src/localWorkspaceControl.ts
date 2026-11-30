@@ -91,7 +91,8 @@ export type InvitationEmailAttempt = {
 };
 
 export type LocalWorkspaceControl = {
-  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string, recentCutoffMs: number): Promise<InvitationEmailAttempt[]>;
+  invitationEmailAttempts(invitationId: string, workspaceId: string, recentCutoffMs: number): Promise<InvitationEmailAttempt[]>;
+  invitationEmailActorLimitAttempt(actorUserId: string, recentCutoffMs: number): Promise<string | null>;
   recordInvitationEmailAttempt(input: InvitationEmailAttempt): Promise<void>;
   refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<LocalWorkspaceInvitation>;
   canCreateWorkspaces(userId: string): Promise<boolean>;
@@ -178,16 +179,42 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
   }
 
   return {
-    invitationEmailAttempts: async (invitationId, workspaceId, actorUserId, recentCutoffMs) => {
-      const cutoff = new Date(recentCutoffMs).toISOString();
+    invitationEmailAttempts: (invitationId, workspaceId, recentCutoffMs) =>
+      database.forWorkspace(workspaceId).all<InvitationEmailAttempt>(`SELECT * FROM workspace_invitation_email_attempts
+        WHERE invitation_id = $1 OR attempted_at > $2 ORDER BY attempted_at`, invitationId, new Date(recentCutoffMs).toISOString()),
+    invitationEmailActorLimitAttempt: async (actorUserId, recentCutoffMs) => {
+      const threshold = await database.get<{ attempted_at: string }>(`
+        SELECT attempted_at FROM (
+          SELECT attempted_at, SUM(attempts) OVER (ORDER BY attempted_at DESC) AS total
+          FROM actor_invitation_email_quota WHERE actor_user_id = $1 AND attempted_at > $2
+        ) AS quota WHERE total >= 50 ORDER BY attempted_at DESC LIMIT 1
+      `, actorUserId, new Date(recentCutoffMs).toISOString());
 
-      return database.all<InvitationEmailAttempt>("SELECT * FROM list_invitation_delivery_attempts($1, $2, $3, $4)", workspaceId, invitationId, actorUserId, cutoff);
+      return threshold?.attempted_at ?? null;
     },
-    recordInvitationEmailAttempt: async (input) => {
-      const attempts = database.forWorkspace(input.workspace_id);
-      await attempts.run("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < $1 ORDER BY attempted_at LIMIT 500)", new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString());
-      await attempts.run("INSERT INTO workspace_invitation_email_attempts (id, workspace_id, invitation_id, actor_user_id, \"trigger\", outcome, attempted_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(id) DO UPDATE SET outcome = excluded.outcome", input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
-    },
+    recordInvitationEmailAttempt: (input) => database.forWorkspace(input.workspace_id).transaction(async (attempts) => {
+      const cutoff = new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString();
+      await attempts.run(`DELETE FROM workspace_invitation_email_attempts WHERE id IN (
+        SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < $1 ORDER BY attempted_at LIMIT 500
+      )`, cutoff);
+
+      const inserted = await attempts.run(`INSERT INTO workspace_invitation_email_attempts
+        (id, workspace_id, invitation_id, actor_user_id, "trigger", outcome, attempted_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(id) DO NOTHING
+      `, input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
+
+      if (!inserted) {
+        await attempts.run("UPDATE workspace_invitation_email_attempts SET outcome = $1 WHERE id = $2", input.outcome, input.id);
+      } else if (input.outcome !== "rate_limited") {
+        await attempts.run(`INSERT INTO actor_invitation_email_quota (actor_user_id, attempted_at, attempts)
+          VALUES ($1, $2, 1) ON CONFLICT (actor_user_id, attempted_at) DO UPDATE
+          SET attempts = actor_invitation_email_quota.attempts + 1
+        `, input.actor_user_id, input.attempted_at);
+        await attempts.run(`DELETE FROM actor_invitation_email_quota WHERE (actor_user_id, attempted_at) IN (
+          SELECT actor_user_id, attempted_at FROM actor_invitation_email_quota WHERE attempted_at < $1 ORDER BY attempted_at LIMIT 500
+        )`, new Date(Date.now() - 24 * 60 * 60_000).toISOString());
+      }
+    }),
     refreshInvitation: (input) => changeWorkspaceControl(scoped(input), async (connection) => decorate(await refreshInvitation(connection, input))),
     canCreateWorkspaces: access.canCreateWorkspaces,
     acceptInvitation: (input) => forInvitation(input.invitationId, (connection) => acceptInvitation(connection, input)),

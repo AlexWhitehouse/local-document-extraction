@@ -62,6 +62,7 @@ export type LocalSourceObjectManifest = {
   markDeleting(input: { objectKey: string; workspaceId?: string; notBefore?: string }): Promise<void>;
   markJobDeleting(input: { workspaceId: string; jobId: string }): Promise<void>;
   markOwnerDeleting(input: { workspaceId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): Promise<void>;
+  hasWorkspaceObjects(workspaceId: string): Promise<boolean>;
   markWorkspaceDeleting(input: { workspaceId: string }): Promise<void>;
   /** Destinations with due deletions, earliest due first. */
   dueDestinations(input: { now: string }): Promise<string[]>;
@@ -183,6 +184,8 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
     markOwnerDeleting: async ({ workspaceId, ownerKind, ownerId }) => {
       await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "owner_kind = $3 AND owner_id = $4", ownerKind, ownerId);
     },
+    hasWorkspaceObjects: async (workspaceId) =>
+      Boolean(await database.forWorkspace(workspaceId).get("SELECT 1 FROM source_object_manifest LIMIT 1")),
     markWorkspaceDeleting: async ({ workspaceId }) => {
       await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "workspace_id = $3", workspaceId);
     },

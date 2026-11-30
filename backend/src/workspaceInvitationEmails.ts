@@ -27,7 +27,7 @@ export function createWorkspaceInvitationEmails(input: {
 
   async function limit(invitation: LocalWorkspaceInvitation, trigger: "create" | "resend", actorUserId: string, now: number): Promise<number | null | undefined> {
     const cutoff = now - INVITATION_EMAIL_QUOTA_WINDOW_MS;
-    const attempts = await control.invitationEmailAttempts(invitation.id, invitation.workspace_id, actorUserId, cutoff);
+    const attempts = await control.invitationEmailAttempts(invitation.id, invitation.workspace_id, cutoff);
     const waits: number[] = [];
 
     if (trigger === "resend") {
@@ -40,12 +40,12 @@ export function createWorkspaceInvitationEmails(input: {
     }
 
     const recent = attempts.filter((attempt) => attempt.outcome !== "rate_limited" && Date.parse(attempt.attempted_at) > cutoff);
-    const workspaceLimitAttempt = recent.filter((attempt) => attempt.workspace_id === invitation.workspace_id).at(-20);
-    const actorLimitAttempt = recent.filter((attempt) => attempt.actor_user_id === actorUserId).at(-50);
+    const workspaceLimitAttempt = recent.at(-20);
+    const actorLimitAttempt = await control.invitationEmailActorLimitAttempt(actorUserId, cutoff);
 
     if (workspaceLimitAttempt) waits.push(Date.parse(workspaceLimitAttempt.attempted_at) - cutoff);
 
-    if (actorLimitAttempt) waits.push(Date.parse(actorLimitAttempt.attempted_at) - cutoff);
+    if (actorLimitAttempt) waits.push(Date.parse(actorLimitAttempt) - cutoff);
 
     const wait = Math.max(0, ...waits);
 

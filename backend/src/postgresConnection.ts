@@ -399,6 +399,26 @@ export async function listEvaluationCleanupWorkspaces(ownerUrl: URL): Promise<st
   }
 }
 
+/** Removes a deleted Workspace's MCP grants and their OAuth provider references atomically. */
+export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    await transaction(pool, async (client) => {
+      // Delete the provider's grant references before deleting the IDs they use.
+      for (const table of ['"oauthRefreshToken"', '"oauthAccessToken"', '"oauthConsent"']) {
+        await client.query(`DELETE FROM ${table}
+          WHERE "referenceId" IN (SELECT id FROM mcp_grants WHERE workspace_id = $1)
+        `, [workspaceId]);
+      }
+
+      await client.query("DELETE FROM mcp_grants WHERE workspace_id = $1", [workspaceId]);
+    });
+  } finally {
+    await pool.end();
+  }
+}
+
 /** Tables are supplied in dependent-first order by the migrations that own them. */
 export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[]) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });

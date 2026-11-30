@@ -8,6 +8,7 @@ import { nowIso } from "./lib/ids";
 
 export type LocalWorkspaceDeletion = {
   deleteWorkspace(input: { workspaceId: string; userId: string; assertAuthorized?: () => Promise<void>; commit?: (work: () => Promise<void>) => Promise<void> }): Promise<void>;
+  eraseRevokedWorkspace(workspaceId: string): Promise<boolean>;
   reconcileInterruptedDeletions(): Promise<void>;
 };
 
@@ -17,10 +18,11 @@ export function createLocalWorkspaceDeletion({
   workspaceProductOperations,
   productStoreRegistry,
   sourceObjectManifest,
+  hasPendingSourceObjects,
   sourceStorageDestinations,
   onWorkspaceAccessRevoked,
   onWorkspaceErased,
-  eraseWorkspaceProductData,
+  eraseWorkspaceData,
   now = Date.now,
 }: {
   sourceFileStore: LocalSourceFileStore;
@@ -29,13 +31,15 @@ export function createLocalWorkspaceDeletion({
   productStoreRegistry?: LocalWorkspaceProductStoreRegistry;
   /** Remote originals are released to background cleanup; logical deletion never waits on remote storage. */
   sourceObjectManifest?: Pick<LocalSourceObjectManifest, "markWorkspaceDeleting">;
+  /** Keeps the deletion intent while retained originals and their retry records still exist. */
+  hasPendingSourceObjects?: (workspaceId: string) => Promise<boolean>;
   /** The Workspace's own buckets stop taking uploads but stay known until cleanup has emptied them. */
   sourceStorageDestinations?: Pick<LocalSourceStorageDestinations, "retireWorkspace">;
   onWorkspaceAccessRevoked?: (input: { workspaceId: string; reason: "workspace_access"; occurredAt: string }) => void;
   /** Runs once the Workspace's product data and Source files have been erased. */
   onWorkspaceErased?: (workspaceId: string) => void;
   now?: () => number;
-  eraseWorkspaceProductData?: (workspaceId: string) => Promise<void>;
+  eraseWorkspaceData?: (workspaceId: string) => Promise<void>;
 }): LocalWorkspaceDeletion {
   const erasing = new Set<string>();
   const retries = new Map<string, { attempts: number; nextAttemptAt: number }>();
@@ -53,18 +57,15 @@ export function createLocalWorkspaceDeletion({
       await sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
       await sourceStorageDestinations?.retireWorkspace(workspaceId);
 
-      const results = await Promise.allSettled([
-        eraseWorkspaceProductData?.(workspaceId),
-        sourceFileStore.eraseWorkspace(workspaceId),
-      ]);
+      if (await hasPendingSourceObjects?.(workspaceId)) return false;
 
-      for (const result of results) {
-        if (result.status === "rejected") throw result.reason;
-      }
-
+      await sourceFileStore.eraseWorkspace(workspaceId);
+      await eraseWorkspaceData?.(workspaceId);
       await workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
       workspaceProductOperations?.completeDeletion({ workspaceId });
       onWorkspaceErased?.(workspaceId);
+
+      return true;
     } finally {
       erasing.delete(workspaceId);
     }
@@ -97,6 +98,7 @@ export function createLocalWorkspaceDeletion({
   };
 
   return {
+    eraseRevokedWorkspace,
     async deleteWorkspace(input) {
       const { workspaceId } = input;
       await workspaceControl.assertWorkspaceDeletion(input);

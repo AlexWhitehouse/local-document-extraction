@@ -562,3 +562,33 @@ export const postgresWorkspaceControlIsolationMigration: PostgresMigration = {
       SELECT * FROM source_object_move_items ORDER BY created_at LIMIT $1`);
   },
 };
+
+export const postgresInvitationEmailQuotaMigration: PostgresMigration = {
+  version: 8,
+  async up(client, { grantApplicationAccess }) {
+    await client.query(`
+      CREATE TABLE actor_invitation_email_quota (
+        actor_user_id text NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+        attempted_at text NOT NULL,
+        attempts integer NOT NULL CHECK (attempts > 0),
+        PRIMARY KEY (actor_user_id, attempted_at)
+      );
+      CREATE INDEX idx_actor_invitation_email_quota_time ON actor_invitation_email_quota(attempted_at);
+    `);
+    await client.query(`
+      INSERT INTO actor_invitation_email_quota (actor_user_id, attempted_at, attempts)
+      SELECT a.actor_user_id, a.attempted_at, COUNT(*)::integer
+      FROM workspace_invitation_email_attempts a JOIN "user" u ON u.id = a.actor_user_id
+      WHERE a.outcome <> 'rate_limited' AND a.attempted_at > $1
+      GROUP BY a.actor_user_id, a.attempted_at
+    `, [new Date(Date.now() - 24 * 60 * 60_000).toISOString()]);
+    await client.query(`
+      DELETE FROM workspace_invitation_email_attempts a
+        WHERE NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.id = a.workspace_id);
+      ALTER TABLE workspace_invitation_email_attempts ADD FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE;
+      DROP INDEX idx_invitation_email_actor_time;
+      DROP FUNCTION list_invitation_delivery_attempts(text, text, text, text)
+    `);
+    await grantApplicationAccess("actor_invitation_email_quota", ["SELECT", "INSERT", "UPDATE", "DELETE"]);
+  },
+};

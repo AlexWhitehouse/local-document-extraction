@@ -28,9 +28,9 @@ import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
 import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
-import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
-import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
+import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
+import { bindPostgresWorkspace, createApplicationPostgresPool, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
@@ -341,13 +341,11 @@ const localSourceFileRetention = createLocalSourceFileRetention({
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
-  eraseWorkspaceProductData: async (workspaceId) => {
+  eraseWorkspaceData: async (workspaceId) => {
     await localProductAnalytics?.flush();
-    await erasePostgresWorkspaceRows(postgresUrl, workspaceId, [
-      ...postgresWorkspaceTelemetryTables,
-      ...postgresWorkspaceProductTables,
-    ]);
+    await erasePostgresWorkspaceData(postgresUrl, workspaceId);
   },
+  hasPendingSourceObjects: sourceObjectManifest.hasWorkspaceObjects,
   sourceFileStore: localSourceFiles,
   workspaceControl: localAuth.workspaceControl,
   workspaceProductOperations: localWorkspaceProductOperations,

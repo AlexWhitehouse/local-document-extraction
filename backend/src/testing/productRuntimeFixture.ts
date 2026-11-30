@@ -55,7 +55,7 @@ export function createLocalWorkspaceDeletion(input: Parameters<typeof createDele
 }) {
   return createDeletion({
     ...input,
-    async eraseWorkspaceProductData(workspaceId) {
+    async eraseWorkspaceData(workspaceId) {
       await erasePostgresWorkspaceRows(testProductDatabase(input.stateDirectory).url, workspaceId, postgresWorkspaceProductTables);
       await input.eraseWorkspacePostgresData?.(workspaceId);
     },

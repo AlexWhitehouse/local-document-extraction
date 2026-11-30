@@ -1,0 +1,18 @@
+import { erasePostgresWorkspaceMcpGrants, erasePostgresWorkspaceRows } from "./postgresConnection";
+import { postgresWorkspaceControlTables } from "./postgresControlMigration";
+import { postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
+import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+
+const controlTables = postgresWorkspaceControlTables.filter((table) =>
+  table !== "workspace_deletion_intents" && table !== "source_object_manifest" && table !== "mcp_grants",
+);
+
+/** Call after access is revoked and all Source objects have been removed. The caller owns the deletion intent. */
+export async function erasePostgresWorkspaceData(ownerUrl: URL, workspaceId: string) {
+  await erasePostgresWorkspaceMcpGrants(ownerUrl, workspaceId);
+  await erasePostgresWorkspaceRows(ownerUrl, workspaceId, [
+    ...postgresWorkspaceTelemetryTables,
+    ...postgresWorkspaceProductTables,
+    ...controlTables,
+  ]);
+}

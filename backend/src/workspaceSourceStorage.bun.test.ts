@@ -680,17 +680,22 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   expect(tenant.objects.size).toBe(2);
   tenant.state.down = true;
 
+  let pending = false;
+
   const deletion = createLocalWorkspaceDeletion({
     sourceFileStore: h.sourceFiles,
     stateDirectory: h.stateDirectory,
     productStoreRegistry: h.registry,
     sourceObjectManifest: h.manifest,
+    hasPendingSourceObjects: h.manifest.hasWorkspaceObjects,
     sourceStorageDestinations: h.destinations,
     workspaceControl: workspaceControlFixture({
       assertWorkspaceDeletion: async () => {},
-      recordWorkspaceDeletionIntent: async () => {},
+      recordWorkspaceDeletionIntent: async () => { pending = true; },
+      listWorkspaceDeletionIntents: async () => pending ? [WORKSPACE_ID] : [],
+      revokeWorkspaceForDeletion: async () => false,
       deleteWorkspace: async () => {},
-      completeWorkspaceDeletionIntent: async () => {},
+      completeWorkspaceDeletionIntent: async () => { pending = false; },
     }),
   });
 
@@ -702,6 +707,8 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   await h.cleanupAt(Date.now() + LATER).run();
   expect(tenant.objects.size).toBe(2);
   expect(await h.destinations.get(destinationId)).not.toBeNull();
+  await deletion.reconcileInterruptedDeletions();
+  expect(pending).toBe(true);
 
   tenant.state.down = false;
   await h.cleanupAt(Date.now() + 4 * LATER).run();
@@ -709,6 +716,8 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   expect(tenant.objects.size).toBe(0);
   expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
   expect(await h.destinations.get(destinationId)).toBeNull();
+  await deletion.reconcileInterruptedDeletions();
+  expect(pending).toBe(false);
 });
 
 test("with Workspace storage turned off, saved buckets serve existing originals but take no new ones", async () => {

@@ -271,13 +271,13 @@ test("actor quota spans Workspaces and expires after 24 hours", async () => {
     expect(response.status).toBe(429);
     expect(await response.json()).toMatchObject({ error: { retry_after_seconds: expect.any(Number) } });
     expect(response.headers.get("Retry-After")).toBeString();
-    expect((await app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, app.value.inviterUserId, 0)).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
-    await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = '2000-01-01T00:00:00.000Z'");
+    expect((await app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, 0)).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
+    await app.database.admin.run("UPDATE actor_invitation_email_quota SET attempted_at = '2000' || substring(attempted_at FROM 5)");
     expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
   } finally { await app.database.close(); }
 });
 
-test("attempt lookup retains invitation history but bounds Workspace and actor history", async () => {
+test("attempt lookup retains invitation history but bounds Workspace history", async () => {
   const app = await fixture();
 
   try {
@@ -286,9 +286,9 @@ test("attempt lookup retains invitation history but bounds Workspace and actor h
     const cutoff = Date.parse("2000-01-01T00:00:00.000Z");
     await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", new Date(cutoff).toISOString());
 
-    const attempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, app.value.inviterUserId, cutoff);
+    const attempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff);
     expect(attempts.map((attempt) => attempt.invitation_id)).toEqual([own.id]);
-    const earlierAttempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, app.value.inviterUserId, cutoff - 1);
+    const earlierAttempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff - 1);
     expect(earlierAttempts.map((attempt) => attempt.invitation_id)).toContain(other.id);
   } finally { await app.database.close(); }
 });
@@ -327,7 +327,7 @@ test("deleting Workspaces and their invitations preserves the actor email cap", 
     expect(invitation.email_last_sent_at).toBeNull();
     expect(await app.control.listWorkspaceInvitations({ workspaceId: workspace.workspace_id, userId: app.value.inviterUserId })).toHaveLength(1);
     expect(app.messages).toHaveLength(50);
-    expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(51);
+    expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(1);
   } finally { await app.database.close(); }
 });
 

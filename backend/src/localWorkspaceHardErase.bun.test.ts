@@ -1,9 +1,7 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
-import { readFile, rm, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -11,6 +9,9 @@ import { join } from "node:path";
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
 
 import { createLocalAuth } from "./localAuth";
+import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
+import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
@@ -19,7 +20,7 @@ import { createFetchRequest } from "./testing/localAuthTestClient";
 
 test("the Workspace deletion adapter preserves policy errors and hard-erases an idle Workspace before success", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-delete-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -42,6 +43,16 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
   const productAnalytics = createLocalProductAnalytics({
     now: () => new Date("2026-07-10T12:00:00.000Z"),
     stateDirectory,
+    appendWorkspace: createLocalPostgresTelemetry(database.pool).appendAnalytics,
+  });
+
+  const workspaceDeletion = createLocalWorkspaceDeletion({
+    sourceFileStore: sourceFiles,
+    workspaceControl,
+    eraseWorkspaceData: async (workspaceId) => {
+      await productAnalytics.flush();
+      await erasePostgresWorkspaceData(database.url, workspaceId);
+    },
   });
 
   const application = createLocalApplication({
@@ -50,95 +61,123 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
     sourceFileStore: sourceFiles,
     stateDirectory,
     workspaceControl,
+    workspaceDeletion,
   });
 
-  try {
-    await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
-    await application(new Request(verificationLinks[0]!, { redirect: "manual" }));
+  await application(
+    new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
+    }),
+  );
+  await application(new Request(verificationLinks[0]!, { redirect: "manual" }));
 
-    const signIn = await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+  const signIn = await application(
+    new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
+    }),
+  );
 
-    const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
-    const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
-    const doomedWorkspace = (await workspaceControl.listAcceptedWorkspaces({ userId: session!.id }))[0]!;
-    const adapter = createWorkspaceRequestAdapter({ request: createFetchRequest(application, cookie) });
+  const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
+  const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
+  const doomedWorkspace = (await workspaceControl.listAcceptedWorkspaces({ userId: session!.id }))[0]!;
+  const adapter = createWorkspaceRequestAdapter({ request: createFetchRequest(application, cookie) });
 
-    await expect(adapter.deleteWorkspace(doomedWorkspace.id)).rejects.toMatchObject({
-      code: "last_workspace",
-      status: 409,
-    });
+  await expect(adapter.deleteWorkspace(doomedWorkspace.id)).rejects.toMatchObject({
+    code: "last_workspace",
+    status: 409,
+  });
 
-    await workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
-    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session!.id })).api_key;
+  const remaining = await workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session!.id })).api_key;
 
-    const invitation = await workspaceControl.createInvitation({
-      workspaceId: doomedWorkspace.id,
-      inviterUserId: session!.id,
-      email: "grace@example.com",
-    });
+  const invitation = await workspaceControl.createInvitation({
+    workspaceId: doomedWorkspace.id,
+    inviterUserId: session!.id,
+    email: "grace@example.com",
+  });
 
-    await workspaceControl.recordInvitationEmailAttempt({
-      id: "retained_attempt", workspace_id: doomedWorkspace.id, invitation_id: invitation.id,
-      actor_user_id: session!.id, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString(),
-    });
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: doomedWorkspace.id });
-    await productStore.createTemplate({
-      templateId: "tpl_invoice",
-      name: "Invoice",
-      description: "Extract invoice details.",
-      fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
-      createdAt: "2026-07-10T12:00:00.000Z",
-    });
-    productStore.close();
+  await workspaceControl.recordInvitationEmailAttempt({
+    id: "retained_attempt", workspace_id: doomedWorkspace.id, invitation_id: invitation.id,
+    actor_user_id: session!.id, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString(),
+  });
+  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: doomedWorkspace.id });
+  await productStore.createTemplate({
+    templateId: "tpl_invoice",
+    name: "Invoice",
+    description: "Extract invoice details.",
+    fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
+    createdAt: "2026-07-10T12:00:00.000Z",
+  });
+  productStore.close();
 
-    const sourceFileKey = await sourceFiles.write({
-      workspaceId: doomedWorkspace.id,
-      jobId: "job_invoice",
-      mimeType: "image/png",
-      bytes: new Uint8Array([137, 80, 78, 71]),
-    });
+  const sourceFileKey = await sourceFiles.write({
+    workspaceId: doomedWorkspace.id,
+    jobId: "job_invoice",
+    mimeType: "image/png",
+    bytes: new Uint8Array([137, 80, 78, 71]),
+  });
 
-    productAnalytics.record({
-      type: "template_created",
-      workspaceId: doomedWorkspace.id,
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      status: "active",
-      fieldCount: 1,
-    });
-    await productAnalytics.flush();
+  productAnalytics.record({
+    type: "template_created",
+    workspaceId: doomedWorkspace.id,
+    templateId: "tpl_invoice",
+    templateVersion: 1,
+    status: "active",
+    fieldCount: 1,
+  });
+  await productAnalytics.flush();
+  const userId = session!.id;
+  const workspaceId = doomedWorkspace.id;
+  await database.admin.run(`INSERT INTO mcp_grants
+    (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+    VALUES ('grant', $1, 'client', 'Client', $2, '[]', 'hash', '', '')`, userId, workspaceId);
+  await database.admin.run(`INSERT INTO mcp_uploads (id, grant_id, workspace_id, scope, status, expires_at)
+    VALUES ('upload', 'grant', $1, 'documents:submit', 'pending', '')`, workspaceId);
+  await database.admin.run(`INSERT INTO mcp_security_activity
+    (id, user_id, client_id, grant_id, workspace_id, action, request_id, outcome, created_at)
+    VALUES ('activity', $1, 'client', 'grant', $2, 'document.submit', 'request', 'completed', '')`, userId, workspaceId);
+  await database.admin.run(`INSERT INTO mcp_operations
+    (id, grant_id, workspace_id, action, idempotency_key, input_hash, input_json, status, approval, created_at, expires_at)
+    VALUES ('operation', 'grant', $1, 'document.submit', 'key', 'hash', '{}', 'completed', 0, '', '')`, workspaceId);
+  await database.admin.run(`INSERT INTO source_storage_revisions (workspace_id, revision) VALUES ($1, 1), ($2, 2)`,
+    workspaceId, remaining.workspace_id);
+  await database.admin.run(`INSERT INTO "oauthClient" (id, "clientId", "redirectUris") VALUES ('client', 'client', '[]')`);
+  await database.admin.run(`INSERT INTO "oauthConsent" (id, "clientId", "userId", "referenceId", scopes, "createdAt", "updatedAt")
+    VALUES ('consent', 'client', $1, 'grant', '[]', now(), now())`, userId);
 
-    await expect(adapter.deleteWorkspace(doomedWorkspace.id)).resolves.toEqual({
-      ok: true,
-      workspace_id: doomedWorkspace.id,
-    });
+  await expect(adapter.deleteWorkspace(doomedWorkspace.id)).resolves.toEqual({
+    ok: true,
+    workspace_id: doomedWorkspace.id,
+  });
 
-    expect(await workspaceControl.invitationEmailAttempts(invitation.id, doomedWorkspace.id, session!.id, 0)).toHaveLength(1);
-    expect(await workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
-    expect(await workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
-    expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
-    expect(await sourceFiles.read(sourceFileKey)).toBeNull();
-    expect(await testProductQueries({ stateDirectory, workspaceId: doomedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    await expectPathMissing(join(stateDirectory, "source-files", "workspaces", doomedWorkspace.id));
-    await expect(readFile(join(stateDirectory, "analytics", "2026-07-10.jsonl"), "utf8")).resolves.toContain(
-      doomedWorkspace.id,
-    );
-  } finally {
-    await database.close();
-    await rm(stateDirectory, { recursive: true, force: true });
+  expect(await workspaceControl.invitationEmailAttempts(invitation.id, workspaceId, 0)).toEqual([]);
+  expect(await database.admin.get("SELECT attempts FROM actor_invitation_email_quota WHERE actor_user_id = $1", userId)).toEqual({ attempts: 1 });
+  expect(await database.admin.get(`SELECT id FROM "oauthConsent" WHERE "referenceId" = 'grant'`)).toBeNull();
+  expect(await database.admin.get("SELECT revision FROM source_storage_revisions WHERE workspace_id = $1", remaining.workspace_id)).toEqual({ revision: 2 });
+  expect(await workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
+  expect(await workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
+  expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
+  expect(await sourceFiles.read(sourceFileKey)).toBeNull();
+  await expectPathMissing(join(stateDirectory, "source-files", "workspaces", workspaceId));
+
+  const tables = await database.admin.all<{ name: string }>(`
+    SELECT quote_ident(c.relname) AS name
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r'
+      AND a.attname = 'workspace_id' AND NOT a.attisdropped ORDER BY name
+  `);
+
+  expect(tables.length).toBeGreaterThan(0);
+
+  for (const { name } of tables) {
+    const remaining = await database.admin.get(`SELECT 1 FROM ${name} WHERE workspace_id = $1 LIMIT 1`, workspaceId);
+    expect(remaining, name).toBeNull();
   }
+
 });
 
 async function expectPathMissing(path: string): Promise<void> {
