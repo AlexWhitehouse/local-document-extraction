@@ -36,6 +36,34 @@ function answers(responses: string[]) {
 }
 
 describe("first-install configuration", () => {
+  test("rejects either invalid installation secret before creating config.env and allows a retry", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "installer-secret-validation-"));
+
+    try {
+      const configFile = join(directory, "config.env");
+
+      const setup = (secrets: Record<string, string>) => Bun.spawnSync([
+        process.execPath, "--no-env-file", join(import.meta.dir, "installSetup.ts"), configFile, directory, "non-interactive",
+      ], { env: { HOME: process.env.HOME!, PATH: process.env.PATH!, ...secrets }, stderr: "pipe" });
+
+      const valid = { BETTER_AUTH_SECRET: "a".repeat(32), MODEL_CREDENTIAL_KEY: "c".repeat(64) };
+
+      for (const name of ["BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"]) {
+        const result = setup({ ...valid, [name]: "fixture-invalid-secret" });
+        expect(result.exitCode).toBe(1);
+        const output = Buffer.from(result.stderr).toString();
+        expect(output).toContain(name);
+        expect(output).not.toContain("fixture-invalid-secret");
+        expect(await Bun.file(configFile).exists()).toBe(false);
+      }
+
+      expect(setup(valid).exitCode).toBe(0);
+      expect(await Bun.file(configFile).exists()).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test("setup and doctor accept remote S3 credentials without bucket listing permission", async () => {
     const objects = new Map<string, string>();
     const bucketRequests: string[] = [];

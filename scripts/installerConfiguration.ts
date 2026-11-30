@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { readLocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
+import { readLocalConfiguration, requireInstallationSecrets, type ManagedService } from "../backend/src/localConfiguration";
 import { checkPostgres, parsePostgresUrl } from "../backend/src/postgresConnection";
 import { checkS3BucketPolicy } from "../backend/src/s3Client";
 import { probeS3SourceStorage } from "../backend/src/s3SourceObjectStore";
@@ -252,10 +252,14 @@ export function createSetupTerminal(): SetupPrompt & { close(): void } {
 const S3_SETTING_SUFFIXES = ["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN", "FORCE_PATH_STYLE", "PREFIX"];
 
 export function generateInstallationSecrets(environment: NodeJS.ProcessEnv) {
-  return {
+  const secrets = {
     BETTER_AUTH_SECRET: environment.BETTER_AUTH_SECRET || randomBytes(32).toString("base64url"),
     MODEL_CREDENTIAL_KEY: environment.MODEL_CREDENTIAL_KEY || randomBytes(32).toString("hex"),
   };
+
+  requireInstallationSecrets(readLocalConfiguration({ environment: secrets }));
+
+  return secrets;
 }
 
 export async function collectDataConfiguration({

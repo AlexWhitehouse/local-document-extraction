@@ -15,12 +15,13 @@ try {
 
   if (!configFile || !state) throw new Error("The installer must supply setup paths.");
 
+  const secrets = generateInstallationSecrets(process.env);
   const terminal = shouldPromptForConfiguration(mode) ? createSetupTerminal() : undefined;
 
   try {
     terminal?.say("\nFirst-time setup. Press Enter to use the defaults. Ctrl+C cancels without saving answers.");
     const data = await collectDataConfiguration({ state, environment: process.env, prompt: terminal });
-    const answers = { ...data, ...generateInstallationSecrets(process.env) };
+    const answers = { ...data, ...secrets };
 
     if (terminal) {
       Object.assign(answers, await collectInstallerConfiguration(terminal, `http://127.0.0.1:${process.env.PORT || 8787}`));
