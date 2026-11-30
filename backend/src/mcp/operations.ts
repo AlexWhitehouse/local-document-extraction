@@ -79,25 +79,23 @@ export function createMcpOperationStore(database: PostgresDatabase) {
     async prepare(actor: DelegatedActor, action: string, key: string, input: JsonObject, approval: boolean): Promise<McpOperation> {
       const hash = mcpInputHash(input);
 
-      const existing = await database.get<OperationRow>("SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4", actor.grantId, actor.workspaceId, action, key);
-
-      if (existing) {
-        if (existing.input_hash !== hash) throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
-
-        return operation(existing);
-      }
-
-      const id = randomUUID();
-
-      await database.run(`INSERT INTO mcp_operations
+      const inserted = await database.get<OperationRow>(`INSERT INTO mcp_operations
         (id,grant_id,workspace_id,action,idempotency_key,input_hash,input_json,status,approval,created_at,expires_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)`, id, actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)
+        ON CONFLICT (grant_id, workspace_id, action, idempotency_key) DO NOTHING
+        RETURNING *`, randomUUID(), actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
 
-      const saved = await get(id);
+      // Read in a separate statement so READ COMMITTED can see the winning insert.
+      const saved = inserted ?? await database.get<OperationRow>(
+        "SELECT * FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4",
+        actor.grantId, actor.workspaceId, action, key,
+      );
 
       if (!saved) throw new Error("MCP operation was not persisted");
 
-      return saved;
+      if (saved.input_hash !== hash) throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
+
+      return operation(saved);
     },
     async claim(id: string): Promise<boolean> {
       return await database.run("UPDATE mcp_operations SET status = 'executing' WHERE id = $1 AND status = 'pending' AND expires_at > $2", id, new Date().toISOString()) === 1;

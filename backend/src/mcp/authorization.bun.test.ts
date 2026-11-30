@@ -653,6 +653,19 @@ test("a product commit survives a lost control completion and a restarted operat
   expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
 });
 
+test("concurrent operation preparation replays identical inputs and rejects changed inputs", async () => {
+  const app = await fixture();
+  await app.connect("workspace:read documents:submit");
+  const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
+  const operations = createMcpOperationStore(app.database);
+  const prepare = (source: string) =>
+    operations.prepare(actorFor(grant), "document.submit", "concurrent-retry", { source_ref: source }, false);
+  const results = await Promise.all(Array.from({ length: 8 }, () => prepare("same-source")));
+
+  expect(new Set(results.map(({ id }) => id)).size).toBe(1);
+  await expect(prepare("different-source")).rejects.toMatchObject({ code: "mcp_idempotency_conflict" });
+});
+
 test("operation status recovers an accepted submission after restart without submitting again", async () => {
   const app = await fixture();
   const token = await app.connect("workspace:read documents:submit");
