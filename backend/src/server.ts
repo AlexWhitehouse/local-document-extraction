@@ -43,7 +43,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
@@ -608,10 +608,10 @@ function reconcileRelocation() {
     const db = maintenancePostgres.db;
     const maintenanceId = await machineRegistry.maintenanceId();
 
-    if (maintenanceId) {
+    if (maintenanceId && !await recoverAbandonedInstallationMaintenance(db, maintenanceId)) {
       // The admission counter is incremented before the maintenance check,
       // so requests admitted just before the barrier are included here.
-      while (activeApiRequests > 0) await Bun.sleep(100);
+      while (activeApiRequests > 0 || backgroundWork.activeCount() > 0) await Bun.sleep(100);
 
       await localProductAnalytics?.flush();
       await machineRegistry.acknowledgeMaintenance(machineId, maintenanceId);

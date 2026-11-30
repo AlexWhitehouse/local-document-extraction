@@ -599,6 +599,23 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
   }
 }
 
+const installationDataOperationLock = 119000121;
+
+export async function recoverAbandonedInstallationMaintenance(db: PostgresDatabase, id: string) {
+  return await db.transaction(async (tx) => {
+    const lock = await tx.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${installationDataOperationLock}) AS acquired`);
+
+    if (!lock?.acquired) return false;
+
+    return await tx.run(
+      `UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL
+       WHERE maintenance_id = $1 AND retired_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE relocation_id = $1)`,
+      id,
+    ) === 1;
+  });
+}
+
 export async function withPostgresDataOperation<T>(url: URL, work: (db: PostgresDatabase) => Promise<T>): Promise<T> {
   const pool = createPostgresPool(url, { max: 3 });
 
@@ -606,7 +623,7 @@ export async function withPostgresDataOperation<T>(url: URL, work: (db: Postgres
     const client = await pool.connect();
 
     try {
-      const lock = await client.query<{ acquired: boolean }>("SELECT pg_try_advisory_lock(119000121) AS acquired");
+      const lock = await client.query<{ acquired: boolean }>(`SELECT pg_try_advisory_lock(${installationDataOperationLock}) AS acquired`);
 
       if (!lock.rows[0]?.acquired) throw new Error("Another installation data operation is in progress.");
 

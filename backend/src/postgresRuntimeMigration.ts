@@ -118,3 +118,10 @@ export const postgresDataOperationsMigration: PostgresMigration = {
     `);
   },
 };
+
+export const postgresRetiredInstallationMigration: PostgresMigration = {
+  version: 14,
+  async up(client) {
+    await client.query("ALTER TABLE installation_runtime ADD COLUMN retired_at timestamptz");
+  },
+};

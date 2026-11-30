@@ -90,6 +90,7 @@ export async function startLocalScheduledTasks({
            AND EXISTS (
              SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
              WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
+             FOR SHARE OF r
            )
          ORDER BY next_run_at FOR UPDATE SKIP LOCKED
        )

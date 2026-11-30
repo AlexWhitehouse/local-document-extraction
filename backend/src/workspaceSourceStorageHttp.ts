@@ -85,16 +85,20 @@ export function createWorkspaceSourceStorageHttp({
 
     if (current) headers.set("etag", sourceStorageETag(current.revision));
 
-    return Response.json(
-      {
-        workspace_id: workspaceId,
+    const repair = (await destinations.credentialRepairs(workspaceId)).map((destination) => ({
+      id: destination.id, bucket: destination.location.bucket, endpoint: destination.location.endpoint ?? null,
+      region: destination.location.region, revision: destination.revision, retired: destination.retiredAt !== null,
+    }));
+
+    const data = {
+      workspace_id: workspaceId,
         overrides_enabled: overridesEnabled,
         installation_provider: installationProvider,
         override: current && publicOverride(current, await credentialStatus(destinations, current)),
-        previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
-      },
-      { headers },
-    );
+      previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
+    };
+
+    return Response.json(repair.length ? { ...data, credential_repairs: repair } : data, { headers });
   };
 
   const storedConfiguration = async (current: WorkspaceSourceStorageDestination) => {
@@ -172,6 +176,32 @@ export function createWorkspaceSourceStorageHttp({
             throw failedCondition();
 
           return new Response(null, { status: 204, headers: noStore });
+        }
+
+        const repairId = new URL(request.url).searchParams.get("repair");
+
+        if (request.method === "PUT" && repairId) {
+          const bucket = await destinations.get(repairId, workspaceId);
+
+          if (!bucket || matchedRevision(request, bucket) === null) throw failedCondition();
+          const credentials = parseCredentials(await readBody(request));
+
+          if (!credentials) throw invalid("Re-enter the access key ID and secret access key for the bucket.");
+          await assertEndpointAllowed(bucket.location, resolveAddresses);
+
+          try {
+            await probe({ ...bucket.location, ...credentials });
+          } catch (error) {
+            if (error instanceof SourceStorageProbeError) throw new ProbeFailure(error.stage);
+
+            throw error;
+          }
+
+          await assertManager(workspaceId, userId);
+
+          if (!await destinations.repairCredentials({ destination: bucket, credentials })) throw failedCondition();
+
+          return await represent(workspaceId, await destinations.current(workspaceId));
         }
 
         if (!overridesEnabled)

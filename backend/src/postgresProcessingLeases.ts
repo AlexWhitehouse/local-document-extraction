@@ -83,6 +83,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
              AND EXISTS (
                SELECT 1 FROM machines machine JOIN installation_runtime runtime ON runtime.schema_release = machine.release
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
+               FOR SHARE OF runtime
              )
              AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable}))
            ORDER BY COALESCE(j.next_retry_at, j.created_at), j.id

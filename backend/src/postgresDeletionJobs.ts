@@ -37,6 +37,7 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
              AND EXISTS (
                SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
                WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
+               FOR SHARE OF r
              )
              AND NOT EXISTS (
                SELECT 1 FROM jobs j WHERE j.workspace_id = d.workspace_id AND j.claim_token IS NOT NULL

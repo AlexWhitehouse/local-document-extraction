@@ -230,11 +230,12 @@ export function generateInstallationSecrets(environment: NodeJS.ProcessEnv) {
 }
 
 export async function collectDataConfiguration({
-  state, environment, prompt, remoteOnly = false, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
+  state, environment, prompt, prefix, remoteOnly = false, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
 }: {
   state: string;
   environment: NodeJS.ProcessEnv;
   prompt?: SetupPrompt;
+  prefix?: string;
   remoteOnly?: boolean;
   postgresProbe?: typeof checkPostgres;
   bucketPolicy?: typeof checkS3BucketPolicy;
@@ -293,6 +294,7 @@ export async function collectDataConfiguration({
     }
   }
 
+  if (prefix) settings.DOCUMENT_EXTRACTION_S3_PREFIX = prefix;
   const configuration = readLocalConfiguration({ environment: settings });
 
   if (remotePostgres && configuration.postgresUrl) {

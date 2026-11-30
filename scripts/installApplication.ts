@@ -1,5 +1,5 @@
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
-import { readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, shouldPromptForConfiguration } from "./installerConfiguration";
 import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
@@ -205,6 +205,7 @@ async function installPrepared(
     };
 
     let migrationStarted = false;
+    let serviceConfiguration: LocalConfiguration | undefined;
     let complete = false;
 
     try {
@@ -231,7 +232,10 @@ async function installPrepared(
 
       if (importData) {
         const { archive, kit, replaceSecrets } = importData;
-        const data = kit ?? await collectDataConfiguration({ state, environment: process.env, prompt: terminal, remoteOnly: replaceSecrets });
+
+        const data = kit ?? await collectDataConfiguration({
+          state, environment: process.env, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
+        });
 
         const secrets = archive ? {
           BETTER_AUTH_SECRET: archive.metadata.authSecret,
@@ -288,11 +292,12 @@ async function installPrepared(
 
       await writePrivateFile(upgradeMarker, `${JSON.stringify({ release, backup, state })}\n`);
       migrationStarted = true;
-      runServiceCommand(installation, "start");
       const environment = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
       const dataConfiguration = readLocalConfiguration({ environment: { ...process.env, ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state } });
 
       requireInstallationSecrets(dataConfiguration);
+      runServiceCommand(installation, "start");
+      serviceConfiguration = dataConfiguration;
 
       const { postgresUrl } = dataConfiguration;
 
@@ -312,7 +317,8 @@ async function installPrepared(
           const database = createPostgresMaintenanceDatabase(postgresUrl);
 
           try {
-            if (!(await database.db.get("SELECT namespace FROM source_storage_installation WHERE singleton = 1"))) {
+            if (!(await database.db.get(`SELECT s.namespace FROM source_storage_installation s
+              WHERE s.singleton = 1 AND NOT EXISTS (SELECT 1 FROM installation_runtime WHERE retired_at IS NOT NULL)`))) {
               throw new Error("The supplied services do not contain an existing installation.");
             }
           } finally {
@@ -369,9 +375,9 @@ async function installPrepared(
       );
     } finally {
       if (!complete && migrationStarted) {
-        // The runtime is stopped here. Provisioned services started during a
-        // failed install are retained for recovery or diagnostics.
-        await stopInstallation(root).catch(() => undefined);
+        await stopInstallation(
+          root, serviceConfiguration?.serviceStateDirectory, importData?.kit ? [] : serviceConfiguration?.managedServices,
+        ).catch(() => undefined);
         console.error(
           `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
         );

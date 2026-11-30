@@ -1,11 +1,11 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { postgresEventPublisher } from "../backend/src/installationEvents";
 import { publishInstallationRelocation, readInstallationMachineId } from "../backend/src/installationRelocation";
 import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { dataConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
 import { migratePostgresInstallation } from "../backend/src/localPostgresMigrations";
 import { withPostgresDataOperation, withPostgresExportSnapshot, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
@@ -85,9 +85,7 @@ export async function moveInstallationData(
   const machine = await readInstallationMachineId(installation.configFile);
   const id = crypto.randomUUID();
   const serviceState = join(installation.state, "data-services", id);
-  const settings = await collectDataConfiguration({ state: serviceState, environment: {}, prompt });
-
-  settings.DOCUMENT_EXTRACTION_S3_PREFIX = sourceObjects.prefix;
+  const settings = await collectDataConfiguration({ state: serviceState, environment: {}, prompt, prefix: sourceObjects.prefix });
 
   const targetConfig = readLocalConfiguration({ environment: {
     ...settings, DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: serviceState, DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
@@ -165,7 +163,8 @@ export async function moveInstallationData(
           });
 
           const previous = dataConfigurationValues({
-            ...machineConfigurationEnvironment(), DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: sourceConfiguration.serviceStateDirectory,
+            ...parseConfigurationValues(await readFile(installation.configFile, "utf8")),
+            DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: sourceConfiguration.serviceStateDirectory,
           });
 
           const record = { installation: namespace, previous, nextPostgresUrl: targetUrl.href };
@@ -173,20 +172,31 @@ export async function moveInstallationData(
 
           await writePrivateFile(history, vault.encrypt(id, JSON.stringify(record)));
           signal.throwIfAborted();
-          await original.transaction(async (tx) => {
-            for (const entry of machines) {
-              const ownsServices = entry.id === machine && managedServices.length > 0;
-
-              const data = { ...settings };
-
-              data.DOCUMENT_EXTRACTION_MANAGED_SERVICES = ownsServices ? managedServices.join(",") : "";
-
-              if (ownsServices) data.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR = serviceState;
-
-              await publishInstallationRelocation(tx, entry.id, { id, oldPostgresUrl: sourceUrl.href, data }, modelCredentialKey);
-            }
-          });
+          // If COMMIT loses its response, leave both sides intact unless the
+          // source confirms that the switch never committed.
           switched = true;
+
+          try {
+            await original.transaction(async (tx) => {
+              await tx.run("UPDATE installation_runtime SET retired_at = clock_timestamp() WHERE maintenance_id = $1", id);
+
+              for (const entry of machines) {
+                const ownsServices = entry.id === machine && managedServices.length > 0;
+
+                const data = { ...settings };
+
+                data.DOCUMENT_EXTRACTION_MANAGED_SERVICES = ownsServices ? managedServices.join(",") : "";
+
+                if (ownsServices) data.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR = serviceState;
+
+                await publishInstallationRelocation(tx, entry.id, { id, oldPostgresUrl: sourceUrl.href, data }, modelCredentialKey);
+              }
+            });
+          } catch (error) {
+            switched = Boolean(await original.get("SELECT 1 FROM installation_runtime WHERE maintenance_id = $1 AND retired_at IS NOT NULL", id));
+            throw error;
+          }
+
           prompt.say("Switch published. Waiting for every machine to reconnect…");
 
           while (await destination.get("SELECT 1 FROM installation_runtime WHERE singleton AND maintenance_id = $1", id)) {
@@ -207,7 +217,7 @@ export async function moveInstallationData(
           });
         } finally {
           if (!switched) {
-            if (maintenance) await original.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1", id);
+            if (maintenance) await original.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1 AND retired_at IS NULL", id);
 
             await rm(history, { force: true });
           }
@@ -215,7 +225,10 @@ export async function moveInstallationData(
       });
     });
   } finally {
-    if (!switched && managedServices.length) await stopManagedServices(serviceState, managedServices);
+    if (!switched && managedServices.length) {
+      await stopManagedServices(serviceState, managedServices);
+      await rm(serviceState, { recursive: true, force: true });
+    }
 
     await rm(directory, { recursive: true, force: true });
   }

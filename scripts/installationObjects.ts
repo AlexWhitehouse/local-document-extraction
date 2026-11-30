@@ -24,8 +24,10 @@ export async function snapshotObjectReferences(db: PostgresDatabase, prefix: str
     SELECT key FROM source_files WHERE deleted_at IS NULL AND retained_key IS NULL
       AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = source_files.workspace_id)
     UNION SELECT source_file_key FROM evaluation_documents WHERE source_file_key IS NOT NULL AND retained_object_key IS NULL
-    UNION SELECT object_key FROM mcp_uploads WHERE object_key IS NOT NULL AND expires_at::timestamptz > transaction_timestamp()
-      AND status IN ('uploaded', 'consumed')
+    UNION SELECT u.object_key FROM mcp_uploads u WHERE u.object_key IS NOT NULL AND u.expires_at::timestamptz > transaction_timestamp()
+      AND (u.status = 'uploaded' OR (u.status = 'consumed' AND EXISTS (
+        SELECT 1 FROM mcp_operations o WHERE o.id = u.operation_id AND o.status IN ('pending', 'executing')
+      )))
   `);
 
   const retained = await db.all<{ key: string }>(`

@@ -7,6 +7,7 @@ This guide follows the quick installation in the [README](../README.md). It cove
 - [Automated provisioning](#automated-provisioning)
 - [Running from source](#running-from-source)
 - [Backing up and restoring](#backing-up-and-restoring)
+- [Moving to hosted services](#moving-to-hosted-services)
 - [Updating](#updating)
 - [Uninstalling](#uninstalling)
 - [Troubleshooting](#troubleshooting)
@@ -63,6 +64,8 @@ Setup questions still use the terminal when the script is piped into Bash. You c
 | Option | Function |
 | --- | --- |
 | `--version vX.Y.Z` | Install the specified release instead of the latest release. |
+| `--restore FILE` | Restore an encrypted installation export. |
+| `--recover [FILE]` | Reconnect to existing data services, with an optional recovery kit. |
 | `--no-start` | Verify startup, then leave the app stopped. |
 | `--install-dir`, `--config-dir`, `--state-dir` | Use different folders. See [Where files go](#where-files-go). |
 | `--non-interactive` | Skip questions and use on-machine services unless remote settings are supplied. This is automatic when no terminal is available. |
@@ -280,49 +283,68 @@ For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-
 
 Backups contain accounts, sessions, documents, results, account-action links, and keys for saved model credentials. Store backups privately, **outside** the app and repository folders.
 
-### Make a backup
+### Export and restore
 
-1. Stop every app process that uses the installation. Stop its managed services before copying their data directories.
-2. Copy the complete state folder and the matching settings file. The state folder includes managed PostgreSQL and RustFS data and the per-machine Source cache, which can be discarded.
-3. For remote PostgreSQL, take a PostgreSQL backup with your provider or use a compatible `pg_dump` client. Back up remote buckets, including Workspace buckets, with the provider’s tools.
-
-For a default installation:
+Run an export while the installation is online.
 
 ```bash
-umask 077
-backup="$HOME/document-extraction-backups/$(date +%Y%m%d-%H%M%S)"
-mkdir -p "$backup"
-cp -R "${XDG_STATE_HOME:-$HOME/.local/state}/document-extraction" "$backup/state"
-cp "${XDG_CONFIG_HOME:-$HOME/.config}/document-extraction/config.env" "$backup/config.env"
+document-extraction export --output backup.dxa
 ```
 
-For a source checkout, copy `.local/` or the custom data folder, and `.env`.
+The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
 
-Keep the matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY` with each backup so the restored app can verify sessions and decrypt saved model credentials.
+Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 
-### Restore a backup
+```bash
+bash install.sh --restore backup.dxa
+```
 
-1. Stop all app processes and managed services.
-2. Move the current state folder to a safe location.
-3. Copy the backed-up state folder into place and restore its matching settings file.
-4. If using remote services, restore PostgreSQL and the bucket data from the same backup window. Verify that the configured service addresses and credentials match the restored services.
-5. Start the app version used for the backup, or a newer version.
+Enter the archive passphrase and choose on-machine or hosted services. The installer checks PostgreSQL row counts and installation bucket objects before starting. Keep the existing public URL if browsers should continue to send their saved session cookies.
 
-Do not combine database files from different backups. An older app might not read a database upgraded by a newer version. Before a downgrade, restore a backup from before the upgrade. If moving to another machine, verify the address settings in `config.env`.
+### Recover an installation from its existing services
+
+Interactive setup writes a recovery kit using a passphrase you choose. Make another kit after changing service credentials or after unattended setup.
+
+```bash
+document-extraction recovery-kit
+bash install.sh --recover recovery.dxa
+```
+
+A kit contains service connection details and both installation secrets. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
+
+If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. Everyone signs in again. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
+
+## Moving to hosted services
+
+Run the move on a registered machine while every registered machine is available. Choose a fresh PostgreSQL database and a bucket that the installation has yet to use. For a move back to managed services, run the same command and choose **On this machine**.
+
+```bash
+document-extraction move-data
+```
+
+The command checks the destination and shows its estimate before asking to proceed. The first copy runs online. During maintenance the app pauses writes and new work, waits for active work, copies PostgreSQL, and transfers object changes since the first pass. It verifies counts, sizes and checksums. Each machine saves the new connection settings and reconnects. Maintenance ends after every registered machine confirms. The command then offers to write a recovery kit for the new services.
+
+The previous services retain their data until you confirm deletion. Run this from the machine that started the move once the new services are working.
+
+```bash
+document-extraction move-data --finish
+```
+
+This deletes the installation data on the previous service sets and stops retired managed services. Workspace-owned buckets remain available at their existing locations.
 
 ## Updating
 
 ### Installer setup
 
 1. Stop the app.
-2. Make a backup.
+2. Keep a current encrypted export. Make it before stopping if the managed services stop with the app.
 3. Run `document-extraction update` for the latest release, or `document-extraction update v1.0.0` for that release. Alternatively, rerun the installer with `--version` and the original folder options.
 4. Run `status`.
 5. Open the app and verify operation.
 
 Updates refuse to run while the app is running. They preserve settings and data. Before database migration, they create a backup under `backups/before-*` in the app folder. Before removing the app, copy required backups elsewhere. Old app files alone do not permit a downgrade.
 
-**If an update fails partway**, the launcher writes `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. Correct the problem and rerun the update. Alternatively, stop the app and restore the automatic backup identified in that file. Do not delete the file to bypass recovery. The database might already be upgraded.
+**If an update fails partway**, the launcher writes `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. Correct the problem and rerun the update. Alternatively, restore your encrypted export into fresh installation directories. Do not delete the file to bypass recovery. The database might already be upgraded.
 
 ### Source checkout
 

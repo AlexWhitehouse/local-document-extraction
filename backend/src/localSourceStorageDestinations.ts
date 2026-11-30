@@ -57,6 +57,11 @@ export type LocalSourceStorageDestinations = {
   retireWorkspace(workspaceId: string): Promise<void>;
   /** Retired destinations of this Workspace that some unfinished manifest entry still depends on. */
   previousLocationsPending(workspaceId: string, pending: Map<string, number>): Promise<number>;
+  credentialRepairs(workspaceId: string): Promise<WorkspaceSourceStorageDestination[]>;
+  repairCredentials(input: {
+    destination: WorkspaceSourceStorageDestination;
+    credentials: SourceStorageCredentials;
+  }): Promise<boolean>;
   /** Removes retired destinations, and their credentials, that no object depends on any more. */
   pruneRetired(input: { pending: Map<string, number>; retiredBefore: string }): Promise<number>;
 };
@@ -216,6 +221,32 @@ export function createLocalSourceStorageDestinations({
     previousLocationsPending: async (workspaceId, pending) =>
       (await database.forWorkspace(workspaceId).all<{ id: string }>("SELECT id FROM source_storage_destinations WHERE workspace_id = $1 AND retired_at IS NOT NULL", workspaceId))
         .filter((row) => (pending.get(row.id) ?? 0) > 0).length,
+    credentialRepairs: async (workspaceId) => {
+      const rows = await database.forWorkspace(workspaceId).all<DestinationRow>(
+        "SELECT * FROM source_storage_destinations WHERE credential_reentry_required ORDER BY retired_at NULLS FIRST, created_at",
+      );
+
+      const destinations: WorkspaceSourceStorageDestination[] = [];
+
+      for (const row of rows) {
+        const destination = publicDestination(row);
+
+        if (destination) destinations.push(destination);
+      }
+
+      return destinations;
+    },
+    repairCredentials: ({ destination, credentials }) => database.forWorkspace(destination.workspaceId).transaction(async (tx) => {
+      await tx.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", destination.workspaceId);
+
+      return await tx.run(
+        `UPDATE source_storage_destinations SET credential_ciphertext = $1, credential_reentry_required = false,
+          access_key_id_hint = $2, revision = $3, updated_at = $4
+         WHERE id = $5 AND revision = $6 AND credential_reentry_required`,
+        vault.encrypt(destination.id, JSON.stringify(credentials)), accessKeyIdHint(credentials.accessKeyId),
+        await nextRevision(tx, destination.workspaceId), nowIso(), destination.id, destination.revision,
+      ) === 1;
+    }),
     pruneRetired: async ({ pending, retiredBefore }) => {
       let pruned = 0;
 

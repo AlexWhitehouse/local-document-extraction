@@ -244,7 +244,7 @@ export async function restoreInstallationData(
     await tx.run("DELETE FROM machines");
     await tx.run("DELETE FROM installation_relocations");
     await tx.run("DELETE FROM installation_relocation_receipts");
-    await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL");
+    await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL, retired_at = NULL");
     await tx.run("UPDATE scheduled_tasks SET export_hold_until = NULL, claimed_by = NULL, claim_token = NULL, claim_expires_at = NULL");
   });
 }
