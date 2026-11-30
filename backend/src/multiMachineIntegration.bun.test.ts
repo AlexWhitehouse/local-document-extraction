@@ -28,6 +28,8 @@ const root = resolve(import.meta.dir, "../..");
 
 const entry = join(root, "backend/src/server.ts");
 
+const cli = join(root, "scripts/document-extraction");
+
 const owner = "lease-owner@example.test";
 
 const authOrigin = "http://localhost:8787";
@@ -258,10 +260,10 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     doc.addPage().drawText("Coordination fixture");
     const pdf = new Blob([Uint8Array.from(await doc.save())], { type: "application/pdf" });
 
-    async function start(name: string, overrides = {}) {
+    async function start(name: string, overrides = {}, launch = [process.execPath, "--no-env-file", entry]) {
       const state = join(scratch, name);
 
-      const child = Bun.spawn([process.execPath, "--no-env-file", entry], {
+      const child = Bun.spawn(launch, {
         cwd: root, env: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state, ...overrides },
         stdout: "pipe", stderr: "pipe",
       });
@@ -409,11 +411,98 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
   }
 }
 
-integration("restarting a peer preserves a live lease, and a killed worker's job commits exactly once on its peer", async () => {
+integration("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
+  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
+  const scratch = await mkdtemp(join(tmpdir(), "document-extraction-provision-"));
+  const storage = configuration.objectStorage!;
+  const db = postgresDatabase(pg.pool);
+
+  const environment = {
+    PATH: process.env.PATH,
+    PORT: "0",
+    DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: storage.endpoint,
+    DOCUMENT_EXTRACTION_S3_REGION: storage.region,
+    DOCUMENT_EXTRACTION_S3_BUCKET: storage.bucket,
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: storage.accessKeyId,
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: storage.secretAccessKey,
+    DOCUMENT_EXTRACTION_S3_SESSION_TOKEN: storage.sessionToken,
+    DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE: String(storage.forcePathStyle),
+    DOCUMENT_EXTRACTION_S3_PREFIX: storage.prefix,
+    BETTER_AUTH_SECRET: configuration.auth.secret!,
+    MODEL_CREDENTIAL_KEY: configuration.modelCredentialKey!.toString("hex"),
+    BETTER_AUTH_URL: "https://documents.example.test",
+    DOCUMENT_EXTRACTION_STATE_DIR: join(scratch, "state"),
+    DOCUMENT_EXTRACTION_MACHINE_ID: "pod-documents-234b5",
+    DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "15000",
+  };
+
+  function command(name: string) {
+    const child = Bun.spawn([cli, name], { env: environment, stdout: "pipe", stderr: "pipe" });
+    const stderr = new Response(child.stderr).text();
+
+    return {
+      child,
+      result: async () => {
+        const [exit, stdout, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), stderr]);
+
+        return { exit, stdout, errors };
+      },
+    };
+  }
+
+  let running: ReturnType<typeof command> | undefined;
+
+  try {
+    const uninitialized = await command("run").result();
+    expect(uninitialized.exit).not.toBe(0);
+    expect(await db.get("SELECT to_regclass('installation_schema_migrations') AS table")).toEqual({ table: null });
+
+    const [first, second] = await Promise.all([command("migrate").result(), command("migrate").result()]);
+    expect(first.exit, first.errors).toBe(0);
+    expect(second.exit, second.errors).toBe(0);
+    expect(await db.all("SELECT version FROM installation_schema_migrations WHERE version = 22")).toEqual([{ version: 22 }]);
+    expect(await db.all("SELECT settings->>'BETTER_AUTH_URL' AS url FROM installation_settings")).toEqual([{ url: environment.BETTER_AUTH_URL }]);
+
+    const machines = createPostgresMachineRegistry(db);
+    const staleId = crypto.randomUUID();
+    await machines.register({ id: staleId, address: "stale", release: "development" });
+    await db.run("UPDATE machines SET last_seen_at = clock_timestamp() - interval '20 seconds' WHERE id = $1", staleId);
+    running = command("run");
+    const output = running.child.stdout.getReader();
+    let logs = "";
+    let url: string | undefined;
+
+    while (!url) {
+      const chunk = await output.read();
+
+      if (chunk.done) throw new Error(`Foreground runtime exited before readiness: ${logs}`);
+      logs += new TextDecoder().decode(chunk.value);
+      url = /LOCAL_RUNTIME_READY \{"origin":"([^"]+)"/.exec(logs)?.[1];
+    }
+
+    expect((await fetch(url + "/v1/ready")).status).toBe(200);
+    await until(async () => (await machines.list()).every(({ id }) => id !== staleId), "configured stale machine removal");
+    const status = await command("status").result();
+    expect(status.exit, status.errors).toBe(0);
+    expect(status.stdout).toContain(environment.DOCUMENT_EXTRACTION_MACHINE_ID);
+    expect(status.stdout).not.toContain(staleId);
+    running.child.kill("SIGTERM");
+    expect(await running.child.exited).toBe(0);
+    expect(await machines.list()).toEqual([]);
+  } finally {
+    running?.child.kill("SIGKILL");
+    await running?.child.exited;
+    await pg.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+}, 25_000);
+
+integration("a foreground worker processes jobs and its jobs commit once after a peer takes over", async () => {
   const f = await fixture();
 
   try {
-    const a = await f.start("a");
+    const a = await f.start("a", {}, [cli, "run"]);
     const id = await f.submit(a.url);
     const abandoned = await f.waitForCall(0);
     const original = await f.job(id);
@@ -745,7 +834,7 @@ integration("a due retry starts even when the machine wall clock is behind Postg
 
 integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
   const f = await fixture();
-  const names = ["evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging"];
+  const names = ["evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {

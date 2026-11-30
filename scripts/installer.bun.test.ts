@@ -509,6 +509,79 @@ describe("macOS/Linux release installer", () => {
     }
   }, 180_000);
 
+  test("non-interactive remote provisioning installs the foreground launcher without starting or migrating", async () => {
+    const source = parseConfigurationValues(await readFile(join(config, "config.env"), "utf8"));
+
+    const remote = Object.fromEntries(Object.entries(source).filter(([key]) =>
+      key.startsWith("DOCUMENT_EXTRACTION_S3_") || ["DOCUMENT_EXTRACTION_POSTGRES_URL", "BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"].includes(key)
+    ));
+
+    const provision = joinPaths(temporary, "provisioned");
+    const database = createPostgresMaintenanceDatabase(new URL(source.DOCUMENT_EXTRACTION_POSTGRES_URL!));
+    const schema = `test_${crypto.randomUUID().replaceAll("-", "")}`;
+    const postgres = new URL(source.DOCUMENT_EXTRACTION_POSTGRES_URL!);
+    postgres.searchParams.set("options", `-c search_path=${schema}`);
+
+    try {
+      await database.db.run(`CREATE SCHEMA ${schema}`);
+      const schemaDatabase = createPostgresMaintenanceDatabase(postgres);
+
+      try {
+        const result = await command(joinInstallArgs(provision, ["--non-interactive", "--no-start"]), {
+          ...remote,
+          DOCUMENT_EXTRACTION_POSTGRES_URL: postgres.href,
+          BETTER_AUTH_URL: "https://documents.example.test",
+        });
+
+        passed(result);
+        expect(result.output).toContain("Installation provisioned (stopped)");
+        expect(result.output).not.toContain("First-time setup");
+        expect(await Bun.file(join(provision.root, "running.json")).exists()).toBe(false);
+        expect(await schemaDatabase.db.get("SELECT to_regclass('installation_schema_migrations') AS table")).toEqual({ table: null });
+
+        const settings = parseConfigurationValues(await readFile(join(provision.config, "config.env"), "utf8"));
+        expect(settings.BETTER_AUTH_URL).toBe("https://documents.example.test");
+        expect(settings.DOCUMENT_EXTRACTION_MACHINE_ID).toBeUndefined();
+        passed(await command([provision.launcher, "migrate"]));
+
+        const child = Bun.spawn([provision.launcher, "run"], {
+          env: { PATH: path, PORT: "0", DOCUMENT_EXTRACTION_MACHINE_ID: "vm-provisioned-test" },
+          stdout: "pipe", stderr: "inherit",
+        });
+
+        const reader = child.stdout.getReader();
+
+        try {
+          let output = "";
+
+          while (!output.includes("LOCAL_RUNTIME_READY ")) {
+            const chunk = await reader.read();
+
+            if (chunk.done) throw new Error(`Foreground runtime exited before readiness: ${output}`);
+            output += new TextDecoder().decode(chunk.value);
+          }
+
+          const status = await command([provision.launcher, "status"]);
+          passed(status);
+          expect(status.output).toContain("vm-provisioned-test");
+          child.kill("SIGTERM");
+          expect(await child.exited).toBe(0);
+          const stopped = await command([provision.launcher, "status"]);
+          passed(stopped);
+          expect(stopped.output).not.toContain("vm-provisioned-test");
+        } finally {
+          child.kill("SIGKILL");
+          await child.exited;
+        }
+      } finally {
+        await schemaDatabase.close();
+      }
+    } finally {
+      await database.db.run(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await database.close();
+    }
+  }, 180_000);
+
   test("piped install asks setup questions, saves provider settings privately and upgrades preserve them", async () => {
     const fixture = join(temporary, "interactive");
     const installRoot = join(fixture, "app");
