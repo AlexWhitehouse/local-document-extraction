@@ -301,6 +301,12 @@ Notes:
 - Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
 - Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app does not automatically remove job records, results, accounts, saved emails, or analytics. Delete old `mail/` and `analytics/` files manually when necessary.
 
+#### Object storage capacity
+
+Managed RustFS uses strict durability on a single local data volume. On the tested macOS host, it sustained 50–64 durable PUTs/s and 24–26 DELETEs/s. The Linux ext4 host reached 110 PUTs/s and about 71 DELETEs/s for the 1 MiB PDF, with PUTs reaching about 180/s in a separate probe.
+
+With original retention disabled, an explicit-Template job uses one PUT and one DELETE. Those delete rates bound throughput at roughly 25 jobs/s on that Mac and 70 jobs/s on that Linux host. Mixed storage traffic can lower the rate. Hosted S3 configured with **Services I already run** scales independently of the app machine's disk. See [the storage benchmarks](performance.md#rustfs-write-and-cleanup-investigation).
+
 ## Model settings are per Workspace
 
 Configure the AI model separately for each Workspace. An owner or admin sets its gateway URL, credential, and models under **Workspaces → Model gateway**. The Workspace rejects uploads until this configuration is complete.
