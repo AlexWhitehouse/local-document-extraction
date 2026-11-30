@@ -7,8 +7,18 @@ version=1.0.7
 source_sha=d1ffa465481d7541c10a2c5ea216ce6d69bc2853b36d981104d5595ada888408
 target=x86_64-apple-darwin
 toolchain=1.99.0
+protoc_version=36.2
+protoc_sha=228cc7add4616cc14ca5e80dee83209d44449a7aee95a914ae748fa374efb078
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# RustFS compiles protobuf definitions, so the build needs a pinned protoc.
+curl -fsSL --retry 2 "https://github.com/protocolbuffers/protobuf/releases/download/v$protoc_version/protoc-$protoc_version-osx-x86_64.zip" -o "$work/protoc.zip"
+printf '%s  %s\n' "$protoc_sha" "$work/protoc.zip" | shasum -a 256 -c -
+unzip -q "$work/protoc.zip" -d "$work/protoc"
+export PROTOC="$work/protoc/bin/protoc"
+"$PROTOC" --version
+
 curl -fsSL --retry 2 "https://codeload.github.com/rustfs/rustfs/tar.gz/refs/tags/$version" -o "$work/source.tar.gz"
 printf '%s  %s\n' "$source_sha" "$work/source.tar.gz" | shasum -a 256 -c -
 mkdir "$work/source"
