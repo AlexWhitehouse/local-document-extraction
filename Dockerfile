@@ -39,7 +39,7 @@ COPY backend/package.json backend/package.json
 COPY backend/src/ backend/src/
 COPY shared/ shared/
 COPY LICENSE ./
-COPY scripts/machineRegistry.ts scripts/machineJoinTransport.ts scripts/machineJoinBundle.ts scripts/
+COPY scripts/machineRegistry.ts scripts/machineJoinTransport.ts scripts/machineJoinBundle.ts scripts/nativeSmoke.ts scripts/
 COPY --chmod=755 scripts/document-extraction scripts/document-extraction
 RUN install -d -m 0700 -o 1000 -g 1000 /scratch
 USER 1000:1000

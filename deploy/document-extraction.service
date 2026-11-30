@@ -1,0 +1,22 @@
+[Unit]
+Description=Document Extraction
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=document-extraction
+Group=document-extraction
+WorkingDirectory=/opt/document-extraction
+ExecStart=/opt/document-extraction/document-extraction run
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=160s
+StateDirectory=document-extraction
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

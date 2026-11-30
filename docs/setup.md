@@ -63,9 +63,9 @@ Setup questions still use the terminal when the script is piped into Bash. You c
 | Option | Function |
 | --- | --- |
 | `--version vX.Y.Z` | Install the specified release instead of the latest release. |
-| `--no-start` | Verify startup, then leave the app stopped. |
+| `--no-start` | Leave the app stopped. The installer skips startup verification for automatically provisioned machines. |
 | `--install-dir`, `--config-dir`, `--state-dir` | Use different folders. See [Where files go](#where-files-go). |
-| `--non-interactive` | Skip questions and use on-machine services unless remote settings are supplied. This is automatic when no terminal is available. |
+| `--non-interactive` | Skip questions. Supply both remote services, both shared secrets and the public URL to provision a machine for an existing installation. With no remote settings, use on-machine services. |
 | `--interactive` | Require setup questions. Installation fails without a terminal. |
 | `--repo OWNER/REPO` | Install from a fork with compatible release files. |
 | `--archive PATH --sha256 HASH` | Install from a downloaded release archive. |
@@ -103,7 +103,9 @@ The installer prints the full launcher path. At the default location, start the 
 | --- | --- |
 | `start` | Start managed PostgreSQL, then RustFS, then the app. |
 | `stop` | Stop the app, then managed RustFS and PostgreSQL. |
-| `status` | Show local service status and the installation's registered machines, including their last heartbeat and whether they need an update. |
+| `run` | Serve in the foreground with logs on standard output. Send SIGTERM to drain and stop. Run database migrations as a separate deploy step. |
+| `migrate` | Apply pending PostgreSQL migrations and record the release version. Concurrent invocations share a PostgreSQL advisory lock. |
+| `status` | Show registered machines, their last heartbeat and whether they need an update. Installer-managed background services also report local status. |
 | `leave` | Stop this app process from claiming work, finish or release its claims, and remove it from the machine registry. Local PostgreSQL and RustFS keep running. |
 | `remove-machine <id>` | Remove a lost machine from the registry using its ID from `status`. Any leases it held expire on their usual schedule. |
 | `doctor` | Validate settings, test connections to PostgreSQL and S3, and check the running app. |
@@ -151,7 +153,59 @@ Move the data services before removing a services host that other machines still
 
 ## Automated provisioning
 
-Autoscaling requires shared remote PostgreSQL and S3. Supply the same installation connection details and secrets to every machine, with a separate scratch directory on each. [Installation data and secrets](configuration.md#installation-data-and-secrets)
+Autoscaling requires shared remote PostgreSQL and S3. App machines register themselves when they start. For a manual join, see [Adding a machine](#adding-a-machine).
+
+Supply these environment variables to the migration job and every machine. Use the same database, bucket, prefix, secrets and public URL across the installation. [Installation data and secrets](configuration.md#installation-data-and-secrets)
+
+| Setting | Value |
+| --- | --- |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL owner connection URL for the installation database. |
+| `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | S3 region and pre-created bucket. |
+| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY` | Credentials for the shared bucket. |
+| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | Endpoint URL for S3-compatible storage. Omit for AWS S3. |
+| `BETTER_AUTH_SECRET`, `MODEL_CREDENTIAL_KEY` | Shared installation secrets. Use the existing values when adding capacity. |
+| `BETTER_AUTH_URL` | Public origin served by the load balancer, such as `https://documents.example.com`. |
+
+`document-extraction migrate` initializes PostgreSQL and applies pending migrations under an advisory lock. Run it for the release you intend to deploy, then start app machines with `document-extraction run`. Installation settings are loaded from PostgreSQL. The migration job seeds those settings when it creates a fresh installation, and `document-extraction config set` changes them on an installed machine.
+
+The app listens on port 8787 by default. Remote machines detect the network interface to advertise and listen on all interfaces by default. Use `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` for a specific load balancer-facing bind and `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` for the private address published in `status`. Both take a hostname or IP address without a port. Use `PORT` to override 8787.
+
+Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
+
+### Container image
+
+Use the `ghcr.io/alexwhitehouse/local-document-extraction@sha256:…` image reference in the GitHub release notes. The digest identifies the image for both Linux amd64 and arm64. The image runs as UID and GID 1000. Mount a writable temporary volume at `/scratch` for the app on a read-only filesystem. PostgreSQL and S3 keep installation data.
+
+```bash
+docker run --rm --read-only --env-file provisioning.env "$IMAGE" migrate
+docker run --rm --name documents --read-only --env-file provisioning.env \
+  --tmpfs /scratch:rw,uid=1000,gid=1000,mode=0700,size=2g -p 8787:8787 "$IMAGE"
+docker exec documents document-extraction status
+```
+
+Set `IMAGE` to the digest reference first. The publishing repository owner must make the GHCR package public after its first publication so deployments can pull it without credentials.
+
+### Kubernetes
+
+The [migration Job](../deploy/kubernetes/migrate.yaml) and [Deployment, Service and PodDisruptionBudget](../deploy/kubernetes/app.yaml) read the installation variables from a Secret named `document-extraction`. Create it in the deployment namespace and replace the placeholder digest in both manifests. The Deployment uses the Pod name and IP to register each replica and mounts a disposable scratch volume. Point your ingress or load balancer at the Service.
+
+Apply the Job and wait for it to finish before applying the Deployment. For subsequent releases, remove the completed Job before applying its replacement. Use Kubernetes 1.33 or newer for the example's `preStop` sleep hook.
+
+```bash
+kubectl apply -f deploy/kubernetes/migrate.yaml
+kubectl wait --for=condition=complete job/document-extraction-migrate --timeout=10m
+kubectl apply -f deploy/kubernetes/app.yaml
+```
+
+### VM images and systemd
+
+For Packer or cloud-init, export the installation variables before running the native installer. With complete remote configuration, `--non-interactive --no-start` writes a private `config.env` and installs the launcher without starting the server or migrating PostgreSQL. Leave machine-specific variables unset when baking an image shared by multiple instances. Supply them on each instance at launch if needed.
+
+The [systemd unit](../deploy/document-extraction.service) runs as the `document-extraction` user. Create the account and give it ownership of the app, configuration and state directories before running the installer as that user. For the unit's paths, pass `--install-dir /opt/document-extraction --config-dir /etc/document-extraction --state-dir /var/lib/document-extraction`. Apply migrations as a deploy step, copy the unit to `/etc/systemd/system/document-extraction.service`, then run `systemctl daemon-reload` and `systemctl enable --now document-extraction`. Read foreground logs with `journalctl -u document-extraction`.
+
+The [AWS launch template and Auto Scaling group](../deploy/aws-launch-template.yaml) use cloud-init to read the environment from an SSM SecureString, install a pinned release, and start the systemd unit. Supply an AMI with AWS CLI, `curl`, `unzip`, `jq` and systemd. Allow the instance profile to read and decrypt the SecureString. Store Bash-compatible environment assignments in that parameter. Configure the target group to check `/v1/ready` on port 8787 and run the release's migrations before deploying the stack. For scale-in, configure the lifecycle hook described below.
+
+Validate the example YAML with `scripts/validateProvisioning.sh` using Ruby and, when installed, kubeconform. Run `scripts/containerSmoke.sh provisioning.env` on Linux with Docker or Podman, or `sudo scripts/systemdSmoke.sh dist/release/document-extraction.tar.gz provisioning.env` on a Linux host with systemd. Use a disposable PostgreSQL database and S3 bucket reachable from the test host. For these scripts, the environment file uses unquoted `KEY=value` lines.
 
 ### Drain on scale-in
 
@@ -161,35 +215,9 @@ Set the platform's grace period longer than the drain timeout. Include time for 
 
 Replace `LOCAL_SHUTDOWN_TIMEOUT_MS` with `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` in existing deployment configuration.
 
-For Kubernetes, use a `preStop` hook to allow terminating endpoints to propagate before the kubelet sends `SIGTERM`. Kubernetes counts time spent in `preStop` toward `terminationGracePeriodSeconds`. These fragments illustrate a 5-second propagation allowance and a 160-second grace period for the default drain. Adjust the allowance for your load balancer. [Kubernetes container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
+The Kubernetes Deployment uses a 5-second `preStop` hook to let terminating endpoints propagate before the kubelet sends `SIGTERM`. The hook counts toward its 160-second termination grace period. Adjust the allowance for your load balancer. [Kubernetes container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
 
-```yaml
-# Under the Deployment's spec.template.spec
-terminationGracePeriodSeconds: 160
-containers:
-  - name: document-extraction
-    # Add the image and deployment environment here.
-    readinessProbe:
-      httpGet: {path: /v1/ready, port: 8787}
-      periodSeconds: 2
-      failureThreshold: 1
-    lifecycle:
-      preStop:
-        sleep: {seconds: 5}
-```
-
-Apply a PodDisruptionBudget to preserve one ready Pod during voluntary evictions in a two-replica Deployment. Use the Deployment's labels in the selector. Keep the autoscaler's minimum replica count and scale-in rate configured separately because the budget does not limit replica reductions by the autoscaler. [Kubernetes PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)
-
-```yaml
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: document-extraction
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels: {app: document-extraction}
-```
+The PodDisruptionBudget preserves one ready Pod during voluntary evictions. Configure the autoscaler's minimum replica count and scale-in rate separately because the budget applies to evictions. [Kubernetes PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)
 
 For an AWS Auto Scaling group, add an `autoscaling:EC2_INSTANCE_TERMINATING` lifecycle hook. In the hook handler, remove the instance from new load balancer traffic, ask the service manager to send `SIGTERM`, and complete the lifecycle action after the process exits. Configure the hook's heartbeat timeout and the service manager's stop timeout above the drain timeout with room for cleanup. Allow established connections to the target to remain open during the drain. [EC2 Auto Scaling lifecycle hooks](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks.html)
 

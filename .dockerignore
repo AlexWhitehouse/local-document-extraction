@@ -18,6 +18,7 @@
 !scripts/machineJoinBundle.ts
 !scripts/machineJoinTransport.ts
 !scripts/machineRegistry.ts
+!scripts/nativeSmoke.ts
 !scripts/pdfium.ts
 !shared/
 !shared/**
