@@ -4,7 +4,7 @@ import { readLocalConfiguration } from "./localConfiguration";
 import { installationSettingsMigration, readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createLocalPostgresTelemetry, postgresTelemetryMigration, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
-import { checkPostgres, createApplicationPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
+import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
 import { postgresWorkspaceControlTables } from "./postgresControlMigration";
 import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
@@ -146,6 +146,27 @@ test.skipIf(!postgresUrl)("the PostgreSQL pool respects the machine cap and leav
     expect(await readPostgresApplicationConnectionLimit(fixture.url, 264)).toBeLessThanOrEqual(capacity - 4);
   } finally {
     await fixture.close();
+  }
+});
+
+test.skipIf(!postgresUrl)("a checked-out PostgreSQL client can be replaced after its open transaction times out", async () => {
+  const pool = createPostgresPool(postgresUrl!, { max: 1, idleTransactionTimeoutMillis: 100 });
+
+  try {
+    const client = await pool.connect();
+    const disconnected = new Promise<void>((resolve) => client.once("end", resolve));
+
+    try {
+      await client.query("BEGIN");
+      await disconnected;
+      await expect(client.query("SELECT 1")).rejects.toThrow("not queryable");
+    } finally {
+      client.release();
+    }
+
+    expect((await pool.query<{ ready: number }>("SELECT 1 AS ready")).rows).toEqual([{ ready: 1 }]);
+  } finally {
+    await pool.end();
   }
 });
 

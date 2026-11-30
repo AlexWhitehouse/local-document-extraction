@@ -7,6 +7,8 @@ import { DatabaseError, escapeIdentifier, escapeLiteral, Pool, type PoolClient }
 import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
 import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
 
+const workerIdleTransactionTimeoutMillis = 2_000;
+
 export function parsePostgresUrl(value: string): URL {
   try {
     const url = new URL(value);
@@ -30,8 +32,10 @@ export function createPostgresPool(
     connectionTimeoutMillis = 5_000,
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
-    runtime = false,
-  }: { max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string; runtime?: boolean } = {},
+    idleTransactionTimeoutMillis,
+  }: {
+    max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
+  } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
   const connection = new URL(url);
@@ -39,8 +43,10 @@ export function createPostgresPool(
 
   // Release locks from a frozen client even when its socket is still open, and
   // bound the caller's wait when PostgreSQL is still executing the holder's query.
-  const runtimeOptions = "-c idle_in_transaction_session_timeout=2000 -c lock_timeout=3000";
-  connection.searchParams.set("options", runtime ? `${options} ${runtimeOptions}` : options);
+  const timeouts = idleTransactionTimeoutMillis === undefined ? ""
+    : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis} -c lock_timeout=3000`;
+
+  connection.searchParams.set("options", options + timeouts);
   let ssl;
 
   if (ca) {
@@ -52,6 +58,12 @@ export function createPostgresPool(
 
   const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl });
   pool.on("error", onIdleError);
+
+  if (idleTransactionTimeoutMillis !== undefined) {
+    // Better Auth checks out pool clients directly. Its next query will reject
+    // if PostgreSQL ended the transaction while no query was active.
+    pool.on("connect", (client) => client.on("error", () => {}));
+  }
 
   return pool;
 }
@@ -294,7 +306,8 @@ export function createApplicationPostgresPool(ownerUrl: URL, installationSecret:
   const options = url.searchParams.get("options");
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
-  return createPostgresPool(url, { max, runtime: true });
+  // Better Auth hashes passwords between queries in a sign-up transaction.
+  return createPostgresPool(url, { max, idleTransactionTimeoutMillis: 8_000 });
 }
 
 /** Owns a dedicated restricted session for asynchronous notifications. */
@@ -494,7 +507,7 @@ export async function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipie
 
 /** The worker's bounded cross-Workspace pool is separate from request transactions. */
 export function createPostgresMaintenanceDatabase(ownerUrl: URL, { runtime = false } = {}) {
-  const pool = createPostgresPool(ownerUrl, { max: 4, runtime });
+  const pool = createPostgresPool(ownerUrl, { max: 4, idleTransactionTimeoutMillis: runtime ? workerIdleTransactionTimeoutMillis : undefined });
 
   return { db: postgresDatabase(pool), close: () => pool.end() };
 }
@@ -570,7 +583,7 @@ export async function lockPostgresWorkspaceDeletionLease(
 
 /** Removes a deleted Workspace's MCP grants and their OAuth provider references atomically. */
 export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string, lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1, runtime: Boolean(lease) });
+  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
 
   try {
     await transaction(pool, async (client) => {
@@ -592,7 +605,7 @@ export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId
 
 /** Tables are supplied in dependent-first order by the migrations that own them. */
 export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1, runtime: Boolean(lease) });
+  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
   const db = postgresDatabase(pool);
   const batchSize = 1000;
 
