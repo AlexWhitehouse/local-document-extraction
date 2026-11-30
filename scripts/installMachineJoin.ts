@@ -21,8 +21,8 @@ async function readOfflineJoin(path: string) {
   }
 }
 
-async function checkJoin(bundle: JoinBundle, state: string, secret: string | undefined) {
-  const configuration = readLocalConfiguration({ environment: { ...bundle.settings, DOCUMENT_EXTRACTION_STATE_DIR: state } });
+async function checkJoin(bundle: JoinBundle, settings: Record<string, string>, state: string, secret: string | undefined) {
+  const configuration = readLocalConfiguration({ environment: { ...settings, DOCUMENT_EXTRACTION_STATE_DIR: state } });
   requireInstallationSecrets(configuration);
   const { postgresUrl, objectStorage } = configuration;
 
@@ -112,7 +112,7 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS: String(bundle.storageTls),
   };
 
-  await checkJoin(bundle, state, offline?.secret);
+  await checkJoin(bundle, settings, state, offline?.secret);
   const example = await readFile(join(import.meta.dir, "../.env.example"), "utf8");
   await writeFile(config, renderInstallerConfiguration(example, settings), { flag: "wx", mode: 0o600 });
 }
