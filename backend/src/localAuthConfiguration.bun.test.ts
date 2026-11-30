@@ -4,6 +4,7 @@ import type { JsonValue } from "../../shared/json";
 import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
 import { createLocalAuth, type LocalAuthSettings } from "./localAuth";
+import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalMailMessage } from "./localMailSink";
@@ -145,6 +146,7 @@ test("invite-only Google registration admits admins and invitees and gates exist
   const originalFetch = globalThis.fetch;
   const database = await createTestControlDatabase();
   let identity = "existing";
+  const clientAddresses = new Map([["existing", "192.0.2.1"], ["new", "192.0.2.2"], ["operator", "192.0.2.3"]]);
   globalThis.fetch = fetchFixture(async (input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
 
@@ -177,13 +179,14 @@ test("invite-only Google registration admits admins and invitees and gates exist
     const completeGoogleLogin = async (signupEnabled: boolean) => {
       const auth = await authFor(signupEnabled);
 
-      const start = await auth.handler(
-        new Request(`${origin}/api/auth/sign-in/social`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider: "google", callbackURL: origin, errorCallbackURL: `${origin}/auth`, requestSignUp: true }),
-        }),
-      );
+      const request = new Request(`${origin}/api/auth/sign-in/social`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "google", callbackURL: origin, errorCallbackURL: `${origin}/auth`, requestSignUp: true }),
+      });
+
+      setLocalAuthRequestPeerAddress(request, clientAddresses.get(identity));
+      const start = await auth.handler(request);
 
       const state = new URL((await readTextFieldsResponse(start, "url")).url).searchParams.get("state")!;
 
