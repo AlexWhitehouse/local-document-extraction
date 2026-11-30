@@ -201,7 +201,7 @@ test("scopes are enforced on direct calls and a reduced grant cannot replay prio
   const denied = await app.mcp(token.access_token, "list_documents");
   expect(denied.status).toBe(403);
   expect(denied.headers.get("www-authenticate")).toContain('scope="documents:read"');
-  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE user_id = $2", '["workspace:read"]', app.userId);
+  await app.database.admin.run("UPDATE mcp_grants SET scopes_json = $1 WHERE user_id = $2", '["workspace:read"]', app.userId);
   expect((await app.mcp(token.access_token, "create_template", args)).status).toBe(403);
   expect((await app.mcp(token.access_token, "workspace_context", { workspace_id: "forged" })).status).toBe(200);
   const forged = await app.mcp(token.access_token, "workspace_context", { workspace_id: "forged" });
@@ -307,7 +307,7 @@ test("live bans, membership loss and the off switch reject already-issued tokens
   expect((await app.mcp(token.access_token)).status).toBe(403);
   await app.database.run("UPDATE \"user\" SET banned = false WHERE id = $1", app.userId);
   expect((await app.mcp(token.access_token)).status).toBe(200);
-  await app.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect((await app.mcp(token.access_token)).status).toBe(403);
   app.auth.mcp!.configuration.enabled = false;
   expect((await app.mcp(token.access_token)).status).toBe(404);
@@ -344,7 +344,7 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   const staleId = z.string().parse((await output(changed)).request_id);
   await app.control.renameWorkspace({ workspaceId: app.workspace.id, userId: app.userId, name: "Someone else's edit" });
   expect((await app.request(`/v1/mcp/approvals/${staleId}`, { decision: "approve" }, app.cookie)).status).toBe(409);
-  const audit = JSON.stringify(await app.database.all("SELECT * FROM mcp_security_activity"));
+  const audit = JSON.stringify(await app.database.admin.all("SELECT * FROM mcp_security_activity"));
   expect(audit).not.toContain(secret);
   expect(audit).not.toContain(token.access_token);
 });
@@ -460,7 +460,7 @@ test("member approval preflight returns control errors and preserves successful 
   async function expectRefusal(operationId: string, targetUserId: string, action: string, code: string, message: string) {
     const result = await readToolResult(await requestApproval(operationId, targetUserId, action));
     expect(result).toMatchObject({ isError: true, structuredContent: { error: { code, message } } });
-    expect(await app.database.get("SELECT 1 FROM mcp_operations WHERE idempotency_key = $1", operationId)).toBeNull();
+    expect(await app.database.admin.get("SELECT 1 FROM mcp_operations WHERE idempotency_key = $1", operationId)).toBeNull();
   }
 
   const forbidden = "Workspace member action is not permitted";
@@ -519,12 +519,12 @@ test("approval details and repeated decisions require current grant, scope and w
     }
   }
 
-  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   await assertDenied();
-  await app.database.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
-  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
   await assertDenied();
-  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(grant.scopes), grant.id);
+  await app.database.admin.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(grant.scopes), grant.id);
   await app.auth.mcp!.grants.revoke(grant.id, app.userId);
   await assertDenied();
 });
@@ -537,7 +537,7 @@ test("pending approval details are unavailable after workspace membership ends",
     operation_id: "approval-removed-member", request: { action: "workspace.rename", name: "Confidential project" },
   }));
 
-  await app.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   const response = await app.request(`/v1/mcp/approvals/${approval.request_id}`, undefined, app.cookie);
   expect(response.status).toBe(403);
   expect(await response.text()).not.toContain("Confidential project");
@@ -680,10 +680,10 @@ test("two users and two workspaces cannot substitute grants, objects or approval
   expect((await app.request(approval, { decision: "approve" }, otherCookie)).status).toBe(404);
   const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
   expect((await app.request(`/v1/mcp/connections/${grant.id}`, undefined, otherCookie, "DELETE")).status).toBe(404);
-  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect((await app.request(approval, { decision: "approve" }, app.cookie)).status).toBe(403);
-  await app.database.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
-  await app.database.run("UPDATE mcp_operations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", z.string().parse(proposal.request_id));
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'owner' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE mcp_operations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", z.string().parse(proposal.request_id));
   expect(await (await app.request(approval, { decision: "approve" }, app.cookie)).text()).toContain("expired");
 });
 
@@ -692,13 +692,13 @@ test("a product commit survives a lost control completion and a restarted operat
   const token = await app.connect("workspace:read templates:read templates:write");
   const args = { operation_id: "restart-template-once", template: { name: "Receipt", fields: [{ name: "total", data_type: "number", description: "Total" }] } };
   const created = await output(await app.mcp(token.access_token, "create_template", args));
-  await app.database.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'");
+  await app.database.admin.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'");
   createMcpOperationStore(app.database);
   const recovered = await output(await app.mcp(token.access_token, "create_template", args));
   expect(z.string().parse(recovered.template_id)).toBe(z.string().parse(created.template_id));
   const templates = await output(await app.mcp(token.access_token, "list_templates"));
   expect(z.array(z.object({ id: z.string() })).parse(templates.templates)).toHaveLength(1);
-  expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
+  expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
 });
 
 test("concurrent upload reservations enforce grant and installation quotas", async () => {
@@ -711,8 +711,8 @@ test("concurrent upload reservations enforce grant and installation quotas", asy
 
   expect(grantResults.filter(({ status }) => status === "fulfilled")).toHaveLength(10);
 
-  await app.database.run("UPDATE mcp_uploads SET status = 'consumed'");
-  await app.database.run(`INSERT INTO mcp_uploads (id,grant_id,workspace_id,scope,status,expires_at)
+  await app.database.admin.run("UPDATE mcp_uploads SET status = 'consumed'");
+  await app.database.admin.run(`INSERT INTO mcp_uploads (id,grant_id,workspace_id,scope,status,expires_at)
     SELECT 'used-' || number, $1, $2, 'documents:submit', 'consumed', $3 FROM generate_series(1, 489) AS number`,
     grant.id, grant.workspace_id, new Date(Date.now() + 60_000).toISOString());
   const installationResults = await Promise.allSettled(Array.from({ length: 4 }, reserve));
@@ -758,8 +758,8 @@ test("operation status recovers an accepted submission after restart without sub
   expect(recovered.status).toBe("completed");
   expect(recovered.result).toEqual({ job_id: operation.id, status: "queued" });
   expect(JSON.stringify(recovered)).not.toContain("private-");
-  expect((await app.database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
-  await app.database.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
+  expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_security_activity WHERE outcome = 'recovered_commit'"))!.count).toBe(1);
+  await app.database.admin.run("UPDATE mcp_grants SET scopes_json = $1 WHERE id = $2", JSON.stringify(["workspace:read"]), grant.id);
   expect(await (await app.mcp(token.access_token, "get_operation", { request_id: operation.id })).text()).toContain("mcp_scope_required");
 });
 
@@ -808,9 +808,9 @@ test("a delegated connection may read costs for search only with the costs scope
   expect(await canRead()).toBe(true);
   // The token in use doesn't carry the costs scope.
   expect(await canRead(["workspace:read", "offline_access"])).toBe(false);
-  await app.database.run("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect(await canRead()).toBe(true);
-  await app.database.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
+  await app.database.admin.run("UPDATE workspace_memberships SET role = 'member' WHERE workspace_id = $1 AND user_id = $2", app.workspace.id, app.userId);
   expect(await canRead()).toBe(false);
 });
 

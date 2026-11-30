@@ -82,9 +82,9 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
     const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
     const uploads = createMcpUploadStore(control, f.sources.staging);
     const upload = await uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
-    expect(await uploads.claim(upload.id)).toBe(true);
+    expect(await uploads.claim(f.workspaceId, upload.id)).toBe(true);
     const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "mcp-upload", file: new Blob(["MCP"]), mimeType: "application/pdf" });
-    expect(await uploads.save(upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
+    expect(await uploads.save(f.workspaceId, upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
     const readerDirectory = join(f.stateDirectory, "other-machine");
 
     const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
@@ -95,7 +95,7 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
       import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
       import { testObjectStorage } from "./testing/installationObjectStorage";
-      const [namespace, stateDirectory, key, uploadId] = process.argv.slice(1);
+      const [namespace, stateDirectory, key, uploadId, workspaceId] = process.argv.slice(1);
       const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
       const pool = createPostgresPool(new URL(process.env.TEST_SOURCE_CONTROL_URL));
       const uploads = createMcpUploadStore(postgresDatabase(pool), sources.staging);
@@ -103,11 +103,11 @@ import { createMcpUploadStore } from "./mcp/uploads";
       await mkdir(active, { recursive: true });
       const { path } = await sources.resolveProcessingSource(key, active);
       const job = Array.from(await Bun.file(path).bytes());
-      const row = await uploads.get(uploadId);
+      const row = await uploads.get(workspaceId, uploadId);
       const upload = await (await uploads.open(row)).text();
       await pool.end();
       process.stdout.write(JSON.stringify({ job, upload }));
-    `, f.namespace, readerDirectory, key, upload.id], { env: { ...process.env, TEST_SOURCE_CONTROL_URL: control.url.href }, cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+    `, f.namespace, readerDirectory, key, upload.id, f.workspaceId], { env: { ...process.env, TEST_SOURCE_CONTROL_URL: control.url.href }, cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
 
     const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(code, errors).toBe(0);

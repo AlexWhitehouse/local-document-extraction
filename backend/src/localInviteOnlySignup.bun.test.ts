@@ -76,8 +76,8 @@ test("invite-only admits admins and invited emails, auto-accepts all invitations
       ]) });
     }
 
-    expect(await f.database.get("SELECT COUNT(*)::integer AS n FROM workspaces")).toEqual({ n: 2 });
-    expect(await f.database.get("SELECT COUNT(*)::integer AS n FROM workspace_memberships WHERE user_id = $1", user.id)).toEqual({ n: 2 });
+    expect(await f.database.admin.get("SELECT COUNT(*)::integer AS n FROM workspaces")).toEqual({ n: 2 });
+    expect(await f.database.admin.get("SELECT COUNT(*)::integer AS n FROM workspace_memberships WHERE user_id = $1", user.id)).toEqual({ n: 2 });
     const restricted = await f.application(request("/v1/workspaces", { name: "Forbidden" }, cookie));
     expect(restricted.status).toBe(403);
     expect(await restricted.json()).toMatchObject({ error: { code: "workspace_creation_restricted" } });
@@ -105,7 +105,7 @@ test("live access is revoked after the last membership disappears and a fresh in
     const sessionRequest = request("/v1/workspaces", undefined, cookie);
     const session = await f.auth.getSession(sessionRequest);
     expect(await session?.isActive?.()).toBe(true);
-    await f.database.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
+    await f.database.admin.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
     expect(await session?.isActive?.()).toBe(false);
     expect(await f.auth.getSession(sessionRequest)).toBeNull();
     const denied = await f.signin(user.email);
@@ -132,7 +132,7 @@ test("expired and cancelled invitations grant neither registration nor session a
       const email = `${status}@example.org`;
       const invitation = await f.control.createInvitation({ workspaceId: f.workspace.id, inviterUserId: f.admin.id, email });
 
-      if (status === "expired") await f.database.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", invitation.id);
+      if (status === "expired") await f.database.admin.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", invitation.id);
       else await f.control.cancelInvitation({ workspaceId: f.workspace.id, invitationId: invitation.id, userId: f.admin.id });
       expect((await f.signup(email)).status).toBe(403);
     }
@@ -178,7 +178,7 @@ test("listed existing accounts qualify without role promotion; role admins quali
 
   try {
     await f.database.run("UPDATE \"user\" SET role = 'user' WHERE id = $1", f.admin.id);
-    await f.database.run("DELETE FROM workspace_memberships WHERE user_id = $1", f.admin.id);
+    await f.database.admin.run("DELETE FROM workspace_memberships WHERE user_id = $1", f.admin.id);
     expect((await f.signin(f.admin.email)).status).toBe(200);
     expect(await f.control.canCreateWorkspaces(f.admin.id)).toBe(true);
     expect(await f.database.get("SELECT role FROM \"user\" WHERE id = $1", f.admin.id)).toEqual({ role: "user" });
@@ -196,7 +196,7 @@ test("impersonation sessions remain available for accounts without workspace acc
   try {
     await f.control.createInvitation({ workspaceId: f.workspace.id, inviterUserId: f.admin.id, email: "target@example.org" });
     const target = (await readUserResponse(await f.signup("target@example.org"))).user;
-    await f.database.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = $1", target.email);
+    await f.database.admin.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = $1", target.email);
     const impersonation = await f.auth.handler(request("/api/auth/admin/impersonate-user", { userId: target.id }, f.adminCookie));
     expect(impersonation.status).toBe(200);
     const session = await f.auth.getSession(request("/", undefined, cookies(impersonation)));
@@ -218,7 +218,7 @@ test("verification-enabled sign-up still returns invitation errors and verificat
     await f.control.createInvitation({ workspaceId: f.workspace.id, inviterUserId: f.admin.id, email: "verify@example.org" });
     const admitted = await f.signup("verify@example.org");
     expect(admitted.status).toBe(200);
-    await f.database.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = 'verify@example.org'");
+    await f.database.admin.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = 'verify@example.org'");
     const link = f.links.at(-1)!;
     const verification = await f.auth.handler(new Request(link));
     expect(verification.status).toBe(403);
@@ -239,7 +239,7 @@ test("open mode preserves unrestricted sessions, personal workspaces, workspace 
     expect(await f.auth.getSession(request("/", undefined, cookies(response)))).not.toBeNull();
     const personal = await f.control.listAcceptedWorkspaces({ userId: user.id });
     expect(personal).toHaveLength(1);
-    await f.database.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
+    await f.database.admin.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
     const invitation = await f.control.createInvitation({ workspaceId: f.workspace.id, inviterUserId: f.admin.id, email: user.email });
     await f.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: user.email });
     const result = await f.control.leaveWorkspace({ workspaceId: f.workspace.id, userId: user.id });
@@ -262,8 +262,8 @@ test("accounts with membership keep pending invitations for explicit acceptance 
     expect(await f.control.listAcceptedWorkspaces({ userId: user.id })).toHaveLength(1);
     expect(await f.control.listPendingInvitations({ email: user.email })).toHaveLength(1);
     const key = await f.control.rotateApiKey({ workspaceId: f.workspace.id, userId: f.admin.id });
-    await f.database.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
-    await f.database.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = $1", user.email);
+    await f.database.admin.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
+    await f.database.admin.run("UPDATE workspace_invitations SET status = 'cancelled' WHERE email = $1", user.email);
     expect((await f.signin(user.email)).status).toBe(403);
     expect((await f.control.authorizeApiKey({ apiKey: key.api_key }))?.id).toBe(f.workspace.id);
   } finally {
@@ -278,7 +278,7 @@ test("admin plugin cannot create accounts and installation admins retain last-le
     const blocked = await f.auth.handler(request("/api/auth/admin/create-user", { email: "uninvited@example.org", name: "Uninvited", password: "Strong1!" }, f.adminCookie));
     expect(blocked.status).toBe(403);
     expect(await blocked.json()).toMatchObject({ code: "YOU_ARE_NOT_ALLOWED_TO_CREATE_USERS" });
-    await f.database.run("UPDATE workspace_memberships SET role = 'member' WHERE user_id = $1", f.admin.id);
+    await f.database.admin.run("UPDATE workspace_memberships SET role = 'member' WHERE user_id = $1", f.admin.id);
     const left = await f.control.leaveWorkspace({ workspaceId: f.workspace.id, userId: f.admin.id });
     expect(left.replacement_workspace).toBeDefined();
     const created = await f.application(request("/v1/workspaces", { name: "Admin workspace" }, f.adminCookie));
@@ -299,7 +299,7 @@ test("password reset revokes sessions without restoring installation access", as
     const user = (await readUserResponse(response)).user;
     const cookie = cookies(response);
     await f.control.listAcceptedWorkspaces({ userId: user.id });
-    await f.database.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
+    await f.database.admin.run("DELETE FROM workspace_memberships WHERE user_id = $1", user.id);
     const requested = await f.auth.handler(request("/api/auth/request-password-reset", { email: user.email, redirectTo: "/reset-password" }, cookie));
     expect(requested.status).toBe(200);
     const token = new URL(f.links.at(-1)!).pathname.split("/").at(-1)!;

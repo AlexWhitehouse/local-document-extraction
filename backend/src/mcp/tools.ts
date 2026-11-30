@@ -73,7 +73,7 @@ export async function registerMcpTool<Fields extends Record<string, z.ZodType>>(
 ) {
   context.requiredScopes.set(name, scope);
 
-  if (!context.actor.scopes.includes(scope) || !(await context.authorization.grants.active(context.actor.grantId)).scopes.includes(scope)) return;
+  if (!context.actor.scopes.includes(scope) || !(await context.authorization.grants.active(context.actor.grantId, context.actor.workspaceId)).scopes.includes(scope)) return;
 
   server.registerTool(name, { description, inputSchema: schema,
     annotations: { readOnlyHint: !mutation, destructiveHint: mutation, idempotentHint: !mutation, openWorldHint: false },
@@ -90,7 +90,7 @@ export async function registerMcpTool<Fields extends Record<string, z.ZodType>>(
       // Revocation during an awaited read must also prevent delivery of data.
       await context.assert(scope);
       await context.authorization.grants.audit({ actor: context.actor, action: name, requestId, outcome: "completed" });
-      await context.authorization.grants.touch(context.actor.grantId);
+      await context.authorization.grants.touch(context.actor);
 
       return result({ ...output, duration_ms: Math.round(performance.now() - startedAt) });
     } catch (error) {

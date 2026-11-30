@@ -431,7 +431,7 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
 
   const represent = async (secret?: string) => {
     const latest = await context.operations.get(operation.id) ?? operation;
-    const grant = await context.authorization.grants.get(operation.grant_id);
+    const grant = await context.authorization.grants.get(operation.grant_id, operation.workspace_id);
 
     if (!grant) throw new HttpError(404, "mcp_approval_not_found", "Approval request not found.");
     const workspace = await context.product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: operation.workspace_id, userId: session.id });

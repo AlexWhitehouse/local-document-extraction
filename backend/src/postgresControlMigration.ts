@@ -445,3 +445,120 @@ const controlSchema = `
   CREATE INDEX idx_source_object_manifest_destination_due
     ON source_object_manifest(destination_id, next_attempt_at, object_key) WHERE phase = 'deleting';
 `;
+
+export const postgresWorkspaceControlTables = [
+  "source_object_move_failures",
+  "source_object_move_items",
+  "source_object_moves",
+  "source_object_manifest",
+  "source_storage_destinations",
+  "source_storage_revisions",
+  "mcp_security_activity",
+  "mcp_operations",
+  "mcp_uploads",
+  "mcp_grants",
+  "workspace_invitation_email_attempts",
+  "workspace_invitations",
+  "workspace_memberships",
+  "workspace_product_bootstraps",
+  "workspace_deletion_intents",
+] as const;
+
+export const postgresWorkspaceControlIsolationMigration: PostgresMigration = {
+  version: 7,
+  async up(client, { protectWorkspaceTable, exposeWorkspaceOperation: expose }) {
+    await client.query(`
+      ALTER TABLE source_object_move_failures ADD COLUMN workspace_id text;
+      UPDATE source_object_move_failures f SET workspace_id = m.workspace_id
+        FROM source_object_moves m WHERE f.move_id = m.id;
+      DELETE FROM source_object_move_failures WHERE workspace_id IS NULL;
+      ALTER TABLE source_object_move_failures ALTER COLUMN workspace_id SET NOT NULL;
+    `);
+
+    for (const table of postgresWorkspaceControlTables) await protectWorkspaceTable(table);
+
+    await protectWorkspaceTable("workspaces", "id");
+
+    const workspaceFields = "w.id, w.name, w.created_at, w.max_source_file_bytes, w.source_retention_disabled, w.api_key_hash IS NOT NULL";
+    const workspaceColumns = "id text, name text, created_at text, max_source_file_bytes double precision, source_retention_disabled integer, has_api_key boolean";
+    await expose("find_workspace_by_api_key(text)", `TABLE (${workspaceColumns})`, `
+      SELECT ${workspaceFields} FROM workspaces w WHERE w.api_key_hash = $1`);
+    await expose("list_user_workspaces(text)", `TABLE (${workspaceColumns}, role text)`, `
+      SELECT ${workspaceFields}, m.role FROM workspace_memberships m
+      JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = $1 ORDER BY w.created_at DESC`);
+    await expose("user_has_workspace(text)", "boolean", "SELECT EXISTS (SELECT 1 FROM workspace_memberships WHERE user_id = $1)");
+    await expose("workspace_invitation_scope(text)", "text", "SELECT workspace_id FROM workspace_invitations WHERE id = $1");
+    await expose("list_recipient_workspace_invitations(text, text)", "TABLE (id text, workspace_id text)", `
+      SELECT id, workspace_id FROM workspace_invitations
+      WHERE email = $1 AND status = 'pending' AND expires_at > $2 ORDER BY updated_at DESC`);
+    await expose("list_pending_workspace_deletions()", "SETOF workspace_deletion_intents",
+      "SELECT * FROM workspace_deletion_intents ORDER BY requested_at, workspace_id");
+    await expose("list_invitation_delivery_attempts(text, text, text, text)", "SETOF workspace_invitation_email_attempts", `
+      SELECT * FROM workspace_invitation_email_attempts
+      WHERE (workspace_id = $1 AND (invitation_id = $2 OR attempted_at > $4))
+         OR (actor_user_id = $3 AND attempted_at > $4) ORDER BY attempted_at`);
+
+    await expose("mcp_grant_workspace(text)", "text", "SELECT workspace_id FROM mcp_grants WHERE id = $1");
+    await expose("list_user_mcp_grants(text)", "SETOF mcp_grants",
+      "SELECT * FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 100");
+    await expose("count_active_user_mcp_grants(text, text)", "integer",
+      "SELECT COUNT(*)::integer FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2");
+    await expose("mcp_consent_already_used(text)", "boolean", "SELECT EXISTS (SELECT 1 FROM mcp_grants WHERE query_hash = $1)");
+    await expose("mcp_approval_workspace_for_user(text, text)", "text", `
+      SELECT o.workspace_id FROM mcp_operations o JOIN mcp_grants g ON g.id = o.grant_id AND g.workspace_id = o.workspace_id
+      WHERE o.id = $1 AND g.user_id = $2 AND o.approval = 1`);
+    await expose("mcp_upload_workspace_for_user(text, text)", "text", `
+      SELECT u.workspace_id FROM mcp_uploads u JOIN mcp_grants g ON g.id = u.grant_id AND g.workspace_id = u.workspace_id
+      WHERE u.id = $1 AND g.user_id = $2`);
+    await expose("count_installation_mcp_uploads(text)", "integer", `
+      SELECT COUNT(*)::integer FROM mcp_uploads u JOIN mcp_grants g ON g.id = u.grant_id AND u.workspace_id = g.workspace_id
+      WHERE u.expires_at > $1 AND g.expires_at > $1 AND g.revoked_at IS NULL`);
+    await expose("recover_interrupted_mcp_operations(text)", "void", `
+      UPDATE mcp_operations SET status = 'failed', result_json = $1 WHERE status = 'executing'`);
+    await expose("list_expired_mcp_uploads(text)", "SETOF mcp_uploads", `
+      SELECT u.* FROM mcp_uploads u LEFT JOIN mcp_grants g ON g.id = u.grant_id AND g.workspace_id = u.workspace_id
+      WHERE (u.expires_at <= $1 OR g.id IS NULL OR g.revoked_at IS NOT NULL)
+        AND (u.cleanup_after IS NULL OR u.cleanup_after <= $1)
+      ORDER BY COALESCE(u.cleanup_after, u.expires_at), u.id LIMIT 100`);
+    await expose("list_expired_mcp_grants(text)", "TABLE (id text, user_id text)",
+      "SELECT id, user_id FROM mcp_grants WHERE revoked_at IS NULL AND expires_at <= $1 LIMIT 100");
+    await expose("prune_mcp_control_history(text)", "void", `
+      DELETE FROM mcp_security_activity WHERE created_at < $1;
+      DELETE FROM mcp_operations o WHERE created_at < $1 OR NOT EXISTS (
+        SELECT 1 FROM mcp_grants g WHERE g.id = o.grant_id AND g.workspace_id = o.workspace_id);
+      DELETE FROM mcp_grants WHERE expires_at < $1`);
+    await expose("prune_unused_mcp_clients(timestamptz)", "void", `
+      DELETE FROM "oauthClient" WHERE id IN (SELECT c.id FROM "oauthClient" c
+      WHERE c."createdAt" < $1
+        AND NOT EXISTS (SELECT 1 FROM mcp_grants g WHERE g.client_id = c."clientId")
+        AND NOT EXISTS (SELECT 1 FROM "oauthAccessToken" t WHERE t."clientId" = c."clientId")
+        AND NOT EXISTS (SELECT 1 FROM "oauthRefreshToken" t WHERE t."clientId" = c."clientId")
+        AND NOT EXISTS (SELECT 1 FROM "oauthConsent" t WHERE t."clientId" = c."clientId")
+      ORDER BY c."createdAt" LIMIT 200)`);
+
+    await expose("source_object_workspace(text)", "text", "SELECT workspace_id FROM source_object_manifest WHERE object_key = $1");
+    await expose("count_source_objects_by_destination()", "TABLE (destination_id text, count integer)", `
+      SELECT destination_id, COUNT(*)::integer FROM source_object_manifest GROUP BY destination_id`);
+    await expose("count_source_objects_by_phase()", "TABLE (phase text, count integer)", `
+      SELECT phase, COUNT(*)::integer FROM source_object_manifest GROUP BY phase`);
+    await expose("list_due_source_destinations(text)", "SETOF text", `
+      SELECT destination_id FROM source_object_manifest WHERE phase = 'deleting' AND next_attempt_at <= $1
+      GROUP BY destination_id ORDER BY MIN(next_attempt_at), destination_id`);
+    await expose("list_due_source_deletions(text, text, integer)", "SETOF source_object_manifest", `
+      SELECT * FROM source_object_manifest WHERE phase = 'deleting' AND destination_id = $1 AND next_attempt_at <= $2
+      ORDER BY next_attempt_at, object_key LIMIT $3`);
+    await expose("list_stale_source_preparations(text, integer)", "SETOF source_object_manifest", `
+      SELECT * FROM source_object_manifest m WHERE m.phase = 'preparing' AND m.created_at <= $1
+      AND NOT EXISTS (SELECT 1 FROM source_object_move_items i WHERE i.new_key = m.object_key)
+      ORDER BY m.created_at, m.object_key LIMIT $2`);
+    await expose("source_destination_workspace(text)", "text", "SELECT workspace_id FROM source_storage_destinations WHERE id = $1");
+    await expose("list_retired_source_destinations(text)", "TABLE (id text, workspace_id text)",
+      "SELECT id, workspace_id FROM source_storage_destinations WHERE retired_at IS NOT NULL AND retired_at <= $1");
+    await expose("source_move_workspace(text)", "text", "SELECT workspace_id FROM source_object_moves WHERE id = $1");
+    await expose("source_move_item_workspace(text)", "text", "SELECT workspace_id FROM source_object_move_items WHERE new_key = $1");
+    await expose("list_due_source_moves(text, integer)", "SETOF source_object_moves", `
+      SELECT * FROM source_object_moves WHERE status = 'running' AND next_attempt_at <= $1 ORDER BY next_attempt_at LIMIT $2`);
+    await expose("list_source_move_items(integer)", "SETOF source_object_move_items", `
+      SELECT * FROM source_object_move_items ORDER BY created_at LIMIT $1`);
+  },
+};

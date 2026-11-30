@@ -98,15 +98,23 @@ export function createLocalSourceObjectMoves({
   manifest: Pick<LocalSourceObjectManifest, "prepare" | "link" | "markDeleting">;
 }): LocalSourceObjectMoves {
 
+  async function forMove(moveId: string) {
+    const scope = await database.get<{ workspace_id: string | null }>(
+      "SELECT source_move_workspace($1) AS workspace_id", moveId,
+    );
+
+    return scope?.workspace_id ? database.forWorkspace(scope.workspace_id) : null;
+  }
+
   const get = async (moveId: string) =>
-    await database.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE id = $1", moveId);
+    await (await forMove(moveId))?.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE id = $1", moveId) ?? null;
 
   const update = async (moveId: string, assignments: string, ...parameters: Array<string | number | null>) =>
-    await database.run(`UPDATE source_object_moves SET ${assignments}, updated_at = $${parameters.length + 1} WHERE id = $${parameters.length + 2} AND status = 'running'`, ...parameters, nowIso(), moveId) > 0;
+    await (await forMove(moveId))?.run(`UPDATE source_object_moves SET ${assignments}, updated_at = $${parameters.length + 1} WHERE id = $${parameters.length + 2} AND status = 'running'`, ...parameters, nowIso(), moveId);
 
   return {
     start: ({ workspaceId, targetId, total, userId }) =>
-      database
+      database.forWorkspace(workspaceId)
         .transaction(async (database) => {
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
 
@@ -123,23 +131,25 @@ export function createLocalSourceObjectMoves({
           await database.run(`INSERT INTO source_object_moves (id, workspace_id, target_id, status, total, next_attempt_at, started_by_user_id, started_at, updated_at)
                VALUES ($1, $2, $3, 'running', $4, $5, $6, $7, $8)`, id, workspaceId, targetId, total, at, userId, at, at);
 
-          return (await get(id))!;
+          return (await database.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE id = $1", id))!;
         }),
     latest: async (workspaceId) =>
-      await database.get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE workspace_id = $1 ORDER BY status = 'running' DESC, started_at DESC LIMIT 1", workspaceId),
+      await database.forWorkspace(workspaceId).get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE workspace_id = $1 ORDER BY status = 'running' DESC, started_at DESC LIMIT 1", workspaceId),
     get,
     failures: async (moveId, limit) =>
-      await database.all<SourceObjectMoveFailure>("SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = $1 ORDER BY created_at DESC, owner_id LIMIT $2", moveId, limit),
+      await (await forMove(moveId))?.all<SourceObjectMoveFailure>("SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = $1 ORDER BY created_at DESC, owner_id LIMIT $2", moveId, limit) ?? [],
     hasFailed: async ({ moveId, ownerKind, ownerId }) =>
       Boolean(
-        await database.get("SELECT 1 FROM source_object_move_failures WHERE move_id = $1 AND owner_kind = $2 AND owner_id = $3", moveId, ownerKind, ownerId),
+        await (await forMove(moveId))?.get("SELECT 1 FROM source_object_move_failures WHERE move_id = $1 AND owner_kind = $2 AND owner_id = $3", moveId, ownerKind, ownerId),
       ),
     cancel: async (workspaceId) =>
-      await database.run("UPDATE source_object_moves SET status = 'cancelled', finished_at = $1, updated_at = $2 WHERE workspace_id = $3 AND status = 'running'", nowIso(), nowIso(), workspaceId) > 0,
+      await database.forWorkspace(workspaceId).run("UPDATE source_object_moves SET status = 'cancelled', finished_at = $1, updated_at = $2 WHERE workspace_id = $3 AND status = 'running'", nowIso(), nowIso(), workspaceId) > 0,
     listDue: async ({ now, limit }) =>
-      await database.all<SourceObjectMove>("SELECT * FROM source_object_moves WHERE status = 'running' AND next_attempt_at <= $1 ORDER BY next_attempt_at LIMIT $2", now, limit),
-    advance: ({ moveId, cursor, outcome, ownerKind, ownerId }) =>
-      database.transaction(async (database) => {
+      await database.all<SourceObjectMove>("SELECT * FROM list_due_source_moves($1, $2)", now, limit),
+    advance: async ({ moveId, cursor, outcome, ownerKind, ownerId }) => {
+      const workspace = await forMove(moveId);
+
+      await workspace?.transaction(async (database) => {
         const counters =
           outcome.kind === "moved"
             ? "moved = moved + 1, bytes_moved = bytes_moved + $5,"
@@ -153,8 +163,9 @@ export function createLocalSourceObjectMoves({
              message = CASE WHEN status = 'running' THEN NULL ELSE message END, updated_at = $3 WHERE id = $4`, cursor.kind, cursor.id, nowIso(), moveId, ...(outcome.kind === "moved" ? [outcome.bytes] : []));
 
         if (outcome.kind === "failed")
-          await database.run("INSERT INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (move_id, owner_kind, owner_id) DO UPDATE SET name = excluded.name, message = excluded.message, created_at = excluded.created_at", moveId, ownerKind, ownerId, outcome.failure.name, outcome.failure.message, nowIso());
-      }),
+          await database.run("INSERT INTO source_object_move_failures (move_id, owner_kind, owner_id, name, message, created_at, workspace_id) VALUES ($1, $2, $3, $4, $5, $6, current_setting('app.workspace_id')) ON CONFLICT (move_id, owner_kind, owner_id) DO UPDATE SET name = excluded.name, message = excluded.message, created_at = excluded.created_at", moveId, ownerKind, ownerId, outcome.failure.name, outcome.failure.message, nowIso());
+      });
+    },
     repeat: async ({ moveId, nextAttemptAt }) => {
       await update(
         moveId,
@@ -169,7 +180,7 @@ export function createLocalSourceObjectMoves({
       await update(moveId, "status = $1, finished_at = $2, message = COALESCE($3, message)", status, nowIso(), message);
     },
     beginItem: ({ destinationId, byteSize, ...item }) =>
-      database.transaction(async (database) => {
+      database.forWorkspace(item.workspace_id).transaction(async (database) => {
         await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.old_local_key, item.created_at);
         await manifest.prepare({
@@ -182,16 +193,23 @@ export function createLocalSourceObjectMoves({
         });
       }),
     listItems: async (limit) =>
-      await database.all<SourceObjectMoveItem>("SELECT new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at FROM source_object_move_items ORDER BY created_at LIMIT $1", limit),
+      await database.all<SourceObjectMoveItem>("SELECT * FROM list_source_move_items($1)", limit),
     linkItem: async (newKey) => {
       await manifest.link({ objectKey: newKey });
     },
-    endItem: ({ newKey, release = [], link }) =>
-      database.transaction(async (database) => {
+    endItem: async ({ newKey, release = [], link }) => {
+      const scope = await database.get<{ workspace_id: string | null }>(
+        "SELECT source_move_item_workspace($1) AS workspace_id", newKey,
+      );
+
+      if (!scope?.workspace_id) return;
+
+      await database.forWorkspace(scope.workspace_id).transaction(async (database) => {
         if (link) await manifest.link({ objectKey: link });
 
         for (const entry of release) await manifest.markDeleting(entry);
         await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", newKey);
-      }),
+      });
+    },
   };
 }

@@ -25,7 +25,7 @@ test("packet upload recovery links accepted originals and deletes only abandoned
   const manifest = createLocalSourceObjectManifest(db);
   await manifest.prepare({ objectKey: "packet-accepted", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt_accepted" });
   await manifest.prepare({ objectKey: "packet-abandoned", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt_abandoned" });
-  await db.run("UPDATE source_object_manifest SET created_at=$1", at);
+  await db.admin.run("UPDATE source_object_manifest SET created_at=$1", at);
   let releases = 0;
 
   const registry = {
@@ -70,7 +70,7 @@ test("an unreadable packet database is not evidence that its original is orphane
   const db = await database();
   const manifest = createLocalSourceObjectManifest(db);
   await manifest.prepare({ objectKey: "packet", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt" });
-  await db.run("UPDATE source_object_manifest SET created_at=$1", at);
+  await db.admin.run("UPDATE source_object_manifest SET created_at=$1", at);
   let deletes = 0;
 
   const registry = {
@@ -141,8 +141,8 @@ test("a backlog in one unreachable bucket never crowds other buckets out of a cl
   });
   await manifest.markWorkspaceDeleting({ workspaceId: "w" });
   // Every stuck entry falls due before the healthy one.
-  await db.run("UPDATE source_object_manifest SET created_at = $1, next_attempt_at = $2", at, at);
-  await db.run("UPDATE source_object_manifest SET next_attempt_at = $1 WHERE object_key = 'healthy'", "2026-01-02T00:00:00.000Z");
+  await db.admin.run("UPDATE source_object_manifest SET created_at = $1, next_attempt_at = $2", at, at);
+  await db.admin.run("UPDATE source_object_manifest SET next_attempt_at = $1 WHERE object_key = 'healthy'", "2026-01-02T00:00:00.000Z");
   const deleted: string[] = [];
   let unreachableAttempts = 0;
 
@@ -184,9 +184,9 @@ test("cleanup sweeps a few buckets at a time and gives every due bucket a turn",
   }
 
   await manifest.markWorkspaceDeleting({ workspaceId: "w" });
-  await db.run("UPDATE source_object_manifest SET created_at = $1, next_attempt_at = $2", at, at);
+  await db.admin.run("UPDATE source_object_manifest SET created_at = $1, next_attempt_at = $2", at, at);
   // The healthy bucket falls due last, behind more failing buckets than one sweep takes.
-  await db.run("UPDATE source_object_manifest SET next_attempt_at = $1 WHERE destination_id = 'dst_healthy'", "2026-01-02T00:00:00.000Z");
+  await db.admin.run("UPDATE source_object_manifest SET next_attempt_at = $1 WHERE destination_id = 'dst_healthy'", "2026-01-02T00:00:00.000Z");
   const deleted: string[] = [];
   let inFlight = 0;
   let peak = 0;

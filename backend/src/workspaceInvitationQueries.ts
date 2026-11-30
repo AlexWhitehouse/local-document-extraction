@@ -39,15 +39,14 @@ export async function hasAvailableWorkspaceInvitation(
   email: string,
   scope?: { workspaceId: string; excludingInvitationId?: string },
 ): Promise<boolean> {
+  if (!scope) return Boolean(await database.get("SELECT 1 FROM list_recipient_workspace_invitations($1, $2) LIMIT 1", email, nowIso()));
   let sql = `SELECT 1 FROM workspace_invitations i WHERE ${AVAILABLE_INVITATION_WHERE}`;
   const bindings = [email, nowIso()];
 
-  if (scope) {
-    sql += ` AND i.workspace_id = $${bindings.length + 1}`;
-    bindings.push(scope.workspaceId);
-  }
+  sql += ` AND i.workspace_id = $${bindings.length + 1}`;
+  bindings.push(scope.workspaceId);
 
-  if (scope?.excludingInvitationId !== undefined) {
+  if (scope.excludingInvitationId !== undefined) {
     sql += ` AND i.id != $${bindings.length + 1}`;
     bindings.push(scope.excludingInvitationId);
   }
@@ -56,5 +55,20 @@ export async function hasAvailableWorkspaceInvitation(
 }
 
 export async function listAvailableWorkspaceInvitations(database: PostgresDatabase, email: string): Promise<WorkspaceInvitationRow[]> {
-  return await database.all<WorkspaceInvitationRow>(`${INVITATION_SELECT} WHERE ${AVAILABLE_INVITATION_WHERE} ORDER BY i.updated_at DESC`, normalizeInvitationEmail(email), nowIso());
+  const now = nowIso();
+  const recipient = normalizeInvitationEmail(email);
+  const matches = await database.all<{ id: string; workspace_id: string }>(
+    "SELECT * FROM list_recipient_workspace_invitations($1, $2)", recipient, now,
+  );
+  const invitations: WorkspaceInvitationRow[] = [];
+
+  for (const match of matches) {
+    const invitation = await database.forWorkspace(match.workspace_id).get<WorkspaceInvitationRow>(
+      `${INVITATION_SELECT} WHERE ${AVAILABLE_INVITATION_WHERE} AND i.id = $3`, recipient, now, match.id,
+    );
+
+    if (invitation) invitations.push(invitation);
+  }
+
+  return invitations;
 }

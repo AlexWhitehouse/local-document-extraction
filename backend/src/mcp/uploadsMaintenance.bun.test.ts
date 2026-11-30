@@ -122,7 +122,7 @@ async function fixture() {
     finally { store.close(); }
   }
 
-  const uploadStatus = async (id: string) => (await database.get<{ status: string }>("SELECT status FROM mcp_uploads WHERE id = $1", id))?.status;
+  const uploadStatus = async (id: string) => (await database.admin.get<{ status: string }>("SELECT status FROM mcp_uploads WHERE id = $1", id))?.status;
   const configure = async () => await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
 
   return { sourceFileStore, database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory, maintain: application.maintainMcp };
@@ -136,7 +136,7 @@ test("a submission rejected before admission keeps the upload and key for a retr
 
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
   expect(await app.uploadStatus(sourceRef)).toBe("uploaded");
-  const uploaded = await app.database.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", sourceRef);
+  const uploaded = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", sourceRef);
 
   if (!uploaded) throw new Error("Expected stored upload");
   expect(await app.sourceFileStore.staging.open(uploaded.object_key)).not.toBeNull();
@@ -193,7 +193,7 @@ test("maintenance prunes only old clients that no grant, token or consent refere
   await app.connect(connected, "workspace:read offline_access");
   const revoked = await app.register();
   await app.connect(revoked, "workspace:read");
-  await app.database.run("UPDATE mcp_grants SET revoked_at = $1 WHERE client_id = $2", new Date().toISOString(), revoked);
+  await app.database.admin.run("UPDATE mcp_grants SET revoked_at = $1 WHERE client_id = $2", new Date().toISOString(), revoked);
   await app.database.run("DELETE FROM \"oauthConsent\" WHERE \"clientId\" = $1", revoked);
   const unused = await app.register();
   const recent = await app.register();
@@ -235,7 +235,7 @@ test("an expired upload with unavailable storage cannot block unrelated MCP requ
   const token = await app.connect(await app.register());
   const first = await app.upload(token);
   const second = await app.upload(token);
-  const failed = await app.database.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", first);
+  const failed = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", first);
 
   if (!failed) throw new Error("Expected stored upload");
   const staging = app.sourceFileStore.staging;
@@ -246,7 +246,7 @@ test("an expired upload with unavailable storage cannot block unrelated MCP requ
     await remove(key);
   });
 
-  await app.database.run("UPDATE mcp_uploads SET expires_at = $1", new Date(Date.now() - 1000).toISOString());
+  await app.database.admin.run("UPDATE mcp_uploads SET expires_at = $1", new Date(Date.now() - 1000).toISOString());
   setSystemTime(new Date(Date.now() + 61_000));
 
   try {

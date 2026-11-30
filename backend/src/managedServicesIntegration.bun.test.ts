@@ -5,6 +5,7 @@ import { installationSettingsMigration, readInstallationConfiguration, setInstal
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createLocalPostgresTelemetry, postgresTelemetryMigration, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
 import { checkPostgres, createApplicationPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
+import { postgresWorkspaceControlTables } from "./postgresControlMigration";
 import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
@@ -35,14 +36,75 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
     const session = await app.query<{ userId: string }>('SELECT "userId" FROM "session" WHERE token = $1', [token]);
     expect(session.rows).toEqual([{ userId: user.id }]);
 
-    await app.query("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, $2, $3, $4)", [
-      "workspace_test", "Test Workspace", new Date().toISOString(), user.id,
-    ]);
-    await app.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)", [
-      "workspace_test", user.id, new Date().toISOString(),
-    ]);
-    const membership = await app.query<{ role: string }>("SELECT role FROM workspace_memberships WHERE user_id = $1", [user.id]);
-    expect(membership.rows).toEqual([{ role: "owner" }]);
+    const workspaces = ["first", "second"];
+
+    for (const workspace of workspaces) {
+      await withWorkspaceTransaction(app, workspace, async (client) => {
+        await client.query("INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash) VALUES ($1, 'Workspace', '', $2, $1)", [workspace, user.id]);
+        await client.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', '')", [workspace, user.id]);
+        const seed = `
+          INSERT INTO workspace_product_bootstraps VALUES ($1, '');
+          INSERT INTO workspace_deletion_intents VALUES ($1, '');
+          INSERT INTO workspace_invitations (id, workspace_id, email, role, status, invited_by_user_id, created_at, updated_at, expires_at)
+            VALUES ($1, $1, 'invitee@example.test', 'member', 'pending', $2, '', '', '2099-01-01');
+          INSERT INTO workspace_invitation_email_attempts VALUES ($1, $1, $1, $2, 'create', 'sent', '');
+          INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+            VALUES ($1, $2, 'client', 'Client', $1, '[]', $1, '', '');
+          INSERT INTO mcp_operations (id, grant_id, workspace_id, action, idempotency_key, input_hash, input_json, status, approval, created_at, expires_at)
+            VALUES ($1, $1, $1, 'test', 'retry', 'hash', '{}', 'pending', 0, '', '');
+          INSERT INTO mcp_security_activity (id, user_id, client_id, grant_id, workspace_id, action, request_id, outcome, created_at)
+            VALUES ($1, $2, 'client', $1, $1, 'test', 'request', 'completed', '');
+          INSERT INTO mcp_uploads (id, grant_id, workspace_id, scope, status, expires_at)
+            VALUES ($1, $1, $1, 'documents:submit', 'pending', '');
+          INSERT INTO source_storage_destinations (id, workspace_id, region, bucket, prefix, force_path_style, credential_ciphertext, access_key_id_hint, revision, created_at, updated_at)
+            VALUES ($1, $1, 'region', 'bucket', '', 0, 'ciphertext', 'key', 1, '', '');
+          INSERT INTO source_storage_revisions VALUES ($1, 1);
+          INSERT INTO source_object_manifest (object_key, workspace_id, owner_id, phase, created_at, updated_at)
+            VALUES ($1, $1, 'job', 'linked', '', '');
+          INSERT INTO source_object_moves (id, workspace_id, target_id, status, total, next_attempt_at, started_by_user_id, started_at, updated_at)
+            VALUES ($1, $1, $1, 'running', 0, '', $2, '', '');
+          INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, created_at)
+            VALUES ($1, $1, $1, 'job', 'job', '');
+          INSERT INTO source_object_move_failures (move_id, workspace_id, owner_kind, owner_id, message, created_at)
+            VALUES ($1, $1, 'job', 'job', 'failure', '');
+        `.trim().split(";");
+
+        for (const sql of seed) {
+          if (sql.trim()) await client.query(sql, sql.includes("$2") ? [workspace, user.id] : [workspace]);
+        }
+      });
+    }
+
+    const tables = await fixture.pool.query<{ name: string; workspace_column: string; forced: boolean }>(`
+      SELECT quote_ident(c.relname) AS name, a.attname AS workspace_column, relrowsecurity AND relforcerowsecurity AS forced
+      FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+      WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT a.attisdropped
+        AND (a.attname = 'workspace_id' OR (c.relname = 'workspaces' AND a.attname = 'id'))
+    `);
+    const controls = [...postgresWorkspaceControlTables, "workspaces"];
+    let testedControlTables = 0;
+
+    for (const { name, workspace_column, forced } of tables.rows) {
+      expect(forced).toBe(true);
+      expect((await app.query(`SELECT * FROM ${name}`)).rowCount).toBe(0);
+
+      if (!controls.some((table) => table === name)) continue;
+      testedControlTables++;
+
+      await withWorkspaceTransaction(app, "first", async (client) => {
+        expect((await client.query(`SELECT DISTINCT ${workspace_column} AS scope FROM ${name}`)).rows).toEqual([{ scope: "first" }]);
+        expect((await client.query(`DELETE FROM ${name} WHERE ${workspace_column} = 'second'`)).rowCount).toBe(0);
+      });
+      await expect(withWorkspaceTransaction(app, "first", (client) =>
+        client.query(`UPDATE ${name} SET ${workspace_column} = 'second'`),
+      )).rejects.toMatchObject({ code: "42501" });
+    }
+
+    expect(testedControlTables).toBe(controls.length);
+    const memberships = await app.query("SELECT id, role FROM list_user_workspaces($1) ORDER BY id", [user.id]);
+    expect(memberships.rows).toEqual([{ id: "first", role: "owner" }, { id: "second", role: "owner" }]);
+    const byKey = await app.query("SELECT id FROM find_workspace_by_api_key('second')");
+    expect(byKey.rows).toEqual([{ id: "second" }]);
     await expect(app.query("SELECT * FROM installation_schema_migrations")).rejects.toMatchObject({ code: "42501" });
   } finally {
     await app.end();

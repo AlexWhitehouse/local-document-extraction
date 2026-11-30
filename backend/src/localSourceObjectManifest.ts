@@ -77,15 +77,21 @@ export type LocalSourceObjectManifest = {
 
 export function createLocalSourceObjectManifest(database: PostgresDatabase): LocalSourceObjectManifest {
   const pendingInstallationEntries = async (database: PostgresDatabase) =>
-    (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM source_object_manifest WHERE destination_id = $1", INSTALLATION_DESTINATION_ID))!.count;
+    (await database.get<{ count: number }>("SELECT count FROM count_source_objects_by_destination() WHERE destination_id = $1", INSTALLATION_DESTINATION_ID))?.count ?? 0;
 
   const recordedDestination = async (database: PostgresDatabase) =>
     (await database.get<{ destination: string | null }>("SELECT destination FROM source_storage_installation WHERE singleton = 1"))?.destination ?? null;
 
-  const setPhase = async (where: string, ...parameters: string[]) => await setPhaseAt(nowIso(), where, ...parameters);
+  async function forObject(objectKey: string) {
+    const scope = await database.get<{ workspace_id: string | null }>(
+      "SELECT source_object_workspace($1) AS workspace_id", objectKey,
+    );
 
-  const setPhaseAt = async (nextAttemptAt: string, where: string, ...parameters: string[]) => {
-    await database.run(`UPDATE source_object_manifest SET phase = 'deleting', next_attempt_at = $1, updated_at = $2 WHERE phase != 'deleting' AND ${where}`, nextAttemptAt, nowIso(), ...parameters);
+    return scope?.workspace_id ? database.forWorkspace(scope.workspace_id) : null;
+  }
+
+  const setPhaseAt = async (workspace: PostgresDatabase, nextAttemptAt: string, where: string, ...parameters: string[]) => {
+    await workspace.run(`UPDATE source_object_manifest SET phase = 'deleting', next_attempt_at = $1, updated_at = $2 WHERE phase != 'deleting' AND ${where}`, nextAttemptAt, nowIso(), ...parameters);
   };
 
   return {
@@ -134,16 +140,16 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
         }),
     prepare: async ({ objectKey, destinationId, workspaceId, ownerKind, ownerId, byteSize }) => {
       const at = nowIso();
-      await database.run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
+      await database.forWorkspace(workspaceId).run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
          VALUES ($1, $2, $3, $4, $5, 'preparing', $6, $7, 0, NULL, $8)`, objectKey, destinationId, workspaceId, ownerKind, ownerId, at, at, byteSize ?? null);
     },
     destinationOf: async (objectKey) =>
-      (await database.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
+      (await (await forObject(objectKey))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
     entry: async (objectKey) =>
-      await database.get<SourceObjectManifestEntry>(`${ENTRY_SELECT} WHERE object_key = $1`, objectKey),
+      (await (await forObject(objectKey))?.get<SourceObjectManifestEntry>(`${ENTRY_SELECT} WHERE object_key = $1`, objectKey)) ?? null,
     usageByDestination: async (workspaceId) =>
       new Map(
-        (await database.all<{ destination_id: string; originals: number; bytes: number; unknown_size: number }>(`SELECT destination_id, COUNT(*)::integer AS originals, COALESCE(SUM(byte_size), 0)::double precision AS bytes, COUNT(*) FILTER (WHERE byte_size IS NULL)::integer AS unknown_size
+        (await database.forWorkspace(workspaceId).all<{ destination_id: string; originals: number; bytes: number; unknown_size: number }>(`SELECT destination_id, COUNT(*)::integer AS originals, COALESCE(SUM(byte_size), 0)::double precision AS bytes, COUNT(*) FILTER (WHERE byte_size IS NULL)::integer AS unknown_size
              FROM source_object_manifest WHERE workspace_id = $1 AND phase = 'linked' GROUP BY destination_id`, workspaceId))
           .map((row) => [
             row.destination_id,
@@ -152,45 +158,46 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
       ),
     countsByDestination: async () =>
       new Map(
-        (await database.all<{ destination_id: string; count: number }>("SELECT destination_id, COUNT(*)::integer AS count FROM source_object_manifest GROUP BY destination_id"))
+        (await database.all<{ destination_id: string; count: number }>("SELECT * FROM count_source_objects_by_destination()"))
           .map((row) => [row.destination_id, row.count]),
       ),
-    link: async ({ objectKey }) =>
-      await database.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $1 WHERE object_key = $2 AND phase = 'preparing'", nowIso(), objectKey) > 0,
+    link: async ({ objectKey }) => {
+      const workspace = await forObject(objectKey);
+
+      return workspace ? await workspace.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $1 WHERE object_key = $2 AND phase = 'preparing'", nowIso(), objectKey) > 0 : false;
+    },
     markDeleting: async ({ objectKey, notBefore }) => {
-      return await setPhaseAt(notBefore ?? nowIso(), "object_key = $3", objectKey);
+      const workspace = await forObject(objectKey);
+
+      if (workspace) await setPhaseAt(workspace, notBefore ?? nowIso(), "object_key = $3", objectKey);
     },
     markJobDeleting: async ({ workspaceId, jobId }) => {
-      return await setPhase("workspace_id = $3 AND owner_kind = 'job' AND owner_id = $4", workspaceId, jobId);
+      await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "owner_kind = 'job' AND owner_id = $3", jobId);
     },
     markOwnerDeleting: async ({ workspaceId, ownerKind, ownerId }) => {
-      return await setPhase("workspace_id = $3 AND owner_kind = $4 AND owner_id = $5", workspaceId, ownerKind, ownerId);
+      await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "owner_kind = $3 AND owner_id = $4", ownerKind, ownerId);
     },
     markWorkspaceDeleting: async ({ workspaceId }) => {
-      return await setPhase("workspace_id = $3", workspaceId);
+      await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "workspace_id = $3", workspaceId);
     },
     dueDestinations: async ({ now }) =>
-      (await database.all<{ destination_id: string }>(`SELECT destination_id FROM source_object_manifest WHERE phase = 'deleting' AND next_attempt_at <= $1
-           GROUP BY destination_id ORDER BY MIN(next_attempt_at), destination_id`, now))
+      (await database.all<{ destination_id: string }>("SELECT list_due_source_destinations($1) AS destination_id", now))
         .map((row) => row.destination_id),
-    listDueDeletions: async ({ now, destinationId, limit }) =>
-      await database.all<SourceObjectManifestEntry>(`SELECT object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, attempts FROM source_object_manifest
-       WHERE phase = 'deleting' AND destination_id = $1 AND next_attempt_at <= $2 ORDER BY next_attempt_at, object_key LIMIT $3`, destinationId, now, limit),
-    listStalePreparing: async ({ before, limit }) =>
-      await database.all<SourceObjectManifestEntry>(`${ENTRY_SELECT} WHERE phase = 'preparing' AND created_at <= $1
-           AND NOT EXISTS (SELECT 1 FROM source_object_move_items WHERE new_key = object_key)
-           ORDER BY created_at, object_key LIMIT $2`, before, limit),
+    listDueDeletions: ({ now, destinationId, limit }) =>
+      database.all<SourceObjectManifestEntry>("SELECT * FROM list_due_source_deletions($1, $2, $3)", destinationId, now, limit),
+    listStalePreparing: ({ before, limit }) =>
+      database.all<SourceObjectManifestEntry>("SELECT * FROM list_stale_source_preparations($1, $2)", before, limit),
     deferDeletion: async ({ objectKey, nextAttemptAt, failed }) => {
-      await database.run(`UPDATE source_object_manifest SET next_attempt_at = $1, attempts = attempts + $2, updated_at = $3
+      await (await forObject(objectKey))?.run(`UPDATE source_object_manifest SET next_attempt_at = $1, attempts = attempts + $2, updated_at = $3
          WHERE object_key = $4 AND phase = 'deleting'`, nextAttemptAt, failed ? 1 : 0, nowIso(), objectKey);
     },
     remove: async ({ objectKey }) => {
-      await database.run("DELETE FROM source_object_manifest WHERE object_key = $1 AND phase = 'deleting'", objectKey);
+      await (await forObject(objectKey))?.run("DELETE FROM source_object_manifest WHERE object_key = $1 AND phase = 'deleting'", objectKey);
     },
     counts: async () => {
       const counts: Record<SourceObjectPhase, number> = { preparing: 0, linked: 0, deleting: 0 };
 
-      for (const row of await database.all<{ phase: SourceObjectPhase; count: number }>("SELECT phase, COUNT(*)::integer AS count FROM source_object_manifest GROUP BY phase")) {
+      for (const row of await database.all<{ phase: SourceObjectPhase; count: number }>("SELECT * FROM count_source_objects_by_phase()")) {
         counts[row.phase] = row.count;
       }
 

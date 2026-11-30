@@ -32,7 +32,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
 
   function contextFor(actor: DelegatedActor, signal: AbortSignal): McpToolContext {
     return {
-      actor, product, authorization, operations, signal, runtime: input.runtime, requiredScopes: new Map(),
+      actor, product, authorization, operations: createMcpOperationStore(authorization.database.forWorkspace(actor.workspaceId)), signal, runtime: input.runtime, requiredScopes: new Map(),
       assert: async (scope) => { await authorization.grants.authorize(actor, product.workspaceControl, scope); },
       withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId, mode: "create" }, async ({ store }) => {
         await authorization.grants.authorize(actor, product.workspaceControl, scope);
@@ -46,8 +46,11 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
   const management = createMcpManagement({ auth: product.auth, authorization, workspaceControl: product.workspaceControl,
     handleAction: async (request, session) => (await handleMcpUpload(request, session, uploads, authorization,
       (actor) => contextFor(actor, request.signal))) ?? await handleMcpApproval(request, session, async (operationId) => {
-      const operation = await operations.get(operationId);
-      const grant = operation && await authorization.grants.get(operation.grant_id);
+      const scope = await authorization.database.get<{ workspace_id: string | null }>(
+        "SELECT mcp_approval_workspace_for_user($1, $2) AS workspace_id", operationId, session.id,
+      );
+      const operation = scope?.workspace_id && await createMcpOperationStore(authorization.database.forWorkspace(scope.workspace_id)).get(operationId);
+      const grant = operation && await authorization.grants.get(operation.grant_id, operation.workspace_id);
 
       if (!grant || grant.user_id !== session.id) throw new HttpError(404, "mcp_approval_not_found", "Approval request not found.");
 
@@ -156,7 +159,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
           }
         }
 
-        const grant = await authorization.grants.active(actor.grantId);
+        const grant = await authorization.grants.active(actor.grantId, actor.workspaceId);
         const missing = needed.filter((scope) => !actor.scopes.includes(scope) || !grant.scopes.includes(scope));
 
         if (missing.length) {
@@ -230,7 +233,7 @@ async function registerReadTools(server: McpServer, context: McpToolContext) {
     const workspace = await authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
 
     return { workspace: { id: workspace.id, name: workspace.name, role: workspace.role },
-      scopes: actor.scopes.filter(async (scope) => (await authorization.grants.active(actor.grantId)).scopes.some((item) => item === scope)),
+      scopes: actor.scopes.filter(async (scope) => (await authorization.grants.active(actor.grantId, actor.workspaceId)).scopes.some((item) => item === scope)),
       url: url(`/workspaces/${workspace.id}`) };
   });
 

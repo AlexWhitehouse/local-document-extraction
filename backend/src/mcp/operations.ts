@@ -44,7 +44,7 @@ export function createMcpOperationStore(database: PostgresDatabase) {
   async function recoverInterrupted() {
     // Product receipts and deterministic submission IDs reconcile committed work.
     await database.run(
-      "UPDATE mcp_operations SET status = 'failed', result_json = $1 WHERE status = 'executing'",
+      "SELECT recover_interrupted_mcp_operations($1)",
       JSON.stringify({ error: { code: "mcp_outcome_unknown" } }),
     );
   }

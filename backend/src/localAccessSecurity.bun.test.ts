@@ -217,7 +217,7 @@ test("live subscribers lose delivery after membership removal, logout, expiry, o
       expect(messages).toHaveLength(1);
 
       if (reason === "membership") {
-        await f.database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspace.workspace_id, member.id);
+        await f.database.admin.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspace.workspace_id, member.id);
       } else if (reason === "expiry") {
         await f.database.run("UPDATE \"session\" SET \"expiresAt\" = '2000-01-01T00:00:00Z' WHERE \"userId\" = $1", member.id);
       } else {
@@ -258,7 +258,7 @@ test("an expired invitation can be replaced while a live invitation still blocks
     const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
     const old = await f.control.createInvitation(input);
     expect(async () => await f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
-    await f.database.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", old.id);
+    await f.database.admin.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", old.id);
     expect(await f.control.listPendingInvitations({ email: input.email })).toEqual([]);
     const replacement = await f.control.createInvitation(input);
     expect(replacement.id).not.toBe(old.id);
@@ -285,9 +285,9 @@ test("refresh allows the invitation itself and checks for conflicts only in its 
 
     expect((await refresh()).id).toBe(invitation.id);
 
-    await f.database.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", invitation.id);
+    await f.database.admin.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", invitation.id);
     await f.control.createInvitation(input);
-    await f.database.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", invitation.id);
+    await f.database.admin.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", invitation.id);
 
     expect(refresh).toThrow(expect.objectContaining({ code: "invite_exists" }));
   } finally {

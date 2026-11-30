@@ -127,15 +127,15 @@ export function createLocalSourceStorageDestinations({
   database: PostgresDatabase;
   vault: SourceStorageCredentialVault;
 }): LocalSourceStorageDestinations {
-  const select = async (where: string, ...parameters: string[]) =>
+  const select = async (database: PostgresDatabase, where: string, ...parameters: string[]) =>
     await database.get<DestinationRow>(`SELECT * FROM source_storage_destinations WHERE ${where}`, ...parameters);
 
-  const currentRow = async (workspaceId: string) => await select("workspace_id = $1 AND retired_at IS NULL", workspaceId);
+  const currentRow = async (workspaceId: string) => await select(database.forWorkspace(workspaceId), "workspace_id = $1 AND retired_at IS NULL", workspaceId);
 
   const credentialsOf = (row: DestinationRow): SourceStorageCredentials =>
     parseCredentials(vault.decrypt(row.id, row.credential_ciphertext));
 
-  const insert = async (input: {
+  const insert = async (database: PostgresDatabase, input: {
     workspaceId: string;
     location: S3SourceStorageLocation;
     credentials: SourceStorageCredentials;
@@ -150,21 +150,27 @@ export function createLocalSourceStorageDestinations({
     return id;
   };
 
-  const retire = async (where: string, ...parameters: string[]) =>
+  const retire = async (database: PostgresDatabase, where: string, ...parameters: string[]) =>
     await database.run(`UPDATE source_storage_destinations SET retired_at = $1 WHERE retired_at IS NULL AND ${where}`, nowIso(), ...parameters) > 0;
 
   return {
     current: async (workspaceId) => publicDestination(await currentRow(workspaceId)),
-    get: async (destinationId) => publicDestination(await select("id = $1", destinationId)),
+    get: async (destinationId) => {
+      const scope = await database.get<{ workspace_id: string | null }>(
+        "SELECT source_destination_workspace($1) AS workspace_id", destinationId,
+      );
+
+      return scope?.workspace_id ? publicDestination(await select(database.forWorkspace(scope.workspace_id), "id = $1", destinationId)) : null;
+    },
     configuration: async (destination) => {
-      const row = await select("id = $1", destination.id);
+      const row = await select(database.forWorkspace(destination.workspaceId), "id = $1", destination.id);
 
       if (!row) throw new Error("The storage destination no longer exists");
 
       return { ...destination.location, ...credentialsOf(row) };
     },
     save: ({ workspaceId, location, credentials, expectedRevision }) =>
-      database
+      database.forWorkspace(workspaceId)
         .transaction(async (database) => {
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
@@ -178,42 +184,42 @@ export function createLocalSourceStorageDestinations({
             await database.run(`UPDATE source_storage_destinations SET region = $1, credential_ciphertext = $2, access_key_id_hint = $3, revision = $4, updated_at = $5
                  WHERE id = $6`, location.region, vault.encrypt(current.id, JSON.stringify(replacement)), accessKeyIdHint(replacement.accessKeyId), await nextRevision(database, workspaceId), at, current.id);
 
-            return publicDestination(await select("id = $1", current.id));
+            return publicDestination(await select(database, "id = $1", current.id));
           }
 
           const carried = credentials ?? (current ? credentialsOf(current) : null);
 
           if (!carried) throw new Error("Credentials are required for a new storage location");
 
-          if (current) await retire("id = $2", current.id);
+          if (current) await retire(database, "id = $2", current.id);
           const revision = await nextRevision(database, workspaceId);
 
           return publicDestination(
-            await select("id = $1", await insert({ workspaceId, location, credentials: carried, revision, at })),
+            await select(database, "id = $1", await insert(database, { workspaceId, location, credentials: carried, revision, at })),
           );
         }),
     clear: ({ workspaceId, expectedRevision }) =>
-      database
+      database.forWorkspace(workspaceId)
         .transaction(async (database) => {
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
 
           if (!current || current.revision !== expectedRevision) return false;
 
-          return await retire("id = $2", current.id);
+          return await retire(database, "id = $2", current.id);
         }),
     retireWorkspace: async (workspaceId) => {
-      await retire("workspace_id = $2", workspaceId);
+      await retire(database.forWorkspace(workspaceId), "workspace_id = $2", workspaceId);
     },
     previousLocationsPending: async (workspaceId, pending) =>
-      (await database.all<{ id: string }>("SELECT id FROM source_storage_destinations WHERE workspace_id = $1 AND retired_at IS NOT NULL", workspaceId))
+      (await database.forWorkspace(workspaceId).all<{ id: string }>("SELECT id FROM source_storage_destinations WHERE workspace_id = $1 AND retired_at IS NOT NULL", workspaceId))
         .filter((row) => (pending.get(row.id) ?? 0) > 0).length,
     pruneRetired: async ({ pending, retiredBefore }) => {
       let pruned = 0;
 
-      for (const row of await database.all<{ id: string }>("SELECT id FROM source_storage_destinations WHERE retired_at IS NOT NULL AND retired_at <= $1", retiredBefore)) {
+      for (const row of await database.all<{ id: string; workspace_id: string }>("SELECT * FROM list_retired_source_destinations($1)", retiredBefore)) {
         if (pending.get(row.id)) continue;
-        pruned += await database.run("DELETE FROM source_storage_destinations WHERE id = $1", row.id);
+        pruned += await database.forWorkspace(row.workspace_id).run("DELETE FROM source_storage_destinations WHERE id = $1", row.id);
       }
 
       return pruned;

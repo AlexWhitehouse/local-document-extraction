@@ -227,12 +227,14 @@ export type PostgresDatabase = {
   get<Row extends object>(sql: string, ...parameters: PostgresParameter[]): Promise<Row | null>;
   run(sql: string, ...parameters: PostgresParameter[]): Promise<number>;
   transaction<T>(work: (database: PostgresDatabase) => Promise<T>): Promise<T>;
+  forWorkspace(workspaceId: string): PostgresDatabase;
 };
 
 const controlTransaction = new AsyncLocalStorage<{ pool: Pool; client: PoolClient; active: boolean }>();
 
-export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabase {
-  if ("release" in connection) return postgresQueries(() => connection);
+export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatabase {
+  if ("release" in poolOrClient) return postgresQueries(() => poolOrClient);
+  const connection = poolOrClient;
 
   function activeClient() {
     // Commit-time session and authorization checks share the product transaction's client.
@@ -242,6 +244,53 @@ export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabas
     const scope = controlTransaction.getStore();
 
     return scope?.pool === connection && scope.active ? scope.client : undefined;
+  }
+
+  const unscopedClient = () => {
+    const scope = controlTransaction.getStore();
+
+    return scope?.pool === connection && scope.active ? scope.client : undefined;
+  };
+
+  function forWorkspace(workspaceId: string): PostgresDatabase {
+    const binding = bindPostgresWorkspace(connection, workspaceId);
+    const scope = <T>(work: (client: PoolClient) => Promise<T>): Promise<T> => {
+      const current = workspaceTransaction.getStore();
+
+      if (current?.pool === connection && current.active) {
+        if (current.workspaceId !== workspaceId) throw new Error("Cannot change the Workspace of an active transaction");
+
+        return work(current.client);
+      }
+
+      const client = unscopedClient();
+
+      if (!client) return binding.transaction(work);
+
+      return (async () => {
+        await client.query("SELECT set_config('app.workspace_id', $1, true)", [workspaceId]);
+        const current = { pool: connection, workspaceId, binding: Symbol(), client, active: true };
+
+        try {
+          const result = await workspaceTransaction.run(current, () => work(client));
+          await client.query("SELECT set_config('app.workspace_id', '', true)");
+
+          return result;
+        } finally {
+          current.active = false;
+        }
+      })();
+    };
+
+    const scoped: PostgresDatabase = {
+      all: (sql, ...parameters) => scope((client) => postgresDatabase(client).all(sql, ...parameters)),
+      get: (sql, ...parameters) => scope((client) => postgresDatabase(client).get(sql, ...parameters)),
+      run: (sql, ...parameters) => scope((client) => postgresDatabase(client).run(sql, ...parameters)),
+      transaction: (work) => scope(() => work(scoped)),
+      forWorkspace,
+    };
+
+    return scoped;
   }
 
   const database = postgresQueries(() => activeClient() ?? connection, async (work) => {
@@ -256,7 +305,7 @@ export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabas
         scope.active = false;
       }
     });
-  });
+  }, forWorkspace);
 
   return database;
 }
@@ -264,6 +313,7 @@ export function postgresDatabase(connection: Pool | PoolClient): PostgresDatabas
 function postgresQueries(
   connection: () => Pool | PoolClient,
   runInTransaction?: PostgresDatabase["transaction"],
+  forWorkspace: PostgresDatabase["forWorkspace"] = () => { throw new Error("Workspace scoping requires a pool"); },
 ): PostgresDatabase {
   const database: PostgresDatabase = {
     async all<Row extends object>(sql: string, ...parameters: PostgresParameter[]) {
@@ -282,6 +332,7 @@ function postgresQueries(
       return result.rowCount ?? 0;
     },
     transaction: runInTransaction ?? ((work) => work(database)),
+    forWorkspace,
   };
 
   return database;
@@ -380,7 +431,8 @@ export type PostgresMigration = {
   version: number;
   up(client: PoolClient, access: {
     grantApplicationAccess(table: string, privileges: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[]): Promise<void>;
-    protectWorkspaceTable(table: string): Promise<void>;
+    protectWorkspaceTable(table: string, workspaceColumn?: "id" | "workspace_id"): Promise<void>;
+    exposeWorkspaceOperation(signature: string, returns: string, sql: string): Promise<void>;
   }): Promise<void>;
 };
 
@@ -421,17 +473,29 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
         await client.query(`GRANT ${privileges.join(", ")} ON ${schema}.${escapeIdentifier(table)} TO ${role}`);
       };
 
-      async function protectWorkspaceTable(table: string) {
+      async function protectWorkspaceTable(table: string, workspaceColumn = "workspace_id") {
         const name = `${schema}.${escapeIdentifier(table)}`;
         await client.query(`
           ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY;
           ALTER TABLE ${name} FORCE ROW LEVEL SECURITY;
           CREATE POLICY workspace_scope ON ${name} TO ${role}
-            USING (workspace_id = current_setting('app.workspace_id', true))
-            WITH CHECK (workspace_id = current_setting('app.workspace_id', true));
+            USING (${escapeIdentifier(workspaceColumn)} = current_setting('app.workspace_id', true))
+            WITH CHECK (${escapeIdentifier(workspaceColumn)} = current_setting('app.workspace_id', true));
           CREATE POLICY installation_maintenance ON ${name} TO ${owner} USING (true) WITH CHECK (true)
         `);
         await grantApplicationAccess(table, ["SELECT", "INSERT", "UPDATE", "DELETE"]);
+      }
+
+      // Migrations supply fixed SQL. Keep owner privileges inside explicitly granted operations.
+      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string) {
+        const name = `${schema}.${signature}`;
+        await client.query(`
+          CREATE FUNCTION ${name} RETURNS ${returns}
+            LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, ${schema}, pg_temp
+            AS $operation$${sql}$operation$;
+          REVOKE ALL ON FUNCTION ${name} FROM PUBLIC;
+          GRANT EXECUTE ON FUNCTION ${name} TO ${role}
+        `);
       }
 
       const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
@@ -439,7 +503,7 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
 
       for (const migration of migrations) {
         if (versions.has(migration.version)) continue;
-        await migration.up(client, { grantApplicationAccess, protectWorkspaceTable });
+        await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
         await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
       }
     });

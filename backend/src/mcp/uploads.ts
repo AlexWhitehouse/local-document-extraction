@@ -27,8 +27,8 @@ type Upload = {
 export type McpUploadStore = ReturnType<typeof createMcpUploadStore>;
 
 export function createMcpUploadStore(database: PostgresDatabase, staging: SourceStaging) {
-  async function get(id: string, connection = database): Promise<Upload | null> {
-    return await connection.get<Upload>("SELECT * FROM mcp_uploads WHERE id = $1", id);
+  async function get(workspaceId: string, id: string): Promise<Upload | null> {
+    return await database.forWorkspace(workspaceId).get<Upload>("SELECT * FROM mcp_uploads WHERE id = $1", id);
   }
 
   async function remove(upload: Upload) {
@@ -39,21 +39,20 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
     const now = new Date().toISOString();
 
     const expired = await database.all<Upload & { cleanup_attempts: number }>(
-      `SELECT u.* FROM mcp_uploads u LEFT JOIN mcp_grants g ON g.id = u.grant_id
-       WHERE (u.expires_at <= $1 OR g.id IS NULL OR g.revoked_at IS NOT NULL)
-         AND (u.cleanup_after IS NULL OR u.cleanup_after <= $1)
-       ORDER BY COALESCE(u.cleanup_after, u.expires_at), u.id LIMIT 100`, now,
+      "SELECT * FROM list_expired_mcp_uploads($1)", now,
     );
 
     const worker = async () => {
       for (let upload = expired.shift(); upload; upload = expired.shift()) {
+        const workspace = database.forWorkspace(upload.workspace_id);
+
         try {
           await remove(upload);
-          await database.run("DELETE FROM mcp_uploads WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2", upload.id, upload.object_key);
+          await workspace.run("DELETE FROM mcp_uploads WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2", upload.id, upload.object_key);
         } catch (error) {
           const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(upload.cleanup_attempts, 5));
 
-          await database.run(
+          await workspace.run(
             `UPDATE mcp_uploads SET cleanup_attempts = cleanup_attempts + 1, cleanup_after = $3
              WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2`,
             upload.id, upload.object_key, new Date(Date.now() + delay).toISOString(),
@@ -72,48 +71,55 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
       return upload.object_key ? staging.open(upload.object_key) : null;
     },
     create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
-      return database.transaction(async (database) => {
-        await database.run("SELECT pg_advisory_xact_lock(114758413, 2)");
+      return database.forWorkspace(actor.workspaceId).transaction(async (database) => {
+        await database.run("SELECT pg_advisory_xact_lock(114758413, 3)");
 
         const now = new Date().toISOString();
         const count = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads WHERE grant_id = $1 AND status != 'consumed' AND expires_at > $2", actor.grantId, now))?.count ?? 0;
 
-        const globalCount = (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM mcp_uploads u JOIN mcp_grants g ON g.id = u.grant_id WHERE u.expires_at > $1 AND g.expires_at > $1 AND g.revoked_at IS NULL", now))?.count ?? 0;
+        const globalCount = (await database.get<{ count: number }>("SELECT count_installation_mcp_uploads($1) AS count", now))?.count ?? 0;
 
         if (count >= 10 || globalCount >= 500) throw new HttpError(429, "mcp_upload_limit", "Finish existing uploads before requesting another.");
         const id = randomUUID();
 
         await database.run("INSERT INTO mcp_uploads(id,grant_id,workspace_id,scope,status,expires_at) VALUES ($1,$2,$3,$4,'pending',$5)", id, actor.grantId, actor.workspaceId, scope, new Date(Date.now() + 15 * 60_000).toISOString());
-        const upload = await get(id, database);
+        const upload = await get(actor.workspaceId, id);
 
         if (!upload) throw new Error("Upload request was not persisted");
 
         return upload;
       });
     },
-    async claim(id: string): Promise<boolean> {
-      return await database.run("UPDATE mcp_uploads SET status='uploading' WHERE id=$1 AND status='pending' AND expires_at > $2", id, new Date().toISOString()) === 1;
+    async findForUser(id: string, userId: string): Promise<Upload | null> {
+      const scope = await database.get<{ workspace_id: string | null }>(
+        "SELECT mcp_upload_workspace_for_user($1, $2) AS workspace_id", id, userId,
+      );
+
+      return scope?.workspace_id ? get(scope.workspace_id, id) : null;
     },
-    async release(id: string): Promise<void> { await database.run("UPDATE mcp_uploads SET status='pending' WHERE id=$1 AND status='uploading'", id); },
-    async save(id: string, source: { name: string; mimeType: string; size: number }, objectKey: string): Promise<boolean> {
-      return await database.run(
+    async claim(workspaceId: string, id: string): Promise<boolean> {
+      return await database.forWorkspace(workspaceId).run("UPDATE mcp_uploads SET status='uploading' WHERE id=$1 AND status='pending' AND expires_at > $2", id, new Date().toISOString()) === 1;
+    },
+    async release(workspaceId: string, id: string): Promise<void> { await database.forWorkspace(workspaceId).run("UPDATE mcp_uploads SET status='pending' WHERE id=$1 AND status='uploading'", id); },
+    async save(workspaceId: string, id: string, source: { name: string; mimeType: string; size: number }, objectKey: string): Promise<boolean> {
+      return await database.forWorkspace(workspaceId).run(
         `UPDATE mcp_uploads SET status = 'uploaded', name = $1, mime_type = $2, size = $3, object_key = $4
          WHERE id = $5 AND status = 'uploading' AND expires_at > $6`,
         source.name, source.mimeType, source.size, objectKey, id, new Date().toISOString(),
       ) === 1;
     },
-    async consume(id: string, operationId: string): Promise<boolean> {
-      return await database.run("UPDATE mcp_uploads SET status='consumed',operation_id=$1 WHERE id=$2 AND status='uploaded' AND expires_at>$3 ", operationId, id, new Date().toISOString()) === 1;
+    async consume(workspaceId: string, id: string, operationId: string): Promise<boolean> {
+      return await database.forWorkspace(workspaceId).run("UPDATE mcp_uploads SET status='consumed',operation_id=$1 WHERE id=$2 AND status='uploaded' AND expires_at>$3 ", operationId, id, new Date().toISOString()) === 1;
     },
-    async restore(id: string, operationId: string): Promise<void> {
-      await database.run("UPDATE mcp_uploads SET status='uploaded',operation_id=NULL WHERE id=$1 AND status='consumed' AND operation_id=$2", id, operationId);
+    async restore(workspaceId: string, id: string, operationId: string): Promise<void> {
+      await database.forWorkspace(workspaceId).run("UPDATE mcp_uploads SET status='uploaded',operation_id=NULL WHERE id=$1 AND status='consumed' AND operation_id=$2", id, operationId);
     },
-    async consumedBy(id: string, operationId: string): Promise<boolean> { return (await get(id))?.operation_id === operationId; },
+    async consumedBy(workspaceId: string, id: string, operationId: string): Promise<boolean> { return (await get(workspaceId, id))?.operation_id === operationId; },
   };
 }
 
 async function requireUpload(context: McpToolContext, uploads: McpUploadStore, id: string, scope?: Upload["scope"]): Promise<Upload> {
-  const upload = await uploads.get(id);
+  const upload = await uploads.get(context.actor.workspaceId, id);
 
   if (!upload || upload.grant_id !== context.actor.grantId || upload.workspace_id !== context.actor.workspaceId) {
     throw new HttpError(404, "mcp_upload_not_found", "Upload request not found.");
@@ -133,8 +139,8 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
   const match = /^\/v1\/mcp\/uploads\/([^/]+)$/.exec(new URL(request.url).pathname);
 
   if (!match) return null;
-  const upload = await uploads.get(decodeURIComponent(match[1]!));
-  const grant = upload && await authorization.grants.get(upload.grant_id);
+  const upload = await uploads.findForUser(decodeURIComponent(match[1]!), session.id);
+  const grant = upload && await authorization.grants.get(upload.grant_id, upload.workspace_id);
 
   if (!upload || !grant || grant.user_id !== session.id) throw new HttpError(404, "mcp_upload_not_found", "Upload request not found.");
   const context = contextFor(actorFor(grant));
@@ -152,7 +158,7 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
   await assertMcpBrowserSession(session);
 
   return context.runtime.admission.run(request, async () => {
-    if (!await uploads.claim(upload.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
+    if (!await uploads.claim(upload.workspace_id, upload.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
     let temporaryPath: string | null = null;
     let objectKey: string | null = null;
 
@@ -172,12 +178,12 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
       });
       await requireUpload(context, uploads, upload.id);
 
-      if (!await uploads.save(upload.id, parsed.source, objectKey)) throw new HttpError(410, "mcp_upload_expired", "This upload request expired.");
+      if (!await uploads.save(upload.workspace_id, upload.id, parsed.source, objectKey)) throw new HttpError(410, "mcp_upload_expired", "This upload request expired.");
 
       return Response.json({ id: upload.id, status: "uploaded", source_ref: upload.id });
     } catch (error) {
       if (objectKey) await uploads.staging.delete(objectKey).catch(() => {});
-      await uploads.release(upload.id);
+      await uploads.release(upload.workspace_id, upload.id);
 
       if (error instanceof SourceObjectUnavailableError)
         throw new HttpError(503, "source_storage_unavailable", "The file could not be saved. Please try again.");
@@ -237,7 +243,7 @@ export async function registerMcpUploadTools(server: McpServer, context: McpTool
           if (!await context.operations.claim(operation.id)) throw new HttpError(409, "mcp_operation_pending", "This submission is already being processed.");
           claimed = true;
 
-          if (!await uploads.consume(upload.id, operation.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
+          if (!await uploads.consume(upload.workspace_id, upload.id, operation.id)) throw new HttpError(409, "mcp_upload_used", "This upload request has already been used.");
 
           return await handleLocalDocumentSubmission({ product: delegatedProduct(context, "documents:submit"), request,
             maxSourceFileBytes: context.runtime.maxSourceFileBytes, scheduleQueuedJob: context.runtime.scheduleQueuedJob,
@@ -328,7 +334,7 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   if (!committed) {
     await context.operations.transaction(async () => {
-      await uploads.restore(upload.id, operationId);
+      await uploads.restore(upload.workspace_id, upload.id, operationId);
       await context.operations.release(operationId);
     });
 
@@ -337,7 +343,7 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   await context.operations.fail(operationId, errorCode);
 
-  if (await uploads.consumedBy(upload.id, operationId)) await uploads.remove(upload).catch(() => {});
+  if (await uploads.consumedBy(upload.workspace_id, upload.id, operationId)) await uploads.remove(upload).catch(() => {});
 }
 
 function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {

@@ -73,9 +73,9 @@ test("the member transaction matches the shared decision across role, ownership 
 
     async function setRole(userId: string, role: WorkspaceRole | null) {
       if (role === null) {
-        await database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspaceId, userId);
+        await database.admin.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspaceId, userId);
       } else {
-        await database.run(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, $3, $4)
+        await database.admin.run(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, $3, $4)
           ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role`, workspaceId, userId, role, "2026-01-01");
       }
     }

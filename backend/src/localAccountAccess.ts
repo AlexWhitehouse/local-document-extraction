@@ -31,7 +31,7 @@ export function createLocalAccountAccess(database: PostgresDatabase, {
 
       return Boolean(user && (
         user.role === "admin" || isConfiguredAdminEmail(user.email) || await hasPendingInvitation(user.email) ||
-        await database.get("SELECT 1 FROM workspace_memberships WHERE user_id = $1 LIMIT 1", userId)
+        (await database.get<{ has_workspace: boolean }>("SELECT user_has_workspace($1) AS has_workspace", userId))?.has_workspace
       ));
     },
   };

@@ -47,5 +47,5 @@ export async function createTestControlDatabase(environment: NodeJS.ProcessEnv =
     }
   }
 
-  return { ...postgresDatabase(pool), pool, url: fixture.url, secret, close, [Symbol.asyncDispose]: close };
+  return { ...postgresDatabase(pool), admin: postgresDatabase(fixture.pool), pool, url: fixture.url, secret, close, [Symbol.asyncDispose]: close };
 }
