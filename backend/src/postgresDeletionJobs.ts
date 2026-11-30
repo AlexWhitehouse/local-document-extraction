@@ -1,3 +1,4 @@
+import { workspaceObjectCleanupIsHeld } from "./postgresInstallationObjects";
 import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase } from "./postgresConnection";
 
 export type DocumentDeletion = { workspace_id: string; id: string; packet: boolean };
@@ -40,12 +41,15 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
       )`).join(" ");
 
       return db.transaction(async (tx) => {
+        if (workspace && await workspaceObjectCleanupIsHeld(tx)) return null;
+
         const candidate = await tx.get<DeletionClaim>(
           `SELECT $2::text AS kind, d.* FROM ${table} d ${scope}
            WHERE d.next_run_at <= clock_timestamp() AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())
              AND EXISTS (
                SELECT 1 FROM machines m JOIN installation_runtime r ON r.schema_release = m.release
                WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
+               FOR SHARE OF r
              ) ${quiescent} ${documentFilter}
            ORDER BY d.next_run_at, d.workspace_id LIMIT 1 FOR UPDATE OF d SKIP LOCKED ${scopeLock}`,
           machineId, kind,

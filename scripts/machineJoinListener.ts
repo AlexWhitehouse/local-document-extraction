@@ -11,8 +11,8 @@ export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
   const configuration = readLocalConfiguration();
   const environment = machineConfigurationEnvironment();
 
-  const serviceCa = await Bun.file(servicesCaFile(configuration.stateDirectory)).exists()
-    ? await readFile(servicesCaFile(configuration.stateDirectory), "utf8") : null;
+  const trustPath = configuration.serviceCaFile ?? servicesCaFile(configuration.serviceStateDirectory);
+  const serviceCa = await Bun.file(trustPath).exists() ? await readFile(trustPath, "utf8") : null;
 
   const databaseTls = configuration.managedServices.includes("postgres") || configuration.joinedManagedPostgres;
 

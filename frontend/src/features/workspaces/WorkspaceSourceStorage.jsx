@@ -200,6 +200,8 @@ export function WorkspaceSourceStorage({ controller }) {
           removeLabel={noDefault ? "Remove bucket" : "Use default storage"}
         />
       ) : null}
+      {record && !showForm ? record.credential_repairs?.filter((bucket) => bucket.retired || !overridesEnabled)
+        .map((bucket) => <StorageCredentialRepair key={bucket.id} bucket={bucket} onSave={controller.repairCredentials} />) : null}
       {record && !showForm && controller.move ? <WorkspaceSourceStorageMove controller={controller.move} /> : null}
       {showForm ? (
         <form ref={formRef} id={FORM_ID} className="workspace-storage-form" noValidate onSubmit={submit}>
@@ -284,6 +286,55 @@ export function WorkspaceSourceStorage({ controller }) {
         </form>
       ) : null}
     </section>
+  );
+}
+
+function StorageCredentialRepair({ bucket, onSave }) {
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const submit = async (event) => {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+
+    setSaving(true);
+
+    try {
+      const repaired = await onSave(bucket, {
+        access_key_id: values.get("access_key_id"),
+        secret_access_key: values.get("secret_access_key"),
+        session_token: values.get("session_token"),
+      });
+
+      if (repaired) setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Callout tone="danger">
+      <p>Re-enter the credentials for {bucket.bucket} in {bucket.region}.</p>
+      {editing ? (
+        <form className="workspace-storage-form" onSubmit={submit}>
+          <Field label="Access key ID">
+            <TextInput name="access_key_id" type="password" required autoComplete="off" />
+          </Field>
+          <Field label="Secret access key">
+            <TextInput name="secret_access_key" type="password" required autoComplete="off" />
+          </Field>
+          <Field label="Session token" hint="Optional">
+            <TextInput name="session_token" type="password" autoComplete="off" />
+          </Field>
+          <div className="workspace-storage-actions">
+            <Button variant="secondary" onClick={() => setEditing(false)} disabled={saving}>Cancel</Button>
+            <Button type="submit" pending={saving} pendingLabel="Saving…">Save credentials</Button>
+          </div>
+        </form>
+      ) : (
+        <Button variant="secondary" onClick={() => setEditing(true)}>Re-enter credentials</Button>
+      )}
+    </Callout>
   );
 }
 

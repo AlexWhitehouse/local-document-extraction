@@ -54,9 +54,9 @@ export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration
   };
 }
 
-export async function checkS3Bucket(configuration: S3SourceStorageConfiguration) {
+export async function checkS3Bucket(configuration: S3SourceStorageConfiguration, ca?: string) {
   try {
-    const response = await signedRequests(configuration)("HEAD");
+    const response = await signedRequests(configuration, ca)("HEAD");
 
     if (!response.ok) throw new Error(`S3 returned HTTP ${response.status}.`);
   } catch (error) {

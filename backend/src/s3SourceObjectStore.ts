@@ -147,7 +147,7 @@ export function createS3SourceObjectStore(
     open: async (key: string) => {
       const stat = await withDeadline("stat", client.stat(key), readDeadlineMs);
 
-      return { size: stat.size, stream: () => {
+      return { size: stat.size, mimeType: stat.type, stream: () => {
         const reader = client.file(key).stream().getReader();
 
         return new ReadableStream<Uint8Array>({

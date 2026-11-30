@@ -1,7 +1,7 @@
-import { isJsonObject, parseJson } from "../shared/json";
+import { isJsonObject, isString, parseJson } from "../shared/json";
 import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { parseConfigurationValues } from "./sourceStorageSetup";
+import { dataConfigurationValues, parseConfigurationValues } from "../backend/src/localConfigurationFile";
 import { X509Certificate } from "node:crypto";
 import { inTerminal } from "./installerTestSupport";
 import { detectedMachineAddress, addressWithPort, waitForMachineAddresses } from "../backend/src/machineAddresses";
@@ -16,7 +16,6 @@ import { managedServiceSettings } from "./managedServices";
 
 import {
   appendFile,
-  cp,
   mkdir,
   mkdtemp,
   readFile,
@@ -33,7 +32,6 @@ import { join, resolve } from "node:path";
 import { createLocalWorkspaceControl } from "../backend/src/localWorkspaceControl";
 import { createPostgresWorkspaceModelConfigurationStore } from "../backend/src/workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
-import { renderInstallerConfiguration } from "./installerConfiguration";
 
 function installerPool(configuration: string) {
   const values = parseConfigurationValues(configuration);
@@ -381,6 +379,9 @@ describe("macOS/Linux release installer", () => {
           ["Google sign-in? [y/N]: ", "\n"],
           ["with Cloudflare? [y/N]: ", "\n"],
           ["Keep original documents? [y/N]: ", "\n"],
+          ["Recovery kit output path (Enter for ", "\n"],
+          ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
+          ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
         ],
         {
           cwd: repository,
@@ -390,7 +391,7 @@ describe("macOS/Linux release installer", () => {
       );
 
       passed(result);
-      expect(result.answered).toBe(5);
+      expect(result.answered).toBe(8);
       const running = JSON.parse(await readFile(join(installRoot, "running.json"), "utf8"));
       const health = await fetch(`${running.origin}/v1/health`);
       const details = await health.json();
@@ -552,6 +553,9 @@ describe("macOS/Linux release installer", () => {
           ["From name [Document Extraction]: ", "Installer Test\n"],
           ["email and password? [Y/n]: ", "y\n"],
           ["Keep original documents? [y/N]: ", "y\n"],
+          ["Recovery kit output path (Enter for ", "\n"],
+          ["Archive passphrase (hidden): ", "installer-kit-passphrase\n"],
+          ["Repeat the passphrase (hidden): ", "installer-kit-passphrase\n"],
         ],
         {
           cwd: repository,
@@ -561,7 +565,7 @@ describe("macOS/Linux release installer", () => {
       );
 
       passed(result);
-      expect(result.answered).toBe(14);
+      expect(result.answered).toBe(17);
       expect(result.output).not.toContain(googleSecret);
       expect(result.output).not.toContain(emailToken);
       const savedPath = join(configRoot, "config.env");
@@ -798,65 +802,162 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     expect(await readFile(join(backup, "operator-marker"), "utf8")).toBe("preserve me");
     expect((await command([launcher, "status"])).code).toBe(3);
 
-    const restoredState = join(temporary, "restored backup state");
-    await cp(backup, restoredState, { recursive: true, errorOnExist: true, force: false });
-    const installed = JSON.parse(await readFile(join(root, "installation.json"), "utf8"));
-    const restoredConfig = join(temporary, "restored config.env");
-    const originalPostgres = new URL(parseConfigurationValues(original).DOCUMENT_EXTRACTION_POSTGRES_URL!);
-    const restoredService = await managedServiceSettings(restoredState, ["postgres"]);
-    const restoredSocket = new URL(restoredService.DOCUMENT_EXTRACTION_POSTGRES_URL!).searchParams.get("host")!;
-    originalPostgres.searchParams.set("host", restoredSocket);
-    await writeFile(restoredConfig, renderInstallerConfiguration(original, {
-      DOCUMENT_EXTRACTION_MANAGED_SERVICES: "postgres",
-      DOCUMENT_EXTRACTION_POSTGRES_URL: originalPostgres.href,
-    }));
-    const restored = { ...installed, root: join(temporary, "restored runtime"), state: restoredState, configFile: restoredConfig };
-    const restoreScript = join(temporary, "verify-restored-backup.ts");
-    await writeFile(
-      restoreScript,
-      `
-import { symlink } from "node:fs/promises";
-import { join } from "node:path";
-import { privateDirectory, runApplicationCommand, runServiceCommand, startInstallation, stopInstallation } from ${JSON.stringify(join(installed.release, "scripts/manageInstallation.ts"))};
-import { bindPostgresWorkspace, createApplicationPostgresPool } from ${JSON.stringify(join(installed.release, "backend/src/postgresConnection.ts"))};
-import { readLocalConfiguration } from ${JSON.stringify(join(installed.release, "backend/src/localConfiguration.ts"))};
-import { createPostgresWorkspaceModelConfigurationStore } from ${JSON.stringify(join(installed.release, "backend/src/workspaceModelConfigurationStore.ts"))};
-import { createWorkspaceCredentialVault } from ${JSON.stringify(join(installed.release, "backend/src/workspaceModelConfiguration.ts"))};
-const installation = ${JSON.stringify(restored)};
-await privateDirectory(installation.root);
-await symlink(${JSON.stringify(join(root, "service-binaries"))}, join(installation.root, "service-binaries"), "dir");
-try {
-  runServiceCommand(installation, "start");
-  runApplicationCommand(installation, "backend/src/migrate.ts");
-  const configuration = readLocalConfiguration();
-  const pool = createApplicationPostgresPool(configuration.postgresUrl!, configuration.auth.secret!, 1);
+    const exported = join(temporary, "installer-snapshot.dxa");
+    const passphrase = "synthetic-export-passphrase";
 
-  try {
-    const workspace = bindPostgresWorkspace(pool, ${JSON.stringify(workspaceId)});
-    const saved = await createPostgresWorkspaceModelConfigurationStore(workspace).get();
-    const vault = createWorkspaceCredentialVault();
-    if (!saved || vault.decrypt(${JSON.stringify(workspaceId)}, saved.credential_ciphertext) !== ${JSON.stringify(credential)}) throw new Error("Restored gateway credential is unusable.");
-  } finally {
-    await pool.end();
-  }
+    const terminalOptions = {
+      cwd: repository,
+      env: { HOME: process.env.HOME!, PATH: path, TMPDIR: tmpdir(), PORT: "0", TERM: "xterm" },
+      timeout: 90_000,
+    };
 
-  const { origin } = await startInstallation(installation);
-  const originalVerification = new URL(${JSON.stringify(installerVerificationLink)});
-  const verified = await fetch(origin + originalVerification.pathname + originalVerification.search, { redirect: "manual" });
-  if (verified.status !== 302) throw new Error("The original account verification token is unusable after restore.");
-  const signIn = await fetch(origin + "/api/auth/sign-in/email", {
-    method: "POST", headers: { "content-type": "application/json", origin },
-    body: JSON.stringify({ email: "installer@example.test", password: "Strong1!" }),
-  });
-  if (!signIn.ok) throw new Error("The restored account cannot sign in with its original password.");
-  console.log("RESTORED_BACKUP_VERIFIED");
-} finally { await stopInstallation(installation.root, installation.state); }
-`,
-    );
-    const restoredResult = await command([installed.bun, "--no-env-file", `--env-file=${restoredConfig}`, restoreScript]);
-    passed(restoredResult);
-    expect(restoredResult.output).toContain("RESTORED_BACKUP_VERIFIED");
-    expect(await Bun.file(join(restoredState, "data/better-auth-secret")).exists()).toBe(false);
+    passed(await command([launcher, "start"]));
+
+    try {
+      const result = await inTerminal([launcher, "export", "--output", exported], [
+        ["Archive passphrase (hidden): ", passphrase + "\n"],
+        ["Repeat the passphrase (hidden): ", passphrase + "\n"],
+      ], terminalOptions);
+
+      passed(result);
+      expect(result.output).not.toContain(passphrase);
+      expect((await stat(exported)).mode & 0o777).toBe(0o600);
+    } finally {
+      passed(await command([launcher, "stop"]));
+    }
+
+    const restoredRoot = join(temporary, "restored runtime");
+    const restoredState = join(temporary, "restored state");
+    const restoredConfigDirectory = join(temporary, "restored config");
+    const restoredLauncher = join(restoredRoot, "document-extraction");
+
+    const restore = [
+      "bash", installerScript, "--archive", archive, "--sha256", checksum,
+      "--restore", exported, "--install-dir", restoredRoot, "--state-dir", restoredState, "--config-dir", restoredConfigDirectory,
+    ];
+
+    const rejected = await inTerminal(restore, [
+      ["Archive passphrase (hidden): ", "incorrect passphrase\n"],
+    ], terminalOptions);
+
+    expect(rejected.code).not.toBe(0);
+    expect(rejected.output).toContain("The passphrase is wrong or the installation archive was changed.");
+    expect(await stat(restoredRoot).catch(() => null)).toBeNull();
+    expect(await stat(restoredConfigDirectory).catch(() => null)).toBeNull();
+    expect(await stat(restoredState).catch(() => null)).toBeNull();
+
+    try {
+      passed(await inTerminal(restore, [
+        ["Archive passphrase (hidden): ", passphrase + "\n"],
+        ["Choose 1 or 2 [1]: ", "\n"],
+        ["Recovery kit output path (Enter for ", "\n"],
+        ["Archive passphrase (hidden): ", passphrase + "\n"],
+        ["Repeat the passphrase (hidden): ", passphrase + "\n"],
+      ], terminalOptions));
+
+      const restoredConfig = await readFile(join(restoredConfigDirectory, "config.env"), "utf8");
+      const restoredDatabase = installerPool(restoredConfig);
+
+      try {
+        const workspace = bindPostgresWorkspace(restoredDatabase, workspaceId);
+        const saved = await createPostgresWorkspaceModelConfigurationStore(workspace).get();
+
+        expect(saved).not.toBeNull();
+        expect(createWorkspaceCredentialVault({ key: modelKey }).decrypt(workspaceId, saved!.credential_ciphertext)).toBe(credential);
+      } finally {
+        await restoredDatabase.end();
+      }
+
+      const details = parseJson(await readFile(join(restoredRoot, "running.json"), "utf8"));
+
+      if (!isJsonObject(details) || !isString(details.origin)) throw new Error("Restored runtime origin is missing.");
+      const originalVerification = new URL(installerVerificationLink);
+      const verified = await fetch(details.origin + originalVerification.pathname + originalVerification.search, { redirect: "manual" });
+
+      expect(verified.status).toBe(302);
+
+      const signIn = await fetch(details.origin + "/api/auth/sign-in/email", {
+        method: "POST", headers: { "content-type": "application/json", origin: details.origin },
+        body: JSON.stringify({ email: "installer@example.test", password: "Strong1!" }),
+      });
+
+      expect(signIn.ok).toBe(true);
+      const sessionCookie = signIn.headers.get("set-cookie")?.split(";")[0];
+
+      if (!sessionCookie) throw new Error("The restored account did not receive a session.");
+      const sessionHeaders = new Headers({ cookie: sessionCookie });
+      const recoveryKit = join(restoredConfigDirectory, "recovery.dxa");
+
+      expect(await Bun.file(recoveryKit).exists()).toBe(true);
+      passed(await command([restoredLauncher, "leave", "--confirm-recovery-kit"]));
+
+      async function recover(label: string, withKit: boolean) {
+        const workspaceRoot = join(temporary, label);
+        const recoveryRoot = join(workspaceRoot, "app");
+        const configurationRoot = join(workspaceRoot, "config");
+        const recoveryLauncher = join(recoveryRoot, "document-extraction");
+
+        const questions: [string, string][] = [
+          ["Archive passphrase (hidden): ", passphrase + "\n"],
+          ["Repeat the passphrase (hidden): ", passphrase + "\n"],
+        ];
+
+        const args = ["bash", installerScript, "--archive", archive, "--sha256", checksum, "--recover"];
+
+        if (withKit) args.push(recoveryKit);
+        args.push("--install-dir", recoveryRoot, "--state-dir", join(workspaceRoot, "state"), "--config-dir", configurationRoot);
+
+        const { env } = terminalOptions;
+        const serviceSettings = dataConfigurationValues(parseConfigurationValues(restoredConfig));
+
+        const result = await inTerminal(args, [
+          ...(withKit ? questions.slice(0, 1) : []),
+          ["Recovery kit output path (Enter for ", "\n"],
+          ...questions,
+        ], { ...terminalOptions, env: withKit ? env : { ...env, ...serviceSettings } });
+
+        try {
+          passed(result);
+          expect(result.output).not.toContain(passphrase);
+          const running = parseJson(await readFile(join(recoveryRoot, "running.json"), "utf8"));
+
+          if (!isJsonObject(running) || !isString(running.origin)) throw new Error("Recovered runtime origin is missing.");
+          const session = await fetch(running.origin + "/api/auth/get-session", { headers: sessionHeaders });
+
+          expect(session.ok).toBe(true);
+
+          if (withKit) {
+            expect(await session.json()).toMatchObject({ user: { email: "installer@example.test" } });
+          } else {
+            expect(await session.json()).toBeNull();
+          }
+
+          const recoveredConfig = await readFile(join(configurationRoot, "config.env"), "utf8");
+          const pool = installerPool(recoveredConfig);
+
+          try {
+            const store = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(pool, workspaceId));
+            const model = await store.get();
+            const key = Buffer.from(parseConfigurationValues(recoveredConfig).MODEL_CREDENTIAL_KEY!, "hex");
+            const vault = createWorkspaceCredentialVault({ key });
+
+            expect(model).not.toBeNull();
+
+            if (withKit) expect(vault.decrypt(workspaceId, model!.credential_ciphertext)).toBe(credential);
+            else expect(() => vault.decrypt(workspaceId, model!.credential_ciphertext)).toThrow("Workspace model credentials are unavailable");
+          } finally {
+            await pool.end();
+          }
+        } finally {
+          if (await Bun.file(recoveryLauncher).exists()) passed(await command([recoveryLauncher, "leave", "--confirm-recovery-kit"]));
+        }
+      }
+
+      await recover("recover with kit", true);
+      await recover("recover without kit", false);
+    } finally {
+      if (await Bun.file(restoredLauncher).exists()) passed(await command([restoredLauncher, "stop"]));
+    }
   }, 180_000);
 
   test("rejects checksum and download failures without changing the active installation", async () => {

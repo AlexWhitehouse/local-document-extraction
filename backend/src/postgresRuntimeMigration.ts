@@ -90,6 +90,59 @@ export const postgresScheduledItemsMigration: PostgresMigration = {
   },
 };
 
+export const postgresDataOperationsMigration: PostgresMigration = {
+  version: 14,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE scheduled_tasks ADD COLUMN export_hold_until timestamptz;
+      ALTER TABLE machines ADD COLUMN maintenance_ack uuid;
+      ALTER TABLE workspace_model_configuration ADD COLUMN credential_reentry_required boolean NOT NULL DEFAULT false;
+      ALTER TABLE source_storage_destinations ADD COLUMN credential_reentry_required boolean NOT NULL DEFAULT false;
+      CREATE INDEX source_storage_credential_reentry ON source_storage_destinations (id) WHERE credential_reentry_required;
+      ALTER TABLE installation_runtime ADD COLUMN maintenance_id uuid;
+      CREATE TABLE installation_object_deletions (object_key text PRIMARY KEY);
+      DO $$
+      BEGIN
+        IF to_regclass('installation_machine_join_log') IS NULL THEN
+          ALTER TABLE installation_security_log RENAME TO installation_machine_join_log;
+          ALTER INDEX installation_security_log_pkey RENAME TO installation_machine_join_log_pkey;
+        END IF;
+      END $$;
+      CREATE TABLE installation_security_log (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        action text NOT NULL,
+        recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      );
+      CREATE TABLE installation_relocations (
+        machine_id uuid PRIMARY KEY,
+        payload text NOT NULL
+      );
+      CREATE TABLE installation_relocation_receipts (
+        machine_id uuid PRIMARY KEY,
+        relocation_id uuid NOT NULL,
+        confirmed_at timestamptz
+      );
+    `);
+  },
+};
+
+export const postgresRetiredInstallationMigration: PostgresMigration = {
+  version: 15,
+  async up(client) {
+    await client.query("ALTER TABLE installation_runtime ADD COLUMN retired_at timestamptz");
+  },
+};
+
+export const postgresRelocationPreflightMigration: PostgresMigration = {
+  version: 16,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE installation_relocations ADD COLUMN published boolean NOT NULL DEFAULT true;
+      ALTER TABLE installation_relocations ADD COLUMN reachable boolean;
+    `);
+  },
+};
+
 export const postgresScheduledItemFenceMigration: PostgresMigration = {
   version: 17,
   async up(_client, { exposeWorkspaceOperation }) {
@@ -113,6 +166,16 @@ export const postgresWorkspaceErasureMigration: PostgresMigration = {
       ALTER TABLE workspace_deletion_intents
         ADD COLUMN cleanup_phase text NOT NULL DEFAULT 'prepare'
           CHECK (cleanup_phase IN ('prepare', 'retained_objects', 'working_objects', 'database'));
+    `);
+  },
+};
+
+export const postgresMachineNetworkMigration: PostgresMigration = {
+  version: 19,
+  async up(client) {
+    await client.query(`
+      ALTER TABLE machines ADD COLUMN machine_address inet;
+      ALTER TABLE machines ADD COLUMN managed_postgres_peer inet;
     `);
   },
 };

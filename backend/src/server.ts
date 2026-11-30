@@ -1,6 +1,11 @@
+import { localMachineAddress } from "./machineAddresses";
 import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
 import { renewServiceCertificates } from "./managedServiceCertificates";
 import { reloadManagedPostgres } from "./localManagedServiceResources";
+import {
+  confirmMachineRelocation, installationMachineId, prepareMachineRelocation, restartRelocatedMachine,
+} from "./installationRelocation";
+import { deleteDeferredInstallationObjects, protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -42,7 +47,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
@@ -111,6 +116,10 @@ let departing = false;
 
 let shutdownObserved = false;
 
+let relocating = false;
+
+let activeApiRequests = 0;
+
 const maintenanceRetryHeaders = { "retry-after": "15", "cache-control": "no-store" };
 
 function allowsMaintenanceRequest(method: string, pathname: string) {
@@ -137,57 +146,70 @@ const server = Bun.serve<{ workspaceId: string }>({
     setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
     const api = isApiPath(pathname);
-    const state = api ? await currentMachineState().catch(() => null) : null;
-    const maintenance = state?.maintenance ?? false;
+    let tracked = api && pathname !== "/v1/health";
 
-    if (api) {
-      if (!state?.registered) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+    if (tracked) activeApiRequests += 1;
 
-      if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
+    try {
+      const state = api ? await currentMachineState().catch(() => null) : null;
+      const maintenance = state?.maintenance ?? false;
 
-      if (departing || shutdownObserved) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
-    }
+      if (api) {
+        if (!state?.registered) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
 
-    if (pathname === "/v1/ready" && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
-      if (maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
+        if (!state.release_matches) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
 
-      if (state?.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
-
-      return Response.json({ ready: true }, { headers: { "cache-control": "no-store" } });
-    }
-
-    if (request.method === "GET" && pathname === "/v1/config") {
-      return Response.json(
-        { ...publicLocalConfiguration(configuration), maintenance },
-        { headers: { "cache-control": "no-store" } },
-      );
-    }
-
-    if (maintenance && !allowsMaintenanceRequest(request.method, pathname)) {
-      return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
-    }
-
-    // Model-backed requests and browser uploads can outlast Bun's idle timeout.
-    if (request.method === "POST" && (pathname === "/mcp" || /^\/v1\/mcp\/(uploads|approvals)\//.test(pathname) || LONG_RUNNING_SUBMISSION_PATHS.includes(pathname))) {
-      bunServer.timeout(request, 0);
-    }
-
-    if (request.method === "POST" && SUBMISSION_PATHS.includes(pathname)) {
-      return localSubmissionAdmission.run(request, () => runtimeFetch(request));
-    }
-
-    return localRuntimeRequestDrain.run(async () => {
-      if (/^\/v1\/workspaces\/[^/]+\/live$/.test(pathname)) {
-        return await upgradeLocalLiveUpdate({
-          auth: localAuth.auth,
-          request,
-          server: bunServer,
-          workspaceControl: localAuth.workspaceControl,
-        });
+        if (departing || shutdownObserved) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
       }
 
-      return runtimeFetch(request, maintenance);
-    });
+      if (pathname === "/v1/ready" && ["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+        if (maintenance) return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
+
+        if (state?.draining) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
+
+        return Response.json({ ready: true }, { headers: { "cache-control": "no-store" } });
+      }
+
+      if (request.method === "GET" && pathname === "/v1/config") {
+        return Response.json(
+          { ...publicLocalConfiguration(configuration), maintenance },
+          { headers: { "cache-control": "no-store" } },
+        );
+      }
+
+      if (maintenance && api && !allowsMaintenanceRequest(request.method, pathname)) {
+        return errorResponse(503, "maintenance", "Installation maintenance is in progress", maintenanceRetryHeaders);
+      }
+
+      if (maintenance && tracked) {
+        tracked = false;
+        activeApiRequests -= 1;
+      }
+
+      // Model-backed requests and browser uploads can outlast Bun's idle timeout.
+      if (request.method === "POST" && (pathname === "/mcp" || /^\/v1\/mcp\/(uploads|approvals)\//.test(pathname) || LONG_RUNNING_SUBMISSION_PATHS.includes(pathname))) {
+        bunServer.timeout(request, 0);
+      }
+
+      if (request.method === "POST" && SUBMISSION_PATHS.includes(pathname)) {
+        return await localSubmissionAdmission.run(request, () => runtimeFetch(request));
+      }
+
+      return await localRuntimeRequestDrain.run(async () => {
+        if (/^\/v1\/workspaces\/[^/]+\/live$/.test(pathname)) {
+          return await upgradeLocalLiveUpdate({
+            auth: localAuth.auth,
+            request,
+            server: bunServer,
+            workspaceControl: localAuth.workspaceControl,
+          });
+        }
+
+        return runtimeFetch(request, maintenance);
+      });
+    } finally {
+      if (tracked) activeApiRequests -= 1;
+    }
   },
   hostname: configuration.host,
   maxRequestBodySize: Math.max(
@@ -223,7 +245,9 @@ const server = Bun.serve<{ workspaceId: string }>({
   },
 });
 
-const serverOrigin = localBrowserOrigin(configuration.host, server.port!);
+const listeningPort = server.port!;
+
+const serverOrigin = localBrowserOrigin(configuration.host, listeningPort);
 
 if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
 
@@ -270,7 +294,9 @@ const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRu
 
 const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
 
-const machineId = configuration.machineId ?? crypto.randomUUID();
+const configFile = configuration.installationConfigFile;
+
+const machineId = await installationMachineId(configFile, configuration.machineId);
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
@@ -306,6 +332,7 @@ const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
   namespace: sourceNamespace,
+  protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
 });
 
 const localResourceController = createLocalResourceController({
@@ -573,19 +600,19 @@ const scheduledTasks = await startLocalScheduledTasks({
     ...(managesNetworkPostgres ? [{
       name: "managed-postgres-access",
       intervalMs: 1_000,
-      run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.stateDirectory, () =>
-        reloadManagedPostgres(configuration.stateDirectory),
+      run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.serviceStateDirectory, () =>
+        reloadManagedPostgres(configuration.serviceStateDirectory),
       ),
     }] : []),
     ...(managedNetworkAddress && configuration.managedServices.length ? [{
       name: "managed-service-certificates",
       intervalMs: 24 * 60 * 60_000,
       run: async () => {
-        const renewed = await renewServiceCertificates(configuration.stateDirectory, configuration.managedServices, [
+        const renewed = await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
           "127.0.0.1", configuration.host, managedNetworkAddress,
         ]);
 
-        if (renewed.includes("postgres")) reloadManagedPostgres(configuration.stateDirectory);
+        if (renewed.includes("postgres")) reloadManagedPostgres(configuration.serviceStateDirectory);
       },
     }] : []),
     { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
@@ -593,6 +620,8 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
+    { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
+      deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
     { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
     { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
       await maintenancePostgres.db.run(
@@ -611,8 +640,49 @@ const scheduledTasks = await startLocalScheduledTasks({
   ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs })),
 });
 
+let reconciling: Promise<void> | undefined;
+
+function reconcileRelocation() {
+  if (!runtimeReady || !configFile || relocating || reconciling) return;
+  const key = configuration.modelCredentialKey;
+
+  if (!key || !postgresUrl) return;
+  const databaseUrl = postgresUrl;
+  const credentials = { machineId, configFile, key, postgresUrl: databaseUrl };
+
+  reconciling = (async () => {
+    const state = await currentMachineState();
+
+    if (!state?.registered || !state.release_matches || departing || shutdownObserved) return;
+    const db = maintenancePostgres.db;
+    const maintenanceId = await machineRegistry.maintenanceId();
+
+    if (maintenanceId && !await recoverAbandonedInstallationMaintenance(db, maintenanceId)) {
+      // The admission counter is incremented before the maintenance check,
+      // so requests admitted just before the barrier are included here.
+      while (activeApiRequests > 0 || backgroundWork.activeCount() > 0) await Bun.sleep(100);
+
+      await localProductAnalytics?.flush();
+      await machineRegistry.acknowledgeMaintenance(machineId, maintenanceId);
+    }
+
+    if (await prepareMachineRelocation({ db, stateDirectory, ...credentials })) {
+      relocating = true;
+      localLiveUpdateHub.closeAll();
+      requestShutdown();
+
+      return;
+    }
+
+    await confirmMachineRelocation({ db, ...credentials });
+  })().catch(() => console.warn("Could not reconcile the installation data move. Retrying.")).finally(() => {
+    reconciling = undefined;
+  });
+}
+
 const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
   async subscribed() {
+    reconcileRelocation();
     workspaceConcurrencyLimits.clear();
     localExtractionQueue.recheckWorkspaceLimits();
     localExtractionRunner.renewActiveClaims();
@@ -688,6 +758,8 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       }
 
       case "relocation":
+        if (event.machineId === machineId) reconcileRelocation();
+
         return;
     }
   },
@@ -711,7 +783,11 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
   };
 });
 
-await machineRegistry.register({ id: machineId, address: serverOrigin, release: coordination.release });
+const machineAddress = configuration.machineAddress ? await localMachineAddress(configuration.machineAddress) : undefined;
+
+await machineRegistry.register({
+  id: machineId, address: serverOrigin, release: coordination.release, machineAddress,
+});
 
 let interruptedDeparture: Promise<void> | undefined;
 
@@ -743,7 +819,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
         await interruptDeparture();
       }
 
-      if (!configuration.machineId || departing) await machineRegistry.remove(machineId);
+      if (!relocating && (!configFile || departing)) await machineRegistry.remove(machineId);
     } finally {
       await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
     }
@@ -778,17 +854,17 @@ const requestShutdown = () => {
   if (shutdownObserved) return;
   shutdownObserved = true;
   console.log("Stopping Local Bun Runtime; finishing active work (Ctrl+C again to force).");
-  void completion.then(
-    () => {
-      console.log("Local Bun Runtime stopped.");
-      // Bun's --watch keeps the event loop alive after the server and stores close.
-      process.exit(process.exitCode ?? 0);
-    },
-    (error) => {
-      console.error("Local Bun Runtime shutdown failed", error);
-      process.exit(1);
-    },
-  );
+  void completion.then(async () => {
+    console.log("Local Bun Runtime stopped.");
+
+    if (relocating && configFile) await restartRelocatedMachine(configFile, import.meta.path, listeningPort);
+
+    // Bun's --watch keeps the event loop alive after the server and stores close.
+    process.exit(process.exitCode ?? 0);
+  }).catch((error) => {
+    console.error("Local Bun Runtime shutdown failed", error);
+    process.exit(1);
+  });
 };
 
 process.on("SIGINT", requestShutdown);
@@ -822,6 +898,8 @@ const machineHeartbeat = setInterval(() => {
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
     if (registered) await currentMachineState();
     else beginDeparture();
+
+    reconcileRelocation();
   }).catch((error) => console.warn("Machine heartbeat failed", error));
 }, 15_000);
 
@@ -832,3 +910,5 @@ deletionWorker.wake();
 runtimeReady = true;
 
 console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin, metricsPort: metricsServer?.port })}`);
+
+reconcileRelocation();

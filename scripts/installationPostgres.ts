@@ -1,0 +1,231 @@
+import { join } from "node:path";
+import { postgresIdentifier, type PostgresDatabase } from "../backend/src/postgresConnection";
+
+type TableCount = { name: string; rows: string };
+
+async function listTables(db: PostgresDatabase) {
+  const schema = await db.get<{ name: string }>("SELECT current_schema() AS name");
+
+  if (schema?.name !== "public") throw new Error("Installation data operations require the public PostgreSQL schema.");
+
+  return await db.all<{ name: string }>(
+    "SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename COLLATE \"C\"",
+  );
+}
+
+export async function installationTableCounts(db: PostgresDatabase): Promise<TableCount[]> {
+  const counts: TableCount[] = [];
+
+  for (const { name } of await listTables(db)) {
+    const count = await db.get<{ rows: string }>(`SELECT count(*)::text AS rows FROM public.${postgresIdentifier(name)}`);
+
+    if (!count) throw new Error("Could not count PostgreSQL rows.");
+
+    counts.push({ name, rows: count.rows });
+  }
+
+  return counts;
+}
+
+export async function requireEmptyInstallationDatabase(db: PostgresDatabase) {
+  if ((await listTables(db)).length) {
+    throw new Error("The destination PostgreSQL database must be empty. Supply a new database.");
+  }
+}
+
+export function verifyInstallationTableCounts(expected: TableCount[], actual: TableCount[]) {
+  if (expected.length !== actual.length) throw new Error("The restored PostgreSQL table count differs.");
+
+  for (const [index, table] of expected.entries()) {
+    const restored = actual[index];
+
+    if (restored?.name !== table.name || restored.rows !== table.rows) {
+      throw new Error(`PostgreSQL row verification failed for ${table.name}.`);
+    }
+  }
+}
+
+function postgresTool(binaryDirectory: string, name: string) {
+  const path = join(binaryDirectory, "postgres/bin", name);
+
+  if (!Bun.file(path).size) throw new Error("The installation's PostgreSQL transfer tools are missing.");
+
+  return path;
+}
+
+// Keep credentials in the child environment and suppress libpq diagnostics.
+function postgresInvocation(connection: URL) {
+  const url = new URL(connection);
+  const password = url.searchParams.get("password") ?? decodeURIComponent(url.password);
+
+  const user = url.searchParams.get("user") ?? decodeURIComponent(url.username);
+
+  url.username = "";
+  url.password = "";
+  url.searchParams.delete("password");
+  url.searchParams.delete("user");
+
+  return { dbname: url.href, env: { PGUSER: user, PGPASSWORD: password, PGAPPNAME: "document-extraction-data" } };
+}
+
+export async function* dumpInstallationPostgres(
+  binaryDirectory: string, connection: URL, snapshot: string, signal?: AbortSignal,
+) {
+  const { dbname, env } = postgresInvocation(connection);
+
+  const child = Bun.spawn([
+    postgresTool(binaryDirectory, "pg_dump"), "--data-only", "--schema=public", "--enable-row-security",
+    "--format=custom", "--snapshot", snapshot, "--no-password", "--dbname", dbname,
+  ], { env, stdout: "pipe", stderr: "ignore", signal });
+
+  try {
+    yield* child.stdout;
+
+    if (await child.exited !== 0) throw new Error("PostgreSQL snapshot dump failed.");
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+}
+
+async function restoreStatements(db: PostgresDatabase) {
+  const tables = (await listTables(db)).map(({ name }) => `public.${postgresIdentifier(name)}`);
+
+  const forcePolicies = await db.all<{ table_name: string }>(
+    `SELECT relname AS table_name FROM pg_class
+     WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND relforcerowsecurity`,
+  );
+
+  const constraints = await db.all<{ table_name: string; name: string; definition: string }>(
+    `SELECT t.relname AS table_name, c.conname AS name, pg_get_constraintdef(c.oid) AS definition
+     FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+     WHERE c.connamespace = 'public'::regnamespace AND c.contype = 'f'`,
+  );
+
+  const triggers = await db.all<{ table_name: string; name: string; enabled: string }>(
+    `SELECT c.relname AS table_name, t.tgname AS name, t.tgenabled AS enabled
+     FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+     WHERE c.relnamespace = 'public'::regnamespace AND NOT t.tgisinternal AND t.tgenabled <> 'D'`,
+  );
+
+  const before = ["BEGIN;"];
+  const after = ["SET LOCAL search_path = pg_catalog, public;"];
+
+  for (const { table_name: tableName, name, definition } of constraints) {
+    const table = `public.${postgresIdentifier(tableName)}`;
+    const constraint = postgresIdentifier(name);
+
+    before.push(`ALTER TABLE ${table} DROP CONSTRAINT ${constraint};`);
+    after.push(`ALTER TABLE ${table} ADD CONSTRAINT ${constraint} ${definition};`);
+  }
+
+  for (const { table_name: name } of forcePolicies) {
+    const table = `public.${postgresIdentifier(name)}`;
+
+    before.push(`ALTER TABLE ${table} NO FORCE ROW LEVEL SECURITY;`);
+    after.push(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;`);
+  }
+
+  for (const { table_name: tableName, name, enabled } of triggers) {
+    const table = `public.${postgresIdentifier(tableName)}`;
+    const trigger = postgresIdentifier(name);
+    const command = enabled === "A" ? "ENABLE ALWAYS" : enabled === "R" ? "ENABLE REPLICA" : "ENABLE";
+
+    before.push(`ALTER TABLE ${table} DISABLE TRIGGER ${trigger};`);
+    after.push(`ALTER TABLE ${table} ${command} TRIGGER ${trigger};`);
+  }
+
+  before.push(`TRUNCATE ${tables.join(", ")};`);
+  after.push("COMMIT;");
+
+  return { before, after };
+}
+
+function streamBytes(bytes: AsyncIterable<Uint8Array>) {
+  const iterator = bytes[Symbol.asyncIterator]();
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const next = await iterator.next();
+
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    async cancel() {
+      await iterator.return?.();
+    },
+  });
+}
+
+// pg_restore supplies the COPY statements. Applying these inside a transaction
+// against the migrated destination preserves its own role names, RLS and ACLs.
+export async function restoreInstallationPostgres(
+  binaryDirectory: string,
+  connection: URL,
+  db: PostgresDatabase,
+  dump: AsyncIterable<Uint8Array>,
+  signal?: AbortSignal,
+) {
+  const { before, after } = await restoreStatements(db);
+
+  const restore = Bun.spawn([
+    postgresTool(binaryDirectory, "pg_restore"), "--data-only", "--no-owner", "--no-privileges", "--file=-",
+  ], { stdin: streamBytes(dump), stdout: "pipe", stderr: "ignore", signal });
+
+  async function* script() {
+    yield Buffer.from(before.join("\n") + "\n");
+
+    // A newer packaged pg_restore can emit settings PostgreSQL 16 does not
+    // recognize. Only its preamble contains these lines. COPY data is untouched.
+    const decoder = new TextDecoder();
+    let header = "";
+
+    let inPreamble = true;
+
+    for await (const chunk of restore.stdout) {
+      if (!inPreamble) {
+        yield Buffer.from(decoder.decode(chunk, { stream: true }));
+        continue;
+      }
+
+      header += decoder.decode(chunk, { stream: true });
+      const data = header.indexOf("\n--\n-- Data for Name:");
+
+      if (data !== -1) {
+        yield Buffer.from(header.slice(0, data).replace(/^SET (?:transaction_timeout|idle_transaction_timeout) = .*;\n/gm, "") + header.slice(data));
+        inPreamble = false;
+      } else if (header.length > 64 * 1024) {
+        throw new Error("Unexpected PostgreSQL dump preamble.");
+      }
+    }
+
+    if (inPreamble) throw new Error("PostgreSQL dump has no table data.");
+
+    yield Buffer.from(decoder.decode());
+
+    if (await restore.exited !== 0) throw new Error("PostgreSQL archive extraction failed.");
+
+    yield Buffer.from("\n" + after.join("\n") + "\n");
+  }
+
+  try {
+    const { dbname, env } = postgresInvocation(connection);
+
+    const apply = Bun.spawn([
+      postgresTool(binaryDirectory, "psql"), "--no-psqlrc", "--quiet", "--set=ON_ERROR_STOP=1", "--no-password", "--dbname", dbname,
+    ], { env, stdin: streamBytes(script()), stdout: "ignore", stderr: "ignore", signal });
+
+    if (await apply.exited !== 0 || await restore.exited !== 0) {
+      throw new Error("Could not restore the PostgreSQL snapshot.");
+    }
+  } finally {
+    restore.kill();
+    await restore.exited;
+  }
+}
+
+export async function eraseRetiredInstallationDatabase(db: PostgresDatabase) {
+  const tables = (await listTables(db)).map(({ name }) => `public.${postgresIdentifier(name)}`);
+
+  if (tables.length) await db.run(`TRUNCATE ${tables.join(", ")} RESTART IDENTITY`);
+}

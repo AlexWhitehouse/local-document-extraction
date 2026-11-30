@@ -28,6 +28,8 @@ Usage: bash install.sh [options]
   --state-dir DIR        Persistent databases, files, mail and secrets
   --join CODE            Join a running installation using a one-time code
   --join-file PATH       Join using a passphrase-encrypted bundle
+  --restore FILE         Restore an encrypted installation export
+  --recover [FILE]       Recover existing services, optionally using a recovery kit
   --no-start             Verify startup, then leave the application stopped
   --non-interactive      Skip first-install questions (also automatic without a terminal)
   --interactive          Require a terminal for first-install questions
@@ -48,9 +50,18 @@ service_assets=
 release_url=
 join_code=
 join_file=
+restore=
+recover=false
+recovery_kit=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
+    --restore)
+      [ "$#" -ge 2 ] && [[ "$2" != -* ]] || fail 'Missing value for --restore'
+      restore=$2; shift 2 ;;
+    --recover)
+      recover=true; shift
+      if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then recovery_kit=$1; shift; fi ;;
     --no-start) no_start=true; shift ;;
     --non-interactive|--interactive)
       [ "$setup_mode" = auto ] || [ "$setup_mode" = "${1#--}" ] || fail 'Choose --interactive or --non-interactive'
@@ -77,6 +88,12 @@ while [ "$#" -gt 0 ]; do
     *) fail 'Unexpected argument. Run with --help for supported options.' ;;
   esac
 done
+[ -z "$restore" ] || [ "$recover" = false ] || fail 'Choose --restore or --recover'
+if [ -n "$restore" ] || [ "$recover" = true ]; then
+  [ -z "$join_code$join_file" ] || fail 'Choose a machine join, restore or recovery'
+  [ "$setup_mode" != non-interactive ] || fail 'Restore and recovery require interactive setup'
+  setup_mode=interactive
+fi
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'Invalid repository name'
 [[ "$version" =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Invalid release tag'
 [ -z "$ref" ] || [[ "$ref" =~ ^[a-fA-F0-9]{40}$ ]] || fail '--ref must be a full Git commit SHA'
@@ -165,7 +182,8 @@ install_application() {
     --source "$work/source" --bun "$work/bun" --repo "$repo" --version "${ref:-$version}" \
     --sha256 "$expected" --install-dir "$install_dir" --config-dir "$config_dir" \
     --state-dir "$state_dir" --no-start "$no_start" --setup-mode "$setup_mode" \
-    --service-assets "$service_assets" --release-url "$release_url" --join "$join_code" --join-file "$join_file"
+    --service-assets "$service_assets" --release-url "$release_url" --join "$join_code" --join-file "$join_file" \
+    --restore "$restore" --recover "$recover" --recovery-kit "$recovery_kit"
 }
 # A curl | bash install uses stdin for the script. Reconnect to the terminal
 # for setup questions, while preserving unattended and --non-interactive use.

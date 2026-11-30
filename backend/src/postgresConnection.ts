@@ -655,3 +655,95 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
     await pool.end();
   }
 }
+
+const installationDataOperationLock = 119000121;
+
+export async function recoverAbandonedInstallationMaintenance(db: PostgresDatabase, id: string) {
+  return await db.transaction(async (tx) => {
+    const lock = await tx.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${installationDataOperationLock}) AS acquired`);
+
+    if (!lock?.acquired) return false;
+
+    const recovered = await tx.run(
+      `UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL
+       WHERE maintenance_id = $1 AND retired_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE relocation_id = $1)`,
+      id,
+    );
+
+    if (recovered) await tx.run("DELETE FROM installation_relocations WHERE NOT published");
+
+    return recovered === 1;
+  });
+}
+
+export async function withPostgresDataOperation<T>(url: URL, work: (db: PostgresDatabase) => Promise<T>): Promise<T> {
+  const pool = createPostgresPool(url, { max: 3 });
+
+  try {
+    const client = await pool.connect();
+
+    try {
+      const lock = await client.query<{ acquired: boolean }>(`SELECT pg_try_advisory_lock(${installationDataOperationLock}) AS acquired`);
+
+      if (!lock.rows[0]?.acquired) throw new Error("Another installation data operation is in progress.");
+
+      return await work(postgresDatabase(pool));
+    } finally {
+      // End the physical session so the operation lock is released even after an error.
+      client.release(true);
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
+export async function withPostgresExportSnapshot<T>(
+  url: URL,
+  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
+): Promise<T> {
+  const pool = createPostgresPool(url, { max: 1 });
+
+  try {
+    return await transact(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", async (client) => {
+      const result = await client.query<{ snapshot: string }>("SELECT pg_export_snapshot() AS snapshot");
+      const snapshot = result.rows[0]?.snapshot;
+
+      if (!snapshot) throw new Error("PostgreSQL did not export a snapshot.");
+
+      return await work(postgresDatabase(client), snapshot);
+    });
+  } finally {
+    await pool.end();
+  }
+}
+
+export function postgresIdentifier(name: string) {
+  return escapeIdentifier(name);
+}
+
+export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: string) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  const app = scopedConnection(ownerUrl, secret);
+
+  try {
+    await transact(pool, "BEGIN", async (client) => {
+      const role = escapeIdentifier(app.username);
+      const verifier = escapeLiteral(scramVerifier(app.password));
+
+      await client.query(`
+        SELECT set_config(setting, value, true)
+        FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
+        WHERE has_parameter_privilege(setting, 'SET')
+      `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
+      await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
+      await client.query(`
+        DELETE FROM "session";
+        UPDATE workspace_model_configuration SET credential_reentry_required = true;
+        UPDATE source_storage_destinations SET credential_reentry_required = true;
+      `);
+    });
+  } finally {
+    await pool.end();
+  }
+}

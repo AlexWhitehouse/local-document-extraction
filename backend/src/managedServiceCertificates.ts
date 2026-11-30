@@ -12,8 +12,10 @@ const openssl = promisify(execFile);
 
 const renewalWindow = 30 * 24 * 60 * 60_000;
 
-export function servicesCaFile(state: string) {
-  return join(state, "tls/services-ca.pem");
+export function servicesCaFile(state: string, relocationId?: string) {
+  return relocationId
+    ? join(state, "tls", "relocations", relocationId, "services-ca.pem")
+    : join(state, "tls/services-ca.pem");
 }
 
 function caKeyFile(state: string) {

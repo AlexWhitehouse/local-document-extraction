@@ -1,10 +1,11 @@
+import { parseConfigurationValues } from "../backend/src/localConfigurationFile";
 import { expect, test } from "bun:test";
 import { probeS3SourceStorage } from "../backend/src/s3SourceObjectStore";
 import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { collectSourceRetentionSetting, configureSourceStorage, parseConfigurationValues } from "./sourceStorageSetup";
+import { collectSourceRetentionSetting, configureSourceStorage } from "./sourceStorageSetup";
 
 test("original retention is opt-in on first installation", async () => {
   expect(await collectSourceRetentionSetting({ ask: async () => "", say: () => {} })).toEqual({

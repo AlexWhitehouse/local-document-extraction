@@ -217,7 +217,7 @@ async function undoServiceLaunch({ child, service, pidFile }: ServiceLaunch) {
 }
 
 async function launchManagedServices(configuration: LocalConfiguration, binaryDirectory: string, launches: ServiceLaunch[]) {
-  const { managedServices, objectStorage, postgresUrl: url, stateDirectory: state } = configuration;
+  const { managedServices, objectStorage, postgresUrl: url, serviceStateDirectory: state } = configuration;
 
   if (managedServices.length) {
     await ensurePrivateStateDirectory(state, { recursive: true });
@@ -336,13 +336,13 @@ export async function startManagedServices(configuration: LocalConfiguration, bi
   const launches: ServiceLaunch[] = [];
 
   try {
-    const { host, machineAddress, managedServices, metrics, stateDirectory } = configuration;
+    const { host, machineAddress, managedServices, metrics, serviceStateDirectory } = configuration;
     await waitForMachineAddresses([host, ...(machineAddress ? [machineAddress] : []), ...(metrics ? [metrics.host] : [])]);
 
     if (machineAddress && managedServices.length) {
-      const renewed = await renewServiceCertificates(stateDirectory, managedServices, ["127.0.0.1", host, machineAddress]);
+      const renewed = await renewServiceCertificates(serviceStateDirectory, managedServices, ["127.0.0.1", host, machineAddress]);
 
-      if (renewed.includes("postgres") && managedServiceProcess(stateDirectory, "postgres")) reloadManagedPostgres(stateDirectory);
+      if (renewed.includes("postgres") && managedServiceProcess(serviceStateDirectory, "postgres")) reloadManagedPostgres(serviceStateDirectory);
     }
 
     await launchManagedServices(configuration, binaryDirectory, launches);
@@ -378,13 +378,13 @@ export async function checkServiceConnections({ managedServices, postgresUrl, ob
 }
 
 async function reportNetworkDiagnostics(configuration: LocalConfiguration, running = true) {
-  const { host, machineAddress, managedServices, metrics, postgresUrl, stateDirectory } = configuration;
+  const { host, machineAddress, managedServices, metrics, postgresUrl, serviceStateDirectory } = configuration;
   const missing = await missingMachineAddresses([host, ...(machineAddress ? [machineAddress] : []), ...(metrics ? [metrics.host] : [])]);
 
   for (const address of missing) console.warn(`Configured local address is missing: ${address}.`);
 
   if (machineAddress) {
-    for (const warning of await serviceCertificateWarnings(stateDirectory, managedServices)) console.warn(warning);
+    for (const warning of await serviceCertificateWarnings(serviceStateDirectory, managedServices)) console.warn(warning);
   }
 
   if (running && postgresUrl) {
@@ -400,7 +400,7 @@ if (import.meta.main) {
 
   try {
     const configuration = readLocalConfiguration();
-    const { managedServices, stateDirectory, postgresUrl, objectStorage } = configuration;
+    const { managedServices, serviceStateDirectory: stateDirectory, postgresUrl, objectStorage } = configuration;
 
     switch (command) {
       case "install":

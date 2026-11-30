@@ -12,8 +12,16 @@ type Machine = {
 
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    async register(machine: { id: string; address: string; release: string }) {
+    async register(machine: { id: string; address: string; release: string; machineAddress?: string }) {
       await db.transaction(async (tx) => {
+        const runtime = await tx.get<{ maintenance_id: string | null }>(
+          "SELECT maintenance_id FROM installation_runtime WHERE singleton FOR SHARE",
+        );
+
+        if (runtime?.maintenance_id && !await tx.get("SELECT 1 FROM machines WHERE id = $1", machine.id)) {
+          throw new Error("New machines cannot register while the installation is moving.");
+        }
+
         const join = await tx.get<{ valid: boolean }>(`
           SELECT revoked_at IS NULL AND used_at IS NOT NULL AND
             (registered_at IS NOT NULL OR expires_at > clock_timestamp()) AS valid
@@ -22,10 +30,10 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
 
         if (join && !join.valid) throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
         await tx.run(`
-          INSERT INTO machines (id, address, release) VALUES ($1, $2, $3)
+          INSERT INTO machines (id, address, release, machine_address) VALUES ($1, $2, $3, $4)
           ON CONFLICT (id) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
-            started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
-        `, machine.id, machine.address, machine.release);
+            machine_address = EXCLUDED.machine_address, started_at = clock_timestamp(), last_seen_at = clock_timestamp(), draining = false
+        `, machine.id, machine.address, machine.release, machine.machineAddress ?? null);
 
         if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
       });
@@ -56,6 +64,15 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
          FROM installation_runtime r LEFT JOIN machines m ON m.id = $1`,
         id, runtimeRelease,
       );
+    },
+    async maintenanceId() {
+      return (await db.get<{ maintenance_id: string | null }>(
+        "SELECT maintenance_id FROM installation_runtime WHERE singleton",
+      ))?.maintenance_id;
+    },
+    acknowledgeMaintenance(machineId: string, maintenanceId: string) {
+      return db.run(`UPDATE machines SET maintenance_ack = $2 WHERE id = $1
+        AND EXISTS (SELECT 1 FROM installation_runtime WHERE singleton AND maintenance_id = $2)`, machineId, maintenanceId);
     },
     setMaintenance(enabled: boolean) {
       return db.run("UPDATE installation_runtime SET maintenance = $1 WHERE singleton", enabled);

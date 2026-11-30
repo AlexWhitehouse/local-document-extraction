@@ -16,7 +16,7 @@ export const postgresJoinMigration: PostgresMigration = {
         registered_at timestamptz,
         revoked_at timestamptz
       );
-      CREATE TABLE installation_security_log (
+      CREATE TABLE installation_machine_join_log (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         event text NOT NULL,
         join_id uuid,

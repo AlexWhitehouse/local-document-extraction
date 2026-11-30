@@ -35,6 +35,17 @@ export function isMachineId(value: string) {
   return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
 }
 
+export function managedPostgresNetworkUrl(socketUrl: URL, address: string) {
+  const url = new URL(socketUrl);
+  const port = url.searchParams.get("port") ?? "5432";
+  url.host = addressWithPort(address, port);
+  url.searchParams.delete("host");
+  url.searchParams.delete("port");
+  url.searchParams.set("sslmode", "verify-full");
+
+  return url;
+}
+
 export function buildJoinSettings(configuration: LocalConfiguration, environment: NodeJS.ProcessEnv) {
   const settings: Record<string, string> = {};
 
@@ -45,13 +56,7 @@ export function buildJoinSettings(configuration: LocalConfiguration, environment
   }
 
   if (configuration.managedServices.includes("postgres") && configuration.postgresUrl && configuration.machineAddress) {
-    const url = new URL(configuration.postgresUrl);
-    const port = url.searchParams.get("port") ?? "5432";
-    url.host = addressWithPort(configuration.machineAddress, port);
-    url.searchParams.delete("host");
-    url.searchParams.delete("port");
-    url.searchParams.set("sslmode", "verify-full");
-    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = url.href;
+    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = managedPostgresNetworkUrl(configuration.postgresUrl, configuration.machineAddress).href;
   }
 
   return settings;

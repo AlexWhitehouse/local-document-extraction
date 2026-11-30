@@ -15,7 +15,7 @@ function recordInstallationSecurityEvent(
   db: PostgresDatabase, event: string, machineId: string, joinId: string | null, at = new Date(),
 ) {
   return db.run(
-    "INSERT INTO installation_security_log (event, machine_id, join_id, occurred_at) VALUES ($1, $2, $3, $4)",
+    "INSERT INTO installation_machine_join_log (event, machine_id, join_id, occurred_at) VALUES ($1, $2, $3, $4)",
     event, machineId, joinId, at.toISOString(),
   );
 }

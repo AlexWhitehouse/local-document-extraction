@@ -124,7 +124,7 @@ export function createPostgresWorkspaceModelConfigurationStore(workspace: Return
          VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          ON CONFLICT (workspace_id, singleton) DO UPDATE SET
            gateway_url = excluded.gateway_url, model_name = excluded.model_name,
-           credential_ciphertext = excluded.credential_ciphertext, sequential_calls = excluded.sequential_calls,
+           credential_ciphertext = excluded.credential_ciphertext, credential_reentry_required = false, sequential_calls = excluded.sequential_calls,
            supports_pdf_input = excluded.supports_pdf_input, supports_structured_output = excluded.supports_structured_output,
            assistant_model_name = excluded.assistant_model_name, assistant_supports_pdf_input = excluded.assistant_supports_pdf_input,
            assistant_supports_structured_output = excluded.assistant_supports_structured_output,

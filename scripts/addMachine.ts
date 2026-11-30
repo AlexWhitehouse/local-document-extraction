@@ -1,3 +1,4 @@
+import { installationMachineId } from "../backend/src/installationRelocation";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -70,7 +71,7 @@ async function rebindManagedBucket(postgresUrl: URL, from: S3SourceStorageConfig
 
 async function addMachine(installation: Installation, inherited: string[], file?: string) {
   const configuration = await readInstallationConfiguration();
-  const { postgresUrl, managedServices, objectStorage, stateDirectory, machineId, metrics } = configuration;
+  const { postgresUrl, managedServices, objectStorage, serviceStateDirectory, machineId, metrics } = configuration;
 
   if (!postgresUrl || !objectStorage) throw new Error("PostgreSQL and object storage must be configured to add machines.");
   const original = await readFile(installation.configFile, "utf8");
@@ -104,7 +105,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
     if (managedServices.length && configuration.machineAddress && address !== configuration.machineAddress)
       throw new Error("Existing machines depend on the managed services address. Keep it or move the data services first.");
     settings.DOCUMENT_EXTRACTION_MACHINE_ADDRESS = address;
-    settings.DOCUMENT_EXTRACTION_MACHINE_ID = machineId ?? crypto.randomUUID();
+    settings.DOCUMENT_EXTRACTION_MACHINE_ID = await installationMachineId(installation.configFile, machineId);
 
     settings.DOCUMENT_EXTRACTION_METRICS_HOST = bindAddress;
 
@@ -141,7 +142,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
     if (!inheritedNames.has(name)) delete process.env[name];
   }
 
-  if (managedServices.length) await ensureServicesCa(stateDirectory);
+  if (managedServices.length) await ensureServicesCa(serviceStateDirectory);
 
   if (next !== original || publicUrl) {
     await stopApplication(installation.root);
@@ -155,12 +156,12 @@ async function addMachine(installation: Installation, inherited: string[], file?
         rebound = true;
       }
 
-      await stopInstallation(installation.root, installation.state);
+      await stopInstallation(installation.root, serviceStateDirectory, managedServices);
       await writePrivateFile(installation.configFile, next);
       await startInstallation(installation);
     } catch (error) {
       // Restore the original endpoint and destination before restarting the old configuration.
-      await stopInstallation(installation.root, installation.state);
+      await stopInstallation(installation.root, serviceStateDirectory, managedServices);
       await writePrivateFile(installation.configFile, original);
 
       if (rebound && networkStorage) {

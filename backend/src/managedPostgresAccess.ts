@@ -53,11 +53,20 @@ export async function replaceManagedPostgresHba(state: string, addresses: string
   return true;
 }
 
-export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state: string, reload: () => void) {
+export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state: string, reload: () => void, stagedPeers: string[] = []) {
   await db.transaction(async (tx) => {
     await lockMachineJoins(tx);
+
+    if (!(await tx.get("SELECT 1 WHERE to_regclass('machine_joins') IS NOT NULL"))) return;
+
     const peers = await activeMachinePeers(tx);
-    const changed = await replaceManagedPostgresHba(state, peers.map(({ peer }) => peer));
+
+    const registered = await tx.all<{ peer: string }>(`
+      SELECT host((to_jsonb(m)->>'managed_postgres_peer')::inet) AS peer FROM machines m
+      WHERE to_jsonb(m)->>'managed_postgres_peer' IS NOT NULL
+    `);
+
+    const changed = await replaceManagedPostgresHba(state, [...peers, ...registered].map(({ peer }) => peer).concat(stagedPeers));
 
     const pending = await tx.get(`SELECT id FROM machine_joins WHERE admitted_at IS NOT NULL AND (
       revoked_at IS NOT NULL OR (registered_at IS NULL AND expires_at <= clock_timestamp())
