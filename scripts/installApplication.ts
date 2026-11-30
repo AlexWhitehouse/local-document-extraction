@@ -418,9 +418,11 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         }
       }
 
-      await prepareScheduledExportTools(dataConfiguration, { assetsDirectory, releaseUrl }).catch(() => {
-        console.warn("PostgreSQL client tools could not be prepared. Check scheduled export capability with document-extraction status.");
-      });
+      if (joining) {
+        await prepareScheduledExportTools(dataConfiguration, { assetsDirectory, releaseUrl }).catch(() => {
+          console.warn("PostgreSQL client tools could not be prepared. Check scheduled export capability with document-extraction status.");
+        });
+      }
 
       const configurationText = await readFile(installation.configFile, "utf8");
 
