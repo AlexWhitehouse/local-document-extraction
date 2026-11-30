@@ -145,6 +145,11 @@ test("page views own their backing PDF, and an existing installation key cannot 
     if (!selected) throw new Error("View missing after parent deletion");
     const document = await PDFDocument.load(selected);
     expect(document.getPages().map((page) => page.getWidth())).toEqual([300]);
+    expect(await readdir(f.cache)).toHaveLength(1);
+    await rm(f.cache, { force: true, recursive: true });
+    expect(await f.sources.read(view)).not.toBeNull();
+    expect(await readdir(f.cache)).toHaveLength(1);
+
     const legacy = view.replace(/source\.pdfview$/, "source.view");
     const backing = legacy.replace(/source\.view$/, "source.backing");
     const prefix = physical.slice(0, -view.length);

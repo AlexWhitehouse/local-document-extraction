@@ -98,12 +98,18 @@ export function createInstallationSourceFiles({
     const path = join(directory, `source-${crypto.randomUUID()}`);
 
     if (key.endsWith("/source.pdfview")) {
-      const packed = unpackPdfView(await bytes(key));
+      const packedPath = `${path}.pdfview`;
 
-      if (!packed) return { path, identity: key };
-      await writeFile(path, packed.pdf, { mode: 0o600 });
+      try {
+        if (!await fileFor(key, packedPath)) return { path, identity: key };
+        const packed = unpackPdfView(await Bun.file(packedPath).arrayBuffer());
 
-      return { path, ...packed.view };
+        await writeFile(path, packed.pdf, { mode: 0o600 });
+
+        return { path, ...packed.view };
+      } finally {
+        await rm(packedPath, { force: true });
+      }
     }
 
     const view = await readLegacyView(key);
@@ -184,7 +190,8 @@ export function createInstallationSourceFiles({
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: "view" });
 
       if (!key.endsWith("/source.pdfview")) throw new Error("A new PDF view requires a packed Source key");
-      const packed = sourceFileKey.endsWith("/source.pdfview") ? unpackPdfView(await bytes(sourceFileKey)) : null;
+      const packedBytes = sourceFileKey.endsWith("/source.pdfview") ? await bytes(sourceFileKey) : null;
+      const packed = packedBytes && unpackPdfView(packedBytes);
       const legacy = await readLegacyView(sourceFileKey);
       const previous = packed?.view ?? legacy;
       const selected = validatePdfPageSelection(pages, previous?.pages.length ?? 10_000);
@@ -258,8 +265,7 @@ function readView(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>) {
   return { identity: value.identity, pages: validatePdfPageSelection(value.pages, 10_000) };
 }
 
-function unpackPdfView(bytes: ArrayBuffer | null) {
-  if (!bytes) return null;
+function unpackPdfView(bytes: ArrayBuffer) {
   const file = new Uint8Array(bytes);
   // Up to 10,000 page numbers and an opaque Source identity fit in 128 KiB.
   const end = file.subarray(0, 128 * 1024).indexOf(0x0a);
