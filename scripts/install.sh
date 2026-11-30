@@ -28,7 +28,7 @@ Usage: bash install.sh [options]
   --state-dir DIR        Persistent databases, files, mail and secrets
   --join CODE            Join a running installation using a one-time code
   --join-file PATH       Join using a passphrase-encrypted bundle
-  --no-start             Verify startup, then leave the application stopped
+  --no-start             Leave the application stopped (skip startup for provisioned machines)
   --non-interactive      Skip first-install questions (also automatic without a terminal)
   --interactive          Require a terminal for first-install questions
 USAGE

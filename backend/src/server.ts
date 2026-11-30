@@ -715,7 +715,7 @@ const metricsServer = configuration.metrics && startLocalScalingMetrics(configur
 
 await machineRegistry.register({
   id: machineId,
-  ...(configuration.machineName ? { name: configuration.machineName } : {}),
+  name: configuration.machineName,
   address: localBrowserOrigin(configuration.advertisedAddress, server.port!),
   release: coordination.release,
 });

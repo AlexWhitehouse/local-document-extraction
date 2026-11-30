@@ -16,6 +16,7 @@ export type Installation = {
   repo: string;
   version: string;
   sha256: string;
+  provisioned?: boolean;
 };
 
 type Running = { pid: number; server: string; origin: string; drainTimeoutMs?: number };
@@ -51,7 +52,8 @@ function isInstallation(value: unknown): value is Installation {
     "version" in value &&
     typeof value.version === "string" &&
     "sha256" in value &&
-    typeof value.sha256 === "string"
+    typeof value.sha256 === "string" &&
+    (!("provisioned" in value) || typeof value.provisioned === "boolean")
   );
 }
 
@@ -393,12 +395,25 @@ async function manage() {
   const installation = parseInstallation(await readFile(join(root, "installation.json"), "utf8"));
 
   if (
-    (command === "start" || command === "doctor") &&
+    (command === "start" || command === "run" || command === "doctor") &&
     (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
   ) {
     throw new Error(
       "An installation failed after migration began. Retry installation or restore the documented backup before starting an older release.",
     );
+  }
+
+  if (command === "run" || command === "migrate") {
+    if (args.length) throw new Error(`Usage: document-extraction ${command}`);
+
+    if (command === "run" && await runningInstallation(root))
+      throw new Error("The background application is already running. Stop it before running in the foreground.");
+
+    if (!process.execve) throw new Error("This Bun runtime cannot launch the application in the foreground.");
+    const script = command === "run" ? "backend/src/server.ts" : "backend/src/migrate.ts";
+    process.execve(installation.bun, [
+      installation.bun, "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script),
+    ], applicationEnvironment(installation));
   }
 
   if (command === "update") {
@@ -422,6 +437,7 @@ async function manage() {
         resolve(installation.configFile, ".."),
         "--state-dir",
         installation.state,
+        ...(installation.provisioned ? ["--non-interactive", "--no-start"] : []),
       ],
       { stdio: "inherit" },
     );
@@ -487,6 +503,11 @@ async function manage() {
         runApplicationCommand(installation, "scripts/machineRegistry.ts", ["remove", ...args]);
         break;
       case "status": {
+        if (installation.provisioned) {
+          runApplicationCommand(installation, "scripts/machineRegistry.ts", ["status"]);
+          break;
+        }
+
         const running = await runningInstallation(root);
 
         if (runServiceCommand(installation, "status")) {
@@ -522,7 +543,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
+        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id>, doctor, mail, config set, update [release-tag], storage configure");
     }
   });
 }

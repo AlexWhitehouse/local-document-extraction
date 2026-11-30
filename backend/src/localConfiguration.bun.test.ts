@@ -27,6 +27,7 @@ test("remote machines discover network addresses and accept provisioner IDs", ()
     DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example",
     DOCUMENT_EXTRACTION_MACHINE_ID: "documents-75bb685968-fpw5r",
   };
+
   const automatic = read(environment);
   expect(automatic.remoteServices).toBe(true);
   expect(["0.0.0.0", "::"]).toContain(automatic.host);
@@ -34,6 +35,7 @@ test("remote machines discover network addresses and accept provisioner IDs", ()
   expect(automatic.machineName).toBe(environment.DOCUMENT_EXTRACTION_MACHINE_ID);
   expect(automatic.machineId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   expect(automatic.machineStaleAfterMs).toBe(600_000);
+
   const explicit = read({
     ...environment,
     HOST: "127.0.0.1",
@@ -41,6 +43,7 @@ test("remote machines discover network addresses and accept provisioner IDs", ()
     DOCUMENT_EXTRACTION_MACHINE_ADDRESS: "node.internal",
     DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "120000",
   });
+
   expect(explicit.host).toBe("::");
   expect(explicit.advertisedAddress).toBe("node.internal");
   expect(explicit.machineId).toBe(automatic.machineId);

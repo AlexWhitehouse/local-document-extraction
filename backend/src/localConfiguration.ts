@@ -314,8 +314,10 @@ export function readLocalConfiguration({
   const remoteServices = Boolean(postgresUrl && objectStorage && !managedServices.length && !joinedManagedPostgres && !joinedManagedObjects);
   const configuredHost = listenAddress ?? legacyHost;
   const automaticNetwork = !configuredHost && remoteServices && authBaseURL;
+
   const interfaceAddress = automaticNetwork || configuredHost === "0.0.0.0" || configuredHost === "::"
     ? detectedMachineAddress() : undefined;
+
   const host = configuredHost ?? (interfaceAddress ? isIP(interfaceAddress) === 6 ? "::" : "0.0.0.0" : "127.0.0.1");
 
   if (!isMachineAddress(host))
