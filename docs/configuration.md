@@ -59,13 +59,26 @@ By default, the app accepts connections only from its own machine. To allow acce
 4. Keep `HOST` at `127.0.0.1` if the proxy runs on the same machine. Use `HOST=0.0.0.0` only with firewall rules that control network access.
 5. If the proxy supplies the visitor’s IP address, specify its header in `AUTH_TRUSTED_IP_HEADERS`. The proxy must always overwrite this header to prevent forged addresses. Without a trusted header, all visitors share the proxy’s sign-in rate limit. Use `cf-connecting-ip` only when traffic comes through Cloudflare.
 
+### Machine-to-machine settings
+
+| Setting | Purpose |
+| --- | --- |
+| `HOST` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. |
+| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Local private address or hostname for inter-machine traffic. `add-machine` configures it and uses it for managed services and the join listener. |
+| `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port used while an online join is available. The default is 8788. |
+| `DOCUMENT_EXTRACTION_MACHINE_ID` | Machine registry ID set by the installer. Use separate state and configuration directories for each machine. |
+
+When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
+
+Start waits up to 60 seconds for configured local addresses, including overlay interfaces. `status` and `doctor` report missing addresses and managed service certificates within 30 days of expiry. The services host renews its one-year certificates at startup and through a daily scheduled task. The private CA is valid for ten years. Joined machines receive its public certificate to verify service connections.
+
 ### Load balancing across machines
 
 - Forward WebSocket upgrades on `/v1/workspaces/*/live`. Any ready machine can serve a WebSocket or HTTP request, so session affinity is optional.
 - Set the idle timeout above `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` for `/mcp`, `/v1/templates/generate`, `/v1/templates/assist` and `/v1/evaluations/run`.
 - Set the request body limit to at least `MAX_SOURCE_FILE_BYTES` plus multipart overhead.
 - Configure the load balancer to overwrite a header such as `X-Real-IP` with a single client IP address on every request, and set `AUTH_TRUSTED_IP_HEADERS=x-real-ip` on each machine. Restrict direct access to the backend so clients cannot bypass the load balancer and supply that header themselves.
-- Set `BETTER_AUTH_URL` on every machine to the load balancer's public HTTPS address.
+- Set the shared `BETTER_AUTH_URL` to the load balancer's public HTTPS address. The installer stores it in PostgreSQL.
 - Use `GET /v1/ready` for readiness. Remove a machine from rotation before sending it SIGTERM.
 - Prefer least-connections routing to account for long-lived WebSockets and model requests.
 
