@@ -1194,11 +1194,11 @@ exit 42
 
 const upgradeEmail = "postgres-upgrade@example.test";
 
-const upgradeSourceKey = "workspaces/upgrade/working/jobs/document/attempt/source.pdf";
+const upgradeSourceKey = "workspaces/upgrade/jobs/document/source.retained";
 
 async function upgradeFixtureConfiguration(machine: ReturnType<typeof joinPaths>) {
   const environment = parseConfigurationValues(await readFile(join(machine.config, "config.env"), "utf8"));
-  const configuration = readLocalConfiguration({ environment });
+  const configuration = readLocalConfiguration({ environment: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: machine.state } });
 
   if (!configuration.postgresUrl || !configuration.objectStorage) throw new Error("PostgreSQL upgrade fixture services are missing.");
 
@@ -1223,14 +1223,18 @@ async function recordPostgresUpgradeData(machine: ReturnType<typeof joinPaths>) 
     const storage = await connection.db.get<{ namespace: string }>("SELECT namespace FROM source_storage_installation WHERE singleton = 1");
 
     if (!user || !storage) throw new Error("Account or Source storage was not initialized.");
+    const retainedKey = objectStorage.prefix + storage.namespace + "/" + upgradeSourceKey;
+
     await installationObjectStore(objectStorage).put({
-      key: objectStorage.prefix + storage.namespace + "/" + upgradeSourceKey,
-      file: new Blob(["upgrade Source"]), mimeType: "application/pdf",
+      key: retainedKey, file: new Blob(["upgrade Source"]), mimeType: "application/pdf",
     });
     await connection.db.transaction(async (db) => {
       await db.run("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('upgrade', 'Upgrade Workspace', $1, $2)", now, user.id);
       await db.run("INSERT INTO workspace_memberships VALUES ('upgrade', $1, 'owner', $2)", user.id, now);
-      await db.run("INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at) VALUES ('upgrade', $1, 'document', 'application/pdf', $2)", upgradeSourceKey, now);
+      await db.run(`INSERT INTO source_object_manifest (object_key, workspace_id, owner_id, phase, created_at, updated_at)
+        VALUES ($1, 'upgrade', 'document', 'linked', $2, $2)`, retainedKey, now);
+      await db.run(`INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at, retained, retained_key)
+        VALUES ('upgrade', $1, 'document', 'application/pdf', $2, 1, $3)`, upgradeSourceKey, now, retainedKey);
       await db.run(`INSERT INTO jobs (workspace_id, id, status, source_file_key, source_mime_type, created_at, updated_at)
         VALUES ('upgrade', 'document', 'completed', $1, 'application/pdf', $2, $2)`, upgradeSourceKey, now);
       await db.run(`INSERT INTO job_results (workspace_id, job_id, field_id, status, answer_json, created_at, updated_at)
@@ -1246,14 +1250,15 @@ async function verifyPostgresUpgradeData(machine: ReturnType<typeof joinPaths>, 
   const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
   try {
-    const record = await connection.db.get<{ namespace: string; schema_release: string }>(`
-      SELECT u.email, w.name, j.status, r.answer_json, s.namespace, i.schema_release, i.maintenance,
+    const record = await connection.db.get<{ retained_key: string; schema_release: string }>(`
+      SELECT u.email, w.name, j.status, r.answer_json, s.retained_key, i.schema_release, i.maintenance,
         current_setting('server_version_num')::int / 10000 AS major
       FROM "user" u
       JOIN workspaces w ON w.created_by_user_id = u.id
       JOIN jobs j ON j.workspace_id = w.id
       JOIN job_results r ON r.workspace_id = w.id AND r.job_id = j.id
-      CROSS JOIN source_storage_installation s CROSS JOIN installation_runtime i
+      JOIN source_files s ON s.workspace_id = w.id AND s.job_id = j.id
+      CROSS JOIN installation_runtime i
       WHERE u.email = $1 AND j.id = 'document' AND r.field_id = 'total'`, upgradeEmail);
 
     expect(record).toMatchObject({
@@ -1261,7 +1266,7 @@ async function verifyPostgresUpgradeData(machine: ReturnType<typeof joinPaths>, 
     });
 
     if (!record) throw new Error("Upgrade fixture data is missing.");
-    const source = await installationObjectStore(objectStorage).open(objectStorage.prefix + record.namespace + "/" + upgradeSourceKey);
+    const source = await installationObjectStore(objectStorage).open(record.retained_key);
     expect(source.size).toBe(14);
 
     return record.schema_release;
