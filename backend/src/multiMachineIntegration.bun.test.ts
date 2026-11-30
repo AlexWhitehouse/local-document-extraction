@@ -13,6 +13,7 @@ import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
 import type { InstallationReleaseTarget } from "./installationRelease";
 import type { RollingPostgresMigration } from "./postgresMigrationCompatibility";
+import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { hasFilesystemErrorCode } from "./localStatePaths";
@@ -409,7 +410,7 @@ async function fixture({
     }, "a completed job");
 
     return {
-      db, pg, machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, telemetry: createLocalPostgresTelemetry(app), machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -1773,6 +1774,53 @@ integration("a new MCP machine preserves another machine's live operation and re
   } finally {
     await lock.query("ROLLBACK").catch(() => {});
     lock.release();
+    await f.close();
+  }
+}, 25_000);
+
+
+integration("delayed analytics and mail cannot survive a Workspace deletion", async () => {
+  const f = await fixture();
+
+  try {
+    const eraser = await f.start("eraser");
+    const occurred_at = new Date().toISOString();
+
+    const write = async (workspaceId: string) => {
+      await f.telemetry.appendAnalytics(workspaceId, [JSON.stringify({ occurred_at, workspace_id: workspaceId })]);
+      await f.telemetry.captureMail({
+        occurred_at, type: "workspace_invitation", to: "invitee@example.test",
+        from: "sender@example.test", subject: "Invitation", text: "Join this workspace.",
+      }, workspaceId);
+    };
+
+    const counts = (id: string) => f.db.get(`SELECT
+      (SELECT count(*)::int FROM product_analytics WHERE workspace_id = $1) AS analytics,
+      (SELECT count(*)::int FROM workspace_mail WHERE workspace_id = $1) AS mail`, id);
+
+    await write(workspace);
+    expect(await counts(workspace)).toEqual({ analytics: 1, mail: 1 });
+
+    // A committed intent may precede revocation when recovering a legacy deletion.
+    await f.db.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at, next_run_at) VALUES ($1, $2, 'infinity')", workspace, occurred_at);
+    await write(workspace);
+    expect(await counts(workspace)).toEqual({ analytics: 1, mail: 1 });
+    await f.db.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", workspace);
+
+    const response = await fetch(eraser.url + `/v1/workspaces/${workspace}`, {
+      method: "DELETE", headers: { cookie: f.cookie, origin: eraser.url },
+    });
+
+    expect(response.status).toBe(200);
+    await until(async () => !await f.db.get(
+      "SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    ), "Workspace erasure", 18_000);
+
+    await write(workspace);
+    await write("workspace_spare");
+    expect(await counts(workspace)).toEqual({ analytics: 0, mail: 0 });
+    expect(await counts("workspace_spare")).toEqual({ analytics: 1, mail: 1 });
+  } finally {
     await f.close();
   }
 }, 25_000);

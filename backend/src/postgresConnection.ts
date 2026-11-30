@@ -638,6 +638,13 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
   }
 }
 
+/** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
+export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
+  if (!await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR KEY SHARE", workspaceId)) return false;
+
+  return !await tx.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId);
+}
+
 export type PostgresMigration = {
   version: number;
   up(client: PoolClient, access: {
