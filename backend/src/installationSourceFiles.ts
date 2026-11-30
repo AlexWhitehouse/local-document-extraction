@@ -110,9 +110,10 @@ export function createInstallationSourceFiles({
     return true;
   };
 
-  const resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]> = async (key, directory) => {
+  const resolveProcessingSource = async (
+    key: string, directory: string, cacheRevision = cache.revision,
+  ): ReturnType<NonNullable<LocalSourceFileStore["resolveProcessingSource"]>> => {
     const path = join(directory, `source-${crypto.randomUUID()}`);
-    const cacheRevision = cache.revision;
 
     if (key.endsWith("/source.pdfview")) {
       const packedPath = `${path}.pdfview`;
@@ -149,11 +150,12 @@ export function createInstallationSourceFiles({
       return value && new Blob([value]);
     }
 
+    const cacheRevision = cache.revision;
     await mkdir(active, { recursive: true, mode: 0o700 });
     const directory = await mkdtemp(join(active, "view-"));
 
     try {
-      const source = await resolveProcessingSource(key, directory);
+      const source = await resolveProcessingSource(key, directory, cacheRevision);
 
       if (!source.pages || !await Bun.file(source.path).exists()) return null;
 
