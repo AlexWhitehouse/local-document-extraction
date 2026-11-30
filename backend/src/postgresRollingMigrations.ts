@@ -13,4 +13,11 @@ export const postgresRollingMigrations: readonly RollingPostgresMigration[] = [{
       FROM machines WHERE managed_postgres_peer IS NOT NULL`,
     "CREATE INDEX relocated_postgres_peers_machine_id ON relocated_postgres_peers (machine_id)",
   ],
+}, {
+  version: 36,
+  kind: "expand",
+  statements: [
+    "ALTER TABLE workspace_deletion_intents ADD COLUMN database_rows_erased boolean NOT NULL DEFAULT false",
+    "ALTER TABLE workspace_deletion_intents ADD COLUMN pending_vacuum_tables text[] NOT NULL DEFAULT '{}'",
+  ],
 }];
