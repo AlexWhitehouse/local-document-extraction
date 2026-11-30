@@ -39,7 +39,7 @@
     "typecheck:scripts": "bun check -p scripts/tsconfig.json",
     "typecheck:e2e": "bun check -p e2e/tsconfig.json",
     "build:go": "bun scripts/buildGo.ts",
-    "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test backend/src/goProcessor.bun.test.ts backend/src/localProductWriteBatch.bun.test.ts"
+    "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test --preload ./backend/src/testing/installationSecretsPreload.ts backend/src/goProcessor.bun.test.ts backend/src/localProductWriteBatch.bun.test.ts"
   },
   "overrides": {
     "uuid": "11.1.1"
