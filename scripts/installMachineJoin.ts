@@ -1,11 +1,11 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets } from "../backend/src/localConfiguration";
 import { detectedMachineAddress, localMachineAddress } from "../backend/src/machineAddresses";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
-import { useMachineJoin } from "../backend/src/postgresMachineJoins";
+import { claimMachineJoin } from "../backend/src/postgresMachineJoins";
 import { checkS3BucketPolicy } from "../backend/src/s3Client";
 import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
 import { readJoinFile, type JoinBundle } from "./machineJoinBundle";
@@ -51,14 +51,15 @@ async function checkJoin(bundle: JoinBundle, settings: Record<string, string>, s
 
     if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
 
-    if (secret && !await useMachineJoin(connection.db, { id: bundle.id, kind: "file", secret, peer: null, now: new Date() }))
-      throw new Error("This machine join file expired, was used, or was revoked.");
+    if (!await claimMachineJoin(connection.db, bundle.id, configuration.machineId ?? bundle.id, secret))
+      throw new Error("This machine join expired, was used, or was revoked.");
   } finally {
     await connection.close();
   }
 }
 
 async function installJoin(config: string, state: string, sha256: string, mode: string, kind: string, input: string) {
+  const identity = readMachineIdentity();
   const offline = kind === "file" ? await readOfflineJoin(input) : undefined;
   const bundle = offline?.bundle ?? await fetchJoinBundle(input);
 
@@ -107,7 +108,7 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     ...bundle.settings,
     HOST: host,
     PORT: String(readLocalConfiguration().port),
-    DOCUMENT_EXTRACTION_MACHINE_ID: bundle.id,
+    DOCUMENT_EXTRACTION_MACHINE_ID: identity?.name ?? identity?.id ?? bundle.id,
     DOCUMENT_EXTRACTION_MACHINE_ADDRESS: machineAddress,
     DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
     DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES: String(bundle.databaseTls),

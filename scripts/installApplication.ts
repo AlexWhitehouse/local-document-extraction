@@ -1,6 +1,6 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
-import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
+import { machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
 import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
@@ -324,8 +324,11 @@ async function installPrepared(
         const sourceSettings = await readFile(installation.configFile, "utf8");
 
         if (!/^DOCUMENT_EXTRACTION_MACHINE_ID=/m.test(sourceSettings)) {
+          const identity = previous ? undefined : readMachineIdentity();
+          const id = identity?.name ?? identity?.id ?? await installationMachineId(installation.configFile);
+
           await writePrivateFile(installation.configFile, `${sourceSettings.trimEnd()}
-DOCUMENT_EXTRACTION_MACHINE_ID=${await installationMachineId(installation.configFile)}
+DOCUMENT_EXTRACTION_MACHINE_ID=${id}
 `);
         }
       }

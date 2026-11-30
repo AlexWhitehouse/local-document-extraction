@@ -52,6 +52,12 @@ export function parseMachineIdentity(value: string) {
   return { id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`, name: value };
 }
 
+export function readMachineIdentity(environment = machineConfigurationEnvironment()) {
+  const value = environment.DOCUMENT_EXTRACTION_MACHINE_ID?.trim();
+
+  return value ? parseMachineIdentity(value) : undefined;
+}
+
 export type ManagedService = "postgres" | "objects";
 
 export type SourceStorageProvider = "none" | "local" | "s3";
@@ -189,8 +195,7 @@ export function readLocalConfiguration({
   if (machineAddress && (!isMachineAddress(machineAddress) || machineAddress === "0.0.0.0" || machineAddress === "::"))
     throw new Error("DOCUMENT_EXTRACTION_MACHINE_ADDRESS must name a specific interface address.");
 
-  const configuredMachineId = text("DOCUMENT_EXTRACTION_MACHINE_ID");
-  const machineIdentity = configuredMachineId ? parseMachineIdentity(configuredMachineId) : undefined;
+  const machineIdentity = readMachineIdentity(env);
 
   const joinedManagedObjects = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS", false);
   const joinedManagedPostgres = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES", false);
