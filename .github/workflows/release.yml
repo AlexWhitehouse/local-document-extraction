@@ -68,6 +68,15 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ github.ref_name }}
+      - name: Verify PDFium on both published architectures
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.container.outputs.digest }}
+        run: |
+          for arch in amd64 arm64; do
+            docker run --rm --platform "linux/$arch" --read-only --user 1000:1000 \
+              --tmpfs /scratch:rw,uid=1000,gid=1000,mode=0700 --entrypoint bun \
+              "$IMAGE" --no-env-file /app/scripts/nativeSmoke.ts
+          done
       - name: Publish validated tag assets
         env:
           GH_TOKEN: ${{ github.token }}

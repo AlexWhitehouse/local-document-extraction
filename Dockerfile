@@ -34,12 +34,14 @@ COPY --from=production /app/node_modules/ node_modules/
 COPY --from=production /app/backend/node_modules/ backend/node_modules/
 COPY --from=build /app/backend-go/bin/document-extraction /app/backend-go/bin/document-extraction-pdf /app/backend-go/bin/libpdfium.so backend-go/bin/
 COPY --from=build /app/backend-go/bin/pdfium-licenses/ backend-go/bin/pdfium-licenses/
+COPY backend-go/internal/pdfwire/contract.json backend-go/internal/pdfwire/contract.json
+COPY backend-go/internal/pipeline/usage_receipt.json backend-go/internal/pipeline/usage_receipt.json
 COPY --from=build /app/frontend/dist/ frontend/dist/
 COPY backend/package.json backend/package.json
 COPY backend/src/ backend/src/
 COPY shared/ shared/
 COPY LICENSE ./
-COPY scripts/machineRegistry.ts scripts/machineJoinTransport.ts scripts/machineJoinBundle.ts scripts/nativeSmoke.ts scripts/
+COPY scripts/machineRegistry.ts scripts/machineJoinTransport.ts scripts/machineJoinBundle.ts scripts/installationArchive.ts scripts/nativeSmoke.ts scripts/
 COPY --chmod=755 scripts/document-extraction scripts/document-extraction
 RUN install -d -m 0700 -o 1000 -g 1000 /scratch
 USER 1000:1000

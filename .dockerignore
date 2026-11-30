@@ -15,6 +15,7 @@
 !scripts/buildGo.ts
 !scripts/document-extraction
 !scripts/goBinaries.ts
+!scripts/installationArchive.ts
 !scripts/machineJoinBundle.ts
 !scripts/machineJoinTransport.ts
 !scripts/machineRegistry.ts
@@ -26,6 +27,7 @@
 **/node_modules
 **/dist
 **/.local
+**/.scratch
 **/coverage
 backend-go/bin
 **/*.bun.test.*
