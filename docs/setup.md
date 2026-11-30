@@ -128,7 +128,7 @@ For future terminals, add this line to your shell profile.
 
 The app reads `config.env` at startup. Restart after edits. Give each app process its own scratch directory. App processes sharing the same installation connect to the same PostgreSQL database and S3 bucket.
 
-Configure load balancers to use `GET /v1/ready`. It returns 503 while the installation is in maintenance mode, while the machine is draining, or when the machine's release differs from the schema release. `GET /v1/health` serves runtime diagnostics.
+Configure load balancers to use `GET /v1/ready`. It returns 503 while the installation is in maintenance mode, while the machine is draining, or when the machine's release is outside the schema's supported release range. `GET /v1/health` serves runtime diagnostics.
 
 ## Adding a machine
 
