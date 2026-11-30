@@ -118,7 +118,7 @@ export const postgresWorkspaceErasureMigration: PostgresMigration = {
 };
 
 export const postgresProcessingInterruptionsMigration: PostgresMigration = {
-  version: 19,
+  version: 20,
   async up(client, access) {
     await client.query(`
       CREATE TABLE processing_attempt_interruptions (

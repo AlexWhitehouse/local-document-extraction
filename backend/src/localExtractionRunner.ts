@@ -44,9 +44,16 @@ export function createLocalExtractionRunner({
   function release(entry: ActiveClaim, interrupted = false) {
     const token = entry.job.claim_token;
 
-    if (active.get(token) !== entry) return entry.release;
-    clearTimeout(entry.timeout);
-    entry.release ??= leases.release(entry.job, interrupted).finally(() => { active.delete(token); });
+    if (active.get(token) !== entry || entry.release) return entry.release;
+
+    if (!interrupted) clearTimeout(entry.timeout);
+    entry.release = leases.release(entry.job, interrupted).catch((error) => {
+      if (interrupted) entry.controller.abort(error);
+      throw error;
+    }).finally(() => {
+      clearTimeout(entry.timeout);
+      active.delete(token);
+    });
 
     return entry.release;
   }
@@ -198,11 +205,14 @@ export function createLocalExtractionRunner({
     async interrupt() {
       // Expiry fences product writes. Keep running processor sessions connected
       // until the processor shuts down so it can settle their model receipts.
-      await Promise.all(Array.from(active.values(), (entry) => release(entry, entry.running)));
+      const results = await Promise.allSettled(Array.from(active.values(), (entry) => release(entry, entry.running)));
+      const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+
+      if (failures.length) throw new AggregateError(failures, "Could not expire interrupted processing leases");
     },
     async close() {
       clearInterval(renewal);
-      await renewing;
+      await Promise.all([claiming, renewing]);
       unsubscribe();
       await Promise.all(Array.from(active.values(), (entry) => release(entry)));
     },

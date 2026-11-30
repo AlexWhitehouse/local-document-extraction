@@ -159,6 +159,8 @@ Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it imm
 
 Set the platform's grace period longer than the drain timeout. Include time for load balancer propagation, lifecycle hooks, lease release and process cleanup. A model request can run for up to `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` (five minutes by default). A shorter drain lets you scale in sooner, but an interrupted call may already be billable and the next machine may pay for a replacement call. Usage the gateway never returned stays unknown.
 
+Replace `LOCAL_SHUTDOWN_TIMEOUT_MS` with `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` in existing deployment configuration.
+
 For Kubernetes, use a `preStop` hook to allow terminating endpoints to propagate before the kubelet sends `SIGTERM`. Kubernetes counts time spent in `preStop` toward `terminationGracePeriodSeconds`. These fragments illustrate a 5-second propagation allowance and a 160-second grace period for the default drain. Adjust the allowance for your load balancer. [Kubernetes container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
 
 ```yaml
