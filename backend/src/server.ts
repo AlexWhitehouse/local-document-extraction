@@ -42,7 +42,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, readPostgresApplicationConnectionLimit } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit } from "./postgresConnection";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
@@ -413,10 +413,10 @@ const localSourceFileRetention = createLocalSourceFileRetention({
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
-  durable: { wake: () => deletionWorker.wake() },
-  eraseWorkspaceData: async (workspaceId, assertLease) => {
+  durable: { database: postgresDatabase(applicationPostgres), wake: () => deletionWorker.wake() },
+  eraseWorkspaceData: async (workspaceId, lease) => {
     await localProductAnalytics?.flush();
-    await erasePostgresWorkspaceData(postgresUrl, workspaceId, assertLease);
+    await erasePostgresWorkspaceData(postgresUrl, workspaceId, lease);
   },
   hasPendingSourceObjects: async (workspaceId) => {
     const pending = await sourceObjectManifest.hasWorkspaceObjects(workspaceId);

@@ -120,8 +120,8 @@ export type LocalWorkspaceProductStore = {
       errorMessage: string;
       modelName?: string | null;
       route?: string | null;
-      nextRetryAt: string;
-    }): boolean;
+      retryDelayMs: number;
+    }): string | null;
     recoverExtractionJobs(input: {
       limit?: number;
       maxAttempts: number;

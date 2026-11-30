@@ -7,7 +7,7 @@ import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOper
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createS3SourceObjectStore, SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { createSourceScratchCache, SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
-import type { LocalSourceFileStore, SourceStaging } from "./sourceFileStore";
+import type { EraseWorkspaceSource, LocalSourceFileStore, SourceStaging } from "./sourceFileStore";
 
 const ID = /^[a-zA-Z0-9_-]+$/;
 
@@ -154,9 +154,9 @@ export function createInstallationSourceFiles({
   const newJobKey = ({ workspaceId, jobId, extension }: { workspaceId: string; jobId: string; extension: string }) =>
     `workspaces/${identifier(workspaceId)}/working/jobs/${identifier(jobId)}/${crypto.randomUUID()}/source.${identifier(extension)}`;
 
-  async function erasePrefix(relative: string) {
+  async function erasePrefix(relative: string, run: EraseWorkspaceSource) {
     for await (const item of objects.list(prefix + relative)) {
-      await objects.delete(item.key);
+      await run(() => objects.delete(item.key));
     }
   }
 
@@ -192,11 +192,11 @@ export function createInstallationSourceFiles({
     },
     resolveProcessingSource,
     delete: remove,
-    async eraseWorkspace(workspaceId) {
+    async eraseWorkspace(workspaceId, run = (erase) => erase()) {
       const workspace = `workspaces/${identifier(workspaceId)}/`;
-      await erasePrefix(workspace + "working/");
-      await erasePrefix(workspace + "staging/");
-      await cache.eraseScope(prefix + workspace);
+      await erasePrefix(workspace + "working/", run);
+      await erasePrefix(workspace + "staging/", run);
+      await run(() => cache.eraseScope(prefix + workspace));
     },
     open,
     async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {

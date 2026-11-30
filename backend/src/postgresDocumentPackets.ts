@@ -6,7 +6,7 @@ import {
 } from "./localDocumentProcessingStore";
 import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
 import { emptyCosts } from "./workspaceCostProjection";
@@ -182,7 +182,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
              assessment_rounds = assessment_rounds + CASE WHEN $4 AND round_pending THEN 0 ELSE 1 END, round_pending = true,
              configuration_snapshot = $2, updated_at = $3, next_retry_at = NULL WHERE id = $1 AND status IN ('queued', 'processing')
              AND (assessment_rounds < 3 OR ($4 AND round_pending)) AND plan_accepted = 0
-             AND (next_retry_at IS NULL OR next_retry_at <= $3)`,
+             AND (next_retry_at IS NULL OR next_retry_at <= ${postgresUtcTimestamp("statement_timestamp()")})`,
           input.packetId, JSON.stringify(input.configurationSnapshot), input.updatedAt, input.resume ?? false,
         );
 

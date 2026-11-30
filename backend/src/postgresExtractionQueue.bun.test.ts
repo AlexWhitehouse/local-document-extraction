@@ -17,6 +17,7 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
   const claimedAt = "2026-01-01T00:01:00.000Z";
   const recoveredAt = "2026-01-01T00:02:00.000Z";
   const retryAt = "2026-01-01T00:03:00.000Z";
+  const futureRetryAt = "2999-01-01T00:00:00.000Z";
   const templateId = "template";
   const packetId = "packet";
   const jobId = "job";
@@ -56,15 +57,16 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
       [packetId, jobId],
     );
     await client.query("UPDATE document_packets SET status = 'processing_children' WHERE id = $1", [packetId]);
-    await client.query("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", [jobId, retryAt]);
+    await client.query("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", [jobId, futureRetryAt]);
   });
 
   const claim = { jobId, attempt: 1, claimedAt };
   const recovery = { maxAttempts: 2, staleProcessingBefore: retryAt, recoveredAt };
-  expect(await jobs.claimExtractionJobForProcessing(claim)).toBeNull();
+  expect(await jobs.claimExtractionJobForProcessing({ ...claim, claimedAt: futureRetryAt })).toBeNull();
   expect(await jobs.recoverExtractionJobs(recovery)).toEqual([
-    { job_id: jobId, template_id: templateId, template_version: 1, attempt: 1, not_before: retryAt },
+    { job_id: jobId, template_id: templateId, template_version: 1, attempt: 1, not_before: futureRetryAt },
   ]);
+  await workspace.transaction((client) => client.query("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", [jobId, retryAt]));
 
   const claims = await Promise.all([
     jobs.claimExtractionJobForProcessing({ ...claim, claimedAt: retryAt }),

@@ -167,9 +167,9 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
       createdAt: "2026-07-09T12:00:00.000Z",
     });
 
-    for (const [jobId, requeuedAt, nextRetryAt] of [
-      ["job_deferred_first", "2026-07-09T12:03:00.000Z", "2026-07-09T20:00:00.000Z"],
-      ["job_deferred_second", "2026-07-09T12:04:00.000Z", "2026-07-09T21:00:00.000Z"],
+    for (const [jobId, requeuedAt, retryDelayMs] of [
+      ["job_deferred_first", "2026-07-09T12:03:00.000Z", 60_000],
+      ["job_deferred_second", "2026-07-09T12:04:00.000Z", 120_000],
     ] as const) {
       await store.createQueuedExtractionJob({
         jobId,
@@ -192,7 +192,7 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
         requeuedAt,
         errorCode: "model_gateway_retry",
         errorMessage: "Temporary failure",
-        nextRetryAt,
+        retryDelayMs,
       });
     }
 
@@ -384,6 +384,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
       stateDirectory,
     });
 
+    const beforeRetry = Date.now();
     await runner.run({
       job_id: "job_retry_delay",
       workspace_id: workspaceId,
@@ -393,12 +394,13 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
       attempt: 1,
     });
 
-    expect(scheduledJobs).toEqual([
-      {
-        attempt: 2,
-        not_before: "2026-07-10T20:16:00.000Z",
-      },
-    ]);
+    expect(scheduledJobs).toHaveLength(1);
+    const [retry] = scheduledJobs;
+
+    if (!retry?.not_before) throw new Error("Missing retry deadline");
+    expect(retry.attempt).toBe(2);
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(beforeRetry + 15 * 60_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
 
     await runner.run({
       job_id: "job_retry_delay",
@@ -412,12 +414,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
 
     scheduledJobs.length = 0;
     await runner.recover();
-    expect(scheduledJobs).toEqual([
-      {
-        attempt: 2,
-        not_before: "2026-07-10T20:16:00.000Z",
-      },
-    ]);
+    expect(scheduledJobs).toEqual([retry]);
   } finally {
     store.close();
     await rm(stateDirectory, { recursive: true, force: true });

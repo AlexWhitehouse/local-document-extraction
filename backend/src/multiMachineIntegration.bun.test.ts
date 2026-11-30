@@ -11,7 +11,10 @@ import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { readLocalConfiguration } from "./localConfiguration";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
-import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "./postgresConnection";
+import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
+import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -101,6 +104,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
   const machines = createPostgresMachineRegistry(db);
   const children = new Set<Bun.Subprocess>();
   const calls: Array<ReturnType<typeof Promise.withResolvers<string>>> = [];
+  const cancellations = new Map<number, number>();
 
   const gateway = Bun.serve({
     hostname: "127.0.0.1",
@@ -108,6 +112,8 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
     async fetch(request) {
       await request.arrayBuffer();
       const call = Promise.withResolvers<string>();
+      const index = calls.length;
+      request.signal.addEventListener("abort", () => { cancellations.set(index, performance.now()); }, { once: true });
       calls.push(call);
       const answer = await call.promise;
 
@@ -348,6 +354,7 @@ async function fixture({ sequential = false, shutdownMs = 3_000, mcp = false, si
       ),
       api: { authorization: `Bearer ${apiKey}` },
       waitForCall: (index: number) => until(async () => calls[index] ?? null, `gateway call ${index + 1}`),
+      waitForCancellation: (index: number) => until(async () => cancellations.get(index) ?? null, `gateway cancellation ${index + 1}`, 3_000),
       callCount: () => calls.length,
       commits: () => db.all<{ value: string }>("SELECT value FROM test_result_commits ORDER BY value"),
     };
@@ -511,6 +518,65 @@ integration("private metrics expose the same runnable queue across two machines 
   }
 }, 25_000);
 
+integration("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
+  const f = await fixture({ sequential: true });
+  const machine = crypto.randomUUID();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction(async (tx) => {
+      const work = [
+        { id: "first-attempt", created: Date.now() - 3_600_000 },
+        { id: "old-retry", created: Date.now() - 3 * 86_400_000 },
+      ];
+
+      for (const { id, created } of work) {
+        await createPostgresQueuedExtractionJob(tx, {
+          jobId: id, templateId: template, templateVersion: 1, sourceFileKey: id, sourceMimeType: "application/pdf",
+          sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date(created).toISOString(),
+        });
+      }
+
+      await tx.run("UPDATE jobs SET next_retry_at = $1 WHERE id = 'old-retry'", new Date(Date.now() - 2_000).toISOString());
+    });
+    const snapshot = await readPostgresScalingQueue(f.db);
+    const claimed = await createPostgresProcessingLeases(f.db, machine, 10_000).claim("job", 2);
+
+    expect(claimed.map(({ job_id }) => job_id)).toEqual(["first-attempt"]);
+    expect(snapshot).toMatchObject({ runnable: 1, held_back: 1 });
+    expect(snapshot.oldest_seconds).toBeGreaterThanOrEqual(3_600);
+    expect(snapshot.oldest_seconds).toBeLessThan(3_610);
+  } finally {
+    await f.close();
+  }
+});
+
+integration("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
+  const f = await fixture();
+  const machine = crypto.randomUUID();
+  const job = "due-retry";
+  const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(f.pg.pool, workspace));
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: job, templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    await f.db.run("UPDATE jobs SET current_attempt = 1, next_retry_at = $2 WHERE id = $1", job, new Date(Date.now() - 5_000).toISOString());
+    const [claimed] = await createPostgresProcessingLeases(f.db, machine, 10_000).claim("job", 1);
+
+    if (!claimed) throw new Error("Could not claim the due retry");
+    const behind = new Date(Date.now() - 86_400_000).toISOString();
+    expect(await store.claimExtractionJobForProcessing({
+      jobId: job, attempt: 2, claimedAt: behind, claimToken: claimed.claim_token,
+    })).toMatchObject({ job_id: job });
+  } finally {
+    await store.close();
+    await f.close();
+  }
+});
+
 integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
   const f = await fixture();
   const names = ["evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging"];
@@ -611,6 +677,183 @@ integration("an idle machine drains when its heartbeat discovers its registratio
   }
 }, 25_000);
 
+integration("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
+  const f = await fixture();
+  const machine = crypto.randomUUID();
+  const job = "renewing";
+  const token = crypto.randomUUID();
+  const reader = await f.pg.pool.connect();
+  const observer = await f.pg.pool.connect();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: job, templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    await f.db.run(`UPDATE jobs SET claimed_by = $2, claim_token = $3,
+      lease_expires_at = clock_timestamp() + interval '300 milliseconds' WHERE id = $1`, job, machine, token);
+    const deletion = createPostgresDeletionJobs(postgresDatabase(reader), machine, 10_000);
+    const observations = postgresDatabase(observer);
+    const { rows: [connection] } = await reader.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+    if (!connection) throw new Error("Missing deletion connection");
+    let claim: ReturnType<typeof deletion.claim> | undefined;
+
+    await f.db.transaction(async (tx) => {
+      const leases = createPostgresProcessingLeases(tx, machine, 10_000);
+      expect((await leases.renew([token])).has(token)).toBe(true);
+      await observations.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, '')", workspace);
+      await until(() => observations.get("SELECT 1 FROM jobs WHERE id = $1 AND lease_expires_at <= clock_timestamp()", job), "old lease expiry");
+      let finished = false;
+      await reader.query("BEGIN");
+      claim = deletion.claim("workspace").finally(() => { finished = true; });
+      await until(async () => finished || await observations.get(
+        "SELECT 1 WHERE cardinality(pg_blocking_pids($1)) > 0", connection.pid,
+      ), "deletion to finish or wait for renewal");
+    });
+
+    expect(await claim).toBeNull();
+  } finally {
+    await reader.query("ROLLBACK");
+    reader.release();
+    observer.release();
+    await f.close();
+  }
+});
+
+integration("sequential claim release and renewal take the processing row before the slot", async () => {
+  const f = await fixture({ sequential: true });
+  const machine = crypto.randomUUID();
+  const reader = await f.pg.pool.connect();
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: "releasing", templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    const leases = createPostgresProcessingLeases(f.db, machine, 10_000);
+    const [claimed] = await leases.claim("job", 1);
+
+    if (!claimed) throw new Error("Could not claim the sequential job");
+    const { rows: [connection] } = await reader.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+    if (!connection) throw new Error("Missing renewal connection");
+    const concurrent = createPostgresProcessingLeases(postgresDatabase(reader), machine, 10_000);
+    let renewed: ReturnType<typeof concurrent.renew> | undefined;
+
+    await reader.query("BEGIN");
+    await f.db.transaction(async (tx) => {
+      await tx.get("SELECT 1 FROM jobs WHERE id = $1 FOR NO KEY UPDATE", claimed.job_id);
+      renewed = concurrent.renew([claimed.claim_token]).finally(async () => { await reader.query("ROLLBACK"); });
+      void renewed.catch(() => {});
+      await until(() => tx.get("SELECT 1 WHERE cardinality(pg_blocking_pids($1)) > 0", connection.pid), "renewal to wait on the job");
+      await leases.release(claimed);
+    });
+    expect((await renewed)?.has(claimed.claim_token)).toBe(false);
+    expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
+
+    const [next] = await leases.claim("job", 1);
+
+    if (!next) throw new Error("Could not reclaim the sequential job");
+    await f.db.run(`
+      CREATE SEQUENCE release_attempt;
+      CREATE FUNCTION fail_first_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('release_attempt') = 1 THEN RAISE serialization_failure; END IF;
+        RETURN OLD;
+      END $$;
+      CREATE TRIGGER fail_first_release BEFORE DELETE ON workspace_processing_slots
+        FOR EACH ROW EXECUTE FUNCTION fail_first_release();
+    `);
+    await leases.release(next);
+    expect(await f.job(next.job_id)).toMatchObject({ claim_token: null, status: "queued" });
+    expect(await f.db.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toBeNull();
+  } finally {
+    reader.release();
+    await f.close();
+  }
+});
+
+integration("failed processing renewals cancel the Go model request before takeover", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    await f.db.run(`
+      CREATE FUNCTION fail_processing_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.claim_token = OLD.claim_token AND NEW.lease_expires_at > OLD.lease_expires_at THEN
+          RAISE EXCEPTION 'injected processing renewal failure';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fail_processing_renewal BEFORE UPDATE ON jobs
+        FOR EACH ROW EXECUTE FUNCTION fail_processing_renewal();
+    `);
+    const a = await f.start("a");
+    const id = await f.submit(a.url);
+    await f.waitForCall(0);
+    const started = performance.now();
+
+    const lease = await f.db.get<{ remaining: number }>(
+      "SELECT EXTRACT(epoch FROM (lease_expires_at - clock_timestamp()))::double precision * 1000 AS remaining FROM jobs WHERE id = $1", id,
+    );
+
+    if (!lease) throw new Error("Missing initial processing lease");
+    const cancelled = await f.waitForCancellation(0);
+    expect(cancelled - started).toBeLessThan(lease.remaining);
+  } finally {
+    await f.close();
+  }
+}, 15_000);
+
+integration("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
+  const f = await fixture();
+  const blocker = await f.pg.pool.connect();
+  const first = crypto.randomUUID();
+  const second = crypto.randomUUID();
+  let erasing: Promise<void> | undefined;
+
+  try {
+    await f.machines.register({ id: first, address: "first", release: "multi-machine-test" });
+    await f.machines.register({ id: second, address: "second", release: "multi-machine-test" });
+    await f.db.run("CREATE TABLE test_workspace_erasure (workspace_id text)");
+    await f.db.run("INSERT INTO test_workspace_erasure VALUES ($1)", workspace);
+    await f.db.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, '')", workspace);
+    await blocker.query("BEGIN; LOCK TABLE test_workspace_erasure IN SHARE MODE");
+    const jobs = createPostgresDeletionJobs(f.db, first, 500);
+    const replacement = createPostgresDeletionJobs(f.db, second, 10_000);
+    const claim = await jobs.claim("workspace");
+
+    if (!claim) throw new Error("Could not claim Workspace erasure");
+    const lease = { claimToken: claim.claim_token };
+    erasing = erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], lease);
+    void erasing.catch(() => {});
+    await until(() => f.db.get(
+      "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1",
+      '%DELETE FROM "test_workspace_erasure"%',
+    ), "Workspace erasure to block on the table");
+    await until(() => f.db.get(
+      "SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1 AND lease_expires_at <= clock_timestamp()", workspace,
+    ), "first deletion lease expiry");
+    expect(await replacement.claim("workspace")).toBeNull();
+    await blocker.query("COMMIT");
+    await erasing;
+    expect(await replacement.claim("workspace")).toMatchObject({ workspace_id: workspace });
+    expect(await f.db.get("SELECT 1 FROM test_workspace_erasure")).toBeNull();
+    await f.db.run("INSERT INTO test_workspace_erasure VALUES ($1)", workspace);
+    await expect(erasePostgresWorkspaceRows(f.pg.url, workspace, ["test_workspace_erasure"], lease))
+      .rejects.toThrow("Workspace deletion lease expired or was transferred");
+    expect(await f.db.get("SELECT 1 FROM test_workspace_erasure")).not.toBeNull();
+  } finally {
+    await blocker.query("ROLLBACK");
+    blocker.release();
+    await erasing?.catch(() => {});
+    await f.close();
+  }
+});
+
 integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
@@ -630,14 +873,19 @@ integration("a leased Workspace deletion resumes on a different machine after in
 
     expect(requested.status).toBe(200);
 
-    const intent = () => f.db.get<{ claimed_by: string; claim_token: string }>(
-      "SELECT claimed_by, claim_token FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    const intent = () => f.db.get<{ claimed_by: string; cleanup_phase: string }>(
+      "SELECT claimed_by, cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
     );
 
-    await until(async () => (await intent())?.claimed_by === a.id, "first Workspace erasure claim");
+    await until(async () => {
+      const current = await intent();
+
+      return current?.claimed_by === a.id && current.cleanup_phase === "database";
+    }, "first Workspace erasure claim to persist completion of Source cleanup");
     await a.stop("SIGKILL");
     const b = await f.start("b");
     await until(async () => (await intent())?.claimed_by === b.id, "Workspace erasure takeover");
+    expect(await intent()).toMatchObject({ cleanup_phase: "database" });
     await lock.query("COMMIT");
     await until(async () => !await intent(), "Workspace erasure completion");
     expect(await f.db.get("SELECT 1 FROM workspace_model_configuration WHERE workspace_id = $1", workspace)).toBeNull();

@@ -1,4 +1,4 @@
-import { erasePostgresWorkspaceMcpGrants, erasePostgresWorkspaceRows } from "./postgresConnection";
+import { erasePostgresWorkspaceMcpGrants, erasePostgresWorkspaceRows, type PostgresWorkspaceDeletionLease } from "./postgresConnection";
 import { postgresWorkspaceControlTables } from "./postgresControlMigration";
 import { postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
 import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
@@ -8,14 +8,13 @@ const controlTables = postgresWorkspaceControlTables.filter((table) =>
 );
 
 /** Call after access is revoked and all Source objects have been removed. The caller owns the deletion intent. */
-export async function erasePostgresWorkspaceData(ownerUrl: URL, workspaceId: string, assertLease?: () => Promise<void>) {
-  await assertLease?.();
-  await erasePostgresWorkspaceMcpGrants(ownerUrl, workspaceId);
+export async function erasePostgresWorkspaceData(ownerUrl: URL, workspaceId: string, lease?: PostgresWorkspaceDeletionLease) {
+  await erasePostgresWorkspaceMcpGrants(ownerUrl, workspaceId, lease);
   await erasePostgresWorkspaceRows(ownerUrl, workspaceId, [
     ...postgresWorkspaceTelemetryTables,
     ...postgresWorkspaceProductTables,
     ...controlTables,
     "document_deletion_jobs",
     "workspace_processing_slots",
-  ], assertLease);
+  ], lease);
 }

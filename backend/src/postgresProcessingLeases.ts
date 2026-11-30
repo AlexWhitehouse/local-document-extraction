@@ -1,13 +1,25 @@
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import type { PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnection";
 
-export type ProcessingLease = { claim_token: string };
+type ProcessingLease = { claim_token: string };
 
-type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease;
+type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease & { lease_deadline_ms: number };
+
+type LeaseTiming = { remaining_ms: number };
+
+function remainingLeaseTime(expires: string) {
+  return `EXTRACT(epoch FROM (${expires} - clock_timestamp()))::double precision * 1000 AS remaining_ms`;
+}
 
 const leaseTables = ["document_packets", "jobs"] as const;
 
+function releaseCanRetry(error: unknown): error is Error & { code: "40P01" | "40001" } {
+  return error instanceof Error && "code" in error && (error.code === "40P01" || error.code === "40001");
+}
+
 const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
+
+const dueAt = "COALESCE(j.next_retry_at, j.created_at)";
 
 const sequentialSlotAvailable = `NOT EXISTS (SELECT 1 FROM workspace_processing_slots s
     WHERE s.workspace_id = j.workspace_id AND s.lease_expires_at > statement_timestamp())
@@ -23,21 +35,22 @@ function waitingForClaim(table: typeof leaseTables[number]) {
   return `j.status IN (${statuses}) AND NOT j.deletion_requested
     AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
     AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= statement_timestamp())
-    AND (j.next_retry_at IS NULL OR j.next_retry_at <=
-      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`;
+    AND (j.next_retry_at IS NULL OR j.next_retry_at <= ${postgresUtcTimestamp("statement_timestamp()")})`;
 }
 
 export async function readPostgresScalingQueue(db: PostgresDatabase) {
   const waiting = leaseTables.map((table) => `
-    SELECT j.workspace_id, j.created_at FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
+    SELECT j.workspace_id, j.id, j.created_at, ${dueAt} AS due FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
     WHERE ${waitingForClaim(table)}`).join(" UNION ALL ");
 
   const snapshot = await db.get<{ runnable: number; oldest_seconds: number; held_back: number }>(`
-    WITH waiting AS (${waiting}), per_workspace AS (
-      SELECT workspace_id, count(*) AS waiting, min(created_at) AS oldest
-      FROM waiting GROUP BY workspace_id
+    WITH waiting AS (${waiting}), ordered AS (
+      SELECT *, first_value(created_at) OVER (PARTITION BY workspace_id ORDER BY due, id) AS head FROM waiting
+    ), per_workspace AS (
+      SELECT workspace_id, count(*) AS waiting, min(created_at) AS oldest, min(head) AS head
+      FROM ordered GROUP BY workspace_id
     ), eligible AS (
-      SELECT j.waiting, j.oldest, CASE
+      SELECT j.waiting, CASE WHEN ${sequentialCalls} THEN j.head ELSE j.oldest END AS oldest, CASE
         WHEN NOT (${sequentialCalls}) THEN j.waiting
         WHEN ${sequentialSlotAvailable} THEN 1
         ELSE 0 END AS runnable
@@ -55,16 +68,24 @@ export async function readPostgresScalingQueue(db: PostgresDatabase) {
 }
 
 export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number) {
+  const safetyMarginMs = Math.min(1_000, leaseMs / 4);
+
+  // Charge the entire request and commit round trip against the database's
+  // remaining duration. Machine wall-clock offsets cannot extend this deadline.
+  const localDeadline = (startedAt: number, { remaining_ms }: LeaseTiming) => startedAt + remaining_ms - safetyMarginMs;
+
   return {
     async claim(kind: "job" | "packet", limit: number): Promise<ClaimedJob[]> {
       const packets = kind === "packet";
       const table = packets ? "document_packets" : "jobs";
       const attempt = packets ? "1" : "j.current_attempt + CASE WHEN j.status = 'processing' THEN 0 ELSE 1 END";
 
-      const rows = await db.all<ClaimedJob>(
+      const startedAt = performance.now();
+
+      const rows = await db.all<LocalQueuedExtractionJob & ProcessingLease & LeaseTiming>(
         `WITH candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
-             COALESCE(j.next_retry_at, j.created_at) AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
+             ${dueAt} AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
            FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
            LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
            WHERE ${waitingForClaim(table)}
@@ -73,7 +94,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
                WHERE machine.id = $1 AND NOT machine.draining AND NOT runtime.maintenance
              )
              AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable}))
-           ORDER BY COALESCE(j.next_retry_at, j.created_at), j.id
+           ORDER BY ${dueAt}, j.id
            LIMIT $3 FOR NO KEY UPDATE OF j SKIP LOCKED FOR KEY SHARE OF w SKIP LOCKED
          ), slots AS (
            INSERT INTO workspace_processing_slots AS s (workspace_id, claimed_by, claim_token, lease_expires_at)
@@ -88,62 +109,103 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
          FROM candidates c WHERE (j.workspace_id, j.id) = (c.workspace_id, c.id)
            AND (NOT c.serial OR c.token IN (SELECT claim_token FROM slots))
          RETURNING j.workspace_id, j.id AS job_id, j.template_id, j.template_version, j.created_at AS enqueued_at,
-           ${attempt} AS attempt, j.claim_token`,
+           ${attempt} AS attempt, j.claim_token, ${remainingLeaseTime("j.lease_expires_at")}`,
         machineId, leaseMs, limit,
       );
 
-      if (packets) for (const job of rows) job.kind = "packet";
+      return rows.map(({ remaining_ms, ...job }) => {
+        if (packets) job.kind = "packet";
 
-      return rows;
+        return { ...job, lease_deadline_ms: localDeadline(startedAt, { remaining_ms }) };
+      });
     },
     renew(tokens: readonly string[]) {
-      return db.transaction(async (tx) => {
-        await tx.run("SET LOCAL synchronous_commit = off");
+      const startedAt = performance.now();
 
-        // Move the sequential slot first. A claimant replacing an expired slot must
-        // not race with its previous owner's renewal of a separate job row.
-        const slots = await tx.all<ProcessingLease>(
-          `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-           WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
-             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
-           RETURNING claim_token`,
-          machineId, leaseMs, tokens,
+      return db.transaction(async (tx) => {
+        // The worker may keep a provider request open based on this renewal.
+        await tx.run("SET LOCAL synchronous_commit = on");
+
+        // Revocation deletes this row. Take the same lock used by admission
+        // before inspecting deletion intents or extending any lease.
+        const workspaces = await tx.all<{ id: string }>(
+          `SELECT w.id FROM workspaces w WHERE w.id IN (
+             SELECT workspace_id FROM document_packets WHERE claim_token = ANY($1::uuid[])
+             UNION SELECT workspace_id FROM jobs WHERE claim_token = ANY($1::uuid[])
+           ) ORDER BY w.id FOR KEY SHARE`, tokens,
         );
 
-        const serial = slots.map(({ claim_token }) => claim_token);
-        const renewed: string[] = [];
+        const workspaceIds = workspaces.map(({ id }) => id);
+
+        // Claim, renewal, and release all take the processing row before its slot.
+        const locked: string[] = [];
 
         for (const table of leaseTables) {
           const rows = await tx.all<ProcessingLease>(
-            `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-             WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
-             AND NOT deletion_requested
-             AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
-             AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1)
-               AND (claim_token = ANY($4::uuid[]) OR NOT EXISTS (
-                 SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
-               ))
-             RETURNING claim_token`,
-            machineId, leaseMs, tokens, serial,
+            `SELECT claim_token FROM ${table} WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[])
+              AND workspace_id = ANY($3::text[]) AND NOT deletion_requested
+              ORDER BY workspace_id, id FOR NO KEY UPDATE`,
+            machineId, tokens, workspaceIds,
           );
 
-          for (const row of rows) renewed.push(row.claim_token);
+          for (const { claim_token } of rows) locked.push(claim_token);
         }
 
-        return new Set(renewed);
+        if (!locked.length) return new Map<string, number>();
+        await tx.all(
+          `SELECT workspace_id FROM workspace_processing_slots
+           WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[]) ORDER BY workspace_id FOR UPDATE`,
+          machineId, locked,
+        );
+
+        const renewals = leaseTables.map((table) => `renewed_${table} AS (
+          UPDATE ${table} j SET lease_expires_at = deadline.expires FROM deadline
+          WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > deadline.at
+            AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
+            AND (EXISTS (SELECT 1 FROM workspace_processing_slots s
+              WHERE s.workspace_id = j.workspace_id AND s.claim_token = j.claim_token
+                AND s.claimed_by = $1 AND s.lease_expires_at > deadline.at)
+              OR NOT EXISTS (SELECT 1 FROM workspace_model_configuration m
+                WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1))
+          RETURNING claim_token
+        )`).join(", ");
+
+        const renewed = await tx.all<ProcessingLease & LeaseTiming>(
+          `WITH measured AS MATERIALIZED (SELECT clock_timestamp() AS at WHERE EXISTS (SELECT 1 FROM machines WHERE id = $1)),
+            deadline AS (SELECT at, at + $2 * interval '1 millisecond' AS expires FROM measured),
+            ${renewals}, renewed AS (
+              SELECT claim_token FROM renewed_document_packets UNION ALL SELECT claim_token FROM renewed_jobs
+            ), slots AS (
+              UPDATE workspace_processing_slots s SET lease_expires_at = deadline.expires FROM deadline
+              WHERE s.claimed_by = $1 AND s.lease_expires_at > deadline.at
+                AND s.claim_token IN (SELECT claim_token FROM renewed)
+            )
+            SELECT claim_token, ${remainingLeaseTime("deadline.expires")} FROM renewed CROSS JOIN deadline`,
+          machineId, leaseMs, locked,
+        );
+
+        return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
-    release(job: ClaimedJob) {
+    async release(job: ClaimedJob) {
       const table = job.kind === "packet" ? "document_packets" : "jobs";
 
-      return db.transaction(async (tx) => {
-        await tx.run(
-          `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
-           WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
-          job.workspace_id, job.job_id, job.claim_token,
-        );
-        await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
-      });
+      for (let retries = 0; ; retries += 1) {
+        try {
+          await db.transaction(async (tx) => {
+            await tx.run(
+              `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
+               WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
+              job.workspace_id, job.job_id, job.claim_token,
+            );
+            await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
+          });
+
+          return;
+        } catch (error) {
+          if (retries >= 2 || !releaseCanRetry(error)) throw error;
+        }
+      }
     },
   };
 }
