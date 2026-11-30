@@ -82,7 +82,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   let sourceByteSize = 0;
   let modelCallStarted = false;
   let sourceView: { path: string; pages?: number[]; identity: string } | null = null;
-  let virtualChildren = false;
   let routing: DocumentRouting | null = null;
   let packet: DocumentPacket | null = null;
   let claimed: LocalClaimedExtractionJob | null = null;
@@ -434,42 +433,38 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         packet = store.getDocumentPacket(ownerId);
         children = packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
 
-        virtualChildren = Boolean(options.sourceFiles.createPdfView && !store.getProcessingSource(ownerId)?.retained_object_key);
 
-        return { source: await sourcePath(), groups: children.map((slot) => slot.pages), virtual: virtualChildren };
+        if (!children.length) return { groups: [] };
+
+        return { source: await sourcePath(), groups: children.map((slot) => slot.pages) };
       }
 
       case "materialize/complete": {
         const artifacts = payload.artifacts;
 
-        if (!virtualChildren && (!isJsonArray(artifacts) || artifacts.length !== children.length)) throw new Error("Invalid materialized children");
+        if (!isJsonArray(artifacts) || artifacts.length !== children.length) throw new Error("Invalid materialized children");
 
         for (let index = 0; index < children.length; index++) {
           signal.throwIfAborted();
           const slot = children[index]!;
-          let temporaryPath = "";
+          const artifact = artifacts[index];
 
-          if (!virtualChildren) {
-            const artifact = isJsonArray(artifacts) ? artifacts[index] : null;
+          if (!isString(artifact) || basename(artifact) !== artifact || !/^artifact-[a-zA-Z0-9]+$/.test(artifact)) throw new Error("Invalid child artifact");
+          const temporaryPath = join(directory, artifact);
+          const info = await stat(temporaryPath);
 
-            if (!isString(artifact) || basename(artifact) !== artifact || !/^artifact-[a-zA-Z0-9]+$/.test(artifact)) throw new Error("Invalid child artifact");
-            temporaryPath = join(directory, artifact);
-            const info = await stat(temporaryPath);
-
-            if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
-          }
+          if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
 
           const packetSource = store.getProcessingSource(ownerId);
           const objects = options.sourceObjects;
           // Child originals stay beside the packet's, so they never depend on a later settings change.
           const destination = packetSource?.retained_object_key && objects?.destinationOf(packetSource.retained_object_key);
           const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
-          const extension = virtualChildren ? "view" : "pdf";
-          const artifactFile = virtualChildren ? null : Bun.file(temporaryPath);
+          const artifactFile = Bun.file(temporaryPath);
 
-          const sourceFileKey = reuseOriginal && artifactFile
+          const sourceFileKey = reuseOriginal
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
-            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.${extension}`;
+            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
 
           const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey };
 
@@ -480,8 +475,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           let accepted = false;
 
           try {
-            if (virtualChildren) await options.sourceFiles.createPdfView!({ workspaceId, jobId: slot.job_id, sourceFileKey: store.getProcessingSource(ownerId)!.source_file_key, pages: slot.pages, destinationKey: sourceFileKey });
-            else if (!reuseOriginal && artifactFile) {
+            if (!reuseOriginal) {
               if (options.sourceFiles.promoteTemporary) await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
               else await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes: await artifactFile.arrayBuffer(), destinationKey: sourceFileKey });
             }
@@ -630,15 +624,18 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         if (modelCallStarted) outcome(failure.status === 429 ? "throttled" : /timed out|timeout/i.test(message) ? "timeout" : "failed");
 
-        if (failure.code === "missing_source_file" && job.kind === "packet")
-          store.failDocumentPacket({ packetId: ownerId, reason: message, errorCode: failure.code, updatedAt });
-        else if (failure.code === "missing_source_file" && stage === "route")
-          store.failQueuedExtractionJob({ jobId: ownerId, errorCode: failure.code, errorMessage: message, failedAt: updatedAt });
-        else if (stage === "route") store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
-        else if (job.kind === "packet") {
+        if (stage === "route") {
+          if (failure.code === "missing_source_file")
+            store.failQueuedExtractionJob({ jobId: ownerId, errorCode: failure.code, errorMessage: message, failedAt: updatedAt });
+          else store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
+        } else if (job.kind === "packet") {
           const current = store.getDocumentPacket(ownerId);
 
-          if (current?.plan_accepted) store.failDocumentPacket({ packetId: ownerId, reason: message, updatedAt });
+          if (!current || !["queued", "processing", "materializing"].includes(current.status)) return {};
+          const errorCode = failure.code === "missing_source_file" ? failure.code : "packet_processing_failed";
+
+          if (errorCode === "missing_source_file" || current.plan_accepted)
+            store.failDocumentPacket({ packetId: ownerId, reason: message, errorCode, expectedStatus: current.status, updatedAt });
           else store.holdDocumentPacket({ packetId: ownerId, reason: message, updatedAt });
         } else if (claimed) {
           if (failure.retryable === true && attempt < (options.maxAttempts ?? EXTRACTION_MAX_ATTEMPTS)) {

@@ -10,9 +10,12 @@ import type { LocalEvaluationDocumentDirectory, LocalSourceFileStore } from "../
 
 export type { LocalSourceFileStore } from "../sourceFileStore";
 
-export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }): LocalSourceFileStore {
+export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }): LocalSourceFileStore & {
+  createPdfView(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[] }): Promise<string>;
+} {
   const rootDirectory = resolve(stateDirectory, "source-files");
   const temporaryDirectory = resolve(stateDirectory, "scratch", "active", "submissions");
+  const goDirectory = resolve(stateDirectory, "scratch", "active", "go");
   const libraryTemporaryDirectory = evaluationStagingDirectory(stateDirectory, "evaluation-document");
 
   const openSource = async (sourceFileKey: string): Promise<Blob | null> => {
@@ -133,7 +136,9 @@ export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory:
     open: openSource,
     promoteTemporary: async ({ workspaceId, jobId, mimeType, temporaryPath }) => {
       const sourceFileKey = newSourceFileKey(workspaceId, jobId, mimeType);
-      assertPathWithinRoot(temporaryDirectory, temporaryPath, "Temporary Source file");
+      const root = resolve(temporaryPath).startsWith(goDirectory + "/") ? goDirectory : temporaryDirectory;
+
+      assertPathWithinRoot(root, temporaryPath, "Temporary Source file");
       const destination = pathForKey(rootDirectory, sourceFileKey);
       await mkdir(dirname(destination), { recursive: true });
       await rename(temporaryPath, destination);

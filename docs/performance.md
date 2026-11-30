@@ -70,12 +70,14 @@ From the repository root, run `bun run services` and `bun run build:go` before `
 
 An explicit-Template job publishes its working Source with one conditional PUT before the job becomes claimable. The upload machine reuses the inspected scratch file. Another machine fetches the Source on a cache miss. With original retention disabled, processing deletes the working object on the completion path. With installation retention enabled, the retained object also supplies processing.
 
-The loopback trace counted these installation-bucket requests with retention disabled and a warm scratch cache. It recorded no HEAD requests. The two-child figures include the parent packet's operations and are totals for one upload.
+These counts cover the installation bucket with retention disabled and warm scratch. The split regression test verifies the counts against managed RustFS. The two-child figures include the parent packet's operations and are totals for one upload.
 
-| Scenario | PUTs | GETs | DELETEs |
-| --- | ---: | ---: | ---: |
-| Explicit Template, one job | 1 | 0 | 1 |
-| Two-child split | 3 | 4 | 3 |
+| Scenario | PUTs | HEADs | GETs | DELETEs |
+| --- | ---: | ---: | ---: | ---: |
+| Explicit Template, one job | 1 | 0 | 0 | 1 |
+| Two-child split | 3 | 0 | 0 | 3 |
+
+The two-child split averages 1.5 PUTs and 1.5 DELETEs per child job. The PDF worker writes a standalone PDF with the selected pages for each child and warms scratch from the published artifact. On cold scratch, each processor fetches its own packet or child Source once. A renderer processes each child's selected pages from that PDF.
 
 ### Model latency and throughput
 

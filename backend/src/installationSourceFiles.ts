@@ -27,7 +27,6 @@ export function createInstallationSourceFiles({
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
-  createPdfView: NonNullable<LocalSourceFileStore["createPdfView"]>;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
   sweepStaging(): Promise<void>;
 } {
@@ -152,7 +151,7 @@ export function createInstallationSourceFiles({
   };
 
   const newJobKey = ({ workspaceId, jobId, extension }: { workspaceId: string; jobId: string; extension: string }) =>
-    `workspaces/${identifier(workspaceId)}/working/jobs/${identifier(jobId)}/${crypto.randomUUID()}/source.${identifier(extension === "view" ? "pdfview" : extension)}`;
+    `workspaces/${identifier(workspaceId)}/working/jobs/${identifier(jobId)}/${crypto.randomUUID()}/source.${identifier(extension)}`;
 
   async function erasePrefix(relative: string) {
     for await (const item of objects.list(prefix + relative)) {
@@ -190,30 +189,6 @@ export function createInstallationSourceFiles({
       }
     },
     resolveProcessingSource,
-    async createPdfView({ workspaceId, jobId, sourceFileKey, pages, destinationKey }) {
-      if (!sourceFileKey.startsWith(`workspaces/${workspaceId}/`)) throw new Error("Source view must stay within its Workspace");
-      const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: "view" });
-
-      if (!key.endsWith("/source.pdfview")) throw new Error("A new PDF view requires a packed Source key");
-      const packedBytes = sourceFileKey.endsWith("/source.pdfview") ? await bytes(sourceFileKey) : null;
-      const packed = packedBytes && unpackPdfView(packedBytes);
-      const legacy = await readLegacyView(sourceFileKey);
-      const previous = packed?.view ?? legacy;
-      const selected = validatePdfPageSelection(pages, previous?.pages.length ?? 10_000);
-      const backing = packed?.pdf ?? await bytes(legacy ? backingKey(sourceFileKey) : sourceFileKey);
-
-      if (!backing) throw new SourceObjectMissingError();
-
-      const manifest = {
-        version: 1,
-        identity: previous?.identity ?? sourceFileKey,
-        pages: previous ? selected.map((page) => previous.pages[page - 1]!) : selected,
-      };
-
-      await writeSource(key, new Blob([JSON.stringify(manifest), "\n", backing]), "application/octet-stream");
-
-      return key;
-    },
     delete: remove,
     async eraseWorkspace(workspaceId) {
       const workspace = `workspaces/${identifier(workspaceId)}/`;

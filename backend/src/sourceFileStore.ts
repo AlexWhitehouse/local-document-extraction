@@ -13,7 +13,6 @@ export type LocalSourceFileStore = {
   staging?: SourceStaging;
   delete(sourceFileKey: string): Promise<void>;
   resolveProcessingSource?(sourceFileKey: string, directory: string): Promise<{ path: string; pages?: number[]; identity: string }>;
-  createPdfView?(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[]; destinationKey?: string }): Promise<string>;
   eraseWorkspace(workspaceId: string): Promise<void>;
   /** Moves a library save's own upload into its Saved Evaluation document directory. */
   promoteEvaluationDocument?(input: {

@@ -43,8 +43,6 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
     const directory = await mkdtemp(join(root, "adapter-test-"));
     const files = { ...sourceFiles };
 
-    if (input.materializePages) delete files.createPdfView;
-
     // Tests with in-memory Source stores still supply a real private file to the adapter.
     if (!files.resolveProcessingSource) files.resolveProcessingSource = async (key) => {
       const bytes = await files.read(key);
@@ -83,15 +81,13 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
           const groups = packet.child_slots.filter((slot) => slot.state === "reserved").map((slot) => slot.pages);
           const artifacts: string[] = [];
 
-          if (!task.virtual) {
-            if (!isString(task.source)) throw new Error("Missing source path");
-            const pages = await (input.materializePages ?? materializePdfPageGroups)(Bun.file(task.source), groups, context.signal);
+          if (!isString(task.source)) throw new Error("Missing source path");
+          const pages = await (input.materializePages ?? materializePdfPageGroups)(Bun.file(task.source), groups, context.signal);
 
-            for (const [index, bytes] of pages.entries()) {
-              const name = `artifact-${index}`;
-              await Bun.write(join(directory, name), bytes);
-              artifacts.push(name);
-            }
+          for (const [index, bytes] of pages.entries()) {
+            const name = `artifact-${index}`;
+            await Bun.write(join(directory, name), bytes);
+            artifacts.push(name);
           }
 
           await session("materialize/complete", { artifacts });

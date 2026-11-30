@@ -119,7 +119,7 @@ test("a second process with empty scratch can resolve a job and a staged MCP Sou
   }
 }, 15_000);
 
-test("page views own their backing PDF, and an existing installation key cannot be overwritten", async () => {
+test("existing packed and legacy page views remain readable, and installation keys cannot be overwritten", async () => {
   const f = await fixture();
 
   try {
@@ -133,8 +133,13 @@ test("page views own their backing PDF, and an existing installation key cannot 
       workspaceId: f.workspaceId, jobId: "packet", mimeType: "application/pdf", bytes: new Uint8Array([0]), destinationKey: parent,
     })).rejects.toBeInstanceOf(SourceObjectExistsError);
     expect(await f.sources.read(parent)).toEqual(bytes);
-    const view = await f.sources.createPdfView({ workspaceId: f.workspaceId, jobId: "child", sourceFileKey: parent, pages: [2] });
+    const view = f.sources.newJobKey!({ workspaceId: f.workspaceId, jobId: "child", extension: "pdfview" });
     const physical = `${testObjectStorage().prefix}${f.namespace}/${view}`;
+    await f.sources.objects.put({
+      key: physical,
+      file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [2] }), "\n", Uint8Array.from(bytes)]),
+      mimeType: "application/octet-stream",
+    });
     const keys: string[] = [];
 
     for await (const item of f.sources.objects.list(physical.slice(0, physical.lastIndexOf("/") + 1))) keys.push(item.key);

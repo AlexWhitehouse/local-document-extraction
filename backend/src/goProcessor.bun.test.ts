@@ -9,6 +9,9 @@ import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { Database } from "bun:sqlite";
 import { startGoProcessor } from "./goProcessor";
+import { createInstallationSourceFiles } from "./installationSourceFiles";
+import type { LocalSourceFileStore } from "./sourceFileStore";
+import { testObjectStorage } from "./testing/installationObjectStorage";
 import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { readLocalConfiguration } from "./localConfiguration";
 import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
@@ -29,12 +32,15 @@ async function fixture(
   mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
-  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> = {},
+  { createSourceFiles = (stateDirectory) => createLocalSourceFileStore({ stateDirectory }), ...bridgeOptions }:
+    Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> & {
+      createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
+    } = {},
 ) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-test-"));
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createSourceFiles(stateDirectory);
   const scheduled: LocalQueuedExtractionJob[] = [];
   let calls = 0;
   let original = new Uint8Array();
@@ -404,7 +410,7 @@ goTest("observer failures do not turn accepted Documents into failed extractions
 }, 15000);
 
 
-goTest("split children reuse the parent's pixels with isolated model context and no child PDF", async () => {
+goTest("split children own one-page PDFs and use isolated model context", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -416,7 +422,7 @@ goTest("split children reuse the parent's pixels with isolated model context and
 
     for (const [index, child] of f.scheduled.splice(0).entries()) {
       const source = f.store.getProcessingSource(child.job_id)!;
-      expect(source.source_file_key.endsWith("/source.view")).toBe(true);
+      expect(source.source_file_key.endsWith("/source.pdf")).toBe(true);
       const download = await f.sourceFiles.open!(source.source_file_key);
       expect((await PDFDocument.load(await download!.arrayBuffer())).getPageCount()).toBe(1);
       await f.runner.run(child);
@@ -425,14 +431,14 @@ goTest("split children reuse the parent's pixels with isolated model context and
     }
 
     const stats = await f.processor.diagnostics();
-    expect(stats.render_operations).toBe(1);
-    expect(stats.materialize_operations).toBe(0);
-    expect(stats.page_cache).toMatchObject({ hits: 2, bytes: 0, pages: 0 });
+    expect(stats.render_operations).toBe(3);
+    expect(stats.materialize_operations).toBe(1);
+    expect(stats.page_cache).toMatchObject({ bytes: 0, pages: 0 });
     expect(f.store.getDocumentPacket("document_test")!.status).toBe("completed");
   } finally { await f.close(); }
 }, 30000);
 
-goTest("virtual children recover after losing the processor and its pixel cache", async () => {
+goTest("materialized children recover after losing the processor and its pixel cache", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -593,7 +599,7 @@ goTest("a transient Source read outage defers an acknowledged extraction without
 goTest("an interrupted child upload resumes the accepted split plan", async () => {
   let now = Date.now();
   const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
-  const unavailable = spyOn(f.sourceFiles, "createPdfView").mockRejectedValueOnce(new SourceObjectUnavailableError("S3 write failed"));
+  const unavailable = spyOn(f.sourceFiles, "promoteTemporary").mockRejectedValueOnce(new SourceObjectUnavailableError("S3 write failed"));
 
   try {
     const job = await f.submit(true, false);
@@ -641,6 +647,51 @@ goTest("the Go processor recreates its scratch root before running a durable ext
     await f.runner.run(job);
     expect(f.store.getExtractionJobSummary(job.job_id)?.status).toBe("completed");
   } finally {
+    await f.close();
+  }
+});
+
+goTest("RustFS packet children upload only their selected PDF pages with no warm-cache GETs", async () => {
+  const configuration = testObjectStorage();
+  const namespace = crypto.randomUUID();
+  let trace: { put: ReturnType<typeof spyOn>; get: ReturnType<typeof spyOn>; remove: ReturnType<typeof spyOn> } | undefined;
+
+  const f = await fixture("success", false, false, {
+    createSourceFiles(stateDirectory) {
+      const files = createInstallationSourceFiles({ configuration, namespace, stateDirectory });
+      trace = { put: spyOn(files.objects, "put"), get: spyOn(files.objects, "bytes"), remove: spyOn(files.objects, "delete") };
+
+      return files;
+    },
+  });
+
+  const reader = createInstallationSourceFiles({ configuration, namespace, stateDirectory: f.stateDirectory });
+
+  try {
+    const packet = await f.submit(true, false, false);
+    const parent = f.store.getProcessingSource(packet.job_id)!;
+    const scratch = join(f.stateDirectory, "warm");
+    await reader.resolveProcessingSource(parent.source_file_key, scratch);
+    await f.runner.run(packet);
+
+    expect(f.scheduled).toHaveLength(2);
+    expect(await reader.read(parent.source_file_key)).toBeNull();
+
+    for (const child of f.scheduled) {
+      const source = f.store.getProcessingSource(child.job_id)!;
+      expect(source.source_file_key).toEndWith("/source.pdf");
+      const key = `${configuration.prefix}${namespace}/${source.source_file_key}`;
+      const bytes = await reader.objects.bytes(key);
+      expect((await PDFDocument.load(bytes)).getPageCount()).toBe(1);
+      await f.runner.run(child);
+    }
+
+    expect(f.store.getDocumentPacket(packet.job_id)?.status).toBe("completed");
+    expect(trace?.put).toHaveBeenCalledTimes(3);
+    expect(trace?.get).toHaveBeenCalledTimes(0);
+    expect(trace?.remove).toHaveBeenCalledTimes(3);
+  } finally {
+    await reader.eraseWorkspace(f.workspaceId);
     await f.close();
   }
 });

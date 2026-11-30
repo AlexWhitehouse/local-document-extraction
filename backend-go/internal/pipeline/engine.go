@@ -147,34 +147,11 @@ func (e *Engine) fail(ctx context.Context, b *Bridge, stage string, err error) e
 
 func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, cache *preparationCache, claim json.RawMessage) error {
 	var task struct {
-		Source  string  `json:"source"`
-		Groups  [][]int `json:"groups"`
-		Virtual bool    `json:"virtual"`
+		Source string  `json:"source"`
+		Groups [][]int `json:"groups"`
 	}
 	if err := json.Unmarshal(claim, &task); err != nil {
 		return err
-	}
-	if task.Virtual {
-		if err := b.Call(ctx, "materialize/complete", map[string]any{}, nil); err != nil {
-			return err
-		}
-		keep := make(map[int]bool)
-		for _, group := range task.Groups {
-			for _, page := range group {
-				keep[page] = true
-			}
-		}
-		var excluded []string
-		for page, key := range cache.published {
-			if !keep[page] {
-				excluded = append(excluded, key)
-			}
-		}
-		if e.transport.pages != nil {
-			e.transport.pages.remove(excluded)
-		}
-		cache.handedOff = true
-		return nil
 	}
 	if err := e.transport.clearPreparation(input.Directory, cache); err != nil {
 		return err

@@ -724,15 +724,15 @@ export function createDocumentProcessingStore(
           input.packetId,
           input.round,
         ).changes > 0,
-    failDocumentPacket: (input: { packetId: string; reason: string; errorCode?: string; updatedAt: string }) =>
+    failDocumentPacket: (input: { packetId: string; reason: string; errorCode?: string; expectedStatus?: PacketStatus; updatedAt: string }) =>
       database
         .transaction(() => {
           const changed =
             database
               .query(
-                "UPDATE document_packets SET status='failed',error_code=?,error_message=?,updated_at=? WHERE id=? AND status NOT IN ('completed','failed')",
+                "UPDATE document_packets SET status='failed',error_code=?,error_message=?,updated_at=? WHERE id=? AND status NOT IN ('completed','failed') AND (? IS NULL OR status=?)",
               )
-              .run(input.errorCode ?? "packet_processing_failed", input.reason.slice(0, 2000), input.updatedAt, input.packetId).changes > 0;
+              .run(input.errorCode ?? "packet_processing_failed", input.reason.slice(0, 2000), input.updatedAt, input.packetId, input.expectedStatus ?? null, input.expectedStatus ?? null).changes > 0;
 
           if (!changed) return false;
 
