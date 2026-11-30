@@ -193,6 +193,8 @@ spec:
 
 For an AWS Auto Scaling group, add an `autoscaling:EC2_INSTANCE_TERMINATING` lifecycle hook. In the hook handler, remove the instance from new load balancer traffic, ask the service manager to send `SIGTERM`, and complete the lifecycle action after the process exits. Configure the hook's heartbeat timeout and the service manager's stop timeout above the drain timeout with room for cleanup. Allow established connections to the target to remain open during the drain. [EC2 Auto Scaling lifecycle hooks](https://docs.aws.amazon.com/autoscaling/ec2/userguide/lifecycle-hooks.html)
 
+For systemd, set `KillMode=mixed` to send the initial `SIGTERM` to the Bun main process, which coordinates shutdown of its workers. Set `TimeoutStopSec` above the drain timeout with room for cleanup.
+
 ### Private metrics listener
 
 Set these machine settings in `config.env` or the process environment, then restart the app. For machines added manually, set them in the new machine's configuration as well.
