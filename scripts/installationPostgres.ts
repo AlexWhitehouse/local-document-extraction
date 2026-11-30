@@ -1,12 +1,17 @@
 import { join } from "node:path";
-import { postgresIdentifier, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { parsePostgresUrl, postgresIdentifier, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { isJsonArray, isJsonObject, isString, type JsonValue } from "../shared/json";
 
 type TableCount = { name: string; rows: string };
 
-async function listTables(db: PostgresDatabase) {
+async function requirePublicSchema(db: PostgresDatabase) {
   const schema = await db.get<{ name: string }>("SELECT current_schema() AS name");
 
   if (schema?.name !== "public") throw new Error("Installation data operations require the public PostgreSQL schema.");
+}
+
+async function listTables(db: PostgresDatabase) {
+  await requirePublicSchema(db);
 
   return await db.all<{ name: string }>(
     "SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename COLLATE \"C\"",
@@ -28,7 +33,9 @@ export async function installationTableCounts(db: PostgresDatabase): Promise<Tab
 }
 
 export async function requireEmptyInstallationDatabase(db: PostgresDatabase) {
-  if ((await listTables(db)).length) {
+  await requirePublicSchema(db);
+
+  if ((await databaseInventory(db)).relations.length) {
     throw new Error("The destination PostgreSQL database must be empty. Supply a new database.");
   }
 }
@@ -55,15 +62,12 @@ function postgresTool(binaryDirectory: string, name: string) {
 
 // Keep credentials in the child environment and suppress libpq diagnostics.
 function postgresInvocation(connection: URL) {
-  const url = new URL(connection);
-  const password = url.searchParams.get("password") ?? decodeURIComponent(url.password);
-
-  const user = url.searchParams.get("user") ?? decodeURIComponent(url.username);
+  const url = parsePostgresUrl(connection.href);
+  const password = decodeURIComponent(url.password);
+  const user = decodeURIComponent(url.username);
 
   url.username = "";
   url.password = "";
-  url.searchParams.delete("password");
-  url.searchParams.delete("user");
 
   return { dbname: url.href, env: { PGUSER: user, PGPASSWORD: password, PGAPPNAME: "document-extraction-data" } };
 }
@@ -224,8 +228,113 @@ export async function restoreInstallationPostgres(
   }
 }
 
-export async function eraseRetiredInstallationDatabase(db: PostgresDatabase) {
-  const tables = (await listTables(db)).map(({ name }) => `public.${postgresIdentifier(name)}`);
+type DatabaseRelation = { schema: string; name: string; kind: string; oid: string };
 
-  if (tables.length) await db.run(`TRUNCATE ${tables.join(", ")} RESTART IDENTITY`);
+type DatabaseInventory = { database: string; oid: string; relations: DatabaseRelation[] };
+
+type Retirement = { installation: string; inventory: DatabaseInventory };
+
+async function databaseInventory(db: PostgresDatabase): Promise<DatabaseInventory> {
+  const identity = await db.get<{ database: string; oid: string }>(`
+    SELECT datname AS database, oid::text FROM pg_catalog.pg_database WHERE datname = current_database()
+  `);
+
+  if (!identity) throw new Error("Could not verify the retired PostgreSQL database identity. Data was retained.");
+
+  const relations = await db.all<DatabaseRelation>(`
+    SELECT n.nspname AS schema, c.relname AS name, c.relkind AS kind, c.oid::text
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE left(n.nspname, 3) <> 'pg_' AND n.nspname <> 'information_schema'
+    ORDER BY n.nspname::text COLLATE "C", c.relname::text COLLATE "C"
+  `);
+
+  return { ...identity, relations };
+}
+
+function relationKey({ schema, name, kind }: DatabaseRelation) {
+  return JSON.stringify([schema, name, kind]);
+}
+
+export async function captureInstallationDatabaseInventory(source: PostgresDatabase, destination: PostgresDatabase) {
+  const inventory = await databaseInventory(source);
+  // The destination was created by our migrations. Record only its application
+  // relations, using the original database's identities from the export snapshot.
+  const applicationRelations = new Set((await databaseInventory(destination)).relations.map(relationKey));
+
+  return { ...inventory, relations: inventory.relations.filter((relation) => applicationRelations.has(relationKey(relation))) };
+}
+
+export function parseInstallationDatabaseInventory(value: JsonValue | undefined): DatabaseInventory {
+  if (!isJsonObject(value) || !isString(value.database) || !isString(value.oid) ||
+      !isJsonArray(value.relations) || !value.relations.length) {
+    throw new Error("The old service record has no valid PostgreSQL inventory. Data was retained.");
+  }
+
+  const relations = value.relations.map((entry) => {
+    if (!isJsonObject(entry) || !isString(entry.schema) || !isString(entry.name) ||
+        !isString(entry.kind) || !isString(entry.oid)) {
+      throw new Error("The old service record has an invalid PostgreSQL relation. Data was retained.");
+    }
+
+    return { schema: entry.schema, name: entry.name, kind: entry.kind, oid: entry.oid };
+  });
+
+  return { database: value.database, oid: value.oid, relations };
+}
+
+export async function verifyRetiredInstallationDatabase(db: PostgresDatabase, id: string, record: Retirement) {
+  const expected = record.inventory;
+  const actual = await databaseInventory(db);
+
+  if (actual.database !== expected.database || actual.oid !== expected.oid) {
+    throw new Error("Previous PostgreSQL database no longer matches the finished move. Data was retained.");
+  }
+
+  const relations = new Map(expected.relations.map((relation) => [relationKey(relation), relation.oid]));
+
+  for (const relation of actual.relations) {
+    const key = relationKey(relation);
+
+    if (relations.get(key) !== relation.oid) {
+      throw new Error(`Previous PostgreSQL database has an unexpected or changed relation ${JSON.stringify(relation.schema + "." + relation.name)}. Data was retained.`);
+    }
+
+    relations.delete(key);
+  }
+
+  if (relations.size) throw new Error("Previous PostgreSQL database is missing recorded relations. Data was retained.");
+  const receipt = await db.get<{ relocation_id: string }>("SELECT relocation_id FROM public.installation_retired_database_receipt WHERE singleton");
+
+  if (receipt?.relocation_id === id) return { erased: true };
+
+  const identity = await db.get<{ matches: boolean }>(`
+    SELECT r.maintenance AND r.retired_at IS NOT NULL AND r.maintenance_id = $1 AND s.namespace = $2 AS matches
+    FROM public.source_storage_installation s CROSS JOIN public.installation_runtime r
+    WHERE s.singleton = 1 AND r.singleton
+  `, id, record.installation);
+
+  if (receipt || !identity?.matches) {
+    throw new Error("Previous PostgreSQL database no longer matches the finished move. Data was retained.");
+  }
+
+  return { erased: false };
+}
+
+export async function eraseRetiredInstallationDatabase(db: PostgresDatabase, id: string, record: Retirement) {
+  const tables = record.inventory.relations.flatMap(({ schema, name, kind }) =>
+    kind === "r" || kind === "p" ? [`ONLY ${postgresIdentifier(schema)}.${postgresIdentifier(name)}`] : [],
+  ).join(", ");
+
+  await db.transaction(async (tx) => {
+    if ((await verifyRetiredInstallationDatabase(tx, id, record)).erased) return;
+    await tx.run(`LOCK TABLE ${tables} IN ACCESS EXCLUSIVE MODE`);
+
+    // Check again after taking locks so a replacement of a recorded table
+    // cannot race with truncation. ONLY and RESTRICT exclude other tables.
+    if ((await verifyRetiredInstallationDatabase(tx, id, record)).erased) return;
+    await tx.run("SET LOCAL synchronous_commit = on");
+    await tx.run(`TRUNCATE ${tables} RESTART IDENTITY RESTRICT`);
+    // Keep a durable receipt so retries can finish deleting objects after truncation.
+    await tx.run("INSERT INTO public.installation_retired_database_receipt (singleton, relocation_id) VALUES (true, $1)", id);
+  });
 }

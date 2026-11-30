@@ -142,7 +142,7 @@ async function harness({
       destinations,
       manifest,
       installationProvider: sourceStorage.provider,
-      overridesEnabled: true,
+      overridesEnabled: () => true,
       resolveAddresses: async () => ["10.0.0.5"],
       moves: createWorkspaceSourceObjectMoveHttp({
         moves,

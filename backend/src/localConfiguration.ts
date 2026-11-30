@@ -17,6 +17,17 @@ export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
 
+function configurationBoolean(environment: Environment, name: string, fallback: boolean) {
+  const value = environment[name]?.trim().toLowerCase();
+
+  if (!value) return fallback;
+
+  if (["true", "1", "yes", "on"].includes(value)) return true;
+
+  if (["false", "0", "no", "off"].includes(value)) return false;
+  throw new Error(`${name} must be true or false.`);
+}
+
 export function machineConfigurationEnvironment(): Environment {
   return process.env;
 }
@@ -118,16 +129,7 @@ export function readLocalConfiguration({
     return value;
   };
 
-  const boolean = (name: string, fallback: boolean) => {
-    const value = text(name)?.toLowerCase();
-
-    if (value === undefined) return fallback;
-
-    if (["true", "1", "yes", "on"].includes(value)) return true;
-
-    if (["false", "0", "no", "off"].includes(value)) return false;
-    throw new Error(`${name} must be true or false.`);
-  };
+  const boolean = (name: string, fallback: boolean) => configurationBoolean(env, name, fallback);
 
   const ratio = (name: string, fallback: number) => {
     const value = Number(text(name) ?? fallback);
@@ -308,7 +310,7 @@ export function readLocalConfiguration({
   const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
-  const sourceStorage = readSourceStorageConfiguration(boolean);
+  const sourceStorage = readSourceStorageConfiguration(env);
   const managedServices: ManagedService[] = [];
 
   for (const service of list("DOCUMENT_EXTRACTION_MANAGED_SERVICES")) {
@@ -455,13 +457,11 @@ function providerConcurrency(goModelConcurrency: string | undefined, explicitLoc
  * Source file retention is distinct from processing cleanup: FAILED_SOURCE_RETENTION_MS and
  * SOURCE_RETENTION_SWEEP_INTERVAL_MS govern processing files whose originals are not retained.
  */
-function readSourceStorageConfiguration(
-  boolean: (name: string, fallback: boolean) => boolean,
-): LocalSourceStorageConfiguration {
+export function readSourceStorageConfiguration(environment: Environment): LocalSourceStorageConfiguration {
   return {
     provider: "s3",
-    originalRetentionEnabled: boolean("SOURCE_ORIGINAL_RETENTION_ENABLED", false),
-    workspaceOverridesEnabled: boolean("SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
+    originalRetentionEnabled: configurationBoolean(environment, "SOURCE_ORIGINAL_RETENTION_ENABLED", false),
+    workspaceOverridesEnabled: configurationBoolean(environment, "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
   };
 }
 

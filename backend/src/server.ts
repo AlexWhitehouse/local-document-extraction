@@ -391,7 +391,7 @@ const retainedSourceObjects = createLocalRetainedSourceObjects({
   installation: s3SourceStorage,
   installationObjectStore: localSourceFiles.objects,
   namespace: sourceNamespace,
-  overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  overridesEnabled: () => configuration.sourceStorage.workspaceOverridesEnabled,
   createStore: (storage) => createS3SourceObjectStore(withManagedObjectTrust(storage)),
 });
 
@@ -419,7 +419,7 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   destinations: sourceStorageDestinations,
   manifest: sourceObjectManifest,
   installationProvider: configuration.sourceStorage.provider,
-  overridesEnabled: configuration.sourceStorage.workspaceOverridesEnabled,
+  overridesEnabled: () => configuration.sourceStorage.workspaceOverridesEnabled,
   probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
     moves: localAuth.sourceObjectMoves,
@@ -439,6 +439,8 @@ let failedSourceRetentionMs = configuration.failedSourceRetentionMs;
 const reloadInstallationSettings = async () => {
   const settings = await loadInstallationConfiguration(applicationPostgres);
   failedSourceRetentionMs = settings.failedSourceRetentionMs;
+  // Request handlers and retained object routing share this live policy.
+  Object.assign(configuration.sourceStorage, settings.sourceStorage);
 };
 
 const localSourceFileRetention = createLocalSourceFileRetention({

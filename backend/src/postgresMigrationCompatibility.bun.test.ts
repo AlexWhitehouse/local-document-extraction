@@ -11,7 +11,7 @@ test("stable release tags sort by numeric version while the schema pins full rel
 });
 
 test("all registered rolling migrations follow the declared expand or contract policy", () => {
-  for (const migration of postgresRollingMigrations) checkRollingMigration(migration);
+  for (const migration of postgresRollingMigrations({})) checkRollingMigration(migration);
 });
 
 test("expand migrations can add tables, indexes, optional columns or defaults and backfill data", () => {

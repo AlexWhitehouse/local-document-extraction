@@ -75,7 +75,7 @@ export function createWorkspaceSourceStorageHttp({
   destinations: LocalSourceStorageDestinations;
   manifest: Pick<LocalSourceObjectManifest, "countsByDestination">;
   installationProvider: SourceStorageProvider;
-  overridesEnabled: boolean;
+  overridesEnabled: () => boolean;
   moves?: WorkspaceSourceObjectMoveHttp;
   probe?: (configuration: S3SourceStorageConfiguration) => Promise<void>;
   resolveAddresses?: EndpointAddressLookup;
@@ -92,7 +92,7 @@ export function createWorkspaceSourceStorageHttp({
 
     const data = {
       workspace_id: workspaceId,
-        overrides_enabled: overridesEnabled,
+        overrides_enabled: overridesEnabled(),
         installation_provider: installationProvider,
         override: current && publicOverride(current, await credentialStatus(destinations, current)),
       previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
@@ -204,7 +204,7 @@ export function createWorkspaceSourceStorageHttp({
           return await represent(workspaceId, await destinations.current(workspaceId));
         }
 
-        if (!overridesEnabled)
+        if (!overridesEnabled())
           throw new HttpError(
             409,
             "source_storage_overrides_disabled",

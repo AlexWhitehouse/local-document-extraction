@@ -8,6 +8,7 @@ import { betterAuth } from "better-auth";
 import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
+import { configureSourceStorage } from "../../scripts/sourceStorageSetup";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
@@ -20,7 +21,7 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, postgresIdentifier } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -50,6 +51,47 @@ const leaseMs = 1_400;
 const taskIntervalMs = 240;
 
 const integration = test.skipIf(!configuration.postgresUrl || !configuration.objectStorage || !configuration.auth.secret);
+
+test.each(["%75ser", "password", "connectionString", "passfile", "service", "servicefile"])(
+  "rejects the PostgreSQL credential parameter %s before creating an application pool", (name) => {
+    const url = new URL(`postgres://owner@localhost/documents?${name}=fixture`);
+
+    expect(() => parsePostgresUrl(url.href)).toThrow("Put PostgreSQL credentials in the URL authority");
+    expect(() => createApplicationPostgresPool(url, "fixture-secret", 1)).toThrow("Put PostgreSQL credentials in the URL authority");
+  },
+);
+
+integration("the application pool refuses a different effective PostgreSQL role", async () => {
+  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
+  const secret = configuration.auth.secret!;
+  const app = createApplicationPostgresPool(pg.url, secret, 1);
+  const otherRole = `test_role_${crypto.randomUUID().replaceAll("-", "")}`;
+  const otherIdentifier = postgresIdentifier(otherRole);
+
+  try {
+    await migratePostgresInstallation(pg.url, secret, {});
+    const identity = await postgresDatabase(app).get<{ role: string }>("SELECT current_user AS role");
+    expect(identity?.role).toMatch(/^de_app_/);
+    await pg.pool.query(`CREATE ROLE ${otherIdentifier}; GRANT ${otherIdentifier} TO ${postgresIdentifier(identity!.role)}`);
+    const url = new URL(pg.url);
+    url.searchParams.set("options", `${url.searchParams.get("options")} -c role=${otherRole}`);
+    const mismatched = createApplicationPostgresPool(url, secret, 1);
+
+    try {
+      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
+    } finally {
+      await mismatched.end();
+    }
+  } finally {
+    await app.end();
+
+    try {
+      await pg.pool.query(`DROP ROLE IF EXISTS ${otherIdentifier}`);
+    } finally {
+      await pg.close();
+    }
+  }
+});
 
 async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
   const deadline = Date.now() + timeout;
@@ -409,7 +451,7 @@ async function fixture({
     }, "a completed job");
 
     return {
-      db, pg, machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close,
+      db, pg, machines, migrate, start, startUpload, submit, submitRequest, job, completed, cookie: user.cookie, signUp, close, environment,
       listener: (machineId: string) => postgresDatabase(app).get<{ pid: number }>(
         "SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'", `de-events:${machineId}`,
       ),
@@ -427,6 +469,84 @@ async function fixture({
     throw error;
   }
 }
+
+integration("the rolling migration seeds the shared Source policy from the upgrading machine once", async () => {
+  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
+  const secret = configuration.auth.secret!;
+
+  try {
+    await migratePostgresInstallation(pg.url, secret, {});
+    await pg.pool.query(`
+      DELETE FROM installation_schema_migrations WHERE version = 27;
+      UPDATE installation_settings SET settings = settings - 'SOURCE_ORIGINAL_RETENTION_ENABLED'
+        - 'SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED';
+    `);
+
+    await migratePostgresInstallation(pg.url, secret, {
+      SOURCE_ORIGINAL_RETENTION_ENABLED: "yes", SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED: "off",
+    });
+    await migratePostgresInstallation(pg.url, secret, {
+      SOURCE_ORIGINAL_RETENTION_ENABLED: "false", SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED: "true",
+    });
+
+    expect(await postgresDatabase(pg.pool).get(`
+      SELECT settings->>'SOURCE_ORIGINAL_RETENTION_ENABLED' AS retention,
+        settings->>'SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED' AS overrides FROM installation_settings
+    `)).toEqual({ retention: "true", overrides: "false" });
+  } finally {
+    await pg.close();
+  }
+});
+
+integration("new and running machines use shared original retention and Workspace bucket settings", async () => {
+  const f = await fixture();
+  const config = z.object({ sourceStorage: z.object({ retainsOriginals: z.boolean() }) });
+  const bucket = z.object({ overrides_enabled: z.boolean() });
+
+  const overridesAt = async (url: string) => bucket.parse(await (await fetch(
+    url + `/v1/workspaces/${workspace}/source-storage`, { headers: { cookie: f.cookie, origin: url } },
+  )).json()).overrides_enabled;
+
+  const retainsAt = async (url: string) => config.parse(await (await fetch(url + "/v1/config")).json()).sourceStorage.retainsOriginals;
+
+  try {
+    const a = await f.start("storage-a");
+    await until(() => f.listener(a.id), "A's settings listener");
+    const answers = ["yes", "no"];
+    await configureSourceStorage({ ask: async () => answers.shift() ?? "", say: () => {} }, f.environment);
+    await until(() => retainsAt(a.url), "A to enable original retention");
+
+    const b = await f.start("storage-b", {
+      SOURCE_ORIGINAL_RETENTION_ENABLED: "false", SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED: "true",
+    });
+
+    expect(await retainsAt(b.url)).toBe(true);
+    expect(await overridesAt(a.url)).toBe(false);
+    expect(await overridesAt(b.url)).toBe(false);
+
+    const kept = await f.submit(b.url);
+    (await f.waitForCall(0)).resolve("retained original");
+    await f.completed(kept);
+    const original = await fetch(b.url + `/v1/jobs/${kept}/source`, { headers: f.api });
+    expect(original.status).toBe(200);
+    expect(await original.text()).toStartWith("%PDF-");
+
+    await until(() => f.listener(b.id), "B's settings listener");
+    await b.manage("config", "set", "SOURCE_ORIGINAL_RETENTION_ENABLED=false", "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=true");
+    await until(async () => !await retainsAt(a.url) && !await retainsAt(b.url), "both machines to disable retention");
+    expect(await overridesAt(a.url)).toBe(true);
+    expect(await overridesAt(b.url)).toBe(true);
+    const discarded = await f.submit(a.url);
+    (await f.waitForCall(1)).resolve("discarded original");
+    await f.completed(discarded);
+    expect((await fetch(a.url + `/v1/jobs/${discarded}/source`, { headers: f.api })).status).toBe(404);
+    const retained = await fetch(a.url + `/v1/jobs/${kept}/source`, { headers: f.api });
+    expect(retained.status).toBe(200);
+    await retained.body?.cancel();
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 integration("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
   const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);

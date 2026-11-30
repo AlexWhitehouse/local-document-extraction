@@ -19,7 +19,7 @@ import { collectDataConfiguration, type SetupPrompt } from "./installerConfigura
 import { installationDataBinaries } from "./installationDataBinaries";
 import { copyInstallationObjects, installationObjectInventory, measureInstallationObjectCopy, reconcileInstallationObjects } from "./installationMoveObjects";
 import { installationObjectNamespace, installationObjectStore } from "./installationObjects";
-import { dumpInstallationPostgres, installationTableCounts, requireEmptyInstallationDatabase, restoreInstallationPostgres, verifyInstallationTableCounts } from "./installationPostgres";
+import { captureInstallationDatabaseInventory, dumpInstallationPostgres, installationTableCounts, requireEmptyInstallationDatabase, restoreInstallationPostgres, verifyInstallationTableCounts } from "./installationPostgres";
 import { writeInstallationRecoveryKit } from "./installationRecovery";
 import { checkServiceConnections, startManagedServices } from "./managedServices";
 import { stopManagedServices } from "./managedServiceProcesses";
@@ -249,13 +249,17 @@ export async function moveInstallationData(
           maintenance = true;
           prompt.say("Maintenance started. Waiting for registered machines and active work…");
           await awaitMaintenance(original, id, machines, signal);
-          await withPostgresExportSnapshot(sourceUrl, async (snapshotDb, snapshot) => {
+
+          const databaseInventory = await withPostgresExportSnapshot(sourceUrl, async (snapshotDb, snapshot) => {
             const rows = await installationTableCounts(snapshotDb);
 
             await restoreInstallationPostgres(binaries, targetUrl, destination,
               dumpInstallationPostgres(binaries, sourceUrl, snapshot, signal), signal);
             verifyInstallationTableCounts(rows, await installationTableCounts(destination));
+
+            return captureInstallationDatabaseInventory(snapshotDb, destination);
           });
+
           await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);
           await destination.transaction(async (tx) => {
             await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", sourceObjectDestination(targetObjects));
@@ -291,7 +295,7 @@ export async function moveInstallationData(
             }
           }
 
-          const record = { installation: namespace, previous, nextPostgresUrl: targetUrl.href };
+          const record = { installation: namespace, inventory: databaseInventory, previous, nextPostgresUrl: targetUrl.href };
           const vault = installationMoveHistoryVault(modelCredentialKey);
 
           await writePrivateFile(history, vault.encrypt(id, JSON.stringify(record)));

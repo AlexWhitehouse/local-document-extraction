@@ -155,7 +155,7 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
             throw new SourceObjectDestinationError(
               `S3 storage settings changed, but ${pending} retained original(s) or unfinished deletion(s) still depend on the previous destination. ` +
                 "Restore the previous endpoint, bucket, prefix and addressing style (credentials may change). " +
-                "To stop keeping new originals there, set SOURCE_ORIGINAL_RETENTION_ENABLED=false instead. " +
+                "To stop keeping new originals there, run document-extraction config set SOURCE_ORIGINAL_RETENTION_ENABLED=false. " +
                 "To leave that destination, first give each Workspace stored there its own bucket and move its originals " +
                 "(Workspaces → Original document storage), or delete the Documents stored there, then let background cleanup finish.",
             );

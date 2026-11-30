@@ -9,7 +9,7 @@ import type { SetupPrompt } from "./installerConfiguration";
 import { installationDataBinaries } from "./installationDataBinaries";
 import { installationMoveHistoryVault } from "./installationMove";
 import { installationObjectStore } from "./installationObjects";
-import { eraseRetiredInstallationDatabase } from "./installationPostgres";
+import { eraseRetiredInstallationDatabase, parseInstallationDatabaseInventory, verifyRetiredInstallationDatabase } from "./installationPostgres";
 import { stopManagedServices } from "./managedServiceProcesses";
 import { startManagedServices } from "./managedServices";
 import type { Installation } from "./manageInstallation";
@@ -31,7 +31,11 @@ function parseRetirement(raw: string) {
     previous[name] = setting;
   }
 
-  return { installation: value.installation, nextPostgresUrl: value.nextPostgresUrl, previous, erased: value.erased === true, confirmed: value.confirmed === true };
+  return {
+    installation: value.installation, nextPostgresUrl: value.nextPostgresUrl, previous,
+    inventory: parseInstallationDatabaseInventory(value.inventory),
+    erased: value.erased === true, confirmed: value.confirmed === true,
+  };
 }
 
 async function installationMoveRetirements(configFile: string, vault: ReturnType<typeof installationMoveHistoryVault>) {
@@ -97,6 +101,17 @@ export async function finishInstallationMove(
 
   if ((await prompt.ask("Delete the previous data? [y/N]")).trim().toLowerCase() !== "y") return;
 
+  for (const { id, record, config, postgresUrl } of records) {
+    if (record.erased) continue;
+    signal.throwIfAborted();
+
+    if (config.managedServices.length) {
+      await startManagedServices(config, await installationDataBinaries(installation, config.managedServices));
+    }
+
+    await withPostgresDataOperation(postgresUrl, (db) => verifyRetiredInstallationDatabase(db, id, record));
+  }
+
   // Persist every verified receipt before erasing anything. One old database
   // may hold the receipt needed to retire another previous service set.
   for (const { id, record, path } of records) {
@@ -109,21 +124,8 @@ export async function finishInstallationMove(
     const { managedServices, serviceStateDirectory } = config;
 
     if (!record.erased) {
-      if (managedServices.length) {
-        await startManagedServices(config, await installationDataBinaries(installation, managedServices));
-      }
-
       await withPostgresDataOperation(postgresUrl, async (db) => {
-        const identity = await db.get<{ namespace: string; maintenance_id: string }>(`
-          SELECT s.namespace, r.maintenance_id
-          FROM source_storage_installation s CROSS JOIN installation_runtime r
-          WHERE s.singleton = 1 AND r.singleton
-        `);
-
-        if (identity && (identity.namespace !== record.installation || identity.maintenance_id !== id)) {
-          throw new Error("Previous services no longer match the finished move. Data was retained.");
-        }
-
+        await eraseRetiredInstallationDatabase(db, id, record);
         const store = installationObjectStore(objectStorage);
 
         for await (const { key } of store.list(objectStorage.prefix + record.installation + "/")) {
@@ -131,9 +133,6 @@ export async function finishInstallationMove(
           await store.delete(key);
         }
 
-        // A missing runtime and namespace can occur after an interrupted
-        // finish already truncated the old database.
-        if (identity) await eraseRetiredInstallationDatabase(db);
         await writePrivateFile(path, vault.encrypt(id, JSON.stringify({ ...record, erased: true })));
       });
     }
