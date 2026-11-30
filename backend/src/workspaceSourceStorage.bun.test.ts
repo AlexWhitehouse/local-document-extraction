@@ -681,6 +681,7 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   tenant.state.down = true;
 
   let pending = false;
+  let databaseAvailable = false;
 
   const deletion = createLocalWorkspaceDeletion({
     sourceFileStore: h.sourceFiles,
@@ -688,6 +689,9 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
     productStoreRegistry: h.registry,
     sourceObjectManifest: h.manifest,
     hasPendingSourceObjects: h.manifest.hasWorkspaceObjects,
+    eraseWorkspacePostgresData: async () => {
+      if (!databaseAvailable) throw new Error("PostgreSQL unavailable");
+    },
     sourceStorageDestinations: h.destinations,
     workspaceControl: workspaceControlFixture({
       assertWorkspaceDeletion: async () => {},
@@ -716,6 +720,9 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   expect(tenant.objects.size).toBe(0);
   expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
   expect(await h.destinations.get(destinationId)).toBeNull();
+  await expect(deletion.eraseRevokedWorkspace(WORKSPACE_ID)).rejects.toThrow("PostgreSQL unavailable");
+  expect(pending).toBe(true);
+  databaseAvailable = true;
   await deletion.reconcileInterruptedDeletions();
   expect(pending).toBe(false);
 });

@@ -169,7 +169,7 @@ export function createWorkspaceSourceObjectMoveHttp({
     waiting: move.waiting,
     next_attempt_at: move.status === "running" && move.attempts > 0 ? move.next_attempt_at : null,
     message: move.message,
-    failures: (await moves.failures(move.id, FAILURE_LIMIT)).map((failure) => ({
+    failures: (await moves.failures(move.workspace_id, move.id, FAILURE_LIMIT)).map((failure) => ({
       kind: FAILURE_KINDS[failure.owner_kind],
       id: failure.owner_id,
       name: failure.name,

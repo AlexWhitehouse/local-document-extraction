@@ -60,7 +60,7 @@ export type LocalSourceObjectMoves = {
   /** The running move, or the most recent finished one. */
   latest(workspaceId: string): Promise<SourceObjectMove | null>;
   get(moveId: string): Promise<SourceObjectMove | null>;
-  failures(moveId: string, limit: number): Promise<SourceObjectMoveFailure[]>;
+  failures(workspaceId: string, moveId: string, limit: number): Promise<SourceObjectMoveFailure[]>;
   hasFailed(input: { moveId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): Promise<boolean>;
   cancel(workspaceId: string): Promise<boolean>;
   listDue(input: { now: string; limit: number }): Promise<SourceObjectMove[]>;
@@ -136,8 +136,8 @@ export function createLocalSourceObjectMoves({
     latest: async (workspaceId) =>
       await database.forWorkspace(workspaceId).get<SourceObjectMove>("SELECT * FROM source_object_moves WHERE workspace_id = $1 ORDER BY status = 'running' DESC, started_at DESC LIMIT 1", workspaceId),
     get,
-    failures: async (moveId, limit) =>
-      await (await forMove(moveId))?.all<SourceObjectMoveFailure>("SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = $1 ORDER BY created_at DESC, owner_id LIMIT $2", moveId, limit) ?? [],
+    failures: (workspaceId, moveId, limit) =>
+      database.forWorkspace(workspaceId).all<SourceObjectMoveFailure>("SELECT owner_kind, owner_id, name, message FROM source_object_move_failures WHERE move_id = $1 ORDER BY created_at DESC, owner_id LIMIT $2", moveId, limit),
     hasFailed: async ({ moveId, ownerKind, ownerId }) =>
       Boolean(
         await (await forMove(moveId))?.get("SELECT 1 FROM source_object_move_failures WHERE move_id = $1 AND owner_kind = $2 AND owner_id = $3", moveId, ownerKind, ownerId),
