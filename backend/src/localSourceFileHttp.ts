@@ -27,7 +27,7 @@ export async function handleRetainedSourceFileRead({
 }): Promise<Response> {
   const noStore = { "cache-control": "private, no-store" };
 
-  return await withAuthorizedProductStore(product, request, async ({ store }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, workspace }) => {
     const owner = packet ? await store.getDocumentPacket(jobId) : await store.getExtractionJobSummary(jobId);
 
     if (!owner) return errorResponse(404, "not_found", "Document not found", noStore);
@@ -55,7 +55,7 @@ export async function handleRetainedSourceFileRead({
       "x-content-type-options": "nosniff",
     });
 
-    const read = await openRetainedSource(retained, product);
+    const read = await openRetainedSource(retained, product, { workspaceId: workspace.id });
 
     if (!read.ok) return read.reason === "missing" ? missing() : unavailable();
     headers.set("content-length", String(read.size));

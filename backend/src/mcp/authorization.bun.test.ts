@@ -360,9 +360,11 @@ test.each(["template", "tag"] as const)("destructive approval rechecks the %s af
   try {
     await store.createTemplate({ templateId, name: "Original", description: null, fields: STARTER_INVOICE_FIELDS, tags: ["original"], createdAt: "2026-01-01" });
     const tag = (await store.listTemplateTags()).find(({ name }) => name === "original")!;
+
     const request = target === "template"
       ? { action: "template.delete", template_id: templateId, expected_version: 1 }
       : { action: "tag.delete", tag_id: tag.id, expected_name: tag.name };
+
     const proposal = await output(await app.mcp(token.access_token, "request_action_approval", { operation_id: "delete-edited-target", request }));
     const approvalId = z.string().parse(proposal.request_id);
     const approval = Promise.withResolvers<Response>();
@@ -375,6 +377,7 @@ test.each(["template", "tag"] as const)("destructive approval rechecks the %s af
 
       while (true) {
         if (await db.get("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))")) break;
+
         if (performance.now() >= deadline) throw new Error("Approval did not wait for the Template write lock");
         await Bun.sleep(5);
       }
@@ -693,7 +696,7 @@ test("a product commit survives a lost control completion and a restarted operat
   const args = { operation_id: "restart-template-once", template: { name: "Receipt", fields: [{ name: "total", data_type: "number", description: "Total" }] } };
   const created = await output(await app.mcp(token.access_token, "create_template", args));
   await app.database.admin.run("UPDATE mcp_operations SET status = 'executing', result_json = NULL WHERE action = 'template.create'");
-  createMcpOperationStore(app.database);
+  await createMcpOperationStore(app.database).recoverInterrupted();
   const recovered = await output(await app.mcp(token.access_token, "create_template", args));
   expect(z.string().parse(recovered.template_id)).toBe(z.string().parse(created.template_id));
   const templates = await output(await app.mcp(token.access_token, "list_templates"));
@@ -728,9 +731,11 @@ test("concurrent operation preparation replays identical inputs and rejects chan
   const app = await fixture();
   await app.connect("workspace:read documents:submit");
   const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
-  const operations = createMcpOperationStore(app.database);
+  const operations = createMcpOperationStore(app.database.forWorkspace(app.workspace.id));
+
   const prepare = (source: string) =>
     operations.prepare(actorFor(grant), "document.submit", "concurrent-retry", { source_ref: source }, false);
+
   const results = await Promise.all(Array.from({ length: 8 }, () => prepare("same-source")));
 
   expect(new Set(results.map(({ id }) => id)).size).toBe(1);
@@ -741,7 +746,7 @@ test("operation status recovers an accepted submission after restart without sub
   const app = await fixture();
   const token = await app.connect("workspace:read documents:submit");
   const grant = (await app.auth.mcp!.grants.list(app.userId))[0]!;
-  const operations = createMcpOperationStore(app.database);
+  const operations = createMcpOperationStore(app.database.forWorkspace(app.workspace.id));
   const operation = await operations.prepare(actorFor(grant), "document.submit", "accepted-before-restart", { source_ref: "uploaded-source" }, false);
   expect(await operations.claim(operation.id)).toBe(true);
   const lease = app.registry.acquire({ workspaceId: app.workspace.id })!;
@@ -753,7 +758,7 @@ test("operation status recovers an accepted submission after restart without sub
       sourceFilePageCount: 1, submittedAt: new Date().toISOString() });
   } finally { lease.release(); }
 
-  createMcpOperationStore(app.database);
+  await createMcpOperationStore(app.database).recoverInterrupted();
   const recovered = await output(await app.mcp(token.access_token, "get_operation", { request_id: operation.id }));
   expect(recovered.status).toBe("completed");
   expect(recovered.result).toEqual({ job_id: operation.id, status: "queued" });

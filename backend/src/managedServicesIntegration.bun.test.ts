@@ -42,6 +42,7 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
       await withWorkspaceTransaction(app, workspace, async (client) => {
         await client.query("INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash) VALUES ($1, 'Workspace', '', $2, $1)", [workspace, user.id]);
         await client.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', '')", [workspace, user.id]);
+
         const seed = `
           INSERT INTO workspace_product_bootstraps VALUES ($1, '');
           INSERT INTO workspace_deletion_intents VALUES ($1, '');
@@ -81,6 +82,7 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
       WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT a.attisdropped
         AND (a.attname = 'workspace_id' OR (c.relname = 'workspaces' AND a.attname = 'id'))
     `);
+
     const controls = [...postgresWorkspaceControlTables, "workspaces"];
     let testedControlTables = 0;
 
@@ -137,6 +139,7 @@ test.skipIf(!postgresUrl)("the PostgreSQL pool respects the machine cap and leav
     const { rows: [settings] } = await fixture.pool.query<{ name: string; setting: string }>(
       "SELECT name, setting FROM pg_settings WHERE name = 'max_connections'",
     );
+
     const capacity = Number(settings?.setting);
 
     expect(await readPostgresApplicationConnectionLimit(fixture.url, 3)).toBe(3);

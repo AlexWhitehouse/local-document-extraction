@@ -165,6 +165,7 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
   const access = createLocalAccountAccess(database, settings);
 
   const scoped = (input: { workspaceId: string }) => database.forWorkspace(input.workspaceId);
+
   const decorate = async (invitation: WorkspaceInvitationRow) =>
     invitationEmailFields(database.forWorkspace(invitation.workspace_id), invitation, settings.baseURL ?? "http://127.0.0.1:8787");
 
@@ -504,6 +505,7 @@ async function createWorkspaceRecord(
   input: { userId: string; name?: string; bootstrapProductData?: boolean },
 ): Promise<CreatedLocalWorkspace> {
   const workspaceId = newId("workspace");
+
   return database.forWorkspace(workspaceId).transaction(async (database) => {
     const createdAt = nowIso();
     const name = input.name?.trim() || "New Workspace";

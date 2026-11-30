@@ -49,6 +49,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
       const scope = await authorization.database.get<{ workspace_id: string | null }>(
         "SELECT mcp_approval_workspace_for_user($1, $2) AS workspace_id", operationId, session.id,
       );
+
       const operation = scope?.workspace_id && await createMcpOperationStore(authorization.database.forWorkspace(scope.workspace_id)).get(operationId);
       const grant = operation && await authorization.grants.get(operation.grant_id, operation.workspace_id);
 

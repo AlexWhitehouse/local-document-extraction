@@ -50,16 +50,16 @@ export type LocalSourceObjectManifest = {
     byteSize?: number;
   }): Promise<void>;
   /** The destination recorded when the object's upload was prepared, or null once its entry is gone. */
-  destinationOf(objectKey: string): Promise<string | null>;
+  destinationOf(objectKey: string, workspaceId?: string): Promise<string | null>;
   entry(objectKey: string): Promise<SourceObjectManifestEntry | null>;
   /** Linked originals of one Workspace, by destination. */
   usageByDestination(workspaceId: string): Promise<Map<string, SourceObjectDestinationUsage>>;
   /** Unfinished entries that still depend on each destination. */
-  countsByDestination(): Promise<Map<string, number>>;
+  countsByDestination(workspaceId?: string): Promise<Map<string, number>>;
   /** Records that a committed owner references the object; only a preparing object can be linked. */
-  link(input: { objectKey: string }): Promise<boolean>;
+  link(input: { objectKey: string; workspaceId?: string }): Promise<boolean>;
   /** `notBefore` keeps the object for reads that opened it before it was replaced. */
-  markDeleting(input: { objectKey: string; notBefore?: string }): Promise<void>;
+  markDeleting(input: { objectKey: string; workspaceId?: string; notBefore?: string }): Promise<void>;
   markJobDeleting(input: { workspaceId: string; jobId: string }): Promise<void>;
   markOwnerDeleting(input: { workspaceId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): Promise<void>;
   markWorkspaceDeleting(input: { workspaceId: string }): Promise<void>;
@@ -82,7 +82,9 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
   const recordedDestination = async (database: PostgresDatabase) =>
     (await database.get<{ destination: string | null }>("SELECT destination FROM source_storage_installation WHERE singleton = 1"))?.destination ?? null;
 
-  async function forObject(objectKey: string) {
+  async function forObject(objectKey: string, workspaceId?: string) {
+    if (workspaceId !== undefined) return database.forWorkspace(workspaceId);
+
     const scope = await database.get<{ workspace_id: string | null }>(
       "SELECT source_object_workspace($1) AS workspace_id", objectKey,
     );
@@ -143,8 +145,8 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
       await database.forWorkspace(workspaceId).run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
          VALUES ($1, $2, $3, $4, $5, 'preparing', $6, $7, 0, NULL, $8)`, objectKey, destinationId, workspaceId, ownerKind, ownerId, at, at, byteSize ?? null);
     },
-    destinationOf: async (objectKey) =>
-      (await (await forObject(objectKey))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
+    destinationOf: async (objectKey, workspaceId) =>
+      (await (await forObject(objectKey, workspaceId))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
     entry: async (objectKey) =>
       (await (await forObject(objectKey))?.get<SourceObjectManifestEntry>(`${ENTRY_SELECT} WHERE object_key = $1`, objectKey)) ?? null,
     usageByDestination: async (workspaceId) =>
@@ -156,18 +158,22 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
             { originals: row.originals, bytes: row.bytes, unknownSize: row.unknown_size },
           ]),
       ),
-    countsByDestination: async () =>
+    countsByDestination: async (workspaceId) =>
       new Map(
-        (await database.all<{ destination_id: string; count: number }>("SELECT * FROM count_source_objects_by_destination()"))
+        (await (workspaceId === undefined
+          ? database.all<{ destination_id: string; count: number }>("SELECT * FROM count_source_objects_by_destination()")
+          : database.forWorkspace(workspaceId).all<{ destination_id: string; count: number }>(
+            "SELECT destination_id, COUNT(*)::integer AS count FROM source_object_manifest GROUP BY destination_id",
+          )))
           .map((row) => [row.destination_id, row.count]),
       ),
-    link: async ({ objectKey }) => {
-      const workspace = await forObject(objectKey);
+    link: async ({ objectKey, workspaceId }) => {
+      const workspace = await forObject(objectKey, workspaceId);
 
       return workspace ? await workspace.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $1 WHERE object_key = $2 AND phase = 'preparing'", nowIso(), objectKey) > 0 : false;
     },
-    markDeleting: async ({ objectKey, notBefore }) => {
-      const workspace = await forObject(objectKey);
+    markDeleting: async ({ objectKey, workspaceId, notBefore }) => {
+      const workspace = await forObject(objectKey, workspaceId);
 
       if (workspace) await setPhaseAt(workspace, notBefore ?? nowIso(), "object_key = $3", objectKey);
     },

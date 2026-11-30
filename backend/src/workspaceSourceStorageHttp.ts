@@ -91,7 +91,7 @@ export function createWorkspaceSourceStorageHttp({
         overrides_enabled: overridesEnabled,
         installation_provider: installationProvider,
         override: current && publicOverride(current, await credentialStatus(destinations, current)),
-        previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination()),
+        previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
       },
       { headers },
     );

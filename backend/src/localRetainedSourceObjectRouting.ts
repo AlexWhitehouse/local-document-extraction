@@ -25,7 +25,7 @@ export type HeldRetainedObjectDestination = RetainedObjectDestination & { releas
 
 /** Remote retained originals: each object is read and deleted in the bucket its upload was prepared for. */
 export type LocalRetainedSourceObjects = {
-  store: Pick<SourceObjectStore, "open">;
+  store: { open(key: string, workspaceId?: string): ReturnType<SourceObjectStore["open"]> };
   manifest: Pick<
     LocalSourceObjectManifest,
     "prepare" | "link" | "markDeleting" | "markJobDeleting" | "markOwnerDeleting" | "markWorkspaceDeleting"
@@ -33,12 +33,12 @@ export type LocalRetainedSourceObjects = {
   /** Where this Workspace's new originals go, held until released, or null when it has no remote storage. */
   destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
   /** The bucket an existing object lives in, so derived originals can stay beside it. */
-  destinationOf(objectKey: string): Promise<RetainedObjectDestination | null>;
+  destinationOf(objectKey: string, workspaceId?: string): Promise<RetainedObjectDestination | null>;
   /**
    * Reserves a remote read slot in the object's bucket, so one slow bucket cannot use up reads for
    * every Workspace. Returns null when that bucket is at its limit.
    */
-  acquireRead(objectKey: string): Promise<(() => void) | null>;
+  acquireRead(objectKey: string, workspaceId?: string): Promise<(() => void) | null>;
 };
 
 export type SourceObjectStoreFactory = (configuration: S3SourceStorageConfiguration) => SourceObjectStore;
@@ -71,7 +71,7 @@ export function createLocalRetainedSourceObjects({
   maxConcurrentReads?: number;
 }): LocalRetainedSourceObjects & {
   /** The store for a destination ID; throws when the destination is gone or its credentials are unreadable. */
-  storeFor(destinationId: string): Promise<SourceObjectStore>;
+  storeFor(destinationId: string, workspaceId?: string): Promise<SourceObjectStore>;
   /** Destinations an in-flight upload holds; cleanup must keep them. */
   heldDestinations(): ReadonlySet<string>;
 } {
@@ -80,14 +80,14 @@ export function createLocalRetainedSourceObjects({
   const holds = new Map<string, number>();
   const installationStore = installationObjectStore ?? (installation ? createStore(installation) : null);
 
-  const storeFor = async (destinationId: string): Promise<SourceObjectStore> => {
+  const storeFor = async (destinationId: string, workspaceId?: string): Promise<SourceObjectStore> => {
     if (destinationId === INSTALLATION_DESTINATION_ID) {
       if (!installationStore) throw new SourceObjectUnavailableError("Installation object storage is not configured");
 
       return installationStore;
     }
 
-    const destination = await destinations?.get(destinationId);
+    const destination = await destinations?.get(destinationId, workspaceId);
 
     if (!destination) {
       clients.delete(destinationId);
@@ -112,38 +112,38 @@ export function createLocalRetainedSourceObjects({
     return store;
   };
 
-  const target = (id: string, prefix: string): RetainedObjectDestination => ({
+  const target = (id: string, prefix: string, workspaceId?: string): RetainedObjectDestination => ({
     id,
-    store: { put: async (input) => (await storeFor(id)).put(input) },
+    store: { put: async (input) => (await storeFor(id, workspaceId)).put(input) },
     keyFor: (input) => retainedObjectKey({ prefix, namespace, ...input }),
     documentKeyFor: (input) => evaluationDocumentObjectKey({ prefix, namespace, ...input }),
   });
 
-  const recordedDestination = async (objectKey: string) => await manifest.destinationOf(objectKey) ?? INSTALLATION_DESTINATION_ID;
+  const recordedDestination = async (objectKey: string, workspaceId?: string) => await manifest.destinationOf(objectKey, workspaceId) ?? INSTALLATION_DESTINATION_ID;
 
-  const destinationById = async (destinationId: string): Promise<RetainedObjectDestination | null> => {
+  const destinationById = async (destinationId: string, workspaceId?: string): Promise<RetainedObjectDestination | null> => {
     if (destinationId === INSTALLATION_DESTINATION_ID)
       return installation ? target(INSTALLATION_DESTINATION_ID, installation.prefix) : null;
-    const destination = await destinations?.get(destinationId);
+    const destination = await destinations?.get(destinationId, workspaceId);
 
-    return destination ? target(destination.id, destination.location.prefix) : null;
+    return destination ? target(destination.id, destination.location.prefix, destination.workspaceId) : null;
   };
 
   return {
-    store: { open: async (key) => (await storeFor(await recordedDestination(key))).open(key) },
+    store: { open: async (key, workspaceId) => (await storeFor(await recordedDestination(key, workspaceId), workspaceId)).open(key) },
     manifest,
     storeFor,
     heldDestinations: () => new Set(holds.keys()),
     destinationFor: async (workspaceId) => {
       const own = overridesEnabled ? await destinations?.current(workspaceId) : null;
-      const chosen = own ? target(own.id, own.location.prefix) : await destinationById(INSTALLATION_DESTINATION_ID);
+      const chosen = own ? target(own.id, own.location.prefix, workspaceId) : await destinationById(INSTALLATION_DESTINATION_ID);
 
       return chosen && { ...chosen, release: increment(holds, chosen.id) };
     },
     // An existing object's own manifest entry already keeps its destination alive.
-    destinationOf: async (objectKey) => await destinationById(await recordedDestination(objectKey)),
-    acquireRead: async (objectKey) => {
-      const destinationId = await recordedDestination(objectKey);
+    destinationOf: async (objectKey, workspaceId) => await destinationById(await recordedDestination(objectKey, workspaceId), workspaceId),
+    acquireRead: async (objectKey, workspaceId) => {
+      const destinationId = await recordedDestination(objectKey, workspaceId);
 
       if ((activeReads.get(destinationId) ?? 0) >= maxConcurrentReads) return null;
 

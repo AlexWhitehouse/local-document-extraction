@@ -185,6 +185,7 @@ export function createPostgresWorkspaceTemplateStore(workspace: ReturnType<typeo
     }),
     deleteTemplate: ({ templateId, deletedAt }: { templateId: string; deletedAt: string }, assertCurrent?: () => Promise<void>) => mutate(async (db) => {
       await assertCurrent?.();
+
       const deleted = await db.run(
         "UPDATE templates SET status = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1 AND deleted_at IS NULL",
         templateId, deletedAt,

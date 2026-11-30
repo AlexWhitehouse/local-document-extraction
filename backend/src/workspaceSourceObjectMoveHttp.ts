@@ -57,7 +57,7 @@ export function createWorkspaceSourceObjectMoveHttp({
   sourceObjects: {
     destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
     /** Throws when the destination's credentials can't be read. */
-    storeFor(destinationId: string): Promise<Pick<SourceObjectStore, "open">>;
+    storeFor(destinationId: string, workspaceId: string): Promise<Pick<SourceObjectStore, "open">>;
   };
   /** The installation's own bucket, if it has one. */
   installation: S3SourceStorageLocation | undefined;
@@ -74,7 +74,7 @@ export function createWorkspaceSourceObjectMoveHttp({
 
     if (target) {
       try {
-        await sourceObjects.storeFor(target.id);
+        await sourceObjects.storeFor(target.id, workspaceId);
       } catch {
         unavailableReason = "credentials_unavailable";
       }
@@ -83,7 +83,7 @@ export function createWorkspaceSourceObjectMoveHttp({
     const locations: Location[] = [];
 
     for (const [id, usage] of await manifest.usageByDestination(workspaceId)) {
-      const where = await describeDestination(id);
+      const where = await describeDestination(id, workspaceId);
 
       if (where)
         locations.push({
@@ -113,7 +113,7 @@ export function createWorkspaceSourceObjectMoveHttp({
       });
 
     if (target && !locations.some((location) => location.is_target)) {
-      const where = await describeDestination(target.id);
+      const where = await describeDestination(target.id, workspaceId);
 
       if (where)
         locations.push({ id: target.id, ...where, is_target: true, originals: 0, bytes: 0, unknown_size: 0 });
@@ -124,7 +124,7 @@ export function createWorkspaceSourceObjectMoveHttp({
 
     return {
       workspace_id: workspaceId,
-      target: target ? await publicTarget(target.id) : null,
+      target: target ? await publicTarget(target.id, workspaceId) : null,
       unavailable_reason: unavailableReason,
       locations,
       movable: locations.reduce((sum, location) => sum + (location.is_target ? 0 : location.originals), 0),
@@ -132,14 +132,14 @@ export function createWorkspaceSourceObjectMoveHttp({
     };
   };
 
-  const describeDestination = async (id: string) => {
+  const describeDestination = async (id: string, workspaceId: string) => {
     if (id === INSTALLATION_DESTINATION_ID) {
       if (!installation) return null;
 
       return { kind: "installation_bucket" as const, retired: false, ...publicLocation(installation) };
     }
 
-    const destination = await destinations.get(id);
+    const destination = await destinations.get(id, workspaceId);
 
     return destination
       ? {
@@ -150,8 +150,8 @@ export function createWorkspaceSourceObjectMoveHttp({
       : null;
   };
 
-  const publicTarget = async (id: string) => {
-    const where = await describeDestination(id);
+  const publicTarget = async (id: string, workspaceId: string) => {
+    const where = await describeDestination(id, workspaceId);
 
     return where && { id, kind: where.kind, bucket: where.bucket, prefix: where.prefix, endpoint: where.endpoint };
   };

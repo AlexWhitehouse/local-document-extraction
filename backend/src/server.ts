@@ -170,6 +170,7 @@ const serverOrigin = localBrowserOrigin(configuration.host, server.port!);
 if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
 
 const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl, configuration.postgresPoolMax);
+
 const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
 
 const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);

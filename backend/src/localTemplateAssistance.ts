@@ -261,6 +261,7 @@ async function evidenceSnapshot(store: LocalWorkspaceProductStoreHandle, jobId: 
 async function retainedSource(
   product: ProductServices,
   store: LocalWorkspaceProductStoreHandle,
+  workspaceId: string,
   jobId: string,
   maximumBytes: number,
   signal: AbortSignal,
@@ -276,7 +277,7 @@ async function retainedSource(
     );
 
   try {
-    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing" });
+    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing", workspaceId });
 
     if (!read.ok) {
       if (read.reason === "missing") throw new SourceObjectMissingError();
@@ -487,7 +488,7 @@ export async function handleTemplateAssistance({
             let source_limitation: string | undefined;
 
             try {
-              await retainedSource(product, store, evidenceJobId, maximumBytes, signal, true);
+              await retainedSource(product, store, workspace.id, evidenceJobId, maximumBytes, signal, true);
             } catch (error) {
               if (signal.aborted) throw error;
               evidence.source_available = false;
@@ -580,7 +581,7 @@ export async function handleTemplateAssistance({
           : undefined;
 
         if (input.useRetainedSource) {
-          const loaded = await retainedSource(product, store, input.jobId!, maximumBytes, signal);
+          const loaded = await retainedSource(product, store, workspace.id, input.jobId!, maximumBytes, signal);
           source = { blob: loaded.blob!, mimeType: loaded.mimeType };
         }
 

@@ -196,6 +196,7 @@ export async function readPostgresApplicationConnectionLimit(ownerUrl: URL, mach
         - current_setting('superuser_reserved_connections')::integer
         - current_setting('reserved_connections')::integer AS usable
     `);
+
     const usable = result.rows[0]?.usable ?? 0;
     // Leave slots for maintenance, migrations and a live-update listener per machine.
     const available = usable - Math.max(4, Math.ceil(usable * 0.1));
@@ -254,6 +255,7 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
 
   function forWorkspace(workspaceId: string): PostgresDatabase {
     const binding = bindPostgresWorkspace(connection, workspaceId);
+
     const scope = <T>(work: (client: PoolClient) => Promise<T>): Promise<T> => {
       const current = workspaceTransaction.getStore();
 

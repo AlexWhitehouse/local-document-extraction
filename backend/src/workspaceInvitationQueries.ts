@@ -57,9 +57,11 @@ export async function hasAvailableWorkspaceInvitation(
 export async function listAvailableWorkspaceInvitations(database: PostgresDatabase, email: string): Promise<WorkspaceInvitationRow[]> {
   const now = nowIso();
   const recipient = normalizeInvitationEmail(email);
+
   const matches = await database.all<{ id: string; workspace_id: string }>(
     "SELECT * FROM list_recipient_workspace_invitations($1, $2)", recipient, now,
   );
+
   const invitations: WorkspaceInvitationRow[] = [];
 
   for (const match of matches) {

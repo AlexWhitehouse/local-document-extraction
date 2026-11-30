@@ -38,7 +38,7 @@ export type LocalSourceStorageDestinations = {
   /** The destination new uploads of this Workspace use, or null to use installation storage. */
   current(workspaceId: string): Promise<WorkspaceSourceStorageDestination | null>;
   /** Any destination, including retired ones whose objects are still readable and deletable. */
-  get(destinationId: string): Promise<WorkspaceSourceStorageDestination | null>;
+  get(destinationId: string, workspaceId?: string): Promise<WorkspaceSourceStorageDestination | null>;
   /** Decrypts a destination's credentials; throws when the machine secret is unavailable. */
   configuration(destination: WorkspaceSourceStorageDestination): Promise<S3SourceStorageConfiguration>;
   /**
@@ -155,7 +155,9 @@ export function createLocalSourceStorageDestinations({
 
   return {
     current: async (workspaceId) => publicDestination(await currentRow(workspaceId)),
-    get: async (destinationId) => {
+    get: async (destinationId, workspaceId) => {
+      if (workspaceId !== undefined) return publicDestination(await select(database.forWorkspace(workspaceId), "id = $1", destinationId));
+
       const scope = await database.get<{ workspace_id: string | null }>(
         "SELECT source_destination_workspace($1) AS workspace_id", destinationId,
       );

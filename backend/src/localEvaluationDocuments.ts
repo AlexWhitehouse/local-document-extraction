@@ -169,7 +169,7 @@ export function createLocalEvaluationDocuments({
       if (!source) return { ok: false, reason: "not_found" };
 
       if (source.source_byte_size > maxBytes) return { ok: false, reason: "too_large" };
-      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore });
+      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore }, { workspaceId });
 
       if (!read.ok) return { ok: false, reason: read.reason };
 
@@ -265,7 +265,7 @@ export function createLocalEvaluationDocuments({
         let objectKey: string | null = null;
 
         const release = async () => {
-          if (objectKey) await sourceObjects?.manifest.markDeleting({ objectKey });
+          if (objectKey) await sourceObjects?.manifest.markDeleting({ objectKey, workspaceId });
 
           // A leftover directory is reclaimed by the orphan sweep.
           if (sourceFileKey)
@@ -346,7 +346,7 @@ export function createLocalEvaluationDocuments({
         // The entry transaction is the durable save. Linking only records it for recovery, which links stale entries itself.
         if (objectKey) {
           try {
-            await sourceObjects!.manifest.link({ objectKey });
+            await sourceObjects!.manifest.link({ objectKey, workspaceId });
           } catch (error) {
             console.warn("Library object manifest link failed; recovery will link it", error);
           }
@@ -456,7 +456,7 @@ export function createLocalEvaluationDocuments({
       const source = await store?.getEvaluationDocumentSource(documentId);
 
       if (!source) return notFound();
-      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore });
+      const read = await openRetainedSource(source, { sourceObjects, sourceFileStore }, { workspaceId });
 
       if (!read.ok) {
         return read.reason === "missing"

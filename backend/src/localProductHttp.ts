@@ -483,7 +483,7 @@ export async function handleLocalDocumentSubmission({
               }));
             } catch (error) {
               if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
-                if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
+                if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
                 await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
               }
 
@@ -492,7 +492,7 @@ export async function handleLocalDocumentSubmission({
 
             if (retainedObjectKey) {
               try {
-                await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
+                await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId });
               } catch {
                 /* Durable reconciliation links accepted originals. */
               }
@@ -540,7 +540,7 @@ export async function handleLocalDocumentSubmission({
           } catch (error) {
             // Another submission with this ID may have committed a different attempt.
             if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
-              if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey });
+              if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
               await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
             }
 
@@ -551,7 +551,7 @@ export async function handleLocalDocumentSubmission({
           // which links stale entries itself, so later bookkeeping failures must not undo acceptance.
           if (retainedObjectKey) {
             try {
-              await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey });
+              await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId });
             } catch (error) {
               console.warn("Retained object manifest link failed; recovery will link it", error);
             }

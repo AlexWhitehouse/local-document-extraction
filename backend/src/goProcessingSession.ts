@@ -158,7 +158,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     }
 
     if (source.retained_object_key && options.sourceObjects) {
-      const remote = await options.sourceObjects.store.open(source.retained_object_key);
+      const remote = await options.sourceObjects.store.open(source.retained_object_key, workspaceId);
 
       if (remote.size > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
       const restored = join(directory, "restored-source");
@@ -487,7 +487,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           const packetSource = await store.getProcessingSource(ownerId);
           const objects = options.sourceObjects;
           // Child originals stay beside the packet's, so they never depend on a later settings change.
-          const destination = packetSource?.retained_object_key && await objects?.destinationOf(packetSource.retained_object_key);
+          const destination = packetSource?.retained_object_key && await objects?.destinationOf(packetSource.retained_object_key, workspaceId);
           const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
           const artifactFile = Bun.file(temporaryPath);
 
@@ -534,7 +534,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             if (!accepted) continue;
 
             if (retainedObjectKey) {
-              try { await options.sourceObjects!.manifest.link({ objectKey: retainedObjectKey }); } catch { /* Reconciliation links accepted originals. */ }
+              try { await options.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId }); } catch { /* Reconciliation links accepted originals. */ }
             }
 
             await notify(slot.job_id);
@@ -542,7 +542,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
           } finally {
             if (!accepted) {
-              if (retainedObjectKey) await options.sourceObjects?.manifest.markDeleting({ objectKey: retainedObjectKey });
+              if (retainedObjectKey) await options.sourceObjects?.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
 
               // Legacy stores can reuse the same path. Never unlink a queued child's bytes.
               if (options.sourceFiles.newJobKey || !await store.getExtractionJobSummary(slot.job_id)) {

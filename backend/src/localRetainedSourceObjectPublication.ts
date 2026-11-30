@@ -43,7 +43,7 @@ export async function publishLocalRetainedSourceObject({
     await destination.store.put({ key: objectKey, file, mimeType });
     signal.throwIfAborted();
   } catch (error) {
-    await manifest.markDeleting({ objectKey });
+    await manifest.markDeleting({ objectKey, workspaceId });
 
     return onUploadFailure({ error });
   }
