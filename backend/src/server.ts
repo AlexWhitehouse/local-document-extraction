@@ -12,7 +12,7 @@ import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMoveHttp";
 import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 import { createLocalApplication } from "./localApplication";
-import { localBrowserOrigin, readLocalConfiguration, publicLocalConfiguration } from "./localConfiguration";
+import { localBrowserOrigin, readLocalConfiguration, requireInstallationSecrets, publicLocalConfiguration } from "./localConfiguration";
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { localDocumentRequestBodyLimit, localDocumentServerBodyLimit } from "./localDocumentBodyLimit";
@@ -24,6 +24,7 @@ import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { retireGlobalModelConfiguration } from "./retireGlobalModelConfiguration";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
+import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
 import { createLocalRuntimeRequestDrain } from "./localRuntimeRequestDrain";
@@ -37,6 +38,8 @@ import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProduc
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
 
 const configuration = readLocalConfiguration();
+
+requireInstallationSecrets(configuration);
 
 const {
   assetsDirectory,
@@ -61,7 +64,16 @@ const {
   shutdownTimeoutMs,
 } = configuration;
 
-initializeModelPreparationBudget(memoryLimits.preparationMaxBytes);
+const serviceResourceSampler = createManagedServiceResourceSampler(
+  configuration.serviceStateDirectory, configuration.managedServices, configuration.serviceReserve,
+);
+
+const initialServiceResources = serviceResourceSampler.initial();
+
+const preparationMemoryLimit = (serviceBytes: number) =>
+  Math.max(1, Math.min(memoryLimits.preparationMaxBytes, Math.floor((memoryLimits.processLimitBytes - serviceBytes) * 0.9)));
+
+const preparationBudget = initializeModelPreparationBudget(preparationMemoryLimit(initialServiceResources.memoryBytes));
 
 const LONG_RUNNING_SUBMISSION_PATHS = ["/v1/templates/generate", "/v1/templates/assist", "/v1/evaluations/run"];
 
@@ -217,6 +229,8 @@ const localResourceController = createLocalResourceController({
   memoryLimitRatio: memoryLimits.memoryLimitRatio,
   memoryPressureLargeSubmissionBytes,
   setPermits: localExtractionQueue.setMaxConcurrent,
+  serviceResources: { initial: initialServiceResources, sample: serviceResourceSampler.sample },
+  onServiceMemoryChanged: (bytes) => preparationBudget.setMaxBytes(preparationMemoryLimit(bytes)),
   stateDirectory,
   totalMemoryBytes: memoryLimits.totalMemoryBytes,
 });

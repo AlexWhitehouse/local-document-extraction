@@ -90,7 +90,7 @@ export function registerMcpProductTools(server: McpServer, context: McpToolConte
 
       if (workspace.role === "member") throw new HttpError(403, "forbidden", "Only workspace owners and admins can read Model gateway settings.");
 
-      return toolResult(publicModelConfiguration(store.getModelConfiguration(), workspace.id, true, createWorkspaceCredentialVault(context.product.stateDirectory)));
+      return toolResult(publicModelConfiguration(store.getModelConfiguration(), workspace.id, true, createWorkspaceCredentialVault()));
     }));
 
   registerMcpTool(server, context, "get_workspace_costs", "workspace:costs", "Read workspace cost totals over a bounded UTC date range, only for current owners/admins. No model calls.",

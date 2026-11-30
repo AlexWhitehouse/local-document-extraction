@@ -17,7 +17,6 @@ export async function ensureLocalStateDirectories(stateDirectory: string): Promi
     "source-files/workspaces",
     "mail",
     "analytics",
-    "secrets",
   ]) {
     await ensurePrivateStateDirectory(resolve(stateDirectory, directory));
   }

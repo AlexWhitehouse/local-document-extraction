@@ -1,8 +1,10 @@
 import { createLocalAuthRuntime } from "./localAuthRuntime";
-import { localBrowserOrigin, readLocalConfiguration } from "./localConfiguration";
+import { localBrowserOrigin, readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
 import { retireGlobalModelConfiguration } from "./retireGlobalModelConfiguration";
 
 const configuration = readLocalConfiguration();
+
+requireInstallationSecrets(configuration);
 
 const { stateDirectory } = configuration;
 

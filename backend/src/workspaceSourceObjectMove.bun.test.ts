@@ -74,7 +74,7 @@ async function harness({
 
   const destinations = createLocalSourceStorageDestinations({
     database: controlDatabase,
-    vault: createWorkspaceCredentialVault(stateDirectory, {
+    vault: createWorkspaceCredentialVault({
       purpose: "source-storage-credential",
       unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
     }),

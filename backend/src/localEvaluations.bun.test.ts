@@ -51,7 +51,7 @@ function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> 
     sequential_calls: false,
     supports_pdf_input: false,
     supports_structured_output: false,
-    credential_ciphertext: createWorkspaceCredentialVault(stateDirectory).encrypt("workspace", "private-credential"),
+    credential_ciphertext: createWorkspaceCredentialVault().encrypt("workspace", "private-credential"),
   };
 
   lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });

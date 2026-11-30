@@ -115,7 +115,7 @@ function fixture(
   const stateDirectory = mkdtempSync(join(tmpdir(), "evaluation-batch-test-"));
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
-  const vault = createWorkspaceCredentialVault(stateDirectory);
+  const vault = createWorkspaceCredentialVault();
 
   const configuration = {
     model_name: "model",

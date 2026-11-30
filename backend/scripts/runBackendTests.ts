@@ -12,7 +12,7 @@ export function backendTestCommand({
   const command = [process.execPath];
 
   if (noEnvFile) command.push("--no-env-file");
-  command.push("test", "--isolate", "--max-concurrency=1", "--retry=0", "--no-orphans");
+  command.push("test", "--preload", `${import.meta.dir}/../src/testing/installationSecretsPreload.ts`, "--isolate", "--max-concurrency=1", "--retry=0", "--no-orphans");
 
   if (smoke === "exclude") command.push(`--path-ignore-patterns=**/${smokeTest}`);
 

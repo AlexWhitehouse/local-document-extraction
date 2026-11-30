@@ -86,7 +86,7 @@ async function fixture(
   } });
 
   store.putModelConfiguration({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
-    gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/qwen3.5", credential_ciphertext: createWorkspaceCredentialVault(stateDirectory).encrypt(workspaceId, "test-only"),
+    gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/qwen3.5", credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "test-only"),
     sequential_calls: false, supports_pdf_input: !rendered, supports_structured_output: true,
   } });
   store.createTemplate({ templateId: "tpl_test", name: "Test", description: "Fixture", tags: ["fixture"], fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }], createdAt: new Date().toISOString() });

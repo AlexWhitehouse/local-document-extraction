@@ -75,7 +75,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   const ownerId = job.job_id;
   const workspaceId = job.workspace_id;
   const attempt = job.attempt ?? 1;
-  const vault = createWorkspaceCredentialVault(options.stateDirectory);
+  const vault = createWorkspaceCredentialVault();
   let sourceByteSize = 0;
   let modelCallStarted = false;
   let sourceView: { pages?: number[]; identity: string } | null = null;

@@ -28,7 +28,7 @@ export function configureTestWorkspace(input: {
       configuration: {
         model_name: input.modelName ?? "test/model",
         gateway_url: input.gatewayUrl ?? "http://127.0.0.1:1/v1",
-        credential_ciphertext: createWorkspaceCredentialVault(input.stateDirectory).encrypt(
+        credential_ciphertext: createWorkspaceCredentialVault().encrypt(
           input.workspaceId,
           "dummy-test-key",
         ),

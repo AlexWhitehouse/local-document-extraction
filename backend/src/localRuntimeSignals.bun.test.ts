@@ -1,3 +1,4 @@
+import { testInstallationSecrets } from "./testing/installationSecrets";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ for (const watch of [false, true]) {
       const child = Bun.spawn([process.execPath, "--no-env-file", ...(watch ? ["--watch"] : []), entrypoint], {
         cwd: stateDirectory,
         env: {
+          ...testInstallationSecrets,
           PATH: process.env.PATH,
           PORT: "0",
           DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,

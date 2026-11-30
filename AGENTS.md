@@ -9,7 +9,7 @@
 ## Commands that matter
 
 - Install dependencies once from the repository root: `bun install`.
-- Initialize local state: `bun run migrate`. Repeated runs are safe.
+- Start the development data services with `bun run services`, then initialize local state with `bun run migrate`. Repeated runs are safe.
 - Run the complete app from the root: `bun run build && bun run start`.
 - Run the Bun server with reload: `bun run dev`.
 - Run the Vite UI separately: `bun run dev:frontend`.

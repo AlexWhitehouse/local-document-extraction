@@ -25,7 +25,7 @@ This guide describes performance controls as job, document, and user counts incr
 
 Preparation renders PDF pages and encodes the model request. A shared budget reserves the required memory:
 
-- The default budget is 90% of the process memory allowance. With `LOCAL_MEMORY_LIMIT_RATIO=0.8`, this equals 72% of physical RAM. `MODEL_PREPARATION_MAX_BYTES` can decrease it. This replaces the earlier fixed budget of 256 MiB.
+- The default budget is 90% of the process memory allowance after subtracting the managed service reservation. With `LOCAL_MEMORY_LIMIT_RATIO=0.8` and no on-machine services, this equals 72% of physical RAM. `MODEL_PREPARATION_MAX_BYTES` can decrease it. This replaces the earlier fixed budget of 256 MiB.
 - The renderer processes PDF pages one at a time as PNGs at their normal resolution. Encoded images cannot exceed 64 MiB in total.
 - Worst-case derivative reservations decrease after materialization to the actual source/artifact size. After model request preparation, they decrease again to the retained request size.
 - Large requests can wait for free memory. Reservations are estimates and do not limit actual native-decoder memory use. Memory-pressure controls therefore remain active.

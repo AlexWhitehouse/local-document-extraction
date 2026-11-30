@@ -104,6 +104,8 @@ describe("backend test evidence", () => {
         "backend/scripts/runBackendTestEvidence.ts",
         "backend/scripts/backendTestEvidence.ts",
         "backend/scripts/runBackendTests.ts",
+        "backend/src/testing/installationSecrets.ts",
+        "backend/src/testing/installationSecretsPreload.ts",
         "shared/json.ts",
       ]) {
         const destination = join(fixture, file);

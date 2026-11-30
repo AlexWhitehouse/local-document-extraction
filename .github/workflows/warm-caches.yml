@@ -44,4 +44,4 @@ jobs:
           key: release-build-${{ runner.os }}-${{ hashFiles('backend-go/go.sum', 'scripts/pdfium.ts') }}-${{ hashFiles('backend-go/**/*.go') }}
           restore-keys: release-build-${{ runner.os }}-${{ hashFiles('backend-go/go.sum', 'scripts/pdfium.ts') }}-
       - name: Build every release platform
-        run: bun run package:release
+        run: bun run package:release --service-platform-current

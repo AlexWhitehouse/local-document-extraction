@@ -31,6 +31,7 @@ type LocalResourceControllerSnapshot = {
     heapUsedBytes: number;
     ratio: number;
     rssBytes: number;
+    reservedForServicesBytes: number;
     totalBytes: number;
   };
   memoryPressure: {
@@ -51,6 +52,7 @@ type LocalResourceControllerSnapshot = {
     maximum: number;
     lastChangeReason: string | null;
   };
+  serviceCpuRatio: number;
   sampledAt: string;
 };
 
@@ -67,6 +69,8 @@ export function createLocalResourceController({
   now = Date.now,
   sampleIntervalMs = 5_000,
   setPermits,
+  serviceResources = { initial: { memoryBytes: 0, cpuCores: 0 }, sample: async () => ({ memoryBytes: 0, cpuCores: 0 }) },
+  onServiceMemoryChanged = () => {},
   sourceInventoryIntervalMs = 15 * 60_000,
   stateDirectory,
   totalMemoryBytes = totalmem(),
@@ -83,6 +87,11 @@ export function createLocalResourceController({
   now?: () => number;
   sampleIntervalMs?: number;
   setPermits: (permits: number) => void;
+  serviceResources?: {
+    initial: { memoryBytes: number; cpuCores: number };
+    sample: () => Promise<{ memoryBytes: number; cpuCores: number }>;
+  };
+  onServiceMemoryChanged?: (memoryBytes: number) => void;
   /**
    * How often the diagnostic Source byte total walks the Source tree. The Go processor and
    * several Bun paths write and remove Sources, so the total is sampled rather than tracked.
@@ -122,13 +131,14 @@ export function createLocalResourceController({
   const gateway = { failed: 0, success: 0, throttled: 0, timeout: 0 };
   let gatewayWindow = { ...gateway };
 
-  const readMemory = () => {
+  const readMemory = (serviceMemoryBytes: number) => {
     const usage = process.memoryUsage();
 
     return {
       externalBytes: usage.external,
       heapUsedBytes: usage.heapUsed,
-      ratio: usage.rss / totalMemoryBytes,
+      ratio: (usage.rss + serviceMemoryBytes) / totalMemoryBytes,
+      reservedForServicesBytes: serviceMemoryBytes,
       rssBytes: usage.rss,
       totalBytes: totalMemoryBytes,
     };
@@ -149,7 +159,8 @@ export function createLocalResourceController({
     eventLoopLagMs: 0,
     gateway,
     limits: { cpuRatio: cpuLimitRatio, memoryRatio: memoryLimitRatio },
-    memory: readMemory(),
+    memory: readMemory(serviceResources.initial.memoryBytes),
+    serviceCpuRatio: serviceResources.initial.cpuCores / cores,
     memoryPressure: {
       activeLevel: null,
       evictedIdleStores: 0,
@@ -187,11 +198,14 @@ export function createLocalResourceController({
     const cpu = process.cpuUsage(previousCpu);
     previousCpu = process.cpuUsage();
     previousCpuSampleAt = sampledAt;
-    state.cpuRatio = Math.min(1, (cpu.user + cpu.system) / elapsedMicros / cores);
+    const services = await serviceResources.sample();
+    state.serviceCpuRatio = Math.min(1, services.cpuCores / cores);
+    state.cpuRatio = Math.min(1, (cpu.user + cpu.system) / elapsedMicros / cores + state.serviceCpuRatio);
     state.eventLoopLagMs = Math.max(0, sampledAt - expectedSampleAt);
     expectedSampleAt = sampledAt + normalizedSampleIntervalMs;
 
-    state.memory = readMemory();
+    if (state.memory.reservedForServicesBytes !== services.memoryBytes) onServiceMemoryChanged(services.memoryBytes);
+    state.memory = readMemory(services.memoryBytes);
 
     while (completedAt[0] !== undefined && completedAt[0] < sampledAt - 60_000) completedAt.shift();
     state.completedJobs = completedJobs;
@@ -316,7 +330,10 @@ export function createLocalResourceController({
 
       if (capacitySampling || now() - capacitySampledAt >= 2_000) await refreshDiskCapacity();
       const usage = process.memoryUsage();
-      const withinMemory = usage.rss + Math.max(0, requestBytes) < totalMemoryBytes * memoryLimitRatio;
+
+      const withinMemory =
+        usage.rss + state.memory.reservedForServicesBytes + Math.max(0, requestBytes) < totalMemoryBytes * memoryLimitRatio;
+
       const availableBytes = state.disk.availableBytes;
 
       const withinDisk =

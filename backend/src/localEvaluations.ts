@@ -290,7 +290,7 @@ export function createLocalEvaluations({
     revision: configuration.revision,
     gateway_url: configuration.gateway_url,
     sequential_calls: configuration.sequential_calls,
-    credential: createWorkspaceCredentialVault(stateDirectory).decrypt(
+    credential: createWorkspaceCredentialVault().decrypt(
       workspaceId,
       configuration.credential_ciphertext,
     ),

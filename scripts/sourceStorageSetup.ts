@@ -35,6 +35,7 @@ export type SourceStorageProbe = (configuration: S3SourceStorageConfiguration) =
 export type SourceStorageSetupOptions = {
   /** Current config.env values; empty for a first installation. */
   current?: Record<string, string>;
+  installationStorage?: Record<string, string>;
   probe: SourceStorageProbe;
   /** A recorded S3 destination that retained originals or unfinished cleanup still depend on. */
   dependentDestination?: string | null;
@@ -49,6 +50,7 @@ export async function collectSourceStorageSettings(
   prompt: SetupPrompt,
   {
     current = {},
+    installationStorage,
     probe,
     dependentDestination = null,
     askRetention = false,
@@ -82,6 +84,8 @@ export async function collectSourceStorageSettings(
     if (dependentDestination) throw dependentDestinationError();
 
     for (const key of S3_KEYS) settings[key] = "";
+  } else if (installationStorage) {
+    for (const key of S3_KEYS) settings[key] = installationStorage[key.replace("SOURCE_STORAGE", "DOCUMENT_EXTRACTION")] ?? "";
   } else {
     const optional = async (question: string, fallback: string) =>
       (await prompt.ask(`${question}${fallback ? ` [${fallback}]` : ""}`)).trim() || fallback;

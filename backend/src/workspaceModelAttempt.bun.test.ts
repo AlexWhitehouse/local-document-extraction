@@ -7,7 +7,7 @@ import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
 test("each claimed attempt checks configuration before reading Source bytes, without gateway retries or outcomes", async () => {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "workspace-model-attempt-"));
+  const stateDirectory = mkdtempSync(`${tmpdir()}/workspace-model-attempt-`);
   const workspaceId = "workspace_a";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   let sourceReads = 0;
@@ -45,7 +45,7 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
     ]) {
       if (id === "unreadable") {
         configureTestWorkspace({ stateDirectory, workspaceId });
-        rmSync(join(stateDirectory, "secrets", "model-gateway.key"));
+        process.env.MODEL_CREDENTIAL_KEY = "b2".repeat(32);
       }
 
       store.createQueuedExtractionJob({
@@ -81,6 +81,7 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
     });
     expect(store.listRetainedTerminalSourceFiles({ failedBefore: "9999-01-01" })).toHaveLength(2);
   } finally {
+    process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32);
     store.close();
     rmSync(stateDirectory, { recursive: true, force: true });
   }
@@ -133,6 +134,7 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
       model_configuration_revision: initial.revision,
     });
   } finally {
+    process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32);
     store.close();
     rmSync(stateDirectory, { recursive: true, force: true });
   }

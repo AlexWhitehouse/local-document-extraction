@@ -1,3 +1,4 @@
+import { testInstallationSecrets } from "./testing/installationSecrets";
 import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -13,7 +14,7 @@ test("migration waits for OAuth initialization and can immediately close and reo
   try {
     for (let run = 0; run < 2; run++) {
       const migration = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "migrate.ts")], {
-        env: { DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory, MCP_ENABLED: "true" },
+        env: { ...testInstallationSecrets, DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory, MCP_ENABLED: "true" },
         stdout: "pipe", stderr: "pipe",
       });
 
@@ -48,7 +49,7 @@ test("migration waits for OAuth initialization and can immediately close and reo
 test("the local auth runtime persists auth data and captured mail under the local state directory", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-auth-"));
 
-  const runtime = await createLocalAuthRuntime({
+  const runtime = await createLocalAuthRuntime({ secret: testInstallationSecrets.BETTER_AUTH_SECRET,
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
     logger: {
@@ -70,7 +71,7 @@ test("the local auth runtime persists auth data and captured mail under the loca
     expect(response.status).toBe(200);
     expect((await stat(join(stateDirectory, "data", "control.sqlite"))).isFile()).toBe(true);
     expect((await stat(join(stateDirectory, "data", "control.sqlite"))).mode & 0o777).toBe(0o600);
-    expect((await readFile(join(stateDirectory, "data", "better-auth-secret"), "utf8")).trim()).not.toBe("");
+    expect(await Bun.file(join(stateDirectory, "data", "better-auth-secret")).exists()).toBe(false);
 
     const mailFile = join(stateDirectory, "mail", `${new Date().toISOString().slice(0, 10)}.jsonl`);
     await waitForFile(mailFile);
@@ -104,7 +105,7 @@ test("Cloudflare mode sends through the selected transport without local mail ca
   let runtime: Awaited<ReturnType<typeof createLocalAuthRuntime>> | undefined;
 
   try {
-    runtime = await createLocalAuthRuntime({
+    runtime = await createLocalAuthRuntime({ secret: testInstallationSecrets.BETTER_AUTH_SECRET,
       requireEmailVerification: true,
       baseURL: "http://127.0.0.1:8787",
       stateDirectory,
@@ -156,7 +157,7 @@ test("auth state refuses linked data and mail directories without changing their
       await chmod(outside, 0o755);
       await writeFile(join(outside, "sentinel"), "unchanged");
       await symlink(outside, join(stateDirectory, child));
-      await expect(createLocalAuthRuntime({ baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
+      await expect(createLocalAuthRuntime({ secret: testInstallationSecrets.BETTER_AUTH_SECRET, baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
         "real directories",
       );
       expect((await stat(outside)).mode & 0o777).toBe(0o755);
@@ -168,10 +169,9 @@ test("auth state refuses linked data and mail directories without changing their
   }
 });
 
-test("auth state refuses linked database, secret and sidecar files without reading, writing or chmodding targets", async () => {
+test("auth state refuses linked database and sidecar files without reading, writing or chmodding targets", async () => {
   for (const name of [
     "control.sqlite",
-    "better-auth-secret",
     "control.sqlite-journal",
     "control.sqlite-wal",
     "control.sqlite-shm",
@@ -185,7 +185,7 @@ test("auth state refuses linked database, secret and sidecar files without readi
       await writeFile(outside, "unchanged external file");
       await chmod(outside, 0o644);
       await symlink(outside, join(stateDirectory, "data", name));
-      await expect(createLocalAuthRuntime({ baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
+      await expect(createLocalAuthRuntime({ secret: testInstallationSecrets.BETTER_AUTH_SECRET, baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
         "regular files",
       );
       expect((await stat(outside)).mode & 0o777).toBe(0o644);

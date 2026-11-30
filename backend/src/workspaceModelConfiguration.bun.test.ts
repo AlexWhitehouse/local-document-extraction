@@ -47,7 +47,7 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   expect(openLocalWorkspaceProductStore({ stateDirectory, workspaceId })).toBeNull();
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   expect(store.getModelConfiguration()).toBeNull();
-  const vault = createWorkspaceCredentialVault(stateDirectory);
+  const vault = createWorkspaceCredentialVault();
   const ciphertext = vault.encrypt(workspaceId, "dummy-secret");
   expect(ciphertext).not.toContain("dummy-secret");
   expect(vault.encrypt(workspaceId, "dummy-secret")).not.toBe(ciphertext);
@@ -92,12 +92,11 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   const databasePath = join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`);
   expect(readFileSync(databasePath).includes(Buffer.from("dummy-secret"))).toBe(false);
   expect(statSync(databasePath).mode & 0o777).toBe(0o600);
-  expect(statSync(join(stateDirectory, "secrets", "model-gateway.key")).mode & 0o777).toBe(0o600);
+  expect(readFileSync(databasePath).includes(Buffer.from("a1".repeat(32), "hex"))).toBe(false);
 });
 
 test("credential failure preserves presence, redacts every representation, and permits explicit repair", () => {
-  const stateDirectory = temporaryState();
-  const vault = createWorkspaceCredentialVault(stateDirectory);
+  const vault = createWorkspaceCredentialVault();
 
   const record = {
     ...draft,
@@ -111,19 +110,18 @@ test("credential failure preserves presence, redacts every representation, and p
   expect(publicRecord).toMatchObject({ configured: true, credential_status: "configured" });
   expect(JSON.stringify(publicRecord)).not.toContain("dummy-secret");
   expect(publicRecord).not.toHaveProperty("credential_ciphertext");
-  const path = join(stateDirectory, "secrets", "model-gateway.key");
 
-  for (const mode of ["missing", "invalid", "changed"] as const) {
-    if (mode === "missing") rmSync(path);
-    else writeFileSync(path, mode === "invalid" ? "invalid" : Buffer.alloc(32, 9));
-    expect(publicModelConfiguration(record, "workspace_a", false, vault)).toEqual({ configured: true });
-    expect(publicModelConfiguration(record, "workspace_a", true, vault)).toMatchObject({
+  for (const key of [null, Buffer.alloc(32, 9)]) {
+    const unavailableVault = createWorkspaceCredentialVault({ key });
+    expect(publicModelConfiguration(record, "workspace_a", false, unavailableVault)).toEqual({ configured: true });
+    expect(publicModelConfiguration(record, "workspace_a", true, unavailableVault)).toMatchObject({
       credential_status: "unavailable",
     });
-    expect(() => vault.decrypt("workspace_a", record.credential_ciphertext)).toThrow();
-    const repaired = vault.encrypt("workspace_a", "replacement-secret");
-    expect(vault.decrypt("workspace_a", repaired)).toBe("replacement-secret");
+    expect(() => unavailableVault.decrypt("workspace_a", record.credential_ciphertext)).toThrow();
   }
+
+  const restored = createWorkspaceCredentialVault();
+  expect(restored.decrypt("workspace_a", record.credential_ciphertext)).toBe("dummy-secret");
 
   expect(() =>
     vault.decrypt("workspace_a", JSON.stringify({ ...JSON.parse(record.credential_ciphertext), version: 2 })),
@@ -185,7 +183,7 @@ test("an optional Template assistant model is validated strictly and defaults to
 test("the assistant model persists with the configuration and replaces only the model and its capabilities", () => {
   const stateDirectory = temporaryState();
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_a" });
-  const vault = createWorkspaceCredentialVault(stateDirectory);
+  const vault = createWorkspaceCredentialVault();
 
   const configuration = {
     ...draft,
@@ -234,41 +232,11 @@ test("the assistant model persists with the configuration and replaces only the 
   store.close();
 });
 
-test("credential vault refuses linked key files and secret directories without reading, repairing or chmodding outside targets", () => {
-  for (const mode of ["valid-key", "invalid-key", "directory"]) {
-    const root = temporaryState();
-    const stateDirectory = join(root, "state");
-    const vault = createWorkspaceCredentialVault(stateDirectory);
-    const ciphertext = vault.encrypt("workspace_a", "dummy-secret");
-    const keyPath = join(stateDirectory, "secrets", "model-gateway.key");
-    const key = mode === "invalid-key" ? Buffer.from("invalid") : readFileSync(keyPath);
-    const outside = join(root, "outside");
-    const outsideFile = mode === "directory" ? join(outside, "model-gateway.key") : outside;
-
-    if (mode === "directory") {
-      mkdirSync(outside);
-      chmodSync(outside, 0o755);
-      rmSync(join(stateDirectory, "secrets"), { recursive: true });
-      symlinkSync(outside, join(stateDirectory, "secrets"));
-    } else {
-      rmSync(keyPath);
-      symlinkSync(outside, keyPath);
-    }
-
-    writeFileSync(outsideFile, key);
-    chmodSync(outsideFile, 0o644);
-    expect(() => vault.decrypt("workspace_a", ciphertext)).toThrow("Workspace model credentials are unavailable");
-    expect(() => vault.encrypt("workspace_a", "replacement-secret")).toThrow(
-      "Workspace model credentials are unavailable",
-    );
-    expect(readFileSync(outsideFile)).toEqual(key);
-    expect(statSync(outsideFile).mode & 0o777).toBe(0o644);
-
-    if (mode === "directory") {
-      expect(statSync(outside).mode & 0o777).toBe(0o755);
-      expect(readdirSync(outside)).toEqual(["model-gateway.key"]);
-    }
-  }
+test("credential encryption requires an installation key", () => {
+  const vault = createWorkspaceCredentialVault({ key: null });
+  expect(() => vault.encrypt("workspace_a", "replacement-secret")).toThrow(
+    "Workspace model credentials are unavailable",
+  );
 });
 
 test("Workspace databases refuse linked database, sidecar and parent paths without changing outside targets", () => {
@@ -364,7 +332,7 @@ test("classification model survives reopening and clearing restores extraction i
   const configuration = {
     ...draft,
     classification_model,
-    credential_ciphertext: createWorkspaceCredentialVault(stateDirectory).encrypt(workspaceId, "dummy-secret"),
+    credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "dummy-secret"),
   };
 
   const saved = store.putModelConfiguration({
@@ -381,7 +349,7 @@ test("classification model survives reopening and clearing restores extraction i
       store.getModelConfiguration(),
       workspaceId,
       true,
-      createWorkspaceCredentialVault(stateDirectory),
+      createWorkspaceCredentialVault(),
     ),
   ).toMatchObject({ classification_model });
 

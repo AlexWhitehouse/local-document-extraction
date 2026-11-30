@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { S3Client } from "bun";
+import { createS3Client } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -109,15 +109,7 @@ export function createS3SourceObjectStore(
   configuration: S3SourceStorageConfiguration,
   { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS } = {},
 ): SourceObjectStore {
-  const client = new S3Client({
-    bucket: configuration.bucket,
-    region: configuration.region,
-    endpoint: configuration.endpoint,
-    virtualHostedStyle: !configuration.forcePathStyle,
-    accessKeyId: configuration.accessKeyId,
-    secretAccessKey: configuration.secretAccessKey,
-    sessionToken: configuration.sessionToken,
-  });
+  const client = createS3Client(configuration);
 
   return {
     put: async ({ key, file, mimeType }) => {

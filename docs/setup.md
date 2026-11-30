@@ -14,7 +14,7 @@ This guide follows the quick installation in the [README](../README.md). It cove
 
 ### Supported systems
 
-The installer supports **macOS** and **Linux distributions that use glibc**, including most common Linux distributions. Supported processors are Intel/AMD (x64) and ARM (arm64). Installation requires Bash, `curl`, `tar`, and `unzip`. The installer downloads its own Bun runtime. Release archives include the Go document processor and its PDFium renderer; a Go compiler is not needed for release installations. Source builds download a pinned, checksum-verified PDFium library once.
+The installer supports **macOS** and **Linux distributions with glibc 2.36 or later**, including Debian 12 and Ubuntu 24.04. Supported processors are Intel/AMD (x64) and ARM (arm64). Installation requires Bash, `curl`, `tar`, `unzip`, and `ps`. The installer downloads its own Bun runtime. Release archives include the Go document processor and its PDFium renderer; a Go compiler is not needed for release installations. Source builds download a pinned, checksum-verified PDFium library once.
 
 The installer uses your user account. It does not use `sudo` or install a system service. The app does not start automatically at login.
 
@@ -24,27 +24,28 @@ The app separates application files, settings, and data:
 
 | What | Default location | Change with |
 | --- | --- | --- |
-| App, runtime, and launcher | `~/.local/share/document-extraction` | `--install-dir DIR` |
+| App, runtime, managed binaries, and launcher | `~/.local/share/document-extraction` | `--install-dir DIR` |
 | Settings (`config.env`) | `~/.config/document-extraction` | `--config-dir DIR` |
-| Accounts, documents, results, and secrets | `~/.local/state/document-extraction` | `--state-dir DIR` |
+| Accounts, documents, results, and managed service data | `~/.local/state/document-extraction` | `--state-dir DIR` |
 
 If set, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME` determine the corresponding defaults. Paths can contain spaces.
 
-Keep these three folders separate. Repeated installation and updates preserve existing settings and data.
+Managed PostgreSQL stores data in `services/postgres`, and RustFS stores objects in `services/objects` under the state folder. Their logs are in those directories. Setup writes the service credentials and both installation secrets to private `config.env`. Keep the three installation folders separate. Repeated installation and updates preserve existing settings and data.
 
 ### First-time setup questions
 
 A new installation asks these questions:
 
-1. **Are you using a reverse proxy?** If yes, enter the browser address, such as `https://documents.example.com`. The app still listens only on your machine. Configure the proxy separately.
-2. **Do you want Google sign-in?** If yes, enter the Google client ID and secret. The installer shows the redirect address to register with Google. It then asks whether to keep email and password login.
-3. **Do you want to send email through Cloudflare?** If yes, enter the Cloudflare account ID, API token, and sender details. Otherwise, the app saves account email locally without sending it. See [Transactional email](configuration.md#transactional-email).
-4. **Require new accounts to verify their email?** This question appears only with Cloudflare email and email/password login enabled.
-5. **Keep original documents?** Select `none` (default) for extraction results only, `local` for the data folder, or `s3` for an S3-compatible bucket. For S3, enter the bucket details. The installer tests storage with a small file. Confirm that the bucket has no versioning or Object Lock. See [Keep original documents](configuration.md#keep-original-documents).
+1. **Where should this installation keep its data?** **On this machine (recommended)** starts PostgreSQL and RustFS. PostgreSQL accepts connections through a private Unix socket under the state folder. RustFS serves S3 on loopback and its console is off. **Services I already run** asks for a PostgreSQL URL and S3 endpoint, region, bucket, and keys. Leave the S3 endpoint blank for AWS.
+2. **Are you using a reverse proxy?** If yes, enter the browser address, such as `https://documents.example.com`. The app still listens only on your machine. Configure the proxy separately.
+3. **Do you want Google sign-in?** If yes, enter the Google client ID and secret. The installer shows the redirect address to register with Google. It then asks whether to keep email and password login.
+4. **Do you want to send email through Cloudflare?** If yes, enter the Cloudflare account ID, API token, and sender details. Otherwise, the app saves account email locally without sending it. See [Transactional email](configuration.md#transactional-email).
+5. **Require new accounts to verify their email?** This question appears only with Cloudflare email and email/password login enabled.
+6. **Keep original documents?** Select `none` (default) for extraction results only, `local` for the data folder, or `s3` to retain originals in the installation bucket. See [Keep original documents](configuration.md#keep-original-documents).
 
 Press Enter to accept each default. Google and Cloudflare default to off. The installer hides secrets as you type. It saves answers only after all questions are complete. Ctrl+C cancels without saving answers.
 
-The installer tests S3 settings. It does not validate Google or Cloudflare credentials. After installation, try sign-in or password reset to verify those services.
+The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and writes, reads, and deletes a temporary S3 object before it saves remote settings. PostgreSQL and RustFS are provisioned in this release. Accounts, results, and working uploads continue to use the current app stores until their migrations land.
 
 To change settings later, edit `config.env`. Then restart the app. For document storage, use `storage configure`. See [Configuration](configuration.md).
 
@@ -63,11 +64,14 @@ Setup questions still use the terminal when the script is piped into Bash. You c
 | `--version vX.Y.Z` | Install the specified release instead of the latest release. |
 | `--no-start` | Verify startup, then leave the app stopped. |
 | `--install-dir`, `--config-dir`, `--state-dir` | Use different folders. See [Where files go](#where-files-go). |
-| `--non-interactive` | Skip questions and use `.env.example` defaults. This is automatic when no terminal is available. |
+| `--non-interactive` | Skip questions and use on-machine services unless remote settings are supplied. This is automatic when no terminal is available. |
 | `--interactive` | Require setup questions. Installation fails without a terminal. |
 | `--repo OWNER/REPO` | Install from a fork with compatible release files. |
 | `--archive PATH --sha256 HASH` | Install from a downloaded release archive. |
-| `--ref COMMIT --sha256 HASH` | Install from a commit's GitHub source archive. Supply the complete commit ID. |
+| `--service-assets DIR` | Read the verified service assets from this folder. With `--archive`, the default is the archive’s folder. |
+| `--postgres-url URL` | Use an existing PostgreSQL 16+ database. |
+| `--s3-endpoint`, `--s3-region`, `--s3-bucket`, `--s3-access-key-id`, `--s3-secret-access-key`, `--s3-session-token` | Use an existing S3 bucket. The endpoint and session token are optional. |
+| `--ref COMMIT --sha256 HASH` | Install from a commit's GitHub source archive using remote services. To use managed services for local qualification, build a development release archive. |
 
 Examples:
 
@@ -83,7 +87,7 @@ Additional installation information:
 
 - **Checksums.** `--sha256` verifies that the archive matches a trusted hash. A hash from the same compromised source as the archive does not prove safety.
 - **Forks.** `--repo` changes the application download source. Workspace model settings still determine where documents are sent.
-- **Unattended installs.** Before installation, place a prepared `config.env` in the configuration folder to use custom settings without questions.
+- **Unattended installs.** Set the PostgreSQL URL or the S3 settings to use a remote service and let the installer provision the other service locally. Prefer [environment variables](configuration.md#installation-data-and-secrets) over command-line credentials. A prepared `config.env` in the configuration directory takes the place of the setup questions.
 - **What the installer does.** It downloads the release, installs dependencies, and builds the web app. It validates settings and prepares the data folder. It then starts the app and waits for a response. Failure at any step produces an installation error.
 
 ## Everyday commands
@@ -96,10 +100,10 @@ The installer prints the full launcher path. At the default location, start the 
 
 | Command | Function |
 | --- | --- |
-| `start` | Start the app. |
-| `stop` | Stop the app. |
-| `status` | Show whether the app is running. |
-| `doctor` | Validate settings and display installation details. |
+| `start` | Start managed PostgreSQL, then RustFS, then the app. |
+| `stop` | Stop the app, then managed RustFS and PostgreSQL. |
+| `status` | Show the app and both service processes, or indicate which services run elsewhere. |
+| `doctor` | Validate settings, test connections to PostgreSQL and S3, and check the running app. |
 | `mail` | Display locally saved verification and password-reset links when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
 | `update [TAG]` | Install the latest or specified release. See [Updating](#updating). |
 | `storage configure` | Select original storage, replace S3 credentials, or disable new retention. Stop the app first. See [Keep original documents](configuration.md#keep-original-documents). |
@@ -123,7 +127,7 @@ git clone https://github.com/AlexWhitehouse/local-document-extraction.git
 cd local-document-extraction
 bun install --frozen-lockfile
 cp .env.example .env          # first time only; don't overwrite it later
-bun backend/src/checkConfiguration.ts
+bun run services
 bun run migrate
 bun run build
 bun run start
@@ -131,7 +135,9 @@ bun run start
 
 Open http://127.0.0.1:8787. Startup, account creation, and Template editing do not require a model or API key. Each Workspace requires a configured model before extraction.
 
-Source checkouts store settings in `.env` and data in `.local/`. For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
+`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. If you set a custom state folder for the services, pass its `services/config.env` to Bun explicitly. Intel macOS requires the RustFS asset and its checksum from the pinned build script. Set `DOCUMENT_EXTRACTION_RUSTFS_INTEL_DIR` to that artifact directory.
+
+For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
 
 ## Backing up and restoring
 
@@ -139,7 +145,7 @@ Backups contain accounts, sessions, documents, results, account-action links, an
 
 ### Make a backup
 
-1. Stop the app.
+1. Stop the app and its managed services.
 2. Make sure no other process uses the data folder.
 3. Copy the complete data folder and settings file.
 
@@ -155,9 +161,9 @@ cp "${XDG_CONFIG_HOME:-$HOME/.config}/document-extraction/config.env" "$backup/c
 
 For a source checkout, copy `.local/` or the custom data folder, and `.env`.
 
-S3 originals, including those in Workspace buckets, are **not** part of this backup. Back up each bucket separately with the provider's tools. Local originals are inside the data folder and are included.
+The state folder includes managed RustFS data and local originals. Back up remotely hosted buckets, including Workspace buckets, separately with the provider's tools.
 
-Copy the **whole** data folder. Keep `data/better-auth-secret` and `secrets/model-gateway.key` with their matching databases. Without these files, sessions and saved model credentials cannot be read. Exported Workspace jobs are not a backup.
+Copy the **whole** data folder with its matching `config.env`. Its `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY` preserve sessions and saved model credentials. Exported Workspace jobs are not a backup.
 
 ### Restore a backup
 
@@ -223,7 +229,7 @@ Before deleting a source checkout, move `.local/` and `.env` to a safe location.
 | Port is already in use | Stop the other app instance, or select another `PORT`. Update addresses that include the port. |
 | "Frontend build not found" | Run `bun run build`, or verify `DOCUMENT_EXTRACTION_ASSETS_DIR`. |
 | "Workspace model not configured" | Open the Workspace's **Model gateway** settings. Global model environment variables no longer apply. |
-| Saved model credentials cannot be read | Restore the matching `secrets/model-gateway.key`, or enter the credential again in Workspace settings. |
+| Saved model credentials cannot be read | Restore the matching `MODEL_CREDENTIAL_KEY` in `config.env`, or enter the credential again in Workspace settings. |
 | Upload is too large | Verify `MAX_SOURCE_FILE_BYTES`, related [limits](configuration.md#uploads-and-extraction), and the proxy upload limit. |
 | Uploads report busy or preparation fails | Inspect free memory, free disk space, other large processes, and PDF size. `/v1/health` shows resource use. |
 | Cloudflare email fails | Verify the sending domain, token permissions, sender address, and Cloudflare delivery logs. |

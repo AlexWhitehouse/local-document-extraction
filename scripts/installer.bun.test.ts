@@ -1,6 +1,7 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { parseConfigurationValues } from "./sourceStorageSetup";
 import { inTerminal } from "./installerTestSupport";
 
 import {
@@ -106,6 +107,7 @@ beforeAll(async () => {
         process.execPath,
         "--no-env-file",
         join(repository, "scripts/packageRelease.ts"),
+        "--service-platform-current",
         "--output",
         output,
       ]),
@@ -240,6 +242,87 @@ describe("macOS/Linux release installer", () => {
     passed(await command([metadata.bun, "run", "--cwd", metadata.release, "lint"]));
   }, 180_000);
 
+  test("pressing Enter through interactive setup starts the app and both managed services", async () => {
+    const installRoot = join(temporary, "all defaults", "app");
+    const configRoot = join(temporary, "all defaults", "config");
+    const stateRoot = join(temporary, "all defaults", "state");
+    const installedLauncher = join(installRoot, "document-extraction");
+    const status = () => command([installedLauncher, "status"]);
+
+    try {
+      const result = await inTerminal(
+        pipeInstaller([
+          "bash", installerScript, "--archive", archive, "--sha256", checksum,
+          "--install-dir", installRoot, "--config-dir", configRoot, "--state-dir", stateRoot,
+        ]),
+        [
+          ["Choose 1 or 2 [1]: ", "\n"],
+          ["reverse proxy? [y/N]: ", "\n"],
+          ["Google sign-in? [y/N]: ", "\n"],
+          ["with Cloudflare? [y/N]: ", "\n"],
+          ["Keep original documents? (none, local or s3) [none]: ", "\n"],
+        ],
+        {
+          cwd: repository,
+          env: { HOME: process.env.HOME!, PATH: path, TMPDIR: tmpdir(), PORT: "0", TERM: "xterm" },
+          timeout: 120_000,
+        },
+      );
+
+      passed(result);
+      expect(result.answered).toBe(5);
+      const running = JSON.parse(await readFile(join(installRoot, "running.json"), "utf8"));
+      const health = await fetch(`${running.origin}/v1/health`);
+      const details = await health.json();
+      expect(details.ok).toBe(true);
+      expect(details.diagnostics.resources.memory.reservedForServicesBytes).toBeGreaterThan(0);
+      expect((await status()).output).toContain("PostgreSQL: running");
+      expect((await status()).output).toContain("RustFS: running");
+      passed(await command([installedLauncher, "doctor"]));
+      passed(await command([installedLauncher, "stop"]));
+      expect(await status()).toMatchObject({ code: 3, output: expect.stringContaining("PostgreSQL: stopped") });
+      expect((await status()).output).toContain("RustFS: stopped");
+      passed(await command([installedLauncher, "start"]));
+      passed(await command([installedLauncher, "doctor"]));
+    } finally {
+      if (await Bun.file(installedLauncher).exists()) passed(await command([installedLauncher, "stop"]));
+    }
+  }, 180_000);
+
+  test("remote services are checked before saving and install without local service binaries", async () => {
+    const runningConfig = parseConfigurationValues(await readFile(join(config, "config.env"), "utf8"));
+
+    const remoteSettings = Object.fromEntries(Object.entries(runningConfig).filter(([key]) =>
+      key.startsWith("DOCUMENT_EXTRACTION_S3_") || key === "DOCUMENT_EXTRACTION_POSTGRES_URL"
+    ));
+
+    const fixture = join(temporary, "remote");
+    const installRoot = join(fixture, "app");
+    const configRoot = join(fixture, "config");
+    const installedLauncher = join(installRoot, "document-extraction");
+
+    const commandArgs = [
+      "bash", installerScript, "--archive", archive, "--sha256", checksum,
+      "--install-dir", installRoot, "--config-dir", configRoot, "--state-dir", join(fixture, "state"),
+      "--non-interactive",
+    ];
+
+    try {
+      const refused = await command([...commandArgs, "--postgres-url", "postgresql://example@127.0.0.1:1/extraction"], remoteSettings);
+      expect(refused.code).not.toBe(0);
+      expect(refused.output).toContain("Could not connect to PostgreSQL");
+      expect(await Bun.file(join(configRoot, "config.env")).exists()).toBe(false);
+
+      passed(await command(commandArgs, remoteSettings));
+      const saved = parseConfigurationValues(await readFile(join(configRoot, "config.env"), "utf8"));
+      expect(saved.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("");
+      expect(await stat(join(installRoot, "service-binaries")).catch(() => null)).toBeNull();
+      passed(await command([installedLauncher, "doctor"]));
+    } finally {
+      if (await Bun.file(installedLauncher).exists()) passed(await command([installedLauncher, "stop"]));
+    }
+  }, 180_000);
+
   test("piped install asks setup questions, saves provider settings privately and upgrades preserve them", async () => {
     const fixture = join(temporary, "interactive");
     const installRoot = join(fixture, "app");
@@ -269,6 +352,7 @@ describe("macOS/Linux release installer", () => {
       const result = await inTerminal(
         pipeInstaller(args),
         [
+          ["Choose 1 or 2 [1]: ", "\n"],
           ["reverse proxy? [y/N]: ", "y\n"],
           ["Public app URL (for example https://documents.example.com): ", "https://docs.example.com\n"],
           ["Google sign-in? [y/N]: ", "y\n"],
@@ -291,7 +375,7 @@ describe("macOS/Linux release installer", () => {
       );
 
       passed(result);
-      expect(result.answered).toBe(13);
+      expect(result.answered).toBe(14);
       expect(result.output).not.toContain(googleSecret);
       expect(result.output).not.toContain(emailToken);
       const savedPath = join(configRoot, "config.env");
@@ -466,7 +550,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     await appendFile(join(config, "config.env"), "\n# preserved custom configuration\n");
     await writeFile(join(state, "operator-marker"), "preserve me");
     const original = await readFile(join(config, "config.env"), "utf8");
-    const authSecret = await readFile(join(state, "data/better-auth-secret"), "utf8");
+    const modelKey = Buffer.from(parseConfigurationValues(original).MODEL_CREDENTIAL_KEY!, "hex");
     const control = new Database(join(state, "data/control.sqlite"));
     let workspaceId: string;
 
@@ -487,7 +571,7 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     const productStore = createLocalWorkspaceProductStore({ stateDirectory: state, workspaceId });
 
     try {
-      const vault = createWorkspaceCredentialVault(state);
+      const vault = createWorkspaceCredentialVault({ key: modelKey });
 
       const saved = productStore.putModelConfiguration({
         expectedRevision: null,
@@ -508,7 +592,6 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
       productStore.close();
     }
 
-    const modelSecret = await readFile(join(state, "secrets/model-gateway.key"));
     const mailFiles = (await readdir(join(state, "mail"))).filter((file) => file.endsWith(".jsonl")).sort();
 
     const mail = (await readFile(join(state, "mail", mailFiles.at(-1)!), "utf8"))
@@ -523,14 +606,14 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     passed(await install(["--no-start"]));
     expect(await readFile(join(config, "config.env"), "utf8")).toBe(original);
     expect(await readFile(join(state, "operator-marker"), "utf8")).toBe("preserve me");
-    expect(await readFile(join(state, "data/better-auth-secret"), "utf8")).toBe(authSecret);
-    expect((await readFile(join(state, "secrets/model-gateway.key"))).equals(modelSecret)).toBe(true);
+    expect(await Bun.file(join(state, "data/better-auth-secret")).exists()).toBe(false);
+    expect(await Bun.file(join(state, "secrets/model-gateway.key")).exists()).toBe(false);
     const upgradedStore = createLocalWorkspaceProductStore({ stateDirectory: state, workspaceId });
 
     try {
       const saved = upgradedStore.getModelConfiguration();
       expect(saved).not.toBeNull();
-      expect(createWorkspaceCredentialVault(state).decrypt(workspaceId, saved!.credential_ciphertext)).toBe(credential);
+      expect(createWorkspaceCredentialVault({ key: modelKey }).decrypt(workspaceId, saved!.credential_ciphertext)).toBe(credential);
     } finally {
       upgradedStore.close();
     }
@@ -553,7 +636,9 @@ if [ "$count" = 2 ]; then printf 'S [bun]\\n'; else exec /bin/ps "$@"; fi
     const restoredState = join(temporary, "restored backup state");
     await cp(join(root, "backups", backups[0]!), restoredState, { recursive: true, errorOnExist: true, force: false });
     const installed = JSON.parse(await readFile(join(root, "installation.json"), "utf8"));
-    const restored = { ...installed, root: join(temporary, "restored runtime"), state: restoredState };
+    const restoredConfig = join(temporary, "restored config.env");
+    await writeFile(restoredConfig, original.replace(/^DOCUMENT_EXTRACTION_MANAGED_SERVICES=.*$/m, "DOCUMENT_EXTRACTION_MANAGED_SERVICES="));
+    const restored = { ...installed, root: join(temporary, "restored runtime"), state: restoredState, configFile: restoredConfig };
     const restoreScript = join(temporary, "verify-restored-backup.ts");
     await writeFile(
       restoreScript,
@@ -567,7 +652,7 @@ runApplicationCommand(installation, "backend/src/migrate.ts");
 const store = createLocalWorkspaceProductStore({ stateDirectory: installation.state, workspaceId: ${JSON.stringify(workspaceId)} });
 try {
   const saved = store.getModelConfiguration();
-  if (!saved || createWorkspaceCredentialVault(installation.state).decrypt(${JSON.stringify(workspaceId)}, saved.credential_ciphertext) !== ${JSON.stringify(credential)}) throw new Error("Restored gateway credential is unusable.");
+  if (!saved || createWorkspaceCredentialVault().decrypt(${JSON.stringify(workspaceId)}, saved.credential_ciphertext) !== ${JSON.stringify(credential)}) throw new Error("Restored gateway credential is unusable.");
 } finally { store.close(); }
 try {
   const { origin } = await startInstallation(installation);
@@ -583,11 +668,10 @@ try {
 } finally { await stopInstallation(installation.root); }
 `,
     );
-    const restoredResult = await command([installed.bun, "--no-env-file", restoreScript]);
+    const restoredResult = await command([installed.bun, "--no-env-file", `--env-file=${restoredConfig}`, restoreScript]);
     passed(restoredResult);
     expect(restoredResult.output).toContain("RESTORED_BACKUP_VERIFIED");
-    expect(await readFile(join(restoredState, "data/better-auth-secret"), "utf8")).toBe(authSecret);
-    expect((await readFile(join(restoredState, "secrets/model-gateway.key"))).equals(modelSecret)).toBe(true);
+    expect(await Bun.file(join(restoredState, "data/better-auth-secret")).exists()).toBe(false);
   }, 180_000);
 
   test("rejects checksum and download failures without changing the active installation", async () => {
@@ -677,7 +761,6 @@ esac
     );
     const environment = { PATH: `${shimDirectory}:${path}` };
     const originalConfig = await readFile(join(config, "config.env"), "utf8");
-    const originalSecret = await readFile(join(state, "data/better-auth-secret"), "utf8");
     passed(
       await command(
         [
@@ -715,7 +798,6 @@ esac
     passed(await command([launcher, "doctor"]));
     passed(await command([launcher, "stop"]));
     expect(await readFile(join(config, "config.env"), "utf8")).toBe(originalConfig);
-    expect(await readFile(join(state, "data/better-auth-secret"), "utf8")).toBe(originalSecret);
     expect(await readFile(join(state, "operator-marker"), "utf8")).toBe("preserve me");
     const database = new Database(join(state, "data/control.sqlite"), { readonly: true });
 

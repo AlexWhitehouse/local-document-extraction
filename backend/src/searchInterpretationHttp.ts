@@ -98,7 +98,7 @@ export async function handleSearchInterpretation({
       // The server's own catalogue: a client can't offer the model fields from elsewhere.
       const catalog = { ...store.getSearchCatalog(), capabilities: { cost: canReadCosts() } };
 
-      const credential = createWorkspaceCredentialVault(product.stateDirectory).decrypt(
+      const credential = createWorkspaceCredentialVault().decrypt(
         workspace.id,
         configuration.credential_ciphertext,
       );

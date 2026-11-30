@@ -1,6 +1,5 @@
 import { createWorkspaceInvitationEmails, type WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
-import { hasFilesystemErrorCode, assertRegularStateFile } from "./localStatePaths";
-import { randomBytes } from "node:crypto";
+import { assertRegularStateFile } from "./localStatePaths";
 import { constants as fsConstants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -38,6 +37,7 @@ export async function createLocalAuthRuntime({
   googleClientSecret,
   logger = console,
   stateDirectory,
+  secret,
   email = { provider: "local", fromAddress: "no-reply@example.com", fromName: "Document Extraction" },
   ...settings
 }: LocalAuthSettings & {
@@ -47,6 +47,7 @@ export async function createLocalAuthRuntime({
   googleClientSecret?: string;
   logger?: LocalMailLogger & { error(message: string, cause: unknown): void };
   stateDirectory: string;
+  secret: string;
   email?: LocalEmailConfiguration;
 }): Promise<LocalAuthRuntime> {
   const mailDirectory = join(stateDirectory, "mail");
@@ -56,10 +57,8 @@ export async function createLocalAuthRuntime({
   const dataDirectory = await realpath(join(stateDirectory, "data"));
 
   const databasePath = join(dataDirectory, "control.sqlite");
-  const secretPath = join(dataDirectory, "better-auth-secret");
 
   for (const path of [
-    secretPath,
     databasePath,
     ...["-journal", "-wal", "-shm"].map((suffix) => databasePath + suffix),
   ]) {
@@ -100,7 +99,7 @@ export async function createLocalAuthRuntime({
       logger,
       emailFrom: { email: email.fromAddress, name: email.fromName },
       mailSink,
-      secret: await readOrCreateSecret(secretPath),
+      secret,
     });
 
     const workspaceControl = createLocalWorkspaceControl(database, { signupEnabled: settings.signupEnabled, adminEmails, baseURL });
@@ -117,8 +116,8 @@ export async function createLocalAuthRuntime({
       sourceObjectMoves: createLocalSourceObjectMoves({ database, manifest: sourceObjectManifest }),
       sourceStorageDestinations: createLocalSourceStorageDestinations({
         database,
-        // Shares the model credential key file; the purpose keeps the two kinds of ciphertext apart.
-        vault: createWorkspaceCredentialVault(stateDirectory, {
+        // The purpose keeps source-storage ciphertext separate from model credentials.
+        vault: createWorkspaceCredentialVault({
           purpose: "source-storage-credential",
           unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
         }),
@@ -127,50 +126,5 @@ export async function createLocalAuthRuntime({
   } catch (error) {
     database.close();
     throw error;
-  }
-}
-
-async function readOrCreateSecret(path: string): Promise<string> {
-  await assertRegularStateFile(path);
-
-  try {
-    const file = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-
-    try {
-      const existing = (await file.readFile("utf8")).trim();
-
-      if (!existing) throw new Error("Stored authentication secret is empty.");
-      await file.chmod(0o600);
-
-      return existing;
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
-  }
-
-  const secret = randomBytes(32).toString("base64url");
-
-  try {
-    const file = await open(
-      path,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-      0o600,
-    );
-
-    try {
-      await file.writeFile(`${secret}\n`, "utf8");
-    } finally {
-      await file.close();
-    }
-
-    return secret;
-  } catch (error) {
-    if (!hasFilesystemErrorCode(error, "EEXIST")) {
-      throw error;
-    }
-
-    return readOrCreateSecret(path);
   }
 }

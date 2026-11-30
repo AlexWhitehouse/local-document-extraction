@@ -1,3 +1,4 @@
+import { testInstallationSecrets } from "../../backend/src/testing/installationSecrets";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -305,6 +306,7 @@ try {
     timeoutMs: 15_000,
     env: {
       ...process.env,
+      ...testInstallationSecrets,
       BETTER_AUTH_SECRET: "browser-journey-auth-secret-at-least-32-characters",
       DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
       DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,

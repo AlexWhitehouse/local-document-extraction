@@ -4,11 +4,14 @@ import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
+import { parsePostgresUrl } from "./postgresConnection";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
 export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
+
+export type ManagedService = "postgres" | "objects";
 
 export type SourceStorageProvider = "none" | "local" | "s3";
 
@@ -235,6 +238,28 @@ export function readLocalConfiguration({
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
   const sourceStorage = readSourceStorageConfiguration(text, boolean, secret);
+  const managedServices: ManagedService[] = [];
+
+  for (const service of list("DOCUMENT_EXTRACTION_MANAGED_SERVICES")) {
+    if (service !== "postgres" && service !== "objects")
+      throw new Error("DOCUMENT_EXTRACTION_MANAGED_SERVICES accepts postgres and objects.");
+    managedServices.push(service);
+  }
+
+  const postgresValue = secret("DOCUMENT_EXTRACTION_POSTGRES_URL");
+  const postgresUrl = postgresValue ? parsePostgresUrl(postgresValue) : undefined;
+  const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+
+  if (managedServices.includes("postgres") && !postgresUrl)
+    throw new Error("Managed PostgreSQL requires DOCUMENT_EXTRACTION_POSTGRES_URL.");
+
+  if (managedServices.includes("objects") && !objectStorage)
+    throw new Error("Managed RustFS requires DOCUMENT_EXTRACTION_S3 settings.");
+
+  const authSecret = secret("BETTER_AUTH_SECRET");
+
+  if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
+  const modelCredentialKey = readModelCredentialKey(env);
 
   return {
     host,
@@ -255,6 +280,21 @@ export function readLocalConfiguration({
     extractionAdaptiveConcurrency: boolean("EXTRACTION_ADAPTIVE_CONCURRENCY", true),
     localCpuLimitRatio: ratio("LOCAL_CPU_LIMIT_RATIO", 0.85),
     memoryLimits,
+    managedServices,
+    postgresUrl,
+    objectStorage,
+    modelCredentialKey,
+    serviceStateDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory),
+    serviceReserve: {
+      postgres: {
+        memoryBytes: integer("DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES", 256 * 1024 ** 2, 0),
+        cpuCores: integer("DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES", 250, 0) / 1000,
+      },
+      objects: {
+        memoryBytes: integer("DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES", 256 * 1024 ** 2, 0),
+        cpuCores: integer("DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES", 250, 0) / 1000,
+      },
+    },
     memoryPressureLargeSubmissionBytes: integer("MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES", 4 * 1024 * 1024),
     localDiskReserveBytes: integer("LOCAL_DISK_RESERVE_BYTES", 1024 * 1024 * 1024, 0),
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
@@ -265,6 +305,7 @@ export function readLocalConfiguration({
     sourceStorage,
     auth: {
       mcp,
+      secret: authSecret,
       baseURL: authBaseURL,
       adminEmails: list("DOCUMENT_EXTRACTION_ADMIN_EMAILS").map((email) =>
         emailAddress(email, "DOCUMENT_EXTRACTION_ADMIN_EMAILS").toLowerCase(),
@@ -322,39 +363,71 @@ function readSourceStorageConfiguration(
 
   if (provider !== "s3") return { provider, originalRetentionEnabled, workspaceOverridesEnabled };
 
-  const bucket = text("SOURCE_STORAGE_S3_BUCKET");
-  const region = text("SOURCE_STORAGE_S3_REGION");
-  const accessKeyId = secret("SOURCE_STORAGE_S3_ACCESS_KEY_ID");
-  const secretAccessKey = secret("SOURCE_STORAGE_S3_SECRET_ACCESS_KEY");
+  const s3 = readS3Configuration("SOURCE_STORAGE_S3", text, boolean, secret);
 
-  if (!bucket || !region || !accessKeyId || !secretAccessKey) {
+  if (!s3)
+    throw new Error("SOURCE_STORAGE_PROVIDER=s3 requires SOURCE_STORAGE_S3_BUCKET, SOURCE_STORAGE_S3_REGION, SOURCE_STORAGE_S3_ACCESS_KEY_ID and SOURCE_STORAGE_S3_SECRET_ACCESS_KEY.");
+
+  return { provider, originalRetentionEnabled, workspaceOverridesEnabled, s3 };
+}
+
+function readS3Configuration(
+  prefix: string,
+  text: (name: string) => string | undefined,
+  boolean: (name: string, fallback: boolean) => boolean,
+  secret: (name: string) => string | undefined,
+) {
+  const bucket = text(`${prefix}_BUCKET`);
+  const region = text(`${prefix}_REGION`);
+  const accessKeyId = secret(`${prefix}_ACCESS_KEY_ID`);
+  const secretAccessKey = secret(`${prefix}_SECRET_ACCESS_KEY`);
+  const endpoint = text(`${prefix}_ENDPOINT`);
+  const keyPrefix = text(`${prefix}_PREFIX`);
+  const forcePathStyle = text(`${prefix}_FORCE_PATH_STYLE`);
+  const sessionToken = secret(`${prefix}_SESSION_TOKEN`);
+
+  if (![bucket, region, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle, sessionToken].some(Boolean))
+    return undefined;
+
+  if (!bucket || !region || !accessKeyId || !secretAccessKey)
     throw new Error(
-      "SOURCE_STORAGE_PROVIDER=s3 requires SOURCE_STORAGE_S3_BUCKET, SOURCE_STORAGE_S3_REGION, SOURCE_STORAGE_S3_ACCESS_KEY_ID and SOURCE_STORAGE_S3_SECRET_ACCESS_KEY.",
+      `${prefix === "SOURCE_STORAGE_S3" ? "SOURCE_STORAGE_PROVIDER=s3" : prefix} requires ${prefix}_BUCKET, ${prefix}_REGION, ${prefix}_ACCESS_KEY_ID and ${prefix}_SECRET_ACCESS_KEY.`,
     );
-  }
-
-  const endpoint = text("SOURCE_STORAGE_S3_ENDPOINT");
-  const prefix = text("SOURCE_STORAGE_S3_PREFIX");
-  const forcePathStyle = text("SOURCE_STORAGE_S3_FORCE_PATH_STYLE");
 
   const location = parseS3SourceStorageLocation(
     {
       bucket,
       region,
       endpoint,
-      prefix,
-      forcePathStyle:
-        forcePathStyle === undefined ? undefined : boolean("SOURCE_STORAGE_S3_FORCE_PATH_STYLE", false),
+      prefix: keyPrefix,
+      forcePathStyle: forcePathStyle === undefined ? undefined : boolean(`${prefix}_FORCE_PATH_STYLE`, false),
     },
-    (field) => S3_LOCATION_ENVIRONMENT[field],
+    (field) => `${prefix}_${field.toUpperCase()}`,
   );
 
   const s3: S3SourceStorageConfiguration = { ...location, accessKeyId, secretAccessKey };
-  const sessionToken = secret("SOURCE_STORAGE_S3_SESSION_TOKEN");
 
   if (sessionToken) s3.sessionToken = sessionToken;
 
-  return { provider, originalRetentionEnabled, workspaceOverridesEnabled, s3 };
+  return s3;
+}
+
+export function readModelCredentialKey(env: Environment = process.env) {
+  const key = env.MODEL_CREDENTIAL_KEY?.trim();
+
+  if (key && !/^[a-fA-F0-9]{64}$/.test(key))
+    throw new Error("MODEL_CREDENTIAL_KEY must contain 64 hexadecimal characters.");
+
+  return key ? Buffer.from(key, "hex") : undefined;
+}
+
+export function requireInstallationSecrets(configuration: LocalConfiguration): asserts configuration is LocalConfiguration & {
+  auth: { secret: string };
+  modelCredentialKey: Buffer;
+} {
+  if (!configuration.auth.secret) throw new Error("Set BETTER_AUTH_SECRET in your installation configuration.");
+
+  if (!configuration.modelCredentialKey) throw new Error("Set MODEL_CREDENTIAL_KEY in your installation configuration.");
 }
 
 const S3_LOCATION_ENVIRONMENT = {

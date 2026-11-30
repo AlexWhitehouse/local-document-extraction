@@ -9,6 +9,7 @@ Use the Bun version in the `packageManager` field of [package.json](package.json
 ```bash
 bun install --frozen-lockfile
 cp .env.example .env     # your local settings; never commit this file
+bun run services         # starts PostgreSQL and RustFS and creates local secrets
 bun run migrate          # creates the local databases in .local/
 ```
 
@@ -24,7 +25,7 @@ The app can start without a model or API key. Before extraction, configure a Wor
 
 The Vite development server forwards `/api/auth` and `/v1` to the Bun server. Keep `bun run dev` running during frontend work.
 
-By default, `.local/` contains local databases, uploads, and captured email. To start with empty state, delete this directory. To use another state directory, set `DOCUMENT_EXTRACTION_STATE_DIR`.
+By default, `.local/` contains local databases, uploads, and captured email. Stop the app and run `bun run services stop` before resetting local state. To use another state directory, set `DOCUMENT_EXTRACTION_STATE_DIR`.
 
 ## Find your way around
 

@@ -72,7 +72,7 @@ export function handleTemplateGeneration({
 
       if (!configuration) throw configurationMissing();
 
-      const credential = createWorkspaceCredentialVault(stateDirectory).decrypt(
+      const credential = createWorkspaceCredentialVault().decrypt(
         workspace.id,
         configuration.credential_ciphertext,
       );
@@ -301,7 +301,7 @@ export function handleLocalDocumentSubmission({
 
         if (!configuration) throw configurationMissing();
         // Refuse the upload early when the stored credential can no longer be used.
-        createWorkspaceCredentialVault(stateDirectory).decrypt(workspaceId, configuration.credential_ciphertext);
+        createWorkspaceCredentialVault().decrypt(workspaceId, configuration.credential_ciphertext);
         assertKnownDocumentRequestBodyLength(request, maximumBytes);
         ensureStarterTemplate(workspaceControl, productStore, workspaceId);
 

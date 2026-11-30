@@ -14,7 +14,7 @@ The app reads environment variables once during startup. **Restart the app after
 | Setup | Settings file |
 | --- | --- |
 | Installer | `config.env` in the config folder (`~/.config/document-extraction/` by default). The installer's [setup questions](setup.md#first-time-setup-questions) write this file for you. |
-| Source checkout | `.env` in the repository root. Create it by copying `.env.example`. |
+| Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. |
 
 Use these rules for all settings:
 
@@ -24,7 +24,25 @@ Use these rules for all settings:
 - Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
 - Never put secrets in frontend files, source code, issue reports, or Git.
 
-To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun --env-file=.local/services/config.env --env-file=.env backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+
+## Installation data and secrets
+
+| Setting | Meaning |
+| --- | --- |
+| `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Remote PostgreSQL must be 16 or later. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
+| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
+| `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
+| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. |
+| `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style and object key prefix. Custom endpoints default to path-style. The default prefix is `document-extraction/`. |
+| `BETTER_AUTH_SECRET` | Session and verification signing secret with at least 32 characters. Generated during setup. |
+| `MODEL_CREDENTIAL_KEY` | 32-byte encryption key encoded as 64 hexadecimal characters. Generated during setup. |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES` | Memory reservation per on-machine service when resident memory cannot be measured. Each defaults to 256 MiB. |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES` | CPU reservation per on-machine service when sampling fails. Each defaults to 250, one quarter of a CPU core. |
+| `DOCUMENT_EXTRACTION_SERVICE_STATE_DIR` | Optional path to the state folder of services on the same host when app and service state folders differ. Defaults to the app state folder. |
+
+Keep the two installation secrets with the matching data backup. When starting the app outside the installer or development commands, provide both values in its environment or pass the relevant config file to Bun.
 
 ## Access from other machines
 
@@ -175,7 +193,7 @@ Workspace owners and admins can store their Workspace's originals in its own S3-
 - A changed endpoint, bucket, prefix, or addressing style affects new uploads only. Originals already saved stay in their earlier location and remain available until they are moved or deleted. Changing only the access keys keeps the location.
 - **Use default storage** sends new uploads back to installation storage. Originals in the Workspace bucket stay there and remain available.
 - Deleting a Document or Workspace deletes its originals from whichever bucket holds them. The app keeps each bucket's settings until it has deleted everything it stored there, even after the Workspace is gone.
-- Access keys are encrypted with `secrets/model-gateway.key` and never shown again. Include this file in backups. Workspace buckets themselves are not part of application backups.
+- Access keys are encrypted with `MODEL_CREDENTIAL_KEY` and never shown again. Include the private settings file in backups. Workspace buckets themselves are not part of application backups.
 - Endpoints on link-local or cloud metadata addresses, such as `169.254.169.254`, are refused. Private network addresses are allowed, so give the owner and admin roles only to people you trust.
 - If one Workspace's bucket is slow or unavailable, other Workspaces' uploads, downloads, and cleanup carry on.
 
@@ -309,7 +327,7 @@ Some limits are fixed in the code rather than configurable:
 Notes:
 
 - Ratios must be greater than 0 and no greater than 1. Other values must be positive whole numbers. The disk reserve and failed-file retention also permit 0.
-- Default document preparation can use up to 72% of machine RAM: 90% of the 80% memory allowance. This budget is an estimate, not a hard limit. Other programs, including a local model server, also need memory. Lower the limits on a shared machine. `/v1/health` shows current usage.
+- Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
 - Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app does not automatically remove job records, results, accounts, saved emails, or analytics. Delete old `mail/` and `analytics/` files manually when necessary.
 
 ## Model settings are per Workspace
@@ -322,7 +340,7 @@ After you save, the panel shows a summary. Select **Edit** to change the setting
 - **Document classification & splitting** selects tag-matching Templates and identifies PDF boundaries, including targeted reassessments. It inherits Extraction settings unless you select **Different model**. A different model has its own direct PDF and structured-output settings. It shares the Workspace gateway, credential, and sequential-call policy. Failure of a custom model does not cause a fallback to Extraction.
 - **Template assistant** supplies assistance, suggested requests, and Auto generate. It inherits the extraction model unless you select **Different model**. A different model shares the gateway, credential, and call behavior, with its own capabilities. **Test** tests each distinct model.
 
-The app encrypts model credentials with `secrets/model-gateway.key` in the data folder. Include this file in backups. Workspace admins can select any gateway address, including private network addresses. Give this role only to people you trust.
+The app encrypts model credentials with `MODEL_CREDENTIAL_KEY`. Include the private settings file in backups. Workspace admins can select any gateway address, including private network addresses. Give this role only to people you trust.
 
 Select model routes that support the required document input. Without Direct PDF input, each assessment sends selected pages as images in one request. Provider limits on image count, payload, context, or output can be lower than application limits. The app does not automatically batch requests to meet provider limits.
 

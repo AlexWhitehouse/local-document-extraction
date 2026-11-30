@@ -55,6 +55,30 @@ const clipboardWrite = {
   message: "Copy through copyWithFeedback from lib/copyWithFeedback.js.",
 };
 
+const postgresImport = {
+  name: "pg",
+  allowTypeImports: true,
+  message: "Open PostgreSQL connections through postgresConnection.ts.",
+};
+
+const s3Imports = [
+  { name: "bun", importNames: ["S3Client"], allowTypeImports: true, message: "Create object storage clients through s3Client.ts." },
+  { name: "aws4fetch", message: "Sign S3 bucket requests through s3Client.ts." },
+];
+
+function backendLibraryImports(paths, workbooks = false) {
+  return ["error", workbooks
+    ? {
+        paths: [...paths, { name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
+        patterns: [{
+          group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
+          allowTypeImports: true,
+          message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+        }],
+      }
+    : { paths }];
+}
+
 const unusedVariables = {
   argsIgnorePattern: "^_",
   caughtErrors: "none",
@@ -108,28 +132,23 @@ export default tseslint.config(
     },
   },
   {
-    // ExcelJS is heavy; only the export worker loads the workbook builder.
     files: ["backend/src/**/*.ts"],
-    ignores: [
-      "backend/src/**/*.test.ts",
-      "backend/src/jobExportWorker.ts",
-      "backend/src/jobExportWorkbook.ts",
-    ],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
     rules: {
-      "@typescript-eslint/no-restricted-imports": [
-        "error",
-        {
-          paths: [{ name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
-          patterns: [
-            {
-              group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
-              allowTypeImports: true,
-              message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
-            },
-          ],
-        },
-      ],
+      "@typescript-eslint/no-restricted-imports": backendLibraryImports([postgresImport, ...s3Imports], true),
     },
+  },
+  {
+    files: ["backend/src/jobExportWorker.ts", "backend/src/jobExportWorkbook.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports([postgresImport, ...s3Imports]) },
+  },
+  {
+    files: ["backend/src/postgresConnection.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports(s3Imports, true) },
+  },
+  {
+    files: ["backend/src/s3Client.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports([postgresImport], true) },
   },
   {
     // Installation configuration owns operator settings. The exceptions launch child processes
@@ -138,6 +157,7 @@ export default tseslint.config(
     ignores: [
       "**/*.test.ts",
       "backend/src/localConfiguration.ts",
+      "backend/src/testing/**",
       "backend/src/retireGlobalModelConfiguration.ts",
       "backend/src/goProcessor.ts",
       "backend/src/lib/pdfProcessPool.ts",

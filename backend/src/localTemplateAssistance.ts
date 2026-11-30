@@ -385,7 +385,7 @@ export async function handleTemplateSuggestions({
 
         const job = input.jobId ? evidenceSnapshot(store, input.jobId) : null;
 
-        const credential = createWorkspaceCredentialVault(product.stateDirectory).decrypt(
+        const credential = createWorkspaceCredentialVault().decrypt(
           workspace.id,
           configuration.credential_ciphertext,
         );
@@ -542,7 +542,7 @@ export async function handleTemplateAssistance({
 
         if (!configuration) throw configurationMissing();
 
-        const credential = createWorkspaceCredentialVault(product.stateDirectory).decrypt(
+        const credential = createWorkspaceCredentialVault().decrypt(
           workspace.id,
           configuration.credential_ciphertext,
         );

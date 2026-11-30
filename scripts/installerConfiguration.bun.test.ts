@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inTerminal } from "./installerTestSupport";
 import {
+  collectDataConfiguration,
   collectInstallerConfiguration,
   renderInstallerConfiguration,
   shouldPromptForConfiguration,
@@ -246,5 +247,74 @@ describe("first-install configuration", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("installation data setup", () => {
+  const state = join(tmpdir(), "installer-data-settings");
+  const postgres = "postgresql://operator:example@localhost/extraction";
+
+  const remoteObjects = {
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: "https://objects.example.test",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_BUCKET: "example-bucket",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "example-access",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example-secret",
+  };
+
+  test("Enter and non-interactive both configure the two local services with generated credentials", async () => {
+    const fixture = answers([""]);
+    const prompted = await collectDataConfiguration({ state, environment: {}, prompt: fixture.prompt });
+    const unattended = await collectDataConfiguration({ state, environment: {} });
+
+    for (const settings of [prompted, unattended]) {
+      expect(settings.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("postgres,objects");
+      expect(new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL!).searchParams.get("host")).toContain("socket");
+      expect(new URL(settings.DOCUMENT_EXTRACTION_S3_ENDPOINT!).hostname).toBe("127.0.0.1");
+    }
+
+    expect(prompted.DOCUMENT_EXTRACTION_POSTGRES_URL).not.toBe(unattended.DOCUMENT_EXTRACTION_POSTGRES_URL);
+    expect(prompted.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY).not.toBe(unattended.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY);
+    expect(fixture.questions).toEqual([{ question: "Choose 1 or 2 [1]", secret: false }]);
+  });
+
+  test("remote setup hides credentials and validates PostgreSQL, bucket policy and object access", async () => {
+    const fixture = answers(["2", postgres, remoteObjects.DOCUMENT_EXTRACTION_S3_ENDPOINT, "", "example-bucket", "example-access", "example-secret"]);
+    const checks: string[] = [];
+
+    const settings = await collectDataConfiguration({
+      state, environment: {}, prompt: fixture.prompt,
+      postgresProbe: async (url) => { expect(url.href).toBe(postgres); checks.push("postgres"); },
+      bucketPolicy: async (configuration) => { expect(configuration.bucket).toBe("example-bucket"); checks.push("policy"); },
+      bucketProbe: async () => { checks.push("object"); },
+    });
+
+    expect(settings).toMatchObject({ DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", ...remoteObjects });
+    expect(checks).toEqual(["postgres", "policy", "object"]);
+    expect(fixture.questions.filter(({ secret }) => secret).map(({ question }) => question)).toEqual([
+      "PostgreSQL URL (hidden)", "S3 access key ID (hidden)", "S3 secret access key (hidden)",
+    ]);
+  });
+
+  test("non-interactive settings allow one remote service, and failed checks reject the setup", async () => {
+    const mixed = await collectDataConfiguration({
+      state, environment: { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres }, postgresProbe: async () => {},
+    });
+
+    expect(mixed.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("objects");
+    const environment = { ...remoteObjects, DOCUMENT_EXTRACTION_POSTGRES_URL: postgres };
+
+    await expect(collectDataConfiguration({
+      state, environment,
+      postgresProbe: async () => { throw new Error("PostgreSQL 16 or later is required."); },
+      bucketPolicy: async () => { throw new Error("Unexpected bucket check"); },
+    })).rejects.toThrow("PostgreSQL 16 or later");
+
+    await expect(collectDataConfiguration({
+      state, environment,
+      postgresProbe: async () => {},
+      bucketPolicy: async () => {},
+      bucketProbe: async () => { throw new Error("Could not delete the test object."); },
+    })).rejects.toThrow("Could not delete");
   });
 });

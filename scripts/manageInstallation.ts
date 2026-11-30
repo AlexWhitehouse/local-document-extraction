@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { constants } from "node:fs";
 import { chmod, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
 export type Installation = {
   root: string;
@@ -219,6 +220,23 @@ export function runApplicationCommand(installation: Installation, script: string
   if (result.status !== 0) throw new Error(`Application check failed: ${script}`);
 }
 
+export function runServiceCommand(
+  installation: Installation,
+  command: "install" | "start" | "status" | "doctor",
+  args: string[] = [],
+) {
+  const result = spawnSync(installation.bun, [
+    "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/managedServices.ts"),
+    command, join(installation.root, "service-binaries"), ...args,
+  ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+  if (command === "status" && result.status === 3) return false;
+
+  if (result.status !== 0) throw new Error(`Managed services ${command} failed.`);
+
+  return true;
+}
+
 export function checkInstallationPrerequisites(installation: Installation) {
   runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
   runApplicationCommand(installation, "scripts/nativeSmoke.ts");
@@ -242,6 +260,19 @@ async function assertReady(origin: string) {
 
 export async function startInstallation(installation: Installation): Promise<Running> {
   const existing = await runningInstallation(installation.root);
+  runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
+  runServiceCommand(installation, "start");
+
+  try {
+    return await startApplication(installation);
+  } catch (error) {
+    if (!existing) await stopManagedServices(installation.state);
+    throw error;
+  }
+}
+
+async function startApplication(installation: Installation): Promise<Running> {
+  const existing = await runningInstallation(installation.root);
 
   if (existing) {
     await assertReady(existing.origin);
@@ -249,7 +280,6 @@ export async function startInstallation(installation: Installation): Promise<Run
     return existing;
   }
 
-  runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
   const server = join(installation.release, "backend/src/server.ts");
   const logPath = join(installation.root, "server.log");
 
@@ -314,7 +344,13 @@ export async function startInstallation(installation: Installation): Promise<Run
   }
 }
 
-export async function stopInstallation(root: string) {
+export async function stopInstallation(root: string, state?: string) {
+  await stopApplication(root);
+
+  if (state) await stopManagedServices(state);
+}
+
+async function stopApplication(root: string) {
   const running = await runningInstallation(root);
 
   if (!running) {
@@ -398,7 +434,7 @@ async function manage() {
     if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.-]+$/.test(args[0])))
       throw new Error("Usage: document-extraction update [release-tag]");
 
-    if (await runningInstallation(root))
+    if (await runningInstallation(root) || managedServiceProcess(installation.state, "postgres") || managedServiceProcess(installation.state, "objects"))
       throw new Error("Stop the application before updating: document-extraction stop");
 
     const result = spawnSync(
@@ -436,7 +472,6 @@ async function manage() {
       if (await runningInstallation(root))
         throw new Error("Stop the application before configuring storage: document-extraction stop");
 
-      // The launcher copy of this file stands alone; storage setup runs from the installed release.
       const result = spawnSync(
         installation.bun,
         [join(installation.release, "scripts/sourceStorageSetup.ts"), root, ...flags],
@@ -459,11 +494,13 @@ async function manage() {
         console.log(`Application ready: ${(await startInstallation(installation)).origin}`);
         break;
       case "stop":
-        await stopInstallation(root);
-        console.log("Application stopped.");
+        await stopInstallation(root, installation.state);
+        console.log("Application and managed services stopped.");
         break;
       case "status": {
         const running = await runningInstallation(root);
+
+        if (!runServiceCommand(installation, "status")) process.exitCode = 3;
 
         if (running) console.log(`Running: ${running.origin} (PID ${running.pid})`);
         else {
@@ -476,6 +513,7 @@ async function manage() {
 
       case "doctor": {
         checkInstallationPrerequisites(installation);
+        runServiceCommand(installation, "doctor");
         const running = await runningInstallation(root);
 
         if (running) await assertReady(running.origin);

@@ -89,7 +89,7 @@ async function harness({
 
   const destinations = createLocalSourceStorageDestinations({
     database: controlDatabase,
-    vault: createWorkspaceCredentialVault(stateDirectory, {
+    vault: createWorkspaceCredentialVault({
       purpose: "source-storage-credential",
       unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
     }),
@@ -620,8 +620,9 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
     "tenant-documents:rotated-access-key",
   ]);
 
-  // Without the machine key, the saved credentials cannot be read: reads are unavailable and a save needs new keys.
-  await rm(join(h.stateDirectory, "secrets", "model-gateway.key"));
+  // A different installation key makes existing credentials unavailable.
+  process.env.MODEL_CREDENTIAL_KEY = "b2".repeat(32);
+  cleanups.push(() => { process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32); });
   expect(await body(await h.settings())).toMatchObject({ override: { credential_status: "unavailable" } });
   expect(
     await errorCode(

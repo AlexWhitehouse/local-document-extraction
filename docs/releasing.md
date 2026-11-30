@@ -28,12 +28,12 @@ CI results qualify only the operating systems used by their runners. Record the 
 ## 2. Build the release locally (optional)
 
 ```bash
-bun run package:release --version vX.Y.Z
+bun run package:release --version vX.Y.Z --rustfs-intel-dir /path/to/rustfs-intel
 ```
 
-This command requires a clean, committed checkout. It writes `install.sh`, `document-extraction.tar.gz`, and `document-extraction.tar.gz.sha256` to `dist/release/` for review.
+This command requires a clean, committed checkout. It writes the installer, application archive and checksum, and the verified PostgreSQL and RustFS archives to `dist/release/`. Release CI supplies the Intel RustFS artifact built by [the pinned source build](../scripts/buildRustfsIntel.sh). See the [RustFS license](licenses/rustfs-1.0.7.txt).
 
-Without `--version`, the release name is `development`. This mode permits uncommitted changes for local installer tests and records them in release metadata. Never publish a `development` build.
+Without `--version`, the release name is `development`. This mode permits uncommitted changes for local installer tests and records them in release metadata. Pass `--service-platform-current` to package managed service assets for this host only. Never publish a `development` build.
 
 ## 3. Publish
 
@@ -45,7 +45,7 @@ Without `--version`, the release name is `development`. This mode permits uncomm
    git push origin vX.Y.Z
    ```
 
-3. Wait for the [release workflow](../.github/workflows/release.yml). It reruns CI on the tag and builds release files once, concurrently with quality and browser checks. Packaging verifies `LICENSE`. Installer checks on all three CI platforms consume that same archive. After every validation job passes, publication downloads the validated artifact by ID, checks its checksum, and publishes it without rebuilding. If `docs/releases/<tag>.md` exists, its notes precede the generated change list. A manual workflow run on a branch produces artifacts without publishing a release; selecting a tag publishes that tag after validation.
+3. Wait for the [release workflow](../.github/workflows/release.yml). It reruns CI on the tag and builds release files once, concurrently with quality and browser checks. Packaging verifies `LICENSE`. Installer checks cover macOS and Linux on both architectures, including Debian 12 for the glibc floor. After every validation job passes, publication downloads the validated artifact by ID, checks its checksum, and publishes it without rebuilding. If `docs/releases/<tag>.md` exists, its notes precede the generated change list. A manual workflow run on a branch produces artifacts without publishing a release; selecting a tag publishes that tag after validation.
 
 Release artifacts are named `release-assets-<run attempt>` so a rerun cannot overwrite an earlier archive. Installer jobs and publication use the packaging job's artifact ID, including when rerunning failed jobs. CI reruns on the exact tagged commit; a green PR run does not substitute for tag validation. The weekly/manual CI benchmark and randomized repetition jobs are excluded from release validation.
 

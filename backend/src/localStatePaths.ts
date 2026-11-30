@@ -38,7 +38,7 @@ export async function assertRegularStateFile(path: string): Promise<void> {
   }
 }
 
-/** Synchronous counterpart for the SQLite store and machine-credential vault. */
+/** Synchronous counterpart for the SQLite store. */
 export function ensurePrivateStateDirectorySync(path: string, { recursive = false } = {}): void {
   try {
     assertRealStateDirectorySync(path);

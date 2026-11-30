@@ -49,7 +49,7 @@ type ResourceSnapshot = {
   cpuRatio: number;
   eventLoopLagMs: number;
   gateway: { failed: number; success: number; throttled: number; timeout: number };
-  memory: { externalBytes: number; heapUsedBytes: number; ratio: number; rssBytes: number };
+  memory: { externalBytes: number; heapUsedBytes: number; ratio: number; rssBytes: number; reservedForServicesBytes: number };
   permits: { current: number; initial: number; maximum: number };
 };
 
@@ -136,6 +136,7 @@ type ModeResult = {
     peakProcessTreeRssBytes: number;
     peakProcessTreeCpuCoreEquivalents: number;
     minimumPermits: number;
+    peakServiceMemoryBytes: number;
     peakCpuCoreEquivalents: number;
     peakEventLoopLagMs: number;
     peakHealthNormalizedCpu: number;
@@ -204,6 +205,12 @@ type CapturedChild = {
 const backendDirectory = resolve(import.meta.dir, "..");
 
 const repositoryRoot = resolve(backendDirectory, "..");
+
+const benchmarkAuthSecret = "loopback-benchmark-auth-secret-0123456789";
+
+const benchmarkModelKey = "a3".repeat(32);
+
+process.env.MODEL_CREDENTIAL_KEY = benchmarkModelKey;
 
 const benchmarkPath = resolve(import.meta.path);
 
@@ -417,6 +424,7 @@ async function runMode({
           ),
         ),
         minimumPermits: min(observations.map((sample) => sample.health.diagnostics.resources.permits.current)),
+        peakServiceMemoryBytes: max(observations.map((sample) => sample.health.diagnostics.resources.memory.reservedForServicesBytes)),
         peakCpuCoreEquivalents: max(observations.map((sample) => (sample.appProcess?.cpuPercent ?? 0) / 100)),
         peakEventLoopLagMs: max(observations.map((sample) => sample.health.diagnostics.resources.eventLoopLagMs)),
         peakHealthNormalizedCpu: max(observations.map((sample) => sample.health.diagnostics.resources.cpuRatio)),
@@ -710,11 +718,6 @@ async function generateLoad({
 
 async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number): Promise<WorkspaceSetup> {
   await ensureLocalStateDirectories(stateDirectory);
-  const authSecret = "loopback-benchmark-auth-secret-0123456789";
-  await writeFile(join(stateDirectory, "data", "better-auth-secret"), `${authSecret}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
   const database = new Database(join(stateDirectory, "data", "control.sqlite"));
 
   try {
@@ -736,7 +739,7 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
           if (url) verificationResolve(url);
         },
       },
-      secret: authSecret,
+      secret: benchmarkAuthSecret,
     });
 
     const response = await auth.handler(
@@ -1031,6 +1034,16 @@ async function startApplication({
       {
         cwd: backendDirectory,
         env: minimalEnvironment({
+          BETTER_AUTH_SECRET: benchmarkAuthSecret,
+          MODEL_CREDENTIAL_KEY: benchmarkModelKey,
+          DOCUMENT_EXTRACTION_MANAGED_SERVICES: process.env.DOCUMENT_EXTRACTION_MANAGED_SERVICES ?? "",
+          DOCUMENT_EXTRACTION_POSTGRES_URL: process.env.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "",
+          DOCUMENT_EXTRACTION_S3_BUCKET: process.env.DOCUMENT_EXTRACTION_S3_BUCKET ?? "",
+          DOCUMENT_EXTRACTION_S3_ENDPOINT: process.env.DOCUMENT_EXTRACTION_S3_ENDPOINT ?? "",
+          DOCUMENT_EXTRACTION_S3_REGION: process.env.DOCUMENT_EXTRACTION_S3_REGION ?? "",
+          DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: process.env.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID ?? "",
+          DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: process.env.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY ?? "",
+          DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: process.env.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR ?? resolve(repositoryRoot, ".local"),
           GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_BINARY ?? "",
           GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS ?? "128",
           GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? "6",

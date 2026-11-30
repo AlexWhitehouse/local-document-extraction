@@ -1,7 +1,7 @@
-import { readLocalConfiguration } from "./localConfiguration";
+import { readLocalConfiguration, requireInstallationSecrets } from "./localConfiguration";
 
 try {
-  readLocalConfiguration();
+  requireInstallationSecrets(readLocalConfiguration());
   console.info("Configuration is valid.");
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Configuration is invalid.");

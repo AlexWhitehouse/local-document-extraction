@@ -1,3 +1,4 @@
+import { testInstallationSecrets } from "../testing/installationSecrets";
 import { isJsonObject, parseJson } from "../../../shared/json";
 
 type CapturedOutput = {
@@ -35,6 +36,7 @@ export async function startLocalRuntimeSmokeProcess({
   const child = Bun.spawn([process.execPath, "--no-env-file", "src/server.ts"], {
     cwd: backendDirectory,
     env: {
+      ...testInstallationSecrets,
       ...env,
       PORT: "0",
     },

@@ -15,6 +15,14 @@ Usage: bash install.sh [options]
   --ref COMMIT           Source archive bootstrap; requires --sha256
   --archive PATH         Local release archive; requires --sha256
   --sha256 HEX           Expected archive checksum
+  --service-assets DIR   Managed service release assets (default: next to --archive)
+  --postgres-url URL     Use an existing PostgreSQL database
+  --s3-endpoint URL      Use a custom S3-compatible endpoint (optional for AWS S3)
+  --s3-region REGION     S3 bucket region
+  --s3-bucket BUCKET     Existing S3 bucket
+  --s3-access-key-id ID  S3 access key ID
+  --s3-secret-access-key KEY  S3 secret access key
+  --s3-session-token TOKEN   S3 session token (optional)
   --install-dir DIR      Application releases and launcher
   --config-dir DIR       Persistent config.env directory
   --state-dir DIR        Persistent databases, files, mail and secrets
@@ -34,6 +42,8 @@ config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/document-extraction"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/document-extraction"
 no_start=false
 setup_mode=auto
+service_assets=
+release_url=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
@@ -41,12 +51,20 @@ while [ "$#" -gt 0 ]; do
     --non-interactive|--interactive)
       [ "$setup_mode" = auto ] || [ "$setup_mode" = "${1#--}" ] || fail 'Choose --interactive or --non-interactive'
       setup_mode=${1#--}; shift ;;
-    --repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir)
+    --repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
       case "$1" in
         --repo) repo=$2 ;; --version) version=$2 ;; --ref) ref=$2 ;;
         --archive) archive=$2 ;; --sha256) expected=$2 ;;
         --install-dir) install_dir=$2 ;; --config-dir) config_dir=$2 ;; --state-dir) state_dir=$2 ;;
+        --service-assets) service_assets=$2 ;;
+        --postgres-url) export DOCUMENT_EXTRACTION_POSTGRES_URL="$2" ;;
+        --s3-endpoint) export DOCUMENT_EXTRACTION_S3_ENDPOINT="$2" ;;
+        --s3-region) export DOCUMENT_EXTRACTION_S3_REGION="$2" ;;
+        --s3-bucket) export DOCUMENT_EXTRACTION_S3_BUCKET="$2" ;;
+        --s3-access-key-id) export DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID="$2" ;;
+        --s3-secret-access-key) export DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY="$2" ;;
+        --s3-session-token) export DOCUMENT_EXTRACTION_S3_SESSION_TOKEN="$2" ;;
       esac
       shift 2 ;;
     *) fail "Unknown option: $1" ;;
@@ -59,7 +77,7 @@ done
 if [ -n "$archive$ref" ]; then
   [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || fail 'Local/source archives require --sha256 with 64 hexadecimal characters'
 fi
-for prerequisite in curl tar unzip; do
+for prerequisite in curl tar unzip ps; do
   command -v "$prerequisite" >/dev/null 2>&1 || fail "Install prerequisite: $prerequisite"
 done
 if command -v sha256sum >/dev/null 2>&1; then
@@ -89,6 +107,7 @@ download() { curl --fail --location --silent --show-error --retry 2 --connect-ti
 
 if [ -n "$archive" ]; then
   cp "$archive" "$work/application.tar.gz"
+  service_assets=${service_assets:-"$(dirname "$archive")"}
 elif [ -n "$ref" ]; then
   download "https://codeload.github.com/$repo/tar.gz/$ref" "$work/application.tar.gz"
 else
@@ -135,7 +154,8 @@ install_application() {
   "$work/bun" --no-env-file "$work/source/scripts/installApplication.ts" \
     --source "$work/source" --bun "$work/bun" --repo "$repo" --version "${ref:-$version}" \
     --sha256 "$expected" --install-dir "$install_dir" --config-dir "$config_dir" \
-    --state-dir "$state_dir" --no-start "$no_start" --setup-mode "$setup_mode"
+    --state-dir "$state_dir" --no-start "$no_start" --setup-mode "$setup_mode" \
+    --service-assets "$service_assets" --release-url "$release_url"
 }
 # A curl | bash install uses stdin for the script. Reconnect to the terminal
 # for setup questions, while preserving unattended and --non-interactive use.

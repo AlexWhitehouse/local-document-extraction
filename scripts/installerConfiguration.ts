@@ -1,6 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { readLocalConfiguration } from "../backend/src/localConfiguration";
+import { readLocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
+import { checkPostgres, parsePostgresUrl } from "../backend/src/postgresConnection";
+import { checkS3BucketPolicy } from "../backend/src/s3Client";
+import { probeS3SourceStorage } from "../backend/src/s3SourceObjectStore";
+import { managedServiceSettings } from "./managedServices";
 
 export type SetupPrompt = {
   ask(question: string, secret?: boolean): Promise<string>;
@@ -91,7 +96,6 @@ export async function collectInstallerConfiguration(prompt: SetupPrompt, localOr
 
   const { yesNo, value } = setupQuestions(prompt);
   const identity = (answer: string) => answer;
-  prompt.say("\nFirst-time setup. Press Enter to use the defaults. Ctrl+C cancels without saving answers.");
   const behindProxy = await yesNo("Will this app run behind a reverse proxy?");
 
   if (behindProxy) {
@@ -243,4 +247,92 @@ export function createSetupTerminal(): SetupPrompt & { close(): void } {
       }),
     close: () => terminal.close(),
   };
+}
+
+const S3_SETTING_SUFFIXES = ["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN", "FORCE_PATH_STYLE", "PREFIX"];
+
+export function generateInstallationSecrets(environment: NodeJS.ProcessEnv) {
+  return {
+    BETTER_AUTH_SECRET: environment.BETTER_AUTH_SECRET || randomBytes(32).toString("base64url"),
+    MODEL_CREDENTIAL_KEY: environment.MODEL_CREDENTIAL_KEY || randomBytes(32).toString("hex"),
+  };
+}
+
+export async function collectDataConfiguration({
+  state, environment, prompt, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
+}: {
+  state: string;
+  environment: NodeJS.ProcessEnv;
+  prompt?: SetupPrompt;
+  postgresProbe?: typeof checkPostgres;
+  bucketPolicy?: typeof checkS3BucketPolicy;
+  bucketProbe?: typeof probeS3SourceStorage;
+}) {
+  const postgres = environment.DOCUMENT_EXTRACTION_POSTGRES_URL?.trim();
+  const objectSettings: Record<string, string> = {};
+
+  for (const suffix of S3_SETTING_SUFFIXES) {
+    const key = `DOCUMENT_EXTRACTION_S3_${suffix}`;
+    const value = environment[key]?.trim();
+
+    if (value) objectSettings[key] = value;
+  }
+
+  let remotePostgres = Boolean(postgres);
+  let remoteObjects = Boolean(Object.keys(objectSettings).length);
+
+  if (prompt && !remotePostgres && !remoteObjects) {
+    prompt.say("Where should this installation keep its data?");
+    prompt.say("  1) On this machine (recommended)");
+    prompt.say("  2) Services I already run");
+
+    const answer = await setupQuestions(prompt).value("Choose 1 or 2", (value) => {
+      if (value !== "1" && value !== "2") throw new Error("Enter 1 or 2.");
+
+      return value;
+    }, false, "1");
+
+    remotePostgres = remoteObjects = answer === "2";
+  }
+
+  const managed: ManagedService[] = [];
+
+  if (!remotePostgres) managed.push("postgres");
+
+  if (!remoteObjects) managed.push("objects");
+  const settings = await managedServiceSettings(state, managed);
+
+  if (remotePostgres) {
+    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgres ?? await setupQuestions(prompt!).value(
+      "PostgreSQL URL (hidden)", (value) => parsePostgresUrl(value).href, true,
+    );
+  }
+
+  if (remoteObjects) {
+    Object.assign(settings, objectSettings);
+
+    if (!Object.keys(objectSettings).length && prompt) {
+      const { value } = setupQuestions(prompt);
+      settings.DOCUMENT_EXTRACTION_S3_ENDPOINT = (await prompt.ask("S3 endpoint URL (Enter for AWS S3)")).trim();
+      settings.DOCUMENT_EXTRACTION_S3_REGION = await value("S3 region", (answer) => answer, false, "us-east-1");
+      settings.DOCUMENT_EXTRACTION_S3_BUCKET = await value("S3 bucket", (answer) => answer);
+      settings.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID = await value("S3 access key ID (hidden)", (answer) => answer, true);
+      settings.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY = await value("S3 secret access key (hidden)", (answer) => answer, true);
+    }
+  }
+
+  const configuration = readLocalConfiguration({ environment: settings });
+
+  if (remotePostgres && configuration.postgresUrl) {
+    prompt?.say("Checking PostgreSQL…");
+    await postgresProbe(configuration.postgresUrl);
+  }
+
+  if (remoteObjects && configuration.objectStorage) {
+    prompt?.say("Checking the S3 bucket and testing a temporary object…");
+    await bucketPolicy(configuration.objectStorage);
+    await bucketProbe(configuration.objectStorage);
+  }
+
+  return settings;
 }

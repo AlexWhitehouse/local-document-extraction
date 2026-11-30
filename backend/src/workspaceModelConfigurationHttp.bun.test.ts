@@ -319,7 +319,8 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect(await missing.json()).toMatchObject({ error: { code: "workspace_model_not_configured" } });
   const created = await request("PUT", draft, { "if-none-match": "*" });
   const etag = created.headers.get("etag")!;
-  rmSync(join(stateDirectory, "secrets", "model-gateway.key"));
+  process.env.MODEL_CREDENTIAL_KEY = "b2".repeat(32);
+  cleanups.push(() => { process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32); });
   const failed = await submit();
   expect(failed.status).toBe(503);
   expect(failed.headers.get("retry-after")).toBeNull();
@@ -334,7 +335,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect((await request("PUT", preserve, { "if-match": etag })).status).toBe(503);
   const repaired = await request("PUT", { ...draft, credential: "new-key" }, { "if-match": etag });
   expect(repaired.status).toBe(200);
-  rmSync(join(stateDirectory, "secrets", "model-gateway.key"));
+  process.env.MODEL_CREDENTIAL_KEY = "c3".repeat(32);
   expect((await request("DELETE", undefined, { "if-match": repaired.headers.get("etag")! })).status).toBe(204);
 });
 

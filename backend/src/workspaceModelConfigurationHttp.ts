@@ -60,7 +60,7 @@ export async function handleWorkspaceModelConfiguration(input: {
         assertAuthorized();
 
         if (store) input.delegation?.assertCurrent?.(store);
-        const vault = createWorkspaceCredentialVault(input.stateDirectory);
+        const vault = createWorkspaceCredentialVault();
 
         const represent = (record: StoredWorkspaceModelConfiguration | null, status = 200) => {
           const headers = new Headers(noStore);

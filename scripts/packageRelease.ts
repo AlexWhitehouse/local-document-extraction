@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { buildGoBinaries, goBinaries } from "./goBinaries";
 import { installPdfium, pdfiumTargets } from "./pdfium";
+import { packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 
 const root = resolve(import.meta.dir, "..");
 
@@ -24,6 +25,9 @@ const status = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding
 if (status.status !== 0) throw new Error("Release packaging requires a Git checkout.");
 
 const dirty = status.stdout.trim().length > 0;
+
+if (version !== "development" && args.includes("--service-platform-current"))
+  throw new Error("Versioned releases must include every managed service platform.");
 
 if (version !== "development" && dirty)
   throw new Error(
@@ -127,6 +131,15 @@ try {
   const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
   await writeFile(join(staging, "release.json"), `${JSON.stringify({ version, revision, dirty }, null, 2)}\n`);
   await mkdir(output, { recursive: true });
+
+  const checksums = await packageManagedServices({
+    output,
+    cache: join(root, ".local/service-downloads"),
+    currentOnly: args.includes("--service-platform-current"),
+    rustfsIntelDirectory: args.includes("--rustfs-intel-dir") ? resolve(option("--rustfs-intel-dir", "")) : undefined,
+  });
+
+  await writeFile(join(staging, SERVICE_ASSET_MANIFEST), checksums);
   const archive = join(output, "document-extraction.tar.gz");
 
   const result = spawnSync("tar", ["-czf", archive, "-C", staging, "."], {
