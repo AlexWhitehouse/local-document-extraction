@@ -287,7 +287,7 @@ let wakeExtraction = () => {};
 
 const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRunner.notify();
 
-const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl);
+const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
 
 const configFile = configuration.installationConfigFile;
 

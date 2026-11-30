@@ -2,10 +2,12 @@ import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
-import { escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
+import { DatabaseError, escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
 import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
 import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+
+const workerIdleTransactionTimeoutMillis = 2_000;
 
 export function parsePostgresUrl(value: string): URL {
   try {
@@ -30,13 +32,21 @@ export function createPostgresPool(
     connectionTimeoutMillis = 5_000,
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
-  }: { max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string } = {},
+    idleTransactionTimeoutMillis,
+  }: {
+    max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
+  } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
   const connection = new URL(url);
+  const options = connection.searchParams.get("options") || "-c application_name=document-extraction";
 
-  if (!connection.searchParams.get("options"))
-    connection.searchParams.set("options", "-c application_name=document-extraction");
+  // Release locks from a frozen client even when its socket is still open, and
+  // bound the caller's wait when PostgreSQL is still executing the holder's query.
+  const timeouts = idleTransactionTimeoutMillis === undefined ? ""
+    : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis} -c lock_timeout=3000`;
+
+  connection.searchParams.set("options", options + timeouts);
   let ssl;
 
   if (ca) {
@@ -49,7 +59,17 @@ export function createPostgresPool(
   const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl });
   pool.on("error", onIdleError);
 
+  if (idleTransactionTimeoutMillis !== undefined) {
+    // Better Auth checks out pool clients directly. Its next query will reject
+    // if PostgreSQL ended the transaction while no query was active.
+    pool.on("connect", (client) => client.on("error", () => {}));
+  }
+
   return pool;
+}
+
+export function isPostgresLockUnavailable(error: unknown): error is DatabaseError & { code: "55P03" } {
+  return error instanceof DatabaseError && error.code === "55P03";
 }
 
 export async function checkPostgres(url: URL, connectionTimeoutMillis?: number, ca?: string) {
@@ -220,7 +240,12 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
 
 async function transact<T>(pool: Pool, begin: string, operation: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  let connectionError: Error | undefined;
   let discardConnection = false;
+  const onConnectionError = (error: Error) => { connectionError = error; };
+
+  // pg-pool's idle error listener is detached while the client is checked out.
+  client.on("error", onConnectionError);
 
   try {
     await client.query(begin);
@@ -229,15 +254,18 @@ async function transact<T>(pool: Pool, begin: string, operation: (client: PoolCl
 
     return result;
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch {
-      discardConnection = true;
+    if (!connectionError) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        discardConnection = true;
+      }
     }
 
-    throw error;
+    throw connectionError ?? error;
   } finally {
-    client.release(discardConnection);
+    client.off("error", onConnectionError);
+    client.release(discardConnection || Boolean(connectionError));
   }
 }
 
@@ -278,7 +306,8 @@ export function createApplicationPostgresPool(ownerUrl: URL, installationSecret:
   const options = url.searchParams.get("options");
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
-  return createPostgresPool(url, { max });
+  // Better Auth hashes passwords between queries in a sign-up transaction.
+  return createPostgresPool(url, { max, idleTransactionTimeoutMillis: 8_000 });
 }
 
 /** Owns a dedicated restricted session for asynchronous notifications. */
@@ -477,8 +506,8 @@ export async function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipie
 }
 
 /** The worker's bounded cross-Workspace pool is separate from request transactions. */
-export function createPostgresMaintenanceDatabase(ownerUrl: URL) {
-  const pool = createPostgresPool(ownerUrl, { max: 4 });
+export function createPostgresMaintenanceDatabase(ownerUrl: URL, { runtime = false } = {}) {
+  const pool = createPostgresPool(ownerUrl, { max: 4, idleTransactionTimeoutMillis: runtime ? workerIdleTransactionTimeoutMillis : undefined });
 
   return { db: postgresDatabase(pool), close: () => pool.end() };
 }
@@ -521,12 +550,21 @@ export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: Abor
 
 export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
 
+/** A fenced Source delete can await object storage for up to 60 seconds. */
+export async function allowPostgresSourceDeletionIo(db: PostgresDatabase) {
+  await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
+}
+
 /** Call inside the transaction that will use the deletion lease. */
-export async function lockPostgresWorkspaceDeletionLease(db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
+export async function lockPostgresWorkspaceDeletionLease(
+  db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease, { erasesSources = false } = {},
+) {
   lease.signal?.throwIfAborted();
   // Let PostgreSQL release the guard even if the worker dies during a blocked
   // query. Bound the server statement below the client query timeout as well.
   await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
+
+  if (erasesSources) await allowPostgresSourceDeletionIo(db);
 
   const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
     `WITH locked AS MATERIALIZED (
@@ -545,7 +583,7 @@ export async function lockPostgresWorkspaceDeletionLease(db: PostgresDatabase, w
 
 /** Removes a deleted Workspace's MCP grants and their OAuth provider references atomically. */
 export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string, lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
 
   try {
     await transaction(pool, async (client) => {
@@ -567,7 +605,7 @@ export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId
 
 /** Tables are supplied in dependent-first order by the migrations that own them. */
 export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
   const db = postgresDatabase(pool);
   const batchSize = 1000;
 

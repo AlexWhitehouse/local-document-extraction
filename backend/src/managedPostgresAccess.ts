@@ -55,6 +55,8 @@ export async function replaceManagedPostgresHba(state: string, addresses: string
 
 export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state: string, reload: () => void, stagedPeers: string[] = []) {
   await db.transaction(async (tx) => {
+    // Keep the access rules guarded while replacing the file and reloading PostgreSQL.
+    await tx.run("SET LOCAL idle_in_transaction_session_timeout = '30s'");
     await lockMachineJoins(tx);
 
     if (!(await tx.get("SELECT 1 WHERE to_regclass('machine_joins') IS NOT NULL"))) return;

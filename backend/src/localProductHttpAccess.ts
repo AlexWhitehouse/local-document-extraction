@@ -17,6 +17,7 @@ import {
 } from "./localWorkspaceProductDataAccess";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
+import { isPostgresLockUnavailable } from "./postgresConnection";
 import type { WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
 
 /** Everything a Workspace product route needs; present only when the app has local state and control. */
@@ -142,6 +143,12 @@ export function workspaceSettingsErrorResponse(cause: unknown): Response {
 
 export function workspaceProductDataAccessErrorResponse(cause: unknown): Response {
   if (cause instanceof HttpError) return httpErrorResponse(cause);
+
+  if (isPostgresLockUnavailable(cause)) {
+    return errorResponse(503, "workspace_product_store_busy", "Workspace product storage is busy. Please try again.", {
+      "cache-control": "no-store", "retry-after": "1",
+    });
+  }
 
   if (!(cause instanceof LocalWorkspaceProductDataAccessError)) throw cause;
 

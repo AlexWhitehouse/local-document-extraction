@@ -1304,16 +1304,42 @@ integration("a leased Workspace deletion resumes on a different machine after in
 }, 25_000);
 
 integration("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
-  const f = await fixture();
+  const f = await fixture({ sequential: true });
+  const lock = await f.pg.pool.connect();
 
   try {
-    const a = await f.start("a", { TEST_WORK_LEASE_MS: "4000" });
+    const a = await f.start("a", { TEST_WORK_LEASE_MS: "8000" });
     const id = await f.submit(a.url);
     const held = await f.waitForCall(0);
     const b = await f.start("b");
+    await lock.query("BEGIN");
+    await lock.query("SELECT workspace_id FROM workspace_processing_slots WHERE workspace_id = $1 FOR UPDATE", [workspace]);
+    const { rows: [blocker] } = await lock.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+    if (!blocker) throw new Error("Missing slot lock connection");
+
+    // Renewal already holds the job row when it waits on the sequential slot.
+    const renewal = await until(() => f.db.get<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity WHERE query LIKE 'SELECT workspace_id FROM workspace_processing_slots%'
+       AND $1 = ANY(pg_blocking_pids(pid))`, blocker.pid,
+    ), "A's renewal to hold the job row and wait on the slot");
+
     a.pause();
-    const response = await fetch(b.url + `/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+    await lock.query("COMMIT");
+    await until(() => f.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'idle in transaction'", renewal.pid),
+      "the frozen renewal to go idle with the job locked");
+
+    const deleting = fetch(b.url + `/v1/jobs/${id}`, {
+      method: "DELETE", headers: f.api, signal: AbortSignal.timeout(6_500),
+    });
+
+    void deleting.catch(() => {});
+    await until(() => f.db.get(
+      "SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", renewal.pid,
+    ), "B's DELETE to wait on A's PostgreSQL row lock");
+    const response = await deleting;
     expect(response.status).toBe(202);
+    expect(await f.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", renewal.pid)).toBeNull();
     expect((await fetch(b.url + `/v1/jobs/${id}`, { headers: f.api })).status).toBe(404);
     expect(await f.job(id)).toMatchObject({ claimed_by: a.id, status: "processing" });
     expect(await f.db.get("SELECT claimed_by FROM document_deletion_jobs WHERE id = $1", id)).toEqual({ claimed_by: null });
@@ -1323,6 +1349,42 @@ integration("Document deletion waits for a live lease and resumes after the hold
     expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
     expect(await f.commits()).toEqual([]);
   } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await f.close();
+  }
+}, 25_000);
+
+integration("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
+  const f = await fixture();
+  const lock = await f.pg.pool.connect();
+
+  try {
+    const machine = await f.start("a");
+    const id = await f.submit(machine.url);
+    const gateway = await f.waitForCall(0);
+    gateway.resolve("processed");
+    await f.completed(id);
+    await lock.query("BEGIN");
+    await lock.query("SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE", [id]);
+
+    const remove = () => fetch(machine.url + `/v1/jobs/${id}`, {
+      method: "DELETE", headers: f.api, signal: AbortSignal.timeout(6_500),
+    });
+
+    const busy = await remove();
+
+    expect(busy.status).toBe(503);
+    expect(busy.headers.get("retry-after")).toBe("1");
+    expect(await busy.json()).toMatchObject({ error: { code: "workspace_product_store_busy" } });
+    expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
+
+    await lock.query("COMMIT");
+    expect((await remove()).status).toBe(200);
+    expect(await f.job(id)).toBeNull();
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
     await f.close();
   }
 }, 25_000);
