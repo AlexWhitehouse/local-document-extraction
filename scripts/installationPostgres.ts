@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { postgresIdentifier, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { parsePostgresUrl, postgresIdentifier, type PostgresDatabase } from "../backend/src/postgresConnection";
 
 type TableCount = { name: string; rows: string };
 
@@ -55,15 +55,12 @@ function postgresTool(binaryDirectory: string, name: string) {
 
 // Keep credentials in the child environment and suppress libpq diagnostics.
 function postgresInvocation(connection: URL) {
-  const url = new URL(connection);
-  const password = url.searchParams.get("password") ?? decodeURIComponent(url.password);
-
-  const user = url.searchParams.get("user") ?? decodeURIComponent(url.username);
+  const url = parsePostgresUrl(connection.href);
+  const password = decodeURIComponent(url.password);
+  const user = decodeURIComponent(url.username);
 
   url.username = "";
   url.password = "";
-  url.searchParams.delete("password");
-  url.searchParams.delete("user");
 
   return { dbname: url.href, env: { PGUSER: user, PGPASSWORD: password, PGAPPNAME: "document-extraction-data" } };
 }

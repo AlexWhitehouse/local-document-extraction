@@ -9,19 +9,31 @@ import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgr
 
 const workerIdleTransactionTimeoutMillis = 2_000;
 
+// pg accepts user and password from the query. The transfer tools also use
+// libpq, which can load credentials from a service definition or password file.
+const postgresCredentialParameters = new Set(["user", "password", "connectionstring", "service", "servicefile", "passfile"]);
+
 export function parsePostgresUrl(value: string): URL {
+  let url: URL;
+
   try {
-    const url = new URL(value);
+    url = new URL(value);
 
     if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname || url.pathname.length < 2 || url.hash)
       throw new Error();
     // Reject malformed escape sequences before passing the URL to the driver.
     decodeURIComponent(value);
-
-    return url;
   } catch {
     throw new Error("DOCUMENT_EXTRACTION_POSTGRES_URL must be a PostgreSQL URL with a host and database.");
   }
+
+  for (const name of url.searchParams.keys()) {
+    if (postgresCredentialParameters.has(name.toLowerCase())) {
+      throw new Error("Put PostgreSQL credentials in the URL authority (user:password@host), without credential query parameters.");
+    }
+  }
+
+  return url;
 }
 
 /** One pool per runtime or test database. Call end() when its owner shuts down. */
@@ -33,12 +45,14 @@ export function createPostgresPool(
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
     idleTransactionTimeoutMillis,
+    expectedRole,
   }: {
     max?: number; connectionTimeoutMillis?: number; onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
+    expectedRole?: string;
   } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
-  const connection = new URL(url);
+  const connection = parsePostgresUrl(url.href);
   const options = connection.searchParams.get("options") || "-c application_name=document-extraction";
 
   // Release locks from a frozen client even when its socket is still open, and
@@ -56,7 +70,18 @@ export function createPostgresPool(
       checkServerIdentity(host, certificate) };
   }
 
-  const pool = new Pool({ connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl });
+  const pool = new Pool({
+    connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: 10_000, ssl,
+    onConnect: expectedRole === undefined ? undefined : async (client) => {
+      const result = await client.query<{ role: string; login: string }>("SELECT current_user AS role, session_user AS login");
+      const identity = result.rows[0];
+
+      if (identity?.role !== expectedRole || identity.login !== expectedRole) {
+        throw new Error("PostgreSQL did not open a session as the restricted application role.");
+      }
+    },
+  });
+
   pool.on("error", onIdleError);
 
   if (idleTransactionTimeoutMillis !== undefined) {
@@ -307,7 +332,7 @@ export function createApplicationPostgresPool(ownerUrl: URL, installationSecret:
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
   // Better Auth hashes passwords between queries in a sign-up transaction.
-  return createPostgresPool(url, { max, idleTransactionTimeoutMillis: 8_000 });
+  return createPostgresPool(url, { max, idleTransactionTimeoutMillis: 8_000, expectedRole: url.username });
 }
 
 /** Owns a dedicated restricted session for asynchronous notifications. */
@@ -317,7 +342,7 @@ export async function openPostgresListener(
 ) {
   const url = scopedConnection(ownerUrl, secret);
   url.searchParams.set("application_name", `de-events:${machineId}`);
-  const pool = createPostgresPool(url, { max: 1 });
+  const pool = createPostgresPool(url, { max: 1, expectedRole: url.username });
   const { promise: disconnected, resolve: lost } = Promise.withResolvers<void>();
   let closing: Promise<void> | undefined;
 

@@ -20,7 +20,7 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, postgresIdentifier } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -50,6 +50,47 @@ const leaseMs = 1_400;
 const taskIntervalMs = 240;
 
 const integration = test.skipIf(!configuration.postgresUrl || !configuration.objectStorage || !configuration.auth.secret);
+
+test.each(["%75ser", "password", "connectionString", "passfile", "service", "servicefile"])(
+  "rejects the PostgreSQL credential parameter %s before creating an application pool", (name) => {
+    const url = new URL(`postgres://owner@localhost/documents?${name}=fixture`);
+
+    expect(() => parsePostgresUrl(url.href)).toThrow("Put PostgreSQL credentials in the URL authority");
+    expect(() => createApplicationPostgresPool(url, "fixture-secret", 1)).toThrow("Put PostgreSQL credentials in the URL authority");
+  },
+);
+
+integration("the application pool refuses a different effective PostgreSQL role", async () => {
+  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
+  const secret = configuration.auth.secret!;
+  const app = createApplicationPostgresPool(pg.url, secret, 1);
+  const otherRole = `test_role_${crypto.randomUUID().replaceAll("-", "")}`;
+  const otherIdentifier = postgresIdentifier(otherRole);
+
+  try {
+    await migratePostgresInstallation(pg.url, secret, {});
+    const identity = await postgresDatabase(app).get<{ role: string }>("SELECT current_user AS role");
+    expect(identity?.role).toMatch(/^de_app_/);
+    await pg.pool.query(`CREATE ROLE ${otherIdentifier}; GRANT ${otherIdentifier} TO ${postgresIdentifier(identity!.role)}`);
+    const url = new URL(pg.url);
+    url.searchParams.set("options", `${url.searchParams.get("options")} -c role=${otherRole}`);
+    const mismatched = createApplicationPostgresPool(url, secret, 1);
+
+    try {
+      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
+    } finally {
+      await mismatched.end();
+    }
+  } finally {
+    await app.end();
+
+    try {
+      await pg.pool.query(`DROP ROLE IF EXISTS ${otherIdentifier}`);
+    } finally {
+      await pg.close();
+    }
+  }
+});
 
 async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
   const deadline = Date.now() + timeout;
