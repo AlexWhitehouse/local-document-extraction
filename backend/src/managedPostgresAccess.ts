@@ -1,16 +1,25 @@
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
-import { userInfo } from "node:os";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import type { PostgresDatabase } from "./postgresConnection";
-import { acknowledgeMachinePeers, activeMachinePeers } from "./postgresMachineJoins";
+import { acknowledgeMachinePeers, activeMachinePeers, lockMachineJoins } from "./postgresMachineJoins";
 import { hasFilesystemErrorCode } from "./localStatePaths";
 
+let administrator: string | undefined;
+
+export function postgresAdminUser() {
+  if (administrator) return administrator;
+  // Bun's userInfo can report "unknown" without an inherited USER variable.
+  const user = execFileSync("/usr/bin/id", ["-un"], { encoding: "utf8" }).trim();
+
+  if (!/^[\w.-]{1,63}$/.test(user)) throw new Error("The operating-system username is unsupported by managed PostgreSQL.");
+  administrator = user;
+
+  return user;
+}
+
 function managedPostgresHba(addresses: string[]) {
-  const administrator = userInfo().username;
-
-  if (!/^[a-zA-Z0-9_.-]+$/.test(administrator)) throw new Error("Unsupported local PostgreSQL administrator name.");
-
   const lines = [...new Set(addresses)].sort().map((address) => {
     const family = isIP(address);
 
@@ -19,7 +28,7 @@ function managedPostgresHba(addresses: string[]) {
     return `hostssl document_extraction all ${address}/${family === 4 ? 32 : 128} scram-sha-256`;
   });
 
-  return [`local all "${administrator}" peer`, "local all all scram-sha-256", ...lines, ""].join("\n");
+  return [`local all "${postgresAdminUser()}" peer`, "local all all scram-sha-256", ...lines, ""].join("\n");
 }
 
 export async function replaceManagedPostgresHba(state: string, addresses: string[]) {
@@ -46,7 +55,7 @@ export async function replaceManagedPostgresHba(state: string, addresses: string
 
 export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state: string, reload: () => void) {
   await db.transaction(async (tx) => {
-    await tx.get("SELECT pg_advisory_xact_lock(114758413, 12)");
+    await lockMachineJoins(tx);
     const peers = await activeMachinePeers(tx);
     const changed = await replaceManagedPostgresHba(state, peers.map(({ peer }) => peer));
 

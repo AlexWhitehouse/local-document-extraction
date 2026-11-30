@@ -5,13 +5,15 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { isJsonArray, isJsonObject, isString, parseJson } from "../shared/json";
-import { readLocalConfiguration } from "../backend/src/localConfiguration";
+import { readLocalConfiguration, type S3SourceStorageConfiguration } from "../backend/src/localConfiguration";
 import { readInstallationConfiguration, setInstallationSettings } from "../backend/src/localInstallationSettings";
 import { addressWithPort, detectedMachineAddress, interfaceAddresses, localMachineAddress } from "../backend/src/machineAddresses";
 import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
+import { rebindManagedSourceEndpoint } from "../backend/src/localSourceObjectManifest";
+import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
 import { issueMachineJoin, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
-import { applicationEnvironment, parseInstallation, startInstallation, stopInstallation, writePrivateFile, type Installation } from "./manageInstallation";
+import { applicationEnvironment, parseInstallation, runServiceCommand, startInstallation, stopApplication, stopInstallation, writePrivateFile, type Installation } from "./manageInstallation";
 import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
 import { joinPeerAddress, writeJoinFile } from "./machineJoinBundle";
 import { localJoinBundle } from "./machineJoinListener";
@@ -22,7 +24,7 @@ async function releaseTag(installation: Installation) {
   const release = await metadata.exists() ? parseJson(await metadata.text()) : null;
   const tag = isJsonObject(release) && isString(release.version) ? release.version : installation.version;
 
-  if (!/^[A-Za-z0-9_.-]+$/.test(tag) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(installation.repo))
+  if (!/^[a-fA-F0-9]{64}$/.test(installation.sha256) || !/^[A-Za-z0-9_.-]+$/.test(tag) || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(installation.repo))
     throw new Error("Invalid installation release tag or repository.");
 
   return tag;
@@ -41,8 +43,8 @@ async function startJoinListener(installation: Installation) {
   try {
     const [code] = await Promise.race([
       once(lines, "line"),
-      once(lines, "close").then(() => { throw new Error("The join listener could not start."); }),
-      once(child, "error").then(() => { throw new Error("The join listener could not start."); }),
+      once(lines, "close").then(() => { throw new Error("The join listener could not start. Check that its port is free and any previous code has expired."); }),
+      once(child, "error").then(() => { throw new Error("The join listener could not start. Check that its port is free and any previous code has expired."); }),
     ]);
 
     if (!isString(code) || !/^[A-Za-z0-9_-]+$/.test(code)) throw new Error("The join listener returned an invalid code.");
@@ -53,6 +55,16 @@ async function startJoinListener(installation: Installation) {
     lines.close();
     child.stdout.destroy();
     child.unref();
+  }
+}
+
+async function rebindManagedBucket(postgresUrl: URL, from: S3SourceStorageConfiguration, to: S3SourceStorageConfiguration) {
+  const connection = createPostgresMaintenanceDatabase(postgresUrl);
+
+  try {
+    await rebindManagedSourceEndpoint(connection.db, sourceObjectDestination(from), sourceObjectDestination(to));
+  } finally {
+    await connection.close();
   }
 }
 
@@ -75,7 +87,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
       if (!publicUrl) throw new Error("A public URL is required for multiple machines.");
     }
 
-    if (configuration.host === "127.0.0.1" || configuration.host === "::1") {
+    if (["127.0.0.1", "::1", "localhost"].includes(configuration.host)) {
       settings.HOST = (await prompt.ask(`Load balancer address [${detected}]`)).trim() || detected;
 
       if (!await localMachineAddress(settings.HOST)) throw new Error("The load balancer address must be available on this machine.");
@@ -108,7 +120,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
       settings.DOCUMENT_EXTRACTION_S3_ENDPOINT = `https://${addressWithPort(address, endpoint.port)}`;
     }
 
-    if (file && (managedServices.includes("postgres") || postgresUrl.searchParams.has("sslrootcert"))) {
+    if (file && (managedServices.includes("postgres") || configuration.joinedManagedPostgres)) {
       peer = joinPeerAddress((await prompt.ask("New machine's PostgreSQL source IP address")).trim());
     }
 
@@ -134,14 +146,30 @@ async function addMachine(installation: Installation, inherited: string[], file?
   if (managedServices.length) await ensureServicesCa(stateDirectory);
 
   if (next !== original || publicUrl) {
-    await stopInstallation(installation.root, installation.state);
+    await stopApplication(installation.root);
+    const endpoint = settings.DOCUMENT_EXTRACTION_S3_ENDPOINT;
+    const networkStorage = endpoint ? { ...objectStorage, endpoint } : undefined;
+    let rebound = false;
 
     try {
+      if (networkStorage) {
+        await rebindManagedBucket(postgresUrl, objectStorage, networkStorage);
+        rebound = true;
+      }
+
+      await stopInstallation(installation.root, installation.state);
       await writePrivateFile(installation.configFile, next);
       await startInstallation(installation);
     } catch (error) {
-      await writePrivateFile(installation.configFile, original);
+      // Restore the original endpoint and destination before restarting the old configuration.
       await stopInstallation(installation.root, installation.state);
+      await writePrivateFile(installation.configFile, original);
+
+      if (rebound && networkStorage) {
+        runServiceCommand(installation, "start");
+        await rebindManagedBucket(postgresUrl, networkStorage, objectStorage);
+      }
+
       await startInstallation(installation);
       throw error;
     }
@@ -163,7 +191,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
   }
 
   const code = await startJoinListener(installation);
-  console.log(`Run this once on the new machine within 30 minutes:\ncurl -fsSL https://github.com/${installation.repo}/releases/download/${tag}/install.sh | bash -s -- --repo ${installation.repo} --version ${tag} --join ${code}`);
+  console.log(`Run this once on the new machine within 30 minutes:\ncurl -fsSL https://github.com/${installation.repo}/releases/download/${tag}/install.sh | bash -s -- --repo ${installation.repo} --version ${tag} --sha256 ${installation.sha256} --join ${code}`);
 }
 
 async function writeOfflineJoin(installation: Installation, file: string, peer: string | null, tag: string) {

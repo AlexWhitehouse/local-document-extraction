@@ -29,9 +29,9 @@ function signedRequests(configuration: S3SourceStorageConfiguration, ca?: string
 
     if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
-    const requestOptions: RequestInit & { tls?: { ca: string } } = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
+    const requestOptions: RequestInit = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
 
-    if (ca) requestOptions.tls = { ca };
+    if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca } });
 
     return await client.fetch(url, requestOptions);
   };

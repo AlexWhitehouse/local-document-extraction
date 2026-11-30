@@ -347,7 +347,7 @@ export async function stopInstallation(root: string, state?: string) {
   if (state) await stopManagedServices(state);
 }
 
-async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SIGTERM") {
+export async function stopApplication(root: string, signal: "SIGTERM" | "SIGUSR2" = "SIGTERM") {
   const running = await runningInstallation(root);
 
   if (!running) {
@@ -453,7 +453,7 @@ async function manage() {
         await stopInstallation(root, installation.state);
         console.log("Application and managed services stopped.");
         break;
-      case "add-machine":
+      case "add-machine": {
         if (args[0] === "--help") {
           console.log("Usage: document-extraction add-machine [--file PATH]");
           break;
@@ -470,6 +470,8 @@ async function manage() {
 
         if (status !== 0) throw new Error("Could not add a machine.");
         break;
+      }
+
       case "leave":
         runApplicationCommand(installation, "scripts/machineRegistry.ts", ["check-leave", (await runningInstallation(root))?.origin ?? "", ...args]);
         await stopApplication(root, "SIGUSR2");

@@ -3,6 +3,10 @@ import type { PostgresDatabase } from "./postgresConnection";
 
 type JoinKind = "online" | "file";
 
+export async function lockMachineJoins(db: PostgresDatabase) {
+  await db.get("SELECT pg_advisory_xact_lock(114758413, 12)");
+}
+
 function hash(secret: string) {
   return createHash("sha256").update(secret).digest("hex");
 }
@@ -23,6 +27,7 @@ export async function issueMachineJoin(db: PostgresDatabase, join: {
   const expiresAt = new Date(join.now.getTime() + lifetime);
 
   await db.transaction(async (tx) => {
+    await lockMachineJoins(tx);
     await tx.run(
       "INSERT INTO machine_joins (id, issuer, kind, secret_hash, peer, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
       join.id, join.issuer, join.kind, hash(join.secret), join.peer, expiresAt.toISOString(),
@@ -37,9 +42,11 @@ export async function useMachineJoin(db: PostgresDatabase, join: {
   id: string; kind: JoinKind; secret: string; peer: string | null; now: Date;
 }) {
   return db.transaction(async (tx) => {
+    await lockMachineJoins(tx);
+
     const used = await tx.get<{ id: string }>(`
       UPDATE machine_joins SET used_at = $5, peer = COALESCE(peer, $4::inet)
-      WHERE id = $1 AND kind = $2 AND secret_hash = $3 AND expires_at > $5::timestamptz
+      WHERE id = $1 AND kind = $2 AND secret_hash = $3 AND expires_at > GREATEST($5::timestamptz, clock_timestamp())
         AND used_at IS NULL AND revoked_at IS NULL
       RETURNING id
     `, join.id, join.kind, hash(join.secret), join.peer, join.now.toISOString());
@@ -52,7 +59,11 @@ export async function useMachineJoin(db: PostgresDatabase, join: {
 }
 
 export function revokeMachineJoin(db: PostgresDatabase, id: string) {
-  return db.run("UPDATE machine_joins SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL", id);
+  return db.transaction(async (tx) => {
+    await lockMachineJoins(tx);
+
+    return tx.run("UPDATE machine_joins SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL", id);
+  });
 }
 
 export function machineJoinAdmitted(db: PostgresDatabase, id: string) {

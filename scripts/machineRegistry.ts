@@ -1,6 +1,6 @@
 import { readLocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
-import { machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
+import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
 import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
 import { isMachineId } from "./machineJoinBundle";
 import { waitForMachineAdmission } from "./machineJoinTransport";
@@ -42,25 +42,34 @@ try {
     if (!await removeMachine(argument)) throw new Error("No machine has that ID.");
     console.log(`Removed machine ${argument}.`);
   } else if (command === "check-leave" && rest.length <= 1 && (!rest.length || rest[0] === "--confirm-recovery-kit")) {
-    const machines = await registry.list();
-    const current = machineId ?? machines.find(({ address }) => address === argument)?.id;
-    const others = machines.filter(({ id }) => id !== current);
+    await connection.db.transaction(async (tx) => {
+      await lockMachineJoins(tx);
+      const machineRegistry = createPostgresMachineRegistry(tx);
+      const machines = await machineRegistry.list();
+      const current = machineId ?? machines.find(({ address }) => address === argument)?.id;
+      const others = machines.filter(({ id }) => id !== current);
 
-    const pending = managedServices.length ? await connection.db.get(`
-      SELECT id FROM machine_joins WHERE revoked_at IS NULL AND expires_at > clock_timestamp()
-        AND registered_at IS NULL LIMIT 1
-    `) : null;
+      const pending = managedServices.length ? await tx.get(`
+        SELECT id FROM machine_joins WHERE revoked_at IS NULL AND expires_at > clock_timestamp()
+          AND registered_at IS NULL LIMIT 1
+      `) : null;
 
-    if (managedServices.length && (others.length || pending))
-      throw new Error("This machine holds installation data that other machines use. Run move-data first.");
+      if (managedServices.length && (others.length || pending))
+        throw new Error("This machine holds installation data that other machines use. Run move-data first.");
 
-    if (!others.length && rest[0] !== "--confirm-recovery-kit")
-      throw new Error("This is the last machine. Once you have a current recovery kit, run leave --confirm-recovery-kit.");
+      if (!others.some(({ draining }) => !draining) && rest[0] !== "--confirm-recovery-kit")
+        throw new Error("This is the last machine. Once you have a current recovery kit, run leave --confirm-recovery-kit.");
+
+      if (current) await machineRegistry.drain(current);
+    });
   } else if (command === "leave") {
     if (machineId) await removeMachine(machineId);
   } else {
     throw new Error("Usage: document-extraction leave [--confirm-recovery-kit] or remove-machine <id>");
   }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : "Could not update the machine registry.");
+  process.exitCode = 1;
 } finally {
   await connection.close();
 }

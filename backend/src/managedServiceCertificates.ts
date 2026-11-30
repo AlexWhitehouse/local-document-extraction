@@ -100,7 +100,7 @@ export async function renewServiceCertificates(
     const { directory, key, certificate } = serviceCertificateFiles(state, service);
     const current = await readCertificate(certificate);
 
-    if (current && Date.parse(current.validTo) - now > renewalWindow && addresses.every((address) =>
+    if (current && await Bun.file(key).exists() && Date.parse(current.validTo) - now > renewalWindow && addresses.every((address) =>
       isIP(address) ? current.checkIP(address) : current.checkHost(address),
     )) continue;
     await ensurePrivateStateDirectory(directory);

@@ -45,7 +45,7 @@ async function checkJoin(bundle: JoinBundle, state: string, secret: string | und
 
     if (!grant?.accepted) throw new Error("This machine join expired, was used, or was revoked.");
     const latency = await postgresRoundTrip(postgresUrl);
-    await checkS3BucketPolicy(objectStorage, bundle.serviceCa ?? undefined);
+    await checkS3BucketPolicy(objectStorage, bundle.storageTls ? bundle.serviceCa ?? undefined : undefined);
 
     if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
 
@@ -68,11 +68,19 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     await ensurePrivateStateDirectory(dirname(ca));
     await writeFile(ca, bundle.serviceCa, { flag: "wx", mode: 0o600 });
 
-    if (bundle.databaseTls) {
-      const url = new URL(bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
-      url.searchParams.set("sslrootcert", ca);
-      bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL = url.href;
+  }
+
+  if (bundle.databaseTls || bundle.postgresCa) {
+    const postgresCa = bundle.databaseTls ? servicesCaFile(state) : join(state, "tls/postgres-provider-ca.pem");
+
+    if (bundle.postgresCa) {
+      await ensurePrivateStateDirectory(dirname(postgresCa));
+      await writeFile(postgresCa, bundle.postgresCa, { flag: "wx", mode: 0o600 });
     }
+
+    const url = new URL(bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
+    url.searchParams.set("sslrootcert", postgresCa);
+    bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL = url.href;
   }
 
   const detected = detectedMachineAddress();
@@ -100,6 +108,8 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     DOCUMENT_EXTRACTION_MACHINE_ID: bundle.id,
     DOCUMENT_EXTRACTION_MACHINE_ADDRESS: machineAddress,
     DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+    DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES: String(bundle.databaseTls),
+    DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS: String(bundle.storageTls),
   };
 
   await checkJoin(bundle, state, offline?.secret);

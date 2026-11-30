@@ -179,6 +179,8 @@ export function readLocalConfiguration({
   if (machineId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(machineId))
     throw new Error("DOCUMENT_EXTRACTION_MACHINE_ID must be a UUID.");
 
+  const joinedManagedObjects = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS", false);
+  const joinedManagedPostgres = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES", false);
   const joinPort = integer("DOCUMENT_EXTRACTION_JOIN_PORT", 8788, 1, 65535);
   const metricsPort = text("DOCUMENT_EXTRACTION_METRICS_PORT");
 
@@ -314,6 +316,8 @@ export function readLocalConfiguration({
     machineAddress,
     machineId,
     joinPort,
+    joinedManagedPostgres,
+    joinedManagedObjects,
     metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),

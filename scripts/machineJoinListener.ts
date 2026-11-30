@@ -4,7 +4,7 @@ import { installationRelease, machineConfigurationEnvironment, readLocalConfigur
 import { localMachineAddress } from "../backend/src/machineAddresses";
 import { servicesCaFile, writeJoinCertificate } from "../backend/src/managedServiceCertificates";
 import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
-import { buildJoinSettings, type JoinBundle } from "./machineJoinBundle";
+import { buildJoinSettings, parseJoinBundle, type JoinBundle } from "./machineJoinBundle";
 import { openJoinListener } from "./machineJoinTransport";
 
 export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
@@ -14,21 +14,21 @@ export async function localJoinBundle(sha256: string): Promise<JoinBundle> {
   const serviceCa = await Bun.file(servicesCaFile(configuration.stateDirectory)).exists()
     ? await readFile(servicesCaFile(configuration.stateDirectory), "utf8") : null;
 
-  const databaseTls = configuration.managedServices.includes("postgres") ||
-    Boolean(serviceCa && configuration.postgresUrl?.searchParams.has("sslrootcert"));
+  const databaseTls = configuration.managedServices.includes("postgres") || configuration.joinedManagedPostgres;
 
+  const storageTls = configuration.managedServices.includes("objects") || configuration.joinedManagedObjects;
   const settings = buildJoinSettings(configuration, environment);
 
-  if (databaseTls) {
-    const url = new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
-    url.searchParams.delete("sslrootcert");
-    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = url.href;
-  }
+  const postgres = new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
+  const providerCa = !databaseTls && postgres.searchParams.get("sslrootcert");
+  const postgresCa = providerCa ? await readFile(providerCa, "utf8") : null;
+  postgres.searchParams.delete("sslrootcert");
+  settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgres.href;
 
-  return {
-    id: crypto.randomUUID(), sha256, release: installationRelease(environment), serviceCa,
-    databaseTls, machineAddress: null, settings,
-  };
+  return parseJoinBundle({
+    id: crypto.randomUUID(), sha256, release: installationRelease(environment), serviceCa, postgresCa,
+    databaseTls, storageTls, machineAddress: null, settings,
+  });
 }
 
 async function listen() {

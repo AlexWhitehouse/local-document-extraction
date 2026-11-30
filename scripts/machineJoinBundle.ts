@@ -10,7 +10,9 @@ export type JoinBundle = {
   sha256: string;
   release: string;
   serviceCa: string | null;
+  postgresCa: string | null;
   databaseTls: boolean;
+  storageTls: boolean;
   machineAddress: string | null;
   settings: Record<string, string>;
 };
@@ -55,17 +57,31 @@ export function buildJoinSettings(configuration: LocalConfiguration, environment
   return settings;
 }
 
+function parsePublicCertificate(value: JsonValue | undefined, requireCa = false) {
+  if (value === null) return null;
+
+  if (!isString(value) || value.includes("PRIVATE KEY") ||
+    !/^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----$/.test(value.trim()))
+    throw new Error("Invalid machine join CA certificate.");
+
+  const certificate = new X509Certificate(value);
+
+  if (requireCa && !certificate.ca) throw new Error("Invalid machine join CA certificate.");
+
+  return value;
+}
+
 export function parseJoinBundle(value: JsonValue | undefined): JoinBundle {
   if (!isJsonObject(value) || !isString(value.id) || !isMachineId(value.id) ||
     !isString(value.sha256) || !/^[a-fA-F0-9]{64}$/.test(value.sha256) ||
     !isString(value.release) || !isJsonObject(value.settings) ||
     (value.machineAddress !== null && (!isString(value.machineAddress) || !isMachineAddress(value.machineAddress))) ||
     (value.databaseTls !== true && value.databaseTls !== false) ||
-    (value.serviceCa !== null && (!isString(value.serviceCa) || !value.serviceCa.trim().match(/^-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----$/))) ||
-    (value.databaseTls && !value.serviceCa)) throw new Error("Invalid machine join bundle.");
-
-  if (value.serviceCa && (!new X509Certificate(value.serviceCa).ca || value.serviceCa.includes("PRIVATE KEY")))
-    throw new Error("Invalid machine join CA certificate.");
+    (value.storageTls !== true && value.storageTls !== false) ||
+    ((value.databaseTls || value.storageTls) && !value.serviceCa) ||
+    (value.databaseTls && value.postgresCa !== null)) throw new Error("Invalid machine join bundle.");
+  const serviceCa = parsePublicCertificate(value.serviceCa, true);
+  const postgresCa = parsePublicCertificate(value.postgresCa);
   const settings: Record<string, string> = {};
 
   for (const [name, setting] of Object.entries(value.settings)) {
@@ -75,7 +91,7 @@ export function parseJoinBundle(value: JsonValue | undefined): JoinBundle {
 
   return {
     id: value.id, sha256: value.sha256, release: value.release, settings,
-    serviceCa: value.serviceCa, machineAddress: value.machineAddress, databaseTls: value.databaseTls,
+    serviceCa, postgresCa, machineAddress: value.machineAddress, databaseTls: value.databaseTls, storageTls: value.storageTls,
   };
 }
 

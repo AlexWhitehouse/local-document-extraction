@@ -1,8 +1,8 @@
 import { addressWithPort, localMachineAddress, missingMachineAddresses, waitForMachineAddresses } from "../backend/src/machineAddresses";
 import { renewServiceCertificates, serviceCertificateFiles, serviceCertificateWarnings } from "../backend/src/managedServiceCertificates";
-import { reconcileManagedPostgresAccess, replaceManagedPostgresHba } from "../backend/src/managedPostgresAccess";
+import { postgresAdminUser, reconcileManagedPostgresAccess, replaceManagedPostgresHba } from "../backend/src/managedPostgresAccess";
 import { reloadManagedPostgres } from "../backend/src/localManagedServiceResources";
-import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
@@ -98,15 +98,6 @@ export function postgresMemorySettings(memoryBytes: number) {
   const workMem = Math.max(1, Math.min(8, Math.floor(memoryMiB / 16 / maxConnections)));
 
   return { sharedBuffers, maxConnections, workMem };
-}
-
-function postgresAdminUser() {
-  // Bun's userInfo().username can be "unknown" when the launcher has no USER environment variable.
-  const user = execFileSync("/usr/bin/id", ["-un"], { encoding: "utf8" }).trim();
-
-  if (!/^[\w.-]{1,63}$/.test(user)) throw new Error("The operating-system username is unsupported by managed PostgreSQL.");
-
-  return user;
 }
 
 async function initializePostgres(state: string, binaryDirectory: string) {

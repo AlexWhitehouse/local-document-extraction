@@ -192,7 +192,7 @@ async function install() {
       if (joining) {
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
-          values.get("--setup-mode") ?? "auto", joinFile ? "file" : "online", joinFile ?? joinCode ?? "",
+          values.get("--setup-mode") ?? "auto", joinFile ? "file" : "online", joinFile || joinCode || "",
         ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
 
         if (setup.status !== 0) throw new Error("Machine join did not complete.");

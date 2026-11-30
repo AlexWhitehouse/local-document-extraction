@@ -48,11 +48,13 @@ export async function missingMachineAddresses(addresses: string[]) {
   return checks.flatMap(({ address, available }) => available ? [] : [address]);
 }
 
-export async function waitForMachineAddresses(addresses: string[], timeoutMs = 60_000) {
+export async function waitForMachineAddresses(
+  addresses: string[], timeoutMs = 60_000, missingAddresses = missingMachineAddresses,
+) {
   const deadline = performance.now() + timeoutMs;
 
   for (;;) {
-    const missing = await missingMachineAddresses(addresses);
+    const missing = await missingAddresses(addresses);
 
     if (!missing.length) return;
 
