@@ -471,7 +471,7 @@ export function createLocalExtractionQueue({
           else {
             const release = knownJobs.get(jobKey(job));
 
-            if (release) releases.push(Promise.resolve().then(release));
+            if (release) releases.push(Promise.resolve().then(release).catch((error) => onHandlerError(error, job)));
           }
         };
 

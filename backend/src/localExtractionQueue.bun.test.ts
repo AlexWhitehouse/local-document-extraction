@@ -229,6 +229,24 @@ test("closing the local extraction queue stops new claims and waits only for act
   expect(queue.snapshot()).toMatchObject({ accepting: false, active: 0, pending: 0 });
 });
 
+test("queue shutdown drains handlers even when a discarded claim cannot be released", async () => {
+  const failure = new Error("PostgreSQL disconnected");
+  const reported = Promise.withResolvers<unknown>();
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1, onHandlerError: reported.resolve });
+  const running = Promise.withResolvers<void>();
+  queue.subscribe(() => running.promise);
+  await queue.schedule(job("active", "workspace_one"));
+  await queue.schedule({ ...job("pending", "workspace_one"), claim_token: "pending" }, () => Promise.reject(failure));
+
+  const closing = queue.close();
+  void closing.catch(reported.reject);
+  expect(await reported.promise).toBe(failure);
+  expect(queue.snapshot().active).toBe(1);
+  running.resolve();
+  await closing;
+  expect(queue.snapshot().active).toBe(0);
+});
+
 function job(jobId: string, workspaceId: string) {
   return {
     job_id: jobId,
