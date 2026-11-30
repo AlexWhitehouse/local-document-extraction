@@ -174,7 +174,7 @@ export function createLocalExtractionQueue({
   onCapacityAvailable?: () => void | Promise<void>;
   onProcessingCapacity?: () => void;
   trackTransientWork?: (work: Promise<void>) => Promise<void>;
-} = {}): LocalExtractionQueue {
+} = {}): LocalExtractionQueue & { processingCounts(): { active: number; inFlight: number; available: number } } {
   let currentMaxConcurrent = Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : 16;
 
   const normalizedMaxBuffered = Number.isSafeInteger(maxBuffered) && maxBuffered > 0 ? maxBuffered : 10_000;
@@ -546,6 +546,7 @@ export function createLocalExtractionQueue({
       pump();
       onProcessingCapacity?.();
     },
+    processingCounts: () => ({ active, inFlight, available: Math.max(0, currentMaxConcurrent - active) }),
     snapshot: () => ({
       accepting,
       active,
