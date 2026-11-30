@@ -1,5 +1,5 @@
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import type { PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnection";
 
 type ProcessingLease = { claim_token: string };
 
@@ -35,8 +35,7 @@ function waitingForClaim(table: typeof leaseTables[number]) {
   return `j.status IN (${statuses}) AND NOT j.deletion_requested
     AND NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = j.workspace_id)
     AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= statement_timestamp())
-    AND (j.next_retry_at IS NULL OR j.next_retry_at <=
-      to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`;
+    AND (j.next_retry_at IS NULL OR j.next_retry_at <= ${postgresUtcTimestamp("statement_timestamp()")})`;
 }
 
 export async function readPostgresScalingQueue(db: PostgresDatabase) {

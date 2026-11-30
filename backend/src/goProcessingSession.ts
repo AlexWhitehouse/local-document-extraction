@@ -659,10 +659,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         if (failure.code === "source_storage_unavailable") {
           // The queue's normal recovery schedules the deferred stage. Retrying a child PUT
           // starts a fresh reservation, and a read outage doesn't spend a model attempt.
-          const nextRetryAt = new Date(Date.parse(updatedAt) + 30_000).toISOString();
-
           await write(() => store.deferSourceStorageRetry({
-            ownerId, packet: job.kind === "packet", attempt, claimed: Boolean(claimed), nextRetryAt,
+            ownerId, packet: job.kind === "packet", attempt, claimed: Boolean(claimed), retryDelayMs: 30_000,
           }));
 
           return {};
@@ -700,10 +698,12 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           if (failure.retryable === true && attempt < (options.maxAttempts ?? EXTRACTION_MAX_ATTEMPTS)) {
             const delay = extractionRetryDelay(attempt, options.retryDelayMs, isNumber(failure.retry_after_ms) ? failure.retry_after_ms : 0, options.maxRetryDelayMs ?? Math.max(options.retryDelayMs, 60000), options.random);
-            const nextRetryAt = new Date(Date.parse(updatedAt) + delay).toISOString();
-            const requeued = await store.requeueExtractionJob({ jobId: ownerId, attempt, requeuedAt: updatedAt, errorCode: "model_gateway_retry", errorMessage: message, ...model, nextRetryAt });
 
-            return requeued ? { nextRetryAt } : null;
+            const nextRetryAt = await store.requeueExtractionJob({
+              jobId: ownerId, attempt, requeuedAt: updatedAt, errorCode: "model_gateway_retry", errorMessage: message, ...model, retryDelayMs: delay,
+            });
+
+            return nextRetryAt ? { nextRetryAt } : null;
           }
 
           const errorCode = isString(failure.code) ? failure.code : failure.retryable === true ? "retry_exhausted" : "processing_error";

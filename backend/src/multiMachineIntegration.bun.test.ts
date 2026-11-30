@@ -544,6 +544,32 @@ integration("serial queue age belongs to the due-ordered job that claims the ope
   }
 });
 
+integration("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
+  const f = await fixture();
+  const machine = crypto.randomUUID();
+  const job = "due-retry";
+  const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(f.pg.pool, workspace));
+
+  try {
+    await f.machines.register({ id: machine, address: "test", release: "multi-machine-test" });
+    await f.db.forWorkspace(workspace).transaction((tx) => createPostgresQueuedExtractionJob(tx, {
+      jobId: job, templateId: template, templateVersion: 1, sourceFileKey: "source", sourceMimeType: "application/pdf",
+      sourceName: "test.pdf", sourceFilePageCount: 1, submittedAt: new Date().toISOString(),
+    }));
+    await f.db.run("UPDATE jobs SET current_attempt = 1, next_retry_at = $2 WHERE id = $1", job, new Date(Date.now() - 5_000).toISOString());
+    const [claimed] = await createPostgresProcessingLeases(f.db, machine, 10_000).claim("job", 1);
+
+    if (!claimed) throw new Error("Could not claim the due retry");
+    const behind = new Date(Date.now() - 86_400_000).toISOString();
+    expect(await store.claimExtractionJobForProcessing({
+      jobId: job, attempt: 2, claimedAt: behind, claimToken: claimed.claim_token,
+    })).toMatchObject({ job_id: job });
+  } finally {
+    await store.close();
+    await f.close();
+  }
+});
+
 integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
   const f = await fixture();
   const names = ["evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging"];

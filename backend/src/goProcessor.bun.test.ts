@@ -578,10 +578,16 @@ goTest("a transient Source read outage defers an acknowledged extraction without
     expect((await f.store.getExtractionJobSummary(job.job_id))?.status).toBe("queued");
 
     await f.runner.recover();
-    expect(f.scheduled.at(-1)).toMatchObject({ attempt: 1, not_before: new Date(now + 30_000).toISOString() });
-    now += 30_000;
+    const retry = f.scheduled.at(-1);
+
+    if (!retry?.not_before) throw new Error("Missing Source retry deadline");
+    expect(retry.attempt).toBe(1);
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(now + 30_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 30_000);
+    now = Date.parse(retry.not_before);
+    await testProductQueries(f).run("UPDATE jobs SET next_retry_at = created_at WHERE id = $1", job.job_id);
     unavailable.mockRestore();
-    await f.runner.run(f.scheduled.at(-1)!);
+    await f.runner.run(retry);
     expect((await f.store.getExtractionJobSummary(job.job_id))?.status).toBe("completed");
     expect(f.calls()).toBe(1);
   } finally {
@@ -601,10 +607,16 @@ goTest("an interrupted child upload resumes the accepted split plan", async () =
     expect(f.calls()).toBe(1);
 
     await f.runner.recover();
-    expect(f.scheduled.at(-1)).toMatchObject({ kind: "packet", not_before: new Date(now + 30_000).toISOString() });
-    now += 30_000;
+    const retry = f.scheduled.at(-1);
+
+    if (!retry?.not_before) throw new Error("Missing packet retry deadline");
+    expect(retry.kind).toBe("packet");
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(now + 30_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 30_000);
+    now = Date.parse(retry.not_before);
+    await testProductQueries(f).run("UPDATE document_packets SET next_retry_at = created_at WHERE id = $1", job.job_id);
     unavailable.mockRestore();
-    await f.runner.run(f.scheduled.at(-1)!);
+    await f.runner.run(retry);
     expect((await f.store.getDocumentPacket(job.job_id))?.children).toHaveLength(2);
     expect(f.calls()).toBe(1);
   } finally {

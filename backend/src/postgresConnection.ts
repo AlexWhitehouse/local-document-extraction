@@ -266,6 +266,10 @@ export async function transaction<T>(pool: Pool, operation: (client: PoolClient)
 
 type PostgresParameter = string | number | boolean | bigint | null | Uint8Array | Date | readonly string[];
 
+export function postgresUtcTimestamp(expression: string) {
+  return `to_char((${expression}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+}
+
 export type PostgresDatabase = {
   all<Row extends object>(sql: string, ...parameters: PostgresParameter[]): Promise<Row[]>;
   get<Row extends object>(sql: string, ...parameters: PostgresParameter[]): Promise<Row | null>;

@@ -233,7 +233,7 @@ test("retrying moves failed jobs to the queue on the current version and reports
           requeuedAt: "2026-03-02T00:00:00.000Z",
           errorCode: "model_gateway_retry",
           errorMessage: "Busy",
-          nextRetryAt: "2026-03-02T00:00:00.000Z",
+          retryDelayMs: 0,
         });
     }
 

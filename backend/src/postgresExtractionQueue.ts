@@ -3,7 +3,7 @@ import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from 
 import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob, LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 type RecoveryJob = {
   id: string;
@@ -171,7 +171,7 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
              AND j.id = $1 AND j.template_id IS NOT NULL AND j.template_version IS NOT NULL
              AND ((j.status = 'queued' AND j.current_attempt < $2)
                OR (j.status = 'processing' AND j.current_attempt = $2 AND j.claim_token = $7))
-             AND (j.next_retry_at IS NULL OR j.next_retry_at <= $3)
+             AND (j.next_retry_at IS NULL OR j.next_retry_at <= ${postgresUtcTimestamp("statement_timestamp()")})
            RETURNING j.workspace_id, j.id AS job_id, j.template_id, j.template_version, j.source_file_key,
              j.source_mime_type, s.retained = 1 AS source_retained, s.retained_key IS NOT NULL AS source_retained_remotely
          )
@@ -262,14 +262,18 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
         return failed > 0;
       }),
     requeueExtractionJob: (input: Parameters<LocalWorkspaceProductStore["requeueExtractionJob"]>[0]) =>
-      transaction(async (db) => await db.run(
-        `UPDATE jobs SET status = 'queued', error_code = $3, error_message = $4, updated_at = $5,
-           next_retry_at = $6, last_failed_attempt = $2,
-           model_name = COALESCE($7, model_name), model_gateway_route = COALESCE($8, model_gateway_route)
-         WHERE id = $1 AND status = 'processing' AND current_attempt = $2`,
-        input.jobId, input.attempt, input.errorCode, input.errorMessage.slice(0, 2000),
-        input.requeuedAt, input.nextRetryAt, input.modelName ?? null, input.route ?? null,
-      ) > 0),
+      transaction(async (db) => {
+        const requeued = await db.get<{ next_retry_at: string }>(
+          `UPDATE jobs SET status = 'queued', error_code = $3, error_message = $4, updated_at = $5,
+             next_retry_at = ${postgresUtcTimestamp("statement_timestamp() + $6 * interval '1 millisecond'")}, last_failed_attempt = $2,
+             model_name = COALESCE($7, model_name), model_gateway_route = COALESCE($8, model_gateway_route)
+           WHERE id = $1 AND status = 'processing' AND current_attempt = $2 RETURNING next_retry_at`,
+          input.jobId, input.attempt, input.errorCode, input.errorMessage.slice(0, 2000),
+          input.requeuedAt, input.retryDelayMs, input.modelName ?? null, input.route ?? null,
+        );
+
+        return requeued?.next_retry_at ?? null;
+      }),
     recoverExtractionJobs: (input: RecoveryInput) => transaction(async (db) => {
       const limit = input.limit ?? 1_000;
       const scheduled: LocalScheduledExtractionJob[] = [];
@@ -325,22 +329,24 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
       return scheduled;
     }),
-    deferSourceStorageRetry: (input: { ownerId: string; packet: boolean; attempt: number; claimed: boolean; nextRetryAt: string }) =>
+    deferSourceStorageRetry: (input: { ownerId: string; packet: boolean; attempt: number; claimed: boolean; retryDelayMs: number }) =>
       transaction(async (db) => {
         if (input.packet) {
           await db.run(
-            `UPDATE document_packets SET next_retry_at = GREATEST(next_retry_at, $2)
+            `UPDATE document_packets SET next_retry_at = GREATEST(next_retry_at,
+               ${postgresUtcTimestamp("statement_timestamp() + $2 * interval '1 millisecond'")})
              WHERE id = $1 AND status IN ('queued', 'processing', 'materializing')`,
-            input.ownerId, input.nextRetryAt,
+            input.ownerId, input.retryDelayMs,
           );
 
           return;
         }
 
         await db.run(
-          `UPDATE jobs SET status = 'queued', current_attempt = $2, next_retry_at = GREATEST(next_retry_at, $3)
+          `UPDATE jobs SET status = 'queued', current_attempt = $2, next_retry_at = GREATEST(next_retry_at,
+             ${postgresUtcTimestamp("statement_timestamp() + $3 * interval '1 millisecond'")})
            WHERE id = $1 AND status = $4 AND current_attempt = $5`,
-          input.ownerId, input.attempt - 1, input.nextRetryAt, input.claimed ? "processing" : "queued", input.claimed ? input.attempt : input.attempt - 1,
+          input.ownerId, input.attempt - 1, input.retryDelayMs, input.claimed ? "processing" : "queued", input.claimed ? input.attempt : input.attempt - 1,
         );
       }),
     recoverDocumentPackets: (input: { limit: number; staleProcessingBefore: string; isJobActive?: (id: string) => boolean }) =>
