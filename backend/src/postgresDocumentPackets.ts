@@ -5,6 +5,7 @@ import {
   decodeColumn, decodePacket, isPageList, isStringList, type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketRow,
 } from "./localDocumentProcessingStore";
 import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
+import { prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
@@ -267,6 +268,10 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
         if (child?.state !== "reserved" || child.source_file_key !== input.expectedSourceFileKey) return false;
 
+        for (const upload of input.uploads ?? []) {
+          await prepareSourceObject(db, { ...upload, ownerKind: "job", ownerId: input.jobId });
+        }
+
         await db.run(
           `UPDATE document_packet_children SET source_file_key = $3, retained_object_key = $4 WHERE packet_id = $1 AND job_id = $2`,
           input.packetId, input.jobId, input.sourceFileKey, input.retainedObjectKey ?? null,
@@ -296,6 +301,27 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
         if (input.sourceFilePageCount !== child.pages.length) {
           throw new DocumentAssessmentValidationError("Derived source page count does not match its committed group");
+        }
+
+        const objectKeys = [input.workingObjectKey, input.retainedObjectKey].filter((key) => key != null);
+
+        if (objectKeys.length) {
+          const preparations = await db.all(
+            `SELECT object_key FROM source_object_manifest WHERE object_key = ANY($1::text[])
+             AND owner_kind = 'job' AND owner_id = $2 AND phase = 'preparing' ORDER BY object_key FOR UPDATE`,
+            objectKeys, input.jobId,
+          );
+
+          if (preparations.length !== objectKeys.length) return null;
+
+          if (input.workingObjectKey) {
+            // The normal working Source lifecycle takes over once this upload is committed.
+            await db.run("DELETE FROM source_object_manifest WHERE object_key = $1 AND destination_id = $2", input.workingObjectKey, INSTALLATION_DESTINATION_ID);
+          }
+
+          if (input.retainedObjectKey) {
+            await db.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $2 WHERE object_key = $1", input.retainedObjectKey, input.updatedAt);
+          }
         }
 
         const source = await db.get<{ retained: boolean }>(

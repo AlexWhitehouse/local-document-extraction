@@ -1,4 +1,4 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
+import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
@@ -14,7 +14,7 @@ import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/w
 import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalRetainedSourceObjects, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
-import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -625,13 +625,12 @@ test("remote retained children get independent manifest ownership and the parent
   const database = testProductQueries({ stateDirectory: f.stateDirectory, workspaceId: f.workspaceId });
   await database.run("UPDATE source_files SET retained_key='parent-original' WHERE job_id='pkt_remote'");
 
-  const prepared: Array<{ objectKey: string; ownerKind: string; ownerId: string }> = [];
-  const linked: string[] = [];
-  const removed: string[] = [];
+  const manifest = createLocalSourceObjectManifest(testProductDatabase(f.stateDirectory));
   const objects = new Map<string, Blob>();
 
   const sourceObjects = singleBucketSourceObjects({
     put: async ({ key, file }) => {
+      expect(await manifest.entry(key)).toMatchObject({ owner_kind: "job", phase: "preparing" });
       objects.set(key, file);
     },
     open: async (key) => {
@@ -639,19 +638,7 @@ test("remote retained children get independent manifest ownership and the parent
 
       return { size: file.size, stream: () => file.stream() };
     },
-    manifest: {
-      prepare: async (entry) => {
-        prepared.push(entry);
-      },
-      link: async ({ objectKey }) => {
-        linked.push(objectKey);
-
-        return true;
-      },
-      markDeleting: async ({ objectKey }) => {
-        removed.push(objectKey);
-      },
-    },
+    manifest,
   });
 
   const runner = f.runner({
@@ -664,16 +651,14 @@ test("remote retained children get independent manifest ownership and the parent
   });
 
   await runner.run(f.queued("pkt_remote", "packet"));
-  expect(prepared).toHaveLength(2);
-  expect(prepared.map((entry) => entry.ownerKind)).toEqual(["job", "job"]);
-  expect(linked).toHaveLength(2);
-  expect(removed).toEqual([]);
+  expect(await manifest.counts()).toEqual({ preparing: 0, linked: 2, deleting: 0 });
   expect(await f.sourceFiles.read(original)).toBeNull();
   expect((await f.store.getProcessingSource("pkt_remote"))?.retained_object_key).toBe("parent-original");
 
   for (const child of f.scheduled) {
     const retained = (await f.store.getRetainedSourceFile(child.job_id))!;
     expect(retained.retained_object_key).toBe(`remote-${child.job_id}`);
+    expect(await manifest.entry(retained.retained_object_key!)).toMatchObject({ owner_id: child.job_id, phase: "linked" });
     expect(
       (await PDFDocument.load(await objects.get(retained.retained_object_key!)!.arrayBuffer())).getPageCount(),
     ).toBe(2);

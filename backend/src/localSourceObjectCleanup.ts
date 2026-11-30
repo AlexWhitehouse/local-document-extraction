@@ -90,7 +90,7 @@ export function createLocalSourceObjectCleanup({
 
   const settlePreparing = async (entry: SourceObjectManifestEntry) => {
     if (!await workspaceControl.workspaceExists({ workspaceId: entry.workspace_id })) {
-      await manifest.markDeleting({ objectKey: entry.object_key });
+      await manifest.markDeleting({ objectKey: entry.object_key, ifPreparing: true });
 
       return;
     }
@@ -104,7 +104,7 @@ export function createLocalSourceObjectCleanup({
         if (await manifest.link({ objectKey: entry.object_key })) snapshot.linkedAfterRecovery += 1;
       } else {
         // The owner is absent or references a different attempt's object: nothing committed uses this one.
-        await manifest.markDeleting({ objectKey: entry.object_key });
+        await manifest.markDeleting({ objectKey: entry.object_key, ifPreparing: true });
       }
     } catch (error) {
       console.warn("Retained object recovery could not read Workspace product data", error);

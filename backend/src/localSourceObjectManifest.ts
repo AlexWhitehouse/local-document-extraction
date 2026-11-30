@@ -59,7 +59,7 @@ export type LocalSourceObjectManifest = {
   /** Records that a committed owner references the object; only a preparing object can be linked. */
   link(input: { objectKey: string; workspaceId?: string }): Promise<boolean>;
   /** `notBefore` keeps the object for reads that opened it before it was replaced. */
-  markDeleting(input: { objectKey: string; workspaceId?: string; notBefore?: string }): Promise<void>;
+  markDeleting(input: { objectKey: string; workspaceId?: string; notBefore?: string; ifPreparing?: boolean }): Promise<void>;
   markJobDeleting(input: { workspaceId: string; jobId: string }): Promise<void>;
   markOwnerDeleting(input: { workspaceId: string; ownerKind: SourceObjectOwnerKind; ownerId: string }): Promise<void>;
   hasWorkspaceObjects(workspaceId: string): Promise<boolean>;
@@ -75,6 +75,16 @@ export type LocalSourceObjectManifest = {
   /** Unfinished entries: objects this installation still owns or has not finished deleting. */
   counts(): Promise<Record<SourceObjectPhase, number>>;
 };
+
+/** Can share the Workspace transaction that reserves an owner for a new upload. */
+export async function prepareSourceObject(
+  db: PostgresDatabase,
+  { objectKey, destinationId, ownerKind, ownerId, byteSize }: Omit<Parameters<LocalSourceObjectManifest["prepare"]>[0], "workspaceId">,
+) {
+  const at = nowIso();
+  await db.run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
+     VALUES ($1, $2, current_setting('app.workspace_id'), $3, $4, 'preparing', $5, $5, 0, NULL, $6)`, objectKey, destinationId, ownerKind, ownerId, at, byteSize ?? null);
+}
 
 export function createLocalSourceObjectManifest(database: PostgresDatabase): LocalSourceObjectManifest {
   const pendingInstallationEntries = async (database: PostgresDatabase) =>
@@ -141,11 +151,7 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
           await database.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination) VALUES (1, $1, $2, $3)
          ON CONFLICT(singleton) DO UPDATE SET destination = excluded.destination`, randomBytes(12).toString("hex"), nowIso(), destination);
         }),
-    prepare: async ({ objectKey, destinationId, workspaceId, ownerKind, ownerId, byteSize }) => {
-      const at = nowIso();
-      await database.forWorkspace(workspaceId).run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
-         VALUES ($1, $2, $3, $4, $5, 'preparing', $6, $7, 0, NULL, $8)`, objectKey, destinationId, workspaceId, ownerKind, ownerId, at, at, byteSize ?? null);
-    },
+    prepare: (input) => prepareSourceObject(database.forWorkspace(input.workspaceId), input),
     destinationOf: async (objectKey, workspaceId) =>
       (await (await forObject(objectKey, workspaceId))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
     entry: async (objectKey) =>
@@ -173,10 +179,10 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
 
       return workspace ? await workspace.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $1 WHERE object_key = $2 AND phase = 'preparing'", nowIso(), objectKey) > 0 : false;
     },
-    markDeleting: async ({ objectKey, workspaceId, notBefore }) => {
+    markDeleting: async ({ objectKey, workspaceId, notBefore, ifPreparing }) => {
       const workspace = await forObject(objectKey, workspaceId);
 
-      if (workspace) await setPhaseAt(workspace, notBefore ?? nowIso(), "object_key = $3", objectKey);
+      if (workspace) await setPhaseAt(workspace, notBefore ?? nowIso(), ifPreparing ? "object_key = $3 AND phase = 'preparing'" : "object_key = $3", objectKey);
     },
     markJobDeleting: async ({ workspaceId, jobId }) => {
       await setPhaseAt(database.forWorkspace(workspaceId), nowIso(), "owner_kind = 'job' AND owner_id = $3", jobId);
