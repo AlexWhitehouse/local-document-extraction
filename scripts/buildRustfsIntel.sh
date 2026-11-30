@@ -27,7 +27,9 @@ cd "$work/source"
 
 rustup toolchain install "$toolchain" --profile minimal
 rustup target add --toolchain "$toolchain" "$target"
-RUSTFS_BUILD_VERSION="$version" cargo "+$toolchain" build --release --locked --target "$target" -p rustfs --bin rustfs
+# Upstream builds release with one codegen unit, which exceeds the CI time
+# limit on Intel runners. Sixteen units keep thin LTO and finish in time.
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 RUSTFS_BUILD_VERSION="$version" cargo "+$toolchain" build --release --locked --target "$target" -p rustfs --bin rustfs
 binary="target/$target/release/rustfs"
 "$binary" --version
 archive="rustfs-macos-x86_64-v$version.zip"
