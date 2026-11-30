@@ -183,7 +183,8 @@ export function createPostgresWorkspaceTemplateStore(workspace: ReturnType<typeo
 
       return { template_id: input.templateId, version, status: "active" } as const;
     }),
-    deleteTemplate: ({ templateId, deletedAt }: { templateId: string; deletedAt: string }) => mutate(async (db) => {
+    deleteTemplate: ({ templateId, deletedAt }: { templateId: string; deletedAt: string }, assertCurrent?: () => Promise<void>) => mutate(async (db) => {
+      await assertCurrent?.();
       const deleted = await db.run(
         "UPDATE templates SET status = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1 AND deleted_at IS NULL",
         templateId, deletedAt,
@@ -234,7 +235,8 @@ export function createPostgresWorkspaceTemplateStore(workspace: ReturnType<typeo
 
         return db.get<LocalWorkspaceTemplateTag>(`${TAG_COUNTS} WHERE t.id = $1 GROUP BY t.workspace_id, t.id`, tagId);
       }),
-    deleteTemplateTag: ({ tagId, updatedAt }: { tagId: string; updatedAt: string }) => mutate(async (db) => {
+    deleteTemplateTag: ({ tagId, updatedAt }: { tagId: string; updatedAt: string }, assertCurrent?: () => Promise<void>) => mutate(async (db) => {
+      await assertCurrent?.();
       await touchTaggedTemplates(db, tagId, updatedAt);
 
       return await db.run("DELETE FROM template_tags WHERE id = $1", tagId) > 0;

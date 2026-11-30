@@ -109,7 +109,7 @@ async function snapshotInStore(context: McpToolContext, action: Action, store?: 
 
     if (template.current_version !== action.expected_version) throw new HttpError(409, "mcp_approval_stale", "The template changed. Request approval again.");
     targets.push({ id: template.id, label: template.name });
-    state = { template_id: template.id, version: template.current_version, updated_at: template.updated_at };
+    state = toolResult(template);
   } else if (action.action === "tag.delete") {
     const tag = (await store!.listTemplateTags()).find((tag) => tag.id === action.tag_id);
 
@@ -328,26 +328,21 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
 
     case "template.delete":
     case "tag.delete": {
-      const result = await context.withStore(scope, async (store) => {
-        await assertCommit(store);
+      const result = await context.withStore(scope, (store) =>
+        store.runMcpProductOperation(operation.id, operation.input_hash, async () => {
+          const assertCurrent = () => assertCommit(store);
 
-        return store.runMcpProductOperation(operation.id, operation.input_hash, async () => {
+          if (action.action === "tag.delete") {
+            if (!await store.deleteTemplateTag({ tagId: action.tag_id, updatedAt: nowIso() }, assertCurrent)) throw new HttpError(404, "not_found", "Tag not found.");
 
-        if (action.action === "tag.delete") {
-          if (!await store.deleteTemplateTag({ tagId: action.tag_id, updatedAt: nowIso() })) throw new HttpError(404, "not_found", "Tag not found.");
+            return { deleted: true, tag_id: action.tag_id };
+          }
 
-          return { deleted: true, tag_id: action.tag_id };
-        }
-
-        const current = await store.getTemplate(action.template_id);
-
-        if (current?.current_version !== action.expected_version) throw new HttpError(409, "mcp_approval_stale", "The template changed. Request approval again.");
-
-        if (!await store.deleteTemplate({ templateId: action.template_id, deletedAt: nowIso() })) throw new HttpError(404, "not_found", "Template not found.");
+          if (!await store.deleteTemplate({ templateId: action.template_id, deletedAt: nowIso() }, assertCurrent)) throw new HttpError(404, "not_found", "Template not found.");
 
           return { deleted: true, template_id: action.template_id };
-        });
-      });
+        }),
+      );
 
       return { result };
     }

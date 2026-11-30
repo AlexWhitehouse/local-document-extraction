@@ -15,6 +15,8 @@ import { createMcpOperationStore } from "./operations";
 import { createMcpUploadStore } from "./uploads";
 import { actorFor } from "./grants";
 import { actorCanReadCosts } from "../localActor";
+import { bindPostgresWorkspace, postgresDatabase } from "../postgresConnection";
+import { lockWorkspaceTemplateWrites, STARTER_INVOICE_FIELDS } from "../workspaceTemplates";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
@@ -345,6 +347,51 @@ test("exact-action approval executes once, rejects stale inputs, and never persi
   const audit = JSON.stringify(await app.database.all("SELECT * FROM mcp_security_activity"));
   expect(audit).not.toContain(secret);
   expect(audit).not.toContain(token.access_token);
+});
+
+test.each(["template", "tag"] as const)("destructive approval rechecks the %s after a concurrent edit commits", async (target) => {
+  const app = await fixture();
+  const token = await app.connect("workspace:read templates:delete");
+  const workspaceId = app.workspace.id;
+  const lease = app.registry.acquire({ workspaceId })!;
+  const { store } = lease;
+  const templateId = "approval-target";
+
+  try {
+    await store.createTemplate({ templateId, name: "Original", description: null, fields: STARTER_INVOICE_FIELDS, tags: ["original"], createdAt: "2026-01-01" });
+    const tag = (await store.listTemplateTags()).find(({ name }) => name === "original")!;
+    const request = target === "template"
+      ? { action: "template.delete", template_id: templateId, expected_version: 1 }
+      : { action: "tag.delete", tag_id: tag.id, expected_name: tag.name };
+    const proposal = await output(await app.mcp(token.access_token, "request_action_approval", { operation_id: "delete-edited-target", request }));
+    const approvalId = z.string().parse(proposal.request_id);
+    const approval = Promise.withResolvers<Response>();
+
+    await bindPostgresWorkspace(app.database.pool, workspaceId).transaction(async (client) => {
+      const db = postgresDatabase(client);
+      await lockWorkspaceTemplateWrites(db);
+      approval.resolve(app.request(`/v1/mcp/approvals/${approvalId}`, { decision: "approve" }, app.cookie));
+      const deadline = performance.now() + 2_000;
+
+      while (true) {
+        if (await db.get("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))")) break;
+        if (performance.now() >= deadline) throw new Error("Approval did not wait for the Template write lock");
+        await Bun.sleep(5);
+      }
+
+      if (target === "template") await db.run("UPDATE templates SET name = 'Edited', updated_at = '2026-01-02' WHERE id = $1", templateId);
+      else await db.run("UPDATE template_tags SET name = 'renamed' WHERE id = $1", tag.id);
+    });
+
+    const response = await approval.promise;
+    expect(response.status, await response.clone().text()).toBe(409);
+    expect(await response.text()).toContain("mcp_approval_stale");
+    expect(await store.getMcpOperationReceipt(approvalId)).toBeNull();
+    expect(await store.getTemplate(templateId)).toMatchObject({ name: target === "template" ? "Edited" : "Original", current_version: 1 });
+    expect(await store.listTemplateTags()).toContainEqual(expect.objectContaining({ id: tag.id, name: target === "tag" ? "renamed" : "original" }));
+  } finally {
+    lease.release();
+  }
 });
 
 test("Document deletion approval commits the receipt and erases the Document with a one-client pool", async () => {
