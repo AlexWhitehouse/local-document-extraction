@@ -336,7 +336,17 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   onWorkspaceErased: forgetWorkspace,
 });
 
-await localWorkspaceDeletion.reconcileInterruptedDeletions();
+const runRecurringWork = (description: string, work: () => Promise<void>) => {
+  void backgroundWork.track(work().catch((error) => {
+    console.error(`${description} failed`, error);
+  }));
+};
+
+runRecurringWork("Workspace erasure", localWorkspaceDeletion.reconcileInterruptedDeletions);
+
+const workspaceErasureTimer = setInterval(() => {
+  runRecurringWork("Workspace erasure", localWorkspaceDeletion.reconcileInterruptedDeletions);
+}, 30_000);
 
 const goProcessor = await startGoProcessor(configuration.goProcessor, {
   productAnalytics: localProductAnalytics,
@@ -380,11 +390,6 @@ await localExtractionRunner.recover();
 
 localResourceController.start();
 
-const runRecurringWork = (description: string, work: () => Promise<void>) => {
-  void backgroundWork.track(work().catch((error) => {
-    console.error(`${description} failed`, error);
-  }));
-};
 
 const localEvaluationDocuments = createLocalEvaluationDocuments({
   auth: localAuth.auth,
@@ -527,6 +532,7 @@ const runtimeShutdown = createLocalRuntimeShutdown({
     clearInterval(extractionReconcileTimer);
     clearInterval(sourceRetentionTimer);
 
+    clearInterval(workspaceErasureTimer);
     clearInterval(sourceObjectCleanupTimer);
     clearInterval(sourceObjectMoveTimer);
     removeMemoryPressureListener();

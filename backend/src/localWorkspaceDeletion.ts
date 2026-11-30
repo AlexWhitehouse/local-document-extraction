@@ -22,6 +22,7 @@ export function createLocalWorkspaceDeletion({
   sourceStorageDestinations,
   onWorkspaceAccessRevoked,
   onWorkspaceErased,
+  now = Date.now,
 }: {
   sourceFileStore: LocalSourceFileStore;
   stateDirectory: string;
@@ -35,22 +36,65 @@ export function createLocalWorkspaceDeletion({
   onWorkspaceAccessRevoked?: (input: { workspaceId: string; reason: "workspace_access"; occurredAt: string }) => void;
   /** Runs once the Workspace's product data and Source files have been erased. */
   onWorkspaceErased?: (workspaceId: string) => void;
+  now?: () => number;
 }): LocalWorkspaceDeletion {
+  const erasing = new Set<string>();
+  const retries = new Map<string, { attempts: number; nextAttemptAt: number }>();
+  let activeSweep: Promise<void> | null = null;
+
   const announceAccessRevoked = (workspaceId: string) =>
     onWorkspaceAccessRevoked?.({ workspaceId, reason: "workspace_access", occurredAt: nowIso() });
 
   const eraseRevokedWorkspace = async (workspaceId: string) => {
-    await productStoreRegistry?.invalidate({ workspaceId });
-    // Every remote object already has a manifest entry, so this covers them all before product data goes.
-    sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
-    sourceStorageDestinations?.retireWorkspace(workspaceId);
-    await Promise.all([
-      eraseLocalWorkspaceProductData({ stateDirectory, workspaceId }),
-      sourceFileStore.eraseWorkspace(workspaceId),
-    ]);
-    workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
-    workspaceProductOperations?.completeDeletion({ workspaceId });
-    onWorkspaceErased?.(workspaceId);
+    erasing.add(workspaceId);
+
+    try {
+      await productStoreRegistry?.invalidate({ workspaceId });
+      // Originals already have manifest entries, so they remain recoverable after the product DB goes.
+      sourceObjectManifest?.markWorkspaceDeleting({ workspaceId });
+      sourceStorageDestinations?.retireWorkspace(workspaceId);
+
+      const results = await Promise.allSettled([
+        eraseLocalWorkspaceProductData({ stateDirectory, workspaceId }),
+        sourceFileStore.eraseWorkspace(workspaceId),
+      ]);
+
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+
+      workspaceControl.completeWorkspaceDeletionIntent({ workspaceId });
+      workspaceProductOperations?.completeDeletion({ workspaceId });
+      onWorkspaceErased?.(workspaceId);
+    } finally {
+      erasing.delete(workspaceId);
+    }
+  };
+
+  const sweep = async () => {
+    const pending = workspaceControl.listWorkspaceDeletionIntents();
+
+    // Revoke all pending Workspaces before awaiting remote I/O for any of them.
+    for (const workspaceId of pending) {
+      if (!erasing.has(workspaceId) && workspaceControl.revokeWorkspaceForDeletion({ workspaceId })) announceAccessRevoked(workspaceId);
+    }
+
+    for (const workspaceId of pending) {
+      const retry = retries.get(workspaceId);
+
+      if (erasing.has(workspaceId) || (retry && retry.nextAttemptAt > now())) continue;
+
+      try {
+        await eraseRevokedWorkspace(workspaceId);
+        retries.delete(workspaceId);
+      } catch (error) {
+        const attempts = (retry?.attempts ?? 0) + 1;
+        const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(attempts - 1, 5));
+
+        retries.set(workspaceId, { attempts, nextAttemptAt: now() + delay });
+        console.warn("Workspace erasure failed; it will be retried", error);
+      }
+    }
   };
 
   return {
@@ -77,11 +121,10 @@ export function createLocalWorkspaceDeletion({
         throw error;
       }
     },
-    async reconcileInterruptedDeletions() {
-      for (const workspaceId of workspaceControl.listWorkspaceDeletionIntents()) {
-        if (workspaceControl.revokeWorkspaceForDeletion({ workspaceId })) announceAccessRevoked(workspaceId);
-        await eraseRevokedWorkspace(workspaceId);
-      }
+    reconcileInterruptedDeletions() {
+      activeSweep ??= sweep().finally(() => { activeSweep = null; });
+
+      return activeSweep;
     },
   };
 }

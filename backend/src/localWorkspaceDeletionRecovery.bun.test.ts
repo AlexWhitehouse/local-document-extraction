@@ -26,11 +26,14 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
   const workspaceControl = createLocalWorkspaceControl(database);
   const localSourceFiles = createLocalSourceFileStore({ stateDirectory });
   let failSourceErasure = true;
+  let now = Date.now();
+  let failedAttempts = 0;
 
   const sourceFiles = {
     ...localSourceFiles,
     eraseWorkspace: async (workspaceId: string) => {
-      if (failSourceErasure) {
+      if (failSourceErasure && workspaceId !== "orphan") {
+        failedAttempts += 1;
         throw new Error("Source storage is temporarily unavailable");
       }
 
@@ -77,6 +80,7 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
       stateDirectory,
       workspaceControl,
       onWorkspaceErased: (workspaceId) => erased.push(workspaceId),
+      now: () => now,
     });
 
     await expect(deletion.deleteWorkspace({ workspaceId: deletedWorkspace.id, userId: user.user.id })).rejects.toThrow(
@@ -89,11 +93,19 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
     expect(workspaceControl.listWorkspaceDeletionIntents()).toEqual([deletedWorkspace.id]);
     await expect(stat(join(stateDirectory, "source-files", "workspaces", deletedWorkspace.id))).resolves.toBeDefined();
 
+    workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: "orphan" });
+    await deletion.reconcileInterruptedDeletions();
+    expect(erased).toEqual(["orphan"]);
+    expect(failedAttempts).toBe(2);
+
     failSourceErasure = false;
+    await deletion.reconcileInterruptedDeletions();
+    expect(erased).toEqual(["orphan"]);
+    now += 60_000;
     await deletion.reconcileInterruptedDeletions();
     await deletion.reconcileInterruptedDeletions();
 
-    expect(erased).toEqual([deletedWorkspace.id]);
+    expect(erased).toEqual(["orphan", deletedWorkspace.id]);
     expect(workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
     await expect(
       stat(join(stateDirectory, "data", "workspaces", `${deletedWorkspace.id}.sqlite`)),
