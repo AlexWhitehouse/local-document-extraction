@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem } from "../scheduledTaskItem";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { SourceStaging } from "../sourceFileStore";
@@ -35,7 +36,7 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
     if (upload.object_key) await staging.delete(upload.object_key);
   }
 
-  async function sweep(): Promise<void> {
+  async function sweep(runItem = runUnclaimedScheduledItem): Promise<void> {
     const now = new Date().toISOString();
 
     const expired = await database.all<Upload & { cleanup_attempts: number }>(
@@ -44,21 +45,24 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
 
     const worker = async () => {
       for (let upload = expired.shift(); upload; upload = expired.shift()) {
-        const workspace = database.forWorkspace(upload.workspace_id);
+        const item = upload;
+        await runItem(item.id, async () => {
+          const workspace = database.forWorkspace(item.workspace_id);
 
-        try {
-          await remove(upload);
-          await workspace.run("DELETE FROM mcp_uploads WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2", upload.id, upload.object_key);
-        } catch (error) {
-          const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(upload.cleanup_attempts, 5));
+          try {
+            await remove(item);
+            await workspace.run("DELETE FROM mcp_uploads WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2", item.id, item.object_key);
+          } catch (error) {
+            const delay = Math.min(15 * 60_000, 30_000 * 2 ** Math.min(item.cleanup_attempts, 5));
 
-          await workspace.run(
-            `UPDATE mcp_uploads SET cleanup_attempts = cleanup_attempts + 1, cleanup_after = $3
-             WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2`,
-            upload.id, upload.object_key, new Date(Date.now() + delay).toISOString(),
-          );
-          console.warn("Expired MCP upload cleanup failed; it will be retried", error);
-        }
+            await workspace.run(
+              `UPDATE mcp_uploads SET cleanup_attempts = cleanup_attempts + 1, cleanup_after = $3
+               WHERE id = $1 AND object_key IS NOT DISTINCT FROM $2`,
+              item.id, item.object_key, new Date(Date.now() + delay).toISOString(),
+            );
+            console.warn("Expired MCP upload cleanup failed; it will be retried", error);
+          }
+        });
       }
     };
 

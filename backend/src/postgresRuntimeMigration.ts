@@ -65,3 +65,23 @@ export const postgresRuntimeMigration: PostgresMigration = {
     await access.protectWorkspaceTable("document_deletion_jobs");
   },
 };
+
+export const postgresScheduledItemsMigration: PostgresMigration = {
+  version: 10,
+  async up(client, access) {
+    await access.protectWorkspaceTable("workspace_processing_slots");
+    await client.query(`
+      CREATE TABLE scheduled_task_items (
+        task_name text REFERENCES scheduled_tasks(name) ON DELETE CASCADE,
+        item_id text,
+        claim_token uuid NOT NULL,
+        claim_expires_at timestamptz NOT NULL,
+        PRIMARY KEY (task_name, item_id)
+      );
+      CREATE INDEX jobs_deletion_requested ON jobs (workspace_id, status) WHERE deletion_requested;
+      CREATE INDEX scheduled_task_items_expiry ON scheduled_task_items (claim_expires_at);
+      ALTER TABLE document_packets ADD COLUMN round_pending boolean NOT NULL DEFAULT false;
+      ALTER TABLE document_routing ADD COLUMN round_pending boolean NOT NULL DEFAULT false;
+    `);
+  },
+};

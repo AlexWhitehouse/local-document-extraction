@@ -1,6 +1,7 @@
+import type { RunScheduledItem } from "./scheduledTaskItem";
 import type { PostgresDatabase } from "./postgresConnection";
 
-type Task = { name: string; intervalMs: number; run(signal: AbortSignal): Promise<void> };
+type Task = { name: string; intervalMs: number; run(item: RunScheduledItem): Promise<void> };
 
 type TaskClaim = { name: string; claim_token: string };
 
@@ -37,6 +38,42 @@ export async function startLocalScheduledTasks({
     );
   }
 
+  function itemRunner(claim: TaskClaim, signal: AbortSignal): RunScheduledItem {
+    return async (id, work) => {
+      signal.throwIfAborted();
+
+      const acquired = await db.get(
+        `WITH owner AS MATERIALIZED (
+           SELECT name, claim_token FROM scheduled_tasks WHERE name = $1 AND claim_token = $2 AND claim_expires_at > clock_timestamp()
+         ), expired AS (
+           SELECT i.item_id FROM scheduled_task_items i JOIN owner o ON o.name = i.task_name
+           WHERE i.item_id = $3 AND i.claim_expires_at <= clock_timestamp() FOR UPDATE OF i SKIP LOCKED
+         ), recovered AS (
+           UPDATE scheduled_task_items i SET claim_token = $2, claim_expires_at = clock_timestamp() + $4 * interval '1 millisecond'
+           FROM expired e WHERE i.task_name = $1 AND i.item_id = e.item_id RETURNING 1
+         ), inserted AS (
+           INSERT INTO scheduled_task_items (task_name, item_id, claim_token, claim_expires_at)
+           SELECT name, $3, claim_token, clock_timestamp() + $4 * interval '1 millisecond' FROM owner
+           WHERE NOT EXISTS (SELECT 1 FROM scheduled_task_items WHERE task_name = $1 AND item_id = $3)
+           ON CONFLICT DO NOTHING RETURNING 1
+         )
+         SELECT * FROM recovered UNION ALL SELECT * FROM inserted`,
+        claim.name, claim.claim_token, id, leaseMs,
+      );
+
+      if (!acquired) return false;
+
+      try {
+        signal.throwIfAborted();
+        await work();
+
+        return true;
+      } finally {
+        await db.run("DELETE FROM scheduled_task_items WHERE task_name = $1 AND item_id = $2 AND claim_token = $3", claim.name, id, claim.claim_token);
+      }
+    };
+  }
+
   async function poll() {
     const available = names.filter((name) => !active.has(name));
 
@@ -69,7 +106,7 @@ export async function startLocalScheduledTasks({
 
       const abort = new AbortController();
 
-      const work = Promise.resolve().then(() => task.run(abort.signal))
+      const work = Promise.resolve().then(() => task.run(itemRunner(claim, abort.signal)))
         .then(() => settle(claim, task.intervalMs, !abort.signal.aborted))
         .catch(async (error) => {
           console.warn(`Scheduled task ${claim.name} failed`, error);
@@ -98,13 +135,18 @@ export async function startLocalScheduledTasks({
     renewing = db.transaction(async (tx) => {
       await tx.run("SET LOCAL synchronous_commit = off");
 
-      const renewed = await tx.all<Pick<TaskClaim, "name">>(
+      const renewed = await tx.all<TaskClaim>(
         `UPDATE scheduled_tasks SET claim_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-         WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND claim_expires_at > clock_timestamp() RETURNING name`,
+         WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND claim_expires_at > clock_timestamp() RETURNING name, claim_token`,
         machineId, leaseMs, tasks.map(({ claim }) => claim.claim_token),
       );
 
       const names = new Set(renewed.map(({ name }) => name));
+      await tx.run(
+        `UPDATE scheduled_task_items SET claim_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
+         WHERE claim_token = ANY($1::uuid[]) AND claim_expires_at > clock_timestamp()`,
+        renewed.map(({ claim_token }) => claim_token), leaseMs,
+      );
 
       for (const { claim, abort } of tasks) {
         if (!names.has(claim.name)) abort.abort(new Error("Scheduled task lease expired or was transferred"));
@@ -124,6 +166,12 @@ export async function startLocalScheduledTasks({
         clearTimeout(wakeup);
         arm(0);
       }
+    },
+    async interrupt() {
+      const interrupted = [...active.values()];
+
+      for (const { abort } of interrupted) abort.abort(new Error("Machine is leaving the installation"));
+      await Promise.all(interrupted.map(({ claim }) => settle(claim, 0, false)));
     },
     async stop() {
       stopped = true;

@@ -5,7 +5,7 @@ export type ProcessingLease = { claim_token: string };
 
 type ClaimedJob = LocalQueuedExtractionJob & ProcessingLease;
 
-const leaseTables = ["jobs", "document_packets"] as const;
+const leaseTables = ["document_packets", "jobs"] as const;
 
 export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number) {
   return {
@@ -63,24 +63,32 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
     renew(tokens: readonly string[]) {
       return db.transaction(async (tx) => {
         await tx.run("SET LOCAL synchronous_commit = off");
+
+        // Move the sequential slot first. A claimant replacing an expired slot must
+        // not race with its previous owner's renewal of a separate job row.
+        const slots = await tx.all<ProcessingLease>(
+          `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
+           WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+           RETURNING claim_token`,
+          machineId, leaseMs, tokens,
+        );
+
+        const serial = slots.map(({ claim_token }) => claim_token);
         const renewed: string[] = [];
 
         for (const table of leaseTables) {
           const rows = await tx.all<ProcessingLease>(
-            `UPDATE ${table} SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
+            `UPDATE ${table} j SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
              WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND lease_expires_at > clock_timestamp()
+               AND (claim_token = ANY($4::uuid[]) OR NOT EXISTS (
+                 SELECT 1 FROM workspace_model_configuration m WHERE m.workspace_id = j.workspace_id AND m.sequential_calls = 1
+               ))
              RETURNING claim_token`,
-            machineId, leaseMs, tokens,
+            machineId, leaseMs, tokens, serial,
           );
 
           for (const row of rows) renewed.push(row.claim_token);
         }
-
-        await tx.run(
-          `UPDATE workspace_processing_slots SET lease_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-           WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[])`,
-          machineId, leaseMs, renewed,
-        );
 
         return new Set(renewed);
       });

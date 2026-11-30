@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
 import { readableFromWeb } from "./localWebStream";
 import {
   isJsonObject,
@@ -516,7 +517,7 @@ export function createLocalEvaluationDocuments({
         : notFound();
     });
 
-  const retryDeletions = async () => {
+  const retryDeletions = async (runItem: RunScheduledItem) => {
     for (const workspaceId of await listCleanupWorkspaces()) {
       if (!await workspaceControl.workspaceExists({ workspaceId })) continue;
 
@@ -525,7 +526,7 @@ export function createLocalEvaluationDocuments({
 
         for (const intent of await store.listEvaluationDocumentDeletionIntents({ limit: SWEEP_BATCH_SIZE })) {
           try {
-            await releaseDeletedSource(workspaceId, store, intent);
+            await runItem(`${workspaceId}/${intent.document_id}`, () => releaseDeletedSource(workspaceId, store, intent));
           } catch (error) {
             snapshot.failures += 1;
             console.warn("Library original cleanup failed; it will be retried", error);
@@ -597,11 +598,11 @@ export function createLocalEvaluationDocuments({
     sources,
     snapshot: () => ({ ...snapshot }),
     /** Background recovery: abandoned uploads, unfinished deletion cleanup and uncommitted local originals. */
-    sweep: () => {
+    sweep: (runItem = runUnclaimedScheduledItem) => {
       activeSweep ??= (async () => {
         await ready;
         await staging.sweep({ tolerateUnreadableDirectory: true });
-        await retryDeletions();
+        await retryDeletions(runItem);
         await reclaimOrphans();
         snapshot.lastCompletedAt = new Date(now()).toISOString();
       })().finally(() => {

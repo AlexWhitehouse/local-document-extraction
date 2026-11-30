@@ -19,7 +19,7 @@ export async function readPostgresJobSummaries(db: PostgresDatabase, ids: readon
        (${RETAINED_SOURCE_AVAILABLE_SQL}) AS source_retained, j.template_id, j.template_version, j.model_name,
        j.model_configuration_revision, j.error_code, j.error_message, j.created_at, j.updated_at, j.completed_at,
        j.current_attempt, j.completed_attempt, j.last_failed_attempt FROM jobs j
-     JOIN source_files s ON (s.workspace_id, s.job_id) = (j.workspace_id, j.id) WHERE j.id = ANY($1)`,
+     JOIN source_files s ON (s.workspace_id, s.job_id) = (j.workspace_id, j.id) WHERE j.id = ANY($1) AND NOT j.deletion_requested`,
     ids,
   );
 
@@ -55,7 +55,7 @@ async function readJobResults(db: PostgresDatabase, jobId: string): Promise<Loca
     `SELECT r.field_id, f.name, f.data_type, r.status, r.answer_json, r.confidence, r.evidence_text AS evidence
      FROM job_results r JOIN jobs j ON (j.workspace_id, j.id) = (r.workspace_id, r.job_id)
      JOIN template_fields f ON (f.workspace_id, f.template_id, f.version, f.field_id) = (j.workspace_id, j.template_id, j.template_version, r.field_id)
-     WHERE r.job_id = $1 ORDER BY f.position`,
+     WHERE r.job_id = $1 AND NOT j.deletion_requested ORDER BY f.position`,
     jobId,
   );
 
@@ -101,7 +101,12 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
     getExtractionJobCounts: () => transaction(async (db) => {
       // SAFETY: JOB_STATUSES includes every JobStatus exactly once.
       const status_counts = Object.fromEntries(JOB_STATUSES.map((status) => [status, 0])) as Record<JobStatus, number>;
-      const rows = await db.all<{ status: JobStatus; count: number }>("SELECT status, count::integer FROM job_status_totals");
+
+      const rows = await db.all<{ status: JobStatus; count: number }>(
+        `WITH deleting AS (SELECT status, COUNT(*) AS count FROM jobs WHERE deletion_requested GROUP BY status)
+         SELECT t.status, (t.count - COALESCE(deleting.count, 0))::integer AS count
+         FROM job_status_totals t LEFT JOIN deleting ON deleting.status = t.status`,
+      );
 
       for (const row of rows) status_counts[row.status] = row.count;
 
@@ -137,7 +142,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
       const size = await db.get<{ bytes: string }>(
         `SELECT COALESCE(SUM(${resultByteSize}), 0) AS bytes FROM job_results
          JOIN jobs ON (jobs.workspace_id, jobs.id) = (job_results.workspace_id, job_results.job_id)
-         WHERE jobs.status = 'completed' AND job_results.job_id = ANY($1)`,
+         WHERE jobs.status = 'completed' AND NOT jobs.deletion_requested AND job_results.job_id = ANY($1)`,
         ids,
       );
 
@@ -210,6 +215,7 @@ function documentMetadataSql(alias: "j" | "p") {
   const fields = alias === "j" ? ["id", "source_name", "template_id", "status"] : ["id", "source_name", "status"];
 
   return `($1::text IS NULL OR (${fields.map((field) => `lower(${alias}.${field}) LIKE $1`).join(" OR ")}))
+    AND NOT ${alias}.deletion_requested
     AND ($2::text IS NULL OR ${alias}.created_at >= $2)
     AND ($3::text IS NULL OR ${alias}.created_at <= $3)
     AND ($4::text IS NULL${alias === "j" ? " OR j.model_name = $4" : ""})`;

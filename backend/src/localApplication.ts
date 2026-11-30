@@ -1,3 +1,4 @@
+import type { RunScheduledItem } from "./scheduledTaskItem";
 import { DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from "./localConfiguration";
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { randomBytes } from "node:crypto";
@@ -114,7 +115,7 @@ export function createLocalApplication({
   workspaceProductOperations?: LocalWorkspaceProductOperations;
   readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
-} = {}): FetchApplication & { maintainMcp(): Promise<void> } {
+} = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);

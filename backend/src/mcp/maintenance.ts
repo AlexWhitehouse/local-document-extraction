@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem } from "../scheduledTaskItem";
 import type { PostgresDatabase } from "../postgresConnection";
 import type { McpAuthorization } from "./authorization";
 import type { McpUploadStore } from "./uploads";
@@ -12,21 +13,30 @@ export async function pruneUnusedMcpClients(database: PostgresDatabase, now = Da
 export function createMcpMaintenance(authorization: McpAuthorization, uploads: McpUploadStore) {
   let running: Promise<void> | null = null;
 
-  return async () => {
+  return async (runItem = runUnclaimedScheduledItem) => {
     if (running) return running;
 
     running = (async () => {
       const { database, grants } = authorization;
       const now = new Date().toISOString();
 
-      for (const grant of await database.all<{ id: string; user_id: string }>("SELECT * FROM list_expired_mcp_grants($1)", now)) await grants.revoke(grant.id, grant.user_id);
-      await uploads.sweep();
+      for (const grant of await database.all<{ id: string; user_id: string }>("SELECT * FROM list_expired_mcp_grants($1)", now)) {
+        await runItem(`grant/${grant.id}`, async () => { await grants.revoke(grant.id, grant.user_id); });
+      }
+
+      await uploads.sweep(runItem);
       const cutoff = new Date(Date.now() - 90 * 86400_000).toISOString();
       await database.transaction(async (database) => {
         await database.run("SELECT prune_mcp_control_history($1)", cutoff);
+
         // Expired provider tokens cannot authorize access.
-        await database.run("DELETE FROM \"oauthAccessToken\" WHERE \"expiresAt\" < $1", now);
-        await database.run("DELETE FROM \"oauthRefreshToken\" WHERE \"expiresAt\" < $1", now);
+        for (const table of ['"oauthAccessToken"', '"oauthRefreshToken"']) {
+          await database.run(
+            `WITH expired AS (SELECT ctid FROM ${table} WHERE "expiresAt" < $1 LIMIT 1000 FOR UPDATE SKIP LOCKED)
+             DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM expired)`, now,
+          );
+        }
+
         await pruneUnusedMcpClients(database);
       });
     })();

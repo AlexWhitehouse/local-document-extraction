@@ -60,6 +60,7 @@ export function createLocalResourceController({
   diskReserveBytes = 1024 * 1024 * 1024,
   evictIdleStores = () => 0,
   getQueueSnapshot,
+  hasDurableBacklog = () => false,
   initialPermits = 16,
   maximumPermits = 32,
   memoryLimitRatio = 0.8,
@@ -78,6 +79,7 @@ export function createLocalResourceController({
   diskReserveBytes?: number;
   evictIdleStores?: () => number;
   getQueueSnapshot: () => LocalExtractionQueueSnapshot;
+  hasDurableBacklog?: () => boolean;
   initialPermits?: number;
   maximumPermits?: number;
   memoryLimitRatio?: number;
@@ -250,7 +252,7 @@ export function createLocalResourceController({
         updatePermits(Math.max(1, Math.floor(currentPermits * 0.8)), "cpu_limit");
       } else {
         const queue = getQueueSnapshot();
-        const saturated = queue.pending + queue.deferred > 0 && queue.active >= currentPermits;
+        const saturated = (queue.pending + queue.deferred > 0 || hasDurableBacklog()) && queue.active >= currentPermits;
 
         const hasHeadroom =
           state.cpuRatio < cpuLimitRatio * 0.88 &&

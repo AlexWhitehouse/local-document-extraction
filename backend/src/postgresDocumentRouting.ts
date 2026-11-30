@@ -61,13 +61,15 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
         if (job?.status !== "queued") return null;
         const routing = await readRouting(db, input.jobId);
 
-        if (!routing || routing.routing_rounds >= 3) return null;
+        if (!routing) return null;
         const candidates = await readCandidates(db, routing.template_tags);
 
         const row = await db.get<RoutingRow>(
-          `UPDATE document_routing SET routing_rounds = routing_rounds + 1, routing_status = 'assessing',
-             candidates = $2, configuration_snapshot = $3 WHERE job_id = $1 RETURNING ${ROUTING_COLUMNS}`,
-          input.jobId, JSON.stringify(candidates), JSON.stringify(input.configurationSnapshot),
+          `UPDATE document_routing
+           SET routing_rounds = routing_rounds + CASE WHEN $4 AND round_pending THEN 0 ELSE 1 END,
+             round_pending = true, routing_status = 'assessing', candidates = $2, configuration_snapshot = $3
+           WHERE job_id = $1 AND (routing_rounds < 3 OR ($4 AND round_pending)) RETURNING ${ROUTING_COLUMNS}`,
+          input.jobId, JSON.stringify(candidates), JSON.stringify(input.configurationSnapshot), input.resume ?? false,
         );
 
         await db.run("UPDATE jobs SET updated_at = $2 WHERE id = $1", input.jobId, input.updatedAt);
@@ -91,7 +93,7 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
       }),
     recordRoutingAssessment: (input: Parameters<DocumentProcessingStore["recordRoutingAssessment"]>[0]) =>
       transaction(async (db) => await db.run(
-        `UPDATE document_routing SET selection_reason = $3, evidence = $4
+        `UPDATE document_routing SET selection_reason = $3, evidence = $4, round_pending = false
          WHERE job_id = $1 AND routing_rounds = $2 AND routing_status = 'assessing'`,
         input.jobId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
       ) > 0),

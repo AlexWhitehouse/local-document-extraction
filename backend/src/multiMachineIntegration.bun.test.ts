@@ -1,0 +1,464 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { betterAuth } from "better-auth";
+import { PDFDocument } from "pdf-lib";
+import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { readLocalConfiguration } from "./localConfiguration";
+import { migratePostgresInstallation } from "./localPostgresMigrations";
+import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "./postgresConnection";
+import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
+import { createS3SourceObjectStore } from "./s3SourceObjectStore";
+import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
+import { createPostgresSchemaFixture } from "./testing/postgresFixture";
+
+const configuration = readLocalConfiguration();
+
+const root = resolve(import.meta.dir, "../..");
+
+const entry = join(root, "backend/src/server.ts");
+
+const owner = "lease-owner@example.test";
+
+const workspace = "workspace_leases";
+
+const apiKey = "integration-workspace-api-key";
+
+const template = "tpl_leases";
+
+const leaseMs = 1_400;
+
+const taskIntervalMs = 240;
+
+const integration = test.skipIf(!configuration.postgresUrl || !configuration.objectStorage || !configuration.auth.secret);
+
+async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
+  const deadline = Date.now() + timeout;
+
+  do {
+    const value = await read();
+
+    if (value !== null && value !== false) return value;
+    await Bun.sleep(25);
+  } while (Date.now() < deadline);
+
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function fixture({ sequential = false, shutdownMs = 3_000 } = {}) {
+  const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
+
+  if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
+    throw new Error("Start PostgreSQL and RustFS with bun run services before running the coordination tests.");
+  }
+
+  const storage = objectStorage;
+  const scratch = await mkdtemp(join(tmpdir(), "document-extraction-multi-machine-"));
+  const pg = await createPostgresSchemaFixture(postgresUrl);
+  const app = createApplicationPostgresPool(pg.url, auth.secret, 2);
+  const db = postgresDatabase(pg.pool);
+  const machines = createPostgresMachineRegistry(db);
+  const children = new Set<Bun.Subprocess>();
+  const calls: Array<ReturnType<typeof Promise.withResolvers<string>>> = [];
+
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      await request.arrayBuffer();
+      const call = Promise.withResolvers<string>();
+      calls.push(call);
+      const answer = await call.promise;
+
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        results: [{ field_id: "reference", status: "ok", answer, confidence: 1, evidence: "Reference" }],
+      }) } }] });
+    },
+  });
+
+  async function close() {
+    for (const child of children) child.kill("SIGKILL");
+    await Promise.all(Array.from(children, (child) => child.exited));
+
+    for (const call of calls) call.resolve("closed");
+    await gateway.stop(true);
+
+    try {
+      const namespace = await db.get<{ namespace: string }>("SELECT namespace FROM source_storage_installation").catch(() => null);
+
+      if (namespace) {
+        const store = createS3SourceObjectStore(storage);
+
+        for await (const { key } of store.list(storage.prefix + namespace.namespace + "/")) await store.delete(key);
+      }
+    } finally {
+      await app.end();
+      await pg.close();
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  const environment = {
+    ...process.env,
+    NODE_ENV: "test",
+    PORT: "0",
+    HOST: "127.0.0.1",
+    DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
+    DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX: "6",
+    DOCUMENT_EXTRACTION_RELEASE: "multi-machine-test",
+    MODEL_CREDENTIAL_KEY: modelCredentialKey.toString("hex"),
+    BETTER_AUTH_SECRET: auth.secret,
+    EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
+    EXTRACTION_MAX_CONCURRENCY: "2",
+    TEST_WORK_LEASE_MS: String(leaseMs),
+    TEST_WORK_RENEWAL_MS: "140",
+    TEST_WORK_POLL_MS: "35",
+    TEST_TASK_POLL_MS: "40",
+    TEST_TASK_INTERVAL_MS: String(taskIntervalMs),
+    LOCAL_SHUTDOWN_TIMEOUT_MS: String(shutdownMs),
+  };
+
+  try {
+    await migratePostgresInstallation(pg.url, auth.secret, environment);
+    await db.run(`
+      CREATE TABLE test_result_commits (value text);
+      CREATE FUNCTION test_result_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN INSERT INTO test_result_commits VALUES (NEW.answer_json); RETURN NEW; END $$;
+      CREATE TRIGGER test_result_committed AFTER INSERT OR UPDATE ON job_results
+        FOR EACH ROW EXECUTE FUNCTION test_result_commit();
+      CREATE TABLE test_task_claims (name text, due timestamptz, machine uuid);
+      CREATE FUNCTION test_task_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.claim_token IS DISTINCT FROM OLD.claim_token AND NEW.claim_token IS NOT NULL THEN
+          INSERT INTO test_task_claims VALUES (NEW.name, NEW.next_run_at, NEW.claimed_by);
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER test_task_claimed AFTER UPDATE ON scheduled_tasks FOR EACH ROW EXECUTE FUNCTION test_task_claim();
+    `);
+    // Result writes use the restricted role. Keep the audit insert inside its fixture trigger.
+    await db.run("ALTER FUNCTION test_result_commit() SECURITY DEFINER");
+    const accounts = betterAuth({ database: app, secret: auth.secret, baseURL: "http://localhost:8787", emailAndPassword: { enabled: true } });
+
+    const signedUp = await accounts.handler(new Request("http://localhost:8787/api/auth/sign-up/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Lease Owner", email: owner, password: "Test-password-123" }),
+    }));
+
+    const cookie = signedUp.headers.get("set-cookie")?.split(";")[0];
+    const user = await db.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', owner);
+
+    if (!cookie || !user) throw new Error("Could not create the integration account.");
+
+    for (const id of [workspace, "workspace_spare"]) {
+      await db.run(`
+        INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash)
+        VALUES ($1, $1, $2, $3, $4)
+      `, id, new Date().toISOString(), user.id, id === workspace ? createHash("sha256").update(apiKey).digest("hex") : null);
+      await db.run(
+        "INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+        id, user.id, new Date().toISOString(),
+      );
+    }
+
+    const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(app, workspace));
+    await store.createTemplate({
+      templateId: template, name: "Lease test", description: "Lease test", tags: [],
+      fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
+      createdAt: new Date().toISOString(),
+    });
+    await store.putModelConfiguration({
+      expectedRevision: null,
+      updatedAt: new Date().toISOString(),
+      configuration: {
+        gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/loopback",
+        credential_ciphertext: createWorkspaceCredentialVault({ key: modelCredentialKey }).encrypt(workspace, "test-only"),
+        sequential_calls: sequential, supports_pdf_input: true, supports_structured_output: true,
+      },
+    });
+    await store.close();
+    const doc = await PDFDocument.create();
+    doc.addPage().drawText("Coordination fixture");
+    const pdf = new Blob([Uint8Array.from(await doc.save())], { type: "application/pdf" });
+
+    async function start(name: string, overrides = {}) {
+      const state = join(scratch, name);
+
+      const child = Bun.spawn([process.execPath, "--no-env-file", entry], {
+        cwd: root, env: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state, ...overrides },
+        stdout: "pipe", stderr: "pipe",
+      });
+
+      children.add(child);
+      let origin: string | undefined;
+      let output = "";
+
+      const logs = Promise.all([child.stdout, child.stderr].map(async (stream) => {
+        for await (const chunk of stream) {
+          output = (output + new TextDecoder().decode(chunk)).slice(-5_000);
+          origin ??= output.match(/LOCAL_RUNTIME_READY \{"origin":"([^"]+)"\}/)?.[1];
+        }
+      }));
+
+      const url = await until(async () => {
+        if (child.exitCode !== null) {
+          await logs;
+          throw new Error(`${name} exited before startup: ${output}`);
+        }
+
+        return origin ?? null;
+      }, `${name} to start`);
+
+      const id = await until(async () => (await machines.list()).find((machine) => machine.address === url)?.id ?? null, `${name} registration`);
+
+      const stop = async (signal: "SIGTERM" | "SIGKILL" = "SIGTERM") => {
+        child.kill(signal);
+        await child.exited;
+        children.delete(child);
+      };
+
+      async function leave() {
+        await Bun.write(join(state, "installation.json"), JSON.stringify({
+          root: state, release: root, bun: process.execPath, configFile: join(state, "config.env"), state,
+          repo: "AlexWhitehouse/local-document-extraction", version: "test", sha256: "test",
+        }));
+        await Bun.write(join(state, "running.json"), JSON.stringify({ origin: url, pid: child.pid, server: entry }));
+
+        const cli = Bun.spawn([process.execPath, "--no-env-file", join(root, "scripts/manageInstallation.ts"), state, "leave"], {
+          cwd: root, stdout: "pipe", stderr: "pipe",
+        });
+
+        const [exit, cliOutput] = await Promise.all([cli.exited, new Response(cli.stderr).text()]);
+
+        if (exit !== 0) throw new Error(`leave failed: ${cliOutput}\n${output}`);
+        expect(await child.exited).toBe(0);
+        children.delete(child);
+      }
+
+      return { url, id, stop, leave };
+    }
+
+    async function submit(url: string) {
+      const form = new FormData();
+      form.append("document", pdf, "coordination.pdf");
+      form.append("template_id", template);
+      const submitted = await fetch(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
+      const body = await submitted.text();
+      const response = parseJson(body);
+
+      if (!submitted.ok || !isJsonObject(response) || !isString(response.job_id)) {
+        throw new Error(`Could not submit integration job: ${submitted.status} ${body}`);
+      }
+
+      return response.job_id;
+    }
+
+    const job = (id: string) => db.get<{ status: string; claimed_by: string | null; claim_token: string | null; lease_expires_at: Date; completed_attempt: number }>(
+      "SELECT status, claimed_by, claim_token, lease_expires_at, completed_attempt FROM jobs WHERE id = $1", id,
+    );
+
+    const completed = (id: string) => until(async () => {
+      const current = await job(id);
+
+      return current?.status === "completed" ? current : null;
+    }, "a completed job");
+
+    return {
+      db, pg, machines, start, submit, job, completed, cookie, close,
+      api: { authorization: `Bearer ${apiKey}` },
+      waitForCall: (index: number) => until(async () => calls[index] ?? null, `gateway call ${index + 1}`),
+      callCount: () => calls.length,
+      commits: () => db.all<{ value: string }>("SELECT value FROM test_result_commits ORDER BY value"),
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+integration("restarting a peer preserves a live lease, and a killed worker's job commits exactly once on its peer", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const id = await f.submit(a.url);
+    const abandoned = await f.waitForCall(0);
+    const original = await f.job(id);
+    expect(original?.claimed_by).toBe(a.id);
+
+    const b = await f.start("b");
+    await b.stop();
+    const restarted = await f.start("b-restarted");
+    await Bun.sleep(leaseMs);
+    expect(await f.job(id)).toMatchObject({ status: "processing", claimed_by: a.id, claim_token: original?.claim_token });
+    expect(f.callCount()).toBe(1);
+    await a.stop("SIGKILL");
+
+    const second = await f.waitForCall(1);
+    expect(await f.job(id)).toMatchObject({ claimed_by: restarted.id });
+    second.resolve("survivor");
+    abandoned.resolve("abandoned");
+    expect((await f.completed(id)).completed_attempt).toBe(1);
+    expect(await f.commits()).toEqual([{ value: '"survivor"' }]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("the Go bridge rejects an expired lease even before any peer replaces the token", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a", { TEST_WORK_RENEWAL_MS: "30000" });
+    const id = await f.submit(a.url);
+    const stale = await f.waitForCall(0);
+    await f.machines.drain(a.id);
+    await f.db.run("UPDATE jobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", id);
+    stale.resolve("stale");
+    await until(async () => (await f.job(id))?.claim_token === null, "the stale Go run to release its lease");
+    expect(await f.job(id)).toMatchObject({ status: "processing" });
+    expect(await f.commits()).toEqual([]);
+
+    const b = await f.start("b");
+    const fresh = await f.waitForCall(1);
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    fresh.resolve("fresh");
+    await f.completed(id);
+    expect(await f.commits()).toEqual([{ value: '"fresh"' }]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("sequential calls are shared across machines and leave hands off an interrupted attempt", async () => {
+  const f = await fixture({ sequential: true, shutdownMs: 2_000 });
+
+  try {
+    const a = await f.start("a");
+    const first = await f.submit(a.url);
+    const held = await f.waitForCall(0);
+    const b = await f.start("b");
+    const queued = await f.submit(b.url);
+    await Bun.sleep(leaseMs);
+    expect(f.callCount()).toBe(1);
+    expect(await f.job(queued)).toMatchObject({ status: "queued", claimed_by: null });
+
+    const departure = a.leave();
+    const resumed = await f.waitForCall(1);
+    expect(await f.job(first)).toMatchObject({ claimed_by: b.id });
+    resumed.resolve("resumed");
+    await departure;
+    held.resolve("departed");
+    expect((await f.completed(first)).completed_attempt).toBe(1);
+    const next = await f.waitForCall(2);
+    next.resolve("queued");
+    await f.completed(queued);
+    expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
+    expect(await f.commits()).toEqual([{ value: '"queued"' }, { value: '"resumed"' }]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
+  const f = await fixture();
+  const names = ["evaluation-library", "expired-rows", "original-moves", "retained-objects", "source-retention", "source-staging"];
+  const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
+
+  try {
+    const a = await f.start("a");
+    await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
+    const b = await f.start("b");
+    await a.stop("SIGKILL");
+
+    const claimed = await until(async () => {
+      const tasks = await claimedBy(b.id);
+
+      return tasks.length === names.length ? tasks : null;
+    }, "the surviving machine to claim all tasks");
+
+    expect(claimed.map(({ name }) => name)).toEqual(names);
+    expect(await f.db.all("SELECT name, due FROM test_task_claims GROUP BY name, due HAVING COUNT(*) > 1")).toEqual([]);
+
+    const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
+    const notReady = await fetch(mismatch.url + "/v1/ready");
+    expect(notReady.status).toBe(503);
+    expect(await notReady.json()).toMatchObject({ error: { code: "release_mismatch" } });
+    expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
+    expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
+
+    await f.machines.setMaintenance(true);
+    const ready = await fetch(b.url + "/v1/ready");
+    expect(ready.status).toBe(503);
+    const write = await fetch(b.url + "/v1/extract", { method: "POST", headers: f.api });
+    expect(write.status).toBe(503);
+    expect(write.headers.get("retry-after")).toBe("15");
+    expect(await write.json()).toMatchObject({ error: { code: "maintenance" } });
+    expect(await (await fetch(b.url + "/v1/config")).json()).toMatchObject({ maintenance: true });
+    await Bun.sleep(taskIntervalMs * 2);
+    const during = await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims");
+    await Bun.sleep(taskIntervalMs * 2);
+    expect(await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims")).toEqual(during);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
+  const f = await fixture();
+  const lock = await f.pg.pool.connect();
+
+  try {
+    const a = await f.start("a");
+    await lock.query("BEGIN; LOCK TABLE product_analytics IN SHARE MODE");
+
+    const requested = await fetch(a.url + `/v1/workspaces/${workspace}`, {
+      method: "DELETE", headers: { cookie: f.cookie, origin: a.url },
+    });
+
+    expect(requested.status).toBe(200);
+
+    const intent = () => f.db.get<{ claimed_by: string; claim_token: string }>(
+      "SELECT claimed_by, claim_token FROM workspace_deletion_intents WHERE workspace_id = $1", workspace,
+    );
+
+    await until(async () => (await intent())?.claimed_by === a.id, "first Workspace erasure claim");
+    await a.stop("SIGKILL");
+    const b = await f.start("b");
+    await until(async () => (await intent())?.claimed_by === b.id, "Workspace erasure takeover");
+    await lock.query("COMMIT");
+    await until(async () => !await intent(), "Workspace erasure completion");
+    expect(await f.db.get("SELECT 1 FROM workspace_model_configuration WHERE workspace_id = $1", workspace)).toBeNull();
+  } finally {
+    await lock.query("ROLLBACK");
+    lock.release();
+    await f.close();
+  }
+}, 25_000);
+
+integration("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const id = await f.submit(a.url);
+    const held = await f.waitForCall(0);
+    const b = await f.start("b");
+    const response = await fetch(b.url + `/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+    expect(response.status).toBe(202);
+    expect((await fetch(b.url + `/v1/jobs/${id}`, { headers: f.api })).status).toBe(404);
+    expect(await f.job(id)).toMatchObject({ claimed_by: a.id, status: "processing" });
+    expect(await f.db.get("SELECT claimed_by FROM document_deletion_jobs WHERE id = $1", id)).toEqual({ claimed_by: null });
+    await a.stop("SIGKILL");
+    await until(async () => !await f.job(id), "Document erasure after the processing lease expires");
+    held.resolve("deleted");
+    expect(await f.db.get("SELECT 1 FROM document_deletion_jobs WHERE id = $1", id)).toBeNull();
+    expect(await f.commits()).toEqual([]);
+  } finally {
+    await f.close();
+  }
+}, 25_000);

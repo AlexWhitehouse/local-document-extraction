@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
 import type { EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import type { LocalSourceObjectManifest, SourceObjectManifestEntry } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
@@ -31,7 +32,7 @@ export type LocalSourceObjectCleanupSnapshot = {
 };
 
 export type LocalSourceObjectCleanup = {
-  run(): Promise<void>;
+  run(runItem?: RunScheduledItem): Promise<void>;
   snapshot(): Promise<LocalSourceObjectCleanupSnapshot & Awaited<ReturnType<LocalSourceObjectManifest["counts"]>>>;
 };
 
@@ -163,11 +164,14 @@ export function createLocalSourceObjectCleanup({
     return true;
   };
 
-  const sweepDestination = async (destinationId: string, at: string) => {
+  const sweepDestination = async (destinationId: string, at: string, runItem: RunScheduledItem) => {
     lastSwept.set(destinationId, now());
 
     for (const entry of await manifest.listDueDeletions({ now: at, destinationId, limit: BATCH_SIZE })) {
-      if (!(await deleteObject(entry))) return;
+      let healthy = true;
+      await runItem(entry.object_key, async () => { healthy = await deleteObject(entry); });
+
+      if (!healthy) return;
     }
   };
 
@@ -187,12 +191,12 @@ export function createLocalSourceObjectCleanup({
       .map((turn) => turn.destinationId);
   };
 
-  const sweep = async () => {
+  const sweep = async (runItem: RunScheduledItem) => {
     for (const entry of await manifest.listStalePreparing({
       before: new Date(now() - PREPARING_GRACE_MS).toISOString(),
       limit: BATCH_SIZE,
     })) {
-      await settlePreparing(entry);
+      await runItem(entry.object_key, async () => { await settlePreparing(entry); });
     }
 
     const at = new Date(now()).toISOString();
@@ -200,7 +204,7 @@ export function createLocalSourceObjectCleanup({
 
     const worker = async () => {
       for (let destinationId = queue.shift(); destinationId !== undefined; destinationId = queue.shift())
-        await sweepDestination(destinationId, at);
+        await sweepDestination(destinationId, at, runItem);
     };
 
     await Promise.all(Array.from({ length: Math.min(DESTINATION_CONCURRENCY, queue.length) }, worker));
@@ -213,8 +217,8 @@ export function createLocalSourceObjectCleanup({
   };
 
   return {
-    run: async () => {
-      activeRun ??= sweep().finally(() => {
+    run: (runItem = runUnclaimedScheduledItem) => {
+      activeRun ??= sweep(runItem).finally(() => {
         activeRun = null;
       });
 

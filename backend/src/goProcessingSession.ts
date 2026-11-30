@@ -332,8 +332,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           if (!current) return null;
           const candidates = await store.getRoutingCandidates(current.template_tags);
 
-          if (current.routing_rounds >= 3 || !candidates.length || candidates.length > 100) {
-            const reason = current.routing_rounds >= 3
+          const exhausted = current.routing_rounds >= 3 && (!job.claim_token || !await store.processingRoundPending(ownerId, false));
+
+          if (exhausted || !candidates.length || candidates.length > 100) {
+            const reason = exhausted
               ? current.selection_reason || "Automatic template selection remains unresolved after reassessment."
               : !candidates.length ? "No eligible templates match the supplied tags. Select a template to continue." : "Too many templates match the supplied tags. Select a template to continue.";
 
@@ -343,7 +345,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           }
 
           const resolved = await resolveModel("auto_template");
-          routing = await store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot });
+          routing = await store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot, resume: Boolean(job.claim_token) });
           sourceMetadata = routing ? await store.getProcessingSource(ownerId) : null;
 
           return resolved.gateway;
@@ -395,14 +397,14 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           if (!current) return null;
 
-          if (current.assessment_rounds >= 3) {
+          if (current.assessment_rounds >= 3 && (!job.claim_token || !await store.processingRoundPending(ownerId, true))) {
             await store.holdDocumentPacket({ packetId: ownerId, reason: current.reason || "Document boundaries remain uncertain after reassessment.", updatedAt });
 
             return null;
           }
 
           const resolved = await resolveModel("split");
-          packet = await store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot });
+          packet = await store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot, resume: Boolean(job.claim_token) });
           sourceMetadata = packet ? await store.getProcessingSource(ownerId) : null;
 
           return resolved.gateway;

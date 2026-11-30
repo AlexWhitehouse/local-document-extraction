@@ -28,6 +28,7 @@ export function createLocalExtractionRunner({
   let wakeup: ReturnType<typeof setTimeout> | undefined;
   let accepting = true;
   let hasWork = false;
+  let filledCapacity = false;
   let revision = 0;
   let first: "job" | "packet" = "job";
 
@@ -54,7 +55,9 @@ export function createLocalExtractionRunner({
       }
     }
 
-    if (jobs.length === available) first = second;
+    filledCapacity = jobs.length === available;
+
+    if (filledCapacity) first = second;
     hasWork = jobs.length > 0 || revision !== started;
 
     for (const job of jobs) {
@@ -118,6 +121,7 @@ export function createLocalExtractionRunner({
   return {
     notify,
     wake,
+    mayHaveBacklog: () => filledCapacity,
     async stopClaiming() {
       accepting = false;
       clearInterval(polling);

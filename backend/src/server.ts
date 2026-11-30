@@ -1,3 +1,6 @@
+import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
+import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
+import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
@@ -215,10 +218,22 @@ const localAuth = await createLocalAuthRuntime({
 
 const backgroundWork = createLocalRuntimeBackgroundWork();
 
+// Keep the local limit shared with transient Evaluation work. Durable claims also
+// enforce it in PostgreSQL across all machines.
+const workspaceConcurrencyLimits = createLocalWorkspaceConcurrencyLimits({
+  read: async (workspaceId) => {
+    const model = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(applicationPostgres, workspaceId));
+
+    return (await model.get())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
+  },
+  onUpdated: () => localExtractionQueue.recheckWorkspaceLimits(),
+});
+
 const localExtractionQueue = createLocalExtractionQueue({
   maxBuffered: extractionMaxBuffered,
   maxWaiting: configuration.extractionMaxWaiting,
   maxConcurrent: extractionMaxConcurrency,
+  getWorkspaceMaxConcurrent: workspaceConcurrencyLimits.get,
   onProcessingCapacity: () => wakeExtraction(),
   trackTransientWork: backgroundWork.track,
 });
@@ -270,6 +285,7 @@ const localResourceController = createLocalResourceController({
   diskReserveBytes: localDiskReserveBytes,
   evictIdleStores: localProductStoreRegistry.evictIdleStores,
   getQueueSnapshot: localExtractionQueue.snapshot,
+  hasDurableBacklog: () => localExtractionRunner.mayHaveBacklog(),
   initialPermits: extractionMaxConcurrency,
   maximumPermits: extractionMaximumConcurrency,
   memoryLimitRatio: memoryLimits.memoryLimitRatio,
@@ -366,7 +382,15 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
     await localProductAnalytics?.flush();
     await erasePostgresWorkspaceData(postgresUrl, workspaceId, assertLease);
   },
-  hasPendingSourceObjects: sourceObjectManifest.hasWorkspaceObjects,
+  hasPendingSourceObjects: async (workspaceId) => {
+    const pending = await sourceObjectManifest.hasWorkspaceObjects(workspaceId);
+
+    if (pending) {
+      void scheduledTasks.wake("retained-objects").catch((error) => console.warn("Could not wake retained object cleanup", error));
+    }
+
+    return pending;
+  },
   sourceFileStore: localSourceFiles,
   workspaceControl: localAuth.workspaceControl,
   workspaceProductOperations: localWorkspaceProductOperations,
@@ -374,6 +398,7 @@ const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   sourceObjectManifest,
   sourceStorageDestinations,
   onWorkspaceAccessRevoked: (event) => {
+    workspaceConcurrencyLimits.invalidate(event.workspaceId);
     localLiveUpdateHub.broadcastWorkspaceContextInvalidation(event);
   },
 });
@@ -488,7 +513,11 @@ const application = createLocalApplication({
   liveUpdateHub: localLiveUpdateHub,
   maxSourceFileBytes,
   maxJsonRequestBytes,
-  onWorkspaceModelConfigurationChanged: () => localExtractionRunner.notify(),
+  onWorkspaceModelConfigurationChanged: (workspaceId) => {
+    workspaceConcurrencyLimits.invalidate(workspaceId);
+    localExtractionQueue.recheckWorkspaceLimits();
+    localExtractionRunner.notify();
+  },
   productAnalytics: localProductAnalytics,
   scheduleQueuedJob: scheduleExtraction,
   sourceFileStore: localSourceFiles,
@@ -517,7 +546,20 @@ const scheduledTasks = await startLocalScheduledTasks({
     { name: "evaluation-library", intervalMs: sourceRetentionSweepIntervalMs, run: localEvaluationDocuments.sweep },
     { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
     { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
-    { name: "expired-rows", intervalMs: 60_000, run: application.maintainMcp },
+    { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
+      await maintenancePostgres.db.run(
+        `WITH expired AS (
+           SELECT id FROM "session" WHERE "expiresAt" <= clock_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED
+         ) DELETE FROM "session" WHERE id IN (SELECT id FROM expired)`,
+      );
+      await maintenancePostgres.db.run(
+        `WITH expired AS (
+           SELECT ctid FROM scheduled_task_items WHERE claim_expires_at <= clock_timestamp()
+           LIMIT 1000 FOR UPDATE SKIP LOCKED
+         ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
+      );
+      await application.maintainMcp(runItem);
+    } },
   ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs })),
 });
 
@@ -536,6 +578,16 @@ runtimeReady = true;
 
 console.log(`LOCAL_RUNTIME_READY ${JSON.stringify({ origin: serverOrigin })}`);
 
+let interruptedDeparture: Promise<void> | undefined;
+
+function interruptDeparture() {
+  interruptedDeparture ??= Promise.all([
+    localExtractionRunner.interrupt(), deletionWorker.interrupt(), scheduledTasks.interrupt(),
+  ]).then(() => {});
+
+  return interruptedDeparture;
+}
+
 const runtimeShutdown = createLocalRuntimeShutdown({
   backgroundWork,
   closeAdmission: async () => {
@@ -546,8 +598,17 @@ const runtimeShutdown = createLocalRuntimeShutdown({
   },
   closeAuth: async () => {
     clearInterval(machineHeartbeat);
-    await machineRegistry.remove(machineId);
-    await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
+
+    try {
+      if (departing) {
+        await localExtractionRunner.stopClaiming();
+        await interruptDeparture();
+      }
+
+      await machineRegistry.remove(machineId);
+    } finally {
+      await Promise.all([applicationPostgres.end(), maintenancePostgres.close()]);
+    }
   },
   closePdfPools: async () => {
     await Promise.all([closePdfPageOperations(), closePdfInspection()]);
@@ -603,8 +664,7 @@ process.on("SIGUSR2", () => {
   departing = true;
   void machineRegistry.drain(machineId).then(() => {
     const timeout = setTimeout(() => {
-      void Promise.all([localExtractionRunner.interrupt(), deletionWorker.interrupt()])
-        .catch((error) => console.warn("Could not release interrupted work", error));
+      void interruptDeparture().catch((error) => console.warn("Could not release interrupted work", error));
     }, Math.max(0, shutdownTimeoutMs - 1_000));
 
     timeout.unref?.();

@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
 import { createHash } from "node:crypto";
 
 import type { LocalSourceFileStore } from "./sourceFileStore";
@@ -419,14 +420,26 @@ export function createLocalSourceObjectMover({
     await moves.finish({ moveId: move.id, status: "completed" });
   };
 
-  const sweep = async () => {
+  const sweep = async (runItem: RunScheduledItem) => {
     // Every item left at the start of a sweep was interrupted: items only exist while a sweep runs.
-    for (const item of await moves.listItems(100)) await settleItem(item);
+    const interrupted = new Map<string, SourceObjectMoveItem[]>();
+
+    for (const item of await moves.listItems(100)) {
+      const items = interrupted.get(item.move_id) ?? [];
+      items.push(item);
+      interrupted.set(item.move_id, items);
+    }
+
+    for (const [id, items] of interrupted) {
+      await runItem(id, async () => {
+        for (const item of items) await settleItem(item);
+      });
+    }
 
     await Promise.all(
       (await moves.listDue({ now: iso(), limit: 16 })).map(async (move) => {
         try {
-          await runMove(move);
+          await runItem(move.id, () => runMove(move));
         } catch (error) {
           console.warn("Original move failed", error);
         }
@@ -435,8 +448,8 @@ export function createLocalSourceObjectMover({
   };
 
   return {
-    run: () => {
-      activeRun ??= sweep().finally(async () => {
+    run: (runItem = runUnclaimedScheduledItem) => {
+      activeRun ??= sweep(runItem).finally(async () => {
         activeRun = null;
 
         for (const moveId of sourceFailures.keys()) {

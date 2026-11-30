@@ -532,6 +532,10 @@ export async function runPostgresMigrations(ownerUrl: URL, installationSecret: s
       const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
       const versions = new Set(applied.rows.map(({ version }) => version));
 
+      if (release && applied.rows.some(({ version }) => !migrations.some((migration) => migration.version === version))) {
+        throw new Error("The installation schema is newer than this release. Update this machine.");
+      }
+
       for (const migration of migrations) {
         if (versions.has(migration.version)) continue;
         await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });

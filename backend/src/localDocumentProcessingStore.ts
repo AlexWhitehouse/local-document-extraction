@@ -77,6 +77,7 @@ type PacketInput = SubmittedSourceFile & {
 };
 
 type RoundInput = {
+  resume?: boolean;
   updatedAt: string;
   configurationSnapshot: WorkspaceModelSnapshot;
 };

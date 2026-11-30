@@ -99,7 +99,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
     const rows = await db.all<PacketRow & { retained: boolean }>(
       `SELECT p.*, COALESCE(${RETAINED_SOURCE_AVAILABLE_SQL}, false) AS retained FROM document_packets p
-       LEFT JOIN source_files s ON (s.workspace_id, s.key) = (p.workspace_id, p.source_file_key) WHERE p.id = ANY($1)`,
+       LEFT JOIN source_files s ON (s.workspace_id, s.key) = (p.workspace_id, p.source_file_key) WHERE p.id = ANY($1) AND NOT p.deletion_requested`,
       ids,
     );
 
@@ -161,7 +161,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         const cursor = input.cursor;
 
         const rows = await db.all<{ id: string }>(
-          `SELECT id FROM document_packets WHERE $2::text IS NULL OR (created_at, id) < ($2, $3)
+          `SELECT id FROM document_packets WHERE NOT deletion_requested AND ($2::text IS NULL OR (created_at, id) < ($2, $3))
            ORDER BY created_at DESC, id DESC LIMIT $1`,
           input.limit ?? 50, cursor?.createdAt ?? null, cursor?.packetId ?? null,
         );
@@ -177,17 +177,19 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
     claimPacketRound: (input: Parameters<DocumentProcessingStore["claimPacketRound"]>[0]) =>
       transaction(async (db) => {
         const changed = await db.run(
-          `UPDATE document_packets SET status = 'processing', assessment_rounds = assessment_rounds + 1,
+          `UPDATE document_packets SET status = 'processing',
+             assessment_rounds = assessment_rounds + CASE WHEN $4 AND round_pending THEN 0 ELSE 1 END, round_pending = true,
              configuration_snapshot = $2, updated_at = $3, next_retry_at = NULL WHERE id = $1 AND status IN ('queued', 'processing')
-             AND assessment_rounds < 3 AND plan_accepted = 0 AND (next_retry_at IS NULL OR next_retry_at <= $3)`,
-          input.packetId, JSON.stringify(input.configurationSnapshot), input.updatedAt,
+             AND (assessment_rounds < 3 OR ($4 AND round_pending)) AND plan_accepted = 0
+             AND (next_retry_at IS NULL OR next_retry_at <= $3)`,
+          input.packetId, JSON.stringify(input.configurationSnapshot), input.updatedAt, input.resume ?? false,
         );
 
         return changed ? readPacket(db, input.packetId) : null;
       }),
     recordPacketAssessment: (input: Parameters<DocumentProcessingStore["recordPacketAssessment"]>[0]) =>
       transaction(async (db) => await db.run(
-        `UPDATE document_packets SET reason = $3, evidence = $4, groups_json = COALESCE($5, groups_json),
+        `UPDATE document_packets SET reason = $3, evidence = $4, round_pending = false, groups_json = COALESCE($5, groups_json),
            exclusions_json = COALESCE($6, exclusions_json), updated_at = $7
          WHERE id = $1 AND assessment_rounds = $2 AND status = 'processing'`,
         input.packetId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),

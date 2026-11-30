@@ -102,7 +102,9 @@ The installer prints the full launcher path. At the default location, start the 
 | --- | --- |
 | `start` | Start managed PostgreSQL, then RustFS, then the app. |
 | `stop` | Stop the app, then managed RustFS and PostgreSQL. |
-| `status` | Show the app and both service processes, or indicate which services run elsewhere. |
+| `status` | Show local service status and the installation's registered machines, including their last heartbeat and whether they need an update. |
+| `leave` | Stop this app process from claiming work, finish or release its claims, and remove it from the machine registry. Local PostgreSQL and RustFS keep running. |
+| `remove-machine <id>` | Remove a lost machine from the registry using its ID from `status`. Any leases it held expire on their usual schedule. |
 | `doctor` | Validate settings, test connections to PostgreSQL and S3, and check the running app. |
 | `mail` | Read captured verification, reset and invitation links from the installation's PostgreSQL database when Cloudflare delivery is disabled. Keep this output private. These links provide account access. |
 | `config set NAME=value` | Save installation settings in PostgreSQL. Restart each app process to apply them. |
@@ -117,7 +119,9 @@ export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/document-extraction:$PATH"
 
 For future terminals, add this line to your shell profile.
 
-The app reads `config.env` at startup. Restart after edits. Run only one app instance against a data folder, even when instances use different ports.
+The app reads `config.env` at startup. Restart after edits. Give each app process its own scratch directory. App processes sharing the same installation connect to the same PostgreSQL database and S3 bucket.
+
+Configure load balancers to use `GET /v1/ready`. It returns 503 while the installation is in maintenance mode, while the machine is draining, or when the machine's release differs from the schema release. `GET /v1/health` serves runtime diagnostics.
 
 ## Running from source
 

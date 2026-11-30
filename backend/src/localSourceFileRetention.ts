@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
@@ -49,7 +50,7 @@ export function createLocalSourceFileRetention({
     runs: 0,
   };
 
-  const sweep = async () => {
+  const sweep = async (runItem = runUnclaimedScheduledItem) => {
     const startedAt = now();
     snapshot.lastStartedAt = new Date(startedAt).toISOString();
     snapshot.runs += 1;
@@ -87,37 +88,39 @@ export function createLocalSourceFileRetention({
           for (const source of due) {
             visited += 1;
 
-            const claim = {
-              jobId: source.job_id,
-              sourceFileKey: source.source_file_key,
-              cleanedAt: new Date(now()).toISOString(),
-            };
+            await runItem(source.source_file_key, async () => {
+              const claim = {
+                jobId: source.job_id,
+                sourceFileKey: source.source_file_key,
+                cleanedAt: new Date(now()).toISOString(),
+              };
 
-            // A failed job retried since this batch was listed needs its original again. A claim
-            // records a deletion intent, so a sweep interrupted before the unlink is finished later.
-            if (!await lease.store.claimSourceFileCleanup(claim)) continue;
-
-            try {
-              if (source.retained_object_key) {
-                if (!releaseRetainedObject)
-                  throw new Error("A remote original cannot be released without object cleanup");
-                await releaseRetainedObject({ workspaceId, jobId: source.job_id, objectKey: source.retained_object_key });
-              }
+              // A failed job retried since this batch was listed needs its original again. A claim
+              // records a deletion intent, so a sweep interrupted before the unlink is finished later.
+              if (!await lease.store.claimSourceFileCleanup(claim)) return;
 
               try {
-                await sourceFileStore.delete(source.source_file_key);
-              } catch (error) {
-                await lease.store.releaseSourceFileCleanup(claim);
-                throw error;
-              }
+                if (source.retained_object_key) {
+                  if (!releaseRetainedObject)
+                    throw new Error("A remote original cannot be released without object cleanup");
+                  await releaseRetainedObject({ workspaceId, jobId: source.job_id, objectKey: source.retained_object_key });
+                }
 
-              if (await lease.store.markSourceFileCleaned({ ...claim, retainedObjectKey: source.retained_object_key })) {
-                snapshot.deleted += 1;
+                try {
+                  await sourceFileStore.delete(source.source_file_key);
+                } catch (error) {
+                  await lease.store.releaseSourceFileCleanup(claim);
+                  throw error;
+                }
+
+                if (await lease.store.markSourceFileCleaned({ ...claim, retainedObjectKey: source.retained_object_key })) {
+                  snapshot.deleted += 1;
+                }
+              } catch (error) {
+                snapshot.failures += 1;
+                console.warn("Local retained Source file cleanup failed", error);
               }
-            } catch (error) {
-              snapshot.failures += 1;
-              console.warn("Local retained Source file cleanup failed", error);
-            }
+            });
           }
 
           if (due.length < BATCH_SIZE) break;
@@ -131,9 +134,9 @@ export function createLocalSourceFileRetention({
   };
 
   return {
-    run: () => {
+    run: (runItem = runUnclaimedScheduledItem) => {
       if (activeRun) return activeRun;
-      activeRun = sweep().finally(() => {
+      activeRun = sweep(runItem).finally(() => {
         activeRun = null;
       });
 

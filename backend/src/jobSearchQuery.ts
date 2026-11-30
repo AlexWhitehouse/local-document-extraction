@@ -436,7 +436,7 @@ async function readPostgresMatches(db: PostgresDatabase, page: PageRow[], condit
 }
 
 async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): Promise<JobSearchResult> {
-  const clauses = filterClauses(input.filter, input.catalog);
+  const clauses = [{ sql: "NOT j.deletion_requested", parameters: [] }, ...filterClauses(input.filter, input.catalog)];
   const filtered = combine(clauses);
 
   const totals = await db.get<{ count: number }>(

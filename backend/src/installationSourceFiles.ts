@@ -1,3 +1,4 @@
+import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
@@ -28,7 +29,7 @@ export function createInstallationSourceFiles({
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
-  sweepStaging(): Promise<void>;
+  sweepStaging(runItem?: RunScheduledItem): Promise<void>;
 } {
   const objects = createS3SourceObjectStore(configuration, { writeOnce: true });
   const prefix = `${configuration.prefix}${identifier(namespace)}/`;
@@ -179,13 +180,13 @@ export function createInstallationSourceFiles({
       open,
       delete: remove,
     },
-    async sweepStaging() {
+    async sweepStaging(runItem = runUnclaimedScheduledItem) {
       const cutoff = Date.now() - 24 * 60 * 60_000;
 
       for await (const item of objects.list(prefix + "workspaces/")) {
         const key = item.key.slice(prefix.length);
 
-        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) await remove(key);
+        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) await runItem(key, () => remove(key));
       }
     },
     resolveProcessingSource,
