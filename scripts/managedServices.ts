@@ -377,7 +377,7 @@ export async function checkServiceConnections({ managedServices, postgresUrl, ob
   }
 }
 
-async function reportNetworkDiagnostics(configuration: LocalConfiguration, measureLatency = true) {
+async function reportNetworkDiagnostics(configuration: LocalConfiguration, running = true) {
   const { host, machineAddress, managedServices, metrics, postgresUrl, stateDirectory } = configuration;
   const missing = await missingMachineAddresses([host, ...(machineAddress ? [machineAddress] : []), ...(metrics ? [metrics.host] : [])]);
 
@@ -387,10 +387,11 @@ async function reportNetworkDiagnostics(configuration: LocalConfiguration, measu
     for (const warning of await serviceCertificateWarnings(stateDirectory, managedServices)) console.warn(warning);
   }
 
-  if (measureLatency && postgresUrl) {
-    const latency = await postgresRoundTrip(postgresUrl);
+  if (running && postgresUrl) {
+    const latency = await postgresRoundTrip(postgresUrl).catch(() => undefined);
 
-    if (latency > 10) console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
+    if (latency !== undefined && latency > 10)
+      console.warn(`PostgreSQL round trip is ${latency.toFixed(1)} ms. Check the route between this machine and PostgreSQL.`);
   }
 }
 
@@ -417,7 +418,9 @@ if (import.meta.main) {
         await checkServiceConnections(configuration);
         break;
       case "status":
-        await reportNetworkDiagnostics(configuration, false);
+        await reportNetworkDiagnostics(configuration,
+          !managedServices.includes("postgres") || Boolean(managedServiceProcess(stateDirectory, "postgres")),
+        );
 
         for (const service of ["postgres", "objects"] as const) {
           const label = service === "postgres" ? "PostgreSQL" : "RustFS";

@@ -106,13 +106,11 @@ async function addMachine(installation: Installation, inherited: string[], file?
     settings.DOCUMENT_EXTRACTION_MACHINE_ADDRESS = address;
     settings.DOCUMENT_EXTRACTION_MACHINE_ID = machineId ?? crypto.randomUUID();
 
-    if (metrics) {
-      settings.DOCUMENT_EXTRACTION_METRICS_HOST = bindAddress;
+    settings.DOCUMENT_EXTRACTION_METRICS_HOST = bindAddress;
 
-      if (!metrics.token) {
-        settings.DOCUMENT_EXTRACTION_METRICS_TOKEN = randomBytes(32).toString("hex");
-        prompt.say("Metrics now require a bearer token. The token is saved in this machine's config.env.");
-      }
+    if (metrics && !metrics.token) {
+      settings.DOCUMENT_EXTRACTION_METRICS_TOKEN = randomBytes(32).toString("hex");
+      prompt.say("Metrics now require a bearer token. The token is saved in this machine's config.env.");
     }
 
     if (managedServices.includes("objects")) {

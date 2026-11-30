@@ -165,7 +165,7 @@ export function readLocalConfiguration({
   const port = integer("PORT", 8787, 0, 65535);
   const host = text("HOST") ?? "127.0.0.1";
 
-  if (!isIP(host) && !/^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host))
+  if (!isMachineAddress(host))
     throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
 
