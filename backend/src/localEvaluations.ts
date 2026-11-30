@@ -80,6 +80,10 @@ type Submission = {
 };
 
 /** Captured gateway settings; memory only, never serialized or sent in events. */
+type RunWithProcessingPermit = <T>(
+  workspaceId: string, waitSignal: AbortSignal, work: (leaseSignal?: AbortSignal) => Promise<T>,
+) => Promise<T>;
+
 type Captured = { gateway_url: string; sequential_calls: boolean; credential: string };
 
 const invalid = () => new HttpError(400, "invalid_evaluation", "Provide one to eight valid Evaluation candidates.");
@@ -221,6 +225,7 @@ export function createLocalEvaluations({
   libraryDocuments,
   sourceStaging,
   actions,
+  runWithProcessingPermit = (_workspaceId, _waitSignal, work) => work(),
   deletionPollMs = 2000,
 }: {
   auth: LocalAuth;
@@ -237,6 +242,7 @@ export function createLocalEvaluations({
   libraryDocuments?: EvaluationDocumentSourceAccess;
   sourceStaging?: SourceStaging;
   actions: ReturnType<typeof createPostgresEvaluationActions>;
+  runWithProcessingPermit?: RunWithProcessingPermit;
   deletionPollMs?: number;
 }) {
   const staging = createEvaluationStaging(stateDirectory, "evaluation");
@@ -544,6 +550,8 @@ export function createLocalEvaluations({
         const sourceMimeType = mimeType!;
         const owner = randomUUID();
         const deadline = new AbortController();
+        const retirement = new AbortController();
+        const waitSignal = AbortSignal.any([deadline.signal, retirement.signal]);
         const expiresAt = Date.now() + operationMs;
         let abandoned = false;
         let streamClosed = false;
@@ -566,6 +574,7 @@ export function createLocalEvaluations({
         const abandon = () => {
           if (abandoned) return;
           abandoned = true;
+          retirement.abort();
           queue.discardTransient(owner);
           close();
         };
@@ -741,40 +750,50 @@ export function createLocalEvaluations({
                         return;
                       }
 
-                      queueMs += Date.now() - queuedAt;
-                      await event("running", attempt);
-                      const startedAt = Date.now();
+                      let startedAt: number | undefined;
 
                       try {
                         let usage: ExtractionUsage | null = null;
                         // Receipts stay in memory: evaluation spend is shown per run, never persisted.
                         const receipts: ModelCallUsage[] = [];
+                        const restored = await restoreSource();
 
-                        const extracted = await extract(
-                          {
-                            model_name: candidate.model,
-                            gateway_url: captured.gateway_url,
-                            credential: captured.credential,
-                            workspaceId,
-                            requestTimeoutMs,
-                            sequential_calls: captured.sequential_calls,
-                            supports_pdf_input: candidate.pdf,
-                            supports_structured_output: candidate.structured,
-                            modelCallObserver: {
-                              started: () => String(receipts.length),
-                              finished: (_, receipt) => {
-                                receipts.push(receipt);
+                        const extracted = await runWithProcessingPermit(workspaceId, waitSignal, async (leaseSignal) => {
+                          if (!await authorized() || await removal()) throw new Error("Evaluation source or access is unavailable");
+                          waitSignal.throwIfAborted();
+                          const signal = leaseSignal ? AbortSignal.any([deadline.signal, leaseSignal]) : deadline.signal;
+                          signal.throwIfAborted();
+                          queueMs += Date.now() - queuedAt;
+                          await event("running", attempt);
+                          waitSignal.throwIfAborted();
+                          startedAt = Date.now();
+
+                          return await extract(
+                            {
+                              model_name: candidate.model,
+                              gateway_url: captured.gateway_url,
+                              credential: captured.credential,
+                              workspaceId,
+                              requestTimeoutMs,
+                              sequential_calls: captured.sequential_calls,
+                              supports_pdf_input: candidate.pdf,
+                              supports_structured_output: candidate.structured,
+                              modelCallObserver: {
+                                started: () => String(receipts.length),
+                                finished: (_, receipt) => {
+                                  receipts.push(receipt);
+                                },
                               },
                             },
-                          },
-                          candidate.fields,
-                          await restoreSource(),
-                          sourceMimeType,
-                          deadline.signal,
-                          (value) => {
-                            usage = value;
-                          },
-                        );
+                            candidate.fields,
+                            restored,
+                            sourceMimeType,
+                            signal,
+                            (value) => {
+                              usage = value;
+                            },
+                          );
+                        });
 
                         const raw = extracted.flatMap((row) => {
                           if (!candidate.fields.some((field) => field.id === row.field_id)) return [];
@@ -801,7 +820,8 @@ export function createLocalEvaluations({
                         });
 
                         if (JSON.stringify(raw).length > 1024 * 1024) throw new Error("Result limit exceeded");
-                        processingMs += Date.now() - startedAt;
+
+                        if (startedAt !== undefined) processingMs += Date.now() - startedAt;
                         outcome("success");
                         await event("success", attempt, {
                           result: {
@@ -820,7 +840,7 @@ export function createLocalEvaluations({
                         });
                         terminal();
                       } catch (error) {
-                        processingMs += Date.now() - startedAt;
+                        if (startedAt !== undefined) processingMs += Date.now() - startedAt;
                         outcome(
                           error instanceof RetryableError && error.status === 429
                             ? "throttled"

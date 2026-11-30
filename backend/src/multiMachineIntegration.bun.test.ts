@@ -1911,3 +1911,74 @@ integration("Evaluation actions can run and be released across machines with the
     await f.close();
   }
 }, 25_000);
+
+integration("sequential Document and Evaluation calls share one processing slot across machines", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    const a = await f.start("a");
+    const first = await f.submit(a.url);
+    const document = await f.waitForCall(0);
+    const b = await f.start("b");
+    const evaluation = await f.evaluate(b.url);
+
+    expect(evaluation.status, evaluation.status === 200 ? "" : await evaluation.text()).toBe(200);
+
+    const deadline = (machineId: string) => f.db.get<{ lease_expires_at: Date }>(
+      "SELECT lease_expires_at FROM workspace_processing_slots WHERE workspace_id = $1 AND claimed_by = $2", workspace, machineId,
+    );
+
+    const assertExclusive = async (machineId: string, calls: number) => {
+      const initial = await deadline(machineId);
+      expect(initial).not.toBeNull();
+      await until(async () => {
+        const renewed = await deadline(machineId);
+
+        return !!initial && !!renewed && renewed.lease_expires_at > initial.lease_expires_at;
+      }, "the holder to renew the sequential permit");
+      expect(f.callCount()).toBe(calls);
+    };
+
+    await assertExclusive(a.id, 1);
+    document.resolve("first-document");
+    await f.completed(first);
+    const candidate = await f.waitForCall(1);
+    const second = await f.submit(a.url);
+    await assertExclusive(b.id, 2);
+    expect(await f.job(second)).toMatchObject({ claim_token: null });
+
+    candidate.resolve("evaluation");
+    expect(await evaluation.text()).toContain('"type":"success"');
+    const nextDocument = await f.waitForCall(2);
+    nextDocument.resolve("second-document");
+    await f.completed(second);
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+integration("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
+  const f = await fixture({ sequential: true });
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const evaluation = await f.evaluate(b.url);
+
+    expect(evaluation.status, evaluation.status === 200 ? "" : await evaluation.text()).toBe(200);
+    const streamed = evaluation.text().catch(() => "");
+    await f.waitForCall(0);
+    expect(await f.db.get("SELECT claimed_by FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toEqual({ claimed_by: b.id });
+
+    const id = await f.submit(a.url);
+    await b.stop("SIGKILL");
+    await streamed;
+    expect(await f.job(id)).toMatchObject({ claim_token: null });
+    const next = await f.waitForCall(1);
+    expect(await f.job(id)).toMatchObject({ claimed_by: a.id });
+    next.resolve("document-after-expiry");
+    await f.completed(id);
+  } finally {
+    await f.close();
+  }
+}, 25_000);

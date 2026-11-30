@@ -502,10 +502,12 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   trackCallback: backgroundWork.track,
 });
 
+const processingLeases = createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs);
+
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
   queue: localExtractionQueue,
-  leases: createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs),
+  leases: processingLeases,
   productStoreRegistry: localProductStoreRegistry,
   operations: localWorkspaceProductOperations,
   maxWaiting: configuration.extractionMaxWaiting,
@@ -534,6 +536,9 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 
 const localEvaluations = createLocalEvaluations({
   actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
+  runWithProcessingPermit: (workspaceId, waitSignal, work) => processingLeases.runEvaluation({
+    workspaceId, waitSignal, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+  }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
   productStoreRegistry: localProductStoreRegistry,
