@@ -66,32 +66,6 @@ export function createInstallationSourceFiles({
     }
   };
 
-  const deleteBatch = async (keys: string[]) => {
-    if (keys.length < 2) return Promise.allSettled(keys.map(remove));
-    const objectsToDelete: string[] = [];
-
-    try {
-      for (const key of keys) {
-        if (key.endsWith("/source.retained")) continue;
-        objectsToDelete.push(qualified(key));
-
-        if (key.endsWith("/source.view")) objectsToDelete.push(qualified(backingKey(key)));
-      }
-    } catch {
-      return Promise.allSettled(keys.map(remove));
-    }
-
-    const removed = await objects.deleteMany(objectsToDelete).catch(() => false);
-
-    if (!removed) return Promise.allSettled(keys.map(remove));
-
-    return Promise.allSettled(keys.map(async (key) => {
-      await cache.remove(cacheEntry(key));
-
-      if (key.endsWith("/source.view")) await cache.remove(cacheEntry(backingKey(key)));
-    }));
-  };
-
   const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
     const object = qualified(key);
 
@@ -229,7 +203,6 @@ export function createInstallationSourceFiles({
       return key;
     },
     delete: remove,
-    deleteBatch,
     async eraseWorkspace(workspaceId) {
       const workspace = `workspaces/${identifier(workspaceId)}/`;
       await erasePrefix(workspace + "working/");

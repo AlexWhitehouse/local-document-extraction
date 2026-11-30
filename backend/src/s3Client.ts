@@ -50,30 +50,6 @@ export function createS3ObjectWriter(configuration: S3SourceStorageConfiguration
   };
 }
 
-export function createS3ObjectBatchDeleter(configuration: S3SourceStorageConfiguration) {
-  const request = signedRequests(configuration);
-
-  return async (keys: string[], deadlineMs: number): Promise<boolean> => {
-    if (!keys.length) return true;
-
-    if (keys.length > 1_000) throw new Error("S3 batch deletion supports at most 1,000 keys");
-    const objects = keys.map((key) => `<Object><Key>${key.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</Key></Object>`);
-    const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>${objects.join("")}</Delete>`;
-
-    const response = await request("POST", {
-      query: "delete",
-      body,
-      headers: { "content-type": "application/xml", "content-md5": new Bun.CryptoHasher("md5").update(body).digest("base64") },
-      signal: AbortSignal.timeout(deadlineMs),
-    });
-
-    const result = await response.text();
-
-    // Quiet mode lists errors only. A partial or unrecognized result is retried by key.
-    return response.ok && /^(?:<\?xml[^?]*\?>\s*)?<DeleteResult(?:\s+xmlns="[^"]*")?\s*(?:\/>|>\s*<\/DeleteResult>)\s*$/.test(result);
-  };
-}
-
 export async function checkS3Bucket(configuration: S3SourceStorageConfiguration) {
   try {
     const response = await signedRequests(configuration)("HEAD");

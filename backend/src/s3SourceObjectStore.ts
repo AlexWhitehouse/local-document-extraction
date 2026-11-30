@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createS3Client, createS3ObjectBatchDeleter, createS3ObjectWriter } from "./s3Client";
+import { createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -113,10 +113,8 @@ export function createS3SourceObjectStore(
 ) {
   const client = createS3Client(configuration);
   const writeObject = writeOnce ? createS3ObjectWriter(configuration) : null;
-  const deleteObjects = createS3ObjectBatchDeleter(configuration);
 
   return {
-    deleteMany: (keys: string[]) => withDeadline("batch delete", deleteObjects(keys, writeDeadlineMs), writeDeadlineMs),
     bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),
     list: async function* (prefix: string) {
       let continuationToken: string | undefined;

@@ -12,8 +12,6 @@ export type LocalSourceFileStore = {
   referenceRetainedOriginal?(input: { workspaceId: string; jobId: string; temporaryPath: string | null; size: number }): Promise<string>;
   staging?: SourceStaging;
   delete(sourceFileKey: string): Promise<void>;
-  /** Results follow input order, including when the backend retries a partial batch. */
-  deleteBatch?(sourceFileKeys: string[]): Promise<PromiseSettledResult<void>[]>;
   resolveProcessingSource?(sourceFileKey: string, directory: string): Promise<{ path: string; pages?: number[]; identity: string }>;
   createPdfView?(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[]; destinationKey?: string }): Promise<string>;
   eraseWorkspace(workspaceId: string): Promise<void>;

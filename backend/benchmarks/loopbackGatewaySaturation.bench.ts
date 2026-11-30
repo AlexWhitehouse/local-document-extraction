@@ -58,7 +58,6 @@ type HealthSnapshot = {
     admission: { active: number; rejected: number; reservedBytes: number };
     extractionQueue: ExtractionQueueSnapshot;
     resources: ResourceSnapshot;
-    sourceRetention: { deleted: number };
     goProcessor?: { renderer?: { pages?: number; raster_micros?: number; encode_micros?: number } };
   };
   ok: boolean;
@@ -394,7 +393,7 @@ async function runMode({
     });
 
     const gatewayReport = await readGatewayReport(gateway.origin);
-    const sourceCleanupElapsedMs = await waitForWorkingSourceCleanup(stateDirectory, workspace.workspaceId, settings.drainTimeoutSeconds * 1_000);
+    const sourceCleanup = await waitForWorkingSourceCleanup(stateDirectory, workspace.workspaceId, load.loadStartedAt, settings);
     await stopCapturedChild(app.process, 30_000);
     await app.flushLogs(modeDirectory);
     app = null;
@@ -467,8 +466,8 @@ async function runMode({
         peakPending: max(observations.map((sample) => sample.health.diagnostics.extractionQueue.pending)),
       },
       serverTiming,
-      sourceCleanupElapsedMs,
-      sourceCleanupsPerSecond: steadySourceCleanupRate(load, settings),
+      sourceCleanupElapsedMs: sourceCleanup.elapsedMs,
+      sourceCleanupsPerSecond: sourceCleanup.steadyPerSecond,
       stateDirectory,
     };
   } catch (error) {
@@ -1385,8 +1384,14 @@ async function sampleProcess(pid: number): Promise<ProcessSample | null> {
   }
 }
 
-async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: string, timeoutMs: number) {
+async function waitForWorkingSourceCleanup(
+  stateDirectory: string,
+  workspaceId: string,
+  loadStartedAt: string,
+  settings: BenchmarkSettings,
+) {
   const started = performance.now();
+  const timeoutMs = settings.drainTimeoutSeconds * 1_000;
   const database = new Database(workspaceProductDatabasePath({ stateDirectory, workspaceId }), { readonly: true });
 
   try {
@@ -1395,7 +1400,18 @@ async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: 
       (SELECT COUNT(*) FROM source_file_deletion_intents) AS count`);
 
     while (performance.now() - started < timeoutMs) {
-      if (pending.get()?.count === 0) return performance.now() - started;
+      if (pending.get()?.count === 0) {
+        const elapsedMs = performance.now() - started;
+        const loadStart = Date.parse(loadStartedAt);
+        const warmupEnds = new Date(loadStart + settings.warmupSeconds * 1_000).toISOString();
+        const loadEnds = new Date(loadStart + settings.durationSeconds * 1_000).toISOString();
+        const cleaned = database.query<{ count: number }, [string, string]>(
+          "SELECT COUNT(*) AS count FROM source_files WHERE deleted_at > ? AND deleted_at <= ?",
+        ).get(warmupEnds, loadEnds)?.count ?? 0;
+
+        return { elapsedMs, steadyPerSecond: cleaned / (settings.durationSeconds - settings.warmupSeconds) };
+      }
+
       await Bun.sleep(250);
     }
 
@@ -1403,27 +1419,6 @@ async function waitForWorkingSourceCleanup(stateDirectory: string, workspaceId: 
   } finally {
     database.close();
   }
-}
-
-function steadySourceCleanupRate(
-  load: { observations: Observation[]; loadStartedAt: string },
-  settings: BenchmarkSettings,
-) {
-  const startedAt = Date.parse(load.loadStartedAt);
-  const warmupEnds = startedAt + settings.warmupSeconds * 1_000;
-  const loadEnds = startedAt + settings.durationSeconds * 1_000;
-  const steady = load.observations.filter(({ at }) => {
-    const sampledAt = Date.parse(at);
-
-    return sampledAt >= warmupEnds && sampledAt <= loadEnds;
-  });
-  const first = steady[0];
-  const last = steady.at(-1);
-
-  if (!first || !last || first === last) return 0;
-
-  return (last.health.diagnostics.sourceRetention.deleted - first.health.diagnostics.sourceRetention.deleted)
-    / ((Date.parse(last.at) - Date.parse(first.at)) / 1_000);
 }
 
 export function readPersistedTiming({
@@ -2022,8 +2017,6 @@ function isHealthSnapshot(value: JsonValue | undefined): value is HealthSnapshot
     isNumber(value.diagnostics.extractionQueue.deferred) &&
     isNumber(value.diagnostics.extractionQueue.maxConcurrent) &&
     isNumber(value.diagnostics.extractionQueue.pending) &&
-    isJsonObject(value.diagnostics.sourceRetention) &&
-    isNumber(value.diagnostics.sourceRetention.deleted) &&
     isJsonObject(value.diagnostics.resources) &&
     isNumber(value.diagnostics.resources.completedJobs) &&
     isNumber(value.diagnostics.resources.completedJobsPerSecond) &&

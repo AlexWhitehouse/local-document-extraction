@@ -154,10 +154,8 @@ test("page views own their backing PDF, and an existing installation key cannot 
 
     if (!legacyPdf) throw new Error("Legacy view missing");
     expect((await PDFDocument.load(legacyPdf)).getPages().map((page) => page.getWidth())).toEqual([200]);
-    await expect(f.sources.deleteBatch?.([view, legacy])).resolves.toEqual([
-      { status: "fulfilled", value: undefined }, { status: "fulfilled", value: undefined },
-    ]);
     await f.sources.delete(view);
+    await f.sources.delete(legacy);
     expect(await f.sources.read(view)).toBeNull();
     expect(await f.sources.read(legacy)).toBeNull();
     expect(await f.sources.read(backing)).toBeNull();
