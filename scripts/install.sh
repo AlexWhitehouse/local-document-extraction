@@ -53,6 +53,7 @@ while [ "$#" -gt 0 ]; do
       setup_mode=${1#--}; shift ;;
     --repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
+      case "$2" in -*) fail "Missing value for $1" ;; esac
       case "$1" in
         --repo) repo=$2 ;; --version) version=$2 ;; --ref) ref=$2 ;;
         --archive) archive=$2 ;; --sha256) expected=$2 ;;
@@ -67,7 +68,7 @@ while [ "$#" -gt 0 ]; do
         --s3-session-token) export DOCUMENT_EXTRACTION_S3_SESSION_TOKEN="$2" ;;
       esac
       shift 2 ;;
-    *) fail "Unknown option: $1" ;;
+    *) fail 'Unexpected argument. Run with --help for supported options.' ;;
   esac
 done
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'Invalid repository name'

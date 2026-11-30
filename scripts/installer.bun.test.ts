@@ -132,6 +132,19 @@ afterAll(async () => {
 }, 40_000);
 
 describe("macOS/Linux release installer", () => {
+  test("missing CLI values and unexpected arguments never echo credentials", async () => {
+    const credential = "fixture-value-for-secret-access-key";
+    const missing = await command(["bash", installerScript, "--s3-bucket", "--s3-secret-access-key", credential]);
+    expect(missing.code).toBe(1);
+    expect(missing.output).toContain("Missing value for --s3-bucket");
+    expect(missing.output).not.toContain(credential);
+
+    const unexpected = await command(["bash", installerScript, credential]);
+    expect(unexpected.code).toBe(1);
+    expect(unexpected.output).toContain("Unexpected argument");
+    expect(unexpected.output).not.toContain(credential);
+  });
+
   test("rejects a corrupt cached service archive before extracting or publishing it", async () => {
     const fixture = await mkdtemp(join(temporary, "corrupt-assets-"));
 
