@@ -32,7 +32,10 @@ export type InstallationEventPublisher = (event: InstallationEvent) => Promise<v
 export type InstallationEventSubscriber = {
   event(event: InstallationEvent): void | Promise<void>;
   subscribed(): void | Promise<void>;
+  revalidate(workspaceId?: string): void | Promise<void>;
 };
+
+const maxDirtyWorkspaces = 256;
 
 export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">): InstallationEventPublisher {
   return async ({ kind, ...ids }) => {
@@ -84,12 +87,45 @@ export function startInstallationEvents(
   const stop = new AbortController();
   let listener: Awaited<ReturnType<typeof openPostgresListener>> | undefined;
   let pending = Promise.resolve();
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  let revalidateAll = false;
+  const dirty = new Set<string>();
 
-  const dispatch = (work: () => void | Promise<void>) => {
+  function dispatch(work: () => void | Promise<void>, onFailure?: () => void) {
     pending = pending.then(() => {
       if (!stop.signal.aborted) return work();
-    }).catch((error) => console.warn("Installation event handling failed", error));
-  };
+    }).catch((error) => {
+      console.warn("Installation event handling failed", error);
+      onFailure?.();
+    });
+  }
+
+  function markDirty(workspaceId?: string) {
+    if (stop.signal.aborted) return;
+
+    if (workspaceId === undefined || (!dirty.has(workspaceId) && dirty.size === maxDirtyWorkspaces)) {
+      revalidateAll = true;
+      dirty.clear();
+    } else if (!revalidateAll) dirty.add(workspaceId);
+
+    recoveryTimer ??= setTimeout(() => {
+      dispatch(async () => {
+        recoveryTimer = undefined;
+        const workspaces = revalidateAll ? [undefined] : [...dirty];
+        revalidateAll = false;
+        dirty.clear();
+
+        for (const workspace of workspaces) {
+          try {
+            if (!stop.signal.aborted) await subscriber.revalidate(workspace);
+          } catch (error) {
+            console.warn("Installation live revalidation failed", error);
+            markDirty(workspace);
+          }
+        }
+      });
+    }, 250);
+  }
 
   const run = async () => {
     while (!stop.signal.aborted) {
@@ -97,12 +133,15 @@ export function startInstallationEvents(
         listener = await openPostgresListener(url, secret, machineId, Object.values(eventChannels), (channel, payload) => {
           const event = parseEvent(channel, payload);
 
-          if (event) dispatch(() => subscriber.event(event));
+          if (!event) return;
+          dispatch(() => subscriber.event(event), () => {
+            if ("workspaceId" in event) markDirty(event.workspaceId);
+          });
         });
 
         if (stop.signal.aborted) break;
 
-        dispatch(subscriber.subscribed);
+        dispatch(subscriber.subscribed, () => markDirty());
         await listener.disconnected;
       } catch {
         if (!stop.signal.aborted) console.warn("Could not subscribe to PostgreSQL installation events.");
@@ -131,6 +170,7 @@ export function startInstallationEvents(
   return {
     async close() {
       stop.abort();
+      clearTimeout(recoveryTimer);
       await listener?.close();
       await done;
       await pending;

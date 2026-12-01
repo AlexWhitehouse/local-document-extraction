@@ -728,6 +728,7 @@ function reconcileRelocation() {
 }
 
 const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
+  revalidate: localLiveUpdateHub.revalidate,
   async subscribed() {
     reconcileRelocation();
     workspaceConcurrencyLimits.clear();

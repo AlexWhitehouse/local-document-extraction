@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { eventChannels, postgresEventPublisher, startInstallationEvents, type InstallationEvent } from "./installationEvents";
+import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
 test("PostgreSQL notifications deliver only committed, valid installation events and reconnect after loss", async () => {
@@ -19,6 +20,7 @@ test("PostgreSQL notifications deliver only committed, valid installation events
   let subscriptions = 0;
 
   const events = startInstallationEvents(database.url, database.secret, machineId, {
+    revalidate() {},
     subscribed() {
       subscriptions += 1;
 
@@ -85,5 +87,50 @@ test("PostgreSQL notifications deliver only committed, valid installation events
     expect(received.at(-1)).toEqual({ kind: "job", workspaceId, jobId: "after-reconnect" });
   } finally {
     await events.close();
+  }
+});
+
+test("a failed Workspace event recovers through live revalidation without another notification", async () => {
+  await using database = await createTestControlDatabase();
+  const machineId = crypto.randomUUID();
+  const delivered = Promise.withResolvers<string>();
+  const subscribed = Promise.withResolvers<void>();
+  const workspaceId = machineId + "-affected";
+  const hub = createLocalLiveUpdateHub();
+  const unrelated: string[] = [];
+  let recoveries = 0;
+
+  hub.subscribe({ workspaceId, socket: {
+    send(message) { delivered.resolve(message);
+
+ return 1; },
+  } });
+  hub.subscribe({ workspaceId: machineId + "-unrelated", socket: {
+    send(message) { unrelated.push(message);
+
+ return 1; },
+  } });
+
+  const events = startInstallationEvents(database.url, database.secret, machineId, {
+    subscribed: subscribed.resolve,
+    event(event) {
+      if (event.kind === "job" && event.workspaceId === workspaceId) throw new Error("Could not read job");
+    },
+    revalidate(id) {
+      if (++recoveries === 1) throw new Error("Transient revalidation error");
+
+      return hub.revalidate(id);
+    },
+  });
+
+  try {
+    await subscribed.promise;
+    await postgresEventPublisher(database.admin)({ kind: "job", workspaceId, jobId: "updated" });
+    expect(JSON.parse(await delivered.promise)).toEqual({ version: 1, events: [{ type: "workspace_live_revalidate" }] });
+    expect(recoveries).toBe(2);
+    expect(unrelated).toEqual([]);
+  } finally {
+    await events.close();
+    hub.closeAll();
   }
 });
