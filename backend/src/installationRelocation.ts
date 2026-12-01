@@ -5,7 +5,7 @@ import { ensurePrivateStateDirectory, hasFilesystemErrorCode } from "./localStat
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
 import { dataConfigurationValues, renderDataConfiguration, writePrivateFile } from "./localConfigurationFile";
-import { machineConfigurationEnvironment, readLocalConfiguration } from "./localConfiguration";
+import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
 import { checkPostgres, createPostgresMaintenanceDatabase, type PostgresDatabase } from "./postgresConnection";
 import { checkS3Bucket } from "./s3Client";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -199,9 +199,9 @@ export async function confirmMachineRelocation({
   }
 
   const relocation = parseRelocation(relocationVault(key).decrypt(machineId, payload));
-  const destination = relocation.data.DOCUMENT_EXTRACTION_POSTGRES_URL;
+  const destination = readPostgresConfiguration(relocation.data).postgresUrl;
 
-  if (!destination || new URL(destination).href !== postgresUrl.href) return;
+  if (destination?.href !== postgresUrl.href) return;
 
   const complete = await settleMachineRelocation(db, machineId, relocation.id);
 

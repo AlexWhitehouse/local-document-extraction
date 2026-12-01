@@ -5,8 +5,8 @@ export { renderInstallerConfiguration } from "../backend/src/localConfigurationF
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { readLocalConfiguration, requireInstallationSecrets, type ManagedService } from "../backend/src/localConfiguration";
-import { checkPostgres, parsePostgresUrl } from "../backend/src/postgresConnection";
+import { readLocalConfiguration, readPostgresConfiguration, requireInstallationSecrets, type ManagedService } from "../backend/src/localConfiguration";
+import { checkPostgres } from "../backend/src/postgresConnection";
 import { checkS3BucketPolicy } from "../backend/src/s3Client";
 import { probeS3SourceStorage } from "../backend/src/s3SourceObjectStore";
 import { managedServiceSettings } from "./managedServices";
@@ -275,9 +275,15 @@ export async function collectDataConfiguration({
   if (!remoteObjects) managed.push("objects");
   const settings = await managedServiceSettings(state, managed);
 
+  for (const key of ["DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES", "DOCUMENT_EXTRACTION_SERVICE_CA_FILE"]) {
+    if (environment[key] !== undefined) settings[key] = environment[key];
+  }
+
   if (remotePostgres) {
     settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgres ?? await setupQuestions(prompt!).value(
-      "PostgreSQL URL (hidden)", (value) => parsePostgresUrl(value).href, true,
+      "PostgreSQL URL (hidden)", (value) => readPostgresConfiguration({
+        ...settings, DOCUMENT_EXTRACTION_POSTGRES_URL: value,
+      }).postgresUrl?.href ?? "", true,
     );
   }
 
@@ -298,6 +304,7 @@ export async function collectDataConfiguration({
   const configuration = readLocalConfiguration({ environment: settings });
 
   if (remotePostgres && configuration.postgresUrl) {
+    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = configuration.postgresUrl.href;
     prompt?.say("Checking PostgreSQL…");
     await postgresProbe(configuration.postgresUrl);
   }

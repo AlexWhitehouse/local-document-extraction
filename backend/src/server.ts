@@ -51,7 +51,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -92,16 +92,22 @@ const {
   memoryLimits,
   memoryPressureLargeSubmissionBytes,
   localDiskReserveBytes,
-  postgresUrl,
+  postgresUrl: configuredPostgresUrl,
   sourceRetentionSweepIntervalMs,
   drainTimeoutMs,
 } = configuration;
 
-if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
+if (!configuredPostgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
 
 if ((await readInstallationRestoreState(stateDirectory))?.phase === "pending") {
   throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
 }
+
+const configFile = configuration.installationConfigFile;
+
+const machineId = await installationMachineId(configFile, configuration.machineId);
+
+const postgresUrl = postgresMachineUrl(configuredPostgresUrl, machineId);
 
 const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
 
@@ -302,10 +308,6 @@ const localExtractionQueue = createLocalExtractionQueue({
 let wakeExtraction = () => {};
 
 const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRunner.notify();
-
-const configFile = configuration.installationConfigFile;
-
-const machineId = await installationMachineId(configFile, configuration.machineId);
 
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
@@ -518,7 +520,9 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   trackCallback: backgroundWork.track,
 });
 
-const processingLeases = createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs);
+const processingLeases = createPostgresProcessingLeases(
+  maintenancePostgres.db, machineId, coordination.leaseMs, postgresDatabase(applicationPostgres),
+);
 
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
@@ -699,9 +703,8 @@ function reconcileRelocation() {
   if (!runtimeReady || shutdownObserved || relocating || reconciling) return;
   const key = configuration.modelCredentialKey;
 
-  if (!key || !postgresUrl) return;
-  const databaseUrl = postgresUrl;
-  const credentials = { machineId, configFile, key, postgresUrl: databaseUrl };
+  if (!key || !configuredPostgresUrl) return;
+  const credentials = { machineId, configFile, key, postgresUrl: configuredPostgresUrl };
 
   reconciling = (async () => {
     // Read readiness without its shutdown side effect; the heartbeat and requests retire mismatched machines.

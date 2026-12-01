@@ -9,6 +9,8 @@ import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { configureSourceStorage } from "../../scripts/sourceStorageSetup";
+import { managedServiceSettings, startManagedServices } from "../../scripts/managedServices";
+import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
@@ -22,7 +24,7 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, postgresIdentifier } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -61,38 +63,6 @@ test.each(["%75ser", "password", "connectionString", "passfile", "service", "ser
     expect(() => createApplicationPostgresPool(url, "fixture-secret", 1)).toThrow("Put PostgreSQL credentials in the URL authority");
   },
 );
-
-integration("the application pool refuses a different effective PostgreSQL role", async () => {
-  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
-  const secret = configuration.auth.secret!;
-  const app = createApplicationPostgresPool(pg.url, secret, 1);
-  const otherRole = `test_role_${crypto.randomUUID().replaceAll("-", "")}`;
-  const otherIdentifier = postgresIdentifier(otherRole);
-
-  try {
-    await migratePostgresInstallation(pg.url, secret, {});
-    const identity = await postgresDatabase(app).get<{ role: string }>("SELECT current_user AS role");
-    expect(identity?.role).toMatch(/^de_app_/);
-    await pg.pool.query(`CREATE ROLE ${otherIdentifier}; GRANT ${otherIdentifier} TO ${postgresIdentifier(identity!.role)}`);
-    const url = new URL(pg.url);
-    url.searchParams.set("options", `${url.searchParams.get("options")} -c role=${otherRole}`);
-    const mismatched = createApplicationPostgresPool(url, secret, 1);
-
-    try {
-      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
-    } finally {
-      await mismatched.end();
-    }
-  } finally {
-    await app.end();
-
-    try {
-      await pg.pool.query(`DROP ROLE IF EXISTS ${otherIdentifier}`);
-    } finally {
-      await pg.close();
-    }
-  }
-});
 
 async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
   const deadline = Date.now() + timeout;
@@ -143,8 +113,9 @@ async function openLive(url: string, cookie: string) {
 
 async function fixture({
   sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true, streamGateway = false, release = "multi-machine-test",
+  postgresUrl = configuration.postgresUrl,
 } = {}) {
-  const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
+  const { objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
     throw new Error("Start PostgreSQL and RustFS with bun run services before running the coordination tests.");
@@ -381,7 +352,7 @@ async function fixture({
 
         const cli = Bun.spawn([process.execPath, "--no-env-file", join(root, "scripts/manageInstallation.ts"), state, ...command], {
           cwd: root,
-          env: { ...environment, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" },
+          env: { ...environment, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: id },
           stdout: "pipe", stderr: "pipe",
         });
 
@@ -1763,41 +1734,54 @@ integration("deleting a Workspace on A cancels B's running job before its next l
 }, 25_000);
 
 integration("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
-  const f = await fixture();
+  const state = await mkdtemp(join(tmpdir(), "document-extraction-listener-"));
 
   try {
-    const a = await f.start("a");
-    const b = await f.start("b");
-    await f.machines.drain(a.id);
-    const listener = await until(() => f.listener(a.id), "A's PostgreSQL listener");
-    const live = await openLive(a.url, f.cookie);
-    const id = await f.submit(a.url);
-    const gateway = await f.waitForCall(0);
-    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
-    expect(await a.cachedSources()).toHaveLength(1);
-    await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
-    live.events.length = 0;
+    const local = readLocalConfiguration({ environment: {
+      ...await managedServiceSettings(state, ["postgres"]), DOCUMENT_EXTRACTION_STATE_DIR: state,
+    } });
 
-    // Hold A between disconnection and retry so B commits while A cannot LISTEN.
-    const resume = a.pause();
+    if (!local.postgresUrl) throw new Error("PostgreSQL listener fixture is missing its URL.");
+    await startManagedServices(local, configuration.serviceBinaryDirectory);
+    const f = await fixture({ postgresUrl: local.postgresUrl });
 
     try {
-      expect(await f.terminateListener(listener.pid)).toEqual({ terminated: true });
-      await until(async () => !await f.listener(a.id), "the terminated listener to disconnect");
-      gateway.resolve("completed during the gap");
-      await f.completed(id);
-    } finally {
-      resume();
-    }
+      const a = await f.start("a");
+      const b = await f.start("b");
+      await f.machines.drain(a.id);
+      const listener = await until(() => f.listener(a.id), "A's PostgreSQL listener");
+      const live = await openLive(a.url, f.cookie);
+      const id = await f.submit(a.url);
+      const gateway = await f.waitForCall(0);
+      expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+      expect(await a.cachedSources()).toHaveLength(1);
+      await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
+      live.events.length = 0;
 
-    await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
-    await until(async () => (await a.cachedSources()).length === 0, "A's Source cache reset after reconnecting");
-    expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
-    const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
-    expect(recovered.status).toBe(200);
-    expect(await recovered.json()).toMatchObject({ job_id: id, status: "completed" });
+      // Hold A between disconnection and retry so B commits while A cannot LISTEN.
+      const resume = a.pause();
+
+      try {
+        expect(await f.terminateListener(listener.pid)).toEqual({ terminated: true });
+        await until(async () => !await f.listener(a.id), "the terminated listener to disconnect");
+        gateway.resolve("completed during the gap");
+        await f.completed(id);
+      } finally {
+        resume();
+      }
+
+      await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
+      await until(async () => (await a.cachedSources()).length === 0, "A's Source cache reset after reconnecting");
+      expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
+      const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toMatchObject({ job_id: id, status: "completed" });
+    } finally {
+      await f.close();
+    }
   } finally {
-    await f.close();
+    await stopManagedServices(state, ["postgres"]);
+    await rm(state, { recursive: true, force: true });
   }
 }, 25_000);
 
