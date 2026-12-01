@@ -1,6 +1,8 @@
 import { S3Client } from "bun";
 import { AwsClient } from "aws4fetch";
 import { createHash } from "node:crypto";
+import { watch } from "node:fs";
+import { basename, dirname } from "node:path";
 import { readFile } from "node:fs/promises";
 import { SaxesParser } from "saxes";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
@@ -15,6 +17,36 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
     secretAccessKey: configuration.secretAccessKey,
     sessionToken: configuration.sessionToken,
   });
+}
+
+const caBundles = new Map<string, Promise<string>>();
+
+function readS3TrustBundle(path: string) {
+  const cached = caBundles.get(path);
+
+  if (cached) return cached;
+  // Rotation atomically replaces the bundle and may run in a different process.
+  const name = basename(path);
+
+  const watcher = watch(dirname(path), { persistent: false }, (_event, filename) => {
+    if (filename === null || filename === name) invalidate();
+  });
+
+  const loading = readFile(path, "utf8").catch((error) => {
+    invalidate();
+    throw error;
+  });
+
+  function invalidate() {
+    watcher.close();
+
+    if (caBundles.get(path) === loading) caBundles.delete(path);
+  }
+
+  watcher.on("error", invalidate);
+  caBundles.set(path, loading);
+
+  return loading;
 }
 
 // Sign requests that need headers beyond those exposed by Bun's S3 client.
@@ -33,7 +65,7 @@ function signedRequests(configuration: S3SourceStorageConfiguration, pinnedCa?: 
     if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
     const requestOptions: RequestInit = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
-    const ca = pinnedCa ?? (configuration.caFile ? await readFile(configuration.caFile, "utf8") : undefined);
+    const ca = pinnedCa ?? (configuration.caFile ? await readS3TrustBundle(configuration.caFile) : undefined);
 
     if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca }, keepalive: !pinnedCa });
 
