@@ -1152,6 +1152,11 @@ export async function runPostgresMigrations(
             await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
           }
 
+          if (migration.kind === "expand" && migration.addOperation) {
+            const { signature, returns, sql } = migration.addOperation;
+            await exposeWorkspaceOperation(signature, returns, sql);
+          }
+
           if (migration.kind === "expand" && migration.replaceOperation) {
             const { signature, returns, sql } = migration.replaceOperation;
             // PostgreSQL checks the existing signature and return type on replacement.

@@ -133,22 +133,28 @@ export function createMcpGrantStore(database: PostgresDatabase, requireEmailVeri
       userId: string; sessionId: string; clientId: string; clientName: string; clientUri: string | null;
       workspaceId: string; scopes: McpScope[]; oauthQuery: string;
     }): Promise<McpGrant> {
-      await assertEligibleUser(input.userId);
-
-      const activeCount = (await database.get<{ count: number }>("SELECT count_active_user_mcp_grants($1, $2) AS count", input.userId, new Date().toISOString()))?.count ?? 0;
-
-      if (activeCount >= 100) throw new HttpError(429, "mcp_connection_limit", "Disconnect an unused app before adding another connection.");
-
       const id = randomUUID();
-      const now = new Date().toISOString();
       const queryHash = createHash("sha256").update(input.oauthQuery).digest("hex");
 
-      if ((await database.get<{ used: boolean }>("SELECT mcp_consent_already_used($1) AS used", queryHash))?.used) {
-        throw new HttpError(409, "mcp_consent_consumed", "This request was already used. Connect the app again.");
-      }
-
       await database.forWorkspace(input.workspaceId).transaction(async (tx) => {
+        // Share the lock with revoke_user_mcp_grants across Workspaces and machines.
+        await tx.run("SELECT pg_advisory_xact_lock(hashtextextended('mcp-grants:' || $1, 0))", input.userId);
+        await assertEligibleUser(input.userId);
         await assertLivePostgresWorkspace(tx, input.workspaceId);
+
+        if (!await tx.get('SELECT 1 FROM "session" WHERE id = $1 AND "userId" = $2 AND "expiresAt" > now() FOR KEY SHARE', input.sessionId, input.userId)) {
+          throw new HttpError(403, "mcp_connection_revoked", "The authorizing browser session ended. Connect the app again.");
+        }
+
+        const now = new Date().toISOString();
+        const activeCount = (await tx.get<{ count: number }>("SELECT count_active_user_mcp_grants($1, $2) AS count", input.userId, now))?.count ?? 0;
+
+        if (activeCount >= 100) throw new HttpError(429, "mcp_connection_limit", "Disconnect an unused app before adding another connection.");
+
+        if ((await tx.get<{ used: boolean }>("SELECT mcp_consent_already_used($1) AS used", queryHash))?.used) {
+          throw new HttpError(409, "mcp_consent_consumed", "This request was already used. Connect the app again.");
+        }
+
         await tx.run(`INSERT INTO mcp_grants
         (id,user_id,session_id,client_id,client_name,client_uri,workspace_id,scopes_json,query_hash,created_at,expires_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, id, input.userId, input.sessionId, input.clientId, input.clientName, input.clientUri, input.workspaceId, JSON.stringify(input.scopes), queryHash, now, new Date(Date.now() + 30 * 86400_000).toISOString());
@@ -163,9 +169,7 @@ export function createMcpGrantStore(database: PostgresDatabase, requireEmailVeri
       await database.forWorkspace(actor.workspaceId).run("UPDATE mcp_grants SET last_used_at = $1 WHERE id = $2", new Date().toISOString(), actor.grantId);
     },
     async revokeUser(userId: string): Promise<void> {
-      for (const grant of await database.all<GrantRow>("SELECT * FROM list_user_mcp_grants($1)", userId)) {
-        await revoke(grant.id, userId, grant.workspace_id);
-      }
+      await database.run("SELECT revoke_user_mcp_grants($1, $2)", userId, new Date().toISOString());
     },
   };
 }

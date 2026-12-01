@@ -4,6 +4,8 @@ export const firstRollingMigrationVersion = 25;
 
 type IndexReplacement = { oldIndex: string; newIndex: string };
 
+type WorkspaceOperation = { signature: string; returns: string; sql: string };
+
 export type WorkspaceTablePolicy = {
   table: string;
   erase: "rows" | "retain";
@@ -16,7 +18,8 @@ export type RollingPostgresMigration = {
   workspaceTables?: readonly WorkspaceTablePolicy[];
 } & ({
   kind: "expand";
-  replaceOperation?: { signature: string; returns: string; sql: string };
+  addOperation?: WorkspaceOperation;
+  replaceOperation?: WorkspaceOperation;
   replaceIndex?: IndexReplacement;
 } | { kind: "contract"; retirement: string; contractIn: string });
 
@@ -62,7 +65,8 @@ export function checkRollingMigration(
 
     if (!migration.statements.every(expandsSchema) || invalidWorkspaceTable ||
         (migration.replaceIndex && !expandsWithIndexReplacement(migration.replaceIndex, migration.statements)) ||
-        (migration.replaceOperation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(migration.replaceOperation.signature))) {
+        [migration.addOperation, migration.replaceOperation].some((operation) =>
+          operation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(operation.signature))) {
       throw new Error(`Migration ${migration.version} contains a statement outside the expand policy.`);
     }
 
