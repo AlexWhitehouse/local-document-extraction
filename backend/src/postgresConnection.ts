@@ -621,11 +621,6 @@ export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: Abor
 
 export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
 
-/** A fenced Source delete can await object storage for up to 60 seconds. */
-export async function allowPostgresSourceDeletionIo(db: PostgresDatabase) {
-  await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
-}
-
 /** Call inside the transaction that will use the deletion lease. */
 export async function lockPostgresWorkspaceDeletionLease(
   db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease, { erasesSources = false } = {},
@@ -635,7 +630,8 @@ export async function lockPostgresWorkspaceDeletionLease(
   // query. Bound the server statement below the client query timeout as well.
   await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
 
-  if (erasesSources) await allowPostgresSourceDeletionIo(db);
+  // Fenced Workspace erasure still holds this row while it deletes each Source.
+  if (erasesSources) await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
 
   const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
     `WITH locked AS MATERIALIZED (
@@ -1074,24 +1070,49 @@ export async function withPostgresDataOperation<T>(
   }
 }
 
-export async function withPostgresExportSnapshot<T>(
-  url: URL,
-  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
-): Promise<T> {
+export async function openPostgresExportSnapshot(url: URL) {
   const pool = createPostgresPool(url, { max: 1 });
 
   try {
-    return await transact(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", async (client) => {
+    const client = await pool.connect();
+    // A lost session will reject the next query, including snapshot disposal.
+    client.on("error", () => {});
+
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const result = await client.query<{ snapshot: string }>("SELECT pg_export_snapshot() AS snapshot");
       const snapshot = result.rows[0]?.snapshot;
 
       if (!snapshot) throw new Error("PostgreSQL did not export a snapshot.");
 
-      return await work(postgresDatabase(client), snapshot);
-    });
-  } finally {
+      return {
+        db: postgresDatabase(client), snapshot,
+        async [Symbol.asyncDispose]() {
+          try {
+            await client.query("ROLLBACK");
+          } finally {
+            client.release(true);
+            await pool.end();
+          }
+        },
+      };
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+  } catch (error) {
     await pool.end();
+    throw error;
   }
+}
+
+export async function withPostgresExportSnapshot<T>(
+  url: URL,
+  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
+): Promise<T> {
+  await using opened = await openPostgresExportSnapshot(url);
+
+  return await work(opened.db, opened.snapshot);
 }
 
 export function postgresIdentifier(name: string) {

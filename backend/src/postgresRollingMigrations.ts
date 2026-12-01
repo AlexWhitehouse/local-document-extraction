@@ -123,5 +123,15 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         PRIMARY KEY (workspace_id, id)
       )
     `],
+  }, {
+    version: 39,
+    kind: "expand",
+    statements: [`
+      CREATE TABLE installation_object_delete_reservations (
+        object_key text PRIMARY KEY,
+        token uuid NOT NULL,
+        retry_at timestamptz NOT NULL
+      )
+    `],
   }];
 }

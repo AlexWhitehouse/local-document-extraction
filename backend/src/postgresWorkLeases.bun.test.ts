@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace } from "./postgresConnection";
+import { bindPostgresWorkspace, createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy } from "./postgresInstallationObjects";
+import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
@@ -40,6 +40,45 @@ async function enqueueJob(store: Awaited<ReturnType<typeof prepareWork>>["store"
     sourceFilePageCount: 1, submittedAt, templateId: "invoice", templateVersion: 1,
   });
 }
+
+test("four stalled installation object deletes leave the maintenance pool available for lease renewal", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const runtime = createPostgresMaintenanceDatabase(database.url, { runtime: true });
+  const leases = createPostgresProcessingLeases(runtime.db, primary, 30_000);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let started = 0;
+  const deletes: Promise<void>[] = [];
+
+  try {
+    await enqueueJob(store, "renew-during-delete");
+    const [claim] = await leases.claim("job", 1);
+
+    if (!claim) throw new Error("Document was not claimed");
+
+    for (let index = 0; index < 4; index += 1) {
+      deletes.push(protectInstallationObjectDelete(runtime.db, `deleting-${index}`, async () => {
+        if (++started === 4) entered.resolve();
+        await finish.promise;
+      }));
+    }
+
+    await Promise.race([entered.promise, Promise.all(deletes)]);
+    expect((await leases.renew([claim.claim_token])).has(claim.claim_token)).toBe(true);
+    await holdInstallationObjectCleanup(database.admin, true);
+    expect(await installationObjectCleanupIsBusy(database.admin)).toBe(true);
+
+    finish.resolve();
+    await Promise.all(deletes);
+    expect(await installationObjectCleanupIsBusy(database.admin)).toBe(false);
+  } finally {
+    finish.resolve();
+    await Promise.allSettled(deletes);
+    await runtime.close();
+    await store.close();
+  }
+}, 10_000);
 
 test("only the current processing lease can commit results after failover", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });

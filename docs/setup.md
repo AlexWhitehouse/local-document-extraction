@@ -411,6 +411,8 @@ document-extraction export --output backup.dxa
 
 The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
 
+Exports wait for in-flight Source deletes before taking the PostgreSQL snapshot. If an interrupted delete needs a retry, run the export again after deferred cleanup succeeds. During a rolling upgrade that introduces Source delete reservations, use the new release for manual exports and schedule the rollout between automatic exports. Earlier exporters cannot see the new reservations.
+
 Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 
 ```bash
