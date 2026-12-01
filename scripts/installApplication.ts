@@ -19,6 +19,7 @@ import {
   copyFile,
   cp,
   lstat,
+  mkdir,
   open,
   readFile,
   readdir,
@@ -28,6 +29,7 @@ import {
 import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { managedServiceProcess } from "./managedServiceProcesses";
+import { hasPendingMachineJoin, pendingMachineJoinDirectory } from "./pendingMachineJoin";
 import {
   applicationEnvironment,
   checkInstallationPrerequisites,
@@ -66,6 +68,16 @@ function argumentsMap() {
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const exists = async (path: string) => Boolean(await lstat(path).catch(() => null));
+
+async function joinRecoveryMessage(root: string, configDirectory: string, state: string) {
+  const launcher = join(root, "document-extraction");
+  const stop = await exists(launcher) ? `Run ${shellQuote(launcher)} stop first. ` : "";
+
+  return `An interrupted machine join was recorded at ${pendingMachineJoinDirectory(state)}. ${stop}` +
+    "Request a fresh join code or bundle from a running machine. If the interrupted machine registered with a custom ID, remove it there before reusing that ID. " +
+    "Run the new join command with unused directories, for example: " +
+    `--install-dir ${shellQuote(root + "-retry")} --config-dir ${shellQuote(configDirectory + "-retry")} --state-dir ${shellQuote(state + "-retry")}`;
+}
 
 async function ensureArchiveSafe(directory: string) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -133,6 +145,8 @@ async function installPrepared(
     source,
   });
 
+  if (await hasPendingMachineJoin(state)) throw new Error(await joinRecoveryMessage(root, configDirectory, state));
+
   for (const ownedPath of [
     join(root, "runtimes"),
     join(root, "releases"),
@@ -173,6 +187,8 @@ async function installPrepared(
     if (await exists(interruptedPostgresUpgrade)) {
       throw new Error(`A PostgreSQL upgrade was interrupted. See ${interruptedPostgresUpgrade} for the pre-upgrade export to restore.`);
     }
+
+    if (await hasPendingMachineJoin(state)) throw new Error(await joinRecoveryMessage(root, configDirectory, state));
 
     if (joining && (await exists(join(root, "installation.json")) || (await exists(state) && (await readdir(state)).length)))
       throw new Error("Joining requires fresh installation, config and state directories.");
@@ -244,8 +260,15 @@ async function installPrepared(
 
     if (provisioned) installation.provisioned = true;
 
+    async function publishLauncher() {
+      const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
+      await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
+      await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
+    }
+
     let migrationStarted = false;
     let serviceConfiguration: LocalConfiguration | undefined;
+    let joinStarted = false;
     let complete = false;
 
     try {
@@ -271,6 +294,9 @@ async function installPrepared(
       await privateDirectory(state);
 
       if (joining) {
+        await mkdir(pendingMachineJoinDirectory(state), { mode: 0o700 });
+        joinStarted = true;
+
         const setup = spawnSync(bun, [
           "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
           setupMode, joinFile ? "file" : "online", joinFile || joinCode || "",
@@ -433,6 +459,9 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       }).join("\n");
 
       if (machineConfiguration !== configurationText) await writePrivateFile(installation.configFile, machineConfiguration);
+
+      // Make stop available before the first joined process can be launched.
+      if (joining) await publishLauncher();
       const running = provisioned && noStart ? undefined : await startInstallation(installation);
 
       if (!joining && !provisioned && !existingConfig && shouldPromptForConfiguration(values.get("--setup-mode"))) {
@@ -461,10 +490,10 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         await stopInstallation(root, dataConfiguration.serviceStateDirectory, importData?.kit ? [] : dataConfiguration.managedServices);
       }
 
-      const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
-      await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
-      await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
+      if (!joining) await publishLauncher();
       await rm(upgradeMarker, { force: true });
+
+      if (joining) await rm(pendingMachineJoinDirectory(state), { recursive: true, force: true });
       complete = true;
 
       if (joining && running) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
@@ -484,13 +513,10 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         console.error(
           `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
         );
+      } else if (!complete && joinStarted) {
+        await stopInstallation(root).catch(() => undefined);
+        console.error(await joinRecoveryMessage(root, configDirectory, state));
       } else if (!complete) {
-        if (joining) {
-          await stopInstallation(root, state).catch(() => undefined);
-          await rm(installation.configFile, { force: true });
-          await rm(join(state, "tls"), { force: true, recursive: true });
-        }
-
         if (provisioned && !existingConfig) await rm(installation.configFile, { force: true });
         await rm(release, { recursive: true, force: true });
       }

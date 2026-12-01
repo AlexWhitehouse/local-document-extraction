@@ -13,6 +13,7 @@ import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { isNumber } from "../shared/json";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 import { withInstallationFileLock } from "./installationLock";
+import { hasPendingMachineJoin, pendingMachineJoinDirectory } from "./pendingMachineJoin";
 import { processStatus, spawnRecordedProcess } from "./recordedProcess";
 
 export type Installation = {
@@ -397,6 +398,10 @@ async function manage() {
   if (!rootArgument) throw new Error("Use the installed document-extraction launcher.");
   const root = resolve(rootArgument);
   const installation = parseInstallation(await readFile(join(root, "installation.json"), "utf8"));
+
+  if ((command === "start" || command === "run") && await hasPendingMachineJoin(installation.state)) {
+    throw new Error(`Machine join did not complete. See ${pendingMachineJoinDirectory(installation.state)} and rerun the installer for recovery instructions.`);
+  }
 
   if (["start", "doctor", "update"].includes(command) && await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists()) {
     throw new Error(`A PostgreSQL upgrade was interrupted. See ${join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)} for the pre-upgrade export to restore.`);

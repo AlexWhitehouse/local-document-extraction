@@ -138,6 +138,8 @@ If the issuing machine runs PostgreSQL or RustFS, the command restarts those ser
 
 Paste the printed installer command on the new machine within 30 minutes. It installs the same release, verifies the join listener certificate, and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
 
+An interrupted join leaves a `.pending-machine-join` directory in the state directory. Rerun the installer with the same directories to see the recovery instructions. If the launcher was published, stop the interrupted machine with the printed `stop` command. Request a fresh join code or bundle and use the fresh installation, configuration and state directories printed by the installer. If the interrupted machine registered with a custom ID, remove it from a surviving machine before reusing that ID.
+
 Allow the following connections in your firewall or overlay ACLs.
 
 | Destination | Allow traffic from |

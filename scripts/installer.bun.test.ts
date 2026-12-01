@@ -1570,6 +1570,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
   const second = joinPaths(fixture, "second");
   const third = joinPaths(fixture, "third");
   const fileJoin = joinPaths(fixture, "file");
+  const interrupted = joinPaths(fixture, "interrupted");
   const bundlePath = join(fixture, "join.bundle");
   const publicAddress = "https://documents.example.test";
 
@@ -1637,6 +1638,25 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(await Bun.file(join(second.state, "tls/services-ca.key")).exists()).toBe(false);
     expect((await command([first.launcher, "leave", "--confirm-recovery-kit"])).output).toContain("Run move-data");
 
+    const interruptedInvitation = await joinTerminal([first.launcher, "add-machine"], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    passed(interruptedInvitation);
+    const interruptedCode = printedJoinCode(interruptedInvitation.output);
+    const interruptedArgs = joinInstallArgs(interrupted, ["--join", interruptedCode]);
+    const cancelled = await joinTerminal(interruptedArgs, [["Load balancer address [", "\x03"]]);
+    expect(cancelled.answered).toBe(1);
+    expect(cancelled.code).not.toBe(0);
+    expect(await readdir(interrupted.state)).toEqual([".pending-machine-join"]);
+    expect(await Bun.file(join(interrupted.config, "config.env")).exists()).toBe(false);
+    const repeated = await command(interruptedArgs);
+    expect(repeated.code).toBe(1);
+    expect(repeated.output).toContain("An interrupted machine join was recorded");
+    expect(repeated.output).toContain("Request a fresh join code or bundle");
+    await expect(fetchJoinBundle(interruptedCode)).rejects.toThrow();
+
     const forwarded = await joinTerminal([second.launcher, "add-machine"], [
       ["Load balancer address [", "127.0.0.1\n"],
       ["Machine-to-machine address [", peer + "\n"],
@@ -1693,7 +1713,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect((await command([first.launcher, "leave"])).output).toContain("current recovery kit");
     passed(await command([first.launcher, "leave", "--confirm-recovery-kit"]));
   } finally {
-    for (const machine of [fileJoin, third, second, first]) {
+    for (const machine of [fileJoin, interrupted, third, second, first]) {
       if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
     }
   }
