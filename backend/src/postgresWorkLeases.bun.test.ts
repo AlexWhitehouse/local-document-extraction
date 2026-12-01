@@ -81,6 +81,61 @@ test("four stalled installation object deletes leave the maintenance pool availa
   }
 }, 10_000);
 
+test("forced drain holds the Workspace slot while the execution is still canceling", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, standby, store } = await prepareWork(database);
+  const { admin } = database;
+  const leases = createPostgresProcessingLeases(admin, primary, 30_000);
+  const next = createPostgresProcessingLeases(admin, standby, 30_000);
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
+  const entered = Promise.withResolvers<void>();
+  const cancellation = Promise.withResolvers<void>();
+  const acknowledge = Promise.withResolvers<void>();
+
+  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
+    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+    sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
+  } });
+  await enqueueJob(store, "interrupted");
+
+  const runner = createLocalExtractionRunner({
+    queue, leases, productStoreRegistry: registry, operations: createLocalWorkspaceProductOperations(),
+    maxWaiting: 1, pollMs: 20, renewalMs: 1_000,
+    async execute({ job, signal }) {
+      if (job.attempt === undefined || !job.claim_token) throw new Error("Document did not have an active attempt");
+      await store.claimExtractionJobForProcessing({
+        jobId: job.job_id, attempt: job.attempt, claimedAt: submittedAt, claimToken: job.claim_token,
+      });
+      signal.addEventListener("abort", () => cancellation.resolve(), { once: true });
+      entered.resolve();
+      await acknowledge.promise;
+    },
+  });
+
+  let draining: Promise<void> | undefined;
+
+  try {
+    await entered.promise;
+    draining = runner.interrupt();
+    await cancellation.promise;
+    expect(await admin.get("SELECT claimed_by FROM workspace_processing_slots WHERE workspace_id = $1", workspaceId))
+      .toEqual({ claimed_by: primary });
+    expect(await next.claim("job", 1)).toEqual([]);
+    acknowledge.resolve();
+    await draining;
+    expect(await next.claim("job", 1)).toEqual([expect.objectContaining({ job_id: "interrupted", attempt: 1 })]);
+  } finally {
+    acknowledge.resolve();
+    await draining;
+    await runner.stopClaiming();
+    await queue.close();
+    await runner.close();
+    await registry.closeAll();
+    await store.close();
+  }
+});
+
 test("the local runner gives a waiting packet the next turn after a partial sequential batch", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
   const { primary, store } = await prepareWork(database);
@@ -102,6 +157,7 @@ test("the local runner gives a waiting packet the next turn after a partial sequ
 
   const order: string[] = [];
   const second = Promise.withResolvers<void>();
+
   const runner = createLocalExtractionRunner({
     queue, leases, productStoreRegistry: registry, operations: createLocalWorkspaceProductOperations(),
     maxWaiting: 4, pollMs: 20, renewalMs: 1_000,
@@ -189,6 +245,7 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   const finished = Promise.withResolvers<void>();
+
   const configuration = {
     gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
     sequential_calls: false, supports_pdf_input: true, supports_structured_output: true,

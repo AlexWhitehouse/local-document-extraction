@@ -28,6 +28,11 @@ transport attempt. Failed or interrupted accounting remains unknown rather than
 being inferred as zero cost. Results and completion commit before notification.
 Source cleanup remains retryable through the existing retention sweep.
 
+The private run request keeps its body open after sending the task. Bun ends
+the body to cancel the Go context and keeps the response open for confirmation
+that the engine and its receipt callbacks have stopped. Forced drain waits for
+that confirmation or a bounded timeout before handing off the current attempt.
+
 The private adapter does not use a second SQLite owner. It can batch concurrent
 upload acceptance and processing mutations for one Workspace into a FULL-synchronous transaction; nested savepoints
 isolate rejected mutations. Callers receive results only after commit. This avoids

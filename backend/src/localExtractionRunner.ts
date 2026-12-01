@@ -222,6 +222,7 @@ export function createLocalExtractionRunner({
         if (entry.execution) await Promise.race([deadline.promise, Promise.allSettled([entry.execution])]);
         await release(entry);
       }));
+
       clearTimeout(timeout);
       await claimsStopped;
       const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);

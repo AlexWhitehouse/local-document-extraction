@@ -149,28 +149,40 @@ export async function startGoProcessor(
         // Long-lived control requests must not consume Bun fetch's shared 256-request
         // allowance. Model traffic is separately bounded by the Go transport.
         const result = Promise.withResolvers<void>();
+
+        const networkFailure = (error: Error) => {
+          // A broken socket during cancellation is not an acknowledgement.
+          if (!context.signal.aborted) result.reject(error);
+        };
+
         const request = httpRequest(`${origin}/run`, {
           agent: runConnections,
           method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "transfer-encoding": "chunked" },
         }, (response) => {
           if (!request.writableEnded) request.end();
-          response.on("error", result.reject);
+          response.on("error", networkFailure);
           response.on("end", () => {
             if (response.statusCode === 200) result.resolve();
             else result.reject(new Error("Go processor interrupted; durable recovery will resume unfinished work"));
           });
           response.resume();
         });
+
         let cancellationTimeout: ReturnType<typeof setTimeout> | undefined;
 
         const cancel = () => {
           // Keep the bridge and response open so Go can settle receipts and
           // acknowledge that it has unwound the provider call.
+          cancellationTimeout = setTimeout(() => {
+            const error = new Error("Go processor cancellation timed out");
+            request.destroy(error);
+            result.reject(error);
+          }, 6_000);
+
           if (!request.writableEnded) request.end();
-          cancellationTimeout = setTimeout(() => request.destroy(new Error("Go processor cancellation timed out")), 6_000);
         };
 
-        request.on("error", result.reject);
+        request.on("error", networkFailure);
         request.write(JSON.stringify({ bridge: `http://127.0.0.1:${bridge.port}/${id}`, token, workspace: context.job.workspace_id, directory }) + "\n");
         context.signal.addEventListener("abort", cancel, { once: true });
 
