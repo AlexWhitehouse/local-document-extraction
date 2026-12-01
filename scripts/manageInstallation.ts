@@ -611,7 +611,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish]");
+        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id> [--confirm-access-revoked], rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish | --cleanup]");
     }
   });
 }

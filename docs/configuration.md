@@ -71,6 +71,8 @@ By default, the app accepts connections only from its own machine. To allow acce
 
 When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
 
+Give each environment-provisioned machine a stable `DOCUMENT_EXTRACTION_MACHINE_ID` before moving data. Keep that ID when redeploying it with the destination PostgreSQL and S3 settings. For managed TLS, use the destination services host's network listener and configure the destination CA file. See [Moving to hosted services](setup.md#moving-to-hosted-services).
+
 Start waits up to 60 seconds for configured local addresses, including overlay interfaces. `status` and `doctor` report missing addresses and managed service certificates within 30 days of expiry. The services host renews its one-year certificates at startup and through a daily scheduled task. The private CA is valid for ten years. Joined machines receive its public certificate to verify service connections.
 
 ### Load balancing across machines

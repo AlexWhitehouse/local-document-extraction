@@ -80,7 +80,7 @@ export async function stageInstallationRelocation(db: PostgresDatabase, machineI
 
 export async function prepareMachineRelocation({
   db, machineId, configFile, key, stateDirectory, postgresUrl,
-}: { db: PostgresDatabase; machineId: string; configFile: string; key: Buffer; stateDirectory: string; postgresUrl: URL }) {
+}: { db: PostgresDatabase; machineId: string; configFile?: string; key: Buffer; stateDirectory: string; postgresUrl: URL }) {
   const row = await db.get<{ payload: string; published: boolean; reachable: boolean | null }>(
     "SELECT payload, published, reachable FROM installation_relocations WHERE machine_id = $1", machineId,
   );
@@ -124,6 +124,12 @@ export async function prepareMachineRelocation({
     return false;
   }
 
+  if (!configFile) {
+    console.info(`Data move ${relocation.id} was published. Redeploy this machine with the destination settings and the same machine ID.`);
+
+    return true;
+  }
+
   await stageTrust();
   const contents = await readFile(configFile, "utf8");
   const payload = vault.encrypt(machineId, JSON.stringify({ id: relocation.id, oldPostgresUrl: postgresUrl.href, data }));
@@ -145,9 +151,48 @@ export async function restartRelocatedMachine(configFile: string, entry: string,
   process.execve(process.execPath, [process.execPath, "--no-env-file", `--env-file=${configFile}`, entry], environment);
 }
 
+export function pendingRelocationMachines(db: PostgresDatabase, id: string) {
+  return db.all<{ machine_id: string }>(`
+    SELECT machine_id FROM installation_relocation_receipts
+    WHERE relocation_id = $1 AND confirmed_at IS NULL AND retired_at IS NULL ORDER BY machine_id
+  `, id);
+}
+
+export function settleMachineRelocation(db: PostgresDatabase, machineId: string, id?: string, retired = false) {
+  return db.transaction(async (tx) => {
+    const runtime = await tx.get<{ maintenance_id: string | null }>("SELECT maintenance_id FROM installation_runtime WHERE singleton FOR UPDATE");
+    const relocationId = id ?? runtime?.maintenance_id;
+
+    if (!relocationId) return false;
+
+    const receipt = await tx.run(retired
+      ? `UPDATE installation_relocation_receipts SET retired_at = COALESCE(retired_at, clock_timestamp())
+         WHERE machine_id = $1 AND relocation_id = $2
+           AND EXISTS (SELECT 1 FROM installation_machine_membership WHERE machine_id = $1 AND retired_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM machines WHERE id = $1)`
+      : `UPDATE installation_relocation_receipts SET confirmed_at = COALESCE(confirmed_at, clock_timestamp())
+         WHERE machine_id = $1 AND relocation_id = $2 AND retired_at IS NULL
+           AND EXISTS (SELECT 1 FROM machines WHERE id = $1)`, machineId, relocationId);
+
+    if (!receipt || (await pendingRelocationMachines(tx, relocationId)).length) return false;
+
+    if (runtime?.maintenance_id === relocationId) {
+      await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE singleton AND retired_at IS NULL");
+    }
+
+    return true;
+  });
+}
+
 export async function confirmMachineRelocation({
   db, machineId, configFile, key, postgresUrl,
-}: { db: PostgresDatabase; machineId: string; configFile: string; key: Buffer; postgresUrl: URL }) {
+}: { db: PostgresDatabase; machineId: string; configFile?: string; key: Buffer; postgresUrl: URL }) {
+  if (!configFile) {
+    await settleMachineRelocation(db, machineId);
+
+    return;
+  }
+
   let payload: string;
 
   try {
@@ -163,24 +208,7 @@ export async function confirmMachineRelocation({
 
   if (!destination || new URL(destination).href !== postgresUrl.href) return;
 
-  const complete = await db.transaction(async (tx) => {
-    const runtime = await tx.get<{ maintenance_id: string | null }>("SELECT maintenance_id FROM installation_runtime WHERE singleton FOR UPDATE");
-
-    if (!runtime) throw new Error("The destination installation runtime is missing.");
-
-    await tx.run(`UPDATE installation_relocation_receipts SET confirmed_at = COALESCE(confirmed_at, clock_timestamp())
-      WHERE machine_id = $1 AND relocation_id = $2`, machineId, relocation.id);
-
-    if (await tx.get("SELECT 1 FROM installation_relocation_receipts WHERE relocation_id = $1 AND confirmed_at IS NULL LIMIT 1", relocation.id)) {
-      return false;
-    }
-
-    if (runtime.maintenance_id === relocation.id) {
-      await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE singleton");
-    }
-
-    return true;
-  });
+  const complete = await settleMachineRelocation(db, machineId, relocation.id);
 
   if (!complete) return;
   const old = createPostgresMaintenanceDatabase(new URL(relocation.oldPostgresUrl));

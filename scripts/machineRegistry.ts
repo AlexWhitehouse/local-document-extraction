@@ -2,10 +2,13 @@ import { parseMachineIdentity, readLocalConfiguration } from "../backend/src/loc
 import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
 import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
 import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
+import { settleMachineRelocation } from "../backend/src/installationRelocation";
+import { reconcileManagedPostgresAccess } from "../backend/src/managedPostgresAccess";
+import { reloadManagedPostgres } from "../backend/src/localManagedServiceResources";
 import { waitForMachineAdmission } from "./machineJoinTransport";
 import { reportExportSchedule } from "./scheduledInstallationExport";
 
-const { postgresUrl, machineId, managedServices, serviceBinaryDirectory } = readLocalConfiguration();
+const { postgresUrl, machineId, machineAddress, managedServices, serviceBinaryDirectory, serviceStateDirectory } = readLocalConfiguration();
 
 if (!postgresUrl) throw new Error("PostgreSQL must be configured to manage machines.");
 
@@ -13,17 +16,39 @@ const connection = createPostgresMaintenanceDatabase(postgresUrl);
 
 const [command, argument, ...rest] = process.argv.slice(2);
 
-async function removeMachine(id: string) {
+async function removeMachine(id: string, retireRelocation = false) {
+  const receipt = await connection.db.get<{ relocation_id: string }>(`
+    SELECT relocation_id FROM installation_relocation_receipts c JOIN installation_runtime r ON r.maintenance_id = c.relocation_id
+    WHERE c.machine_id = $1 AND c.machine_id <> c.relocation_id AND r.retired_at IS NULL`, id);
+
+  if (receipt && !retireRelocation) {
+    throw new Error("This machine is participating in a data move. Fence its access to both service sets, then run remove-machine <id> --confirm-access-revoked on the destination.");
+  }
+
   const removed = await connection.db.transaction(async (tx) => {
     const revoked = await revokeMachineJoin(tx, id);
     const deregistered = await createPostgresMachineRegistry(tx).remove(id);
+    const enrolled = await tx.run("UPDATE installation_machine_membership SET retired_at = clock_timestamp() WHERE machine_id = $1 AND retired_at IS NULL", id);
 
-    return revoked || deregistered;
+    if (revoked || deregistered || receipt) await tx.run(`
+      INSERT INTO installation_machine_membership (machine_id, retired_at) VALUES ($1, clock_timestamp())
+      ON CONFLICT (machine_id) DO NOTHING`, id);
+
+    return revoked || deregistered || enrolled || Boolean(receipt);
   });
 
   const grant = await machineJoinAdmitted(connection.db, id);
 
-  if (grant?.admitted) await waitForMachineAdmission(connection.db, id, false);
+  if (grant?.admitted) {
+    if (receipt && machineAddress && managedServices.includes("postgres")) {
+      // The normal admission task cannot acquire a lease during cut-over.
+      await reconcileManagedPostgresAccess(connection.db, serviceStateDirectory, () => reloadManagedPostgres(serviceStateDirectory));
+    }
+
+    await waitForMachineAdmission(connection.db, id, false);
+  }
+
+  if (receipt) await settleMachineRelocation(connection.db, id, receipt.relocation_id, true);
 
   return removed;
 }
@@ -68,9 +93,9 @@ try {
     await reportExportSchedule(connection.db, serviceBinaryDirectory);
   } else if (command === "export-health") {
     await reportExportSchedule(connection.db, serviceBinaryDirectory);
-  } else if (command === "remove" && argument && !rest.length) {
-    if (!await removeMachine(parseMachineIdentity(argument).id)) throw new Error("No machine has that ID.");
-    console.log(`Removed machine ${argument}.`);
+  } else if (command === "remove" && argument && (!rest.length || (rest.length === 1 && rest[0] === "--confirm-access-revoked"))) {
+    if (!await removeMachine(parseMachineIdentity(argument).id, Boolean(rest.length))) throw new Error("No machine has that ID.");
+    console.log(`Removed machine ${argument}. It needs a fresh join before it can return.`);
   } else if (command === "check-leave" && rest.length <= 1 && (!rest.length || rest[0] === "--confirm-recovery-kit")) {
     await connection.db.transaction(async (tx) => {
       await lockMachineJoins(tx);
@@ -95,7 +120,7 @@ try {
   } else if (command === "leave") {
     if (machineId) await removeMachine(machineId);
   } else {
-    throw new Error("Usage: document-extraction leave [--confirm-recovery-kit] or remove-machine <id>");
+    throw new Error("Usage: document-extraction leave [--confirm-recovery-kit] or remove-machine <id> [--confirm-access-revoked]");
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Could not update the machine registry.");

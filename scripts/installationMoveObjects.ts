@@ -54,7 +54,7 @@ async function copyObject(
   }
 }
 
-async function verifyDistinctObjectStores(source: InstallationObjectStore, probe: string) {
+export async function verifyDistinctObjectStores(source: InstallationObjectStore, probe: string) {
   try {
     await source.open(probe);
   } catch (error) {
@@ -67,28 +67,13 @@ async function verifyDistinctObjectStores(source: InstallationObjectStore, probe
 }
 
 export async function measureInstallationObjectCopy(
-  source: InstallationObjectStore, target: MoveObjectStore, prefix: string, inventory: Map<string, InventoryItem>,
+  source: InstallationObjectStore, target: MoveObjectStore, prefix: string,
   directory: string, signal: AbortSignal,
 ) {
   const key = `${prefix}transfer-probe-${crypto.randomUUID()}`;
-  const candidate = [...inventory].find(([, item]) => item.size >= 256 * 1024 && item.size <= 4 * 1024 * 1024);
   const started = performance.now();
 
   try {
-    if (candidate) {
-      try {
-        const size = await copyObject(source, target, candidate[0], key, directory, signal);
-
-        const rate = Math.max(1, 1000 * size / Math.max(1, performance.now() - started));
-
-        await verifyDistinctObjectStores(source, key);
-
-        return rate;
-      } catch (error) {
-        if (!(error instanceof SourceObjectMissingError)) throw error;
-      }
-    }
-
     const file = copyPath(directory);
     const data = randomBytes(1024 * 1024);
 

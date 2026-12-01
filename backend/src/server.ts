@@ -684,7 +684,7 @@ const scheduledTasks = await startLocalScheduledTasks({
 let reconciling: Promise<void> | undefined;
 
 function reconcileRelocation() {
-  if (!runtimeReady || !configFile || shutdownObserved || relocating || reconciling) return;
+  if (!runtimeReady || shutdownObserved || relocating || reconciling) return;
   const key = configuration.modelCredentialKey;
 
   if (!key || !postgresUrl) return;
@@ -851,6 +851,7 @@ await registerWithServicesTrust(maintenancePostgres.db, trustPath, () =>
     release: coordination.release,
     machineAddress,
     hostsManagedServices: configuration.managedServices.length > 0,
+    usesServicesCa,
   }),
 );
 

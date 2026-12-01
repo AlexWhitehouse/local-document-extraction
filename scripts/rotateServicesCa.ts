@@ -31,7 +31,8 @@ async function run(args: string[]) {
     rotateServicesCa(db, configuration, args[0] === "--abort", ({ phase, waiting, error }) => {
       const report = [
         phaseMessages[phase],
-        ...(waiting ?? []).map(({ id, address }) => `  ${id}  ${address}`),
+        ...(waiting ?? []).map(({ id, address }) =>
+          `  ${id}  ${address ?? "stopped. Start it to continue, or remove it explicitly. Removed peers need a fresh join."}`),
         ...(error ? [`  ${error.message} Retrying.`] : []),
       ].join("\n");
 

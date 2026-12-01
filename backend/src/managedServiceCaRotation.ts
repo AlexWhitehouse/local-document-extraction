@@ -13,7 +13,7 @@ type Phase = "trust" | "reissue" | "reconnect" | "retire" | "abort" | "complete"
 
 type Rotation = { id: string; phase: Phase; old_ca: string | null; new_ca: string };
 
-type Machine = { id: string; address: string };
+type Machine = { id: string; address: string | null };
 
 function readRotation(db: PostgresDatabase) {
   return db.get<Rotation>("SELECT id, phase, old_ca, new_ca FROM service_ca_rotation WHERE singleton");
@@ -189,11 +189,22 @@ async function beginRotation(db: PostgresDatabase, state: string, abort: boolean
 
 async function pendingMachines(tx: PostgresDatabase, rotation: Rotation) {
   return tx.all<Machine>(`
-    SELECT m.id, m.address FROM machines m
-    WHERE NOT EXISTS (
-      SELECT 1 FROM service_ca_confirmations c WHERE c.machine_id = m.id AND c.rotation_id = $1 AND c.phase = $2
+    WITH enrolled AS (
+      SELECT machine_id AS id FROM installation_machine_membership WHERE services_ca AND retired_at IS NULL
+      UNION SELECT id FROM machines
+        WHERE NOT EXISTS (SELECT 1 FROM installation_machine_membership WHERE machine_id = machines.id)
+      UNION SELECT id FROM machine_joins WHERE registered_at IS NOT NULL AND revoked_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM installation_machine_membership WHERE machine_id = machine_joins.id)
+        AND NOT EXISTS (SELECT 1 FROM relocated_postgres_peers WHERE machine_id = machine_joins.id AND revoked_at IS NOT NULL)
+      UNION SELECT machine_id FROM relocated_postgres_peers WHERE revoked_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM installation_machine_membership WHERE machine_id = relocated_postgres_peers.machine_id)
     )
-    ORDER BY m.id
+    SELECT e.id, m.address FROM enrolled e LEFT JOIN machines m
+      ON m.id = e.id AND m.last_seen_at >= clock_timestamp() - interval '45 seconds'
+    WHERE NOT EXISTS (
+      SELECT 1 FROM service_ca_confirmations c WHERE c.machine_id = e.id AND c.rotation_id = $1 AND c.phase = $2
+    )
+    ORDER BY e.id
   `, rotation.id, rotation.phase);
 }
 
