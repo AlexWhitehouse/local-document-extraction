@@ -1,25 +1,20 @@
-import { spawnSync } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { ManagedService } from "../backend/src/localConfiguration";
 import {
-  managedProcessEnvironment, managedServicePidFile, parseManagedProcessIdentity, readManagedServiceProcess,
+  managedServicePidFile, readManagedServiceProcess,
 } from "../backend/src/localManagedServiceResources";
 import { hasFilesystemErrorCode } from "../backend/src/localStatePaths";
+import { withInstallationFileLock } from "./installationLock";
+import { processStatus } from "./recordedProcess";
 
-function processStatus(pid: number) {
-  const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "stat=,lstart=,command="], {
-    encoding: "utf8", env: managedProcessEnvironment,
-  });
-
-  const line = /^(\S+)\s+(.+)$/.exec(result.stdout?.trim() ?? "");
-  const identity = line ? parseManagedProcessIdentity(line[2]!) : undefined;
-
-  if (result.status === 0 && line && identity) return { ...identity, exited: /[ZEX]/.test(line[1]!), pid };
+export function withManagedServicesLock<T>(state: string, action: () => Promise<T>) {
+  return withInstallationFileLock(join(state, "services/.management.flock"),
+    "Could not acquire the managed services lock. Another service start or stop may be running.", action);
 }
 
-export function managedServiceStartTime(pid: number) {
+function managedServiceStartTime(pid: number) {
   const current = processStatus(pid);
 
   if (current && !current.exited) return current.startedAt;
@@ -74,17 +69,26 @@ export async function preparePostgresLocks(state: string, socketLock: string) {
 }
 
 export async function stopManagedServices(state: string, services: readonly ManagedService[] = ["objects", "postgres"]) {
-  for (const service of services) {
-    const running = runningService(state, service);
+  if (!services.length || !existsSync(join(state, "services"))) return;
 
-    if (!running) continue;
-    const { pid, startedAt } = running;
-    process.kill(pid, service === "postgres" ? "SIGINT" : "SIGTERM");
+  await withManagedServicesLock(state, async () => {
+    for (const service of services) {
+      const running = runningService(state, service);
 
-    for (let attempt = 0; attempt < 150 && managedServiceStartTime(pid) === startedAt; attempt += 1) await Bun.sleep(200);
+      if (!running) continue;
+      const { pid, startedAt } = running;
 
-    if (managedServiceStartTime(pid) === startedAt) throw new Error(`Graceful shutdown of ${service} is still pending.`);
+      try {
+        process.kill(pid, service === "postgres" ? "SIGINT" : "SIGTERM");
+      } catch (error) {
+        if (!hasFilesystemErrorCode(error, "ESRCH")) throw error;
+      }
 
-    if (service === "objects") await rm(managedServicePidFile(state, service), { force: true });
-  }
+      for (let attempt = 0; attempt < 150 && managedServiceStartTime(pid) === startedAt; attempt += 1) await Bun.sleep(200);
+
+      if (managedServiceStartTime(pid) === startedAt) throw new Error(`Graceful shutdown of ${service} is still pending.`);
+
+      if (service === "objects") await rm(managedServicePidFile(state, service), { force: true });
+    }
+  });
 }

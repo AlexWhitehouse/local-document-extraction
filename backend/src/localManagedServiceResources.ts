@@ -16,7 +16,10 @@ export function parseManagedProcessIdentity(line: string) {
   if (!match) return undefined;
   const startedAt = Date.parse(`${match[1]} UTC`) / 1000;
 
-  if (Number.isFinite(startedAt)) return { startedAt, command: match[2]! };
+  // A recorded process can still be in the startup gate immediately before exec.
+  const command = match[2]!.replace(/^\/bin\/sh -c .*? document-extraction-start /, "");
+
+  if (Number.isFinite(startedAt)) return { startedAt, command };
 }
 
 type ProcessIdentity = NonNullable<ReturnType<typeof parseManagedProcessIdentity>>;

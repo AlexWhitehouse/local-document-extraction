@@ -7,11 +7,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
-import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { isNumber } from "../shared/json";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
+import { withInstallationFileLock } from "./installationLock";
+import { processStatus, spawnRecordedProcess } from "./recordedProcess";
 
 export type Installation = {
   root: string;
@@ -25,9 +27,9 @@ export type Installation = {
   provisioned?: boolean;
 };
 
-type Running = { pid: number; server: string; origin: string; drainTimeoutMs?: number };
+type Running = { pid: number; server: string; startedAt?: number; origin?: string; drainTimeoutMs?: number };
 
-type Readiness = Pick<Running, "origin" | "drainTimeoutMs">;
+type Readiness = { origin: string; drainTimeoutMs?: number };
 
 export const UPGRADE_INCOMPLETE_FILE = "upgrade-incomplete.json";
 
@@ -67,7 +69,7 @@ function isInstallation(value: unknown): value is Installation {
 
 function isRunning(value: unknown): value is Running {
   return (
-    isReadiness(value) &&
+    value !== null && typeof value === "object" &&
     "pid" in value &&
     typeof value.pid === "number" &&
     Number.isSafeInteger(value.pid) &&
@@ -75,13 +77,20 @@ function isRunning(value: unknown): value is Running {
     "server" in value &&
     typeof value.server === "string" &&
     value.server.length > 0 &&
-    value.origin.length > 0
+    (!("startedAt" in value) || (isNumber(value.startedAt) && Number.isSafeInteger(value.startedAt) && value.startedAt > 0)) &&
+    (!("origin" in value) || (isReadiness(value) && value.origin.length > 0)) &&
+    ("startedAt" in value || "origin" in value) &&
+    isDrainTimeout(value)
   );
 }
 
-function isReadiness(value: unknown): value is Readiness {
-  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string" &&
+function isDrainTimeout(value: unknown): value is Pick<Readiness, "drainTimeoutMs"> {
+  return value !== null && typeof value === "object" &&
     (!("drainTimeoutMs" in value) || (isNumber(value.drainTimeoutMs) && Number.isSafeInteger(value.drainTimeoutMs) && value.drainTimeoutMs > 0));
+}
+
+function isReadiness(value: unknown): value is Readiness {
+  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string" && isDrainTimeout(value);
 }
 
 function isHealthyService(value: unknown): value is { ok: true; service: "document-extraction-api" } {
@@ -108,27 +117,9 @@ export async function privateDirectory(path: string) {
 
 export async function withManagementLock<T>(root: string, action: () => Promise<T>): Promise<T> {
   await privateDirectory(root);
-  const lock = join(root, "management.lock");
 
-  try {
-    await mkdir(lock, { mode: 0o700 });
-  } catch (error) {
-    if (!hasSystemErrorCode(error, "EEXIST")) throw error;
-    const holder = Number(await readFile(join(lock, "pid"), "utf8").catch(() => "0"));
-
-    if (!holder || processExists(holder))
-      throw new Error("Another installation/management command holds the installation lock.", { cause: error });
-    await rm(lock, { recursive: true });
-    await mkdir(lock, { mode: 0o700 });
-  }
-
-  await writeFile(join(lock, "pid"), String(process.pid), { mode: 0o600 });
-
-  try {
-    return await action();
-  } finally {
-    await rm(lock, { recursive: true, force: true });
-  }
+  return await withInstallationFileLock(join(root, "management.flock"),
+    "Could not acquire the installation lock. Another installation or management command may be running.", action);
 }
 
 function processExists(pid: number) {
@@ -155,17 +146,11 @@ export async function runningInstallation(root: string): Promise<Running | null>
     .catch(() => null);
 
   if (!isRunning(running) || !processExists(running.pid)) return null;
+  const current = processStatus(running.pid);
 
-  const result = spawnSync("ps", ["-ww", "-p", String(running.pid), "-o", "stat=", "-o", "command="], {
-    encoding: "utf8",
-  });
+  if (!current || current.exited || (running.startedAt !== undefined && current.startedAt !== running.startedAt)) return null;
 
-  const processState = result.stdout.trim().split(/\s+/)[0] || "";
-
-  // macOS briefly reports an exiting process with E; Linux/macOS use Z for zombies.
-  if (result.status !== 0 || !processState || /[ZEX]/.test(processState)) return null;
-
-  if (!result.stdout.includes(running.server))
+  if (!current.command.endsWith(` ${running.server}`))
     throw new Error("Saved process ID belongs to a different process; refusing to signal it. Inspect running.json.");
 
   return running;
@@ -245,7 +230,7 @@ async function assertReady(origin: string) {
   }
 }
 
-export async function startInstallation(installation: Installation): Promise<Running> {
+export async function startInstallation(installation: Installation): Promise<Running & Readiness> {
   const existing = await runningInstallation(installation.root);
   runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
 
@@ -262,46 +247,23 @@ export async function startInstallation(installation: Installation): Promise<Run
   }
 }
 
-async function startApplication(installation: Installation): Promise<Running> {
+async function startApplication(installation: Installation): Promise<Running & Readiness> {
   const existing = await runningInstallation(installation.root);
 
-  if (existing) {
+  if (existing?.origin) {
     await assertReady(existing.origin);
 
-    return existing;
+    return { ...existing, origin: existing.origin };
   }
 
-  const server = join(installation.release, "backend/src/server.ts");
   const logPath = join(installation.root, "server.log");
-
-  const log = await open(
-    logPath,
-    constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY | constants.O_NOFOLLOW,
-    0o600,
-  );
-
-  let child: ReturnType<typeof spawn>;
-
-  try {
-    child = spawn(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server], {
-      cwd: installation.release,
-      env: applicationEnvironment(installation),
-      detached: true,
-      stdio: ["ignore", log.fd, log.fd],
-    });
-  } finally {
-    await log.close();
-  }
-
-  let spawnError: Error | undefined;
-  child.on("error", (error) => {
-    spawnError = error;
-  });
-  let ready: Running | undefined;
+  // A previous launcher can die while the application is still starting.
+  const { saved: running, child } = existing ? { saved: existing, child: undefined } : await launchApplication(installation, logPath);
+  let ready = false;
 
   try {
     for (let attempt = 0; attempt < 150; attempt += 1) {
-      if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+      if (!await runningInstallation(installation.root)) {
         throw new Error(
           `Server did not start. Check ${logPath}; another application may already use the configured port.`,
         );
@@ -314,15 +276,14 @@ async function startApplication(installation: Installation): Promise<Running> {
         const readiness = JSON.parse(match[1]!);
 
         if (!isReadiness(readiness)) throw new Error("Server readiness message is invalid.");
-        const { origin } = readiness;
-        await assertReady(origin);
-        ready = { pid: child.pid!, server, origin };
+        await assertReady(readiness.origin);
+        const completed = { ...running, origin: readiness.origin };
 
-        if (readiness.drainTimeoutMs !== undefined) ready.drainTimeoutMs = readiness.drainTimeoutMs;
-        await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(ready)}\n`);
-        child.unref();
+        if (readiness.drainTimeoutMs !== undefined) completed.drainTimeoutMs = readiness.drainTimeoutMs;
+        await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(completed)}\n`);
+        ready = true;
 
-        return ready;
+        return completed;
       }
 
       await pause(200);
@@ -330,10 +291,27 @@ async function startApplication(installation: Installation): Promise<Running> {
 
     throw new Error(`Server readiness timed out. Check ${logPath}.`);
   } finally {
-    if (!ready) {
-      child.kill("SIGTERM");
-      child.unref();
-    }
+    if (!ready) child?.kill("SIGTERM");
+  }
+}
+
+async function launchApplication(installation: Installation, logPath: string) {
+  const server = join(installation.release, "backend/src/server.ts");
+  const env = applicationEnvironment(installation);
+  const configured = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
+  const { drainTimeoutMs } = readLocalConfiguration({ environment: { ...env, ...configured } });
+  const log = await open(logPath, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+
+  try {
+    return await spawnRecordedProcess(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server],
+      { cwd: installation.release, env, log: log.fd }, async (pid, startedAt) => {
+        const pending = { pid, server, startedAt, drainTimeoutMs };
+        await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(pending)}\n`);
+
+        return pending;
+      });
+  } finally {
+    await log.close();
   }
 }
 
@@ -366,7 +344,7 @@ export async function stopApplication(root: string) {
   while (performance.now() < deadline) {
     // Identity was verified before our only signal. Linux may clear argv while
     // exiting, so command text is no longer a reliable shutdown observation.
-    if (processFinished(running.pid)) {
+    if (processFinished(running.pid) || (running.startedAt !== undefined && processStatus(running.pid)?.startedAt !== running.startedAt)) {
       await rm(join(root, "running.json"), { force: true });
 
       return;
@@ -573,7 +551,8 @@ async function manage() {
           runApplicationCommand(installation, "scripts/machineRegistry.ts", ["status"]);
         } else process.exitCode = 3;
 
-        if (running) console.log(`Running: ${running.origin} (PID ${running.pid})`);
+        if (running?.origin) console.log(`Running: ${running.origin} (PID ${running.pid})`);
+        else if (running) console.log(`Application starting (PID ${running.pid}).`);
         else {
           console.log("Application stopped.");
           process.exitCode = 3;
@@ -588,9 +567,9 @@ async function manage() {
         runApplicationCommand(installation, "scripts/machineRegistry.ts", ["export-health"]);
         const running = await runningInstallation(root);
 
-        if (running) await assertReady(running.origin);
+        if (running?.origin) await assertReady(running.origin);
         console.log(
-          `Installation checks passed. Application ${running ? "running" : "stopped"}.\nConfig: ${installation.configFile}\nState: ${installation.state}`,
+          `Installation checks passed. Application ${running?.origin ? "running" : running ? "starting" : "stopped"}.\nConfig: ${installation.configFile}\nState: ${installation.state}`,
         );
         break;
       }

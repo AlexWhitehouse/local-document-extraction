@@ -446,7 +446,7 @@ describe("macOS/Linux release installer", () => {
     }
   }, 180_000);
 
-  test("a PID write failure reaps the new RustFS child and leaves existing PostgreSQL running", async () => {
+  test("a conflicting PID record keeps RustFS behind its startup gate and leaves existing PostgreSQL running", async () => {
     const fixture = await mkdtemp(join(temporary, "service-rollback-"));
     const binaryDirectory = join(fixture, "bin");
     const objectDirectory = join(fixture, "services/objects");
@@ -472,7 +472,7 @@ describe("macOS/Linux release installer", () => {
 
       const result = await serviceCommand("start");
       expect(result.code).toBe(1);
-      expect(result.output).toContain("EACCES");
+      expect(result.output).toContain("EEXIST");
       expect(result.output).toContain("rustfs.pid");
       expect((await serviceCommand("status", "postgres")).output).toContain("PostgreSQL: running");
       await Bun.sleep(100);
