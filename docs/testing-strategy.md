@@ -6,7 +6,7 @@ Tests must fail when behavior required by a user or operator breaks. They must s
 
 Select the broadest level that clearly verifies the behavior:
 
-1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, PostgreSQL, and filesystem together. Only the model gateway uses a fake.
+1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, PostgreSQL, S3-compatible storage and temporary files together. Only the model gateway uses a fake.
 2. **HTTP integration tests** (`backend/src/*.bun.test.ts`) verify API behavior, permissions, and errors. They also cover cases that are difficult to reach in a browser.
 3. **Focused tests** verify complex state changes, parsing, security rules, concurrency, and recovery. Use them when a smaller test makes the rule clearer. Frontend component and hook tests use `*.test.js(x)` files beside the code.
 
@@ -44,16 +44,19 @@ Negative checks remain useful for security and validation rules. For example, in
 | --- | --- |
 | `bun run test:tooling` | CSS token policy, production dependency boundaries and Source storage setup. |
 | `bun run test` | Tooling, backend and frontend test suites. |
+| `bun run test:services` | Managed PostgreSQL and RustFS, multi-machine coordination and installation export, restore and moves. |
 | `bun run --cwd frontend test:coverage` | Frontend tests, failing if coverage drops below `frontend/coverage-baseline.json`. |
 | `bun run test:e2e` | Builds the frontend and runs the browser journeys (see [e2e/README.md](../e2e/README.md)). |
 | `bun run ci:quality` | Tooling tests, typecheck, lint, build and both runtime coverage suites with evidence on Ubuntu and macOS. |
 | `bun run ci` | `ci:quality` plus the browser journeys. In GitHub Actions the journeys run separately, on Ubuntu only. |
 
+Before running backend tests, start development PostgreSQL and RustFS with `bun run services` and build the Go binaries with `bun run build:go`. Use `BACKEND_TEST_SERVICES_CONFIG_FILE` to select an existing services configuration. A linked worktree can reuse the main checkout’s default configuration. Missing services fail the integration tests.
+
 The [backend README](../backend/README.md#tests) lists backend commands for quiet output, changed-file tests, and repeated tests that detect intermittent failures.
 
 CI runs quality checks, browser journeys, Go race checks, and release packaging concurrently. Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
 
-The backend coverage run includes the complete suite and real-process smoke test. Frontend coverage also executes the complete frontend suite. Neither needs an additional ordinary test run in CI. GitHub Actions runs tooling tests, typecheck, lint, build, and both coverage suites as separate steps: once dependencies are installed, each runs even if an earlier check failed, unless the job is cancelled. Every failed check still fails the job. Artifact uploads run after successful or failed evidence generation and skip suites that never started. The local `ci:quality` command stops at the first failure.
+The backend coverage run includes the complete suite, including the three services suites and the real-process smoke test. Its JUnit report must contain zero skipped tests. Frontend coverage also executes the complete frontend suite. Neither needs an additional ordinary test run in CI. GitHub Actions runs tooling tests, typecheck, lint, build, and both coverage suites as separate steps: once dependencies are installed, each runs even if an earlier check failed, unless the job is cancelled. Every failed check still fails the job. Artifact uploads run after successful or failed evidence generation and skip suites that never started. The local `ci:quality` command stops at the first failure.
 
 Worker-count benchmarks and randomized backend repetition run on the weekly schedule or when the CI workflow is dispatched manually. They do not run for PRs or when the Release workflow calls CI, including manual releases.
 
