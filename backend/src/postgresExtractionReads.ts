@@ -265,7 +265,7 @@ function listEntries(db: PostgresDatabase, input: DocumentListQuery) {
        ORDER BY j.created_at DESC, j.id DESC LIMIT $7
      ), packets AS (
        SELECT 'packet' AS kind, p.id, p.created_at, 'packet:' || p.id AS entry_id
-       FROM document_packets p WHERE ${packets} AND ${entryBoundary("p", "packet:", input.cursor)}
+       FROM document_packets p WHERE NOT p.deletion_requested AND ${packets} AND ${entryBoundary("p", "packet:", input.cursor)}
        ORDER BY p.created_at DESC, p.id DESC LIMIT $7
      ) SELECT * FROM standalone UNION ALL SELECT * FROM packets
      ORDER BY created_at DESC, entry_id DESC LIMIT $7`,
