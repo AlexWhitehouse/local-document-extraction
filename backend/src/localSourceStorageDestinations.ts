@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { isJsonObject, isString, parseJson } from "../../shared/json";
@@ -179,6 +179,7 @@ export function createLocalSourceStorageDestinations({
     save: ({ workspaceId, location, credentials, expectedRevision }) =>
       database.forWorkspace(workspaceId)
         .transaction(async (database) => {
+          await assertLivePostgresWorkspace(database, workspaceId);
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
 
@@ -208,6 +209,7 @@ export function createLocalSourceStorageDestinations({
     clear: ({ workspaceId, expectedRevision }) =>
       database.forWorkspace(workspaceId)
         .transaction(async (database) => {
+          await assertLivePostgresWorkspace(database, workspaceId);
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
 
@@ -237,6 +239,7 @@ export function createLocalSourceStorageDestinations({
       return destinations;
     },
     repairCredentials: ({ destination, credentials }) => database.forWorkspace(destination.workspaceId).transaction(async (tx) => {
+      await assertLivePostgresWorkspace(tx, destination.workspaceId);
       await tx.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", destination.workspaceId);
 
       return await tx.run(

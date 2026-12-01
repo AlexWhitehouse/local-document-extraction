@@ -105,7 +105,7 @@ export function createPostgresWorkspaceModelConfigurationStore(workspace: Return
   }
 
   return {
-    get: () => workspace.transaction((client) => readConfiguration(postgresDatabase(client))),
+    get: () => workspace.read((client) => readConfiguration(postgresDatabase(client))),
     put: (input: ModelConfigurationInput, receipt?: ModelConfigurationReceipt) => mutate(async (database) => {
       await lockRevision(database);
       const current = await readConfiguration(database);

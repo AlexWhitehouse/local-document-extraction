@@ -140,7 +140,7 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
   return {
     processingRoundPending: (jobId: string, packet: boolean) =>
-      transaction(async (db) => Boolean(await db.get(packet
+      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(packet
         ? "SELECT 1 FROM document_packets WHERE id = $1 AND round_pending"
         : "SELECT 1 FROM document_routing WHERE job_id = $1 AND round_pending", jobId))),
     lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>

@@ -50,10 +50,13 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
 
+  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
+
   return {
-    getDocumentRoutings: (jobIds: readonly string[]) => transaction((db) => readPostgresRoutings(db, jobIds)),
-    getDocumentRouting: (jobId: string) => transaction((db) => readRouting(db, jobId)),
-    getRoutingCandidates: (tags: string[]) => transaction((db) => readCandidates(db, tags)),
+    getDocumentRoutings: (jobIds: readonly string[]) => read((db) => readPostgresRoutings(db, jobIds)),
+    getDocumentRouting: (jobId: string) => read((db) => readRouting(db, jobId)),
+    getRoutingCandidates: (tags: string[]) => read((db) => readCandidates(db, tags)),
     claimRoutingRound: (input: Parameters<DocumentProcessingStore["claimRoutingRound"]>[0]) =>
       transaction(async (db) => {
         const job = await lockRoutingJob(db, input.jobId);

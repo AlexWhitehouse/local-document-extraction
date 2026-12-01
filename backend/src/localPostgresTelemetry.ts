@@ -48,7 +48,7 @@ export function createLocalPostgresTelemetry(pool: Pool) {
       const values = [crypto.randomUUID(), mail.occurred_at, mail.to, mail.subject, mail.action_url, JSON.stringify(mail)];
 
       if (workspaceId) {
-        await bindPostgresWorkspace(pool, workspaceId).transaction(async (client) => {
+        await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (client) => {
           if (!await lockLivePostgresWorkspace(postgresDatabase(client), workspaceId)) return;
           await client.query(
             "INSERT INTO workspace_mail (id, occurred_at, recipient, subject, action_url, message) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -63,7 +63,7 @@ export function createLocalPostgresTelemetry(pool: Pool) {
       }
     },
     async appendAnalytics(workspaceId: string, lines: string[]) {
-      await bindPostgresWorkspace(pool, workspaceId).transaction(async (client) => {
+      await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (client) => {
         if (!await lockLivePostgresWorkspace(postgresDatabase(client), workspaceId)) return;
         await client.query(`
           INSERT INTO product_analytics (occurred_at, event)

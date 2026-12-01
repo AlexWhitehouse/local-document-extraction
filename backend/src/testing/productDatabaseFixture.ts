@@ -62,7 +62,7 @@ export function createLocalWorkspaceProductStoreRegistry({ stateDirectory }: { s
 }
 
 export function withTestProductDatabase<T>({ stateDirectory, workspaceId }: TestProductLocation, work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) {
-  return bindPostgresWorkspace(testProductDatabase(stateDirectory).pool, workspaceId).transaction((client) => work(postgresDatabase(client)));
+  return bindPostgresWorkspace(testProductDatabase(stateDirectory).pool, workspaceId).cleanupTransaction((client) => work(postgresDatabase(client)));
 }
 
 type QueryParameters = Parameters<ReturnType<typeof postgresDatabase>["run"]> extends [string, ...infer Rest] ? Rest : never;

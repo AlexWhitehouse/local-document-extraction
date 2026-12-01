@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { PostgresDatabase } from "../postgresConnection";
+import { assertLivePostgresWorkspace, lockLivePostgresWorkspace, type PostgresDatabase } from "../postgresConnection";
 import { z } from "zod";
 import { HttpError } from "../lib/http";
 import type { LocalWorkspaceControl, LocalWorkspace } from "../localWorkspaceControl";
@@ -103,9 +103,12 @@ export function createMcpGrantStore(database: PostgresDatabase, requireEmailVeri
     actor: DelegatedActor; action: string; requestId: string; outcome: string;
     targetId?: string; approvalId?: string;
   }): Promise<void> {
-    await database.forWorkspace(input.actor.workspaceId).run(`INSERT INTO mcp_security_activity
+    await database.forWorkspace(input.actor.workspaceId).transaction(async (tx) => {
+      if (!await lockLivePostgresWorkspace(tx, input.actor.workspaceId)) return;
+      await tx.run(`INSERT INTO mcp_security_activity
       (id,user_id,client_id,grant_id,workspace_id,action,target_id,request_id,approval_id,outcome,created_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, randomUUID(), input.actor.userId, input.actor.clientId, input.actor.grantId, input.actor.workspaceId, input.action, input.targetId ?? null, input.requestId, input.approvalId ?? null, input.outcome, new Date().toISOString());
+    });
   }
 
   async function revoke(id: string, userId: string, workspaceId?: string): Promise<void> {
@@ -143,9 +146,12 @@ export function createMcpGrantStore(database: PostgresDatabase, requireEmailVeri
         throw new HttpError(409, "mcp_consent_consumed", "This request was already used. Connect the app again.");
       }
 
-      await database.forWorkspace(input.workspaceId).run(`INSERT INTO mcp_grants
+      await database.forWorkspace(input.workspaceId).transaction(async (tx) => {
+        await assertLivePostgresWorkspace(tx, input.workspaceId);
+        await tx.run(`INSERT INTO mcp_grants
         (id,user_id,session_id,client_id,client_name,client_uri,workspace_id,scopes_json,query_hash,created_at,expires_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, id, input.userId, input.sessionId, input.clientId, input.clientName, input.clientUri, input.workspaceId, JSON.stringify(input.scopes), queryHash, now, new Date(Date.now() + 30 * 86400_000).toISOString());
+      });
 
       return await active(id, input.workspaceId);
     },

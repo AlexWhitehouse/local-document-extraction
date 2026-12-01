@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { SourceStaging } from "../sourceFileStore";
 import { SourceObjectUnavailableError } from "../s3SourceObjectStore";
-import type { PostgresDatabase } from "../postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "../postgresConnection";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { parseLocalMultipartSubmission } from "../localMultipartSubmission";
@@ -76,6 +76,7 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
     },
     create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
       return database.forWorkspace(actor.workspaceId).transaction(async (database) => {
+        await assertLivePostgresWorkspace(database, actor.workspaceId);
         await database.run("SELECT pg_advisory_xact_lock(114758413, 3)");
 
         const now = new Date().toISOString();

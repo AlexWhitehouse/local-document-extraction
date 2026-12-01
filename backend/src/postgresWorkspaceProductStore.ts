@@ -67,7 +67,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
         return true;
       }),
     documentDeletionPending: (input: { id: string; packet: boolean }) =>
-      transaction(async (db) => Boolean(await db.get(
+      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(
         "SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2", input.id, input.packet,
       ))),
     finishDocumentDeletion: (input: { id: string; packet: boolean; claimToken: string }) =>

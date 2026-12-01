@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { PostgresDatabase } from "../postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "../postgresConnection";
 import { isJsonObject, parseJson, type JsonObject, type JsonValue } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import type { DelegatedActor } from "./grants";
@@ -64,6 +64,7 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
     transaction: database.transaction,
     recover(actor: DelegatedActor, id: string, result: JsonObject) {
       return database.transaction(async (database) => {
+        await assertLivePostgresWorkspace(database, actor.workspaceId);
         const saved = await get(id);
 
         if (!saved || saved.grant_id !== actor.grantId || saved.workspace_id !== actor.workspaceId) throw new HttpError(404, "not_found", "Operation not found.");
@@ -80,26 +81,30 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
 
       return row ? operation(row) : null;
     },
-    async prepare(actor: DelegatedActor, action: string, key: string, input: JsonObject, approval: boolean): Promise<McpOperation> {
+    prepare(actor: DelegatedActor, action: string, key: string, input: JsonObject, approval: boolean): Promise<McpOperation> {
       const hash = mcpInputHash(input);
 
-      const inserted = await database.get<OperationRow>(`INSERT INTO mcp_operations
+      return database.transaction(async (database) => {
+        await assertLivePostgresWorkspace(database, actor.workspaceId);
+
+        const inserted = await database.get<OperationRow>(`INSERT INTO mcp_operations
         (id,grant_id,workspace_id,action,idempotency_key,input_hash,input_json,status,approval,created_at,expires_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10)
         ON CONFLICT (grant_id, workspace_id, action, idempotency_key) DO NOTHING
         RETURNING ${operationFields}`, randomUUID(), actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
 
-      // Read in a separate statement so READ COMMITTED can see the winning insert.
-      const saved = inserted ?? await database.get<OperationRow>(
-        `SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`,
-        actor.grantId, actor.workspaceId, action, key,
-      );
+        // Read in a separate statement so READ COMMITTED can see the winning insert.
+        const saved = inserted ?? await database.get<OperationRow>(
+          `SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`,
+          actor.grantId, actor.workspaceId, action, key,
+        );
 
-      if (!saved) throw new Error("MCP operation was not persisted");
+        if (!saved) throw new Error("MCP operation was not persisted");
 
-      if (saved.input_hash !== hash) throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
+        if (saved.input_hash !== hash) throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
 
-      return operation(saved);
+        return operation(saved);
+      });
     },
     async claim(id: string): Promise<(() => void) | null> {
       if (!leases) throw new Error("MCP execution requires a machine lease");

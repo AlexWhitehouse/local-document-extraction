@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { assertLivePostgresWorkspace, lockLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
@@ -57,7 +57,7 @@ export class SourceObjectMoveRunningError extends Error {}
 
 class DestinationCopyUnavailable extends Error {}
 
-type MoveProgress = Pick<SourceObjectMove, "id" | "pass" | "cursor_kind" | "cursor_id" | "attempts">;
+type MoveProgress = Pick<SourceObjectMove, "id" | "workspace_id" | "pass" | "cursor_kind" | "cursor_id" | "attempts">;
 
 type AdvanceMove = {
   move: MoveProgress;
@@ -175,6 +175,7 @@ export function createLocalSourceObjectMoves({
     start: ({ workspaceId, targetId, total, userId }) =>
       database.forWorkspace(workspaceId)
         .transaction(async (database) => {
+          await assertLivePostgresWorkspace(database, workspaceId);
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
 
           if (
@@ -208,7 +209,11 @@ export function createLocalSourceObjectMoves({
     advance: async (input, claim) => {
       const workspace = await forMove(input.move.id);
 
-      return await workspace?.transaction((db) => advance(db, input, claim)) ?? false;
+      return await workspace?.transaction(async (db) => {
+        if (!await lockLivePostgresWorkspace(db, input.move.workspace_id)) return false;
+
+        return advance(db, input, claim);
+      }) ?? false;
     },
     repeat: ({ move, nextAttemptAt }, claim) => update(
       move, claim, "pass = pass + 1, waiting = 0, cursor_kind = NULL, cursor_id = NULL, next_attempt_at = $9", nextAttemptAt,
@@ -221,6 +226,8 @@ export function createLocalSourceObjectMoves({
     ),
     beginItem: ({ destinationId, byteSize, ...item }, claim) =>
       database.forWorkspace(item.workspace_id).transaction(async (database) => {
+        if (!await lockLivePostgresWorkspace(database, item.workspace_id)) return false;
+
         if (!await lockScheduledItem(database, item.move_id, claim)) return false;
         await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.old_local_key, item.created_at);
@@ -240,6 +247,8 @@ export function createLocalSourceObjectMoves({
     promoteItem: async (item, replace, { move, bytes }, claim) => {
       try {
         return await database.forWorkspace(item.workspace_id).transaction(async (database) => {
+          if (!await lockLivePostgresWorkspace(database, item.workspace_id)) return false;
+
           if (!await lockItem(database, item, claim)) return false;
 
           const preparing = await database.get(

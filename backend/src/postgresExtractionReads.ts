@@ -64,7 +64,7 @@ async function readJobResults(db: PostgresDatabase, jobId: string): Promise<Loca
 
 export function createPostgresExtractionReadStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
+    return workspace.read((client) => work(postgresDatabase(client)));
   }
 
   async function readSummary(db: PostgresDatabase, jobId: string) {

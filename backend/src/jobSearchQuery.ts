@@ -489,9 +489,9 @@ async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): 
 
 export function createPostgresJobSearchStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   return {
-    getSearchFields: () => workspace.transaction(async (client) => ({ templates: await readPostgresSearchFields(postgresDatabase(client)) })),
-    getSearchCatalog: () => workspace.transaction((client) => readPostgresSearchCatalog(postgresDatabase(client))),
+    getSearchFields: () => workspace.read(async (client) => ({ templates: await readPostgresSearchFields(postgresDatabase(client)) })),
+    getSearchCatalog: () => workspace.read((client) => readPostgresSearchCatalog(postgresDatabase(client))),
     searchExtractionJobs: (input: JobSearchInput) =>
-      workspace.transaction((client) => searchPostgresJobs(postgresDatabase(client), input)),
+      workspace.read((client) => searchPostgresJobs(postgresDatabase(client), input)),
   };
 }
