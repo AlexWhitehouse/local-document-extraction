@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { createLocalApplication } from "./localApplication";
 import type { LocalSession } from "./localAuth";
+import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
 test("only a direct application admin session can read installation status", async () => {
   let session: LocalSession | null = null;
@@ -48,4 +50,11 @@ test("only a direct application admin session can read installation status", asy
   expect(await failed.json()).toEqual({
     error: { code: "machine_unavailable", message: "Installation status is temporarily unavailable" },
   });
+});
+
+test("installation status reads machines, maintenance and the export schedule from PostgreSQL", async () => {
+  await using database = await createTestControlDatabase();
+  const status = await createPostgresMachineRegistry(database.admin).installationStatus();
+
+  expect(status).toEqual({ maintenance: false, move_state: "idle", machines: [], scheduled_export: null });
 });
