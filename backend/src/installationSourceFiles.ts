@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createS3SourceObjectStore, SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
@@ -111,12 +112,19 @@ export function createInstallationSourceFiles({
     if (created && await cache.pin(entry, path)) return true;
 
     if (key.endsWith("/source.retained")) return false;
-    const value = await bytes(key);
 
-    if (!value) return false;
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(path, new Uint8Array(value), { mode: 0o600 });
-    await cache.remember(entry, path, value.byteLength, cacheRevision).catch(() => {});
+    try {
+      const object = await objects.open(entry.key);
+      const size = await writeBoundedSourceStream(object.stream(), path, object.size);
+
+      if (size !== object.size) throw new Error("Source size changed while downloading");
+      await cache.remember(entry, path, size, cacheRevision).catch(() => {});
+    } catch (error) {
+      await rm(path, { force: true });
+
+      if (error instanceof SourceObjectMissingError) return false;
+      throw error;
+    }
 
     return true;
   };
@@ -132,11 +140,18 @@ export function createInstallationSourceFiles({
 
       try {
         if (!await fileFor(key, packedPath, cacheRevision)) return { path, identity: key };
-        const packed = unpackPdfView(await Bun.file(packedPath).arrayBuffer());
+        const packed = Bun.file(packedPath);
+        const header = await readPackedViewHeader(packed);
+        const size = packed.size - header.offset;
 
-        await writeFile(path, packed.pdf, { mode: 0o600 });
+        try {
+          await writeBoundedSourceStream(packed.slice(header.offset).stream(), path, size);
+        } catch (error) {
+          await rm(path, { force: true });
+          throw error;
+        }
 
-        return { path, ...packed.view };
+        return { path, ...header.view };
       } finally {
         await rm(packedPath, { force: true });
       }
@@ -194,7 +209,7 @@ export function createInstallationSourceFiles({
 
       if (!source.pages || !await Bun.file(source.path).exists()) return null;
 
-      return new Blob([Uint8Array.from(await materializePdfPages(Bun.file(source.path), source.pages))], { type: "application/pdf" });
+      return new Blob([Uint8Array.from(await materializePdfPages(source.path, source.pages))], { type: "application/pdf" });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -342,12 +357,12 @@ function readView(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>) {
   return { identity: value.identity, pages: validatePdfPageSelection(value.pages, 10_000) };
 }
 
-function unpackPdfView(bytes: ArrayBuffer) {
-  const file = new Uint8Array(bytes);
+async function readPackedViewHeader(file: Bun.BunFile) {
   // Up to 10,000 page numbers and an opaque Source identity fit in 128 KiB.
-  const end = file.subarray(0, 128 * 1024).indexOf(0x0a);
+  const header = new Uint8Array(await file.slice(0, 128 * 1024).arrayBuffer());
+  const end = header.indexOf(0x0a);
 
-  if (end < 0 || end === file.length - 1) throw new Error("Invalid packed PDF Source view");
+  if (end < 0 || end === file.size - 1) throw new Error("Invalid packed PDF Source view");
 
-  return { view: readView(file.subarray(0, end)), pdf: file.subarray(end + 1) };
+  return { view: readView(header.subarray(0, end)), offset: end + 1 };
 }

@@ -268,3 +268,66 @@ test("existing packed and legacy page views remain readable, and installation ke
     await f.cleanup();
   }
 }, 15_000);
+
+test("a cold working Source reaches scratch before S3 finishes sending it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "streamed-source-"));
+  const active = join(directory, "active");
+  const first = new Uint8Array(256 * 1024).fill(7);
+  const last = new Uint8Array([42]);
+  const sent = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const headers = { "content-length": String(first.length + last.length) };
+
+      if (request.method === "HEAD") return new Response(null, { headers });
+
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(first);
+          sent.resolve();
+          await resume.promise;
+          controller.enqueue(last);
+          controller.close();
+        },
+      }), { headers });
+    },
+  });
+
+  const sources = createInstallationSourceFiles({
+    configuration: {
+      endpoint: endpoint.url.origin, prefix: "", bucket: "bucket", region: "us-east-1",
+      accessKeyId: "test", secretAccessKey: "test", forcePathStyle: true,
+    },
+    namespace: "installation", stateDirectory: directory,
+  });
+
+  const key = "workspaces/workspace/working/jobs/job/run/source.png";
+  const resolving = sources.resolveProcessingSource(key, active, "workspace");
+
+  try {
+    await Promise.race([sent.promise, resolving]);
+    const deadline = Date.now() + 2_000;
+    let written = 0;
+
+    while (written < first.length && Date.now() < deadline) {
+      const [name] = await readdir(active);
+
+      if (name) written = (await stat(join(active, name))).size;
+
+      if (written < first.length) await Bun.sleep(10);
+    }
+
+    expect(written).toBe(first.length);
+    resume.resolve();
+    const { path } = await resolving;
+    expect(await Bun.file(path).slice(first.length).bytes()).toEqual(last);
+  } finally {
+    resume.resolve();
+    await resolving.catch(() => {});
+    endpoint.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
