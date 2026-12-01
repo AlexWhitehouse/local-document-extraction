@@ -57,7 +57,7 @@ export async function installationObjectCleanupIsBusy(db: PostgresDatabase) {
 export async function protectInstallationObjectDelete(db: PostgresDatabase, key: string, remove: () => Promise<void>) {
   const reservation = await db.transaction(async (tx) => {
     if (await workspaceObjectCleanupIsHeld(tx)) {
-      await tx.run("INSERT INTO installation_object_deletions (object_key) VALUES ($1) ON CONFLICT DO NOTHING", key);
+      await queueInstallationObjectDeletes(tx, [key]);
 
       return null;
     }
@@ -83,18 +83,57 @@ export async function protectInstallationObjectDelete(db: PostgresDatabase, key:
   });
 }
 
+export async function queueInstallationObjectDeletes(db: PostgresDatabase, keys: string[]) {
+  await db.run(`INSERT INTO installation_object_deletions (object_key)
+    SELECT DISTINCT unnest($1::text[]) ORDER BY 1 ON CONFLICT DO NOTHING`, keys);
+}
+
 export async function deleteDeferredInstallationObjects(
   db: PostgresDatabase,
-  remove: (key: string) => Promise<void>,
+  remove: (keys: string[], signal?: AbortSignal) => Promise<string[]>,
   runItem: RunScheduledItem,
 ) {
-  const keys = await db.all<{ object_key: string }>(
-    `SELECT object_key FROM installation_object_deletions
-     UNION SELECT object_key FROM installation_object_delete_reservations WHERE retry_at <= clock_timestamp()
-     ORDER BY object_key LIMIT 500`,
-  );
+  const due = `SELECT object_key FROM installation_object_deletions d WHERE NOT EXISTS (
+      SELECT 1 FROM installation_object_delete_reservations r
+      WHERE r.object_key = d.object_key AND r.retry_at > statement_timestamp()
+    )
+    UNION SELECT object_key FROM installation_object_delete_reservations WHERE retry_at <= statement_timestamp()
+    ORDER BY object_key LIMIT 500`;
 
-  for (const { object_key: key } of keys) {
-    await runItem(key, () => protectInstallationObjectDelete(db, key, () => remove(key)));
-  }
+  if (!await db.get(`SELECT 1 FROM (${due}) AS due LIMIT 1`)) return;
+
+  await runItem("object-delete-batch", async (claim) => {
+    const token = crypto.randomUUID();
+
+    const batch = await db.transaction(async (tx) => {
+      if (await workspaceObjectCleanupIsHeld(tx)) return [];
+      claim?.signal.throwIfAborted();
+
+      return tx.all<{ object_key: string }>(`
+        INSERT INTO installation_object_delete_reservations AS r (object_key, token, retry_at)
+        SELECT object_key, $1, clock_timestamp() + $2::interval FROM (${due}) AS due
+        ORDER BY object_key
+        ON CONFLICT (object_key) DO UPDATE SET token = excluded.token, retry_at = excluded.retry_at
+        WHERE r.retry_at <= clock_timestamp()
+        RETURNING object_key`, token, deleteRetryDelay);
+    });
+
+    if (!batch.length) return;
+    claim?.signal.throwIfAborted();
+    const removed = await remove(batch.map(({ object_key }) => object_key), claim?.signal);
+
+    // Use the same reservation-before-queue lock order as immediate deletes.
+    await db.transaction(async (tx) => {
+      const acknowledged = await tx.all<{ object_key: string }>(`
+        DELETE FROM installation_object_delete_reservations WHERE object_key IN (
+          SELECT object_key FROM installation_object_delete_reservations
+          WHERE token = $1 AND object_key = ANY($2::text[]) ORDER BY object_key FOR UPDATE
+        ) AND token = $1 RETURNING object_key`, token, removed);
+
+      await tx.run("DELETE FROM installation_object_deletions WHERE object_key = ANY($1::text[])",
+        acknowledged.map(({ object_key }) => object_key));
+    });
+
+    if (removed.length !== batch.length) throw new Error("Some installation Source objects could not be deleted. Cleanup will retry.");
+  });
 }

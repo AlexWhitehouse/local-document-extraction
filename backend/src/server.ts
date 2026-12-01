@@ -7,7 +7,7 @@ import { reloadManagedPostgres } from "./localManagedServiceResources";
 import {
   confirmMachineRelocation, installationMachineId, prepareMachineRelocation, restartRelocatedMachine,
 } from "./installationRelocation";
-import { deleteDeferredInstallationObjects, protectInstallationObjectDelete } from "./postgresInstallationObjects";
+import { deleteDeferredInstallationObjects, protectInstallationObjectDelete, queueInstallationObjectDeletes } from "./postgresInstallationObjects";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -366,6 +366,7 @@ const localSourceFiles = createInstallationSourceFiles({
   namespace: sourceNamespace,
   protectPublication: (workspaceId, key, put) => protectInstallationSourcePublication(applicationPostgres, workspaceId, key, put),
   protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
+  queueDeletes: (keys) => queueInstallationObjectDeletes(maintenancePostgres.db, keys),
 });
 
 await localSourceFiles.clearCache();
@@ -673,7 +674,7 @@ const recurringTasks = [
   { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
   { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
   { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
-    deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
+    deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.objects.deleteMany, runItem) },
   { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
   {
     name: "stale-machines",

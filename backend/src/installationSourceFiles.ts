@@ -20,6 +20,7 @@ export function createInstallationSourceFiles({
   namespace,
   stateDirectory,
   protectDelete = async (_key, remove) => await remove(),
+  queueDeletes,
   protectPublication = async (_workspaceId, _key, put) => await put(),
   cacheBytes = 512 * 1024 * 1024,
 }: {
@@ -28,11 +29,11 @@ export function createInstallationSourceFiles({
   stateDirectory: string;
   cacheBytes?: number;
   protectDelete?: (key: string, remove: () => Promise<void>) => Promise<void>;
+  queueDeletes?: (keys: string[]) => Promise<void>;
   protectPublication?: (workspaceId: string, key: string, put: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
-  deleteObjectImmediately: (key: string) => Promise<void>;
   clearCache(): Promise<void>;
   eraseWorkspaceCache(workspaceId: string): Promise<void>;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
@@ -70,18 +71,17 @@ export function createInstallationSourceFiles({
     }
   };
 
-  const remove = async (key: string, workspaceId: string) => {
+  const remove = async (key: string, workspaceId: string, defer = false) => {
     assertWorkspaceKey(key, workspaceId);
-    const object = qualified(key);
+    const keys = key.endsWith("/source.view") ? [key, backingKey(key)] : [key];
+    const objectsToDelete = keys.filter((item) => !item.endsWith("/source.retained")).map(qualified);
 
-    if (!key.endsWith("/source.retained")) await objects.delete(object);
-    await cache.remove(cacheEntry(key));
-
-    if (key.endsWith("/source.view")) {
-      const backing = backingKey(key);
-      await objects.delete(prefix + backing);
-      await cache.remove(cacheEntry(backing));
+    if (objectsToDelete.length) {
+      if (defer && queueDeletes) await queueDeletes(objectsToDelete);
+      else for (const object of objectsToDelete) await objects.delete(object);
     }
+
+    await Promise.all(keys.map((item) => cache.remove(cacheEntry(item))));
   };
 
   const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
@@ -190,7 +190,6 @@ export function createInstallationSourceFiles({
 
   return {
     objects,
-    deleteObjectImmediately: storage.delete,
     clearCache: cache.clear,
     eraseWorkspaceCache,
     newJobKey,
@@ -227,6 +226,7 @@ export function createInstallationSourceFiles({
     },
     resolveProcessingSource,
     delete: remove,
+    deferDelete: (key, workspaceId) => remove(key, workspaceId, true),
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {
       const workspace = workspaceScope(workspaceId);
       await erasePrefix(workspace + "working/", run);

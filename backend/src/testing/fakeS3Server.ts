@@ -1,7 +1,9 @@
-/** A minimal in-memory S3 endpoint for tests: object PUT/GET/HEAD/DELETE, with outage and multipart tracking. */
+import { SaxesParser } from "saxes";
+
+/** A minimal in-memory S3 endpoint for tests, with outage and multipart tracking. */
 export function startFakeS3Server() {
   const objects = new Map<string, { bytes: Uint8Array; type: string }>();
-  const state = { down: false, multipartRequests: 0, puts: 0 };
+  const state = { down: false, multipartRequests: 0, puts: 0, deleteRequests: 0 };
 
   const server = Bun.serve({
     port: 0,
@@ -51,9 +53,34 @@ export function startFakeS3Server() {
         }
 
         case "DELETE":
+          state.deleteRequests += 1;
           objects.delete(key);
 
           return new Response(null, { status: 204 });
+        case "POST": {
+          if (!url.searchParams.has("delete")) return new Response(null, { status: 405 });
+          state.deleteRequests += 1;
+          const deleted: string[] = [];
+          const parser = new SaxesParser();
+          let currentKey: string | undefined;
+          parser.on("opentag", ({ name }) => {
+            if (name === "Key") currentKey = "";
+          });
+          parser.on("text", (value) => {
+            if (currentKey !== undefined) currentKey += value;
+          });
+          parser.on("closetag", ({ name }) => {
+            if (name !== "Key" || currentKey === undefined) return;
+            objects.delete(currentKey);
+            const escaped = currentKey.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+            deleted.push(`<Deleted><Key>${escaped}</Key></Deleted>`);
+            currentKey = undefined;
+          });
+          parser.write(await request.text()).close();
+
+          return new Response(`<DeleteResult>${deleted.join("")}</DeleteResult>`, { headers: { "content-type": "application/xml" } });
+        }
+
         default:
           return new Response(null, { status: 405 });
       }

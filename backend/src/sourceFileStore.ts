@@ -15,6 +15,7 @@ export type LocalSourceFileStore = {
   referenceRetainedOriginal?(input: { workspaceId: string; jobId: string; temporaryPath: string | null; size: number }): Promise<string>;
   staging?: SourceStaging;
   delete(sourceFileKey: string, workspaceId: string): Promise<void>;
+  deferDelete?(sourceFileKey: string, workspaceId: string): Promise<void>;
   resolveProcessingSource?(sourceFileKey: string, directory: string, workspaceId: string): Promise<{ path: string; pages?: number[]; identity: string }>;
   eraseWorkspace(workspaceId: string, run?: EraseWorkspaceSource): Promise<void>;
   /** Moves a library save's own upload into its Saved Evaluation document directory. */

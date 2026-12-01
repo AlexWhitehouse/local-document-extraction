@@ -270,7 +270,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!source || (source.source_retained && !source.retained_object_key)) return;
 
     try {
-      await options.sourceFiles.delete(source.source_file_key, workspaceId);
+      await (options.sourceFiles.deferDelete ?? options.sourceFiles.delete)(source.source_file_key, workspaceId);
       // Only the local working copy goes; an intent naming a remote original stays for the sweep.
       await write(async () => await store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
     } catch {
