@@ -1,4 +1,4 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
+import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
@@ -12,6 +12,8 @@ import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { startGoProcessor } from "./goProcessor";
+import { createGoProcessingSession } from "./goProcessingSession";
+import { lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import { testObjectStorage } from "./testing/installationObjectStorage";
@@ -131,6 +133,49 @@ async function fixture(
     close: async () => { await processor.close(); await gateway.stop(true); store.close(); await rm(stateDirectory, { recursive: true, force: true }); },
   };
 }
+
+goTest("automatic Template binding waits for the bulk retry Template lock before locking its Document", async () => {
+  const f = await fixture("success");
+  const database = testProductDatabase(f.stateDirectory);
+  const token = crypto.randomUUID();
+  let completed: Promise<unknown> | undefined;
+
+  try {
+    const queued = await f.submit(false, true, false);
+    await database.admin.run(`UPDATE jobs SET claim_token = $1, lease_expires_at = clock_timestamp() + interval '30 seconds'
+      WHERE id = $2`, token, queued.job_id);
+
+    const session = createGoProcessingSession({
+      job: { ...queued, claim_token: token }, store: f.store, signal: AbortSignal.timeout(5_000),
+    }, {
+      stateDirectory: f.stateDirectory, sourceFiles: f.sourceFiles, timeoutMs: 5_000, retryDelayMs: 1,
+      schedule: () => {}, notify: () => {}, outcome: () => {},
+    }, f.stateDirectory);
+
+    await session("route/claim", null);
+
+    await database.admin.forWorkspace(f.workspaceId).transaction(async (tx) => {
+      await lockWorkspaceTemplateWrites(tx);
+      completed = session("route/complete", { output_text: JSON.stringify({
+        status: "selected", template_id: "tpl_test", reason: "Fixture evidence", evidence: ["Reference on page"],
+      }) });
+      const deadline = performance.now() + 1_500;
+
+      while (!await tx.get(`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`)) {
+        if (performance.now() >= deadline) throw new Error("Automatic binding did not wait on the Template lock");
+        await Bun.sleep(10);
+      }
+
+      expect(await tx.get("SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE NOWAIT", queued.job_id)).not.toBeNull();
+    });
+    await completed;
+    expect(await f.store.getExtractionJobSummary(queued.job_id)).toMatchObject({ template_id: "tpl_test" });
+  } finally {
+    await completed?.catch(() => {});
+    await f.close();
+  }
+});
 
 goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
   const backgroundWork = createLocalRuntimeBackgroundWork();

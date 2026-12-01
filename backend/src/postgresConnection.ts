@@ -106,6 +106,17 @@ export function isPostgresLockUnavailable(error: unknown): error is DatabaseErro
   return error instanceof DatabaseError && error.code === "55P03";
 }
 
+/** Replay only complete transactions whose effects are all transactional. */
+export async function retryPostgresTransaction<T>(work: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (retries >= 2 || !(error instanceof DatabaseError) || (error.code !== "40P01" && error.code !== "40001")) throw error;
+    }
+  }
+}
+
 export async function checkPostgres(url: URL, connectionTimeoutMillis?: number, ca?: string) {
   const pool = createPostgresPool(url, { max: 1, connectionTimeoutMillis, ca });
 
@@ -275,7 +286,7 @@ const workspaceTransaction = new AsyncLocalStorage<{
 export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   const binding = Symbol();
 
-  type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean };
+  type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean; retry?: boolean };
 
   function run<T>(mode: WorkspaceTransactionMode, operation: (client: PoolClient) => Promise<T>, options?: Options) {
     const current = workspaceTransaction.getStore();
@@ -289,7 +300,7 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
       return operation(current.client);
     }
 
-    return scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
+    const execute = () => scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
       const scope = { pool, binding, workspaceId, client, active: true, mode };
 
       try {
@@ -298,6 +309,8 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
         scope.active = false;
       }
     }, options);
+
+    return options?.retry ? retryPostgresTransaction(execute) : execute();
   }
 
   return {

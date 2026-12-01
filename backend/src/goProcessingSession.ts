@@ -103,7 +103,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   // The stage most recently claimed through "next", for failures reported without one.
   let currentStage = "";
 
-  const write = async <T>(operation: () => T | Promise<T>): Promise<T> => {
+  const write = async <T>(
+    operation: () => T | Promise<T>, transaction = store.transaction,
+  ): Promise<T> => {
     const usage = pendingUsage;
 
     const apply = async () => {
@@ -118,7 +120,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       return operation();
     };
 
-    const result = await store.transaction(apply);
+    const result = await transaction(apply);
 
     if (usage && pendingUsage === usage) {
       receipts.delete(usage.id);
@@ -384,7 +386,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             if (!await store.bindDocumentTemplate({ jobId: ownerId, templateId: result.template_id, expectedRound: round, updatedAt }))
               await store.recordRoutingAssessment({ jobId: ownerId, round, reason: "The selected template changed or no longer matches the supplied tags. Reassess the current candidates.", evidence: [], updatedAt });
           } else if (result.status === "no_match") await store.holdDocumentRouting({ jobId: ownerId, reason: result.reason, evidence: result.evidence, updatedAt });
-        });
+        }, result.status === "selected" && result.template_id ? store.templateTransaction : store.transaction);
         await notify();
 
         return {};

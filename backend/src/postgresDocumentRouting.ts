@@ -101,7 +101,8 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
         input.jobId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
       ) > 0),
     bindDocumentTemplate: (input: Parameters<DocumentProcessingStore["bindDocumentTemplate"]>[0]) =>
-      transaction(async (db) => {
+      workspace.transaction(async (client) => {
+        const db = postgresDatabase(client);
         await lockWorkspaceTemplateWrites(db);
         const job = await lockRoutingJob(db, input.jobId);
 
@@ -130,6 +131,6 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
         );
 
         return true;
-      }),
+      }, { retry: true }),
   };
 }

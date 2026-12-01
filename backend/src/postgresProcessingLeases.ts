@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import { lockLivePostgresWorkspace, postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnection";
+import { lockLivePostgresWorkspace, postgresUtcTimestamp, retryPostgresTransaction, type PostgresDatabase } from "./postgresConnection";
 
 type ProcessingLease = { claim_token: string };
 
@@ -14,10 +14,6 @@ function remainingLeaseTime(expires: string) {
 }
 
 const leaseTables = ["document_packets", "jobs"] as const;
-
-function releaseCanRetry(error: unknown): error is Error & { code: "40P01" | "40001" } {
-  return error instanceof Error && "code" in error && (error.code === "40P01" || error.code === "40001");
-}
 
 const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
 
@@ -321,45 +317,37 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
-    async release(job: ClaimedJob, interrupted = false) {
+    release(job: ClaimedJob, interrupted = false) {
       const packet = job.kind === "packet";
       const table = packet ? "document_packets" : "jobs";
 
-      for (let retries = 0; ; retries += 1) {
-        try {
-          await db.transaction(async (tx) => {
-            if (interrupted) {
-              // A processing job resumes its current attempt when reclaimed. Record the
-              // interrupted execution separately from the retry counter and model receipts.
-              const statuses = packet ? "'queued', 'processing', 'materializing'"
-                : job.template_id ? "'processing'" : "'queued', 'processing'";
+      return retryPostgresTransaction(() => db.transaction(async (tx) => {
+        if (interrupted) {
+          // A processing job resumes its current attempt when reclaimed. Record the
+          // interrupted execution separately from the retry counter and model receipts.
+          const statuses = packet ? "'queued', 'processing', 'materializing'"
+            : job.template_id ? "'processing'" : "'queued', 'processing'";
 
-              await tx.run(
-                `WITH expired AS (
-                   UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = clock_timestamp()
-                   WHERE workspace_id = $1 AND id = $2 AND claim_token = $3
-                   RETURNING workspace_id, id, status, lease_expires_at
-                 )
-                 INSERT INTO processing_attempt_interruptions (workspace_id, owner_id, packet, claim_token, attempt, interrupted_at)
-                 SELECT workspace_id, id, $4, $3, $5, lease_expires_at FROM expired WHERE status IN (${statuses})`,
-                job.workspace_id, job.job_id, job.claim_token, packet, job.attempt,
-              );
-            } else {
-              await tx.run(
-                `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
-                 WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
-                job.workspace_id, job.job_id, job.claim_token,
-              );
-            }
-
-            await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
-          });
-
-          return;
-        } catch (error) {
-          if (retries >= 2 || !releaseCanRetry(error)) throw error;
+          await tx.run(
+            `WITH expired AS (
+               UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = clock_timestamp()
+               WHERE workspace_id = $1 AND id = $2 AND claim_token = $3
+               RETURNING workspace_id, id, status, lease_expires_at
+             )
+             INSERT INTO processing_attempt_interruptions (workspace_id, owner_id, packet, claim_token, attempt, interrupted_at)
+             SELECT workspace_id, id, $4, $3, $5, lease_expires_at FROM expired WHERE status IN (${statuses})`,
+            job.workspace_id, job.job_id, job.claim_token, packet, job.attempt,
+          );
+        } else {
+          await tx.run(
+            `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
+             WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
+            job.workspace_id, job.job_id, job.claim_token,
+          );
         }
-      }
+
+        await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
+      }));
     },
   };
 }

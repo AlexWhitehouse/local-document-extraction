@@ -17,7 +17,7 @@ import { scheduleWorkspaceCostUpdates } from "./workspaceCosts";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
-import { createPostgresWorkspaceTemplateStore } from "./workspaceTemplates";
+import { createPostgresWorkspaceTemplateStore, lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 
 export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
@@ -99,6 +99,12 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>
       transaction((db) => deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket)),
     transaction: <T>(work: () => T | Promise<T>) => transaction(async () => work()),
+    templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (client) => {
+      // Match bulk retry: Workspace fence, Template advisory lock, then job rows.
+      await lockWorkspaceTemplateWrites(postgresDatabase(client));
+
+      return work();
+    }, { retry: true }),
     close: scheduleWorkspaceCostUpdates(workspaceCosts.processCostUpdates),
   };
 }
