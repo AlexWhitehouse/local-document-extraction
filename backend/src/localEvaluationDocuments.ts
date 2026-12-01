@@ -153,7 +153,7 @@ export function createLocalEvaluationDocuments({
       await sourceObjects.manifest.markOwnerDeleting({ workspaceId, ownerKind: OWNER_KIND, ownerId: intent.document_id });
     }
 
-    if (intent.source_file_key) await sourceFileStore.delete(intent.source_file_key);
+    if (intent.source_file_key) await sourceFileStore.delete(intent.source_file_key, workspaceId);
     await store.completeEvaluationDocumentDeletionIntent(intent.document_id);
     snapshot.deletionsCompleted += 1;
   };
@@ -225,7 +225,7 @@ export function createLocalEvaluationDocuments({
         releaseStagedObject = upload.source.releaseStagedObject;
 
         const metadata = parseSaveMetadata(upload.metadata!);
-        const file = await restoreStagedSource(upload.source, sourceFileStore.staging);
+        const file = await restoreStagedSource(upload.source, workspaceId, sourceFileStore.staging);
         const bytes = await file.arrayBuffer();
         const sourceName = upload.source.name.trim() || null;
         const mimeType = upload.source.mimeType;

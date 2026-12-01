@@ -112,7 +112,7 @@ export function createLocalSourceFileRetention({
                 }
 
                 try {
-                  await sourceFileStore.delete(source.source_file_key);
+                  await sourceFileStore.delete(source.source_file_key, workspaceId);
                 } catch (error) {
                   await lease.store.releaseSourceFileCleanup(claim);
                   throw error;

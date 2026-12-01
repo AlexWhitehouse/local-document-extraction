@@ -26,19 +26,21 @@ export async function openRetainedSource(
     sourceObjects?: Pick<LocalRetainedSourceObjects, "acquireRead" | "store">;
     sourceFileStore: Pick<LocalSourceFileStore, "open">;
   },
-  { missingLocalOpen = "unavailable", workspaceId }: { missingLocalOpen?: "missing" | "unavailable"; workspaceId?: string } = {},
+  { missingLocalOpen = "unavailable", workspaceId }: { missingLocalOpen?: "missing" | "unavailable"; workspaceId: string },
 ): Promise<RetainedSourceRead> {
   if (source.retained_object_key) {
-    const release = await sourceObjects?.acquireRead(source.retained_object_key, workspaceId);
-
-    if (!sourceObjects || !release) return { ok: false, reason: "unavailable" };
+    if (!sourceObjects) return { ok: false, reason: "unavailable" };
+    let release: (() => void) | null = null;
 
     try {
+      release = await sourceObjects.acquireRead(source.retained_object_key, workspaceId);
+
+      if (!release) return { ok: false, reason: "unavailable" };
       const object = await sourceObjects.store.open(source.retained_object_key, workspaceId);
 
       return { ok: true, size: object.size, stream: () => object.stream(), release, file: null };
     } catch (error) {
-      release();
+      release?.();
 
       if (error instanceof SourceObjectMissingError) return { ok: false, reason: "missing" };
       console.warn("Retained original could not be read from object storage", error);
@@ -54,12 +56,13 @@ export async function openRetainedSource(
     }
 
     if (source.source_file_key === null) throw new Error("Retained Source has no local file key");
-    const file = await sourceFileStore.open(source.source_file_key);
+    const file = await sourceFileStore.open(source.source_file_key, workspaceId);
 
     return file
       ? { ok: true, size: file.size, stream: () => file.stream(), release: () => {}, file }
       : { ok: false, reason: "missing" };
   } catch (error) {
+    if (error instanceof SourceObjectMissingError) return { ok: false, reason: "missing" };
     console.warn("Retained Source file could not be opened", error);
 
     return { ok: false, reason: "unavailable", cause: error };

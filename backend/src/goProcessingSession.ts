@@ -153,7 +153,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     signal.throwIfAborted();
 
     const resolved = options.sourceFiles.resolveProcessingSource
-      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory)
+      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory, workspaceId)
       : { path: join(directory, "source-missing"), identity: source.source_file_key };
 
     const path = resolved.path;
@@ -270,7 +270,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!source || (source.source_retained && !source.retained_object_key)) return;
 
     try {
-      await options.sourceFiles.delete(source.source_file_key);
+      await options.sourceFiles.delete(source.source_file_key, workspaceId);
       // Only the local working copy goes; an intent naming a remote original stays for the sweep.
       await write(async () => await store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
     } catch {
@@ -551,7 +551,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             }
 
             if (destination && retainedObjectKey) {
-              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey);
+              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey, workspaceId);
 
               if (!file) throw new Error("Working document Source is missing");
               assertUploadWindow();
@@ -578,7 +578,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
               if (committed === false) {
                 for (const { objectKey } of uploads) await objects?.manifest.markDeleting({ objectKey, workspaceId, ifPreparing: true });
-                await options.sourceFiles.delete(sourceFileKey).catch(() => {});
+                await options.sourceFiles.delete(sourceFileKey, workspaceId).catch(() => {});
               }
             }
           }

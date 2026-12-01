@@ -59,7 +59,7 @@ export function createLocalSourceObjectCleanup({
 }: {
   manifest: LocalSourceObjectManifest;
   /** The store an entry's destination ID names; throws when that bucket cannot be reached. */
-  storeFor: (destinationId: string) => Promise<Pick<SourceObjectStore, "delete">>;
+  storeFor: (destinationId: string, workspaceId: string) => Promise<Pick<SourceObjectStore, "delete">>;
   /** Retired Workspace buckets are forgotten, with their credentials, once nothing depends on them. */
   destinations?: Pick<LocalSourceStorageDestinations, "pruneRetired">;
   /** Buckets in-flight uploads hold before they have recorded any object there. */
@@ -131,7 +131,7 @@ export function createLocalSourceObjectCleanup({
     const at = now();
 
     try {
-      await (await storeFor(entry.destination_id)).delete(entry.object_key);
+      await (await storeFor(entry.destination_id, entry.workspace_id)).delete(entry.object_key);
     } catch (error) {
       snapshot.failures += 1;
       console.warn("Retained object deletion failed; it will be retried", error);

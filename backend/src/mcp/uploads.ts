@@ -33,7 +33,7 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
   }
 
   async function remove(upload: Upload) {
-    if (upload.object_key) await staging.delete(upload.object_key);
+    if (upload.object_key) await staging.delete(upload.object_key, upload.workspace_id);
   }
 
   async function sweep(runItem = runUnclaimedScheduledItem): Promise<void> {
@@ -72,7 +72,7 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
   return {
     get, remove, sweep, staging,
     async open(upload: Upload) {
-      return upload.object_key ? staging.open(upload.object_key) : null;
+      return upload.object_key ? staging.open(upload.object_key, upload.workspace_id) : null;
     },
     create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
       return database.forWorkspace(actor.workspaceId).transaction(async (database) => {
@@ -187,7 +187,7 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
 
       return Response.json({ id: upload.id, status: "uploaded", source_ref: upload.id });
     } catch (error) {
-      if (objectKey) await uploads.staging.delete(objectKey).catch(() => {});
+      if (objectKey) await uploads.staging.delete(objectKey, upload.workspace_id).catch(() => {});
       await uploads.release(upload.workspace_id, upload.id);
 
       if (error instanceof SourceObjectUnavailableError)

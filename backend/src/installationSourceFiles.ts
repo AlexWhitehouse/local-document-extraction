@@ -54,6 +54,11 @@ export function createInstallationSourceFiles({
 
   const workspaceScope = (workspaceId: string) => `workspaces/${identifier(workspaceId)}/`;
 
+  const assertWorkspaceKey = (key: string, workspaceId: string) => {
+    if (!key.startsWith(workspaceScope(workspaceId))) throw new SourceObjectMissingError();
+    qualified(key);
+  };
+
   const eraseWorkspaceCache = (workspaceId: string) => cache.eraseScope(prefix + workspaceScope(workspaceId));
 
   const bytes = async (key: string) => {
@@ -65,7 +70,8 @@ export function createInstallationSourceFiles({
     }
   };
 
-  const remove = async (key: string) => {
+  const remove = async (key: string, workspaceId: string) => {
+    assertWorkspaceKey(key, workspaceId);
     const object = qualified(key);
 
     if (!key.endsWith("/source.retained")) await objects.delete(object);
@@ -116,8 +122,9 @@ export function createInstallationSourceFiles({
   };
 
   const resolveProcessingSource = async (
-    key: string, directory: string, cacheRevision = cache.revision,
+    key: string, directory: string, workspaceId: string, cacheRevision = cache.revision,
   ): ReturnType<NonNullable<LocalSourceFileStore["resolveProcessingSource"]>> => {
+    assertWorkspaceKey(key, workspaceId);
     const path = join(directory, `source-${crypto.randomUUID()}`);
 
     if (key.endsWith("/source.pdfview")) {
@@ -148,7 +155,9 @@ export function createInstallationSourceFiles({
     return value && readView(value);
   };
 
-  const open = async (key: string): Promise<Blob | null> => {
+  const open = async (key: string, workspaceId: string): Promise<Blob | null> => {
+    assertWorkspaceKey(key, workspaceId);
+
     if (!key.endsWith("/source.view") && !key.endsWith("/source.pdfview")) {
       const value = await bytes(key);
 
@@ -160,7 +169,7 @@ export function createInstallationSourceFiles({
     const directory = await mkdtemp(join(active, "view-"));
 
     try {
-      const source = await resolveProcessingSource(key, directory, cacheRevision);
+      const source = await resolveProcessingSource(key, directory, workspaceId, cacheRevision);
 
       if (!source.pages || !await Bun.file(source.path).exists()) return null;
 
@@ -210,7 +219,10 @@ export function createInstallationSourceFiles({
         signal?.throwIfAborted();
         const key = item.key.slice(prefix.length);
 
-        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) await runItem(key, () => remove(key));
+        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) {
+          const workspaceId = key.split("/")[1]!;
+          await runItem(key, () => remove(key, workspaceId));
+        }
       }
     },
     resolveProcessingSource,
@@ -224,18 +236,20 @@ export function createInstallationSourceFiles({
     open,
     async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
+      assertWorkspaceKey(key, workspaceId);
       await writeSource(key, Bun.file(temporaryPath), mimeType, temporaryPath);
       await rm(temporaryPath, { force: true });
 
       return key;
     },
-    async read(key) {
-      const file = await open(key);
+    async read(key, workspaceId) {
+      const file = await open(key, workspaceId);
 
       return file && new Uint8Array(await file.arrayBuffer());
     },
     async write({ workspaceId, jobId, mimeType, bytes, destinationKey }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
+      assertWorkspaceKey(key, workspaceId);
       const file = new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)]);
       await writeSource(key, file, mimeType);
 

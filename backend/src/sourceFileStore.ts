@@ -14,8 +14,8 @@ export type LocalSourceFileStore = {
   /** Records a working reference whose bytes are already being published as an installation original. */
   referenceRetainedOriginal?(input: { workspaceId: string; jobId: string; temporaryPath: string | null; size: number }): Promise<string>;
   staging?: SourceStaging;
-  delete(sourceFileKey: string): Promise<void>;
-  resolveProcessingSource?(sourceFileKey: string, directory: string): Promise<{ path: string; pages?: number[]; identity: string }>;
+  delete(sourceFileKey: string, workspaceId: string): Promise<void>;
+  resolveProcessingSource?(sourceFileKey: string, directory: string, workspaceId: string): Promise<{ path: string; pages?: number[]; identity: string }>;
   eraseWorkspace(workspaceId: string, run?: EraseWorkspaceSource): Promise<void>;
   /** Moves a library save's own upload into its Saved Evaluation document directory. */
   promoteEvaluationDocument?(input: {
@@ -30,7 +30,7 @@ export type LocalSourceFileStore = {
     after?: string | null;
   }): Promise<LocalEvaluationDocumentDirectory[]>;
   deleteEvaluationDocumentDirectory?(input: { workspaceId: string; documentId: string }): Promise<void>;
-  open?(sourceFileKey: string): Promise<Blob | null>;
+  open?(sourceFileKey: string, workspaceId: string): Promise<Blob | null>;
   promoteTemporary?(input: {
     workspaceId: string;
     jobId: string;
@@ -38,7 +38,7 @@ export type LocalSourceFileStore = {
     temporaryPath: string;
     destinationKey?: string;
   }): Promise<string>;
-  read(sourceFileKey: string): Promise<Uint8Array | null>;
+  read(sourceFileKey: string, workspaceId: string): Promise<Uint8Array | null>;
   write(input: {
     workspaceId: string;
     jobId: string;
@@ -50,6 +50,6 @@ export type LocalSourceFileStore = {
 
 export type SourceStaging = {
   put(input: { workspaceId: string; purpose: string; file: Blob; mimeType: string }): Promise<string>;
-  open(key: string): Promise<Blob | null>;
-  delete(key: string): Promise<void>;
+  open(key: string, workspaceId: string): Promise<Blob | null>;
+  delete(key: string, workspaceId: string): Promise<void>;
 };

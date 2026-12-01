@@ -35,17 +35,17 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
   onJobLifecycleChange?: GoProcessingOptions["notify"];
   onGatewayOutcome?: GoProcessingOptions["outcome"];
 }) {
-  const sourceFiles = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory: input.stateDirectory });
+  const sourceFiles: LocalSourceFileStore = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory: input.stateDirectory });
 
   return createRunner({ ...input, execute: async (context) => {
     const root = join(input.stateDirectory, "scratch", "active", "submissions");
     await mkdir(root, { recursive: true });
     const directory = await mkdtemp(join(root, "adapter-test-"));
-    const files = { ...sourceFiles };
+    const files: LocalSourceFileStore = { ...sourceFiles };
 
     // Tests with in-memory Source stores still supply a real private file to the adapter.
     if (!files.resolveProcessingSource) files.resolveProcessingSource = async (key) => {
-      const bytes = await files.read(key);
+      const bytes = await files.read(key, context.job.workspace_id);
       const path = join(directory, "source");
 
       if (bytes) await Bun.write(path, bytes);
@@ -113,7 +113,7 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
         };
 
         const metadata = (await context.store.getProcessingSource(context.job.job_id))!;
-        const source = await sourceFiles.open?.(metadata.source_file_key) ?? Bun.file(task.source);
+        const source = await sourceFiles.open?.(metadata.source_file_key, context.job.workspace_id) ?? Bun.file(task.source);
         let result: Completion;
 
         for (let retry = 0; ; retry++) {

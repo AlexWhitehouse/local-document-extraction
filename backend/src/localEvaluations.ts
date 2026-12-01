@@ -541,7 +541,7 @@ export function createLocalEvaluations({
 
         const sourcePath = path!;
         const source = { temporaryPath: sourcePath, stagedObjectKey };
-        const restoreSource = () => restoreStagedSource(source, sourceStaging);
+        const restoreSource = () => restoreStagedSource(source, workspace.id, sourceStaging);
 
         if (mimeType! === "application/pdf") {
           await restoreSource();

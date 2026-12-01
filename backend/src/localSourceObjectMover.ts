@@ -69,7 +69,7 @@ export function createLocalSourceObjectMover({
   moves: LocalSourceObjectMoves;
   sourceObjects: {
     destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
-    storeFor(destinationId: string): Promise<Pick<SourceObjectStore, "open" | "put">>;
+    storeFor(destinationId: string, workspaceId: string): Promise<Pick<SourceObjectStore, "open" | "put">>;
   };
   sourceFileStore: Pick<LocalSourceFileStore, "open" | "delete">;
   originals: Pick<ReturnType<typeof createLocalRetainedOriginals>, "get" | "replace" | "list">;
@@ -135,7 +135,7 @@ export function createLocalSourceObjectMover({
         if (Date.parse(item.created_at) + READ_GRACE_MS > now())
           return moves.endItem({ item, link: true, keep: true }, claim);
 
-        if (!(await deleteLocal(localLeftBehind))) return false;
+        if (!(await deleteLocal(localLeftBehind, item.workspace_id))) return false;
       }
 
       return moves.endItem({
@@ -150,14 +150,14 @@ export function createLocalSourceObjectMover({
     // Keys are unique to one owner, so an old copy its owner no longer references is unreferenced.
     if (item.old_key && owner?.retained_object_key !== item.old_key) release.push({ objectKey: item.old_key });
 
-    if (localLeftBehind && !(await deleteLocal(localLeftBehind))) return false;
+    if (localLeftBehind && !(await deleteLocal(localLeftBehind, item.workspace_id))) return false;
 
     return moves.endItem({ item, release }, claim);
   };
 
-  const deleteLocal = async (sourceFileKey: string) => {
+  const deleteLocal = async (sourceFileKey: string, workspaceId: string) => {
     try {
-      await sourceFileStore.delete(sourceFileKey);
+      await sourceFileStore.delete(sourceFileKey, workspaceId);
 
       return true;
     } catch (error) {
@@ -167,12 +167,12 @@ export function createLocalSourceObjectMover({
     }
   };
 
-  const readOriginal = async (original: LocalRetainedOriginal, sourceDestination: string | null) => {
+  const readOriginal = async (original: LocalRetainedOriginal, sourceDestination: string | null, workspaceId: string) => {
     if (sourceDestination === null) {
       let file: Blob | null | undefined;
 
       try {
-        file = await sourceFileStore.open?.(original.source_file_key!);
+        file = await sourceFileStore.open?.(original.source_file_key!, workspaceId);
       } catch (error) {
         throw new SourceUnavailable("The local original could not be read", { cause: error });
       }
@@ -187,7 +187,7 @@ export function createLocalSourceObjectMover({
     let object;
 
     try {
-      object = await (await sourceObjects.storeFor(sourceDestination)).open(original.retained_object_key!);
+      object = await (await sourceObjects.storeFor(sourceDestination, workspaceId)).open(original.retained_object_key!);
     } catch (error) {
       if (error instanceof SourceObjectMissingError)
         throw new OriginalFailed("The original is missing from its bucket.");
@@ -214,7 +214,8 @@ export function createLocalSourceObjectMover({
     if (original.retained_object_key) {
       const entry = await manifest.entry(original.retained_object_key);
 
-      if (!entry) throw new OriginalFailed("This original has no storage record, so it can't be moved safely.");
+      if (!entry || entry.workspace_id !== move.workspace_id)
+        throw new OriginalFailed("This original has no storage record for its Workspace, so it can't be moved safely.");
 
       if (entry.destination_id === target.id) return { kind: "skipped" };
 
@@ -233,7 +234,7 @@ export function createLocalSourceObjectMover({
       let bytes: Uint8Array;
 
       try {
-        bytes = await readOriginal(original, sourceDestination);
+        bytes = await readOriginal(original, sourceDestination, move.workspace_id);
         failures.delete(source);
       } catch (error) {
         if (!(error instanceof SourceUnavailable)) throw error;
@@ -273,7 +274,7 @@ export function createLocalSourceObjectMover({
         created_at: iso(),
       };
 
-      const store = await sourceObjects.storeFor(target.id);
+      const store = await sourceObjects.storeFor(target.id, move.workspace_id);
 
       if (!await moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength }, claim))
         return { kind: "waiting" };
@@ -324,7 +325,7 @@ export function createLocalSourceObjectMover({
       return "The Workspace's storage location changed during the move. Originals already moved stay readable where they are. Start a new move to continue.";
 
     try {
-      await sourceObjects.storeFor(target.id);
+      await sourceObjects.storeFor(target.id, move.workspace_id);
     } catch {
       return "The saved access keys for the new location can't be read. Enter them again, then start a new move.";
     }

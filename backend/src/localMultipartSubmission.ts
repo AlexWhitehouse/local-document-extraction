@@ -245,7 +245,7 @@ export async function parseLocalMultipartSubmission({
       const { store, workspaceId } = staging;
       const key = await store.put({ workspaceId, purpose, file: Bun.file(temporaryPath), mimeType: document.mimeType });
 
-      return { ...result, stagedObjectKey: key, releaseStagedObject: () => store.delete(key) };
+      return { ...result, stagedObjectKey: key, releaseStagedObject: () => store.delete(key, workspaceId) };
     };
 
     if (purpose === "template-assistance") {
@@ -337,14 +337,14 @@ export async function parseLocalMultipartSubmission({
 }
 
 /** Working paths are disposable once the staging PUT has been acknowledged. */
-export async function restoreStagedSource({ temporaryPath, stagedObjectKey }: TemporarySource, staging?: SourceStaging) {
+export async function restoreStagedSource({ temporaryPath, stagedObjectKey }: TemporarySource, workspaceId: string, staging?: SourceStaging) {
   const file = Bun.file(temporaryPath);
 
   if (!staging || !stagedObjectKey || await file.exists()) return file;
   let durable: Blob | null;
 
   try {
-    durable = await staging.open(stagedObjectKey);
+    durable = await staging.open(stagedObjectKey, workspaceId);
   } catch (error) {
     if (!(error instanceof SourceObjectUnavailableError)) throw error;
     throw new HttpError(503, "source_storage_unavailable", "The staged Source is temporarily unavailable.");
