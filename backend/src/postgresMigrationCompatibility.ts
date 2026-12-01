@@ -2,10 +2,17 @@ import { compareInstallationReleases } from "./installationRelease";
 
 export const firstRollingMigrationVersion = 25;
 
+type IndexReplacement = { oldIndex: string; newIndex: string };
+
 export type RollingPostgresMigration = {
   version: number;
   statements: readonly string[];
-} & ({ kind: "expand"; workspaceTables?: readonly string[]; replaceOperation?: { signature: string; returns: string; sql: string } } | { kind: "contract"; retirement: string; contractIn: string });
+} & ({
+  kind: "expand";
+  workspaceTables?: readonly string[];
+  replaceOperation?: { signature: string; returns: string; sql: string };
+  replaceIndex?: IndexReplacement;
+} | { kind: "contract"; retirement: string; contractIn: string });
 
 // Append a shape here in the release that stops reading and writing it.
 const retiredContracts: ReadonlyMap<string, string> = new Map();
@@ -26,6 +33,13 @@ function expandsSchema(sql: string) {
   return !/\bNOT\s+NULL\b/i.test(statement) || /\bDEFAULT\s+(?!NULL\b)\S+/i.test(statement);
 }
 
+function expandsWithIndexReplacement({ oldIndex, newIndex }: IndexReplacement, statements: readonly string[]) {
+  const identifier = /^[a-z_][a-z_0-9]*$/;
+
+  return oldIndex !== newIndex && identifier.test(oldIndex) && identifier.test(newIndex) &&
+    statements.some((sql) => new RegExp(`^CREATE INDEX ${newIndex} ON `, "i").test(sql.trimStart()));
+}
+
 export function checkRollingMigration(
   migration: RollingPostgresMigration,
   { release, previousRelease, retirements = retiredContracts }: {
@@ -41,6 +55,7 @@ export function checkRollingMigration(
     );
 
     if (!migration.statements.every(expandsSchema) || invalidWorkspaceTable ||
+        (migration.replaceIndex && !expandsWithIndexReplacement(migration.replaceIndex, migration.statements)) ||
         (migration.replaceOperation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(migration.replaceOperation.signature))) {
       throw new Error(`Migration ${migration.version} contains a statement outside the expand policy.`);
     }

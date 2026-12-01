@@ -833,6 +833,22 @@ export async function runPostgresMigrations(
         `);
       }
 
+      async function retireReplacedIndex(oldIndex: string, newIndex: string) {
+        const oldName = `${schema}.${escapeIdentifier(oldIndex)}`;
+        const newName = `${schema}.${escapeIdentifier(newIndex)}`;
+
+        const replacement = await client.query(
+          `SELECT 1 FROM pg_index original JOIN pg_index replacement USING (indrelid)
+           WHERE original.indexrelid = $1::regclass AND replacement.indexrelid = $2::regclass
+             AND NOT original.indisunique AND NOT original.indisexclusion AND NOT original.indisreplident
+             AND replacement.indisvalid`,
+          [oldName, newName],
+        );
+
+        if (!replacement.rowCount) throw new Error(`Cannot replace auxiliary index ${oldIndex} with ${newIndex}.`);
+        await client.query(`DROP INDEX ${oldName}`);
+      }
+
       const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
       const versions = new Set(applied.rows.map(({ version }) => version));
 
@@ -904,6 +920,10 @@ export async function runPostgresMigrations(
 
           if (migration.kind === "expand") {
             for (const table of migration.workspaceTables ?? []) await protectWorkspaceTable(table);
+
+            if (migration.replaceIndex) {
+              await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
+            }
           }
 
           if (migration.kind === "expand" && migration.replaceOperation) {
