@@ -1,9 +1,7 @@
 import { S3Client } from "bun";
 import { AwsClient } from "aws4fetch";
 import { createHash } from "node:crypto";
-import { watch } from "node:fs";
-import { basename, dirname } from "node:path";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { SaxesParser } from "saxes";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 
@@ -19,34 +17,24 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
   });
 }
 
-const caBundles = new Map<string, Promise<string>>();
+const caBundles = new Map<string, { revision: string; contents: Promise<string> }>();
 
-function readS3TrustBundle(path: string) {
+async function readS3TrustBundle(path: string) {
+  // Check metadata because rotation can replace the file from another process.
+  const { dev, ino, ctimeNs } = await stat(path, { bigint: true });
+  const revision = `${dev}:${ino}:${ctimeNs}`;
   const cached = caBundles.get(path);
 
-  if (cached) return cached;
-  // Rotation atomically replaces the bundle and may run in a different process.
-  const name = basename(path);
+  if (cached?.revision === revision) return cached.contents;
 
-  const watcher = watch(dirname(path), { persistent: false }, (_event, filename) => {
-    if (filename === null || filename === name) invalidate();
-  });
-
-  const loading = readFile(path, "utf8").catch((error) => {
-    invalidate();
+  const contents = readFile(path, "utf8").catch((error) => {
+    if (caBundles.get(path)?.contents === contents) caBundles.delete(path);
     throw error;
   });
 
-  function invalidate() {
-    watcher.close();
+  caBundles.set(path, { revision, contents });
 
-    if (caBundles.get(path) === loading) caBundles.delete(path);
-  }
-
-  watcher.on("error", invalidate);
-  caBundles.set(path, loading);
-
-  return loading;
+  return contents;
 }
 
 // Sign requests that need headers beyond those exposed by Bun's S3 client.

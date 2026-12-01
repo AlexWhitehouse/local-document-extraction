@@ -41,14 +41,11 @@ test("S3 requests read the CA once and reload it after atomic rotation", async (
 
       await fs.writeFile(replacement, bundle + "\n");
       await fs.rename(replacement, ca);
-      const deadline = Date.now() + 2_000;
 
-      while (caReads() === 1 && Date.now() < deadline) {
-        await checkS3Bucket(configuration);
-        await Bun.sleep(10);
-      }
-
-      expect(caReads()).toBeGreaterThan(1);
+      await checkS3Bucket(configuration);
+      expect(caReads()).toBe(2);
+      await checkS3Bucket(configuration);
+      expect(caReads()).toBe(2);
     } finally {
       reads.mockRestore();
       server.stop(true);
