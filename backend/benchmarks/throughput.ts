@@ -20,13 +20,14 @@ import {
   createLocalExtractionQueue,
   type LocalExtractionQueue,
 } from "../src/localExtractionQueue";
+import { listRecoveryWorkspaces } from "../src/testing/extractionRunnerFixture";
 import { createLocalExtractionRunner } from "../src/testing/processingAdapter";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
 import { createLocalSourceFileStore } from "../src/testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../src/localWorkspaceProductOperations";
 import { createPostgresWorkspaceProductStore } from "../src/postgresWorkspaceProductStore";
-import { bindPostgresWorkspace, listPostgresProductWorkspaces } from "../src/postgresConnection";
+import { bindPostgresWorkspace } from "../src/postgresConnection";
 import { createLocalWorkspaceProductStoreRegistry } from "../src/localWorkspaceProductStoreRegistry";
 import { testWorkspaceModelConfiguration } from "../src/testing/workspaceModelFixture";
 
@@ -538,7 +539,7 @@ async function runServer(profile: Profile): Promise<void> {
 
   const runner = createLocalExtractionRunner({
     extract: gateway.extract,
-    listRecoveryWorkspaces: () => listPostgresProductWorkspaces(controlDatabase.url, "extraction"),
+    listRecoveryWorkspaces: () => listRecoveryWorkspaces(controlDatabase.admin),
     onJobLifecycleChange: (_workspaceId, job) => {
       if (job.status !== "completed" || completedJobIds.has(job.job_id)) return;
       const recordedAtMs = performance.now();

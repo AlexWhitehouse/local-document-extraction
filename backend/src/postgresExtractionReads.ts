@@ -5,7 +5,7 @@ import { readPostgresDocumentCosts } from "./localModelCosts";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { parseStoredAnswer } from "./extractionResult";
 import { RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
-import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult, LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult } from "./localWorkspaceProductStore";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { readPostgresRoutings } from "./postgresDocumentRouting";
 
@@ -139,7 +139,15 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
       return rows.map((row) => row.model_name);
     }),
-    listExtractionJobs: (input: NonNullable<Parameters<LocalWorkspaceProductStore["listExtractionJobs"]>[0]> = {}) =>
+    listExtractionJobs: (input: {
+      cursor?: { createdAt: string; jobId: string } | null;
+      dateFrom?: string;
+      dateTo?: string;
+      limit?: number;
+      model?: string;
+      search?: string;
+      status?: "completed";
+    } = {}) =>
       transaction(async (db) => {
         const metadata = documentMetadataParameters(input);
         const limit = input.limit !== undefined && Number.isSafeInteger(input.limit) && input.limit > 0 ? input.limit : null;

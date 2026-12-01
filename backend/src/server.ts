@@ -52,7 +52,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -478,7 +478,7 @@ const reloadInstallationSettings = async () => {
 };
 
 const localSourceFileRetention = createLocalSourceFileRetention({
-  listCleanupWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "source-cleanup"),
+  listCleanupWorkspaces: () => listPostgresSourceCleanupWorkspaces(postgresUrl),
   failedSourceRetentionMs: () => failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),

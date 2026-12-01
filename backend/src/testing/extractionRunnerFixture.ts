@@ -1,3 +1,4 @@
+import type { PostgresDatabase } from "../postgresConnection";
 import type { LocalProcessingCapacity, LocalQueuedExtractionJob } from "../localExtractionQueue";
 import type { GoProcessingContext } from "../goProcessingSession";
 import { EXTRACTION_MAX_ATTEMPTS } from "../extractionRetryPolicy";
@@ -231,4 +232,15 @@ async function workspaceExists(
   workspaceId: string,
 ): Promise<boolean> {
   return workspaceControl?.workspaceExists({ workspaceId }) ?? true;
+}
+
+/** The prototype runner discovers pending work across Workspaces in its fixture database. */
+export async function listRecoveryWorkspaces(database: PostgresDatabase): Promise<string[]> {
+  const rows = await database.all<{ workspace_id: string }>(
+    `SELECT workspace_id FROM jobs WHERE status IN ('queued', 'processing')
+     UNION SELECT workspace_id FROM document_packets WHERE status IN ('queued', 'processing', 'materializing')
+     ORDER BY workspace_id`,
+  );
+
+  return rows.map((row) => row.workspace_id);
 }

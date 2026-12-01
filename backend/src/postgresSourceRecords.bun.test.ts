@@ -1,5 +1,6 @@
+import { listRecoveryWorkspaces } from "./testing/extractionRunnerFixture";
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace, listPostgresProductWorkspaces, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, listPostgresSourceCleanupWorkspaces, postgresDatabase } from "./postgresConnection";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresSourceRecordStore } from "./postgresSourceRecords";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
@@ -21,14 +22,14 @@ test("PostgreSQL Source cleanup retains the matching intent and serializes again
     sourceRetained: true, submittedAt, templateId: null, templateVersion: null,
   });
 
-  expect(await listPostgresProductWorkspaces(database.url, "extraction")).toEqual(["first"]);
+  expect(await listRecoveryWorkspaces(database.admin)).toEqual(["first"]);
   expect(await other.getProcessingSource(jobId)).toBeNull();
   expect(await sources.getProcessingSource(jobId)).toMatchObject({ source_retained: true, source_retained_remotely: false });
   expect(await sources.claimSourceFileCleanup(claim)).toBe(false);
   expect(await sources.countLocalRetainedOriginals()).toBe(1);
   await jobs.failQueuedExtractionJob({ jobId, failedAt: submittedAt, errorCode: "failed", errorMessage: "Failed" });
 
-  expect(await listPostgresProductWorkspaces(database.url, "extraction")).toEqual([]);
+  expect(await listRecoveryWorkspaces(database.admin)).toEqual([]);
 
   const move = {
     ownerKind: "job" as const, ownerId: jobId, from: { objectKey: null, sourceFileKey }, objectKey: "retained",
@@ -39,7 +40,7 @@ test("PostgreSQL Source cleanup retains the matching intent and serializes again
   expect(await sources.getRetainedOriginal(move)).toMatchObject({ source_file_key: null, retained_object_key: "retained", settled: true });
   expect(await sources.listRetainedOriginals({ limit: 1 })).toMatchObject([{ owner_id: jobId }]);
   expect(await sources.countLocalRetainedOriginals()).toBe(0);
-  expect(await listPostgresProductWorkspaces(database.url, "source-cleanup")).toEqual(["first"]);
+  expect(await listPostgresSourceCleanupWorkspaces(database.url)).toEqual(["first"]);
 
   expect(await sources.claimSourceFileCleanup(claim)).toBe(true);
   await sources.releaseSourceFileCleanup({ ...claim, cleanedAt: submittedAt });

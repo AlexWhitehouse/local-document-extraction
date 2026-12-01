@@ -1,10 +1,10 @@
 import { createLocalApplication as createApplication } from "../localApplication";
-import { createLocalExtractionRunner as createRunner } from "./extractionRunnerFixture";
+import { createLocalExtractionRunner as createRunner, listRecoveryWorkspaces } from "./extractionRunnerFixture";
 import { createLocalSourceFileRetention as createRetention } from "../localSourceFileRetention";
 import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalWorkspaceDeletion as createDeletion } from "../localWorkspaceDeletion";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
-import { erasePostgresWorkspaceRows, listPostgresProductWorkspaces } from "../postgresConnection";
+import { erasePostgresWorkspaceRows, listPostgresSourceCleanupWorkspaces } from "../postgresConnection";
 import { postgresWorkspaceProductMigration } from "../postgresWorkspaceProductMigration";
 import { createLocalWorkspaceProductStoreRegistry, testProductDatabase } from "./productDatabaseFixture";
 
@@ -40,13 +40,13 @@ export function createLocalExtractionRunner(input: TestRunnerOptions) {
     ...input,
     productStoreRegistry: input.productStoreRegistry ?? createLocalWorkspaceProductStoreRegistry({ stateDirectory }),
     listRecoveryWorkspaces: input.listRecoveryWorkspaces ?? (() =>
-      listPostgresProductWorkspaces(testProductDatabase(stateDirectory).url, "extraction")),
+      listRecoveryWorkspaces(testProductDatabase(stateDirectory).admin)),
   });
 }
 
 export function createLocalSourceFileRetention(input: Omit<Parameters<typeof createRetention>[0], "listCleanupWorkspaces"> & { stateDirectory: string }) {
   return createRetention({ ...input, listCleanupWorkspaces: () =>
-    listPostgresProductWorkspaces(testProductDatabase(input.stateDirectory).url, "source-cleanup") });
+    listPostgresSourceCleanupWorkspaces(testProductDatabase(input.stateDirectory).url) });
 }
 
 export function createLocalWorkspaceDeletion(input: Parameters<typeof createDeletion>[0] & {
