@@ -72,12 +72,19 @@ jobs:
             org.opencontainers.image.version=${{ github.ref_name }}
       - name: Verify PDFium on both published architectures
         env:
-          IMAGE: ${{ steps.image.outputs.name }}@${{ steps.container.outputs.digest }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.container.outputs.digest }}
+        # Docker 28 refuses to run a multi-architecture index by digest ("cannot overwrite digest"),
+        # so each architecture runs from its own manifest digest in the published index.
         run: |
+          index=$(docker buildx imagetools inspect --raw "$IMAGE_NAME@$IMAGE_DIGEST")
           for arch in amd64 arm64; do
+            digest=$(jq -r --arg arch "$arch" \
+              '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' <<< "$index")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             docker run --rm --platform "linux/$arch" --read-only --user 1000:1000 \
               --tmpfs /scratch:rw,uid=1000,gid=1000,mode=0700 --entrypoint bun \
-              "$IMAGE" --no-env-file /app/scripts/nativeSmoke.ts
+              "$IMAGE_NAME@$digest" --no-env-file /app/scripts/nativeSmoke.ts
           done
       - name: Publish validated tag assets
         env:
