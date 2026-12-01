@@ -73,3 +73,21 @@ test("erasure prevents downloads started before cache invalidation from republis
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
+
+test("inserts and eviction on one process do not scan the scratch inventory", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "indexed-source-scratch-"));
+  const cache = createSourceScratchCache(stateDirectory, 16);
+  const input = join(stateDirectory, "input");
+
+  try {
+    await cache.clear();
+    await Bun.write(input, "1234");
+
+    for (let i = 0; i < 24; i++) await cache.remember({ scope: "workspace", key: String(i) }, input, 4);
+
+    expect(cache.inventoryScans).toBe(0);
+    expect(await readdir(join(stateDirectory, SOURCE_CACHE_DIRECTORY))).toHaveLength(4);
+  } finally {
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});

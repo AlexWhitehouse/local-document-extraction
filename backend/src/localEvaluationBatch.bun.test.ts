@@ -1,7 +1,8 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,7 +120,7 @@ async function fixture(
   await database.admin.run(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('user', 'User', 'user@example.test', true)`);
   await database.admin.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('workspace', 'Workspace', '', 'user')`);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
+  const lease = productStoreRegistry.acquire({ workspaceId: "workspace" })!;
   const vault = createWorkspaceCredentialVault();
 
   const configuration = {

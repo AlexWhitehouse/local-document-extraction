@@ -1,11 +1,12 @@
+import type { WorkspaceSourceStorageDestination } from "./localSourceStorageDestinations";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readTextFieldsResponse, readJobAdmission } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
-import { readdir } from "node:fs/promises";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
@@ -13,7 +14,7 @@ import { PDFDocument } from "pdf-lib";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
@@ -30,9 +31,10 @@ afterEach(async () => {
 
 const LATER = 60 * 60_000;
 
-async function s3Harness({ failLink = false, maxConcurrentReads }: {
-  failLink?: boolean;
+async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalPut }: {
   maxConcurrentReads?: number;
+  afterWorkingWrite?: (jobId: string, sourceFileKey: string) => Promise<void>;
+  afterOriginalPut?: (objectKey: string) => Promise<void>;
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
@@ -48,7 +50,7 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: workspace.id })!;
 
   try {
     await lease.store.createTemplate({
@@ -58,6 +60,7 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
       fields: [{ id: "total", name: "Total", data_type: "number", description: "Invoice total" }],
       createdAt: new Date().toISOString(),
     });
+    await lease.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: false });
   } finally {
     lease.release();
   }
@@ -76,7 +79,29 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
 
   const store = createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 });
   const namespace = await manifest.namespace();
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3: workingS3 } = createTestSourceStorage(stateDirectory);
+
+  const workspaceDestination: WorkspaceSourceStorageDestination = {
+    id: "fixture_bucket", workspaceId: workspace.id, location: configuration,
+    accessKeyIdHint: "test", revision: 1, createdAt: "", updatedAt: "", retiredAt: null,
+  };
+
+  const destinations = afterWorkingWrite ? {
+    current: async () => workspaceDestination,
+    get: async (id: string) => id === workspaceDestination.id ? workspaceDestination : null,
+    configuration: async () => configuration,
+  } : undefined;
+
+  const sourceObjects = createLocalRetainedSourceObjects({
+    manifest, destinations, installation: configuration, namespace, maxConcurrentReads,
+    createStore: () => afterOriginalPut ? {
+      ...store,
+      put: async (input) => {
+        await store.put(input);
+        await afterOriginalPut(input.key);
+      },
+    } : store,
+  });
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -89,22 +114,18 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
     workspaceControl,
     stateDirectory,
     productStoreRegistry: registry,
-    sourceFileStore: sourceFiles,
-    sourceStorage: { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: false, s3: configuration },
-    sourceObjects: createLocalRetainedSourceObjects({
-      manifest: failLink
-        ? {
-            ...manifest,
-            link: async () => {
-              throw new Error("control database I/O error");
-            },
-          }
-        : manifest,
-      installation: configuration,
-      namespace,
-      createStore: () => store,
-      maxConcurrentReads,
-    }),
+    sourceFileStore: afterWorkingWrite ? {
+      ...sourceFiles,
+      promoteTemporary: async (input) => {
+        const key = await sourceFiles.promoteTemporary(input);
+        await afterWorkingWrite(input.jobId, key);
+
+        return key;
+      },
+    } : sourceFiles,
+    sourceStorage: { originalRetentionEnabled: true, workspaceOverridesEnabled: Boolean(destinations) },
+    sourceObjects,
+    sourceStorageDestinations: destinations,
     scheduleQueuedJob: async () => {},
   });
 
@@ -134,7 +155,7 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
     });
 
   const retained = async (jobId: string) => {
-    const current = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       return await current.store.getRetainedSourceFile(jobId);
@@ -143,16 +164,14 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
     }
   };
 
-  const workingFiles = async () =>
-    (await readdir(join(stateDirectory, "source-files"), { recursive: true }).catch(() => new Array<string>())).filter(
-      (name) => /source\.[a-z]+$/.test(String(name)),
-    );
+  const workingFiles = () => Array.from(workingS3.objects.keys());
 
   return {
     s3,
     manifest,
     registry,
     sourceFiles,
+    sourceObjects,
     stateDirectory,
     workspace,
     call,
@@ -166,12 +185,55 @@ async function s3Harness({ failLink = false, maxConcurrentReads }: {
   };
 }
 
-async function pdfBytes(): Promise<Uint8Array> {
+async function pdfBytes(pageCount = 1): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
-  pdf.addPage();
+
+  for (let page = 0; page < pageCount; page += 1) pdf.addPage();
 
   return pdf.save();
 }
+
+test.each([1, 2])("an expired working publication leaves no owner for a %i-page submission", async (pageCount) => {
+  const h = await s3Harness({ afterWorkingWrite: async (jobId, sourceFileKey): Promise<void> => {
+    const db = testProductDatabase(h.stateDirectory);
+    await db.admin.run("UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'");
+    const lease = h.registry.acquire({ workspaceId: h.workspace.id })!;
+
+    try {
+      expect(await lease.store.claimSourceFileCleanup({ jobId, sourceFileKey, cleanedAt: "2000-01-01T00:00:00.000Z" })).toBe(true);
+      expect(await db.admin.get("SELECT not_before, publication_expires_at FROM source_file_deletion_intents")).toEqual({
+        not_before: null, publication_expires_at: null,
+      });
+    } finally {
+      lease.release();
+    }
+  } });
+
+  expect((await h.submit(await pdfBytes(pageCount))).status).toBe(503);
+  const { admin } = testProductDatabase(h.stateDirectory);
+  expect(await admin.all("SELECT id FROM jobs UNION ALL SELECT id FROM document_packets")).toEqual([]);
+  expect(await admin.all("SELECT job_id FROM source_files")).toEqual([]);
+
+  const retention = createLocalSourceFileRetention({
+    stateDirectory: h.stateDirectory,
+    productStoreRegistry: h.registry,
+    sourceFileStore: h.sourceFiles,
+  });
+
+  await retention.run();
+  expect(h.workingFiles()).toEqual([]);
+});
+
+test.each([1, 2])("a %i-page submission rolls back when cleanup has claimed the retained original", async (pageCount) => {
+  const h = await s3Harness({ afterOriginalPut: async (objectKey): Promise<void> => {
+    await h.manifest.markDeleting({ objectKey, ifPreparing: true });
+  } });
+
+  expect((await h.submit(await pdfBytes(pageCount))).status).toBe(503);
+  const { admin } = testProductDatabase(h.stateDirectory);
+  expect(await admin.all("SELECT id FROM jobs UNION ALL SELECT id FROM document_packets")).toEqual([]);
+  expect(await admin.all("SELECT job_id FROM source_files")).toEqual([]);
+});
 
 test("an S3-retained original is saved with a single PUT before acceptance and survives working-copy cleanup", async () => {
   const harness = await s3Harness();
@@ -195,6 +257,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
     extract: async () => [{ field_id: "total", status: "ok", answer: 1, confidence: 0.9, evidence: "Total" }],
     productStoreRegistry: harness.registry,
     sourceFileStore: harness.sourceFiles,
+    sourceObjects: harness.sourceObjects,
     stateDirectory: harness.stateDirectory,
   }).run({
     job_id: jobId,
@@ -203,7 +266,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
     template_version: 1,
     enqueued_at: new Date().toISOString(),
   });
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
 
   const detail = await readTextFieldsResponse(await harness.call(`/jobs/${jobId}`), "status");
   expect(detail).toMatchObject({ status: "completed", source_retained: true });
@@ -216,7 +279,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
 test("failed extraction releases its S3 working copy through the sweep while keeping the original", async () => {
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   await lease.store.failQueuedExtractionJob({
     jobId,
     failedAt: new Date().toISOString(),
@@ -229,7 +292,7 @@ test("failed extraction releases its S3 working copy through the sweep while kee
     sourceFileStore: harness.sourceFiles,
     stateDirectory: harness.stateDirectory,
   }).run();
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
   expect((await harness.call(`/jobs/${jobId}/source`)).status).toBe(200);
 });
 
@@ -240,10 +303,10 @@ test("a storage outage rejects the upload without accepting a job and leaves onl
   expect(response.status).toBe(503);
   expect(response.headers.get("retry-after")).toBe("5");
   expect(await response.json()).toMatchObject({ error: { code: "source_storage_unavailable" } });
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   expect(await lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
   lease.release();
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
   expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
 
   // Cleanup waits out the late-write window, then confirms absence and forgets the attempt.
@@ -311,10 +374,12 @@ test("Document deletion hands the S3 original to background cleanup that retries
 });
 
 test("recovery links stale uploads an accepted job references and releases unreferenced ones", async () => {
-  // Fail the manifest link after acceptance to leave a real preparing row.
-  const harness = await s3Harness({ failLink: true });
+  const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
   const key = (await harness.retained(jobId))!.retained_object_key!;
+  // Older machines could commit the owner without linking the preparation.
+  const { admin } = testProductDatabase(harness.stateDirectory);
+  await admin.run("UPDATE source_object_manifest SET phase = 'preparing' WHERE object_key = $1", key);
   await harness.manifest.prepare({
     objectKey: `${key}.orphan`,
     destinationId: INSTALLATION_DESTINATION_ID,
@@ -326,6 +391,7 @@ test("recovery links stale uploads an accepted job references and releases unref
   await harness.cleanupAt(Date.now()).run();
   expect(await harness.manifest.counts()).toEqual({ preparing: 2, linked: 0, deleting: 0 });
   // The referenced upload is linked and kept; the orphan is released and, once absent, forgotten.
+  await admin.run("UPDATE source_object_manifest SET created_at = '2000-01-01T00:00:00.000Z', prepared_at = NULL");
   await harness.cleanupAt(Date.now() + LATER).run();
   expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
   expect(harness.s3.objects.has(key)).toBe(true);
@@ -370,6 +436,7 @@ test("Workspace deletion releases every remote original without waiting on objec
 
 test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", async () => {
   const database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a");
   cleanups.push(async () => await database.close());
   const manifest = createLocalSourceObjectManifest(database);
   await manifest.assertDestination(null);
@@ -408,15 +475,33 @@ test("the S3 destination is recorded and cannot change while objects or cleanup 
   expect(await manifest.namespace()).toBe(namespace);
 });
 
-test("a bookkeeping failure after the job commits keeps the accepted job and its working copy", async () => {
-  const harness = await s3Harness({ failLink: true });
-  const response = await harness.submit(await pdfBytes());
-  expect(response.status).toBe(202);
-  const { job_id: jobId } = await readJobAdmission(response);
-  expect(await harness.workingFiles()).toHaveLength(1);
-  expect(harness.s3.objects.has((await harness.retained(jobId))!.retained_object_key!)).toBe(true);
-  // Recovery later links the stale entry because the accepted job references it.
-  expect(await harness.manifest.counts()).toEqual({ preparing: 1, linked: 0, deleting: 0 });
-  await harness.cleanupAt(Date.now() + LATER).run();
-  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
+test.each([1, 2])("a fresh retained original survives a fast cleanup clock during a %i-page submission", async (pageCount) => {
+  const h = await s3Harness({
+    afterWorkingWrite: async (jobId, sourceFileKey): Promise<void> => {
+      const { admin } = testProductDatabase(h.stateDirectory);
+      expect(await admin.all("SELECT job_id FROM source_file_deletion_intents WHERE not_before IS NULL OR not_before <= $1", "2099-01-01T00:00:00.000Z")).toEqual([]);
+      const lease = h.registry.acquire({ workspaceId: h.workspace.id })!;
+
+      try {
+        expect(await lease.store.claimSourceFileCleanup({ jobId, sourceFileKey, cleanedAt: "2099-01-01T00:00:00.000Z" })).toBe(false);
+      } finally {
+        lease.release();
+      }
+    },
+    afterOriginalPut: async (objectKey): Promise<void> => {
+      const db = testProductDatabase(h.stateDirectory);
+      // A predecessor can still write its own (incorrect) created_at.
+      await db.admin.run("UPDATE source_object_manifest SET created_at = '2000-01-01T00:00:00.000Z' WHERE object_key = $1", objectKey);
+      expect(await db.all("SELECT * FROM list_stale_source_preparations('2099-01-01T00:00:00.000Z', 100)")).toEqual([]);
+      await h.cleanupAt(Date.now() + LATER).run();
+      expect(await h.manifest.entry(objectKey)).toMatchObject({ phase: "preparing" });
+      expect(h.s3.objects.has(objectKey)).toBe(true);
+    },
+  });
+
+  expect((await h.submit(await pdfBytes(pageCount))).status).toBe(202);
+  expect(h.workingFiles()).toHaveLength(1);
+  expect(h.s3.objects.size).toBe(1);
+  expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
+  expect(await testProductDatabase(h.stateDirectory).admin.all("SELECT job_id FROM source_file_deletion_intents")).toEqual([]);
 });

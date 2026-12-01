@@ -1,3 +1,4 @@
+import { startTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceProductStore, registerTestProductDatabase, type LocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
@@ -325,6 +326,8 @@ const fixture: Fixture = {
   },
 };
 
+let sourceStorage: ReturnType<typeof startTestSourceStorage>;
+
 let releaseProductDatabase: () => Promise<void>;
 
 beforeAll(async () => {
@@ -349,7 +352,10 @@ beforeAll(async () => {
   const workspaceControl = createLocalWorkspaceControl(fixture.database);
   const liveUpdateHub = createLocalLiveUpdateHub();
 
+  sourceStorage = startTestSourceStorage(fixture.stateDirectory);
+
   const application = createLocalApplication({
+    sourceFileStore: sourceStorage.files,
     auth,
     liveUpdateHub,
     stateDirectory: fixture.stateDirectory,
@@ -433,6 +439,7 @@ beforeEach(() => {
 });
 
 afterAll(async () => {
+  sourceStorage?.stop();
   await releaseProductDatabase?.();
   await fixture.database.close();
   await rm(fixture.stateDirectory, { recursive: true, force: true });

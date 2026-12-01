@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import type { LocalAuth } from "./localAuth";
 
 import { createLocalApplication } from "./localApplication";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
@@ -29,6 +29,7 @@ const temporaryState = () => {
 
 test("processing defaults are disabled and all four settings combinations persist independently of effective policy", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a");
   const workspaceId = "workspace_a";
   let store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId));
   expect(await store.getDocumentProcessingSettings()).toEqual({ enable_smart_splitting: false, exclude_blank_pages: false });
@@ -66,6 +67,7 @@ test("processing defaults are disabled and all four settings combinations persis
 test("workspace members can read lazy default policy; only owners and admins can change it", async () => {
   const stateDirectory = temporaryState();
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a");
   const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   cleanups.push(registry.closeAll);
 
@@ -91,9 +93,7 @@ test("workspace members can read lazy default policy; only owners and admins can
     stateDirectory,
     workspaceControl,
     productStoreRegistry: registry,
-    sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
-    readSharedProcessingSettings: (workspaceId) =>
-      createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId)).getDocumentProcessingSettings(),
+    sourceFileStore: createTestSourceStorage(stateDirectory).files,
   });
 
   const request = (method: string, role: string, settings?: JsonValue) => {
@@ -135,6 +135,7 @@ test("workspace members can read lazy default policy; only owners and admins can
 
 test("an approval commits its settings and receipt together and a stale approval leaves neither", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a");
   const store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, "workspace_a"));
   const expected = await store.getDocumentProcessingSettings();
   const settings = { enable_smart_splitting: true, exclude_blank_pages: true };

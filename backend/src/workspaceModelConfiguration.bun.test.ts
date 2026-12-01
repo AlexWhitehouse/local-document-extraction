@@ -3,7 +3,8 @@ import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as o
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ import {
 const directories: string[] = [];
 
 const temporaryState = async () => {
-  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"));
+  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"), ["workspace_a", "workspace_classification"]);
   directories.push(directory);
 
   return directory;
@@ -325,6 +326,7 @@ test("classification model survives reopening and clearing restores extraction i
 
 test("only one concurrent model configuration write can use a revision", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a", "workspace_b");
   const workspaceId = "workspace_a";
   const store = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, workspaceId));
   const other = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, "workspace_b"));

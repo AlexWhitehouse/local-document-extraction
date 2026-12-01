@@ -1,3 +1,4 @@
+import type { PostgresDatabase } from "../postgresConnection";
 import type { LocalProcessingCapacity, LocalQueuedExtractionJob } from "../localExtractionQueue";
 import type { GoProcessingContext } from "../goProcessingSession";
 import { EXTRACTION_MAX_ATTEMPTS } from "../extractionRetryPolicy";
@@ -107,17 +108,11 @@ export function createLocalExtractionRunner({
       let productStoreLease;
 
       try {
-        productStoreLease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+        productStoreLease = productStoreRegistry.acquire({ workspaceId });
       } catch (error) {
         // Keep the Workspace pending so a later pass retries it.
         if (error instanceof LocalWorkspaceProductStoreRegistryError) continue;
         throw error;
-      }
-
-      if (!productStoreLease) {
-        pendingWorkspaceIds.delete(workspaceId);
-        admissions.delete(workspaceId);
-        continue;
       }
 
       let recovered;
@@ -197,10 +192,8 @@ export function createLocalExtractionRunner({
 
       return productDataAccess
         .run(
-          { workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" },
+          { workspaceId: job.workspace_id, jobId: job.job_id },
           async ({ store: productStore, signal }) => {
-            if (!productStore) return;
-
             const context: GoProcessingContext = { job, store: productStore, signal };
 
             if (capacity) context.capacity = capacity;
@@ -231,4 +224,15 @@ async function workspaceExists(
   workspaceId: string,
 ): Promise<boolean> {
   return workspaceControl?.workspaceExists({ workspaceId }) ?? true;
+}
+
+/** The prototype runner discovers pending work across Workspaces in its fixture database. */
+export async function listRecoveryWorkspaces(database: PostgresDatabase): Promise<string[]> {
+  const rows = await database.all<{ workspace_id: string }>(
+    `SELECT workspace_id FROM jobs WHERE status IN ('queued', 'processing')
+     UNION SELECT workspace_id FROM document_packets WHERE status IN ('queued', 'processing', 'materializing')
+     ORDER BY workspace_id`,
+  );
+
+  return rows.map((row) => row.workspace_id);
 }

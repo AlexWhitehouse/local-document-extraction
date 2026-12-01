@@ -3,7 +3,8 @@ import { testProductQueries, testProductDatabase } from "./testing/productDataba
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ const uploaded = "2026-09-01T10:30:00.000Z",
 const range = parseCostRange("2026-09-01", "2026-09-03", "day");
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-costs-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-costs-"), ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   await store.close();
   cleanup.push(() => {

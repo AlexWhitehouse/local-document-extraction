@@ -1,4 +1,4 @@
-import { testServiceConfigurationFile } from "../testing/installationObjectStorage";
+import { testServiceConfigurationFile } from "../testing/testServicesConfigPath";
 import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { testInstallationSecrets } from "../testing/installationSecrets";
 import { isJsonObject, parseJson } from "../../../shared/json";

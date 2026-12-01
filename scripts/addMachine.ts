@@ -190,7 +190,7 @@ async function addMachine(installation: Installation, inherited: string[], file?
   }
 
   const code = await startJoinListener(installation);
-  console.log(`Run this once on the new machine within 30 minutes:\ncurl -fsSL https://github.com/${installation.repo}/releases/download/${tag}/install.sh | bash -s -- --repo ${installation.repo} --version ${tag} --sha256 ${installation.sha256} --join ${code}`);
+  console.log(`Run this once on the new machine within 30 minutes:\ncurl -fsSL https://github.com/${installation.repo}/releases/download/${tag}/install.sh | bash -s -- --repo ${installation.repo} --version ${tag} --sha256 ${installation.sha256} --join\nJoin code (enter when prompted): ${code}`);
 }
 
 async function writeOfflineJoin(installation: Installation, file: string, peer: string | null, tag: string) {

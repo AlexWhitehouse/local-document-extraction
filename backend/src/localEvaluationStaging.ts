@@ -17,6 +17,7 @@ export function newTemporaryUploadPath(directory: string): string {
 }
 
 type SweepOptions = {
+  signal?: AbortSignal;
   readDirectory?: (directory: string) => Promise<Dirent[]>;
   remove?: (path: string) => Promise<void>;
   tolerateUnreadableDirectory?: boolean;
@@ -66,6 +67,7 @@ export function createEvaluationStaging(stateDirectory: string, purpose: Evaluat
       readDirectory = (directory) => readdir(directory, { withFileTypes: true }),
       remove = (path) => rm(path, { force: true }),
       tolerateUnreadableDirectory = false,
+      signal,
     }: SweepOptions = {}) {
       if (uploading) return;
 
@@ -79,13 +81,17 @@ export function createEvaluationStaging(stateDirectory: string, purpose: Evaluat
       }
 
       for (const entry of entries) {
+        signal?.throwIfAborted();
+
         // Directory reads and removals can yield to a new upload that has not registered its file yet.
         if (uploading) return;
 
         if (!entry.isFile() || !/^[a-f0-9-]{36}\.upload$/.test(entry.name)) continue;
         const path = join(directory, entry.name);
 
-        if (!owned.has(path)) await remove(path).catch(() => {});
+        if (!owned.has(path)) {
+          await remove(path).catch((error) => console.warn("Could not remove orphaned Evaluation staging file", { purpose, error }));
+        }
       }
     },
   };

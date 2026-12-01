@@ -1,5 +1,7 @@
 # Moving retained originals
 
+**Updated for v3.** The shared PostgreSQL database stores move records and Workspace product data. Working Sources, page views and retained originals are object-backed. The local-original paths below describe the earlier storage layout.
+
 Issue 101 lets Workspace owners and admins move every retained original of their Workspace into its current location. This follows [Workspace-owned Source storage](0029-workspace-owned-source-storage.md), where a changed location only affected new uploads.
 
 ## Decision

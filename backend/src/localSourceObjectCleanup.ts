@@ -14,8 +14,7 @@ const MAX_DESTINATIONS_PER_SWEEP = 8;
 /** Buckets swept at the same time, so many Workspace buckets cannot exhaust sockets or memory. */
 const DESTINATION_CONCURRENCY = 4;
 
-/** Longer than any admission can take, so an in-flight upload is never treated as abandoned. */
-const PREPARING_GRACE_MS = 15 * 60_000;
+const RETIRED_DESTINATION_GRACE_MS = 15 * 60_000;
 
 /** A timed-out write may land after a delete; keep the entry until such a write can no longer arrive. */
 const LATE_WRITE_GRACE_MS = 10 * 60_000;
@@ -32,7 +31,7 @@ export type LocalSourceObjectCleanupSnapshot = {
 };
 
 export type LocalSourceObjectCleanup = {
-  run(runItem?: RunScheduledItem): Promise<void>;
+  run(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
   snapshot(): Promise<LocalSourceObjectCleanupSnapshot & Awaited<ReturnType<LocalSourceObjectManifest["counts"]>>>;
 };
 
@@ -60,18 +59,18 @@ export function createLocalSourceObjectCleanup({
 }: {
   manifest: LocalSourceObjectManifest;
   /** The store an entry's destination ID names; throws when that bucket cannot be reached. */
-  storeFor: (destinationId: string) => Promise<Pick<SourceObjectStore, "delete">>;
+  storeFor: (destinationId: string, workspaceId: string) => Promise<Pick<SourceObjectStore, "delete">>;
   /** Retired Workspace buckets are forgotten, with their credentials, once nothing depends on them. */
   destinations?: Pick<LocalSourceStorageDestinations, "pruneRetired">;
   /** Buckets in-flight uploads hold before they have recorded any object there. */
   heldDestinations?: () => ReadonlySet<string>;
   productStoreRegistry: {
-    acquire(input: { workspaceId: string; mode: "existing" }): {
+    acquire(input: { workspaceId: string }): {
       store: {
         getRetainedSourceFile(id: string): { retained_object_key: string | null } | null | Promise<{ retained_object_key: string | null } | null>;
       };
       release(): void;
-    } | null;
+    };
   };
   evaluationStoreFor?: EvaluationDocumentStoreFor;
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists">;
@@ -118,13 +117,13 @@ export function createLocalSourceObjectCleanup({
   }
 
   async function documentReference(workspaceId: string, ownerId: string) {
-    const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+    const lease = productStoreRegistry.acquire({ workspaceId });
 
     try {
       // Packet originals also have a source_files row under their packet ID.
-      return (await lease?.store.getRetainedSourceFile(ownerId))?.retained_object_key;
+      return (await lease.store.getRetainedSourceFile(ownerId))?.retained_object_key;
     } finally {
-      lease?.release();
+      lease.release();
     }
   }
 
@@ -132,7 +131,7 @@ export function createLocalSourceObjectCleanup({
     const at = now();
 
     try {
-      await (await storeFor(entry.destination_id)).delete(entry.object_key);
+      await (await storeFor(entry.destination_id, entry.workspace_id)).delete(entry.object_key);
     } catch (error) {
       snapshot.failures += 1;
       console.warn("Retained object deletion failed; it will be retried", error);
@@ -191,14 +190,12 @@ export function createLocalSourceObjectCleanup({
       .map((turn) => turn.destinationId);
   };
 
-  const sweep = async (runItem: RunScheduledItem) => {
-    for (const entry of await manifest.listStalePreparing({
-      before: new Date(now() - PREPARING_GRACE_MS).toISOString(),
-      limit: BATCH_SIZE,
-    })) {
+  const sweep = async (runItem: RunScheduledItem, signal?: AbortSignal) => {
+    for (const entry of await manifest.listStalePreparing({ limit: BATCH_SIZE })) {
       await runItem(entry.object_key, async () => { await settlePreparing(entry); });
     }
 
+    signal?.throwIfAborted();
     const at = new Date(now()).toISOString();
     const queue = await destinationsInTurn(at);
 
@@ -208,17 +205,19 @@ export function createLocalSourceObjectCleanup({
     };
 
     await Promise.all(Array.from({ length: Math.min(DESTINATION_CONCURRENCY, queue.length) }, worker));
+    signal?.throwIfAborted();
     // A bucket stays while any object or in-flight upload depends on it, and for a grace period after retirement.
     const pending = await manifest.countsByDestination();
 
     for (const destinationId of heldDestinations()) pending.set(destinationId, (pending.get(destinationId) ?? 0) + 1);
-    await destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - PREPARING_GRACE_MS).toISOString() });
+    signal?.throwIfAborted();
+    await destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - RETIRED_DESTINATION_GRACE_MS).toISOString() });
     snapshot.lastCompletedAt = new Date(now()).toISOString();
   };
 
   return {
-    run: (runItem = runUnclaimedScheduledItem) => {
-      activeRun ??= sweep(runItem).finally(() => {
+    run: (runItem = runUnclaimedScheduledItem, signal) => {
+      activeRun ??= sweep(runItem, signal).finally(() => {
         activeRun = null;
       });
 

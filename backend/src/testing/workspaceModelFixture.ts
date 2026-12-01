@@ -1,4 +1,4 @@
-import { createLocalWorkspaceProductStore } from "./productDatabaseFixture";
+import { createLocalWorkspaceProductStore, testProductDatabase } from "./productDatabaseFixture";
 import { createWorkspaceCredentialVault, type WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 
 export const testModelSnapshot = {
@@ -31,6 +31,7 @@ export function testWorkspaceModelConfiguration(input: TestWorkspaceModel) {
 
 /** Explicit dummy configuration for existing extraction tests. Never used by production bootstrap. */
 export async function configureTestWorkspace(input: TestWorkspaceModel & { stateDirectory: string }) {
+  await testProductDatabase(input.stateDirectory).seedWorkspaces(input.workspaceId);
   const store = createLocalWorkspaceProductStore(input);
 
   try {

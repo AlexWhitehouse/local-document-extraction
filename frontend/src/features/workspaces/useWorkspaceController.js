@@ -100,7 +100,8 @@ export function useWorkspaceController({
   const contextScopeRef = useRef(contextScope);
   const contextGenerationRef = useRef(0);
   const contextRefreshRequestRef = useRef(0);
-  const workspaceListRequestRef = useRef(0);
+  const foregroundWorkspaceListRequestRef = useRef(null);
+  const backgroundWorkspaceListRequestRef = useRef(null);
 
   if (contextScopeRef.current !== contextScope) {
     contextScopeRef.current = contextScope;
@@ -411,11 +412,18 @@ export function useWorkspaceController({
       }
 
       const generation = contextGenerationRef.current;
-      const requestId = ++workspaceListRequestRef.current;
+      const foreground = foregroundWorkspaceListRequestRef.current;
+      const listRequestRef = options.background ? backgroundWorkspaceListRequestRef : foregroundWorkspaceListRequestRef;
+      const request = { generation, pending: true };
+
+      // A stale background read must not replace the list or selection being resolved by a foreground action.
+      if (options.background && foreground?.generation === generation && foreground.pending) return null;
+      listRequestRef.current = request;
 
       const isCurrent = () =>
         generation === contextGenerationRef.current &&
-        requestId === workspaceListRequestRef.current &&
+        listRequestRef.current === request &&
+        (!options.background || foregroundWorkspaceListRequestRef.current === foreground) &&
         hasSessionRef.current;
 
       try {
@@ -501,6 +509,8 @@ export function useWorkspaceController({
 
         if (!options.background) setWorkspaceResolutionStatus("error");
         throw error;
+      } finally {
+        request.pending = false;
       }
     },
     [storedWorkspacePreference],
@@ -561,6 +571,8 @@ export function useWorkspaceController({
   }
 
   async function recoverForbiddenWorkspaceAccess({ background = false } = {}) {
+    if (background) return listWorkspaces({ background: true });
+
     if (isRecoveringForbiddenWorkspaceRef.current) {
       return;
     }
@@ -568,9 +580,9 @@ export function useWorkspaceController({
     isRecoveringForbiddenWorkspaceRef.current = true;
 
     try {
-      const nextWorkspace = await listWorkspaces({ background });
+      const nextWorkspace = await listWorkspaces();
 
-      if (!background && nextWorkspace?.id) {
+      if (nextWorkspace?.id) {
         showActionToast("workspace.access.changed", "success", {
           targetName: nextWorkspace.name || nextWorkspace.id,
         });

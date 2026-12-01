@@ -1,7 +1,8 @@
 import { createTestProductDirectory, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { readUserResponse } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,7 +11,7 @@ import { RetryableError } from "./consumer/modelGateway";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
@@ -29,7 +30,7 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];
   const scheduledJobs: string[] = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
@@ -142,7 +143,7 @@ test("a retryable extraction failure does not requeue work after its Workspace i
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: string[] = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
   const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];

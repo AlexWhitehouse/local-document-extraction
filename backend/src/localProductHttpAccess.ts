@@ -70,13 +70,15 @@ export async function withAuthorizedProductStore(
   const { workspace, actor } = authorization;
 
   return product.access
-    .run({ workspaceId: workspace.id, mode: "create" }, async (context) => {
+    .run({ workspaceId: workspace.id }, async (context) => {
       const assertAuthorized = async () => {
         await authorizeWorkspaceActor({ actor, workspaceId: workspace.id, workspaceControl: product.workspaceControl, delegation: product.delegation });
         await product.delegation?.assertCurrent?.(context.store);
       };
 
-      await assertAuthorized();
+      // Browser and API key authorization already ran before synchronous store
+      // acquisition. Delegated calls also validate their operation in the store.
+      if (product.delegation) await assertAuthorized();
 
       const canReadCosts = async () =>
         await actorCanReadCosts({
@@ -156,23 +158,7 @@ export function workspaceProductDataAccessErrorResponse(cause: unknown): Respons
     return httpErrorResponse(cause.cause);
   }
 
-  const retryable = { "cache-control": "no-store", "retry-after": "1" };
-
   switch (cause.code) {
-    case "capacity_exhausted":
-      return errorResponse(
-        503,
-        "local_product_store_capacity_unavailable",
-        "Local Workspace product-store capacity is temporarily full",
-        retryable,
-      );
-    case "store_unavailable":
-      return errorResponse(
-        503,
-        "local_product_store_unavailable",
-        "Local Workspace product storage is unavailable.",
-        retryable,
-      );
     case "workspace_invalidated":
       return errorResponse(409, "workspace_deleting", "Workspace deletion is in progress");
     case "workspace_deleting":

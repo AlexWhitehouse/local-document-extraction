@@ -1,5 +1,7 @@
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,7 +10,7 @@ import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
 test("each claimed attempt checks configuration before reading Source bytes, without gateway retries or outcomes", async () => {
-  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`);
+  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`, ["workspace_a"]);
   const workspaceId = "workspace_a";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({
@@ -24,14 +26,11 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
   const runner = createLocalExtractionRunner({
     stateDirectory,
     sourceFileStore: {
-      read: async () => {
+      ...createTestSourceStorage(stateDirectory).files,
+      resolveProcessingSource: async () => {
         sourceReads += 1;
-
-        return new Uint8Array([1]);
+        throw new Error("Unexpected Source read");
       },
-      write: async () => "unused",
-      delete: async () => {},
-      eraseWorkspace: async () => {},
     },
     extract: async () => {
       extractions += 1;
@@ -104,12 +103,15 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
     createdAt: "2026-09-01T00:00:00.000Z",
   });
 
+  const { files } = createTestSourceStorage(stateDirectory);
+
   try {
+    const sourceFileKey = await files.write({ workspaceId, jobId: "job", mimeType: "image/png", bytes: new Uint8Array([1]) });
     await store.createQueuedExtractionJob({
       jobId: "job",
       templateId: "tpl",
       templateVersion: 1,
-      sourceFileKey: "source/job",
+      sourceFileKey,
       sourceMimeType: "image/png",
       sourceName: "source.png",
       sourceFilePageCount: null,
@@ -119,14 +121,12 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
     const runner = createLocalExtractionRunner({
       stateDirectory,
       sourceFileStore: {
-        read: async () => {
+        ...files,
+        resolveProcessingSource: async (...args) => {
           expect(await store.clearModelConfiguration(initial!.revision)).toBe(true);
 
-          return new Uint8Array([1]);
+          return files.resolveProcessingSource(...args);
         },
-        write: async () => "unused",
-        delete: async () => {},
-        eraseWorkspace: async () => {},
       },
       extract: async () => [],
     });

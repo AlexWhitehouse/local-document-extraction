@@ -1,4 +1,4 @@
-import { lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
+import { assertInstallationRestoreReady, lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
 
 type Machine = {
   id: string;
@@ -11,11 +11,16 @@ type Machine = {
   update_required: boolean;
 };
 
+export type MachineReadiness = { maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean; legacy_staging_required: boolean };
+
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    async register(machine: { id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean }) {
+    async register(machine: {
+      id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean; usesServicesCa?: boolean;
+    }) {
       await db.transaction(async (tx) => {
         await lockPostgresMachineRegistration(tx);
+        await assertInstallationRestoreReady(tx);
 
         const runtime = await tx.get<{ maintenance_id: string | null }>(
           "SELECT maintenance_id FROM installation_runtime WHERE singleton FOR SHARE",
@@ -31,7 +36,12 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
           FROM machine_joins WHERE id = $1 FOR UPDATE
         `, machine.id);
 
-        if ((join && !join.valid) || await tx.get("SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1 AND revoked_at IS NOT NULL", machine.id)) {
+        const membership = await tx.get<{ retired_at: Date | null }>(
+          "SELECT retired_at FROM installation_machine_membership WHERE machine_id = $1 FOR UPDATE", machine.id,
+        );
+
+        if ((join && !join.valid) || membership?.retired_at ||
+          await tx.get("SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1 AND revoked_at IS NOT NULL", machine.id)) {
           throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
         }
 
@@ -45,6 +55,12 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
         `, machine.id, machine.address, machine.release, machine.machineAddress ?? null, machine.name ?? null, machine.hostsManagedServices ?? false);
 
         if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
+
+        const enrolled = await tx.run(`INSERT INTO installation_machine_membership (machine_id, services_ca) VALUES ($1, $2)
+          ON CONFLICT (machine_id) DO UPDATE SET services_ca = EXCLUDED.services_ca
+          WHERE installation_machine_membership.retired_at IS NULL`, machine.id, machine.usesServicesCa ?? false);
+
+        if (!enrolled) throw new Error("This machine was retired. Join again with a new machine ID.");
       });
     },
     heartbeat(id: string) {
@@ -74,7 +90,7 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
             AND hosts_managed_services IS FALSE AND managed_postgres_peer IS NULL
             AND NOT EXISTS (SELECT 1 FROM relocated_postgres_peers WHERE machine_id = machines.id AND revoked_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM installation_relocations)
-            AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL AND retired_at IS NULL)
         `, staleAfterMs);
       });
     },
@@ -89,10 +105,45 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
          FROM machines m CROSS JOIN installation_runtime r ORDER BY m.started_at, m.id`,
       );
     },
+    installationStatus() {
+      return db.transaction(async (tx) => {
+        await tx.run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+
+        const runtime = await tx.get<{ maintenance: boolean; move_state: string }>(`
+          SELECT maintenance, CASE
+            WHEN EXISTS (SELECT 1 FROM installation_relocations WHERE published)
+              OR EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
+              THEN 'moving'
+            WHEN EXISTS (SELECT 1 FROM installation_relocations) THEN 'preparing'
+            ELSE 'idle'
+          END AS move_state
+          FROM installation_runtime WHERE singleton
+        `);
+
+        if (!runtime) throw new Error("Installation runtime is unavailable");
+        const machines = await createPostgresMachineRegistry(tx).list();
+
+        const exportSchedule = await tx.get<{ last_success_at: Date | null; last_run_failed: boolean }>(
+          "SELECT last_success_at, last_run_failed FROM installation_export_schedule",
+        );
+
+        return {
+          ...runtime,
+          machines: machines.map(({ id, operator_name, release, last_seen_at, draining, update_required }) => ({
+            id, name: operator_name, release, last_seen_at: last_seen_at.toISOString(), draining, update_required,
+          })),
+          scheduled_export: exportSchedule ? {
+            last_success_at: exportSchedule.last_success_at?.toISOString() ?? null,
+            last_run_failed: exportSchedule.last_run_failed,
+          } : null,
+        };
+      });
+    },
     async readiness(id: string, runtimeRelease: string) {
-      return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean }>(
+      return db.get<MachineReadiness>(
         `SELECT r.maintenance, m.id IS NOT NULL AS registered, COALESCE(m.draining, false) AS draining,
-           (m.release = $2 AND $2 IN (r.schema_release, r.oldest_supported_release)) IS TRUE AS release_supported
+           (m.release = $2 AND $2 IN (r.schema_release, r.oldest_supported_release)) IS TRUE AS release_supported,
+           (r.oldest_supported_release = r.legacy_staging_release) IS TRUE AS legacy_staging_required
          FROM installation_runtime r LEFT JOIN machines m ON m.id = $1`,
         id, runtimeRelease,
       );

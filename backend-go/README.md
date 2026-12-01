@@ -41,8 +41,10 @@ See [the original comparison](BENCHMARKS.md), the
 ```mermaid
 flowchart LR
   Client --> API[Bun: auth and streaming admission]
-  API --> DB[(Workspace SQLite: durable work)]
-  DB --> Queue[Workspace-fair admission]
+  API --> DB[(PostgreSQL: durable work and leases)]
+  API --> Sources[(Object storage: durable Sources)]
+  Sources --> Go
+  DB --> Queue[Lease claims and local admission]
   Queue --> Go[Go: processing stages]
   Go --> PDF[Bounded PDF process pools]
   PDF --> Artifacts[Task-scoped artifacts]
@@ -72,10 +74,9 @@ flowchart LR
 * PDF admission alternates two continuation/child turns with one new-parent turn,
   preserving FIFO within each class. Artifact space is reserved when work enters
   the pool, not while it waits behind other PDFs.
-* Local split children own durable page views over hard-linked immutable originals.
-  No child PDF is created until a native-PDF model or a Source download needs it.
-  Packet cleanup cannot invalidate a child's source. S3-retained children retain
-  eager derived-PDF publication and existing independent remote retention.
+* Split children own durable page views backed by independent immutable Sources in the
+  installation bucket. A native-PDF model or Source download materializes the view
+  when needed. Retained children publish derived PDFs to their retained-original destination.
 * Prepared files are reused across automatic selection and extraction. A bounded
   Workspace/source/page cache also shares exact parent PNGs with its children.
   Independent submissions never share by content hash. Readers own private links;
@@ -94,12 +95,9 @@ flowchart LR
   worker count. Workspace sequential-call settings serialize provider calls, not
   local preparation. Final extraction releases prepared files and artifact credits as soon
   as request upload completes; durable sources stay until result commit.
-* Concurrent upload acceptance and processing mutations can share one SQLite
-  FULL-synchronous commit.
-  Batches flush at 64 operations or four milliseconds. Successful model usage and
-  validated results share one adapter call and commit. Invalid results still record
-  usage before the existing retry policy. Each operation has a savepoint. No operation is acknowledged before the outer
-  commit. An invalid operation rolls back independently.
+* PostgreSQL commits accepted work before the API acknowledges it. Successful model
+  usage and validated results share an adapter call and commit. Invalid results still
+  record usage before retry. Claim tokens fence writes from expired or replaced workers.
 * Accounting callbacks transfer only usage metadata, not a second copy of the
   extracted content. Bun owns extraction result normalization and durable result insertion.
 * The existing authoritative store owns fixed Template bindings, immutable split
@@ -195,8 +193,8 @@ storing and broadcasting results, rather than padding an unused response field.
 ## Following one document
 
 1. Bun authenticates the upload, inspects it, durably publishes its Source and commits
-   accepted work in Workspace SQLite. Only then can the API acknowledge acceptance.
-2. The Workspace-fair queue obtains a lease and dispatches work to Go. The private
+   accepted work in PostgreSQL. Only then can the API acknowledge acceptance.
+2. The runner claims a PostgreSQL lease and dispatches work to Go. The private
    adapter claims each stage and supplies its captured model configuration and prompt.
 3. Go prepares selected pages, shares exact PNGs between stages/children, and streams
    them to the provider. Provider waits release local permits while preserving ownership.
@@ -204,8 +202,7 @@ storing and broadcasting results, rather than padding an unused response field.
    bindings. Each child receives separate model context. Extraction results and model
    usage commit before completion notifications.
 5. Disposable prepared files are released early; durable Sources follow retention rules.
-   After a crash, SQLite claims, Source files and page manifests drive recovery. The cache
-   is never required for recovery. Workspace deletion cancels the lease across both runtimes.
+   After a crash, machines recover from PostgreSQL claims and object-backed Sources and page views. Workspace deletion cancels the lease across both runtimes.
 
 `localExtractionRunner.ts` owns recovery and leases; `goProcessingSession.ts` owns the
 private durable adapter; `backend-go/internal/pipeline` owns execution/transport;

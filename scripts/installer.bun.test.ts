@@ -1,5 +1,5 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, createPostgresPool, postgresDatabase, postgresMachineUrl } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dataConfigurationValues, parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { createHash, X509Certificate } from "node:crypto";
@@ -16,6 +16,8 @@ import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
 import { managedPostgresNetworkUrl, readJoinFile } from "./machineJoinBundle";
 import { generateInstallationSecrets } from "./installerConfiguration";
 import { installationObjectStore } from "./installationObjects";
+import { withPreparedInstallationExport } from "./installationExport";
+import { rollBackPostgresUpgradeSwitch, switchPostgresUpgrade } from "./postgresUpgradeSwitch";
 
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
@@ -343,7 +345,10 @@ describe("macOS/Linux release installer", () => {
     const workspaces = await fetch(`${running.origin}/v1/workspaces`, { headers: { cookie } });
     expect(workspaces.status).toBe(200);
     expect(await workspaces.json()).toMatchObject({ workspaces: [expect.objectContaining({ role: "owner" })] });
-    expect(await readdir(join(state, "mail"))).toEqual([]);
+    // Captured mail lives in PostgreSQL; nothing has been sent before the explicit request below.
+    const noMail = await command([launcher, "mail"]);
+    passed(noMail);
+    expect(noMail.output).not.toContain("/api/auth/verify-email");
 
     // Request an optional link explicitly so backup/restore still verifies signed-token preservation.
     const verification = await fetch(`${running.origin}/api/auth/send-verification-email`, {
@@ -446,7 +451,7 @@ describe("macOS/Linux release installer", () => {
     }
   }, 180_000);
 
-  test("a PID write failure reaps the new RustFS child and leaves existing PostgreSQL running", async () => {
+  test("a conflicting PID record keeps RustFS behind its startup gate and leaves existing PostgreSQL running", async () => {
     const fixture = await mkdtemp(join(temporary, "service-rollback-"));
     const binaryDirectory = join(fixture, "bin");
     const objectDirectory = join(fixture, "services/objects");
@@ -472,7 +477,7 @@ describe("macOS/Linux release installer", () => {
 
       const result = await serviceCommand("start");
       expect(result.code).toBe(1);
-      expect(result.output).toContain("EACCES");
+      expect(result.output).toContain("EEXIST");
       expect(result.output).toContain("rustfs.pid");
       expect((await serviceCommand("status", "postgres")).output).toContain("PostgreSQL: running");
       await Bun.sleep(100);
@@ -507,9 +512,14 @@ describe("macOS/Linux release installer", () => {
       const refused = await command([...commandArgs, "--postgres-url", "postgresql://example@127.0.0.1:1/extraction"], remoteSettings);
       expect(refused.code).not.toBe(0);
       expect(refused.output).toContain("Could not connect to PostgreSQL");
+      expect(refused.output).toContain("Deprecated: use --data-config-file");
       expect(await Bun.file(join(configRoot, "config.env")).exists()).toBe(false);
+      await mkdir(fixture, { recursive: true });
+      const dataFile = join(fixture, "private-data.env");
+      await writeFile(dataFile, renderInstallerConfiguration("", remoteSettings), { mode: 0o600 });
 
-      passed(await command(commandArgs, remoteSettings));
+      passed(await command(["bash", "-c", 'exec 3<"$1"; shift; exec "$@"', "read-config-fd", dataFile, ...commandArgs,
+        "--data-config-fd", "3"]));
       const saved = parseConfigurationValues(await readFile(join(configRoot, "config.env"), "utf8"));
       expect(saved.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("");
       expect(await stat(join(installRoot, "service-binaries")).catch(() => null)).toBeNull();
@@ -679,7 +689,7 @@ describe("macOS/Linux release installer", () => {
         google: true,
         verify: true,
         provider: "cloudflare",
-        storage: { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: true },
+        storage: { originalRetentionEnabled: true, workspaceOverridesEnabled: true },
         secret: googleSecret,
         token: emailToken,
       });
@@ -1430,6 +1440,35 @@ async function verifyPostgresUpgradeData(machine: ReturnType<typeof joinPaths>, 
   }
 }
 
+test("each interrupted PostgreSQL rename can roll back to the retained cluster and binaries", async () => {
+  for (const interruption of [1, 2, 3, 4]) {
+    const fixture = join(temporary, `interrupted switch ${interruption}`);
+
+    const paths = {
+      data: join(fixture, "data"), postgres: join(fixture, "postgres"),
+      oldData: join(fixture, "retained-data"), oldPostgres: join(fixture, "retained-postgres"),
+    };
+
+    const newData = join(fixture, "new-data");
+    const newPostgres = join(fixture, "new-postgres");
+
+    for (const [directory, version] of [[paths.data, "18"], [paths.postgres, "18"], [newData, "19"], [newPostgres, "19"]] as const) {
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "version"), version);
+    }
+
+    await expect(switchPostgresUpgrade(paths, newData, newPostgres, async (step) => {
+      if (step === interruption) throw new Error("Interrupted before the next journal write.");
+    })).rejects.toThrow("Interrupted before the next journal write.");
+    await rollBackPostgresUpgradeSwitch(paths);
+    await rollBackPostgresUpgradeSwitch(paths);
+    expect(await readFile(join(paths.data, "version"), "utf8")).toBe("18");
+    expect(await readFile(join(paths.postgres, "version"), "utf8")).toBe("18");
+    expect(await stat(paths.oldData).catch(() => null)).toBeNull();
+    expect(await stat(paths.oldPostgres).catch(() => null)).toBeNull();
+  }
+});
+
 test("a managed PostgreSQL major update rolls back on failure, restores from export, and retains data until confirmed", async () => {
   const fixture = join(temporary, "major upgrade");
   const machine = joinPaths(fixture, "old");
@@ -1473,6 +1512,19 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
     expect((await stat(restoredFrom)).mode & 0o777).toBe(0o600);
     expect(await readFile(metadata, "utf8")).toBe(original);
     expect(await stat(previousData).catch(() => null)).toBeNull();
+    await withPreparedInstallationExport(restoredFrom, passphrase.trim(), async ({ dump }) => {
+      const result = await command([
+        join(machine.root, "service-binaries/postgres/bin/pg_restore"), "--data-only", "--table=installation_runtime", "--file=-", dump,
+      ]);
+
+      passed(result);
+      const snapshot = /^COPY public\.installation_runtime \(([^)]+)\) FROM stdin;\n([^\n]+)/m.exec(result.output);
+      const columns = snapshot?.[1]?.split(", ") ?? [];
+      const row = snapshot?.[2]?.split("\t") ?? [];
+
+      expect(row[columns.indexOf("maintenance")]).toBe("t");
+      expect(row[columns.indexOf("maintenance_id")]).toMatch(/^[0-9a-f-]{36}$/);
+    });
     passed(await command([machine.launcher, "start"]));
     expect(await verifyPostgresUpgradeData(machine, 18)).toBe(oldRelease);
     passed(await command([machine.launcher, "stop"]));
@@ -1510,6 +1562,16 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
     const peerReadiness = new URL("/v1/ready", peerRuntime.origin);
     expect((await fetch(peerReadiness)).status).toBe(200);
     passed(await command([machine.launcher, "stop"]));
+
+    const state = await realpath(machine.state);
+    const upgradeJournal = join(machine.root, "postgres-upgrade-incomplete.json");
+
+    await writeFile(upgradeJournal, JSON.stringify({
+      state, output: restoredFrom, previousMajor: 18, id: crypto.randomUUID(), releaseSha: checksum, phase: "switching", renamed: 0,
+    }));
+    await rename(join(state, "services/postgres/data"), previousData);
+    expect((await command([machine.launcher, "start"])).output).toContain("A PostgreSQL upgrade was interrupted");
+    expect((await command([machine.launcher, "migrate"])).output).toContain("A PostgreSQL upgrade was interrupted");
 
     const upgraded = await joinTerminal(upgrade, exportQuestions, transport);
 
@@ -1570,6 +1632,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
   const second = joinPaths(fixture, "second");
   const third = joinPaths(fixture, "third");
   const fileJoin = joinPaths(fixture, "file");
+  const interrupted = joinPaths(fixture, "interrupted");
   const bundlePath = join(fixture, "join.bundle");
   const publicAddress = "https://documents.example.test";
 
@@ -1610,6 +1673,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
 
     passed(issued);
     const code = printedJoinCode(issued.output);
+    expect(issued.output.split("\n").find((line) => line.includes("curl -fsSL"))?.trim()).toEndWith("--join");
     const details = parseJson(Buffer.from(code, "base64url").toString("utf8"));
 
     if (!isJsonObject(details)) throw new Error("Expected a join code object.");
@@ -1623,12 +1687,14 @@ test("installed machines join with managed TLS on a separate interface, admit on
     const mismatch = Buffer.from(JSON.stringify({ ...details, fingerprint: "0".repeat(64) })).toString("base64url");
     await expect(fetchJoinBundle(mismatch)).rejects.toThrow("fingerprint");
 
-    const installed = await joinTerminal(joinInstallArgs(second, ["--join", code]), [
+    const installed = await joinTerminal(joinInstallArgs(second, ["--join"]), [
+      ["Machine join code (hidden)", code + "\n"],
       ["Load balancer address [", "127.0.0.1\n"],
     ]);
 
     passed(installed);
-    expect(installed.answered).toBe(1);
+    expect(installed.answered).toBe(2);
+    expect(installed.output).not.toContain(code);
     expect(installed.output).toMatch(/Add 127\.0\.0\.1:[1-9]\d* to your load balancer/);
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
     await verifyCertificateRenewal(first, peer, pg);
@@ -1636,6 +1702,29 @@ test("installed machines join with managed TLS on a separate interface, admit on
     await expect(fetchJoinBundle(code)).rejects.toThrow();
     expect(await Bun.file(join(second.state, "tls/services-ca.key")).exists()).toBe(false);
     expect((await command([first.launcher, "leave", "--confirm-recovery-kit"])).output).toContain("Run move-data");
+
+    const interruptedInvitation = await joinTerminal([first.launcher, "add-machine"], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    passed(interruptedInvitation);
+    const interruptedCode = printedJoinCode(interruptedInvitation.output);
+    const interruptedArgs = joinInstallArgs(interrupted, ["--join", interruptedCode]);
+    const cancelled = await joinTerminal(interruptedArgs, [["Load balancer address [", "\x03"]]);
+    expect(cancelled.answered).toBe(1);
+    expect(cancelled.code).not.toBe(0);
+    expect(await readdir(interrupted.state)).toEqual([".pending-machine-join"]);
+    expect(await Bun.file(join(interrupted.config, "config.env")).exists()).toBe(false);
+    const repeated = await command(interruptedArgs);
+    expect(repeated.code).toBe(1);
+    expect(repeated.output).toContain("An interrupted machine join was recorded");
+    expect(repeated.output).toContain("Request a fresh join code or bundle");
+    await expect(fetchJoinBundle(interruptedCode)).rejects.toThrow();
+    const interruptedGrant = parseJson(Buffer.from(interruptedCode, "base64url").toString("utf8"));
+
+    if (!isJsonObject(interruptedGrant) || !isString(interruptedGrant.id)) throw new Error("Expected the abandoned join grant ID.");
+    passed(await command([first.launcher, "remove-machine", interruptedGrant.id]));
 
     const forwarded = await joinTerminal([second.launcher, "add-machine"], [
       ["Load balancer address [", "127.0.0.1\n"],
@@ -1652,7 +1741,34 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(status.output).toContain(thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID);
     passed(await command([second.launcher, "remove-machine", thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID!]));
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
-    passed(await command([second.launcher, "leave"]));
+
+    if (!isString(details.id)) throw new Error("Expected the joined machine ID.");
+    const machineUrl = postgresMachineUrl(pg, details.id);
+    const appSession = createApplicationPostgresPool(machineUrl, firstSettings.BETTER_AUTH_SECRET!, 1);
+    const session = createPostgresPool(machineUrl, { max: 1, onIdleError: () => {} });
+    const survivor = createPostgresPool(pg, { max: 1 });
+    const host = createPostgresMaintenanceDatabase(new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!));
+
+    try {
+      const backend = await postgresDatabase(session).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      const appBackend = await postgresDatabase(appSession).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      if (!backend || !appBackend) throw new Error("Expected both admitted PostgreSQL sessions.");
+      const survivingBackend = await postgresDatabase(survivor).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      if (!survivingBackend) throw new Error("Expected an unrelated PostgreSQL session.");
+      const left = await command([second.launcher, "leave"]);
+      passed(left);
+      expect(left.output).toMatch(/Closed [1-9][0-9]* PostgreSQL session/);
+      expect(left.output).toContain("S3 access keys and installation secrets are still valid");
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", backend.pid)).toBeNull();
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", appBackend.pid)).toBeNull();
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", survivingBackend.pid)).not.toBeNull();
+    } finally {
+      await Promise.all([appSession.end(), session.end(), survivor.end(), host.close()]);
+    }
+
     await expect(checkPostgres(pg)).rejects.toThrow("Could not connect to PostgreSQL");
 
     const offline = await joinTerminal([first.launcher, "add-machine", "--file", bundlePath], [
@@ -1693,7 +1809,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect((await command([first.launcher, "leave"])).output).toContain("current recovery kit");
     passed(await command([first.launcher, "leave", "--confirm-recovery-kit"]));
   } finally {
-    for (const machine of [fileJoin, third, second, first]) {
+    for (const machine of [fileJoin, interrupted, third, second, first]) {
       if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
     }
   }
@@ -2037,7 +2153,7 @@ async function testJoinPort() {
 }
 
 function printedJoinCode(output: string) {
-  const code = /--join ([A-Za-z0-9_-]+)/.exec(output)?.[1];
+  const code = /Join code \(enter when prompted\): ([A-Za-z0-9_-]+)/.exec(output)?.[1];
 
   if (!code) throw new Error("Expected an online join code.");
 
@@ -2113,7 +2229,9 @@ test("with external services, a joined peer can back up and issue a join after i
     ], await testJoinPort());
 
     passed(invitation);
-    passed(await command(joinInstallArgs(second, ["--non-interactive", "--join", printedJoinCode(invitation.output)]), {
+    const codeFile = join(fixture, "join-code");
+    await writeFile(codeFile, printedJoinCode(invitation.output), { mode: 0o600 });
+    passed(await command(joinInstallArgs(second, ["--non-interactive", "--join-code-file", codeFile]), {
       DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "127.0.0.1", DOCUMENT_EXTRACTION_MACHINE_ID: "mac-studio",
     }));
     const secondSettings = parseConfigurationValues(await readFile(join(second.config, "config.env"), "utf8"));
@@ -2155,8 +2273,33 @@ test("with external services, a joined peer can back up and issue a join after i
       }
 
       expect(await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL")).not.toBeNull();
-      const backup = await installationObjectStore(bucket).list("document-extraction-exports/").next();
+      const backupStore = installationObjectStore(bucket);
+      const backup = await backupStore.list("document-extraction-exports/").next();
       expect(backup.done).toBe(false);
+
+      if (backup.done) throw new Error("The scheduled export did not publish an archive.");
+
+      const completed = await connection.db.get<{ destination_id: string; last_success_at: Date }>(
+        "SELECT destination_id, last_success_at FROM installation_export_schedule",
+      );
+
+      if (!completed) throw new Error("The scheduled export was not recorded.");
+      const due = new Date(Date.now() - 1_000);
+      const id = completed.destination_id;
+      const damaged = `document-extraction-exports/${id}/document-extraction-${id}-${due.toISOString().replaceAll(":", "-")}.dxa`;
+      const bytes = await backupStore.bytes(backup.value.key);
+      await backupStore.put({ key: damaged, file: new Blob([bytes.slice(0, -1)]), mimeType: "application/octet-stream" });
+      await connection.db.run("UPDATE scheduled_tasks SET next_run_at = $1 WHERE name = 'installation-export'", due);
+      const failureDeadline = Date.now() + 20_000;
+
+      while (Date.now() < failureDeadline && !await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_run_failed")) {
+        await Bun.sleep(100);
+      }
+
+      expect(await connection.db.get("SELECT last_success_at, last_run_failed FROM installation_export_schedule")).toEqual({
+        last_success_at: completed.last_success_at, last_run_failed: true,
+      });
+      expect(await backupStore.bytes(backup.value.key)).toEqual(bytes);
       const client = join(peerBinaries, `postgres-${major}`);
       await rename(client, `${client}-offline`);
 

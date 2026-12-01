@@ -9,7 +9,7 @@ import { detectedMachineAddress, isMachineAddress } from "./machineAddresses";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
-import { parsePostgresUrl } from "./postgresConnection";
+import { isLoopbackDataService, parsePostgresUrl, requireVerifiedPostgresTransport } from "./postgresConnection";
 import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
@@ -45,9 +45,23 @@ export function readPostgresConfiguration(environment = machineConfigurationEnvi
   const postgresUrl = value ? parsePostgresUrl(value) : undefined;
   const authSecret = configurationSecret(environment, "BETTER_AUTH_SECRET");
 
+  if (postgresUrl) requireVerifiedPostgresTransport(postgresUrl, allowInsecureDataServices(environment));
+
   if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
 
   return { postgresUrl, authSecret };
+}
+
+function allowInsecureDataServices(environment: Environment) {
+  return configurationBoolean(environment, "DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES", false);
+}
+
+export function assertS3EndpointTransport(endpoint: string, allowInsecure = allowInsecureDataServices(machineConfigurationEnvironment())) {
+  const url = new URL(endpoint);
+
+  if (url.protocol === "http:" && !isLoopbackDataService(url.hostname) && !allowInsecure) {
+    throw new Error("Remote S3 requires HTTPS. For an insecure service, explicitly set DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES=true.");
+  }
 }
 
 export function parseMachineIdentity(value: string) {
@@ -71,8 +85,6 @@ export function readMachineIdentity(environment = machineConfigurationEnvironmen
 
 export type ManagedService = "postgres" | "objects";
 
-export type SourceStorageProvider = "none" | "local" | "s3";
-
 export type S3SourceStorageConfiguration = {
   bucket: string;
   region: string;
@@ -88,12 +100,10 @@ export type S3SourceStorageConfiguration = {
 };
 
 export type LocalSourceStorageConfiguration = {
-  provider: SourceStorageProvider;
   /** Whether installation storage retains originals of new uploads; Workspaces may opt out. */
   originalRetentionEnabled: boolean;
   /** Workspace owners and admins may store their Workspace's originals in their own S3-compatible bucket. */
   workspaceOverridesEnabled: boolean;
-  s3?: S3SourceStorageConfiguration;
 };
 
 export type LocalEmailConfiguration = {
@@ -321,6 +331,8 @@ export function readLocalConfiguration({
 
   const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+
+  if (objectStorage?.endpoint) assertS3EndpointTransport(objectStorage.endpoint, allowInsecureDataServices(env));
   const remoteServices = Boolean(postgresUrl && objectStorage && !managedServices.length && !joinedManagedPostgres && !joinedManagedObjects);
   const configuredHost = listenAddress ?? legacyHost;
   const automaticNetwork = !configuredHost && remoteServices && authBaseURL;
@@ -383,7 +395,7 @@ export function readLocalConfiguration({
       release: installationRelease(env),
       leaseMs: env.NODE_ENV === "test" ? integer("TEST_WORK_LEASE_MS", 120_000) : 120_000,
       renewalMs: env.NODE_ENV === "test" ? integer("TEST_WORK_RENEWAL_MS", 30_000) : 30_000,
-      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 250) : 250,
+      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 3_000) : 3_000,
       taskPollMs: env.NODE_ENV === "test" ? integer("TEST_TASK_POLL_MS", 3_000) : 3_000,
       taskIntervalMs: env.NODE_ENV === "test" && env.TEST_TASK_INTERVAL_MS ? integer("TEST_TASK_INTERVAL_MS", 1_000) : null,
     },
@@ -459,7 +471,6 @@ function providerConcurrency(goModelConcurrency: string | undefined, explicitLoc
  */
 export function readSourceStorageConfiguration(environment: Environment): LocalSourceStorageConfiguration {
   return {
-    provider: "s3",
     originalRetentionEnabled: configurationBoolean(environment, "SOURCE_ORIGINAL_RETENTION_ENABLED", false),
     workspaceOverridesEnabled: configurationBoolean(environment, "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
   };

@@ -105,6 +105,23 @@ function installSessionStore(session) {
   return store;
 }
 
+it("shows signed-out maintenance copy and pauses both sign-in methods", () => {
+  const shared = { createAuthClient, notifications: toastMock };
+  const { rerender } = render(<App {...shared} configuration={{ ...configuration, maintenance: true }} />);
+  const message = screen.getByText("Sign-in and account changes are paused during maintenance.");
+
+  expect(message.getAttribute("role")).toBe("status");
+  expect(screen.getByRole("button", { name: "Sign in" }).disabled).toBe(true);
+  expect(screen.getByRole("button", { name: /Google/ }).disabled).toBe(true);
+  const form = screen.getByRole("button", { name: "Sign in" }).closest("form");
+
+  fireEvent.submit(form);
+  expect(authClientMock.signInEmail).not.toHaveBeenCalled();
+  rerender(<App {...shared} configuration={configuration} />);
+  expect(message.textContent).toBe("");
+  expect(screen.getByRole("button", { name: "Sign in" }).disabled).toBe(false);
+});
+
 async function fillSignUp(user, { name = "Ada Lovelace", password = "Password1!", confirmPassword = password } = {}) {
   await user.click(screen.getByRole("button", { name: "Sign up" }));
   await user.type(screen.getByLabelText("Name"), name);
@@ -337,7 +354,7 @@ describe("auth sign-in feedback", () => {
       ),
     );
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
   });
 
   it("shows Account password reset recovery when the reset link has no token", async () => {

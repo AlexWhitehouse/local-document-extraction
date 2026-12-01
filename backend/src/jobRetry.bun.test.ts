@@ -1,9 +1,10 @@
-import { testProductQueries, type TestProductLocation } from "./testing/productDatabaseFixture";
+import { testProductDatabase, testProductQueries, type TestProductLocation } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ afterEach(async () => {
 const at = (minute: number) => `2026-10-02T12:${String(minute).padStart(2, "0")}:00.000Z`;
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"), ["workspace"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
 
   cleanup.push(async () => {
@@ -111,6 +112,59 @@ async function packetStatus(path: TestProductLocation) {
 
   return await database.get<{ status: string; error_code: string | null }>("SELECT status, error_code FROM document_packets WHERE id = 'packet'");
 }
+
+test("bulk retry updates the batch in one statement and preserves request order", async () => {
+  const { store, stateDirectory } = await harness();
+  const { admin } = testProductDatabase(stateDirectory);
+  const jobIds = Array.from({ length: 12 }, (_, index) => `batch-${index}`);
+
+  for (const jobId of jobIds) await failedJob(store, jobId);
+  await admin.run(`
+    CREATE TABLE retry_statements (marker boolean);
+    CREATE FUNCTION count_retry_statements() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+    BEGIN
+      INSERT INTO retry_statements VALUES (true);
+      RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER count_retry_statements AFTER UPDATE ON jobs
+      FOR EACH STATEMENT EXECUTE FUNCTION count_retry_statements()
+  `);
+
+  const result = await store.retryFailedExtractionJobs({ jobIds: [jobIds[0]!, "missing", ...jobIds], retriedAt: at(3) });
+
+  expect(result.retried.map(({ job_id }) => job_id)).toEqual(jobIds);
+  expect(result.skipped).toEqual([
+    { job_id: "missing", reason: "not_found" },
+    { job_id: jobIds[0], reason: "not_failed" },
+  ]);
+  expect(await admin.get("SELECT count(*)::integer AS statements FROM retry_statements")).toEqual({ statements: 1 });
+});
+
+test("bulk retry replays the whole database transaction after deadlock and serialization failures", async () => {
+  const { store, stateDirectory } = await harness();
+  const { admin } = testProductDatabase(stateDirectory);
+  await failedJob(store, "retry-first");
+  await failedJob(store, "retry-last");
+  await admin.run(`
+    CREATE SEQUENCE retry_attempts;
+    CREATE FUNCTION fail_retry_attempt() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+    DECLARE attempt bigint;
+    BEGIN
+      attempt := nextval('retry_attempts');
+      IF attempt = 1 THEN RAISE EXCEPTION 'fixture deadlock' USING ERRCODE = '40P01'; END IF;
+      IF attempt = 2 THEN RAISE EXCEPTION 'fixture serialization failure' USING ERRCODE = '40001'; END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER fail_retry_attempt BEFORE UPDATE ON jobs FOR EACH ROW
+    WHEN (OLD.id = 'retry-last') EXECUTE FUNCTION fail_retry_attempt()
+  `);
+
+  const result = await store.retryFailedExtractionJobs({ jobIds: ["retry-first", "retry-last"], retriedAt: at(4) });
+  expect(result.retried.map(({ job_id }) => job_id)).toEqual(["retry-first", "retry-last"]);
+  expect(await admin.get("SELECT last_value::int AS attempts FROM retry_attempts")).toEqual({ attempts: 3 });
+});
 
 test("a failed job whose local original was removed is skipped unless a retained copy exists", async () => {
   const { store } = await harness();

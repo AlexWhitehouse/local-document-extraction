@@ -148,6 +148,7 @@ export const ProfileMenu = React.forwardRef(function ProfileMenu(
                           pending={isSavingProfile}
                           pendingLabel="Saving…"
                           disabled={!isDirty || !canSaveProfile}
+                          requiresWrite
                           onClick={onSaveProfile}
                         >
                           Save profile
@@ -235,6 +236,7 @@ export const ProfileMenu = React.forwardRef(function ProfileMenu(
                         pending={isSigningOut}
                         pendingLabel="Signing out…"
                         disabled={isSavingProfile}
+                        requiresWrite
                         onClick={onSignOut}
                       >
                         Sign out

@@ -2,7 +2,8 @@ import { withTestProductDatabase } from "./testing/productDatabaseFixture";
 import { readPostgresPacketCosts } from "./localModelCosts";
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +20,7 @@ afterEach(async () => {
 const at = "2026-10-04T12:00:00.000Z";
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "model-costs-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "model-costs-"), ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   cleanups.push(async () => {
     store.close();

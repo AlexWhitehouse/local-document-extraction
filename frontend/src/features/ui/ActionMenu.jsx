@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { useMaintenance } from "../../lib/maintenance";
 import { IconButton } from "./Button.jsx";
 import "./ActionMenu.css";
 
 // An icon button that opens a small menu of actions. The menu is fixed to the trigger,
 // so it is not clipped by scrolling lists. Escape and outside clicks close it.
 export function ActionMenu({ label, icon, items, disabled = false, size = "sm", className }) {
+  const maintenance = useMaintenance();
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
   const menuId = useId();
@@ -107,7 +109,7 @@ export function ActionMenu({ label, icon, items, disabled = false, size = "sm", 
               type="button"
               role="menuitem"
               className={item.danger ? "ui-action-menu-item danger" : "ui-action-menu-item"}
-              disabled={item.disabled}
+              disabled={item.disabled || (item.requiresWrite && maintenance)}
               title={item.title}
               onClick={() => choose(item)}
             >

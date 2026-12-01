@@ -3,7 +3,9 @@ import { isJsonArray, isJsonObject, isNumber, parseJson } from "../../shared/jso
 import { allocateCost, COST_STAGE_IDS, costAmount, sumCosts, totalStageCost, type ProcessingCosts, type ProcessingCostStage } from "../../shared/processingCosts";
 import { fullyCosted, type CostDocument, type CostMetrics, type CostUpload } from "../../shared/workspaceCosts";
 import { finishedPacketStatus } from "./documentPacketCompletion";
-import type { PostgresDatabase } from "./postgresConnection";
+import { HttpError } from "./lib/http";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { lockScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
 import { addMetrics, emptyCosts, emptyMetrics } from "./workspaceCostProjection";
 
 type EncodedData = { data: string };
@@ -213,24 +215,32 @@ async function refresh(db: PostgresDatabase, id: string) {
   const metrics = emptyMetrics();
   metrics.costs = upload.costs;
 
-  for (const document of documents) {
+  const projected = documents.map((document) => {
     metrics.documents += 1;
     metrics.pages += document.pages;
+    const eligible = fullyCosted(document);
 
-    if (fullyCosted(document)) {
+    if (eligible) {
       metrics.fullyCostedDocuments += 1;
       metrics.fullyCostedPages += document.pages;
       metrics.fullyCostedAmount += document.costs.total.amount ?? 0;
     }
 
+    return {
+      id: document.id, eligible: Number(eligible),
+      sample_key: createHash("sha256").update(document.id).digest("hex").slice(0, 16),
+      data: JSON.stringify(document),
+    };
+  });
 
+  if (projected.length) {
     await db.run(
       `INSERT INTO cost_documents(id, upload_id, day, created_at, eligible, sample_key, data)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       SELECT id, $1, $2, $3, eligible, sample_key, data
+       FROM jsonb_to_recordset($4::jsonb) AS document(id text, eligible integer, sample_key text, data text)
        ON CONFLICT (workspace_id, id) DO UPDATE SET
          day = excluded.day, created_at = excluded.created_at, eligible = excluded.eligible, data = excluded.data`,
-      document.id, id, created_at.slice(0, 10), created_at, Number(fullyCosted(document)),
-      createHash("sha256").update(document.id).digest("hex").slice(0, 16), JSON.stringify(document),
+      id, created_at.slice(0, 10), created_at, JSON.stringify(projected),
     );
   }
 
@@ -297,6 +307,34 @@ export async function processPostgresCostUpdates(db: PostgresDatabase, maximum =
   }
 
   return Boolean(await db.get("SELECT 1 FROM cost_dirty LIMIT 1"));
+}
+
+export async function sweepPostgresCostUpdates(
+  installation: PostgresDatabase,
+  workspaceFor: (id: string) => ReturnType<typeof bindPostgresWorkspace>,
+  runItem: RunScheduledItem,
+  signal: AbortSignal,
+) {
+  const workspaces = await installation.all<{ workspace_id: string }>(`
+    SELECT DISTINCT d.workspace_id FROM cost_dirty d JOIN workspaces w ON w.id = d.workspace_id
+    WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents deleting WHERE deleting.workspace_id = d.workspace_id)
+    ORDER BY d.workspace_id`);
+
+  for (const { workspace_id: id } of workspaces) {
+    signal.throwIfAborted();
+
+    try {
+      await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
+        const db = postgresDatabase(client);
+
+        if (!await lockScheduledItem(db, id, claim)) return;
+        await processPostgresCostUpdates(db, 50, 250);
+        signal.throwIfAborted();
+      }));
+    } catch (error) {
+      if (!(error instanceof HttpError) || (error.code !== "workspace_deleting" && error.code !== "not_found")) throw error;
+    }
+  }
 }
 
 function readExcludedPages(encoded: string): number[] {

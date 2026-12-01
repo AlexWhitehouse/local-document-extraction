@@ -24,7 +24,7 @@ export function ApplicationAdminPage({ admin, breadcrumbs = [] }) {
           <>
             {isCurrentUser ? <Badge tone="success">Your account</Badge> : null}
             {visibleActions.map((action) => (
-              <Button key={action.label} variant={action.variant} disabled={action.disabled} onClick={action.onClick}>
+              <Button requiresWrite key={action.label} variant={action.variant} disabled={action.disabled} onClick={action.onClick}>
                 {action.label}
               </Button>
             ))}
@@ -33,6 +33,7 @@ export function ApplicationAdminPage({ admin, breadcrumbs = [] }) {
         overflowActions={overflowActions.map((action) => ({
           key: action.label,
           label: action.label,
+          requiresWrite: true,
           danger: action.variant === "danger",
           disabled: action.disabled,
           onSelect: action.onClick,
@@ -187,7 +188,7 @@ function UnbanUserDialog({ admin, user }) {
         <Button variant="secondary" onClick={admin.onCloseUnbanDialog}>
           Cancel
         </Button>
-        <Button pending={pending} pendingLabel="Unbanning…" onClick={admin.onConfirmUnban}>
+        <Button requiresWrite pending={pending} pendingLabel="Unbanning…" onClick={admin.onConfirmUnban}>
           Unban user
         </Button>
       </div>
@@ -228,7 +229,7 @@ function BanUserDialog({ admin, user }) {
           <Button variant="secondary" onClick={admin.onCloseBanDialog}>
             Cancel
           </Button>
-          <Button type="submit" variant="danger" pending={pending} pendingLabel="Banning…">
+          <Button type="submit" requiresWrite variant="danger" pending={pending} pendingLabel="Banning…">
             Ban user
           </Button>
         </div>

@@ -73,8 +73,10 @@ Setup questions still use the terminal when the script is piped into Bash. You c
 | `--repo OWNER/REPO` | Install from a fork with compatible release files. |
 | `--archive PATH --sha256 HASH` | Install from a downloaded release archive. |
 | `--service-assets DIR` | Read the verified service assets from this folder. With `--archive`, the default is the archive’s folder. |
-| `--postgres-url URL` | Use an existing PostgreSQL 16+ database. |
-| `--s3-endpoint`, `--s3-region`, `--s3-bucket`, `--s3-access-key-id`, `--s3-secret-access-key`, `--s3-session-token` | Use an existing S3 bucket. The endpoint and session token are optional. |
+| `--data-config-file PATH`, `--data-config-fd FD` | Read existing PostgreSQL and S3 settings from a private dotenv file or an open file descriptor. See [Installation data and secrets](configuration.md#installation-data-and-secrets) for the variable names. |
+| `--s3-endpoint`, `--s3-region`, `--s3-bucket` | Supply non-secret S3 settings. Omit the endpoint for AWS S3. |
+| `--join`, `--join-code-file PATH`, `--join-code-fd FD` | Read a one-time machine join code from a hidden prompt, a private file or an open file descriptor. |
+| `--join-file PATH` | Read a passphrase-encrypted offline join bundle. |
 | `--ref COMMIT --sha256 HASH` | Install from a commit's GitHub source archive using remote services. To use managed services for local qualification, build a development release archive. |
 
 Examples:
@@ -136,7 +138,9 @@ Run `document-extraction add-machine` on a running machine. Select the address t
 
 If the issuing machine runs PostgreSQL or RustFS, the command restarts those services with TLS using a private installation CA. The existing app may be briefly unavailable. Keep the services host running. On-machine services make it a single point of failure. Use `move-data` to transfer the data to services that can survive the loss of that machine.
 
-Paste the printed installer command on the new machine within 30 minutes. It installs the same release, verifies the join listener certificate, and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
+Paste the printed installer command on the new machine within 30 minutes. It installs the same release and prompts for the join code, then verifies the join listener certificate and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
+
+An interrupted join leaves a `.pending-machine-join` directory in the state directory. Rerun the installer with the same directories to see the recovery instructions. If the launcher was published, stop the interrupted machine with the printed `stop` command. Request a fresh join code or bundle and use the fresh installation, configuration and state directories printed by the installer. If the interrupted machine registered with a custom ID, remove it from a surviving machine before reusing that ID.
 
 Allow the following connections in your firewall or overlay ACLs.
 
@@ -153,7 +157,9 @@ PostgreSQL allows one source IP per joined machine. Make sure the joining machin
 
 The installation renews managed PostgreSQL and RustFS server certificates automatically within 30 days of expiry. `document-extraction status` and `document-extraction doctor` warn within one year of the private CA's expiry. Rotate the CA before it expires or when you suspect its key has been compromised.
 
-Run `document-extraction rotate-ca` on the services host while the installation is running. Each registered machine installs a bundle containing both CAs. Once all machines confirm, the services reload certificates signed by the new CA. After every machine verifies fresh connections, the installation removes the old CA and deletes its private key on the services host.
+Run `document-extraction rotate-ca` on the services host while the installation is running. Each enrolled peer installs a bundle containing both CAs. Once all peers confirm, the services reload certificates signed by the new CA. After each peer verifies fresh connections, the installation removes the old CA and deletes its private key on the services host.
+
+The command lists stopped peers by machine ID. Start them to continue the rotation. If a peer is lost, run `document-extraction remove-machine <id>` from another administrator shell on the installation, then resume the rotation. A removed peer needs a fresh join to return.
 
 If interrupted, rerun `document-extraction rotate-ca` on the services host to resume. Use `document-extraction rotate-ca --abort` to restore the original trust bundle before server certificate reissue begins. After reissue begins, resume the rotation through completion.
 
@@ -161,7 +167,16 @@ The command lists any machines it is waiting for. Start an offline machine so it
 
 ## Removing a machine
 
-Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work, finishes or releases in-progress claims, and removes its PostgreSQL access. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.
+Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work and finishes or releases in-progress claims. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.
+
+Both commands revoke the machine registration and its join and close PostgreSQL sessions tagged with its machine ID. Managed PostgreSQL removes network admission when an address no longer belongs to any admitted join. Older runtimes and separate clients may have untagged sessions. Shared credentials stay valid after either command.
+
+If a machine was lost or compromised, isolate it and complete revocation at the data services.
+
+1. Remove its source addresses from hosted PostgreSQL and S3 allowlists or security groups where you can identify them. Use the PostgreSQL provider's session controls to close any remaining sessions associated with the lost host.
+2. Rotate the shared PostgreSQL owner password and update `DOCUMENT_EXTRACTION_POSTGRES_URL` on surviving machines. Rotate the S3 access keys, update the surviving machines, then revoke the old access keys and any session tokens. Use the same installation bucket and prefix.
+3. For exposed installation secrets, coordinate a shutdown and use the kitless recovery procedure for surviving external data services. It replaces `BETTER_AUTH_SECRET`, the derived PostgreSQL application password and `MODEL_CREDENTIAL_KEY`. For managed services, plan the credential change with access to the services host. Update or rejoin every trusted machine with the new settings and keys. Sign in again, reconnect MCP clients, and re-enter saved provider, Workspace model and bucket credentials.
+4. Revoke any provider secrets exposed on the lost host and create a fresh recovery kit after the rotation.
 
 Move the data services before removing a services host that other machines still use. To remove the last machine, confirm that you have a current recovery kit with `document-extraction leave --confirm-recovery-kit`.
 
@@ -182,11 +197,17 @@ Supply these environment variables to the migration job and every machine. Use t
 
 `document-extraction migrate` initializes PostgreSQL and applies pending migrations under an advisory lock. Run it for the release you intend to deploy, then start app machines with `document-extraction run`. Installation settings are loaded from PostgreSQL. The migration job seeds those settings when it creates a fresh installation, and `document-extraction config set` changes them on an installed machine.
 
+PostgreSQL allows five minutes per migration statement and five seconds per lock acquisition. A timed-out migration rolls back. Retry after the blocking transaction ends. Runtime statements have a nine-second PostgreSQL deadline and a ten-second client deadline.
+
 The app listens on port 8787 by default. Remote machines detect the network interface to advertise and listen on all interfaces by default. Use `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` for a specific load balancer-facing bind and `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` for the private address published in `status`. Both take a hostname or IP address without a port. Use `PORT` to override 8787.
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
 
+Recurring maintenance uses at-least-once execution for each due interval while an eligible machine is available. If a machine loses its lease before it records completion, another machine can repeat that occurrence. After downtime, the scheduler resumes due work from the stored schedule. Maintenance sweeps use repeatable changes, and scheduled exports use a stable archive name for each occurrence.
+
 ### Rolling deploys
+
+The first upgrade that encrypts installation provider credentials requires a coordinated restart. Stop earlier runtimes and confirm their machine registrations have cleared before running the migration. The migration reads existing provider settings, encrypts them with the installation key, and removes the runtime role's permission to update installation settings.
 
 Upgrade one stable release at a time. The first release with rolling upgrade support establishes the compatibility baseline. Schedule a maintenance window when upgrading from a release that requires all machines to match the schema release.
 
@@ -227,13 +248,13 @@ For Packer or cloud-init, export the installation variables before running the n
 
 The [systemd unit](../deploy/document-extraction.service) runs as the `document-extraction` user. Create the account and give it ownership of the app, configuration and state directories before running the installer as that user. For the unit's paths, pass `--install-dir /opt/document-extraction --config-dir /etc/document-extraction --state-dir /var/lib/document-extraction`. Apply migrations as a deploy step, copy the unit to `/etc/systemd/system/document-extraction.service`, then run `systemctl daemon-reload` and `systemctl enable --now document-extraction`. Read foreground logs with `journalctl -u document-extraction`.
 
-The [AWS launch template and Auto Scaling group](../deploy/aws-launch-template.yaml) use cloud-init to read the environment from an SSM SecureString, install a pinned release, and start the systemd unit. Supply an AMI with AWS CLI, `curl`, `unzip`, `jq` and systemd. Allow the instance profile to read and decrypt the SecureString. Store Bash-compatible environment assignments in that parameter. Configure the target group to check `/v1/ready` on port 8787 and run the release's migrations before deploying the stack. For scale-in, configure the lifecycle hook described below.
+The [AWS launch template and Auto Scaling group](../deploy/aws-launch-template.yaml) use cloud-init to read the environment from an SSM SecureString, install a pinned release, and start the systemd unit. Supply an AMI with AWS CLI, `curl`, `unzip`, `sha256sum` and systemd. Set `SystemdUnitSha256` to the lowercase SHA-256 of `deploy/document-extraction.service` from the trusted checkout of the exact release tag. The instance verifies the unit as root before installing the application under the service account. The account's home is `/var/lib/document-extraction-home`, and the service's state is `/var/lib/document-extraction`. Allow the instance profile to read and decrypt the SecureString. Store Bash-compatible environment assignments in that parameter. Configure the target group to check `/v1/ready` on port 8787 and run the release's migrations before deploying the stack. For scale-in, configure the lifecycle hook described below.
 
 Validate the example YAML with `scripts/validateProvisioning.sh` using Ruby and, when installed, kubeconform. Run `scripts/containerSmoke.sh provisioning.env` on Linux with Docker or Podman, or `sudo scripts/systemdSmoke.sh dist/release/document-extraction.tar.gz provisioning.env` on a Linux host with systemd. Use a disposable PostgreSQL database and S3 bucket reachable from the test host. For these scripts, the environment file uses unquoted `KEY=value` lines.
 
 ### Drain on scale-in
 
-Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it immediately returns `503` and the machine stops claiming jobs and scheduled tasks. The machine finishes active requests, uploads and jobs for up to `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` (two minutes by default). At the deadline, it expires any remaining processing leases so another machine can resume the jobs. Interrupted attempts keep their retry budget and any model usage already reported by the gateway. The machine closes live connections with code `1012`, which prompts browsers to reconnect through the load balancer and refresh job state, then deregisters. A second `SIGTERM` or `SIGKILL` leaves other machines to wait for the original leases to expire.
+Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it immediately returns `503` and the machine stops claiming jobs and scheduled tasks. The machine finishes active requests, uploads and jobs for up to `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` (two minutes by default). At the deadline, it cancels active Document processing and waits up to seven seconds for the processor to acknowledge cancellation before releasing its leases. Other machines resume interrupted attempts with the same retry budget and any model usage already reported by the gateway. The machine closes live connections with code `1012`, which prompts browsers to reconnect through the load balancer and refresh job state, then deregisters. A second `SIGTERM` or `SIGKILL` leaves other machines to wait for the original leases to expire.
 
 Set the platform's grace period longer than the drain timeout. Include time for load balancer propagation, lifecycle hooks, lease release and process cleanup. A model request can run for up to `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` (five minutes by default). A shorter drain lets you scale in sooner, but an interrupted call may already be billable and the next machine may pay for a replacement call. Usage the gateway never returned stays unknown.
 
@@ -254,10 +275,10 @@ Set these machine settings in `config.env` or the process environment, then rest
 | Setting | Value |
 | --- | --- |
 | `DOCUMENT_EXTRACTION_METRICS_PORT` | TCP port for the dedicated `/metrics` listener, for example `9091`. Leave it unset to disable metrics. A value of `0` selects an ephemeral port. |
-| `DOCUMENT_EXTRACTION_METRICS_HOST` | IP address to bind, default `127.0.0.1`. For remote scrapers, use the machine's private IP or the Pod IP supplied by the Kubernetes Downward API. |
+| `DOCUMENT_EXTRACTION_METRICS_HOST` | IP address to bind, default `127.0.0.1`. Keep the loopback default when using a local TLS proxy, or bind to the encrypted overlay interface. |
 | `DOCUMENT_EXTRACTION_METRICS_TOKEN` | Bearer token required for a non-loopback bind and optional on loopback. Use a random secret, such as one generated with `openssl rand -hex 32`. |
 
-Scrape `GET /metrics` with `Authorization: Bearer <token>` over the private machine network. Restrict the port to your collectors with a firewall, security group or NetworkPolicy. Keep the metrics port out of the public load balancer. The app listener returns 404 for `/metrics`.
+The built-in metrics listener uses HTTP. For remote scraping, bind it to loopback and use a local TLS proxy that forwards `GET /metrics` and `Authorization: Bearer <token>`. Configure the collector to use HTTPS and verify the proxy certificate. You can also bind the listener to an encrypted overlay interface and scrape it over that overlay. Restrict ingress to your collectors and keep the metrics port out of the public load balancer. The app listener returns 404 for `/metrics`.
 
 Each target reports local processing permits, active jobs, uploads, WebSockets and drain state. Every target also reports the same PostgreSQL queue with `scope="installation"`. Use the maximum across targets for each gauge. Samples can differ briefly because each machine caches its read for two seconds. The runnable count and oldest age reflect work eligible for a claim, excluding jobs in retry backoff and work held by `sequential_calls`. A sequential Workspace with a free slot contributes at most one runnable job.
 
@@ -267,7 +288,7 @@ Start with two machines. Add one when runnable jobs exceed five per machine or t
 
 ### Kubernetes with Prometheus
 
-Scrape each Pod's private metrics port as a separate target in the `document-extraction` Prometheus job. Set `metrics_path` to `/metrics` and `authorization.credentials_file` to the mounted scrape token. This example uses one installation and a Deployment named `document-extraction` in the `documents` namespace. It uses kube-state-metrics for the Deployment's current replica count.
+Scrape each Pod as a separate target in the `document-extraction` Prometheus job over the TLS proxy or encrypted overlay. Set `metrics_path` to `/metrics` and `authorization.credentials_file` to the mounted scrape token. This example uses one installation and a Deployment named `document-extraction` in the `documents` namespace. It uses kube-state-metrics for the Deployment's current replica count.
 
 Save these Prometheus recording rules. The last rule asks for one more replica above either threshold and holds the current count until it has 21 consecutive empty readings at 30-second intervals. It then asks the autoscaler to return to its minimum. If a current source metric is missing, the rule has no sample.
 
@@ -407,7 +428,9 @@ Run an export while the installation is online.
 document-extraction export --output backup.dxa
 ```
 
-The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
+The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Relative output paths resolve from the directory where you ran the launcher. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
+
+Exports wait for in-flight Source deletes before taking the PostgreSQL snapshot. If an interrupted delete needs a retry, run the export again after deferred cleanup succeeds. During a rolling upgrade that introduces Source delete reservations, use the new release for manual exports and schedule the rollout between automatic exports. Earlier exporters cannot see the new reservations.
 
 Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 
@@ -417,41 +440,48 @@ bash install.sh --restore backup.dxa
 
 Enter the archive passphrase and choose on-machine or hosted services. The installer checks PostgreSQL row counts and installation bucket objects before starting. Keep the existing public URL if browsers should continue to send their saved session cookies.
 
+If a restore is interrupted, rerun `install.sh --restore` with the same archive, passphrase, and installation, configuration and state directories. Keep the saved service configuration. The installer verifies objects already uploaded and resumes the restore. Startup and ordinary migration are blocked until verification finishes.
+
 ### Schedule automatic exports
 
 Run `document-extraction export schedule` to choose an interval, start time and destination. The defaults are daily at 02:00 in the setup machine's time zone and seven retained archives. Other intervals repeat after the chosen number of hours. Interactive setup also offers daily exports to a local folder when you choose **On this machine**.
 
-- **Local folder.** To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
+- **Local folder.** Relative folder paths resolve from the directory where you ran `document-extraction export schedule`. To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
 - **S3-compatible bucket.** Create a backup bucket with a different name from the installation bucket. The backup credentials need to list, write, read and delete objects under the backup prefix. Each export worker needs access to the endpoint.
 
 The command verifies the destination before saving it. Keep the passphrase somewhere outside the installation, such as a password manager. The schedule stores it encrypted with the installation's `MODEL_CREDENTIAL_KEY`. Restore a scheduled `.dxa` file with `install.sh --restore` and its passphrase. Set up automatic exports again after a restore.
 
 One eligible machine runs each export while the app is online. The installer prepares matching PostgreSQL client tools on joined peers. The container includes clients for PostgreSQL 16 through 19. Other native installations can fetch the matching client when an export becomes due, including after a PostgreSQL major-version change. If a machine lacks a client for the server's major version, `document-extraction status` and `document-extraction doctor` report that it cannot run scheduled exports.
 
-After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. It keeps the archive it just saved. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
+After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. If an archive already has the due name, the app authenticates it through the end of the file before counting it as a success. If verification fails, it reports the run as failed and leaves older archives in place. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
 
 ### Recover an installation from its existing services
 
 Interactive setup writes a recovery kit using a passphrase you choose. Make another kit after changing service credentials or after unattended setup.
+Relative paths you enter in `document-extraction recovery-kit` resolve from the directory where you ran the launcher.
 
 ```bash
 document-extraction recovery-kit
 bash install.sh --recover recovery.dxa
 ```
 
-A kit contains service connection details and both installation secrets. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
+A kit contains service connection details, both installation secrets, and any configured public service CA bundles with their SHA-256 fingerprints. The installer verifies the fingerprints and writes the bundles to the recovery machine. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
 
-If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. Everyone signs in again. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
+If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. The installer checks that the bucket matches the destination recorded in PostgreSQL and that no machines are live before resetting credentials. Everyone signs in again, and MCP clients must reconnect. The installer replaces the JWT signing key during recovery. Re-enter any encrypted Google and Cloudflare credentials in installation settings. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
 
 ## Moving to hosted services
 
-Run the move on a registered machine while every registered machine is available. Choose a fresh PostgreSQL database and a bucket that the installation has yet to use. For a move back to managed services, run the same command and choose **On this machine**.
+Run the move on a registered machine with service settings saved in `config.env` while every registered machine is available. Choose a fresh PostgreSQL database and a bucket that the installation has yet to use. For a move back to managed services, run the same command and choose **On this machine**.
 
 ```bash
 document-extraction move-data
 ```
 
-The command checks the destination and shows its estimate before asking to proceed. The first copy runs online. During maintenance the app pauses writes and new work, waits for active work, copies PostgreSQL, and transfers object changes since the first pass. It verifies counts, sizes and checksums. Each machine saves the new connection settings and reconnects. Maintenance ends after every registered machine confirms. The command then offers to write a recovery kit for the new services.
+The command checks the destination and shows its estimate before asking to proceed. The first copy runs online. During maintenance the app pauses writes and new work, waits for active work, copies PostgreSQL, and transfers object changes since the first pass. It verifies counts, sizes and checksums. Machines with an installer config file save the new connection settings and reconnect. Once the switch is published, redeploy machines provisioned through environment variables with the new service settings and the same `DOCUMENT_EXTRACTION_MACHINE_ID`. Keep their destination CA configuration if the move uses managed TLS. Startup on the destination confirms their receipts.
+
+The command prints the IDs still waiting to reconnect and gives up waiting after ten minutes. The published switch stays in effect. To retire a lost machine, first fence its access to both sets of services. This may require isolating the host or revoking its credentials or network access through your providers. On the destination, run `document-extraction remove-machine <id> --confirm-access-revoked`. For managed PostgreSQL, run this on its services host. If the move command still holds the launcher lock, interrupt its wait first. Maintenance ends when every receipt is confirmed or retired. Create a recovery kit for the destination once it is running.
+
+If a move is interrupted before publication, run `document-extraction move-data --cleanup` from the source to remove its destination object copies. A new move also attempts this cleanup. Workspace erasure stays pending until the copies are reconciled. Keep the destination reachable with its saved credentials until cleanup finishes.
 
 For on-machine services shared across hosts, run the move on the machine that will host the services. Use the machine-to-machine interface selected during `add-machine`. Allow PostgreSQL TCP port 5432 and the assigned RustFS TCP port from registered peers on that interface. The move installs the service CA on each peer and verifies its PostgreSQL and RustFS connections before entering maintenance.
 
@@ -461,7 +491,7 @@ The previous services retain their data until you confirm deletion. Run this fro
 document-extraction move-data --finish
 ```
 
-This deletes the installation data on the previous service sets and stops retired managed services. Workspace-owned buckets remain available at their existing locations. Before deleting data, the command checks that each retired PostgreSQL database still matches the inventory recorded during the move. It refuses if the database identity changed, relations were added or replaced, or the move predates inventory recording. Retired external databases keep a receipt so the command can resume object cleanup after an interruption.
+This deletes the installation data on the previous service sets and removes the whole data directory of each retired managed service. Workspace-owned buckets remain available at their existing locations. Before deleting data, the command checks the PostgreSQL inventory and verifies that the retirement marker is visible in the old bucket and absent from the current bucket. It discards records that the source database proves were never published. Moves made before marker recording require manual retirement of the old services. Retired external databases keep a receipt so the command can resume object cleanup after an interruption.
 
 ## Updating
 
@@ -475,11 +505,11 @@ This deletes the installation data on the previous service sets and stops retire
 
 Updates refuse to run while the app is running. They preserve settings and data. For updates that keep the PostgreSQL major version, the installer backs up state under `backups/before-*` in the app folder before migration. Before removing the app, copy required backups elsewhere. Old app files alone do not permit a downgrade.
 
-When the release pins a newer managed PostgreSQL major, run the update from a terminal on the managed services host. The installer prompts for a passphrase, writes an encrypted export to the state folder, and prints the path. It puts the installation in maintenance, waits for other machines to drain, and uses `pg_upgrade` to copy the database. Allow disk space for the export and both database clusters. The installer records the new application release in PostgreSQL before allowing network connections to the new cluster. Update the other machines to the same release after the services host finishes.
+When the release pins a newer managed PostgreSQL major, run the update from a terminal on the managed services host. The installer prompts for a passphrase, puts the installation in maintenance, and waits for other machines to drain. It writes the encrypted export to the state folder after the write barrier, prints its path, and uses `pg_upgrade` to copy the database. Allow disk space for the export and both database clusters. The installer records the new application release in PostgreSQL before allowing network connections to the new cluster. Update the other machines to the same release after the services host finishes.
 
 If `pg_upgrade` fails, the previous application release and PostgreSQL cluster are available through `document-extraction start`. You can also restore the encrypted export into fresh installation directories with `install.sh --restore FILE`. After a successful upgrade, verify the app and run `document-extraction update --finish-postgres-upgrade` to delete the previous PostgreSQL cluster and binaries. The command asks for confirmation and keeps the export. For PostgreSQL you manage separately, follow your provider's upgrade procedure. The application requires PostgreSQL 16 or later.
 
-**If an update fails partway**, the installer leaves `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. If `postgres-upgrade-incomplete.json` is present, restore the encrypted export named in that file into fresh installation directories. For other interrupted updates, correct the problem and rerun the update, or restore your encrypted export. Keep the marker files during recovery because the database might already be upgraded.
+**If an update fails partway**, keep the marker files. If `postgres-upgrade-incomplete.json` is present, rerun the installer for the same release and directories. It uses the journal to finish a committed switch or restore the retained cluster and retry the upgrade. If the retained cluster is unavailable, use the completed encrypted export named in the journal to restore into fresh directories. For other interrupted updates, correct the problem and rerun the update, or restore your encrypted export.
 
 ### Source checkout
 

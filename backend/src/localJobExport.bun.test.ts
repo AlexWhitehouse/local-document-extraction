@@ -1,8 +1,8 @@
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("job export returns a best-effort authenticated workbook for terminal jobs", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-export-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -151,7 +151,6 @@ test("job export returns a best-effort authenticated workbook for terminal jobs"
 
     expect(invalidResponse.status).toBe(400);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,7 @@ import { readPostgresDocumentCosts } from "./localModelCosts";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { parseStoredAnswer } from "./extractionResult";
 import { RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
-import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult, LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult } from "./localWorkspaceProductStore";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { readPostgresRoutings } from "./postgresDocumentRouting";
 
@@ -50,21 +50,40 @@ export async function readPostgresJobSummaries(db: PostgresDatabase, ids: readon
   return summaries;
 }
 
-async function readJobResults(db: PostgresDatabase, jobId: string): Promise<LocalWorkspaceExtractionResult[]> {
-  const rows = await db.all<Omit<LocalWorkspaceExtractionResult, "answer"> & { answer_json: string | null }>(
-    `SELECT r.field_id, f.name, f.data_type, r.status, r.answer_json, r.confidence, r.evidence_text AS evidence
+async function readJobResultBatch(db: PostgresDatabase, jobIds: readonly string[]) {
+  const results = new Map<string, LocalWorkspaceExtractionResult[]>();
+
+  if (!jobIds.length) return results;
+
+  const rows = await db.all<Omit<LocalWorkspaceExtractionResult, "answer"> & { job_id: string; answer_json: string | null }>(
+    `SELECT r.job_id, r.field_id, f.name, f.data_type, r.status, r.answer_json, r.confidence, r.evidence_text AS evidence
      FROM job_results r JOIN jobs j ON (j.workspace_id, j.id) = (r.workspace_id, r.job_id)
      JOIN template_fields f ON (f.workspace_id, f.template_id, f.version, f.field_id) = (j.workspace_id, j.template_id, j.template_version, r.field_id)
-     WHERE r.job_id = $1 AND NOT j.deletion_requested ORDER BY f.position`,
-    jobId,
+     WHERE r.job_id = ANY($1) AND NOT j.deletion_requested ORDER BY r.job_id, f.position`,
+    jobIds,
   );
 
-  return rows.map(({ answer_json, ...row }) => ({ ...row, answer: parseStoredAnswer(answer_json) }));
+  for (const { job_id, answer_json, ...row } of rows) {
+    let fields = results.get(job_id);
+
+    if (!fields) {
+      fields = [];
+      results.set(job_id, fields);
+    }
+
+    fields.push({ ...row, answer: parseStoredAnswer(answer_json) });
+  }
+
+  return results;
+}
+
+async function readJobResults(db: PostgresDatabase, jobId: string) {
+  return (await readJobResultBatch(db, [jobId])).get(jobId) ?? [];
 }
 
 export function createPostgresExtractionReadStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
+    return workspace.read((client) => work(postgresDatabase(client)));
   }
 
   async function readSummary(db: PostgresDatabase, jobId: string) {
@@ -120,7 +139,15 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
       return rows.map((row) => row.model_name);
     }),
-    listExtractionJobs: (input: NonNullable<Parameters<LocalWorkspaceProductStore["listExtractionJobs"]>[0]> = {}) =>
+    listExtractionJobs: (input: {
+      cursor?: { createdAt: string; jobId: string } | null;
+      dateFrom?: string;
+      dateTo?: string;
+      limit?: number;
+      model?: string;
+      search?: string;
+      status?: "completed";
+    } = {}) =>
       transaction(async (db) => {
         const metadata = documentMetadataParameters(input);
         const limit = input.limit !== undefined && Number.isSafeInteger(input.limit) && input.limit > 0 ? input.limit : null;
@@ -136,8 +163,9 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
         return inListedOrder(rows, await readPostgresJobSummaries(db, rows.map((row) => row.id)));
       }),
     listDocumentEntries: (input: DocumentListQuery) => transaction((db) => listEntries(db, input)),
-    getExtractionJobExports: (ids: string[]) => transaction(async (db) => {
+    getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (client) => {
       if (!ids.length) return [];
+      const db = postgresDatabase(client);
 
       const size = await db.get<{ bytes: string }>(
         `SELECT COALESCE(SUM(${resultByteSize}), 0) AS bytes FROM job_results
@@ -150,6 +178,11 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
         throw new RangeError("Selected results exceed the 32 MiB export limit; select fewer Documents");
 
       const summaries = await readPostgresJobSummaries(db, ids);
+
+      const completedIds = [...summaries.values()].flatMap((job) =>
+        job.status === "completed" && job.template_id && job.template_version ? [job.job_id] : []);
+
+      const results = await readJobResultBatch(db, completedIds);
       const templates = new Map<string, ExportTemplate>();
       const exports: LocalWorkspaceExtractionJobExport[] = [];
 
@@ -165,7 +198,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
           templates.set(key, template);
         }
 
-        exports.push({ ...await readJob(db, job), ...template });
+        exports.push({ ...job, results: results.get(job.job_id) ?? [], ...template });
       }
 
       return exports;
@@ -265,7 +298,7 @@ function listEntries(db: PostgresDatabase, input: DocumentListQuery) {
        ORDER BY j.created_at DESC, j.id DESC LIMIT $7
      ), packets AS (
        SELECT 'packet' AS kind, p.id, p.created_at, 'packet:' || p.id AS entry_id
-       FROM document_packets p WHERE ${packets} AND ${entryBoundary("p", "packet:", input.cursor)}
+       FROM document_packets p WHERE NOT p.deletion_requested AND ${packets} AND ${entryBoundary("p", "packet:", input.cursor)}
        ORDER BY p.created_at DESC, p.id DESC LIMIT $7
      ) SELECT * FROM standalone UNION ALL SELECT * FROM packets
      ORDER BY created_at DESC, entry_id DESC LIMIT $7`,

@@ -35,9 +35,10 @@ The runtime uses a restricted PostgreSQL role and a shared pool sized to the max
 | Setting | Meaning |
 | --- | --- |
 | `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
-| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Put credentials in the URL authority, as in `postgres://user:password@host/database`. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For external servers, keep statement logging disabled on the migration connection or grant the owner permission to set the provisioning log parameters. Role creation sends a SCRAM verifier. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Put credentials in the URL authority, as in `postgres://user:password@host/database`. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For external servers, keep statement logging disabled on the migration connection or grant the owner permission to set the provisioning log parameters. Role creation sends a SCRAM verifier. Remote hosts use `sslmode=verify-full`. Set `sslrootcert` to the provider’s public CA bundle when it uses a private CA. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
 | `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Maximum application pool connections per machine, default 40. Each machine also needs one dedicated PostgreSQL listener connection. When machines share a database, budget for each machine's application pool, listener and maintenance connections, plus other clients. The runtime caps the local pool against PostgreSQL's usable slots after allowing for the listener and maintenance headroom. |
-| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
+| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTPS origin. Omit it for AWS S3. Loopback endpoints may use HTTP. |
+| `DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES` | Set to `true` to permit remote HTTP S3 and explicit PostgreSQL URL modes weaker than `verify-full`, such as `sslmode=disable`. Use only over a trusted, separately encrypted network. Unix sockets and loopback connections do not require this setting. |
 | `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
 | `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
 | `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style and object key prefix. Custom endpoints default to path-style. The default prefix is `document-extraction/`. |
@@ -47,7 +48,7 @@ The runtime uses a restricted PostgreSQL role and a shared pool sized to the max
 | `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES` | CPU reservation per on-machine service when sampling fails. Each defaults to 250, one quarter of a CPU core. |
 | `DOCUMENT_EXTRACTION_SERVICE_STATE_DIR` | Optional path to the state folder of services on the same host when app and service state folders differ. Defaults to the app state folder. |
 
-Keep the two installation secrets with the matching data backup. When starting the app outside the installer or development commands, provide both values in its environment or pass the relevant config file to Bun.
+Google OAuth client secrets and Cloudflare email API tokens in PostgreSQL are encrypted with `MODEL_CREDENTIAL_KEY`. The installation database owner can update installation settings through the launcher. Keep the two installation secrets with the matching data backup. When starting the app outside the installer or development commands, provide both values in its environment or pass the relevant config file to Bun.
 
 ## Access from other machines
 
@@ -69,7 +70,11 @@ By default, the app accepts connections only from its own machine. To allow acce
 | `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. Set a name or UUID when installing, joining, restoring or recovering to save it in `config.env`. The installer assigns an ID when this setting is omitted. A provisioned machine can leave it unset and supply a Pod name or instance ID at launch. |
 | `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Time since the last heartbeat after which a machine is eligible for cleanup. Defaults to 10 minutes (`600000`). |
 
+With a configured machine ID, startup can read `config.env` on a read-only filesystem. A config-file runtime that supplies no ID generates a persistent ID beside the settings file and needs write access there on its first start.
+
 When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
+
+Give each environment-provisioned machine a stable `DOCUMENT_EXTRACTION_MACHINE_ID` before moving data. Keep that ID when redeploying it with the destination PostgreSQL and S3 settings. For managed TLS, use the destination services host's network listener and configure the destination CA file. See [Moving to hosted services](setup.md#moving-to-hosted-services).
 
 Start waits up to 60 seconds for configured local addresses, including overlay interfaces. `status` and `doctor` report missing addresses and managed service certificates within 30 days of expiry. The services host renews its one-year certificates at startup and through a daily scheduled task. The private CA is valid for ten years. Joined machines receive its public certificate to verify service connections.
 
@@ -119,7 +124,7 @@ The app sends account verification, password reset and Workspace invitation emai
 
 Invitation emails reveal the Workspace name and the inviter’s name and email address to the invited address. Check the recipient before sending. Cancelling an invitation sends no email.
 
-**By default, the app does not send emails.** It saves them on this machine. Email links appear in the server log and in `mail/YYYY-MM-DD.jsonl` inside the data folder. Installer users can read them with the launcher’s `mail` command.
+**By default, the app captures email in PostgreSQL for the installation.** Email links appear in the server log. Installer users can retrieve them with the launcher’s `mail` command.
 
 Open each link in the browser you use for the app. These links give access to accounts. Do not share them or include them in screenshots.
 
@@ -146,7 +151,7 @@ BETTER_AUTH_URL=https://documents.your-domain.example
 7. Request a password reset for an inbox you control.
 8. Verify that the email arrives.
 
-`BETTER_AUTH_URL` must be accessible to the email recipient. With Cloudflare enabled, the app does not save email links locally. Cloudflare acceptance does not guarantee delivery. Examine Cloudflare’s delivery logs if an email does not arrive. This configuration does not need a Cloudflare Worker.
+`BETTER_AUTH_URL` must be accessible to the email recipient. Cloudflare delivery bypasses the PostgreSQL mail sink. Cloudflare acceptance does not guarantee delivery. Examine Cloudflare’s delivery logs if an email does not arrive. This configuration does not need a Cloudflare Worker.
 
 ### Require email verification
 
@@ -265,7 +270,7 @@ Notes:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `EMAIL_PROVIDER` | `local` | `local` saves emails on this machine; `cloudflare` sends them. |
+| `EMAIL_PROVIDER` | `local` | `local` captures email in PostgreSQL. `cloudflare` sends it. |
 | `EMAIL_FROM_ADDRESS` | `no-reply@example.com` (local only) | Sender address. With Cloudflare, it must be on your sending domain. |
 | `EMAIL_FROM_NAME` | `Document Extraction` | Sender name. |
 | `CLOUDFLARE_ACCOUNT_ID` | Not set | 32-character Cloudflare account ID. Required for Cloudflare. |

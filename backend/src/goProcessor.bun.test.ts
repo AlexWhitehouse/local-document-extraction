@@ -1,17 +1,20 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
+import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { createPdfPageOperations, renderPdfPages } from "./lib/pdfPageOperations";
 import { PdfSourceFileCapacityError } from "./lib/pdfProcessPool";
 import { createPdfSourceFilePageCounter } from "./lib/sourceFilePageCount";
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { chmod, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { startGoProcessor } from "./goProcessor";
+import { createGoProcessingSession } from "./goProcessingSession";
+import { lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import { testObjectStorage } from "./testing/installationObjectStorage";
@@ -19,7 +22,7 @@ import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { readLocalConfiguration } from "./localConfiguration";
 
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
@@ -35,12 +38,12 @@ async function fixture(
   mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
-  { createSourceFiles = (stateDirectory) => createLocalSourceFileStore({ stateDirectory }), ...bridgeOptions }:
+  { createSourceFiles = (stateDirectory) => createTestSourceStorage(stateDirectory).files, ...bridgeOptions }:
     Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> & {
       createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
     } = {},
 ) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"), ["workspace_go"]);
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createSourceFiles(stateDirectory);
@@ -132,6 +135,49 @@ async function fixture(
   };
 }
 
+goTest("automatic Template binding waits for the bulk retry Template lock before locking its Document", async () => {
+  const f = await fixture("success");
+  const database = testProductDatabase(f.stateDirectory);
+  const token = crypto.randomUUID();
+  let completed: Promise<unknown> | undefined;
+
+  try {
+    const queued = await f.submit(false, true, false);
+    await database.admin.run(`UPDATE jobs SET claim_token = $1, lease_expires_at = clock_timestamp() + interval '30 seconds'
+      WHERE id = $2`, token, queued.job_id);
+
+    const session = createGoProcessingSession({
+      job: { ...queued, claim_token: token }, store: f.store, signal: AbortSignal.timeout(5_000),
+    }, {
+      stateDirectory: f.stateDirectory, sourceFiles: f.sourceFiles, timeoutMs: 5_000, retryDelayMs: 1,
+      schedule: () => {}, notify: () => {}, outcome: () => {},
+    }, f.stateDirectory);
+
+    await session("route/claim", null);
+
+    await database.admin.forWorkspace(f.workspaceId).transaction(async (tx) => {
+      await lockWorkspaceTemplateWrites(tx);
+      completed = session("route/complete", { output_text: JSON.stringify({
+        status: "selected", template_id: "tpl_test", reason: "Fixture evidence", evidence: ["Reference on page"],
+      }) });
+      const deadline = performance.now() + 1_500;
+
+      while (!await tx.get(`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`)) {
+        if (performance.now() >= deadline) throw new Error("Automatic binding did not wait on the Template lock");
+        await Bun.sleep(10);
+      }
+
+      expect(await tx.get("SELECT id FROM jobs WHERE id = $1 FOR NO KEY UPDATE NOWAIT", queued.job_id)).not.toBeNull();
+    });
+    await completed;
+    expect(await f.store.getExtractionJobSummary(queued.job_id)).toMatchObject({ template_id: "tpl_test" });
+  } finally {
+    await completed?.catch(() => {});
+    await f.close();
+  }
+});
+
 goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
   const backgroundWork = createLocalRuntimeBackgroundWork();
   const f = await fixture("success", false, false, { trackCallback: backgroundWork.track });
@@ -148,13 +194,11 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
   try {
     const resolveSource = f.sourceFiles.resolveProcessingSource;
 
-    if (!resolveSource) throw new Error("Expected a processing Source resolver");
-
-    f.sourceFiles.resolveProcessingSource = async (key, directory) => {
-      const source = await resolveSource(key, directory);
+    f.sourceFiles.resolveProcessingSource = async (key, directory, workspaceId) => {
+      const source = await resolveSource(key, directory, workspaceId);
       callbackStarted.resolve();
       await releaseCallback.promise;
-      await pages.preview(source.path, 1);
+      await pages.preview(f.original(), 1);
       callbackUsedPool = true;
 
       return source;
@@ -284,7 +328,7 @@ goTest("Go retains failed sources and does not retry deterministic gateway rejec
     expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("failed");
     expect(f.scheduled).toHaveLength(0);
     expect(f.calls()).toBe(1);
-    expect(await f.sourceFiles.read((await f.store.getProcessingSource("document_test"))!.source_file_key)).not.toBeNull();
+    expect(await f.sourceFiles.read((await f.store.getProcessingSource("document_test"))!.source_file_key, f.workspaceId)).not.toBeNull();
   } finally { await f.close(); }
 }, 15000);
 
@@ -421,7 +465,7 @@ goTest("split children own one-page PDFs and use isolated model context", async 
     for (const [index, child] of f.scheduled.splice(0).entries()) {
       const source = (await f.store.getProcessingSource(child.job_id))!;
       expect(source.source_file_key.endsWith("/source.pdf")).toBe(true);
-      const download = await f.sourceFiles.open!(source.source_file_key);
+      const download = await f.sourceFiles.open!(source.source_file_key, f.workspaceId);
       expect((await PDFDocument.load(await download!.arrayBuffer())).getPageCount()).toBe(1);
       await f.runner.run(child);
       expect(f.attachments[1 + index * 2]).toEqual([parentPages[index]!]);
@@ -429,7 +473,7 @@ goTest("split children own one-page PDFs and use isolated model context", async 
     }
 
     const stats = await f.processor.diagnostics();
-    expect(stats.render_operations).toBe(3);
+    expect(stats.render_operations).toBe(1);
     expect(stats.materialize_operations).toBe(1);
     expect(stats.page_cache).toMatchObject({ bytes: 0, pages: 0 });
     expect((await f.store.getDocumentPacket("document_test"))!.status).toBe("completed");
@@ -512,9 +556,12 @@ test.each([
   });
 
   let processor: Awaited<ReturnType<typeof startGoProcessor>> | undefined;
+  const parentCredential = process.env.TEST_GO_PARENT_CREDENTIAL;
+  process.env.TEST_GO_PARENT_CREDENTIAL = "test-only";
 
   try {
     await Bun.write(wrapper, `#!/bin/sh
+test -z "$TEST_GO_PARENT_CREDENTIAL" || exit 1
 printf '%s' "$GO_MODEL_CONCURRENCY" > "$GO_PROCESSOR_PAGE_CACHE/../model-concurrency"
 exec "$(dirname "$0")/processor"
 `);
@@ -522,7 +569,7 @@ exec "$(dirname "$0")/processor"
     await symlink(resolve(processorConfiguration.binary), join(stateDirectory, "processor"));
 
     const starting = startGoProcessor(configuration.goProcessor, {
-      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     });
 
@@ -552,6 +599,8 @@ exec "$(dirname "$0")/processor"
       expect(await Bun.file(recorded).text()).toBe(forwarded);
     }
   } finally {
+    if (parentCredential === undefined) delete process.env.TEST_GO_PARENT_CREDENTIAL;
+    else process.env.TEST_GO_PARENT_CREDENTIAL = parentCredential;
     await processor?.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -562,7 +611,7 @@ test("a missing processor fails startup clearly without selecting another engine
 
   try {
     await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
-      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }
@@ -633,7 +682,7 @@ goTest("a confirmed missing working Source fails with its own code", async () =>
     const job = await f.submit(false, false, false);
     const source = (await f.store.getProcessingSource(job.job_id))!;
 
-    await f.sourceFiles.delete(source.source_file_key);
+    await f.sourceFiles.delete(source.source_file_key, f.workspaceId);
     await f.runner.run(job);
     expect(await f.store.getExtractionJobSummary(job.job_id)).toMatchObject({
       status: "failed",
@@ -678,11 +727,11 @@ goTest("RustFS packet children upload only their selected PDF pages with no warm
     const packet = await f.submit(true, false, false);
     const parent = (await f.store.getProcessingSource(packet.job_id))!;
     const scratch = join(f.stateDirectory, "warm");
-    await reader.resolveProcessingSource(parent.source_file_key, scratch);
+    await reader.resolveProcessingSource(parent.source_file_key, scratch, f.workspaceId);
     await f.runner.run(packet);
 
     expect(f.scheduled).toHaveLength(2);
-    expect(await reader.read(parent.source_file_key)).toBeNull();
+    expect(await reader.read(parent.source_file_key, f.workspaceId)).toBeNull();
 
     for (const child of f.scheduled) {
       const source = (await f.store.getProcessingSource(child.job_id))!;

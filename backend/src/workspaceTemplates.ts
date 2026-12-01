@@ -142,11 +142,12 @@ export function lockWorkspaceTemplateWrites(db: PostgresDatabase) {
 
 export function createPostgresWorkspaceTemplateStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function read<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
+    return workspace.read((client) => work(postgresDatabase(client)));
   }
 
   function mutate<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return read(async (db) => {
+    return workspace.transaction(async (client) => {
+      const db = postgresDatabase(client);
       // Tag edits touch every assigned Template. Use the same lock order for those
       // edits, version creation, and the empty-Workspace starter check.
       await lockWorkspaceTemplateWrites(db);

@@ -1,13 +1,15 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, verifyKitlessRecovery, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { readInstallationRestoreState, writeInstallationRestoreState } from "../backend/src/installationRestoreState";
+import { checkS3Bucket } from "../backend/src/s3Client";
+import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
-import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
-import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
+import { prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
+import { askArchivePassphrase, installRecoveryKitTrust, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries, prepareScheduledExportTools } from "./installationDataBinaries";
 import { configureExportSchedule } from "./scheduledExportSetup";
-import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
@@ -19,6 +21,7 @@ import {
   copyFile,
   cp,
   lstat,
+  mkdir,
   open,
   readFile,
   readdir,
@@ -28,6 +31,7 @@ import {
 import { dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { managedServiceProcess } from "./managedServiceProcesses";
+import { hasPendingMachineJoin, pendingMachineJoinDirectory } from "./pendingMachineJoin";
 import {
   applicationEnvironment,
   checkInstallationPrerequisites,
@@ -66,6 +70,28 @@ function argumentsMap() {
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const exists = async (path: string) => Boolean(await lstat(path).catch(() => null));
+
+async function joinRecoveryMessage(root: string, configDirectory: string, state: string) {
+  const launcher = join(root, "document-extraction");
+  const stop = await exists(launcher) ? `Run ${shellQuote(launcher)} stop first. ` : "";
+
+  return `An interrupted machine join was recorded at ${pendingMachineJoinDirectory(state)}. ${stop}` +
+    "Request a fresh join code or bundle from a running machine. If the interrupted machine registered with a custom ID, remove it there before reusing that ID. " +
+    "Run the new join command with unused directories, for example: " +
+    `--install-dir ${shellQuote(root + "-retry")} --config-dir ${shellQuote(configDirectory + "-retry")} --state-dir ${shellQuote(state + "-retry")}`;
+}
+
+async function verifyKitlessServices(configuration: LocalConfiguration) {
+  const { postgresUrl, objectStorage } = configuration;
+
+  if (!postgresUrl || !objectStorage) throw new Error("Kitless recovery needs the existing PostgreSQL and object services.");
+  const destination = sourceObjectDestination(objectStorage);
+
+  await checkS3Bucket(objectStorage);
+  await withPostgresDataOperation(postgresUrl, (db) => verifyKitlessRecovery(db, destination));
+
+  return destination;
+}
 
 async function ensureArchiveSafe(directory: string) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -114,15 +140,20 @@ async function install() {
 
 async function installPrepared(
   { values, required }: ReturnType<typeof argumentsMap>,
-  importData?: { archive?: PreparedInstallationExport; kit?: Record<string, string>; replaceSecrets?: boolean },
+  importData?: { archive?: PreparedInstallationExport; kit?: Awaited<ReturnType<typeof readInstallationRecoveryKit>>; replaceSecrets?: boolean },
   terminal?: ReturnType<typeof createSetupTerminal>,
 ) {
   const source = resolve(required("--source"));
   const joinCode = values.get("--join");
+  const joinCodeFile = values.get("--join-code-file");
+  const joinPrompt = values.get("--join-prompt") === "true";
   const joinFile = values.get("--join-file");
-  const joining = Boolean(joinCode || joinFile);
+  const joinMethods = [joinCode, joinCodeFile, joinPrompt, joinFile].filter(Boolean).length;
+  const joining = joinMethods > 0;
   const setupMode = values.get("--setup-mode") ?? "auto";
   const noStart = values.get("--no-start") === "true";
+
+  if (joinMethods > 1) throw new Error("Choose one machine join method.");
 
   if (joining && importData) throw new Error("Choose a machine join, restore or recovery.");
 
@@ -132,6 +163,8 @@ async function installPrepared(
     state: required("--state-dir"),
     source,
   });
+
+  if (await hasPendingMachineJoin(state)) throw new Error(await joinRecoveryMessage(root, configDirectory, state));
 
   for (const ownedPath of [
     join(root, "runtimes"),
@@ -147,8 +180,6 @@ async function installPrepared(
   const existingConfig = await lstat(join(configDirectory, "config.env")).catch(() => null);
 
   if (joining && existingConfig) throw new Error("Joining requires fresh installation, config and state directories.");
-
-  if (existingConfig && importData) throw new Error("Use a new config directory for restore or recovery.");
 
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
 
@@ -168,11 +199,19 @@ async function installPrepared(
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
-    const interruptedPostgresUpgrade = join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE);
+    const archive = importData?.archive;
+    const configFile = join(configDirectory, "config.env");
+    let restoreState = await readInstallationRestoreState(state);
 
-    if (await exists(interruptedPostgresUpgrade)) {
-      throw new Error(`A PostgreSQL upgrade was interrupted. See ${interruptedPostgresUpgrade} for the pre-upgrade export to restore.`);
+    if (restoreState && (restoreState.archive !== archive?.identity || restoreState.installRoot !== root || restoreState.configFile !== configFile)) {
+      throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
     }
+
+    if (await hasPendingMachineJoin(state)) throw new Error(await joinRecoveryMessage(root, configDirectory, state));
+
+    if (existingConfig && importData && !restoreState) throw new Error("Use a new config directory for restore or recovery.");
+
+    const interruptedPostgresUpgrade = await exists(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE));
 
     if (joining && (await exists(join(root, "installation.json")) || (await exists(state) && (await readdir(state)).length)))
       throw new Error("Joining requires fresh installation, config and state directories.");
@@ -186,7 +225,7 @@ async function installPrepared(
       (service) => oldServices.includes(service) && managedServiceProcess(oldServiceState, service),
     );
 
-    if (await runningInstallation(root) || (!importData && servicesRunning))
+    if ((await runningInstallation(root) && restoreState?.phase !== "verified") || (!importData && servicesRunning && !interruptedPostgresUpgrade))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
     const metadataPath = join(root, "installation.json");
 
@@ -244,8 +283,15 @@ async function installPrepared(
 
     if (provisioned) installation.provisioned = true;
 
+    async function publishLauncher() {
+      const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
+      await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
+      await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
+    }
+
     let migrationStarted = false;
     let serviceConfiguration: LocalConfiguration | undefined;
+    let joinStarted = false;
     let complete = false;
 
     try {
@@ -271,17 +317,36 @@ async function installPrepared(
       await privateDirectory(state);
 
       if (joining) {
-        const setup = spawnSync(bun, [
-          "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
-          setupMode, joinFile ? "file" : "online", joinFile || joinCode || "",
-        ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+        const pending = pendingMachineJoinDirectory(state);
+        await mkdir(pending, { mode: 0o700 });
+        joinStarted = true;
 
-        if (setup.status !== 0) throw new Error("Machine join did not complete.");
-      } else if (importData) {
+        const temporaryCode = joinCode ? join(pending, "legacy-join-code") : null;
+
+        if (temporaryCode) {
+          console.warn("Deprecated: use --join for a hidden prompt or --join-code-file PATH.");
+          await writePrivateFile(temporaryCode, joinCode!);
+        }
+
+        try {
+          const method = joinFile ? "file" : joinPrompt ? "online-prompt" : "online-file";
+
+          const setup = spawnSync(bun, [
+            "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
+            setupMode, method, joinFile || joinCodeFile || temporaryCode || "",
+          ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+          if (setup.status !== 0) throw new Error("Machine join did not complete.");
+        } finally {
+          if (temporaryCode) await rm(temporaryCode, { force: true });
+        }
+      } else if (importData && !existingConfig) {
         const { archive, kit, replaceSecrets } = importData;
         const environment = machineConfigurationEnvironment();
 
-        const data = kit ?? await collectDataConfiguration({
+        const recovered = kit && await installRecoveryKitTrust(kit, state);
+
+        const data = recovered ?? await collectDataConfiguration({
           state, environment, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
         });
 
@@ -289,13 +354,20 @@ async function installPrepared(
           BETTER_AUTH_SECRET: archive.metadata.authSecret,
           MODEL_CREDENTIAL_KEY: archive.metadata.modelCredentialKey,
           DOCUMENT_EXTRACTION_S3_PREFIX: archive.metadata.prefix,
-        } : kit ?? generateInstallationSecrets({});
+        } : recovered ?? generateInstallationSecrets({});
 
         const settings = { ...data, ...secrets };
 
         if (environment.HOST !== undefined) Object.assign(settings, { HOST: environment.HOST });
 
         if (environment.PORT !== undefined) Object.assign(settings, { PORT: environment.PORT });
+
+        if (replaceSecrets) await verifyKitlessServices(readLocalConfiguration({ environment: settings }));
+
+        if (archive && !restoreState) {
+          restoreState = { archive: archive.identity, configFile, installRoot: root, phase: "pending" };
+          await writeInstallationRestoreState(state, restoreState);
+        }
 
         await writePrivateFile(installation.configFile, renderInstallerConfiguration(
           await readFile(join(release, ".env.example"), "utf8"), settings,
@@ -342,6 +414,22 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       const { postgresUrl } = dataConfiguration;
 
       if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
+
+      if (archive && restoreState) {
+        if (!dataConfiguration.objectStorage) throw new Error("Restore requires object storage.");
+
+        const destination = new Bun.CryptoHasher("sha256").update(JSON.stringify([
+          postgresUrl.href, sourceObjectDestination(dataConfiguration.objectStorage),
+        ])).digest("hex");
+
+        if (restoreState.destination && restoreState.destination !== destination) {
+          throw new Error("Restore the saved destination configuration before resuming this archive.");
+        }
+
+        restoreState.destination = destination;
+        await writeInstallationRestoreState(state, restoreState);
+      }
+
       const releaseMetadataPath = join(release, "release.json");
       const suppliedAssets = values.get("--service-assets");
       const assetsDirectory = suppliedAssets ? resolve(suppliedAssets) : undefined;
@@ -358,7 +446,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         const previousMajor = await postgresMajorToUpgrade(installation, dataConfiguration, releaseMetadataPath);
 
         if (previousMajor !== undefined) {
-          if (await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
+          if (!interruptedPostgresUpgrade && await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
           await upgradeManagedPostgres({ installation, configuration: dataConfiguration, previousMajor, assetsDirectory, releaseUrl });
           migrationStarted = true;
           serviceConfiguration = dataConfiguration;
@@ -386,16 +474,18 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
 
         runServiceCommand(installation, "start");
 
-        const archive = importData?.archive;
-
-        if (archive) {
+        if (archive && restoreState) {
           const binaries = await installationDataBinaries(installation, ["postgres"], values.get("--service-assets") || undefined, releaseUrl);
 
           await withPostgresDataOperation(postgresUrl, async (db) => {
-            await requireEmptyInstallationDatabase(db);
-            runApplicationCommand(installation, "backend/src/migrate.ts");
-            await restoreInstallationData(archive, dataConfiguration, binaries, db);
+            const phase = await prepareInstallationRestore(archive, dataConfiguration, db);
+
+            if (phase === "pending") runApplicationCommand(installation, "backend/src/migrate.ts", [archive.identity]);
+
+            if (phase !== "verified") await restoreInstallationData(archive, dataConfiguration, binaries, db);
           });
+          restoreState.phase = "verified";
+          await writeInstallationRestoreState(state, restoreState);
         } else if (previousMajor === undefined) {
           if (importData) {
             const database = createPostgresMaintenanceDatabase(postgresUrl);
@@ -413,7 +503,10 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
           runApplicationCommand(installation, "backend/src/migrate.ts");
 
           if (importData?.replaceSecrets) {
-            await resetPostgresApplicationPassword(postgresUrl, dataConfiguration.auth.secret);
+            const destination = await verifyKitlessServices(dataConfiguration);
+
+            await withPostgresDataOperation(postgresUrl, () =>
+              resetPostgresApplicationPassword(postgresUrl, dataConfiguration.auth.secret, destination));
           }
         }
       }
@@ -433,6 +526,9 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       }).join("\n");
 
       if (machineConfiguration !== configurationText) await writePrivateFile(installation.configFile, machineConfiguration);
+
+      // Make stop available before the first joined process can be launched.
+      if (joining) await publishLauncher();
       const running = provisioned && noStart ? undefined : await startInstallation(installation);
 
       if (!joining && !provisioned && !existingConfig && shouldPromptForConfiguration(values.get("--setup-mode"))) {
@@ -461,10 +557,12 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         await stopInstallation(root, dataConfiguration.serviceStateDirectory, importData?.kit ? [] : dataConfiguration.managedServices);
       }
 
-      const launcher = `#!/bin/sh\nexec ${shellQuote(bun)} --no-env-file ${shellQuote(join(release, "scripts/manageInstallation.ts"))} ${shellQuote(root)} "$@"\n`;
-      await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
-      await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
+      if (!joining) await publishLauncher();
       await rm(upgradeMarker, { force: true });
+
+      if (joining) await rm(pendingMachineJoinDirectory(state), { recursive: true, force: true });
+
+      if (archive) await rm(join(state, "restore-incomplete.json"), { force: true });
       complete = true;
 
       if (joining && running) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
@@ -481,16 +579,13 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         await stopInstallation(
           root, serviceConfiguration?.serviceStateDirectory, importData?.kit ? [] : serviceConfiguration?.managedServices,
         ).catch(() => undefined);
-        console.error(
-          `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
-        );
+        console.error(archive
+          ? "Restore did not complete. Rerun the installer with the same --restore archive, passphrase and directories."
+          : `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`);
+      } else if (!complete && joinStarted) {
+        await stopInstallation(root).catch(() => undefined);
+        console.error(await joinRecoveryMessage(root, configDirectory, state));
       } else if (!complete) {
-        if (joining) {
-          await stopInstallation(root, state).catch(() => undefined);
-          await rm(installation.configFile, { force: true });
-          await rm(join(state, "tls"), { force: true, recursive: true });
-        }
-
         if (provisioned && !existingConfig) await rm(installation.configFile, { force: true });
         await rm(release, { recursive: true, force: true });
       }

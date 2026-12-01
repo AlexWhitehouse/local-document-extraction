@@ -1,6 +1,7 @@
 import { createLocalWorkspaceProductStoreRegistry, createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +15,7 @@ afterEach(async () => {
 const minute = (value: number) => new Date(Date.parse("2026-07-09T12:00:00.000Z") + value * 60_000).toISOString();
 
 async function stateDirectory() {
-  const directory = await createTestProductDirectory(join(tmpdir(), "document-extraction-reconciliation-"));
+  const directory = await createTestProductDirectory(join(tmpdir(), "document-extraction-reconciliation-"), ["workspace_a", "workspace_busy", "workspace_idle"]);
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
 
   return directory;

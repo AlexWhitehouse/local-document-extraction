@@ -1,9 +1,9 @@
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, responseError, readUserResponse } from "./testing/responseFixture";
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,7 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("the Document adapter traverses stable, opaque, search-bound job pages without duplicates", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-pagination-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -120,7 +120,6 @@ test("the Document adapter traverses stable, opaque, search-bound job pages with
       status_counts: { ...statusCounts, completed: 0 },
     });
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

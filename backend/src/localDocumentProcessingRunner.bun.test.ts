@@ -1,15 +1,16 @@
-import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/workspaceModelFixture";
 import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
@@ -119,12 +120,12 @@ test("real gateway calls retain split reassessments, automatic selection, and re
 });
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"), ["workspace_a"]);
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const workspaceId = "workspace_a";
   const store = await createConfiguredTestProductStore({ stateDirectory, workspaceId });
   cleanups.push(() => store.close());
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduled: LocalQueuedExtractionJob[] = [];
   const fields = [{ id: "total", name: "Total", description: "PRIVATE FIELD GUIDANCE", data_type: "number" as const }];
 
@@ -306,7 +307,7 @@ test("uncertainty stops after initial plus two rounds, preserves source, and nev
   expect(calls).toBe(2);
   expect((await f.store.getExtractionJobSummary("job_auto"))?.status).toBe("awaiting_template");
   expect((await f.store.getDocumentRouting("job_auto"))?.routing_rounds).toBe(3);
-  expect(await f.sourceFiles.read(source)).not.toBeNull();
+  expect(await f.sourceFiles.read(source, f.workspaceId)).not.toBeNull();
   await f.runner({ classify }).run(f.queued("job_auto"));
   expect(calls).toBe(2);
 });
@@ -405,7 +406,7 @@ test("a clear split creates stable page-isolated children which route independen
     [103, 104],
   ]);
   expect((await f.store.getDocumentPacket("pkt_auto"))?.status).toBe("completed");
-  expect(await f.sourceFiles.read(original)).toBeNull();
+  expect(await f.sourceFiles.read(original, f.workspaceId)).toBeNull();
   await runner.run(f.queued("pkt_auto", "packet"));
   expect(splitCalls).toBe(1);
   expect((await f.store.getDocumentPacket("pkt_auto"))?.child_slots.map((child) => child.job_id)).toEqual(
@@ -443,7 +444,7 @@ test("verified all-blank packets complete with no children or classification and
     });
     expect(f.scheduled).toHaveLength(0);
     expect(classificationCalls).toBe(0);
-    expect(Boolean(await f.sourceFiles.read(original))).toBe(retained);
+    expect(Boolean(await f.sourceFiles.read(original, f.workspaceId))).toBe(retained);
   }
 });
 
@@ -502,7 +503,7 @@ test("uncertain splitting uses three persisted rounds and holds without creating
     plan: { groups: [{ pages: [1, 2, 3, 4] }] },
   });
   expect(f.scheduled).toHaveLength(0);
-  expect(await f.sourceFiles.read(original)).not.toBeNull();
+  expect(await f.sourceFiles.read(original, f.workspaceId)).not.toBeNull();
 });
 
 test("committed partial fan-out resumes without reassessment or recreating deleted children", async () => {
@@ -631,7 +632,7 @@ test("remote retained children get independent manifest ownership and the parent
   const sourceObjects = singleBucketSourceObjects({
     put: async ({ key, file }) => {
       expect(await manifest.entry(key)).toMatchObject({ owner_kind: "job", phase: "preparing" });
-      objects.set(key, file);
+      objects.set(key, new Blob([await file.arrayBuffer()]));
     },
     open: async (key) => {
       const file = objects.get(key)!;
@@ -652,7 +653,7 @@ test("remote retained children get independent manifest ownership and the parent
 
   await runner.run(f.queued("pkt_remote", "packet"));
   expect(await manifest.counts()).toEqual({ preparing: 0, linked: 2, deleting: 0 });
-  expect(await f.sourceFiles.read(original)).toBeNull();
+  expect(await f.sourceFiles.read(original, f.workspaceId)).toBeNull();
   expect((await f.store.getProcessingSource("pkt_remote"))?.retained_object_key).toBe("parent-original");
 
   for (const child of f.scheduled) {
@@ -663,9 +664,79 @@ test("remote retained children get independent manifest ownership and the parent
       (await PDFDocument.load(await objects.get(retained.retained_object_key!)!.arrayBuffer())).getPageCount(),
     ).toBe(2);
     await runner.run(child);
-    expect(await f.sourceFiles.read(retained.source_file_key)).toBeNull();
+    expect(await f.sourceFiles.read(retained.source_file_key, f.workspaceId)).toBeNull();
     expect((await f.store.getRetainedSourceFile(child.job_id))?.retained_object_key).toBe(`remote-${child.job_id}`);
   }
+});
+
+test.each(["available", "unavailable"])("a lost packet-child commit reply preserves both Sources with an %s verification read", async (verification) => {
+  const f = await fixture();
+  const packetId = "pkt_lost_ack";
+  await f.addPacket(packetId, { retained: true });
+  await testProductQueries(f).run("UPDATE source_files SET retained_key = 'parent-original' WHERE job_id = $1", packetId);
+
+  const manifest = createLocalSourceObjectManifest(testProductDatabase(f.stateDirectory));
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory: f.stateDirectory });
+  let committedChild: string | undefined;
+  let loseReply = false;
+  let verificationReads = 0;
+
+  const runner = f.runner({
+    sourceObjects: singleBucketSourceObjects({
+      manifest,
+      destinationId: "workspace_bucket",
+      put: async () => {},
+      open: async () => { throw new Error("Unexpected remote read"); },
+    }),
+    splitDocument: async () => plan([[1, 2], [3, 4]]),
+    productStoreRegistry: {
+      ...registry,
+      acquire: (input) => {
+        const lease = registry.acquire(input);
+
+        const { store } = lease;
+
+        return { ...lease, store: {
+          ...store,
+          materializePacketChild: async (publication) => {
+            const queued = await store.materializePacketChild(publication);
+
+            if (queued && !committedChild) {
+              committedChild = queued.job_id;
+              loseReply = true;
+            }
+
+            return queued;
+          },
+          transaction: async (work) => {
+            const result = await store.transaction(work);
+
+            if (loseReply) {
+              loseReply = false;
+              throw new Error("Lost commit acknowledgement");
+            }
+
+            return result;
+          },
+          hasCommittedPacketChildSource: async (publication) => {
+            verificationReads += 1;
+
+            if (verification === "unavailable") throw new Error("Verification connection unavailable");
+
+            return store.hasCommittedPacketChildSource(publication);
+          },
+        } };
+      },
+    },
+  });
+
+  await runner.run(f.queued(packetId, "packet"));
+  const child = (await f.store.getDocumentPacket(packetId))!.child_slots[0]!;
+  expect(verificationReads).toBe(1);
+  expect(child).toMatchObject({ job_id: committedChild, state: "materialized" });
+  expect(await f.store.getExtractionJobSummary(child.job_id)).toMatchObject({ status: "queued" });
+  expect(await f.sourceFiles.read(child.source_file_key!, f.workspaceId)).not.toBeNull();
+  expect(await manifest.entry(`remote-${child.job_id}`)).toMatchObject({ phase: "linked" });
 });
 
 test("recovery schedules packet analysis and ordinary unbound jobs without model work", async () => {
@@ -804,8 +875,8 @@ test("partial remote fan-out failure preserves committed children, releases fail
     retained_object_key: `remote-${failed.child_slots[1]!.job_id}`,
   });
   expect(failed.children).toHaveLength(1);
-  expect(await f.sourceFiles.read(original)).not.toBeNull();
-  expect(await f.sourceFiles.read(failed.child_slots[1]!.source_file_key!)).toBeNull();
+  expect(await f.sourceFiles.read(original, f.workspaceId)).not.toBeNull();
+  expect(await f.sourceFiles.read(failed.child_slots[1]!.source_file_key!, f.workspaceId)).toBeNull();
   expect(deleting).toEqual([`remote-${failed.child_slots[1]!.job_id}`]);
   await runner.recover(f.workspaceId);
   // The child is scheduled immediately and rediscovered by reconciliation; the queue deduplicates its identity.
@@ -864,7 +935,7 @@ test("manual all-blank completion immediately cleans the unretained original wit
       },
     })
     .run(f.queued("pkt_manual_blank", "packet"));
-  expect(await f.sourceFiles.read(original)).toBeNull();
+  expect(await f.sourceFiles.read(original, f.workspaceId)).toBeNull();
   expect(f.scheduled).toHaveLength(0);
   expect((await f.store.getDocumentPacket("pkt_manual_blank"))?.status).toBe("completed");
 });
@@ -874,13 +945,15 @@ function singleBucketSourceObjects({
   put,
   open,
   manifest,
+  destinationId = INSTALLATION_DESTINATION_ID,
 }: {
   put: SourceObjectStore["put"];
   open: SourceObjectStore["open"];
   manifest: Partial<LocalRetainedSourceObjects["manifest"]>;
+  destinationId?: string;
 }): LocalRetainedSourceObjects {
   const destination: RetainedObjectDestination = {
-    id: INSTALLATION_DESTINATION_ID,
+    id: destinationId,
     store: { put },
     keyFor: ({ jobId }) => `remote-${jobId}`,
     documentKeyFor: ({ documentId }) => `remote-${documentId}`,

@@ -35,7 +35,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
     return {
       actor, product, authorization, operations: createMcpOperationStore(authorization.database.forWorkspace(actor.workspaceId), input.leases), signal, runtime: input.runtime, requiredScopes: new Map(),
       assert: async (scope) => { await authorization.grants.authorize(actor, product.workspaceControl, scope); },
-      withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId, mode: "create" }, async ({ store }) => {
+      withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId }, async ({ store }) => {
         await authorization.grants.authorize(actor, product.workspaceControl, scope);
 
         return work(store);

@@ -1,3 +1,4 @@
+import type { Pool } from "pg";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
@@ -5,9 +6,11 @@ import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import {
-  lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
+  bindPostgresWorkspace, lockPostgresWorkspaceDeletionLease, postgresDatabase,
+  type PostgresDatabase, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
 } from "./postgresConnection";
 import { nowIso } from "./lib/ids";
+import { ABANDONED_SOURCE_PUBLICATION_SECONDS } from "./postgresSourcePublications";
 
 export type LocalWorkspaceDeletion = {
   deleteWorkspace(input: { workspaceId: string; userId: string; assertAuthorized?: () => Promise<void>; commit?: (work: () => Promise<void>) => Promise<void> }): Promise<void>;
@@ -44,7 +47,7 @@ export function createLocalWorkspaceDeletion({
   onWorkspaceErased?: (workspaceId: string) => void;
   now?: () => number;
   eraseWorkspaceData?: (workspaceId: string, lease?: PostgresWorkspaceDeletionLease) => Promise<void>;
-  durable?: { database: PostgresDatabase; wake(): void };
+  durable?: { pool: Pool; wake(): void };
 }): LocalWorkspaceDeletion {
   const erasing = new Set<string>();
   const retries = new Map<string, { attempts: number; nextAttemptAt: number }>();
@@ -59,17 +62,31 @@ export function createLocalWorkspaceDeletion({
     await sourceStorageDestinations?.retireWorkspace(workspaceId);
   }
 
-  async function eraseDurableSources(database: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
-    const scoped = database.forWorkspace(workspaceId);
+  async function eraseDurableSources(pool: Pool, workspaceId: string, lease: PostgresWorkspaceDeletionLease) {
+    const scoped = bindPostgresWorkspace(pool, workspaceId);
 
     const withLease = <T>(work: (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => Promise<T>, options?: { erasesSources: boolean }) =>
-      scoped.transaction(async (tx) => work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease, options)));
+      scoped.cleanupTransaction(async (client) => {
+        const tx = postgresDatabase(client);
+
+        return work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease, options));
+      });
 
     const setPhase = (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => db.run(
       "UPDATE workspace_deletion_intents SET cleanup_phase = $2 WHERE workspace_id = $1", workspaceId, phase,
     );
 
     const phase = await withLease(async (db, current) => {
+      // A committed deletion intent excludes new reservations. Once this set is empty,
+      // the prefix sweep cannot be overtaken by a working or staging PUT. Reservations whose
+      // PUT never acknowledged are settled once they can no longer publish.
+      if (current !== "database") {
+        await db.run(`DELETE FROM source_object_publications
+          WHERE started_at < clock_timestamp() - make_interval(secs => $1)`, ABANDONED_SOURCE_PUBLICATION_SECONDS);
+
+        if (await db.get("SELECT 1 FROM source_object_publications LIMIT 1")) return null;
+      }
+
       let next = current;
 
       if (current === "prepare") {
@@ -84,7 +101,7 @@ export function createLocalWorkspaceDeletion({
       return next;
     });
 
-    if (phase === "retained_objects") return false;
+    if (!phase || phase === "retained_objects") return false;
 
     if (phase === "working_objects") {
       // Listing may take time. Fence each idempotent delete, then persist the
@@ -106,7 +123,7 @@ export function createLocalWorkspaceDeletion({
       if (durable) {
         if (!lease) throw new Error("Workspace erasure requires a deletion lease");
 
-        if (!await eraseDurableSources(durable.database, workspaceId, lease)) return false;
+        if (!await eraseDurableSources(durable.pool, workspaceId, lease)) return false;
       } else {
         await prepareSourceDeletion(workspaceId);
 

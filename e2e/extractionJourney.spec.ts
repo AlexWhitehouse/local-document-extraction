@@ -1,10 +1,11 @@
 import { expect, test } from "@playwright/test";
-import { access, mkdir, readdir, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { access, mkdir, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 import { createBrowserEvidence } from "./support/browserEvidence";
 import { chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
+import { runtimeHarnessProtocol } from "./support/runtimeHarnessProtocol";
 
 const ACCOUNT = {
   email: "browser-journey@example.test",
@@ -36,7 +37,11 @@ test("a new user completes a Document Extraction job when email verification is 
     await submitSignUp(page, harness, ACCOUNT);
     await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await expect(page.getByText("Verify your account", { exact: true })).toHaveCount(0);
-    expect(await readdir(join(harness.stateDirectory, "mail"))).toEqual([]);
+    // Captured mail lives in PostgreSQL. With verification off, sign-up sends no verification email.
+    const mailUrl = new URL(runtimeHarnessProtocol.mailPath, harness.gatewayOrigin);
+    mailUrl.searchParams.set("recipient", ACCOUNT.email);
+    mailUrl.searchParams.set("type", "account_email_verification");
+    expect(await (await fetch(mailUrl)).json()).toEqual([]);
 
     await saveModelGateway(page, harness, "browser/model");
     await expect(page.getByLabel("Gateway API key", { exact: true })).toHaveCount(0);

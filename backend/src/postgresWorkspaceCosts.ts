@@ -110,10 +110,13 @@ export function createPostgresWorkspaceCostStore(
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
 
+  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
+
   return {
     processCostUpdates: (maximum?: number, budgetMs?: number) =>
       transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
-    getCostOverview: (range: CostRange) => transaction(async (db) => {
+    getCostOverview: (range: CostRange) => read(async (db) => {
       const metadata = await projectionState(db);
       const buckets = await bucketRows(db, range);
       const totals = buckets.reduce((sum, bucket) => addMetrics(sum, bucket), emptyMetrics());
@@ -170,7 +173,7 @@ export function createPostgresWorkspaceCostStore(
 
       return { ...overview, ...await readSearchCosts(range, previous) };
     }),
-    listCostUploads: (query: CostListQuery) => transaction(async (db) => {
+    listCostUploads: (query: CostListQuery) => read(async (db) => {
       const position = readCursor(query);
       const candidates = await readCandidates(db, query, position, PAGE_SIZE + 1);
       const page = candidates.slice(0, PAGE_SIZE);
@@ -182,7 +185,7 @@ export function createPostgresWorkspaceCostStore(
 
       return { ...await projectionState(db), items: page.map(decodeCost<CostUpload>), cursor, searchContinuing: false };
     }),
-    listCostExport: (range: CostRange, limit = EXPORT_LIMIT) => transaction(async (db) => {
+    listCostExport: (range: CostRange, limit = EXPORT_LIMIT) => read(async (db) => {
       const rows = await db.all<{ upload: string; document: string | null }>(
         `SELECT u.data AS upload, d.data AS document
          FROM (SELECT workspace_id, id, created_at, data FROM cost_uploads WHERE created_at >= $1 AND created_at < $2
@@ -214,7 +217,7 @@ export function createPostgresWorkspaceCostStore(
 
       return { ...await projectionState(db), range, uploads: uploads.slice(0, limit), uploadCount: count?.count ?? uploads.length, truncated };
     }),
-    getCostUpload: (id: string) => transaction(async (db) => {
+    getCostUpload: (id: string) => read(async (db) => {
       const upload = await readPostgresCostUpload(db, id);
 
       return upload ? { ...upload, children: await readPostgresCostDocuments(db, id) } : null;

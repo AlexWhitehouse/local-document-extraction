@@ -226,11 +226,12 @@ function ApprovalDetails({ approval, requests, isImpersonating, toast, isCurrent
               pending={isDenying}
               pendingLabel="Denying…"
               disabled={busy || isImpersonating}
+              requiresWrite
               onClick={() => void runDeny()}
             >
               Deny
             </Button>
-            <Button type="submit" pending={isApproving} pendingLabel="Approving…" disabled={busy || isImpersonating}>
+            <Button type="submit" requiresWrite pending={isApproving} pendingLabel="Approving…" disabled={busy || isImpersonating}>
               Approve
             </Button>
           </div>

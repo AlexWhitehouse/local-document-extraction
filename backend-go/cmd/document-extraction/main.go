@@ -75,12 +75,26 @@ func main() {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			http.Error(w, "Full duplex required", 500)
+			return
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		var input pipeline.RunRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&input); err != nil {
+		if err := decoder.Decode(&input); err != nil {
 			http.Error(w, "Invalid task", 400)
 			return
 		}
-		if err := engine.Run(r.Context(), input); err != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		// Bun ends the request body to cancel without closing the response.
+		// The response acknowledges that the engine has returned, including receipt settlement.
+		go func() {
+			var unused json.RawMessage
+			_ = decoder.Decode(&unused)
+			cancel()
+		}()
+		if err := engine.Run(ctx, input); err != nil {
 			http.Error(w, "Processing interrupted", 503)
 			return
 		}

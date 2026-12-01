@@ -1,12 +1,13 @@
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import type { JsonValue, JsonObject } from "../../shared/json";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
-import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
-import { SourceObjectMissingError } from "./s3SourceObjectStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
+import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { retainedObjectKey, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";
 import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
 
@@ -57,7 +58,7 @@ async function fixture({
   });
 
   const { application, registry, workspace } = shared;
-  const store = registry.acquire({ workspaceId: workspace.id, mode: "create" });
+  const store = registry.acquire({ workspaceId: workspace.id });
 
   if (!store) throw new Error("Could not acquire the test Workspace store");
   shared.cleanup.defer(store.release);
@@ -123,7 +124,7 @@ async function fixture({
       jobId,
       templateId: "template_a",
       templateVersion: 1,
-      sourceFileKey: `workspaces/workspace_a/jobs/${jobId}/source.png`,
+      sourceFileKey: shared.sourceFileStore.newJobKey({ workspaceId: "workspace_a", jobId, extension: "png" }),
       sourceMimeType: "image/png",
       sourceName: `${jobId}.png`,
       sourceFilePageCount: null,
@@ -366,8 +367,10 @@ test("chosen retained sources are explicit and unavailable sources never silentl
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true })).status).toBe(404);
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true }, { size: 4 })).status).toBe(400);
   expect(f.gateway.requests).toHaveLength(0);
-  const files = createLocalSourceFileStore({ stateDirectory: f.stateDirectory });
+  const files = f.sourceFileStore;
+  const key = (await f.store.getRetainedSourceFile("job_a"))!.source_file_key;
   await files.write({
+    destinationKey: key,
     workspaceId: "workspace_a",
     jobId: "job_a",
     mimeType: "image/png",
@@ -377,30 +380,17 @@ test("chosen retained sources are explicit and unavailable sources never silentl
   const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
   expect(response.status).toBe(200);
   expect((await response.json()).evidence.source).toBe("retained_source_of_selected_job");
-  expect(await files.open!("workspaces/workspace_a/jobs/job_a/source.png")).not.toBeNull();
+  expect(await files.open(key, "workspace_a")).not.toBeNull();
   expect(f.files()).toEqual([]);
-});
-
-test("a local store without an opener reports missing retained evidence", async () => {
-  const f = await fixture({
-    sourceFileStore: (stateDirectory) => {
-      const { open: _open, ...store } = createLocalSourceFileStore({ stateDirectory });
-
-      return store;
-    },
-  });
-
-  await f.seedJob("job_a", 12, true);
-  const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
-  expect(response.status).toBe(404);
-  expect(await response.json()).toMatchObject({ error: { code: "source_missing" } });
 });
 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
   await using database = await createTestControlDatabase();
   const manifest = createLocalSourceObjectManifest(database);
-  const key = "retained-job-a";
+  const namespace = await manifest.namespace();
+  const key = retainedObjectKey({ prefix: "", namespace, workspaceId: "workspace_a", jobId: "job_a", mimeType: "image/png" });
   let missing = true;
+  let opens = 0;
   const reading = Promise.withResolvers<void>();
   let streams = 0;
   let cancellations = 0;
@@ -415,12 +405,14 @@ test("remote evidence releases its read slot after a failed open, a probe and an
       secretAccessKey: "test-secret",
     },
     manifest,
-    namespace: await manifest.namespace(),
+    namespace,
     maxConcurrentReads: 1,
     createStore: () => ({
       put: async () => {},
       delete: async () => {},
       open: async () => {
+        opens += 1;
+
         if (missing) throw new SourceObjectMissingError();
 
         return {
@@ -442,10 +434,20 @@ test("remote evidence releases its read slot after a failed open, a probe and an
     }),
   });
 
+  await database.seedWorkspaces("workspace_a");
+  await manifest.prepare({
+    objectKey: key,
+    destinationId: INSTALLATION_DESTINATION_ID,
+    workspaceId: "workspace_a",
+    ownerKind: "job",
+    ownerId: "job_a",
+  });
   const f = await fixture({ sourceObjects });
   await f.seedJob("job_a", 12, true, true, f.store, key);
+  await manifest.link({ objectKey: key, workspaceId: "workspace_a" });
   const input = { jobId: "job_a", useRetainedSource: true };
   expect((await f.submit(input)).status).toBe(404);
+  expect(opens).toBe(1);
   missing = false;
   expect(await (await f.get("/job_a")).json()).toMatchObject({ source_available: true });
   expect(streams).toBe(0);
@@ -596,7 +598,7 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
 
 test("a job in another authorized Workspace cannot be used or enumerated by guessed ID", async () => {
   const f = await fixture();
-  const other = f.registry.acquire({ workspaceId: "workspace_b", mode: "create" })!;
+  const other = f.registry.acquire({ workspaceId: "workspace_b" })!;
 
   try {
     await f.seedJob("private_b", 99, false, true, other.store);

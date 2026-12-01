@@ -1,6 +1,7 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets } from "../backend/src/localConfiguration";
+import { writePrivateFile } from "../backend/src/localConfigurationFile";
 import { detectedMachineAddress, localMachineAddress } from "../backend/src/machineAddresses";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
@@ -10,12 +11,23 @@ import { checkS3BucketPolicy } from "../backend/src/s3Client";
 import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
 import { readJoinFile, type JoinBundle } from "./machineJoinBundle";
 import { fetchJoinBundle } from "./machineJoinTransport";
+import { pendingMachineJoinDirectory } from "./pendingMachineJoin";
 
 async function readOfflineJoin(path: string) {
   const terminal = createSetupTerminal();
 
   try {
     return await readJoinFile(path, await terminal.ask("Join bundle passphrase", true));
+  } finally {
+    terminal.close();
+  }
+}
+
+async function promptJoinCode() {
+  const terminal = createSetupTerminal();
+
+  try {
+    return (await terminal.ask("Machine join code (hidden)", true)).trim();
   } finally {
     terminal.close();
   }
@@ -66,26 +78,6 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
   if (bundle.sha256.toLowerCase() !== sha256.toLowerCase() || bundle.release !== installationRelease(machineConfigurationEnvironment()))
     throw new Error("This join requires the issuing machine's exact application release.");
 
-  if (bundle.serviceCa) {
-    const ca = servicesCaFile(state);
-    await ensurePrivateStateDirectory(dirname(ca));
-    await writeFile(ca, bundle.serviceCa, { flag: "wx", mode: 0o600 });
-
-  }
-
-  if (bundle.databaseTls || bundle.postgresCa) {
-    const postgresCa = bundle.databaseTls ? servicesCaFile(state) : join(state, "tls/postgres-provider-ca.pem");
-
-    if (bundle.postgresCa) {
-      await ensurePrivateStateDirectory(dirname(postgresCa));
-      await writeFile(postgresCa, bundle.postgresCa, { flag: "wx", mode: 0o600 });
-    }
-
-    const url = new URL(bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
-    url.searchParams.set("sslrootcert", postgresCa);
-    bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL = url.href;
-  }
-
   const detected = detectedMachineAddress();
   let host = detected;
 
@@ -115,17 +107,51 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
     DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS: String(bundle.storageTls),
   };
 
-  await checkJoin(bundle, settings, state, offline?.secret);
+  const pending = pendingMachineJoinDirectory(state);
+  const verification = { ...settings };
+  const hasTrust = Boolean(bundle.serviceCa || bundle.postgresCa);
+
+  if (hasTrust) await ensurePrivateStateDirectory(join(pending, "tls"));
+
+  if (bundle.serviceCa) await writeFile(servicesCaFile(pending), bundle.serviceCa, { flag: "wx", mode: 0o600 });
+
+  if (bundle.postgresCa) await writeFile(join(pending, "tls/postgres-provider-ca.pem"), bundle.postgresCa, { flag: "wx", mode: 0o600 });
+
+  if (bundle.databaseTls || bundle.postgresCa) {
+    const postgresCa = bundle.databaseTls ? servicesCaFile : (root: string) => join(root, "tls/postgres-provider-ca.pem");
+    const url = new URL(bundle.settings.DOCUMENT_EXTRACTION_POSTGRES_URL ?? "");
+    url.searchParams.set("sslrootcert", postgresCa(state));
+    Object.assign(settings, { DOCUMENT_EXTRACTION_POSTGRES_URL: url.href });
+    url.searchParams.set("sslrootcert", postgresCa(pending));
+    Object.assign(verification, { DOCUMENT_EXTRACTION_POSTGRES_URL: url.href });
+  }
+
   const example = await readFile(join(import.meta.dir, "../.env.example"), "utf8");
-  await writeFile(config, renderInstallerConfiguration(example, settings), { flag: "wx", mode: 0o600 });
+  const stagedConfig = join(pending, "config.env");
+  await writePrivateFile(stagedConfig, renderInstallerConfiguration(example, settings), { replaceExisting: false });
+  await checkJoin(bundle, verification, pending, offline?.secret);
+
+  if (hasTrust) await rename(join(pending, "tls"), join(state, "tls"));
+  await writePrivateFile(config, await readFile(stagedConfig, "utf8"), { replaceExisting: false });
 }
 
 try {
   const [config, state, sha256, mode, kind, input] = process.argv.slice(2);
 
-  if (!config || !state || !sha256 || !mode || (kind !== "file" && kind !== "online") || !input)
-    throw new Error("Use install.sh --join or --join-file.");
-  await installJoin(config, state, sha256, mode, kind, input);
+  if (!config || !state || !sha256 || !mode || !kind || (kind !== "online-prompt" && !input))
+    throw new Error("Use install.sh --join, --join-code-file or --join-file.");
+  let answer: string;
+
+  switch (kind) {
+    case "file": answer = input!; break;
+    case "online": console.warn("Deprecated: supply the join code through a prompt or a file."); answer = input!; break;
+    case "online-file": answer = (await readFile(input!, "utf8")).trim(); break;
+    case "online-prompt": answer = await promptJoinCode(); break;
+    default: throw new Error("Unknown machine join method.");
+  }
+
+  if (!answer) throw new Error("Enter a machine join code.");
+  await installJoin(config, state, sha256, mode, kind, answer);
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Could not join the installation.");
   process.exitCode = 1;

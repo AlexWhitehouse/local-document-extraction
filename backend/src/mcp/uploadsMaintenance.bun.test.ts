@@ -1,10 +1,10 @@
 import { createInstallationSourceFiles } from "../installationSourceFiles";
 import { testObjectStorage } from "../testing/installationObjectStorage";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "../testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "../testing/productDatabaseFixture";
 import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
 import { createLocalApplication } from "../testing/productRuntimeFixture";
-import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
-import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, expect, setSystemTime, spyOn } from "bun:test";
+import { fixtureTest as test } from "../testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +32,7 @@ const errorResult = z.object({ error: z.object({ code: z.string() }) });
 async function fixture() {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "mcp-uploads-test-"));
   await ensureLocalStateDirectories(stateDirectory);
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => fetchApplication(request) });
   const origin = server.url.origin;
@@ -50,7 +50,7 @@ async function fixture() {
     mcpOperationLeases: { machineId, leaseMs: 120_000, renewalMs: 30_000 }, sourceFileStore, auth, workspaceControl: control, stateDirectory });
 
   fetchApplication = application;
-  cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
+  cleanups.push(async () => { await server.stop(true); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string) {
     const headers = new Headers({ origin });
@@ -142,17 +142,20 @@ test("a submission rejected before admission keeps the upload and key for a retr
 
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
   expect(await app.uploadStatus(sourceRef)).toBe("uploaded");
-  const uploaded = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", sourceRef);
+
+  const uploaded = await app.database.admin.get<{ object_key: string; workspace_id: string }>(
+    "SELECT object_key, workspace_id FROM mcp_uploads WHERE id = $1", sourceRef,
+  );
 
   if (!uploaded) throw new Error("Expected stored upload");
-  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).not.toBeNull();
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key, uploaded.workspace_id)).not.toBeNull();
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
 
   await app.configure();
   const accepted = await submit("submit-key-1");
   expect(accepted.job_id).toBeString();
   expect(await app.uploadStatus(sourceRef)).toBe("consumed");
-  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).toBeNull();
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key, uploaded.workspace_id)).toBeNull();
 
   expect((await submit("submit-key-1")).job_id).toBe(accepted.job_id);
   expect(errorResult.parse(await submit("submit-key-2")).error.code).toBe("mcp_upload_used");
@@ -247,9 +250,9 @@ test("an expired upload with unavailable storage cannot block unrelated MCP requ
   const staging = app.sourceFileStore.staging;
   const remove = staging.delete;
 
-  const deletes = spyOn(staging, "delete").mockImplementation(async (key) => {
+  const deletes = spyOn(staging, "delete").mockImplementation(async (key, workspaceId) => {
     if (key === failed.object_key) throw new Error("storage unavailable");
-    await remove(key);
+    await remove(key, workspaceId);
   });
 
   await app.database.admin.run("UPDATE mcp_uploads SET expires_at = $1", new Date(Date.now() - 1000).toISOString());

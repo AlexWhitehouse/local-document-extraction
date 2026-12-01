@@ -10,6 +10,8 @@ export const eventChannels = {
   relocation: "de_relocation",
   settings: "de_installation_settings",
   servicesCa: "de_services_ca",
+  readiness: "de_installation_readiness",
+  work: "de_work_available",
 } as const;
 
 type EventIds = {
@@ -21,6 +23,8 @@ type EventIds = {
   relocation: { machineId: string };
   settings: { installationId: string };
   servicesCa: { rotationId: string };
+  readiness: { machineId?: string };
+  work: Record<never, never>;
 };
 
 type EventKind = keyof EventIds;
@@ -30,9 +34,13 @@ export type InstallationEvent = { [Kind in EventKind]: { kind: Kind } & EventIds
 export type InstallationEventPublisher = (event: InstallationEvent) => Promise<void>;
 
 export type InstallationEventSubscriber = {
+  wakeWorkers?(event: InstallationEvent): void;
   event(event: InstallationEvent): void | Promise<void>;
   subscribed(): void | Promise<void>;
+  revalidate(workspaceId?: string): void | Promise<void>;
 };
+
+const maxDirtyWorkspaces = 256;
 
 export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">): InstallationEventPublisher {
   return async ({ kind, ...ids }) => {
@@ -52,11 +60,21 @@ function parseEvent(channel: string, payload: string): InstallationEvent | undef
   if (!isJsonObject(ids)) return;
   const { workspaceId, jobId, documentId, machineId, installationId, rotationId } = ids;
 
+  if (channel === eventChannels.work) return { kind: "work" };
+
   if (channel === eventChannels.relocation && isString(machineId)) return { kind: "relocation", machineId };
 
   if (channel === eventChannels.settings && isString(installationId)) return { kind: "settings", installationId };
 
   if (channel === eventChannels.servicesCa && isString(rotationId)) return { kind: "servicesCa", rotationId };
+
+  if (channel === eventChannels.readiness) {
+    if (machineId === undefined) return { kind: "readiness" };
+
+    if (isString(machineId)) return { kind: "readiness", machineId };
+
+    return;
+  }
 
   if (!isString(workspaceId)) return;
 
@@ -84,12 +102,45 @@ export function startInstallationEvents(
   const stop = new AbortController();
   let listener: Awaited<ReturnType<typeof openPostgresListener>> | undefined;
   let pending = Promise.resolve();
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  let revalidateAll = false;
+  const dirty = new Set<string>();
 
-  const dispatch = (work: () => void | Promise<void>) => {
+  function dispatch(work: () => void | Promise<void>, onFailure?: () => void) {
     pending = pending.then(() => {
       if (!stop.signal.aborted) return work();
-    }).catch((error) => console.warn("Installation event handling failed", error));
-  };
+    }).catch((error) => {
+      console.warn("Installation event handling failed", error);
+      onFailure?.();
+    });
+  }
+
+  function markDirty(workspaceId?: string) {
+    if (stop.signal.aborted) return;
+
+    if (workspaceId === undefined || (!dirty.has(workspaceId) && dirty.size === maxDirtyWorkspaces)) {
+      revalidateAll = true;
+      dirty.clear();
+    } else if (!revalidateAll) dirty.add(workspaceId);
+
+    recoveryTimer ??= setTimeout(() => {
+      dispatch(async () => {
+        recoveryTimer = undefined;
+        const workspaces = revalidateAll ? [undefined] : [...dirty];
+        revalidateAll = false;
+        dirty.clear();
+
+        for (const workspace of workspaces) {
+          try {
+            if (!stop.signal.aborted) await subscriber.revalidate(workspace);
+          } catch (error) {
+            console.warn("Installation live revalidation failed", error);
+            markDirty(workspace);
+          }
+        }
+      });
+    }, 250);
+  }
 
   const run = async () => {
     while (!stop.signal.aborted) {
@@ -97,12 +148,16 @@ export function startInstallationEvents(
         listener = await openPostgresListener(url, secret, machineId, Object.values(eventChannels), (channel, payload) => {
           const event = parseEvent(channel, payload);
 
-          if (event) dispatch(() => subscriber.event(event));
+          if (!event) return;
+          subscriber.wakeWorkers?.(event);
+          dispatch(() => subscriber.event(event), () => {
+            if ("workspaceId" in event) markDirty(event.workspaceId);
+          });
         });
 
         if (stop.signal.aborted) break;
 
-        dispatch(subscriber.subscribed);
+        dispatch(subscriber.subscribed, () => markDirty());
         await listener.disconnected;
       } catch {
         if (!stop.signal.aborted) console.warn("Could not subscribe to PostgreSQL installation events.");
@@ -131,6 +186,7 @@ export function startInstallationEvents(
   return {
     async close() {
       stop.abort();
+      clearTimeout(recoveryTimer);
       await listener?.close();
       await done;
       await pending;

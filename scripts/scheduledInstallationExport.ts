@@ -1,6 +1,8 @@
+import { createWriteStream } from "node:fs";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { type LocalConfiguration, type S3SourceStorageConfiguration, parseS3SourceStorageLocation } from "../backend/src/localConfiguration";
 import { exportFolderAvailable, exportFolderMarker, installationExportTask } from "../backend/src/localScheduledExport";
@@ -10,6 +12,7 @@ import { uploadS3Archive } from "../backend/src/s3Client";
 import { createS3SourceObjectStore, probeS3SourceStorage, SourceObjectMissingError } from "../backend/src/s3SourceObjectStore";
 import { lockScheduledItem, type ScheduledItemClaim } from "../backend/src/scheduledTaskItem";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
+import { readInstallationArchive } from "./installationArchive";
 import { exportInstallationData } from "./installationExport";
 
 type Target = { folder: string } | { bucket: S3SourceStorageConfiguration };
@@ -222,7 +225,7 @@ async function finishRun(db: PostgresDatabase, claim: ScheduledItemClaim, schedu
 
 function folderArchives(folder: string) {
   return {
-    exists: async (name: string) => (await lstat(join(folder, name), { throwIfNoEntry: false }))?.isFile() ?? false,
+    readExisting: async (name: string) => (await lstat(join(folder, name), { throwIfNoEntry: false }))?.isFile() ?? false,
     remove: async (name: string) => rm(join(folder, name), { force: true }),
     async *list() {
       for (const entry of await readdir(folder, { withFileTypes: true })) {
@@ -236,15 +239,19 @@ function bucketArchives(bucket: S3SourceStorageConfiguration) {
   const store = createS3SourceObjectStore(bucket);
 
   return {
-    async exists(name: string) {
-      try {
-        await store.open(bucket.prefix + name);
+    async readExisting(name: string, output: string, signal: AbortSignal) {
+      let archive: Awaited<ReturnType<typeof store.open>>;
 
-        return true;
+      try {
+        archive = await store.open(bucket.prefix + name);
       } catch (error) {
         if (error instanceof SourceObjectMissingError) return false;
         throw error;
       }
+
+      await pipeline(archive.stream(), createWriteStream(output, { flags: "wx", mode: 0o600 }), { signal });
+
+      return true;
     },
     remove: (name: string) => store.delete(bucket.prefix + name),
     async *list() {
@@ -253,8 +260,21 @@ function bucketArchives(bucket: S3SourceStorageConfiguration) {
   };
 }
 
+async function verifyExistingExport(path: string, passphrase: string, signal: AbortSignal) {
+  const requiredEntries = new Set(["installation-export.json", "settings.json", "postgres.dump"]);
+
+  await readInstallationArchive(path, passphrase, async (name, content) => {
+    requiredEntries.delete(name);
+
+    for await (const _ of content) signal.throwIfAborted();
+  });
+  signal.throwIfAborted();
+
+  if (requiredEntries.size) throw new Error("The existing scheduled archive is missing installation data.");
+}
+
 async function pruneArchives(
-  archives: ReturnType<typeof folderArchives>, prefix: string, current: string, retain: number, signal: AbortSignal,
+  archives: Pick<ReturnType<typeof folderArchives>, "list" | "remove">, prefix: string, current: string, retain: number, signal: AbortSignal,
 ) {
   const names = [];
   const archiveName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z\.dxa$/;
@@ -311,7 +331,9 @@ export async function runScheduledExport(
       try {
         const archives = bucket ? bucketArchives(bucket) : folderArchives(folder ?? "");
 
-        if (!await archives.exists(name)) {
+        if (await archives.readExisting(name, output, signal)) {
+          await verifyExistingExport(output, passphrase, signal);
+        } else {
           await write();
 
           if (bucket) await uploadS3Archive(bucket, bucket.prefix + name, Bun.file(output), signal);

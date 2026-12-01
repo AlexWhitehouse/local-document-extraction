@@ -1,20 +1,20 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
-import { expect, test } from "bun:test";
-import { rm, stat } from "node:fs/promises";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion drains admitted product work and rejects new product HTTP requests", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-operation-coordination-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -44,7 +44,7 @@ test("Workspace deletion drains admitted product work and rejects new product HT
     deletionPolicyChecked();
   };
 
-  const localSourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: localSourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   let sourceWriteReached: () => void = () => {};
 
   let releaseSourceWrite: () => void = () => {};
@@ -59,15 +59,8 @@ test("Workspace deletion drains admitted product work and rejects new product HT
 
   const sourceFiles = {
     ...localSourceFiles,
-    promoteTemporary: async (input: Parameters<NonNullable<typeof localSourceFiles.promoteTemporary>>[0]) => {
-      const sourceFileKey = await localSourceFiles.promoteTemporary!(input);
-      sourceWriteReached();
-      await releaseSourceWritePromise;
-
-      return sourceFileKey;
-    },
-    write: async (input: Parameters<typeof localSourceFiles.write>[0]) => {
-      const sourceFileKey = await localSourceFiles.write(input);
+    promoteTemporary: async (input: Parameters<typeof localSourceFiles.promoteTemporary>[0]) => {
+      const sourceFileKey = await localSourceFiles.promoteTemporary(input);
       sourceWriteReached();
       await releaseSourceWritePromise;
 
@@ -173,12 +166,9 @@ test("Workspace deletion drains admitted product work and rejects new product HT
     expect((await admittedSubmission).status).toBe(499);
     expect((await deletion).status).toBe(200);
     expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", deletedWorkspace.id))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(s3.objects.size).toBe(0);
   } finally {
     releaseSourceWrite();
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

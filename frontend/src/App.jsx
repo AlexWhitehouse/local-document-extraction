@@ -6,10 +6,14 @@ import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
 import { appPath, invitationContinuationPath, parseAppRoute, readInvitationLink } from "./lib/appRoutes";
 import { templateImprovementRequest } from "./features/documents/templateImprovement.js";
 import { useAppNavigation } from "./lib/useAppNavigation";
-import { createAppRuntimeCore, createWorkspaceRequestLayer } from "./lib/appRuntime";
+import { createAppRuntimeCore, createAuthTransport, createWorkspaceRequestLayer } from "./lib/appRuntime";
+import { MaintenanceContext, useMaintenance } from "./lib/maintenance";
+import { ConnectivityBanner } from "./features/layout/ConnectivityBanner.jsx";
 import { AuthScreen } from "./features/auth/AuthScreen.jsx";
 import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy.ts";
 import { useAuthProfileController } from "./features/auth/useAuthProfileController.js";
+import { InstallationAdminPage } from "./features/admin/InstallationAdminPage.jsx";
+import { Tabs } from "./features/ui/Tabs.jsx";
 import { ApplicationAdminPage } from "./features/admin/ApplicationAdminPage.jsx";
 import { AdminContextFooter, AdminContextList } from "./features/admin/AdminContextList.jsx";
 import { useApplicationAdminController } from "./features/admin/useApplicationAdminController.js";
@@ -92,34 +96,64 @@ const CONTEXT_SIDEBAR_TITLES = {
   workspace: "Workspaces",
 };
 
+const ADMIN_VIEWS = [
+  { value: "accounts", label: "Accounts" },
+  { value: "installation", label: "Installation" },
+];
+
 export function App({
   configuration = DEFAULT_RUNTIME_CONFIGURATION,
+  onMaintenance,
   createAuthClient = createRuntimeAuthClient,
   createDelegatedAuthClient = createRuntimeDelegatedAuthClient,
   notifications = defaultToast,
   navigateTo,
 }) {
   const navigation = useAppNavigation();
+  const [observedMaintenance, setObservedMaintenance] = useState(false);
+  const maintenance = configuration.maintenance || observedMaintenance;
+  const maintenanceRef = useRef(maintenance);
+
+  maintenanceRef.current = maintenance;
+
+  const maintenanceOptions = useMemo(() => ({
+    isMaintenanceActive: () => maintenanceRef.current,
+    onMaintenance: () => {
+      maintenanceRef.current = true;
+
+      if (onMaintenance) onMaintenance();
+      else setObservedMaintenance(true);
+    },
+  }), [onMaintenance]);
+
+  const authTransport = useMemo(() => createAuthTransport(maintenanceOptions), [maintenanceOptions]);
+  const makeAuthClient = useCallback(() => createAuthClient(authTransport), [createAuthClient, authTransport]);
+
+  const makeDelegatedAuthClient = useCallback(
+    () => createDelegatedAuthClient(authTransport),
+    [createDelegatedAuthClient, authTransport],
+  );
 
   const resetPasswordRoute =
     navigation.route.page === "reset-password" ? getAccountPasswordResetRoute(window.location) : null;
 
   return (
-    <>
+    <MaintenanceContext.Provider value={maintenance}>
       <Toaster richColors closeButton theme="dark" position="top-center" />
       {navigation.route.delegated ? (
         <DelegatedAccessRoute
           route={navigation.route}
           configuration={configuration}
-          createAuthClient={createAuthClient}
-          createDelegatedAuthClient={createDelegatedAuthClient}
+          maintenanceOptions={maintenanceOptions}
+          createAuthClient={makeAuthClient}
+          createDelegatedAuthClient={makeDelegatedAuthClient}
           toast={notifications}
           {...(navigateTo ? { navigateTo } : {})}
         />
       ) : resetPasswordRoute ? (
         <AccountPasswordResetRoute
           authOptions={configuration.auth}
-          createAuthClient={createAuthClient}
+          createAuthClient={makeAuthClient}
           toast={notifications}
           resetState={resetPasswordRoute}
           onResetComplete={() => navigation.navigate("/", { replace: true, force: true })}
@@ -127,17 +161,19 @@ export function App({
       ) : (
         <AuthenticatedApp
           configuration={configuration}
+          maintenanceOptions={maintenanceOptions}
           navigation={navigation}
-          createAuthClient={createAuthClient}
+          createAuthClient={makeAuthClient}
           toast={notifications}
         />
       )}
-    </>
+    </MaintenanceContext.Provider>
   );
 }
 
-function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }) {
+function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, maintenanceOptions }) {
   const { route, navigate } = navigation;
+  const maintenance = useMaintenance();
   const authClient = useMemo(() => createAuthClient(), [createAuthClient]);
 
   const { data: session, isPending: isSessionPending, refetch: refetchSession } = authClient.useSession();
@@ -166,7 +202,9 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     hasSession && invitationLink?.email && invitationLink.email.toLowerCase() !== sessionUserEmail.toLowerCase(),
   );
 
-  const isApplicationAdmin = String(session?.user?.role || "").trim() === "admin";
+  const isApplicationAdmin = !isImpersonating && String(session?.user?.role || "").trim() === "admin";
+  const adminView = route.adminView || "accounts";
+  const showingInstallation = activePage === "admin" && isApplicationAdmin && adminView === "installation";
   const visiblePage = activePage === "admin" && !isApplicationAdmin ? "workspace" : activePage;
   const maxSourceFileBytes = configuration.limits.maxSourceFileBytes;
   const sourceStorageConfigured = configuration.sourceStorage?.configured === true;
@@ -190,6 +228,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     return createAppRuntimeCore({
       apiBase: API_BASE,
       toast,
+      ...maintenanceOptions,
       onUnauthorized: () => {
         sessionCheck ||= Promise.resolve()
           .then(() => refetchSessionRef.current())
@@ -199,7 +238,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
           });
       },
     });
-  }, [toast]);
+  }, [toast, maintenanceOptions]);
 
   const delegationRequests = useMemo(() => createDelegationRequests(coreRequest), [coreRequest]);
 
@@ -315,6 +354,8 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     enabled: hasApiAccess && !isWorkspaceInvitationSelected,
     active: activePage === "evaluations",
     onForbidden: recoverForbiddenWorkspaceAccess,
+    request: documentRequests.request,
+    retireRequest: coreRequest,
   });
 
   const workspaceLiveUpdates = useWorkspaceLiveUpdates({
@@ -573,7 +614,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
 
   const adminController = useApplicationAdminController({
     authClient,
-    isActive: visiblePage === "admin",
+    isActive: visiblePage === "admin" && !showingInstallation,
     sessionUserId,
     showActionToast,
     onImpersonationStarted: handleImpersonationStarted,
@@ -813,7 +854,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
 
   const headerBreadcrumbs =
     visiblePage === "admin"
-      ? [sectionCrumb("admin"), { label: "Accounts" }]
+      ? [sectionCrumb("admin"), { label: showingInstallation ? "Installation" : "Accounts" }]
       : visiblePage === "templates"
         ? templateName || !requestedTemplate
           ? withWorkspace(sectionCrumb("templates"), { label: pageTitle })
@@ -827,7 +868,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
     ? { page: routeState.title }
     : {
         item: visiblePage === "workspace" ? workspaceName : pageItem,
-        page: PAGE_TITLES[visiblePage],
+        page: showingInstallation ? "Installation" : PAGE_TITLES[visiblePage],
         workspace: visiblePage === "workspace" || ACCOUNT_PAGES.has(visiblePage) ? "" : workspaceName,
       };
 
@@ -856,6 +897,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         isUploadDisabled={!hasWorkspaceApiAccess}
         isModelSetupRequired={hasWorkspaceApiAccess && !workspaceModel.ready}
         liveUpdatesPaused={workspaceLiveUpdates.liveUpdatesPaused}
+        maintenance={maintenance}
         showAdminNavigation={isApplicationAdmin}
         impersonationSlot={
           isImpersonating ? (
@@ -866,6 +908,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
               title={`Viewing as ${sessionUserEmail || sessionUserName || "this user"}`}
               action={
                 <Button
+                  requiresWrite
                   variant="secondary"
                   pending={isStoppingImpersonation}
                   pendingLabel="Stopping…"
@@ -888,7 +931,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
             <OnboardingTour
               key={sessionUserId}
               userId={sessionUserId}
-              ready={hasWorkspaceApiAccess}
+              ready={hasWorkspaceApiAccess && !maintenance}
               workspaceId={workspaceId}
               workspace={workspaceController.acceptedPage}
               template={templateController.templatePage}
@@ -912,7 +955,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         }
         contextListLabel={CONTEXT_SIDEBAR_TITLES[visiblePage === "costs" ? "workspace" : visiblePage] || ""}
         contextSidebar={
-          visiblePage === "evaluations" || visiblePage === "connected-apps" ? null : visiblePage === "documents" &&
+          visiblePage === "evaluations" || visiblePage === "connected-apps" || showingInstallation ? null : visiblePage === "documents" &&
             hasApiAccess ? (
             // The Documents list renders its own sidebar so a selection or search can take the heading's place.
             <DocumentContextList
@@ -1003,7 +1046,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
               <>
                 {routeState.retry ? <Button onClick={routeState.retry}>Try again</Button> : null}
                 {routeState.signOut ? (
-                  <Button pending={profileMenu.isSigningOut} pendingLabel="Signing out…" onClick={signOutForInvitation}>
+                  <Button requiresWrite pending={profileMenu.isSigningOut} pendingLabel="Signing out…" onClick={signOutForInvitation}>
                     Sign out
                   </Button>
                 ) : null}
@@ -1030,7 +1073,17 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast }
         ) : null}
         {routeLoading ? <PageSkeleton /> : null}
         {showPage && visiblePage === "admin" ? (
-          <ApplicationAdminPage admin={adminController} breadcrumbs={headerBreadcrumbs} />
+          <Tabs
+            label="Application admin"
+            items={ADMIN_VIEWS}
+            value={adminView}
+            onChange={(view) => navigate(appPath({ page: "admin", adminView: view }))}
+            renderPanel={(view) => view === "installation" ? (
+              <InstallationAdminPage key={sessionId} request={coreRequest} breadcrumbs={headerBreadcrumbs} />
+            ) : (
+              <ApplicationAdminPage admin={adminController} breadcrumbs={headerBreadcrumbs} />
+            )}
+          />
         ) : null}
 
         {showPage && visiblePage === "connected-apps" ? (
@@ -1128,6 +1181,7 @@ function AppLoadingShell() {
 }
 
 function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, createAuthClient, toast }) {
+  const maintenance = useMaintenance();
   const [isRequestingNewLink, setIsRequestingNewLink] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
@@ -1168,6 +1222,8 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
 
     async function submitNewPassword(event) {
       event.preventDefault();
+
+      if (maintenance) return;
       setSubmitAttempted(true);
 
       const errors = {
@@ -1225,6 +1281,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
               <p className="eyebrow">Document Extraction</p>
               <h1>Studio</h1>
             </div>
+            <ConnectivityBanner message={maintenance ? "Password reset is paused during maintenance." : ""} />
             <form className="panel auth-panel" onSubmit={submitNewPassword}>
               <h2>Set new password</h2>
               <div className="row auth-form-grid">
@@ -1272,7 +1329,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
                   ))}
                 </ul>
               ) : null}
-              <Button type="submit" className="auth-primary-action" pending={busy} pendingLabel="Setting password…">
+              <Button type="submit" disabled={maintenance} className="auth-primary-action" pending={busy} pendingLabel="Setting password…">
                 Set new password
               </Button>
             </form>
@@ -1292,6 +1349,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
             <p className="eyebrow">Document Extraction</p>
             <h1>Studio</h1>
           </div>
+          <ConnectivityBanner message={maintenance ? "Password reset is paused during maintenance." : ""} />
           <div className="panel auth-verification-prompt" role="status">
             <h2>{isTokenError ? "Reset link has expired or is invalid" : "Reset link is missing or invalid"}</h2>
             <p>

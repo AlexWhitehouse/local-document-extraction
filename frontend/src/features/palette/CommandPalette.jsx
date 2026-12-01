@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { SEARCH_LIMITS, validateCommandInterpretation } from "../../../../shared/documentSearch.ts";
+import { useMaintenance } from "../../lib/maintenance";
 import { describeError } from "../../lib/describeError";
 import { pluralize } from "../../lib/text";
 import { SearchIcon } from "../layout/Icons.jsx";
@@ -17,6 +18,7 @@ import {
   documentItem,
   fetchDocumentMatches,
   interpretRequest,
+  isWriteAction,
   localMatches,
   RESULT_PAGE_SIZE,
   searchDocuments,
@@ -225,7 +227,8 @@ function mergedInterpretation(local, answered, segments, catalog) {
 export function CommandPalette({ context, closing: closeRequested = false, onRequestClose, onClose, flows = FLOW_REGISTRY }) {
   const catalog = context.catalog || EMPTY_CATALOG;
   // Until the catalogue arrives, Ask is offered; it explains itself once the catalogue says no model.
-  const interpretationAvailable = context.catalog ? catalog.interpretation?.available === true : true;
+  const maintenance = useMaintenance();
+  const interpretationAvailable = !maintenance && (!context.catalog || catalog.interpretation?.available === true);
 
   // The Templates list has no fields, so field counts come from the catalogue.
   const templates = useMemo(() => {
@@ -307,6 +310,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
   const editItems = useMemo(() => {
     const items = localMatches(text, {
       role: context.role,
+      maintenance,
       templates,
       workspaces,
       workspaceId: context.workspaceId,
@@ -323,6 +327,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
     text,
     trimmed,
     context.role,
+    maintenance,
     context.workspaceId,
     templates,
     workspaces,
@@ -375,12 +380,13 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
           group: "",
           kind: "start",
           label: flows[action].title,
+          disabled: maintenance && isWriteAction(action),
           sub: summary || "Continue in the palette",
         },
       ];
 
     return [];
-  }, [mode, ask, action, results.jobs, templateNames, templates, interpretation, flows, summary]);
+  }, [mode, ask, action, results.jobs, templateNames, templates, interpretation, flows, summary, maintenance]);
 
   const items = flow ? [] : mode === "pills" ? resultItems : editItems;
   const active = items.length ? Math.min(highlight, items.length - 1) : -1;
@@ -526,7 +532,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
   const openFlow = (flowAction, flowInterpretation, targets, from) => {
     const entry = flows[flowAction];
 
-    if (!entry?.Component) return;
+    if (!entry?.Component || (maintenance && isWriteAction(flowAction))) return;
     backRef.current = null;
     flowToken.current += 1;
     setFlowBusy(false);
@@ -912,15 +918,20 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
 
           {flow && FlowComponent ? (
             <div ref={flowRef} className="command-palette-flow" tabIndex={-1} aria-label={flow.title} role="region">
-              <FlowComponent
-                interpretation={flow.interpretation}
-                targets={flow.targets}
-                context={context}
-                onFinish={finishFlow(flowToken.current)}
-                onBack={leaveFlow}
-                registerBack={registerBack}
-                onBusyChange={onBusyChange}
-              />
+              {maintenance && isWriteAction(flow.action) ? (
+                <Callout tone="warning">This action is paused during maintenance.</Callout>
+              ) : null}
+              <div hidden={maintenance && isWriteAction(flow.action)}>
+                <FlowComponent
+                  interpretation={flow.interpretation}
+                  targets={flow.targets}
+                  context={context}
+                  onFinish={finishFlow(flowToken.current)}
+                  onBack={leaveFlow}
+                  registerBack={registerBack}
+                  onBusyChange={onBusyChange}
+                />
+              </div>
             </div>
           ) : null}
 

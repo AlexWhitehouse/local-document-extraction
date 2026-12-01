@@ -398,6 +398,40 @@ export async function verifyRetiredInstallationDatabase(db: PostgresDatabase, id
   return { erased: false };
 }
 
+export async function retirementWasPublished(db: PostgresDatabase, id: string, record: Retirement) {
+  const actual = await db.get<{ database: string; oid: string }>(`
+    SELECT datname AS database, oid::text FROM pg_catalog.pg_database WHERE datname = current_database()
+  `);
+
+  if (actual?.database !== record.inventory.database || actual.oid !== record.inventory.oid) {
+    throw new Error("Previous PostgreSQL database no longer matches the finished move. Data was retained.");
+  }
+
+  const receipt = await db.get<{ relocation_id: string }>("SELECT relocation_id FROM public.installation_retired_database_receipt WHERE singleton");
+
+  if (receipt?.relocation_id === id) return true;
+
+  const source = await db.get<{ namespace: string; retired_at: Date | null; maintenance_id: string | null }>(`
+    SELECT s.namespace, r.retired_at, r.maintenance_id
+    FROM public.source_storage_installation s CROSS JOIN public.installation_runtime r
+    WHERE s.singleton = 1 AND r.singleton
+  `);
+
+  if (source?.namespace !== record.installation) {
+    throw new Error("Previous PostgreSQL database no longer matches the finished move. Data was retained.");
+  }
+
+  if (source.retired_at && source.maintenance_id === id) return true;
+
+  const attempt = await db.get<{ published: boolean }>(
+    "SELECT published_at IS NOT NULL AS published FROM installation_retirement_attempts WHERE relocation_id = $1", id,
+  );
+
+  if (attempt) return attempt.published;
+
+  throw new Error("Could not prove which database owns the unpublished retirement record. Data was retained.");
+}
+
 export async function eraseRetiredInstallationDatabase(db: PostgresDatabase, id: string, record: Retirement) {
   const tables = record.inventory.relations.flatMap(({ schema, name, kind }) =>
     kind === "r" || kind === "p" ? [`ONLY ${postgresIdentifier(schema)}.${postgresIdentifier(name)}`] : [],

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { SourceStaging } from "../sourceFileStore";
 import { SourceObjectUnavailableError } from "../s3SourceObjectStore";
-import type { PostgresDatabase } from "../postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "../postgresConnection";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { parseLocalMultipartSubmission } from "../localMultipartSubmission";
@@ -33,7 +33,7 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
   }
 
   async function remove(upload: Upload) {
-    if (upload.object_key) await staging.delete(upload.object_key);
+    if (upload.object_key) await staging.delete(upload.object_key, upload.workspace_id);
   }
 
   async function sweep(runItem = runUnclaimedScheduledItem): Promise<void> {
@@ -72,10 +72,11 @@ export function createMcpUploadStore(database: PostgresDatabase, staging: Source
   return {
     get, remove, sweep, staging,
     async open(upload: Upload) {
-      return upload.object_key ? staging.open(upload.object_key) : null;
+      return upload.object_key ? staging.open(upload.object_key, upload.workspace_id) : null;
     },
     create(actor: DelegatedActor, scope: Upload["scope"]): Promise<Upload> {
       return database.forWorkspace(actor.workspaceId).transaction(async (database) => {
+        await assertLivePostgresWorkspace(database, actor.workspaceId);
         await database.run("SELECT pg_advisory_xact_lock(114758413, 3)");
 
         const now = new Date().toISOString();
@@ -169,7 +170,6 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
     try {
       const parsed = await parseLocalMultipartSubmission({
         request, maxSourceFileBytes: maximumBytes, stateDirectory: context.product.stateDirectory, purpose: "mcp-upload",
-        staging: { store: uploads.staging, workspaceId: upload.workspace_id },
       });
 
       temporaryPath = parsed.source.temporaryPath;
@@ -186,7 +186,11 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
 
       return Response.json({ id: upload.id, status: "uploaded", source_ref: upload.id });
     } catch (error) {
-      if (objectKey) await uploads.staging.delete(objectKey).catch(() => {});
+      if (objectKey) {
+        await uploads.staging.delete(objectKey, upload.workspace_id).catch((cleanupError) =>
+          console.warn("Could not remove rejected MCP upload object", { uploadId: upload.id, error: cleanupError }));
+      }
+
       await uploads.release(upload.workspace_id, upload.id);
 
       if (error instanceof SourceObjectUnavailableError)
@@ -258,7 +262,8 @@ export async function registerMcpUploadTools(server: McpServer, context: McpTool
 
         const output = await approvalResponse(response);
         await context.operations.complete(operation.id, output);
-        await uploads.remove(upload).catch(() => {});
+        await uploads.remove(upload).catch((error) =>
+          console.warn("Could not remove consumed MCP upload", { uploadId: upload.id, error }));
 
         return { ...output, request_id: operation.id, poll_after_seconds: 2 };
       } catch (error) {
@@ -351,7 +356,10 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   await context.operations.fail(operationId, errorCode);
 
-  if (await uploads.consumedBy(upload.workspace_id, upload.id, operationId)) await uploads.remove(upload).catch(() => {});
+  if (await uploads.consumedBy(upload.workspace_id, upload.id, operationId)) {
+    await uploads.remove(upload).catch((error) =>
+      console.warn("Could not remove MCP upload after a failed submission", { uploadId: upload.id, error }));
+  }
 }
 
 function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {

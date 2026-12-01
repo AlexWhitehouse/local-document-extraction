@@ -65,6 +65,9 @@ export function createPostgresWorkspaceProcessingSettingsStore(workspace: Return
   const transaction = <T>(work: (database: PostgresDatabase) => Promise<T>) =>
     workspace.transaction((client) => work(postgresDatabase(client)));
 
+  const read = <T>(work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
+
   async function readSettings(database: PostgresDatabase, lock: boolean): Promise<WorkspaceDocumentProcessingSettings> {
     const row = await database.get<{ enable_smart_splitting: number; exclude_blank_pages: number }>(
       `SELECT enable_smart_splitting, exclude_blank_pages FROM workspace_document_processing_settings
@@ -89,7 +92,7 @@ export function createPostgresWorkspaceProcessingSettingsStore(workspace: Return
   }
 
   return {
-    getDocumentProcessingSettings: () => transaction((database) => readSettings(database, false)),
+    getDocumentProcessingSettings: () => read((database) => readSettings(database, false)),
     putDocumentProcessingSettings(input: WorkspaceDocumentProcessingSettings, approval?: DocumentProcessingSettingsApproval) {
       const settings = validateDocumentProcessingSettings(input);
 
@@ -110,6 +113,6 @@ export function createPostgresWorkspaceProcessingSettingsStore(workspace: Return
         return validateDocumentProcessingSettings(result);
       });
     },
-    getMcpOperationReceipt: (id: string) => transaction((database) => createPostgresMcpProductReceipts(database).getMcpOperationReceipt(id)),
+    getMcpOperationReceipt: (id: string) => read((database) => createPostgresMcpProductReceipts(database).getMcpOperationReceipt(id)),
   };
 }

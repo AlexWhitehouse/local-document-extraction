@@ -18,7 +18,7 @@ type LocalTransientExtractionTask = {
   attempt?: number;
   not_before?: string;
   owner: string;
-  run(): Promise<void>;
+  run(capacity: LocalTransientProcessingCapacity): Promise<void>;
   discard(): void;
 };
 
@@ -34,6 +34,12 @@ const isTransient = (job: ScheduledWork): job is LocalTransientExtractionTask =>
 export type LocalProcessingCapacity = {
   suspend(): void;
   resume(): Promise<void>;
+};
+
+export type LocalTransientProcessingCapacity = {
+  closed: AbortSignal;
+  suspend(): void;
+  tryResume(): boolean;
 };
 
 export type LocalExtractionQueueSnapshot = {
@@ -192,9 +198,11 @@ export function createLocalExtractionQueue({
   const closeWaiters: Array<() => void> = [];
   const idleWaiters: Array<() => void> = [];
   let accepting = true;
+  const closed = new AbortController();
   let discarding: Promise<void> | undefined;
   let active = 0;
   let waiting = 0;
+  let waitingForPermit = 0;
   let inFlight = 0;
   let drainConcurrency = currentMaxConcurrent;
   const resumptions: Array<() => void> = [];
@@ -319,6 +327,8 @@ export function createLocalExtractionQueue({
         workspaceQueues.delete(workspaceId);
       }
 
+      const transient = isTransient(job);
+
       active += 1;
       inFlight += 1;
       let suspended = false;
@@ -326,16 +336,47 @@ export function createLocalExtractionQueue({
       let resumption: Promise<void> | undefined;
       let finishResumption: (() => void) | undefined;
 
-      const capacity: LocalProcessingCapacity = {
-        suspend: () => {
-          if (suspended || finished) return;
-          suspended = true;
-          active -= 1;
-          waiting += 1;
-          // Avoid recursively starting handlers which immediately suspend.
-          queueMicrotask(pump);
-          onProcessingCapacity?.();
+      const releaseWorkspace = () => {
+        const remaining = (activeByWorkspace.get(workspaceId) ?? 1) - 1;
+
+        if (remaining) activeByWorkspace.set(workspaceId, remaining);
+        else activeByWorkspace.delete(workspaceId);
+      };
+
+      const suspend = () => {
+        if (suspended || finished) return;
+        suspended = true;
+        active -= 1;
+
+        if (transient) {
+          waitingForPermit += 1;
+          releaseWorkspace();
+        } else waiting += 1;
+
+        // Avoid recursively starting handlers which immediately suspend.
+        queueMicrotask(pump);
+        onProcessingCapacity?.();
+      };
+
+      const evaluationCapacity: LocalTransientProcessingCapacity = {
+        closed: closed.signal,
+        suspend,
+        tryResume() {
+          if (!suspended || finished || !accepting || active >= currentMaxConcurrent) return false;
+          const workspaceActive = activeByWorkspace.get(workspaceId) ?? 0;
+
+          if (workspaceActive >= getWorkspaceMaxConcurrent(workspaceId)) return false;
+          activeByWorkspace.set(workspaceId, workspaceActive + 1);
+          active += 1;
+          waitingForPermit -= 1;
+          suspended = false;
+
+          return true;
         },
+      };
+
+      const capacity: LocalProcessingCapacity = {
+        suspend,
         resume: () => {
           if (!suspended || finished) return Promise.resolve();
 
@@ -364,8 +405,8 @@ export function createLocalExtractionQueue({
 
       activeByWorkspace.set(workspaceId, workspaceActive + 1);
       void (async () => {
-        if (isTransient(job)) {
-          const work = Promise.resolve().then(() => job.run());
+        if (transient) {
+          const work = Promise.resolve().then(() => job.run(evaluationCapacity));
           await (trackTransientWork?.(work) ?? work);
         } else await Promise.all(Array.from(handlers, (handler) => handler(job, capacity)));
       })()
@@ -377,8 +418,12 @@ export function createLocalExtractionQueue({
           finished = true;
           inFlight -= 1;
 
-          if (suspended) waiting -= 1;
-          else active -= 1;
+          if (suspended && transient) waitingForPermit -= 1;
+          else {
+            if (suspended) waiting -= 1;
+            else active -= 1;
+            releaseWorkspace();
+          }
 
           if (finishResumption) {
             const index = resumptions.indexOf(finishResumption);
@@ -387,10 +432,6 @@ export function createLocalExtractionQueue({
             finishResumption();
           }
 
-          const remaining = (activeByWorkspace.get(workspaceId) ?? 1) - 1;
-
-          if (remaining) activeByWorkspace.set(workspaceId, remaining);
-          else activeByWorkspace.delete(workspaceId);
           knownJobs.delete(jobKey(job));
           pump();
           settleIdle();
@@ -458,6 +499,7 @@ export function createLocalExtractionQueue({
       if (accepting) {
         drainConcurrency = Math.max(1, currentMaxConcurrent);
         accepting = false;
+        closed.abort();
         currentMaxConcurrent = 0;
 
         if (deferredTimer !== null) cancelTimer(deferredTimer);
@@ -522,7 +564,7 @@ export function createLocalExtractionQueue({
 
       if (knownJobs.has(jobKey(task))) return "duplicate";
 
-      if (pending + deferredJobs.length >= normalizedMaxBuffered) return "full";
+      if (pending + deferredJobs.length + waitingForPermit >= normalizedMaxBuffered) return "full";
       admit(task);
 
       return "accepted";

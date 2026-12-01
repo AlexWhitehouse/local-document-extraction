@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
+import { jwt } from "better-auth/plugins";
+import { escapeIdentifier } from "pg";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,23 +17,27 @@ import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
   bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
-  withPostgresDataOperation,
+  withPostgresDataOperation, createPostgresPool,
 } from "./postgresConnection";
+import { postgresAdminUser } from "./managedPostgresAccess";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "./workspaceModelConfiguration";
 import { generateInstallationSecrets, type SetupPrompt } from "../../scripts/installerConfiguration";
-import { exportInstallationData, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
+import { exportInstallationData, prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
 import { installationObjectStore } from "../../scripts/installationObjects";
 import { startManagedServices, managedServiceSettings } from "../../scripts/managedServices";
-import { installationMoveHistoryPath, installationMoveHistoryVault, moveInstallationData } from "../../scripts/installationMove";
+import { cleanupInstallationMove, installationMoveHistoryPath, installationMoveHistoryVault, moveInstallationData } from "../../scripts/installationMove";
+import { finishInstallationMove } from "../../scripts/installationMoveFinish";
 import { eraseRetiredInstallationDatabase, parseInstallationDatabaseInventory } from "../../scripts/installationPostgres";
 import { inTerminal } from "../../scripts/installerTestSupport";
 import type { Installation } from "../../scripts/manageInstallation";
 import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 import { saveExportSchedule } from "../../scripts/scheduledInstallationExport";
 
-const development = readLocalConfiguration();
+import { requireTestServices } from "./testing/installationObjectStorage";
+
+const development = requireTestServices();
 
 const binaries = join(development.serviceStateDirectory, "services/bin");
 
@@ -53,9 +59,7 @@ async function waitFor(predicate: () => Promise<boolean>) {
   throw new Error("Timed out waiting for the export snapshot.");
 }
 
-const integration = test.skipIf(!development.postgresUrl || !development.objectStorage);
-
-integration("online export retains its snapshot across deletion and restores product data to external services", async () => {
+test("online export releases the database snapshot before downloading protected Sources and restores it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-transfer-"));
   const sourceState = join(directory, "source");
   const targetState = join(directory, "target");
@@ -76,17 +80,42 @@ integration("online export retains its snapshot across deletion and restores pro
   }
 
   const sourceStore = installationObjectStore(source.objectStorage);
+  const objectReadStarted = Promise.withResolvers<void>();
+  const resumeObjectRead = Promise.withResolvers<void>();
+
+  const objectProxy = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(request) {
+      objectReadStarted.resolve();
+      await resumeObjectRead.promise;
+      const key = decodeURIComponent(new URL(request.url).pathname.split("/").slice(2).join("/"));
+      const object = await sourceStore.open(key);
+
+      return new Response(request.method === "HEAD" ? null : object.stream(), {
+        headers: { "content-length": String(object.size), "content-type": object.mimeType, etag: '"fixture"' },
+      });
+    },
+  });
+
+  const exportConfiguration = { ...source, objectStorage: {
+    ...source.objectStorage, endpoint: objectProxy.url.href, caFile: undefined, forcePathStyle: true,
+  } };
+
   const objectPrefix = source.objectStorage.prefix + namespace + "/";
   const sourceKey = "workspaces/ws_export/working/jobs/doc/attempt/source.pdf";
   const libraryKey = "workspaces/ws_export/working/jobs/library/attempt/source.pdf";
   const packetKey = "workspaces/ws_export/working/packets/packet/attempt/source.pdf";
   const childKey = "workspaces/ws_export/working/jobs/child/attempt/source.pdf";
+  const stagingKey = "staging/ws_export/mcp-upload/current";
+  const legacyStagingKey = "workspaces/ws_export/staging/mcp-upload/legacy";
   const retainedChild = objectPrefix + "workspaces/ws_export/jobs/child/reserved.pdf";
 
   const objects = new Map([
     [objectPrefix + sourceKey, new Blob([Buffer.alloc(16 * 1024 * 1024, 29)])],
     [objectPrefix + libraryKey, new Blob(["evaluation-source"])],
     [objectPrefix + packetKey, new Blob(["packet-source"])],
+    [objectPrefix + stagingKey, new Blob(["staged upload"])],
+    [objectPrefix + legacyStagingKey, new Blob(["legacy upload"])],
     [objectPrefix + "workspaces/ws_export/staging/probe/orphan", new Blob(["orphan"])],
   ]);
 
@@ -96,8 +125,8 @@ integration("online export retains its snapshot across deletion and restores pro
   const targetApp = createApplicationPostgresPool(target.postgresUrl, secrets.BETTER_AUTH_SECRET, 1);
   const origin = "http://localhost:8787";
 
-  const auth = (database: typeof sourceApp) => betterAuth({
-    database, secret: secrets.BETTER_AUTH_SECRET, baseURL: origin, emailAndPassword: { enabled: true },
+  const auth = (database: typeof sourceApp, secret = secrets.BETTER_AUTH_SECRET) => betterAuth({
+    database, secret, baseURL: origin, emailAndPassword: { enabled: true }, plugins: [jwt()],
   });
 
   const vault = createWorkspaceCredentialVault({ key: source.modelCredentialKey });
@@ -107,7 +136,6 @@ integration("online export retains its snapshot across deletion and restores pro
     await startManagedServices(source, binaries);
     await startManagedServices(target, binaries);
     await migratePostgresInstallation(source.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
-    await migratePostgresInstallation(target.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
 
     const signedUp = await auth(sourceApp).handler(new Request(origin + "/api/auth/sign-up/email", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -118,11 +146,25 @@ integration("online export retains its snapshot across deletion and restores pro
     const user = await src.db.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', "export@example.test");
 
     if (!cookie || !user) throw new Error("Could not create a session for the export fixture.");
+    await auth(sourceApp).api.signJWT({ body: { payload: { sub: user.id } } });
+    const oldKeys = (await auth(sourceApp).api.getJwks()).keys;
+    expect(oldKeys).toHaveLength(1);
 
     await src.db.run("INSERT INTO source_storage_installation (singleton, namespace, created_at, destination) VALUES (1, $1, $2, $3)",
       namespace, now, sourceObjectDestination(source.objectStorage));
     await src.db.run("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, 'Export Workspace', $2, $3)", workspace, now, user.id);
     await src.db.run("INSERT INTO workspace_memberships VALUES ($1, $2, 'owner', $3)", workspace, user.id, now);
+    await src.db.run(`INSERT INTO "oauthClient" (id, "clientId", "redirectUris") VALUES ('fixture-client', 'fixture-client', '[]')`);
+    await src.db.run(`INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+      VALUES ('fixture-grant', $1, 'fixture-client', 'Export client', $2, '[]', 'fixture-query', $3, $4)`,
+    user.id, workspace, now, new Date(Date.now() + 60_000).toISOString());
+    await src.db.run(`INSERT INTO mcp_uploads (id, grant_id, workspace_id, scope, status, expires_at, object_key)
+      VALUES ('current', 'fixture-grant', $1, 'documents:submit', 'uploaded', $2, $3),
+        ('legacy', 'fixture-grant', $1, 'documents:submit', 'uploaded', $2, $4)`,
+    workspace, new Date(Date.now() + 60_000).toISOString(), stagingKey, legacyStagingKey);
+    await src.db.run(`INSERT INTO "oauthRefreshToken" (id, token, "clientId", "userId", "referenceId", "expiresAt", "createdAt", scopes)
+      VALUES ('fixture-refresh', 'fixture-token', 'fixture-client', $1, 'fixture-grant', now() + interval '1 day', now(), '[]')`, user.id);
+
     await src.db.run("INSERT INTO templates (workspace_id, id, name, current_version, created_at, updated_at) VALUES ($1, 'tpl', 'Invoice', 1, $2, $2)", workspace, now);
     await src.db.run("INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at) VALUES ($1, $2, 'doc', 'application/pdf', $3)", workspace, sourceKey, now);
     await src.db.run(`INSERT INTO jobs (workspace_id, id, template_id, template_version, status, source_file_key,
@@ -169,28 +211,86 @@ integration("online export retains its snapshot across deletion and restores pro
     await src.db.run(`INSERT INTO workspace_deletion_intents (workspace_id, requested_at, cleanup_phase)
       VALUES ('ws_erasing', $1, 'working_objects')`, now);
     const deletions = createPostgresDeletionJobs(src.db, machineId, 60_000);
-    const exportRun = exportInstallationData(source, transferTools, path, "archive fixture");
+    const exportRun = exportInstallationData(exportConfiguration, transferTools, path, "archive fixture");
 
     const deleted = (async () => {
-      await waitFor(async () => (await readdir(directory)).some((entry) => entry.endsWith(".partial")));
-      expect(await deletions.claim("workspace")).toBeNull();
-      await src.db.run("DELETE FROM jobs WHERE workspace_id = $1 AND id = 'doc'", workspace);
-      await src.db.run("DELETE FROM source_files WHERE workspace_id = $1 AND key = $2", workspace, sourceKey);
-      await protectInstallationObjectDelete(src.db, objectPrefix + sourceKey, () => sourceStore.delete(objectPrefix + sourceKey));
+      try {
+        await Promise.race([objectReadStarted.promise, exportRun]);
+        expect(await src.db.get(`SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+          AND backend_xmin IS NOT NULL AND state = 'idle in transaction'`)).toBeNull();
+        expect(await deletions.claim("workspace")).toBeNull();
+        await src.db.run("DELETE FROM jobs WHERE workspace_id = $1 AND id = 'doc'", workspace);
+        await src.db.run("DELETE FROM source_files WHERE workspace_id = $1 AND key = $2", workspace, sourceKey);
+        await protectInstallationObjectDelete(src.db, objectPrefix + sourceKey, () => sourceStore.delete(objectPrefix + sourceKey));
+      } finally {
+        resumeObjectRead.resolve();
+      }
     })();
 
-    await Promise.all([deleted, exportRun]);
+    const [deletionResult, exportResult] = await Promise.allSettled([deleted, exportRun]);
+
+    if (deletionResult.status === "rejected") throw deletionResult.reason;
+
+    if (exportResult.status === "rejected") throw exportResult.reason;
 
     expect(await src.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     expect(await src.db.get("SELECT 1 FROM installation_object_deletions WHERE object_key = $1", objectPrefix + sourceKey)).not.toBeNull();
     expect(await src.db.get("SELECT 1 FROM jobs WHERE id = 'doc'")).toBeNull();
-    expect(await deletions.claim("workspace")).toMatchObject({ workspace_id: "ws_erasing", cleanup_phase: "working_objects" });
+    const erasing = await deletions.claim("workspace");
+
+    expect(erasing).toMatchObject({ workspace_id: "ws_erasing", cleanup_phase: "working_objects" });
+
+    if (erasing?.kind !== "workspace") throw new Error("Missing Workspace deletion claim.");
+    await src.db.run("UPDATE workspace_deletion_intents SET cleanup_phase = 'database' WHERE workspace_id = $1", erasing.workspace_id);
+    await src.db.run("INSERT INTO installation_move_copies VALUES (true, $1, 'fixture')", crypto.randomUUID());
+    await expect(deletions.completeWorkspace(erasing, new AbortController().signal)).rejects.toThrow("waiting for data move copies");
+    expect(await src.db.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", erasing.workspace_id)).not.toBeNull();
+    await src.db.run("DELETE FROM installation_move_copies");
+    await deletions.completeWorkspace(erasing, new AbortController().signal);
 
     const remoteTarget = servicesConfiguration(targetState, { ...targetSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" });
 
     await withPreparedInstallationExport(path, "archive fixture", async (archive) => {
-      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + packetKey, objectPrefix + sourceKey].sort());
+      expect(archive.objects.map(({ key }) => key).sort()).toEqual(
+        [libraryKey, packetKey, sourceKey, stagingKey, legacyStagingKey].map((key) => objectPrefix + key).sort(),
+      );
+      const { postgresUrl } = target;
+
+      if (!postgresUrl) throw new Error("The restore fixture has no PostgreSQL URL.");
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("pending");
+      await expect(migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {})).rejects.toThrow("restore is incomplete");
+      await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {}, { restoreArchive: archive.identity });
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db, async (phase) => {
+        if (phase === "object-uploaded") throw new Error("Interrupted after an object upload.");
+      })).rejects.toThrow("Interrupted after an object upload.");
+      await expect(prepareInstallationRestore({ ...archive, identity: "different" }, remoteTarget, dst.db)).rejects.toThrow("restore is incomplete");
+      const store = installationObjectStore(remoteTarget.objectStorage!);
+      const object = archive.objects[0]!;
+
+      await store.delete(object.key);
+      await store.put({ key: object.key, file: new Blob(["damaged"]), mimeType: "text/plain" });
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db)).rejects.toThrow("size or checksum differs");
+      await store.delete(object.key);
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db, async (phase) => {
+        if (phase === "database-copied") throw new Error("Interrupted after copying PostgreSQL.");
+      })).rejects.toThrow("Interrupted after copying PostgreSQL.");
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("initialized");
+      await expect(migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {})).rejects.toThrow("restore is incomplete");
+
+      const early = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "server.ts")], {
+        env: {
+          ...targetSettings, ...secrets, NODE_ENV: "test", PORT: "0",
+          DOCUMENT_EXTRACTION_STATE_DIR: targetState, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+        },
+        signal: AbortSignal.timeout(3000), stdout: "ignore", stderr: "pipe",
+      });
+
+      const [earlyExit, earlyError] = await Promise.all([early.exited, new Response(early.stderr).text()]);
+
+      expect(earlyExit, earlyError).toBe(1);
+      expect(earlyError).toContain("Installation restore is incomplete");
       await restoreInstallationData(archive, remoteTarget, binaries, dst.db);
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("verified");
     });
     const restoredPackets = createPostgresDocumentPacketStore(bindPostgresWorkspace(targetApp, workspace));
     expect(await restoredPackets.getDocumentPacketChild("packet", "child")).toMatchObject({
@@ -198,6 +298,8 @@ integration("online export retains its snapshot across deletion and restores pro
     });
     const restoredStore = installationObjectStore(target.objectStorage);
     expect((await restoredStore.open(objectPrefix + packetKey)).size).toBe(13);
+    expect((await restoredStore.open(objectPrefix + stagingKey)).size).toBe(13);
+    expect((await restoredStore.open(objectPrefix + legacyStagingKey)).size).toBe(13);
     const retriedKey = childKey.replace("/attempt/", "/retry/");
     expect(await restoredPackets.reservePacketChildSource({
       ...reservation, expectedSourceFileKey: childKey, sourceFileKey: retriedKey, retainedObjectKey: null,
@@ -217,10 +319,21 @@ integration("online export retains its snapshot across deletion and restores pro
     const stored = await createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(targetApp, workspace)).get();
 
     expect(stored && vault.decrypt(workspace, stored.credential_ciphertext)).toBe(credential);
-    await targetApp.end();
     const replacement = generateInstallationSecrets({});
+    const destination = sourceObjectDestination(target.objectStorage);
+    const registry = createPostgresMachineRegistry(dst.db);
+    const live = crypto.randomUUID();
+    expect((await auth(targetApp).api.getJwks()).keys).toEqual(oldKeys);
 
-    await resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET);
+    await expect(resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, "different bucket"))
+      .rejects.toThrow("do not match");
+    await registry.register({ id: live, address: origin, release: "development" });
+    await expect(resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, destination))
+      .rejects.toThrow("Stop all machines");
+    expect((await auth(targetApp).api.getSession({ headers: new Headers({ cookie }) }))?.user.email).toBe("export@example.test");
+    await registry.remove(live);
+    await targetApp.end();
+    await resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, destination);
     const recovered = createApplicationPostgresPool(target.postgresUrl, replacement.BETTER_AUTH_SECRET, 1);
 
     try {
@@ -229,11 +342,23 @@ integration("online export retains its snapshot across deletion and restores pro
 
       expect(publicModelConfiguration(record, workspace, true, unreadable)).toMatchObject({ credential_status: "unavailable" });
       expect(await dst.db.get('SELECT 1 FROM "session"')).toBeNull();
+      expect(await dst.db.get('SELECT 1 FROM "oauthRefreshToken" WHERE id = $1', "fixture-refresh")).toBeNull();
+      expect(await dst.db.get("SELECT 1 FROM mcp_grants WHERE id = $1 AND revoked_at IS NOT NULL", "fixture-grant")).not.toBeNull();
       expect(await dst.db.get("SELECT credential_reentry_required FROM workspace_model_configuration")).toEqual({ credential_reentry_required: true });
+      const recoveredAuth = auth(recovered, replacement.BETTER_AUTH_SECRET);
+      const replacementKey = await dst.db.get<{ id: string }>("SELECT id FROM jwks");
+      expect(replacementKey?.id).toBeString();
+      expect(replacementKey?.id).not.toBe(oldKeys[0]?.kid);
+      expect((await recoveredAuth.api.signJWT({ body: { payload: { sub: user.id } } })).token).toBeString();
+      const newKeys = (await recoveredAuth.api.getJwks()).keys;
+      expect(newKeys).toHaveLength(1);
+      expect(newKeys[0]?.kid).not.toBe(oldKeys[0]?.kid);
     } finally {
       await recovered.end();
     }
   } finally {
+    resumeObjectRead.resolve();
+    await objectProxy.stop(true);
     await Promise.allSettled([sourceApp.end(), targetApp.end(), src.close(), dst.close()]);
     await stopManagedServices(sourceState);
     await stopManagedServices(targetState);
@@ -241,7 +366,70 @@ integration("online export retains its snapshot across deletion and restores pro
   }
 }, 60_000);
 
-integration("failed and cancelled online exports clear their object cleanup hold", async () => {
+test("the application pool rejects elevated privileges in a private PostgreSQL cluster", async () => {
+  const state = await mkdtemp(join(tmpdir(), "installation-role-"));
+  const secrets = generateInstallationSecrets({});
+  const configuration = servicesConfiguration(state, { ...await managedServiceSettings(state, ["postgres"]), ...secrets });
+  const { postgresUrl } = configuration;
+
+  if (!postgresUrl) throw new Error("Missing fixture PostgreSQL configuration.");
+  const adminUrl = new URL(postgresUrl);
+  adminUrl.username = postgresAdminUser();
+  adminUrl.password = "";
+  const admin = createPostgresPool(adminUrl, { max: 1 });
+  const application = () => createApplicationPostgresPool(postgresUrl, secrets.BETTER_AUTH_SECRET, 1);
+
+  async function checkout() {
+    const pool = application();
+
+    try {
+      return (await pool.query<{ role: string }>("SELECT session_user AS role")).rows[0]?.role;
+    } finally {
+      await pool.end();
+    }
+  }
+
+  try {
+    await startManagedServices(configuration, binaries);
+    await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    const login = await checkout();
+
+    if (!login) throw new Error("Expected a fixture application login.");
+    const app = escapeIdentifier(login);
+    const owner = escapeIdentifier(decodeURIComponent(postgresUrl.username));
+
+    for (const privilege of ["BYPASSRLS", "SUPERUSER"]) {
+      await admin.query(`ALTER ROLE ${app} ${privilege}`);
+
+      try {
+        await expect(checkout()).rejects.toThrow("restricted application role");
+      } finally {
+        await admin.query(`ALTER ROLE ${app} NO${privilege}`);
+      }
+    }
+
+    await admin.query(`CREATE ROLE fixture_effective_role; GRANT fixture_effective_role TO ${app}`);
+    const changedRole = new URL(postgresUrl);
+    changedRole.searchParams.set("options", "-c role=fixture_effective_role");
+    const mismatched = createApplicationPostgresPool(changedRole, secrets.BETTER_AUTH_SECRET, 1);
+
+    try {
+      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
+    } finally {
+      await mismatched.end();
+    }
+
+    await admin.query(`REVOKE ${app} FROM ${owner}`);
+    await admin.query(`GRANT ${owner} TO ${app} WITH INHERIT FALSE`);
+    await expect(checkout()).rejects.toThrow("owner role membership");
+  } finally {
+    await admin.end();
+    await stopManagedServices(state);
+    await rm(state, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("failed and cancelled online exports clear their object cleanup hold", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-export-cancel-"));
   const state = join(directory, "state");
   const secrets = generateInstallationSecrets({});
@@ -284,7 +472,7 @@ async function startTransferMachine(file: string, state: string, environment: Re
   ], {
     cwd: root,
     env: { NODE_ENV: "test", PORT: "0", DOCUMENT_EXTRACTION_CONFIG_FILE: file, DOCUMENT_EXTRACTION_STATE_DIR: state, ...environment },
-    stdout: "pipe", stderr: "ignore",
+    stdout: "pipe", stderr: "pipe",
   });
 
   const starts: string[] = [];
@@ -310,6 +498,7 @@ async function startTransferMachine(file: string, state: string, environment: Re
   }
 
   const messages = readStartMessages();
+  const diagnostics = new Response(child.stderr).text();
 
   try {
     await waitFor(async () => starts.length > 0);
@@ -317,7 +506,7 @@ async function startTransferMachine(file: string, state: string, environment: Re
     child.kill("SIGTERM");
     await child.exited;
     await messages;
-    throw error;
+    throw new Error(`Machine did not start: ${await diagnostics}`, { cause: error });
   }
 
   const origin = starts[0]!;
@@ -332,7 +521,7 @@ async function startTransferMachine(file: string, state: string, environment: Re
   };
 }
 
-integration("scheduled exports share a lease, fail over, retain archives and write to RustFS", async () => {
+test("scheduled exports share a lease, fail over, retain archives and write to RustFS", async () => {
   const directory = await mkdtemp(join(tmpdir(), "scheduled-installation-export-"));
   const settings = await managedServiceSettings(directory, ["postgres", "objects"]);
   const secrets = generateInstallationSecrets({});
@@ -375,6 +564,17 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
   try {
     await startManagedServices(configuration, binaries);
     await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    await db.run(`
+      CREATE TABLE test_export_attempts (completed_at timestamptz NOT NULL DEFAULT clock_timestamp());
+      CREATE FUNCTION test_export_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO test_export_attempts DEFAULT VALUES;
+        RETURN NULL;
+      END $$;
+      CREATE TRIGGER test_export_attempted AFTER UPDATE ON scheduled_tasks FOR EACH ROW
+      WHEN (OLD.name = 'installation-export' AND OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL)
+      EXECUTE FUNCTION test_export_attempt();
+    `);
     await startWorker("first", binaries);
     await startWorker("no-tools", join(directory, "no-binaries"));
     await startWorker("second", binaries);
@@ -398,8 +598,11 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
     const firstWorker = workers.shift();
     await firstWorker?.stop();
     await withPostgresDataOperation(postgresUrl, async () => {
+      const attempt = await db.get<{ count: number }>("SELECT count(*)::int AS count FROM test_export_attempts");
       await due();
-      await Bun.sleep(350);
+      await waitFor(async () => Boolean(await db.get(
+        "SELECT 1 FROM test_export_attempts HAVING count(*) > $1", attempt?.count ?? 0,
+      )));
       expect(await archives()).toEqual(initialArchives);
     });
     const second = await waitForSuccess(first);
@@ -445,7 +648,7 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
   }
 }, 120_000);
 
-integration("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
+test("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-move-"));
   const oldState = join(directory, "old");
   const remoteState = join(directory, "remote");
@@ -479,6 +682,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
   const machineAddress = "127.0.0.1";
   let current = source;
   let movedServiceState: string | undefined;
+  const environmentMachines: typeof machines = [];
 
   const launcher = [process.execPath, "--no-env-file", join(installation.release, "scripts/manageInstallation.ts"), directory, "move-data"];
   const terminal = { cwd: installation.release, env: { PATH: process.env.PATH ?? "", NODE_ENV: "test" }, timeout: 60_000 };
@@ -539,6 +743,8 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     await issueMachineJoin(oldDb.db, grant);
     expect(await useMachineJoin(oldDb.db, grant)).toBe(true);
     await writeFile(file, renderInstallerConfiguration("", machineSettings), { mode: 0o600 });
+    // The CLI reads the machine ID from config.env; configured IDs no longer write a sidecar file.
+    current = { ...current, machineId: machineSettings.DOCUMENT_EXTRACTION_MACHINE_ID };
     await writeFile(peer, renderInstallerConfiguration("", {
       ...machineSettings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: peerId,
     }), { mode: 0o600 });
@@ -562,8 +768,8 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     await expect(moveInstallationData(installation, current, prompt("remote", remoteFailure, "PostgreSQL copied"), remoteFailure.signal))
       .rejects.toThrow("Pre-switch fixture failure");
     expect(await remoteDb.db.get("SELECT 1 FROM source_storage_installation WHERE namespace = $1", identity.namespace)).not.toBeNull();
-    expect((await remoteStore.open(key)).size).toBe(16);
-    expect((await remoteStore.open(discarded)).size).toBe(15);
+    await expect(remoteStore.open(key)).rejects.toThrow();
+    await expect(remoteStore.open(discarded)).rejects.toThrow();
     await sourceStore.delete(discarded);
     expect(await oldDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: false });
 
@@ -581,7 +787,93 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await remoteDb.db.get("SELECT payload FROM unrelated_data")).toEqual({ payload: "unrelated data" });
     await remoteDb.db.run("DROP TABLE unrelated_data");
 
-    await moveInstallationData(installation, current, prompt("remote"), new AbortController().signal);
+    const interruptedId = crypto.randomUUID();
+
+    const interrupted = Bun.spawn([
+      process.execPath, "--no-env-file", "--env-file=" + file, "-e", `
+        import { moveInstallationData } from "./scripts/installationMove";
+        import { readLocalConfiguration } from "./backend/src/localConfiguration";
+        const { installation, id, settings } = await Bun.stdin.json();
+        const answers = new Map([
+          ["Choose 1 or 2", "2"],
+          ["PostgreSQL URL", settings.DOCUMENT_EXTRACTION_POSTGRES_URL],
+          ["S3 endpoint", settings.DOCUMENT_EXTRACTION_S3_ENDPOINT],
+          ["S3 region", settings.DOCUMENT_EXTRACTION_S3_REGION],
+          ["S3 bucket", settings.DOCUMENT_EXTRACTION_S3_BUCKET],
+          ["S3 access key ID", settings.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID],
+          ["S3 secret access key", settings.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY],
+          ["Move installation data?", "y"],
+        ]);
+        await moveInstallationData(installation, readLocalConfiguration(), {
+          say() {},
+          async ask(question) {
+            for (const [prefix, answer] of answers) if (question.startsWith(prefix)) return answer;
+            throw new Error("Unexpected move question");
+          },
+        }, new AbortController().signal, id, async (phase) => {
+          if (phase === "retirement-recorded") process.kill(process.pid, "SIGKILL");
+        });
+      `,
+    ], {
+      cwd: installation.release,
+      env: { ...terminal.env, DOCUMENT_EXTRACTION_MACHINE_ADDRESS: "", DOCUMENT_EXTRACTION_STATE_DIR: oldState },
+      stdin: new Blob([JSON.stringify({ installation, id: interruptedId, settings: remoteSettings })]),
+      stderr: "pipe", stdout: "ignore",
+    });
+
+    const [interruptedExit, interruptedOutput] = await Promise.all([interrupted.exited, new Response(interrupted.stderr).text()]);
+
+    expect(interruptedExit, interruptedOutput).toBe(137);
+    expect(await oldDb.db.get("SELECT relocation_id FROM installation_move_copies")).toEqual({ relocation_id: interruptedId });
+    expect((await remoteStore.open(key)).size).toBe(16);
+    await finishInstallationMove(installation, current, prompt("remote"), new AbortController().signal);
+    expect(await Bun.file(installationMoveHistoryPath(file, interruptedId)).exists()).toBe(false);
+    await cleanupInstallationMove(installation, current, new AbortController().signal);
+    expect(await oldDb.db.get("SELECT relocation_id FROM installation_move_copies")).toBeNull();
+    await expect(remoteStore.open(key)).rejects.toThrow();
+
+    const redeployedId = crypto.randomUUID();
+    const lostId = crypto.randomUUID();
+
+    for (const id of [redeployedId, lostId]) {
+      environmentMachines.push(await startTransferMachine(peer, join(directory, id), {
+        DOCUMENT_EXTRACTION_CONFIG_FILE: "", DOCUMENT_EXTRACTION_MACHINE_ID: id,
+      }));
+    }
+
+    const cutover = moveInstallationData(installation, current, prompt("remote"), new AbortController().signal);
+
+    const reconnectAndRetire = async () => {
+      await waitFor(async () => estimate.some((message) => message.includes("Waiting for machines:") && message.includes(lostId)));
+      await waitFor(async () => machines[0]!.starts.length === 2);
+
+      const redeployed = await startTransferMachine(file, join(directory, redeployedId), {
+        DOCUMENT_EXTRACTION_CONFIG_FILE: "", DOCUMENT_EXTRACTION_MACHINE_ID: redeployedId,
+      });
+
+      environmentMachines.push(redeployed);
+
+      const remove = async (...args: string[]) => {
+        const child = Bun.spawn([
+          process.execPath, "--no-env-file", "--env-file=" + file,
+          join(installation.release, "scripts/machineRegistry.ts"), "remove", lostId, ...args,
+        ], { cwd: installation.release, env: terminal.env, stdout: "pipe", stderr: "pipe" });
+
+        const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+
+        return { code, output: stdout + stderr };
+      };
+
+      expect(await remove()).toMatchObject({ code: 1, output: expect.stringContaining("--confirm-access-revoked") });
+      expect(await remoteDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: true });
+      expect(await remove("--confirm-access-revoked")).toMatchObject({ code: 0, output: expect.stringContaining("fresh join") });
+      expect(await remoteDb.db.get("SELECT 1 FROM installation_relocation_receipts WHERE machine_id = $1 AND retired_at IS NOT NULL", lostId)).not.toBeNull();
+    };
+
+    await Promise.all([cutover, reconnectAndRetire()]);
+    await expect(createPostgresMachineRegistry(remoteDb.db).register({ id: lostId, address: "http://localhost:1", release: "development" }))
+      .rejects.toThrow("revoked");
+    await Promise.all(environmentMachines.map((machine) => machine.stop()));
     current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
     expect(current.postgresUrl?.href === remote.postgresUrl.href).toBe(true);
     expect(machines.map(({ starts }) => starts.length)).toEqual([2, 2]);
@@ -589,6 +881,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect((await sourceStore.open(key)).size).toBe(16);
     expect((await remoteStore.open(key)).size).toBe(16);
     expect(await remoteStore.open(discarded).catch(() => null)).toBeNull();
+
 
     const managedMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "1\n"],
@@ -632,20 +925,32 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
       await hostDb.close();
     }
 
-    machines[1] = await startTransferMachine(peer, join(directory, "peer"));
-
-    for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
-
     const originalCa = await readFile(joined.serviceCaFile, "utf8");
-    const rotation = await inTerminal([...launcher.slice(0, -1), "rotate-ca"], [], terminal);
+    const rotating = inTerminal([...launcher.slice(0, -1), "rotate-ca"], [], terminal);
+    const rotationDb = createPostgresMaintenanceDatabase(current.postgresUrl!);
+
+    try {
+      await waitFor(async () => Boolean(await rotationDb.db.get(`
+        SELECT 1 FROM service_ca_confirmations c JOIN service_ca_rotation r ON r.id = c.rotation_id
+        WHERE c.machine_id = $1 AND c.phase = 'trust'
+      `, grant.issuer)));
+      expect(await rotationDb.db.get("SELECT phase FROM service_ca_rotation")).toEqual({ phase: "trust" });
+      machines[1] = await startTransferMachine(peer, join(directory, "peer"));
+    } finally {
+      await rotationDb.close();
+    }
+
+    const rotation = await rotating;
 
     expect(rotation.code, rotation.output).toBe(0);
+    expect(rotation.output).toContain(`${peerId}  stopped`);
     const renewedCa = await readFile(joined.serviceCaFile, "utf8");
 
     expect(renewedCa).not.toBe(originalCa);
     expect(await readFile(current.serviceCaFile, "utf8")).toBe(renewedCa);
     await checkPostgres(joined.postgresUrl);
     expect((await installationObjectStore(joined.objectStorage).open(key)).size).toBe(16);
+
 
     const returnMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "2\n"],
@@ -671,6 +976,16 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     for (const machine of machines) expect((await fetch(machine.origin + "/v1/ready")).ok).toBe(true);
 
     const finishMove = () => inTerminal([...launcher, "--finish"], [["Delete the previous data?", "y\n"]], terminal);
+
+    if (!remote.objectStorage.endpoint) throw new Error("The retirement fixture needs an object endpoint.");
+    const alias = new URL(remote.objectStorage.endpoint);
+
+    alias.hostname = "localhost";
+    await expect(finishInstallationMove(installation, {
+      ...returned, objectStorage: { ...remote.objectStorage, endpoint: alias.href.replace(/\/$/, "") },
+    }, prompt("remote"), new AbortController().signal)).rejects.toThrow("resolves to the current bucket");
+    expect(await remoteDb.db.get("SELECT 1 FROM installation_runtime")).not.toBeNull();
+    expect((await remoteStore.open(key)).size).toBe(16);
 
     await remoteDb.db.run("CREATE TABLE unrelated_after_move (value text); INSERT INTO unrelated_after_move VALUES ('keep me')");
     const unexpected = await finishMove();
@@ -708,10 +1023,11 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     const finish = await finishMove();
 
     expect(finish.code, finish.output).toBe(0);
+    expect(finish.output).toContain("this removes the whole data directory");
     expect(await remoteDb.db.get("SELECT 1 FROM installation_runtime")).toBeNull();
     expect(await remoteStore.open(key).catch(() => null)).toBeNull();
   } finally {
-    await Promise.allSettled(machines.map((machine) => machine.stop()));
+    await Promise.allSettled([...machines, ...environmentMachines].map((machine) => machine.stop()));
     await Promise.allSettled([oldDb.close(), remoteDb.close(), returnDb.close()]);
 
     if (movedServiceState) await stopManagedServices(movedServiceState);

@@ -1,8 +1,8 @@
-import { createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { createLocalAuth } from "./localAuth";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
 
@@ -18,7 +18,7 @@ import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOp
 
 test("live Document deletion aborts and drains only its target job before erasure", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-live-document-delete-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -29,7 +29,7 @@ test("live Document deletion aborts and drains only its target job before erasur
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
   const lifecycleUpdates: Array<{ jobId: string; status: string }> = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
@@ -116,14 +116,14 @@ test("live Document deletion aborts and drains only its target job before erasur
       { jobId: "job_processing", status: "processing" },
     ]);
     expect(analyticsEvents.filter((event) => isJobAnalyticsEvent(event, "job_processing"))).toEqual([]);
-    await expect(sourceFiles.read(sourceFileKeys.processing)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceFileKeys.processing, workspace.id)).resolves.toBeNull();
 
     const queuedDelete = await application(deleteRequest("job_queued", apiKey));
     expect(queuedDelete.status).toBe(200);
     await runner.run(job("job_queued", workspace.id));
     expect(lifecycleUpdates.some((update) => update.jobId === "job_queued")).toBe(false);
     expect(analyticsEvents.some((event) => isJobAnalyticsEvent(event, "job_queued"))).toBe(false);
-    await expect(sourceFiles.read(sourceFileKeys.queued)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceFileKeys.queued, workspace.id)).resolves.toBeNull();
 
     await runner.run(job("job_unrelated", workspace.id));
     const store = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
@@ -141,7 +141,6 @@ test("live Document deletion aborts and drains only its target job before erasur
       "completed",
     ]);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
@@ -151,7 +150,7 @@ async function createJobs({
   stateDirectory,
   workspaceId,
 }: {
-  sourceFiles: ReturnType<typeof createLocalSourceFileStore>;
+  sourceFiles: ReturnType<typeof createTestSourceStorage>["files"];
   stateDirectory: string;
   workspaceId: string;
 }) {
@@ -214,7 +213,7 @@ function deleteRequest(jobId: string, apiKey: string) {
 }
 
 async function writeSource(
-  sourceFiles: ReturnType<typeof createLocalSourceFileStore>,
+  sourceFiles: ReturnType<typeof createTestSourceStorage>["files"],
   workspaceId: string,
   jobId: string,
   marker: number,

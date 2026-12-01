@@ -1,21 +1,21 @@
-import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion emits a privacy-safe Workspace access invalidation after revocation", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-invalidation-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -53,7 +53,7 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
 
     await createLocalWorkspaceDeletion({
       onWorkspaceAccessRevoked: liveUpdateHub.broadcastWorkspaceContextInvalidation,
-      sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+      sourceFileStore: createTestSourceStorage(stateDirectory).files,
       stateDirectory,
       workspaceControl,
     }).deleteWorkspace({ workspaceId: deletedWorkspace.id, userId: user.user.id });
@@ -72,7 +72,6 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
     expect(messages[0]).not.toContain("ada@example.com");
     expect(messages[0]).not.toContain("source");
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

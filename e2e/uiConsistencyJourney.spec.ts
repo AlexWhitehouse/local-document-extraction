@@ -191,9 +191,12 @@ test("a failed Document list offers Try again instead of the empty state", async
       });
     });
     await page.reload();
+    // Navigation links point at the selected Workspace only after the reloaded app restores it.
+    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
 
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
     await navigation.getByRole("link", { name: /Documents/ }).click();
+    await expect(page).toHaveURL(/\/documents$/);
 
     const failure = page.getByRole("alert").filter({ has: page.getByRole("button", { name: "Try again" }) });
     await expect(failure).toBeVisible();

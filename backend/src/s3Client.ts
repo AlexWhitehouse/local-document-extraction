@@ -1,6 +1,7 @@
 import { S3Client } from "bun";
 import { AwsClient } from "aws4fetch";
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
 import { SaxesParser } from "saxes";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 
@@ -14,6 +15,26 @@ export function createS3Client(configuration: S3SourceStorageConfiguration) {
     secretAccessKey: configuration.secretAccessKey,
     sessionToken: configuration.sessionToken,
   });
+}
+
+const caBundles = new Map<string, { revision: string; contents: Promise<string> }>();
+
+async function readS3TrustBundle(path: string) {
+  // Check metadata because rotation can replace the file from another process.
+  const { dev, ino, ctimeNs } = await stat(path, { bigint: true });
+  const revision = `${dev}:${ino}:${ctimeNs}`;
+  const cached = caBundles.get(path);
+
+  if (cached?.revision === revision) return cached.contents;
+
+  const contents = readFile(path, "utf8").catch((error) => {
+    if (caBundles.get(path)?.contents === contents) caBundles.delete(path);
+    throw error;
+  });
+
+  caBundles.set(path, { revision, contents });
+
+  return contents;
 }
 
 // Sign requests that need headers beyond those exposed by Bun's S3 client.
@@ -32,7 +53,7 @@ function signedRequests(configuration: S3SourceStorageConfiguration, pinnedCa?: 
     if (key) url.pathname = `${url.pathname.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}`;
 
     const requestOptions: RequestInit = { signal: AbortSignal.timeout(5_000), ...options, method, redirect: "error" };
-    const ca = pinnedCa ?? (configuration.caFile ? await readFile(configuration.caFile, "utf8") : undefined);
+    const ca = pinnedCa ?? (configuration.caFile ? await readS3TrustBundle(configuration.caFile) : undefined);
 
     if (ca) return fetch(await client.sign(url, requestOptions), { tls: { ca }, keepalive: !pinnedCa });
 
@@ -44,6 +65,7 @@ type ListedObject = { key: string; size: number; eTag?: string; lastModified?: s
 
 function parseObjectListing(xml: string) {
   const contents: ListedObject[] = [];
+  const commonPrefixes: { prefix: string }[] = [];
   const parser = new SaxesParser({ xmlns: true });
   const path: string[] = [];
   let fields = new Map<string, string>();
@@ -53,7 +75,7 @@ function parseObjectListing(xml: string) {
   parser.on("opentag", ({ local }) => {
     path.push(local);
 
-    if (local === "Contents" && path.length === 2) fields = new Map();
+    if ((local === "Contents" || local === "CommonPrefixes") && path.length === 2) fields = new Map();
   });
   parser.on("text", (value) => {
     const field = path.join("/");
@@ -77,6 +99,11 @@ function parseObjectListing(xml: string) {
 
         if (lastModified !== undefined) item.lastModified = lastModified;
         contents.push(item);
+      } else if (local === "CommonPrefixes") {
+        const prefix = fields.get("ListBucketResult/CommonPrefixes/Prefix");
+
+        if (prefix === undefined) throw new Error("An S3 listing entry is missing its common prefix.");
+        commonPrefixes.push({ prefix });
       } else if (local === "EncodingType") {
         encoded = fields.get("ListBucketResult/EncodingType") === "url";
       } else if (local === "NextContinuationToken") {
@@ -91,9 +118,11 @@ function parseObjectListing(xml: string) {
 
   if (encoded) {
     for (const item of contents) item.key = decodeURIComponent(item.key);
+
+    for (const item of commonPrefixes) item.prefix = decodeURIComponent(item.prefix);
   }
 
-  return { contents, nextContinuationToken };
+  return { contents, commonPrefixes, nextContinuationToken };
 }
 
 export function createManagedS3ObjectClient(configuration: S3SourceStorageConfiguration, readDeadlineMs: number, writeDeadlineMs: number) {
@@ -145,8 +174,12 @@ export function createManagedS3ObjectClient(configuration: S3SourceStorageConfig
 
       return { size, type: response.headers.get("content-type") ?? "application/octet-stream" };
     },
-    async list({ prefix, continuationToken }: { prefix: string; continuationToken: string | undefined }) {
+    async list({ prefix, continuationToken, delimiter }: {
+      prefix: string; continuationToken: string | undefined; delimiter?: string;
+    }) {
       const query = new URLSearchParams({ "list-type": "2", "encoding-type": "url", prefix });
+
+      if (delimiter) query.set("delimiter", delimiter);
 
       if (continuationToken) query.set("continuation-token", continuationToken);
       const response = await request("GET", { query: query.toString(), signal: AbortSignal.timeout(readDeadlineMs) });
@@ -171,6 +204,83 @@ export function createManagedS3ObjectClient(configuration: S3SourceStorageConfig
       const response = await send("DELETE", key, writeDeadlineMs);
       await response.body?.cancel();
     },
+  };
+}
+
+function escapeXmlKey(key: string) {
+  return key.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\r", "&#13;");
+}
+
+export function createS3BatchDelete(configuration: S3SourceStorageConfiguration, deadlineMs: number) {
+  const request = signedRequests(configuration);
+  let supported = true;
+
+  async function deleteIndividually(keys: string[], signal: AbortSignal) {
+    const deleted: string[] = [];
+
+    for (let start = 0; start < keys.length && !signal.aborted; start += 16) {
+      await Promise.allSettled(keys.slice(start, start + 16).map(async (key) => {
+        const response = await request("DELETE", { key, signal });
+
+        await response.body?.cancel();
+
+        if (response.ok || response.status === 404) deleted.push(key);
+      }));
+    }
+
+    return deleted;
+  }
+
+  return async (keys: string[], cancellation?: AbortSignal) => {
+    const deadline = AbortSignal.timeout(deadlineMs);
+    const signal = cancellation ? AbortSignal.any([cancellation, deadline]) : deadline;
+
+    if (!supported) return deleteIndividually(keys, signal);
+    const objects = keys.map((key) => `<Object><Key>${escapeXmlKey(key)}</Key></Object>`).join("");
+    const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${objects}</Delete>`;
+
+    const response = await request("POST", {
+      query: "delete=",
+      body,
+      headers: { "content-type": "application/xml", "content-md5": createHash("md5").update(body).digest("base64") },
+      signal,
+    });
+
+    if (response.status === 405 || response.status === 501) {
+      await response.body?.cancel();
+      supported = false;
+
+      return deleteIndividually(keys, signal);
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`S3 DeleteObjects returned HTTP ${response.status}.`);
+    }
+
+    const requested = new Set(keys);
+    const deleted = new Set<string>();
+    const path: string[] = [];
+    const parser = new SaxesParser({ xmlns: true });
+    let key = "";
+
+    parser.on("opentag", ({ local }) => {
+      path.push(local);
+
+      if (path.length === 1 && local !== "DeleteResult") throw new Error("Invalid S3 DeleteObjects response.");
+
+      if (path.length === 3 && local === "Key") key = "";
+    });
+    parser.on("text", (value) => {
+      if (path.length === 3 && path[1] === "Deleted" && path[2] === "Key") key += value;
+    });
+    parser.on("closetag", ({ local }) => {
+      if (path.length === 3 && path[1] === "Deleted" && local === "Key" && requested.has(key)) deleted.add(key);
+      path.pop();
+    });
+    parser.write(await response.text()).close();
+
+    return [...deleted];
   };
 }
 

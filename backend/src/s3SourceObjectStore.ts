@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createManagedS3ObjectClient, createS3Client, createS3ObjectWriter } from "./s3Client";
+import { createManagedS3ObjectClient, createS3BatchDelete, createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -21,6 +21,9 @@ export class SourceObjectUnavailableError extends Error {
 }
 
 export class SourceObjectExistsError extends Error {}
+
+/** The storage service returned a definitive rejection of the PUT. */
+export class SourceObjectPutRejectedError extends SourceObjectUnavailableError {}
 
 export type SourceObjectStore = {
   /** Uploads a validated local file as one object (never multipart). */
@@ -118,6 +121,15 @@ export function createS3SourceObjectStore(
     : createS3Client(configuration);
 
   const writeObject = writeOnce ? createS3ObjectWriter(configuration, moveIdentity) : null;
+  const deleteBatch = createS3BatchDelete(configuration, writeDeadlineMs);
+
+  async function remove(key: string) {
+    try {
+      await withDeadline("delete", client.delete(key), writeDeadlineMs);
+    } catch (error) {
+      if (!(error instanceof SourceObjectMissingError)) throw error;
+    }
+  }
 
   return {
     bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),
@@ -131,11 +143,25 @@ export function createS3SourceObjectStore(
         continuationToken = page.nextContinuationToken;
       } while (continuationToken);
     },
+    listPrefixes: async function* (prefix: string) {
+      let continuationToken: string | undefined;
+
+      do {
+        const page = await withDeadline("list", client.list({ prefix, continuationToken, delimiter: "/" }), readDeadlineMs);
+
+        for (const item of page.commonPrefixes ?? []) yield item.prefix;
+        continuationToken = page.nextContinuationToken;
+      } while (continuationToken);
+    },
     put: async ({ key, file, mimeType }: Parameters<SourceObjectStore["put"]>[0]) => {
       if (writeObject) {
         const status = await withDeadline("upload", writeObject({ key, file, mimeType, deadlineMs: writeDeadlineMs }), writeDeadlineMs);
 
         if (status === 412 || status === 409) throw new SourceObjectExistsError("The Source key has already been used");
+
+        if ([400, 401, 403, 404, 405, 411, 413, 415].includes(status)) {
+          throw new SourceObjectPutRejectedError(`S3 upload returned HTTP ${status}`);
+        }
 
         if (status !== 200) throw new SourceObjectUnavailableError(`S3 upload returned HTTP ${status}`);
 
@@ -171,13 +197,8 @@ export function createS3SourceObjectStore(
         });
       } };
     },
-    delete: async (key: string) => {
-      try {
-        await withDeadline("delete", client.delete(key), writeDeadlineMs);
-      } catch (error) {
-        if (!(error instanceof SourceObjectMissingError)) throw error;
-      }
-    },
+    delete: remove,
+    deleteMany: deleteBatch,
   };
 }
 

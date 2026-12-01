@@ -2,7 +2,8 @@ import { testProductQueries, type TestProductLocation } from "./testing/productD
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ afterEach(async () => {
 const at = (minute: number) => `2026-10-02T12:${String(minute).padStart(2, "0")}:00.000Z`;
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-packet-completion-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-packet-completion-"), ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   cleanup.push(async () => {
     store.close();

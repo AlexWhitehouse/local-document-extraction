@@ -11,3 +11,7 @@ Starting with migration 25, each migration declares its phase.
 - **Contract.** In a later release, declare a contract migration with the retired shape and the first release that can remove it. The migration check requires the retirement to precede the contract and the supported predecessor to be at or after the retirement. Before applying a pending contract, stop and remove registrations for machines outside the target pair. This also protects installations that skip the retirement release.
 
 Both the local test suite and the migration runner check the declared statements and retirements. Prior migrations retain their existing behavior. A declared expansion still requires review for compatibility at the protocol and data levels.
+
+An expansion may replace an auxiliary index in one transaction when the old release can still use the same columns, predicates and writes. Declare the replacement with `replaceIndex` and create the new index in the expansion. Before dropping the original, the runner checks that it enforces no uniqueness, exclusion or replica identity and that its replacement is valid and belongs to the same table. Data and schema interfaces still follow the release-based retirement and contract phases.
+
+A migration that must remove a predecessor’s access to plaintext credentials requires an exclusive runtime rollout. It waits for older machine registrations to clear and publishes only the target release for that upgrade.

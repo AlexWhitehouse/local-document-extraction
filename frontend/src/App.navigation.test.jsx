@@ -413,7 +413,9 @@ describe("stable app navigation", () => {
     const fetch = globalThis.fetch;
     let failed = true;
     globalThis.fetch = vi.fn((path, options) =>
-      failed && path === "/v1/workspaces" ? response({ error: "unavailable" }, 503) : fetch(path, options),
+      failed && path === "/v1/workspaces"
+        ? Response.json({ error: "unavailable" }, { status: 503, headers: { "Retry-After": "0" } })
+        : fetch(path, options),
     );
     open("/workspaces/b/templates/two");
     await screen.findByText("Couldn't load workspace. Try again.");

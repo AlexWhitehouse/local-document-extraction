@@ -1,3 +1,4 @@
+import { createAppRuntimeCore, createWorkspaceRequestLayer } from "../../lib/appRuntime.js";
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -99,6 +100,10 @@ beforeEach(() => {
 
 const createCache = () => createResultCache({ indexedDB: database, keyRange: FakeKeyRange });
 
+const { request: coreRequest } = createAppRuntimeCore({ apiBase: "/v1" });
+
+const { request } = createWorkspaceRequestLayer({ coreRequest, workspaceId: "workspace", hasSession: true });
+
 function Harness({ templates = [{ id: "invoice", name: "Invoice", current_version: 1 }], onTemplateSaved }) {
   const evaluation = useEvaluations({
     workspaceId: "workspace",
@@ -106,6 +111,8 @@ function Harness({ templates = [{ id: "invoice", name: "Invoice", current_versio
     enabled: true,
     active: true,
     createCache,
+    request,
+    retireRequest: coreRequest,
   });
 
   return (
@@ -225,11 +232,11 @@ it("edits the saved field Template before reviewing an answer without any candid
 });
 
 it("keeps Manage library open with a retryable error if the saved entry cannot load", async () => {
-  overrides["GET /evaluations/documents/evd_a"] = () => Response.json({ error: { message: "Try opening again." } }, { status: 503 });
+  overrides["GET /evaluations/documents/evd_a"] = () => Response.json({ error: { message: "Try opening again." } }, { status: 503, headers: { "Retry-After": "0" } });
   render(<Harness />);
   fireEvent.click(screen.getByRole("button", { name: "Manage library" }));
   fireEvent.click(await screen.findByRole("button", { name: "Edit Harbour invoice" }));
-  await screen.findByText("This document couldn’t be opened. Try again.");
+  await screen.findByText("Studio is temporarily unavailable. Try again in a moment.");
   expect(screen.getByRole("button", { name: "Edit Harbour invoice" }).disabled).toBe(false);
   expect(screen.queryByRole("region", { name: "Comparison matrix" })).toBeNull();
 });
@@ -355,7 +362,7 @@ it.each(["", "1"])("saves edits to the selected library Template version '%s', w
   editor = within(screen.getByRole("dialog", { name: "Edit template" }));
   fireEvent.change(editor.getByRole("combobox", { name: "Type" }), { target: { value: "string" } });
   fireEvent.click(editor.getByRole("button", { name: "Save template" }));
-  await editor.findByText("Couldn't save the template. Try again.");
+  await editor.findByText("Studio is temporarily unavailable. Try again in a moment.");
   expect(screen.getByTitle(`Invoice · v${version || 3}`)).toBeTruthy();
   expect(library.evd_a.reference).toEqual(savedAnswers);
   fireEvent.click(editor.getByRole("button", { name: "Save template" }));

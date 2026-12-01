@@ -25,6 +25,18 @@ const READABLE_CODES = new Set([
 ]);
 
 const CODE_MESSAGES = {
+  maintenance: "Studio is undergoing maintenance. Try again when it ends.",
+  machine_unavailable: "Studio is temporarily unavailable. Try again in a moment.",
+  release_mismatch: "Studio needs an update. Contact your administrator.",
+  runtime_starting: "Studio is starting. Try again in a moment.",
+  source_storage_unavailable: "Studio can't read or save the original file right now. Try again in a moment.",
+  workspace_product_store_busy: "This workspace is busy. Try again in a moment.",
+  local_product_store_unavailable: "This workspace is temporarily unavailable. Try again in a moment.",
+  local_runtime_shutting_down: "Studio is shutting down. Try again in a moment.",
+  export_capacity_unavailable: "Other exports are running. Try again in a moment.",
+  packet_preview_busy: "Document preview is busy. Try again in a moment.",
+  workspace_deleting: "This workspace is being deleted.",
+  job_deleting: "This document is being deleted.",
   source_missing: "The original file is no longer available.",
   source_unavailable: "The original file can't be opened right now.",
   source_not_retained: "The original wasn't kept for this document.",
@@ -47,7 +59,6 @@ const CODE_MESSAGES = {
   invite_exists: "This email already has a pending invitation.",
   invitation_email_rate_limited: "Too many invitation emails. Try again later.",
   operation_conflict: "Another change is in progress. Try again in a moment.",
-  capacity_exhausted: "Studio is busy. Try again in a moment.",
   request_body_too_large: "This is too large to upload.",
   session_required: "Your session has ended. Sign in again.",
   mcp_disabled: "Connected apps are turned off for this installation.",
@@ -73,6 +84,7 @@ const STATUS_MESSAGES = {
   409: "This changed since you opened it. Reload and try again.",
   413: "This is too large to upload.",
   429: "Studio is busy. Try again in a moment.",
+  503: "Studio is temporarily unavailable. Try again in a moment.",
 };
 
 function looksReadable(message) {

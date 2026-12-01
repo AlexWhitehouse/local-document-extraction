@@ -106,6 +106,7 @@ describe("backend test evidence", () => {
         "backend/scripts/runBackendTests.ts",
         "backend/src/testing/installationSecrets.ts",
         "backend/src/testing/installationSecretsPreload.ts",
+        "backend/src/testing/testServicesConfigPath.ts",
         "shared/json.ts",
       ]) {
         const destination = join(fixture, file);
@@ -120,6 +121,13 @@ describe("backend test evidence", () => {
       expect(first.exitCode, first.stderr.toString()).toBe(0);
       expect(await junit.text()).toContain("first run");
       expect(await timings.text()).toContain("fixture.bun.test.ts");
+
+      await Bun.write(join(backend, "fixture.bun.test.ts"), 'import { test } from "bun:test"; test.skip("intentional skip", () => {});');
+
+      const skipped = runEvidence();
+      expect(skipped.exitCode).toBe(1);
+      expect(skipped.stdout.toString()).toContain("Skipped tests: 1");
+      expect(await junit.text()).toContain("intentional skip");
 
       await Bun.write(join(backend, "bunfig.toml"), '[test]\npreload = ["./missing.ts"]\n');
 

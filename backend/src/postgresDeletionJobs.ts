@@ -41,12 +41,18 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
         SELECT 1 FROM ${table} j WHERE ${processingFilter(filter)} AND j.lease_expires_at > clock_timestamp()
       )`).join(" ");
 
+      const due = `d.next_run_at <= statement_timestamp()
+        AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= statement_timestamp())`;
+
+      // Skip the transaction and runtime row lock on an empty queue.
+      if (!await db.get(`SELECT 1 FROM ${table} d ${scope} WHERE ${due} ${quiescent} ${documentFilter} LIMIT 1`)) return null;
+
       return db.transaction(async (tx) => {
         if (workspace && await workspaceObjectCleanupIsHeld(tx)) return null;
 
         const candidate = await tx.get<DeletionClaim>(
           `SELECT $2::text AS kind, d.* FROM ${table} d ${scope}
-           WHERE d.next_run_at <= clock_timestamp() AND (d.lease_expires_at IS NULL OR d.lease_expires_at <= clock_timestamp())
+           WHERE ${due}
              AND EXISTS (
                SELECT 1 FROM machines m JOIN installation_runtime r ON m.release IN (r.schema_release, r.oldest_supported_release)
                WHERE m.id = $1 AND NOT m.draining AND NOT r.maintenance
@@ -102,6 +108,12 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
         const phase = await lockPostgresWorkspaceDeletionLease(tx, claim.workspace_id, { claimToken: claim.claim_token, signal });
 
         if (phase !== "database") throw new Error("Workspace Source erasure has not finished");
+
+        await tx.get("SELECT 1 FROM installation_runtime WHERE singleton FOR SHARE");
+
+        if (await tx.get("SELECT 1 FROM installation_move_copies WHERE singleton")) {
+          throw new Error("Workspace erasure is waiting for data move copies to be reconciled.");
+        }
 
         await tx.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", claim.workspace_id);
         await postgresEventPublisher(tx)({ kind: "deletion", workspaceId: claim.workspace_id });

@@ -1,19 +1,20 @@
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { RetryableError } from "./consumer/modelGateway";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import {
   createConfiguredTestProductStore as createLocalWorkspaceProductStore,
   configureTestWorkspace,
 } from "./testing/workspaceModelFixture";
 
 test("runner startup recovers queued jobs across local Workspace product stores", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-runner-recovery-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-runner-recovery-"), ["workspace_research", "workspace_legal"]);
   const scheduledJobs: Array<{ job_id: string; workspace_id: string; attempt: number }> = [];
   const workspaces = ["workspace_research", "workspace_legal"];
 
@@ -72,7 +73,7 @@ test("runner startup recovers queued jobs across local Workspace product stores"
 });
 
 test("runner startup requeues stale processing work and stops jobs that exhaust their retry attempts", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-stale-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-stale-runner-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
@@ -147,7 +148,7 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
 });
 
 test("recovery selects ready queued jobs ahead of older deferred retries", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-ready-recovery-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-ready-recovery-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
@@ -222,10 +223,10 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
 });
 
 test("runner retries transient model failures within bounds and protects terminal jobs from duplicate attempts", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-runner-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
 
   try {
@@ -324,10 +325,10 @@ test("runner retries transient model failures within bounds and protects termina
 });
 
 test("runner schedules a retry no earlier than the configured retry delay", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-delay-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-delay-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ attempt: number; not_before?: string }> = [];
 
   try {

@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { assertLivePostgresWorkspace, postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
@@ -69,7 +69,7 @@ export type LocalSourceObjectManifest = {
   /** One destination's due deletions, so a backlog in one bucket never crowds out another. */
   listDueDeletions(input: { now: string; destinationId: string; limit: number }): Promise<SourceObjectManifestEntry[]>;
   /** Stale uploads, except copies an unfinished move owns: the move settles those itself. */
-  listStalePreparing(input: { before: string; limit: number }): Promise<SourceObjectManifestEntry[]>;
+  listStalePreparing(input: { limit: number }): Promise<SourceObjectManifestEntry[]>;
   deferDeletion(input: { objectKey: string; nextAttemptAt: string; failed: boolean }): Promise<void>;
   remove(input: { objectKey: string }): Promise<void>;
   /** Unfinished entries: objects this installation still owns or has not finished deleting. */
@@ -81,9 +81,16 @@ export async function prepareSourceObject(
   db: PostgresDatabase,
   { objectKey, destinationId, ownerKind, ownerId, byteSize }: Omit<Parameters<LocalSourceObjectManifest["prepare"]>[0], "workspaceId">,
 ) {
-  const at = nowIso();
+  const at = postgresUtcTimestamp("statement_timestamp()");
   await db.run(`INSERT INTO source_object_manifest (object_key, destination_id, workspace_id, owner_kind, owner_id, phase, created_at, updated_at, attempts, next_attempt_at, byte_size)
-     VALUES ($1, $2, current_setting('app.workspace_id'), $3, $4, 'preparing', $5, $5, 0, NULL, $6)`, objectKey, destinationId, ownerKind, ownerId, at, byteSize ?? null);
+     VALUES ($1, $2, current_setting('app.workspace_id'), $3, $4, 'preparing', ${at}, ${at}, 0, NULL, $5)`, objectKey, destinationId, ownerKind, ownerId, byteSize ?? null);
+}
+
+/** The conditional update locks the preparation against cleanup until the owner commits. */
+export async function linkPreparedSourceObject(db: PostgresDatabase, objectKey: string) {
+  return await db.run(`UPDATE source_object_manifest
+    SET phase = 'linked', updated_at = ${postgresUtcTimestamp("statement_timestamp()")}
+    WHERE object_key = $1 AND phase = 'preparing'`, objectKey) > 0;
 }
 
 const recordedDestination = async (database: PostgresDatabase) =>
@@ -165,7 +172,10 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
           await database.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination) VALUES (1, $1, $2, $3)
          ON CONFLICT(singleton) DO UPDATE SET destination = excluded.destination`, randomBytes(12).toString("hex"), nowIso(), destination);
         }),
-    prepare: (input) => prepareSourceObject(database.forWorkspace(input.workspaceId), input),
+    prepare: (input) => database.forWorkspace(input.workspaceId).transaction(async (tx) => {
+      await assertLivePostgresWorkspace(tx, input.workspaceId);
+      await prepareSourceObject(tx, input);
+    }),
     destinationOf: async (objectKey, workspaceId) =>
       (await (await forObject(objectKey, workspaceId))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
     entry: async (objectKey) =>
@@ -191,7 +201,7 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
     link: async ({ objectKey, workspaceId }) => {
       const workspace = await forObject(objectKey, workspaceId);
 
-      return workspace ? await workspace.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $1 WHERE object_key = $2 AND phase = 'preparing'", nowIso(), objectKey) > 0 : false;
+      return workspace ? linkPreparedSourceObject(workspace, objectKey) : false;
     },
     markDeleting: async ({ objectKey, workspaceId, notBefore, ifPreparing }) => {
       const workspace = await forObject(objectKey, workspaceId);
@@ -214,8 +224,8 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
         .map((row) => row.destination_id),
     listDueDeletions: ({ now, destinationId, limit }) =>
       database.all<SourceObjectManifestEntry>("SELECT * FROM list_due_source_deletions($1, $2, $3)", destinationId, now, limit),
-    listStalePreparing: ({ before, limit }) =>
-      database.all<SourceObjectManifestEntry>("SELECT * FROM list_stale_source_preparations($1, $2)", before, limit),
+    listStalePreparing: ({ limit }) =>
+      database.all<SourceObjectManifestEntry>("SELECT * FROM list_stale_source_preparations(NULL, $1)", limit),
     deferDeletion: async ({ objectKey, nextAttemptAt, failed }) => {
       await (await forObject(objectKey))?.run(`UPDATE source_object_manifest SET next_attempt_at = $1, attempts = attempts + $2, updated_at = $3
          WHERE object_key = $4 AND phase = 'deleting'`, nextAttemptAt, failed ? 1 : 0, nowIso(), objectKey);

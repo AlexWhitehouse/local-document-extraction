@@ -13,11 +13,10 @@ import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from 
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresSourceRecordStore } from "./postgresSourceRecords";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
-import { scheduleWorkspaceCostUpdates } from "./workspaceCosts";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
-import { createPostgresWorkspaceTemplateStore } from "./workspaceTemplates";
+import { createPostgresWorkspaceTemplateStore, lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 
 export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
@@ -67,29 +66,34 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
         return true;
       }),
     documentDeletionPending: (input: { id: string; packet: boolean }) =>
-      transaction(async (db) => Boolean(await db.get(
+      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(
         "SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2", input.id, input.packet,
       ))),
     finishDocumentDeletion: (input: { id: string; packet: boolean; claimToken: string }) =>
       transaction(async (db) => {
         const lease = await db.get(
-          `SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2
-            AND claim_token = $3 AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+          `WITH locked AS MATERIALIZED (
+             SELECT lease_expires_at FROM document_deletion_jobs
+             WHERE id = $1 AND packet = $2 AND claim_token = $3 FOR UPDATE
+           )
+           SELECT 1 FROM locked WHERE lease_expires_at > clock_timestamp()`,
           input.id, input.packet, input.claimToken,
         );
 
         if (!lease) return false;
 
+        // Renewal and replacement both need this row. The lock fences the
+        // transaction even if a large packet takes longer than its lease.
         if (input.packet) await deletePostgresDocumentPacket(db, input.id, retainDeletedPostgresCostPacket);
         else await deletePostgresExtractionJob(db, { jobId: input.id }, retainDeletedPostgresCostDocument);
 
         const completed = await db.get<{ workspace_id: string }>(
           `DELETE FROM document_deletion_jobs WHERE id = $1 AND packet = $2
-           AND claim_token = $3 AND lease_expires_at > clock_timestamp() RETURNING workspace_id`,
+           AND claim_token = $3 RETURNING workspace_id`,
           input.id, input.packet, input.claimToken,
         );
 
-        if (!completed) throw new Error("Document deletion lease expired");
+        if (!completed) throw new Error("Locked document deletion job disappeared");
         await postgresEventPublisher(db)({ kind: "deletion", workspaceId: completed.workspace_id, documentId: input.id });
 
         return true;
@@ -99,6 +103,12 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>
       transaction((db) => deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket)),
     transaction: <T>(work: () => T | Promise<T>) => transaction(async () => work()),
-    close: scheduleWorkspaceCostUpdates(workspaceCosts.processCostUpdates),
+    templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (client) => {
+      // Match bulk retry: Workspace fence, Template advisory lock, then job rows.
+      await lockWorkspaceTemplateWrites(postgresDatabase(client));
+
+      return work();
+    }, { retry: true }),
+    close: async () => {},
   };
 }

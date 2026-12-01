@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../shared/sourceFileTypes.ts";
+import { readRuntimeError } from "./appRuntime";
 import { isBoolean } from "../../../shared/json.ts";
 
 export const DEFAULT_RUNTIME_CONFIGURATION = Object.freeze({
@@ -17,7 +18,7 @@ export const DEFAULT_RUNTIME_CONFIGURATION = Object.freeze({
 export async function fetchRuntimeConfiguration(signal) {
   const response = await fetch("/v1/config", { cache: "no-store", signal });
 
-  if (!response.ok) throw new Error("Studio configuration is unavailable.");
+  if (!response.ok) throw await readRuntimeError(response);
   const configuration = await response.json();
   const auth = configuration?.auth;
 

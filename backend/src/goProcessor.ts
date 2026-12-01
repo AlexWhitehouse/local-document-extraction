@@ -55,7 +55,15 @@ export async function startGoProcessor(
 
     const child = Bun.spawn([binary], {
       env: {
-        ...process.env,
+        GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS,
+        GO_PDF_WORKER_BINARY: process.env.GO_PDF_WORKER_BINARY,
+        GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS,
+        GO_PDF_WORKER_RECYCLE_RSS_MIB: process.env.GO_PDF_WORKER_RECYCLE_RSS_MIB,
+        GO_PDF_WORKER_HARD_RSS_MIB: process.env.GO_PDF_WORKER_HARD_RSS_MIB,
+        PDFIUM_LIBRARY: process.env.PDFIUM_LIBRARY,
+        SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+        SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+        TMPDIR: process.env.TMPDIR,
         GO_PROCESSOR_TOKEN: token,
         GO_PROCESSOR_PAGE_CACHE: cacheDirectory,
         GO_RESPONSE_BUFFER_MIB: process.env.GO_RESPONSE_BUFFER_MIB ?? String(Math.max(64, Math.min(512, Math.floor(totalmem() / (16 * 1024 * 1024))))),
@@ -148,23 +156,50 @@ export async function startGoProcessor(
         sessions.set(id, createGoProcessingSession(context, options, directory));
         // Long-lived control requests must not consume Bun fetch's shared 256-request
         // allowance. Model traffic is separately bounded by the Go transport.
-        await new Promise<void>((resolve, reject) => {
-          const request = httpRequest(`${origin}/run`, {
-            agent: runConnections,
-            method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-            signal: context.signal,
-          }, (response) => {
-            response.on("error", reject);
-            response.on("end", () => {
-              if (response.statusCode === 200) resolve();
-              else reject(new Error("Go processor interrupted; durable recovery will resume unfinished work"));
-            });
-            response.resume();
-          });
+        const result = Promise.withResolvers<void>();
 
-          request.on("error", reject);
-          request.end(JSON.stringify({ bridge: `http://127.0.0.1:${bridge.port}/${id}`, token, workspace: context.job.workspace_id, directory }));
+        const networkFailure = (error: Error) => {
+          // A broken socket during cancellation is not an acknowledgement.
+          if (!context.signal.aborted) result.reject(error);
+        };
+
+        const request = httpRequest(`${origin}/run`, {
+          agent: runConnections,
+          method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "transfer-encoding": "chunked" },
+        }, (response) => {
+          if (!request.writableEnded) request.end();
+          response.on("error", networkFailure);
+          response.on("end", () => {
+            if (response.statusCode === 200) result.resolve();
+            else result.reject(new Error("Go processor interrupted; durable recovery will resume unfinished work"));
+          });
+          response.resume();
         });
+
+        let cancellationTimeout: ReturnType<typeof setTimeout> | undefined;
+
+        const cancel = () => {
+          // Keep the bridge and response open so Go can settle receipts and
+          // acknowledge that it has unwound the provider call.
+          cancellationTimeout = setTimeout(() => {
+            const error = new Error("Go processor cancellation timed out");
+            request.destroy(error);
+            result.reject(error);
+          }, 6_000);
+
+          if (!request.writableEnded) request.end();
+        };
+
+        request.on("error", networkFailure);
+        request.write(JSON.stringify({ bridge: `http://127.0.0.1:${bridge.port}/${id}`, token, workspace: context.job.workspace_id, directory }) + "\n");
+        context.signal.addEventListener("abort", cancel, { once: true });
+
+        try {
+          await result.promise;
+        } finally {
+          clearTimeout(cancellationTimeout);
+          context.signal.removeEventListener("abort", cancel);
+        }
       } catch (error) {
         // Socket failure can precede Bun's child-exit notification. Observe that
         // notification before the queue can immediately attempt durable recovery.

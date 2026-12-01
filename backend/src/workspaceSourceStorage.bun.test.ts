@@ -3,7 +3,8 @@ import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/
 import { readJobAdmission } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
@@ -12,7 +13,7 @@ import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
@@ -67,7 +68,7 @@ async function harness({
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     await lease.store.createTemplate({
@@ -103,9 +104,9 @@ async function harness({
   };
 
   const sourceStorage: LocalSourceStorageConfiguration = installationBucket
-    ? { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: overridesEnabled, s3: installation }
+    ? { originalRetentionEnabled: true, workspaceOverridesEnabled: overridesEnabled }
     : // Installers write SOURCE_ORIGINAL_RETENTION_ENABLED=false with no store; Workspace buckets still retain.
-      { provider: "none", originalRetentionEnabled: false, workspaceOverridesEnabled: overridesEnabled };
+      { originalRetentionEnabled: false, workspaceOverridesEnabled: overridesEnabled };
 
   const createdStores: string[] = [];
 
@@ -122,7 +123,7 @@ async function harness({
     },
   });
 
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -146,8 +147,7 @@ async function harness({
       workspaceControl,
       destinations,
       manifest,
-      installationProvider: sourceStorage.provider,
-      overridesEnabled: () => overridesEnabled,
+        overridesEnabled: () => overridesEnabled,
       resolveAddresses,
       probe,
     }),
@@ -225,7 +225,7 @@ async function harness({
     );
 
   const retainedKey = async (jobId: string) => {
-    const current = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
     try {
       return (await current.store.getRetainedSourceFile(jobId))!.retained_object_key!;
@@ -391,7 +391,7 @@ test("a member removed or demoted while the bucket test runs cannot save it", as
     h.workspace.role = "member";
   };
 
-  const saved = await h.save(bucketSettings("http://storage.internal:9000"), { "if-none-match": "*" });
+  const saved = await h.save(bucketSettings("https://storage.internal:9000"), { "if-none-match": "*" });
   expect(await errorCode(saved)).toBe("insufficient_workspace_role");
   expect(await h.destinations.current(WORKSPACE_ID)).toBeNull();
 });
@@ -429,12 +429,12 @@ test("link-local and cloud metadata endpoints are refused before any request is 
   const h = await harness({ resolveAddresses: async () => ["169.254.169.254"] });
 
   for (const endpoint of [
-    "http://storage.example.test:9000",
-    "http://169.254.169.254",
-    "http://metadata.google.internal",
-    "http://[fe80::1]:9000",
-    "http://[::ffff:169.254.169.254]",
-    "http://[fd20:ce::254]",
+    "https://storage.example.test:9000",
+    "https://169.254.169.254",
+    "https://metadata.google.internal",
+    "https://[fe80::1]:9000",
+    "https://[::ffff:169.254.169.254]",
+    "https://[fd20:ce::254]",
   ]) {
     expect(await errorCode(await h.save(bucketSettings(endpoint), { "if-none-match": "*" }))).toBe(
       "source_storage_endpoint_blocked",
@@ -449,14 +449,14 @@ test("link-local and cloud metadata endpoints are refused before any request is 
 
   expect(
     await errorCode(
-      await virtualHosted.save(bucketSettings("http://storage.example.test:9000", { force_path_style: false }), {
+      await virtualHosted.save(bucketSettings("https://storage.example.test:9000", { force_path_style: false }), {
         "if-none-match": "*",
       }),
     ),
   ).toBe("source_storage_endpoint_blocked");
   expect(
     await errorCode(
-      await virtualHosted.save(bucketSettings("http://storage.example.test:9000", { force_path_style: true }), {
+      await virtualHosted.save(bucketSettings("https://storage.example.test:9000", { force_path_style: true }), {
         "if-none-match": "*",
       }),
     ),
@@ -464,7 +464,7 @@ test("link-local and cloud metadata endpoints are refused before any request is 
 
   expect(isBlockedAddress("::ffff:169.254.10.1")).toBe(true);
   // URL rewrites embedded IPv4 as hex, so every IPv4-in-IPv6 spelling must be decoded.
-  expect(new URL("http://[::ffff:169.254.169.254]").hostname).toBe("[::ffff:a9fe:a9fe]");
+  expect(new URL("https://[::ffff:169.254.169.254]").hostname).toBe("[::ffff:a9fe:a9fe]");
   expect(isBlockedAddress("::ffff:a9fe:a9fe")).toBe(true);
   expect(isBlockedAddress("0:0:0:0:0:ffff:a9fe:a9fe")).toBe(true);
   expect(isBlockedAddress("::ffff:0:a9fe:a9fe")).toBe(true);
@@ -642,6 +642,7 @@ test("an unreachable Workspace bucket does not hold up cleanup or reads for the 
   const tenant = fakeBucket();
   const installationJob = await h.submit();
   const installationKey = await h.retainedKey(installationJob);
+  const liveInstallationKey = await h.retainedKey(await h.submit());
   expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
   const tenantJobs = [await h.submit(), await h.submit()];
   tenant.state.down = true;
@@ -662,14 +663,14 @@ test("an unreachable Workspace bucket does not hold up cleanup or reads for the 
     ownerKind: "job",
     ownerId: "job_held",
   });
-  const tenantReads = await Promise.all(Array.from({ length: 8 }, () => h.sourceObjects.acquireRead("tenant/held.pdf")));
+  const tenantReads = await Promise.all(Array.from({ length: 8 }, () => h.sourceObjects.acquireRead("tenant/held.pdf", WORKSPACE_ID)));
   expect(tenantReads.every(Boolean)).toBe(true);
-  expect(await h.sourceObjects.acquireRead("tenant/held.pdf")).toBeNull();
-  const installationRead = await h.sourceObjects.acquireRead(installationKey);
+  expect(await h.sourceObjects.acquireRead("tenant/held.pdf", WORKSPACE_ID)).toBeNull();
+  const installationRead = await h.sourceObjects.acquireRead(liveInstallationKey, WORKSPACE_ID);
   expect(installationRead).not.toBeNull();
   installationRead?.();
   tenantReads[0]?.();
-  expect(await h.sourceObjects.acquireRead("tenant/held.pdf")).not.toBeNull();
+  expect(await h.sourceObjects.acquireRead("tenant/held.pdf", WORKSPACE_ID)).not.toBeNull();
 });
 
 test("Workspace erasure retires its buckets, cleanup still empties them, and their credentials are then forgotten", async () => {
@@ -729,6 +730,21 @@ test("Workspace erasure retires its buckets, cleanup still empties them, and the
   expect(pending).toBe(false);
 });
 
+test("retained objects require matching Workspace ownership and an existing manifest entry", async () => {
+  const h = await harness();
+  const key = await h.retainedKey(await h.submit());
+  const mismatch = await h.sourceObjects.storeFor(INSTALLATION_DESTINATION_ID, "another-workspace");
+  await expect(mismatch.delete(key)).rejects.toThrow("missing from storage");
+  await expect(h.sourceObjects.store.open(key, "another-workspace")).rejects.toThrow("missing from storage");
+  expect((await h.sourceObjects.store.open(key, WORKSPACE_ID)).size).toBeGreaterThan(0);
+
+  await h.manifest.markDeleting({ objectKey: key, workspaceId: WORKSPACE_ID });
+  await h.manifest.remove({ objectKey: key });
+  expect(h.installationS3.objects.has(key)).toBe(true);
+  await expect(h.sourceObjects.acquireRead(key, WORKSPACE_ID)).rejects.toThrow("missing from storage");
+  await expect(h.sourceObjects.store.open(key, WORKSPACE_ID)).rejects.toThrow("missing from storage");
+});
+
 test("with Workspace storage turned off, saved buckets serve existing originals but take no new ones", async () => {
   const h = await harness();
   const tenant = fakeBucket();
@@ -758,6 +774,6 @@ test("with Workspace storage turned off, saved buckets serve existing originals 
   });
 
   expect((await disabled.destinationFor(WORKSPACE_ID))?.id).toBe(INSTALLATION_DESTINATION_ID);
-  const original = await disabled.store.open(await h.retainedKey(tenantJob));
+  const original = await disabled.store.open(await h.retainedKey(tenantJob), WORKSPACE_ID);
   expect(original.size).toBeGreaterThan(0);
 });

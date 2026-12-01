@@ -1,8 +1,10 @@
+import { useMaintenance } from "../../lib/maintenance";
 import React from "react";
 import { CheckboxField } from "../ui/Field.jsx";
 import { Button } from "../ui/Button.jsx";
 
 export function WorkspaceDocumentProcessingSettings({ controller }) {
+  const maintenance = useMaintenance();
   const { settings, loading, saving, error, canManage } = controller;
   const splitting = settings?.enable_smart_splitting === true;
 
@@ -24,14 +26,14 @@ export function WorkspaceDocumentProcessingSettings({ controller }) {
           label="Enable smart splitting"
           description="Split PDFs into documents and extract each one. Adds processing time and model usage."
           checked={splitting}
-          disabled={!settings || !canManage || loading || saving}
+          disabled={maintenance || !settings || !canManage || loading || saving}
           onChange={(checked) => void controller.update("enable_smart_splitting", checked)}
         />
         <CheckboxField
           label="Exclude blank pages"
           description="Skip blank pages when splitting."
           checked={settings?.exclude_blank_pages === true}
-          disabled={!settings || !canManage || loading || saving || !splitting}
+          disabled={maintenance || !settings || !canManage || loading || saving || !splitting}
           onChange={(checked) => void controller.update("exclude_blank_pages", checked)}
         />
       </div>

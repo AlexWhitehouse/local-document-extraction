@@ -98,7 +98,7 @@ export function CandidateTrial({ evaluation, trial, labelFor, onKeep, onRemove, 
         <Callout
           tone="info"
           action={
-            <Button variant="secondary" onClick={onRun}>
+            <Button variant="secondary" requiresWrite onClick={onRun}>
               Run copy
             </Button>
           }

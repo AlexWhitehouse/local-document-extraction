@@ -52,8 +52,7 @@ import type { WorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 
 const DEFAULT_JOB_PAGE_SIZE = 50;
 
-const NO_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
-  provider: "none",
+const DEFAULT_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
   originalRetentionEnabled: false,
   workspaceOverridesEnabled: false,
 };
@@ -61,6 +60,7 @@ const NO_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
 export function createLocalApplication({
   auth,
   diagnostics,
+  installationStatus,
   evaluationDocuments,
   evaluations,
   jobPageSize = DEFAULT_JOB_PAGE_SIZE,
@@ -73,7 +73,7 @@ export function createLocalApplication({
   productStoreRegistry,
   scheduleQueuedJob = async () => {},
   sourceFileStore,
-  sourceStorage = NO_SOURCE_STORAGE,
+  sourceStorage = DEFAULT_SOURCE_STORAGE,
   sourceStorageDestinations,
   sourceStorageControl,
   sourceObjects,
@@ -83,7 +83,6 @@ export function createLocalApplication({
   workspaceDeletion,
   documentDeletion,
   workspaceProductOperations,
-  readSharedProcessingSettings,
   submissionAdmission,
   mcpOperationLeases,
 }: {
@@ -92,6 +91,7 @@ export function createLocalApplication({
   evaluationDocuments?: { handle(request: Request): Promise<Response> };
   auth?: LocalAuth;
   diagnostics?: () => JsonObject | Promise<JsonObject>;
+  installationStatus?: () => Promise<JsonObject>;
   jobPageSize?: number;
   maxSourceFileBytes?: number;
   maxJsonRequestBytes?: number;
@@ -115,10 +115,9 @@ export function createLocalApplication({
   workspaceDeletion?: LocalWorkspaceDeletion;
   documentDeletion?: ProductServices["documentDeletion"];
   workspaceProductOperations?: LocalWorkspaceProductOperations;
-  readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   mcpOperationLeases?: McpOperationLeases;
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
-} = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem): Promise<void> } {
+} = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
@@ -146,9 +145,7 @@ export function createLocalApplication({
     }
   }
 
-  const mcpStaging = product?.sourceFileStore.staging;
-
-  const mcpApplication = product && auth?.mcp && mcpStaging && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: mcpStaging, leases: mcpOperationLeases, runtime: {
+  const mcpApplication = product && auth?.mcp && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: product.sourceFileStore.staging, leases: mcpOperationLeases, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
@@ -220,6 +217,23 @@ export function createLocalApplication({
       return Response.json(health);
     }
 
+    if (request.method === "GET" && pathname === "/v1/admin/installation" && auth && installationStatus) {
+      const headers = { "cache-control": "no-store" };
+
+      try {
+        const session = await auth.getSession(request);
+
+        if (!session) return errorResponse(401, "unauthorized", "Authentication required", headers);
+
+        if (session.role !== "admin" || session.impersonatedBy)
+          return errorResponse(403, "forbidden", "Application admin access is required", headers);
+
+        return Response.json(await installationStatus(), { headers });
+      } catch {
+        return errorResponse(503, "machine_unavailable", "Installation status is temporarily unavailable", headers);
+      }
+    }
+
     const costsMatch = pathname.match(/^\/v1\/workspaces\/([^/]+)\/costs\/(overview|documents|export)(?:\/([^/]+))?$/);
 
     if (costsMatch && (!costsMatch[3] || costsMatch[2] === "documents")) {
@@ -247,7 +261,6 @@ export function createLocalApplication({
         auth: product.auth,
         workspaceControl: product.workspaceControl,
         access: product.access,
-        readSharedSettings: readSharedProcessingSettings,
       });
     }
 
@@ -629,14 +642,6 @@ async function handleControlRequest(
       const { disabled } = await readJsonObject(request);
 
       if (!isBoolean(disabled)) return errorResponse(400, "invalid_source_retention", "disabled must be true or false");
-
-      if (disabled === false && (await sourceStorage(workspaceId)).provider === "none") {
-        return errorResponse(
-          409,
-          "source_storage_not_configured",
-          "This installation has no storage configured for original documents",
-        );
-      }
 
       await workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled });
       const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });

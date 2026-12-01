@@ -38,3 +38,21 @@ describe("describeError", () => {
     expect(describeError(new TypeError("Failed to fetch"))).toMatch(/can't be reached|offline/);
   });
 });
+
+it.each([
+  [503, "maintenance", /maintenance/],
+  [503, "machine_unavailable", /temporarily unavailable/],
+  [503, "release_mismatch", /needs an update/],
+  [503, "runtime_starting", /starting/],
+  [503, "source_storage_unavailable", /original file/],
+  [503, "workspace_product_store_busy", /workspace is busy/],
+  [503, "local_product_store_unavailable", /workspace is temporarily unavailable/],
+  [503, "local_runtime_shutting_down", /shutting down/],
+  [503, "export_capacity_unavailable", /exports are running/],
+  [503, "packet_preview_busy", /preview is busy/],
+  [409, "workspace_deleting", /workspace is being deleted/],
+  [409, "job_deleting", /document is being deleted/],
+  [503, "unrecognised", /temporarily unavailable/],
+])("explains %s %s without exposing the server message", (status, code, message) => {
+  expect(describeError({ status, code, message: "<html>Server error</html>" })).toMatch(message);
+});

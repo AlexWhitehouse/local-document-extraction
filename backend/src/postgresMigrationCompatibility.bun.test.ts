@@ -35,12 +35,27 @@ test.each([
   "ALTER TABLE jobs ADD COLUMN new_value text NOT NULL DEFAULT NULL",
   "ALTER TABLE jobs ADD COLUMN new_value text, DROP COLUMN status",
   "CREATE UNIQUE INDEX unique_status ON jobs (status)",
+  "DROP INDEX idx_jobs_created_id",
   "UPDATE jobs SET status = 'queued'; DROP TABLE jobs",
   "TRUNCATE jobs",
   "DO $$ BEGIN EXECUTE 'DROP TABLE jobs'; END $$",
 ])("expand migrations reject %s", (statement) => {
   expect(() => checkRollingMigration({ version: 26, kind: "expand", statements: [statement] }))
     .toThrow("outside the expand policy");
+});
+
+test("an expansion can replace an auxiliary index only after declaring its replacement", () => {
+  const migration = {
+    version: 26, kind: "expand",
+    statements: ["CREATE INDEX next_index ON jobs (id)"],
+    replaceIndex: { oldIndex: "old_index", newIndex: "next_index" },
+  } satisfies RollingPostgresMigration;
+
+  expect(() => checkRollingMigration(migration)).not.toThrow();
+  expect(() => checkRollingMigration({ ...migration, statements: [] })).toThrow("outside the expand policy");
+  expect(() => checkRollingMigration({
+    ...migration, replaceIndex: { oldIndex: "one; DROP TABLE jobs", newIndex: "next_index" },
+  })).toThrow("outside the expand policy");
 });
 
 test("a contract must follow the recorded retirement and keep its supported predecessor working", () => {

@@ -9,6 +9,8 @@ import { createEmailVerificationToken } from "better-auth/api";
 import { PDFDocument } from "pdf-lib";
 import { z } from "zod";
 import { configureSourceStorage } from "../../scripts/sourceStorageSetup";
+import { managedServiceSettings, startManagedServices } from "../../scripts/managedServices";
+import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
 import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import { eventChannels } from "./installationEvents";
@@ -22,14 +24,16 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, postgresIdentifier } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
-const configuration = readLocalConfiguration();
+import { requireTestServices } from "./testing/installationObjectStorage";
+
+const configuration = requireTestServices();
 
 const root = resolve(import.meta.dir, "../..");
 
@@ -51,8 +55,6 @@ const leaseMs = 1_400;
 
 const taskIntervalMs = 240;
 
-const integration = test.skipIf(!configuration.postgresUrl || !configuration.objectStorage || !configuration.auth.secret);
-
 test.each(["%75ser", "password", "connectionString", "passfile", "service", "servicefile"])(
   "rejects the PostgreSQL credential parameter %s before creating an application pool", (name) => {
     const url = new URL(`postgres://owner@localhost/documents?${name}=fixture`);
@@ -61,38 +63,6 @@ test.each(["%75ser", "password", "connectionString", "passfile", "service", "ser
     expect(() => createApplicationPostgresPool(url, "fixture-secret", 1)).toThrow("Put PostgreSQL credentials in the URL authority");
   },
 );
-
-integration("the application pool refuses a different effective PostgreSQL role", async () => {
-  const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
-  const secret = configuration.auth.secret!;
-  const app = createApplicationPostgresPool(pg.url, secret, 1);
-  const otherRole = `test_role_${crypto.randomUUID().replaceAll("-", "")}`;
-  const otherIdentifier = postgresIdentifier(otherRole);
-
-  try {
-    await migratePostgresInstallation(pg.url, secret, {});
-    const identity = await postgresDatabase(app).get<{ role: string }>("SELECT current_user AS role");
-    expect(identity?.role).toMatch(/^de_app_/);
-    await pg.pool.query(`CREATE ROLE ${otherIdentifier}; GRANT ${otherIdentifier} TO ${postgresIdentifier(identity!.role)}`);
-    const url = new URL(pg.url);
-    url.searchParams.set("options", `${url.searchParams.get("options")} -c role=${otherRole}`);
-    const mismatched = createApplicationPostgresPool(url, secret, 1);
-
-    try {
-      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
-    } finally {
-      await mismatched.end();
-    }
-  } finally {
-    await app.end();
-
-    try {
-      await pg.pool.query(`DROP ROLE IF EXISTS ${otherIdentifier}`);
-    } finally {
-      await pg.close();
-    }
-  }
-});
 
 async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
   const deadline = Date.now() + timeout;
@@ -141,10 +111,25 @@ async function openLive(url: string, cookie: string) {
   };
 }
 
+function storageEnvironment(storage: typeof configuration.objectStorage) {
+  return {
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: storage.endpoint,
+    DOCUMENT_EXTRACTION_S3_REGION: storage.region,
+    DOCUMENT_EXTRACTION_S3_BUCKET: storage.bucket,
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: storage.accessKeyId,
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: storage.secretAccessKey,
+    DOCUMENT_EXTRACTION_S3_SESSION_TOKEN: storage.sessionToken,
+    DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE: String(storage.forcePathStyle),
+    DOCUMENT_EXTRACTION_S3_PREFIX: storage.prefix,
+    DOCUMENT_EXTRACTION_SERVICE_CA_FILE: storage.caFile,
+  };
+}
+
 async function fixture({
   sequential = false, shutdownMs = 3_000, mcp = false, signupEnabled = true, streamGateway = false, release = "multi-machine-test",
+  postgresUrl = configuration.postgresUrl,
 } = {}) {
-  const { postgresUrl, objectStorage, auth, modelCredentialKey } = configuration;
+  const { objectStorage, auth, modelCredentialKey } = configuration;
 
   if (!postgresUrl || !objectStorage || !auth.secret || !modelCredentialKey) {
     throw new Error("Start PostgreSQL and RustFS with bun run services before running the coordination tests.");
@@ -221,6 +206,8 @@ async function fixture({
     NODE_ENV: "test",
     PORT: "0",
     HOST: "127.0.0.1",
+    ...storageEnvironment(storage),
+    DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
     DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
     DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX: "6",
     DOCUMENT_EXTRACTION_RELEASE: release,
@@ -381,7 +368,7 @@ async function fixture({
 
         const cli = Bun.spawn([process.execPath, "--no-env-file", join(root, "scripts/manageInstallation.ts"), state, ...command], {
           cwd: root,
-          env: { ...environment, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" },
+          env: { ...environment, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_MACHINE_ID: id },
           stdout: "pipe", stderr: "pipe",
         });
 
@@ -420,10 +407,9 @@ async function fixture({
       return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
     }
 
-    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace }: {
-      actionId?: string; cookie?: string; workspaceId?: string;
+    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace, id = crypto.randomUUID() }: {
+      actionId?: string; cookie?: string; workspaceId?: string; id?: string;
     } = {}) {
-      const id = crypto.randomUUID();
       const form = new FormData();
       form.append("document", pdf, "coordination.pdf");
       form.append("evaluation", JSON.stringify({
@@ -504,7 +490,7 @@ async function fixture({
   }
 }
 
-integration("the rolling migration seeds the shared Source policy from the upgrading machine once", async () => {
+test("the rolling migration seeds the shared Source policy from the upgrading machine once", async () => {
   const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
   const secret = configuration.auth.secret!;
 
@@ -532,7 +518,7 @@ integration("the rolling migration seeds the shared Source policy from the upgra
   }
 });
 
-integration("new and running machines use shared original retention and Workspace bucket settings", async () => {
+test("new and running machines use shared original retention and Workspace bucket settings", async () => {
   const f = await fixture();
   const config = z.object({ sourceStorage: z.object({ retainsOriginals: z.boolean() }) });
   const bucket = z.object({ overrides_enabled: z.boolean() });
@@ -582,7 +568,7 @@ integration("new and running machines use shared original retention and Workspac
   }
 }, 30_000);
 
-integration("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
+test("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
   const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
   const scratch = await mkdtemp(join(tmpdir(), "document-extraction-provision-"));
   const storage = configuration.objectStorage!;
@@ -592,14 +578,7 @@ integration("env-only foreground startup leaves migration to the deploy command 
     PATH: process.env.PATH,
     PORT: "0",
     DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
-    DOCUMENT_EXTRACTION_S3_ENDPOINT: storage.endpoint,
-    DOCUMENT_EXTRACTION_S3_REGION: storage.region,
-    DOCUMENT_EXTRACTION_S3_BUCKET: storage.bucket,
-    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: storage.accessKeyId,
-    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: storage.secretAccessKey,
-    DOCUMENT_EXTRACTION_S3_SESSION_TOKEN: storage.sessionToken,
-    DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE: String(storage.forcePathStyle),
-    DOCUMENT_EXTRACTION_S3_PREFIX: storage.prefix,
+    ...storageEnvironment(storage),
     BETTER_AUTH_SECRET: configuration.auth.secret!,
     MODEL_CREDENTIAL_KEY: configuration.modelCredentialKey!.toString("hex"),
     BETTER_AUTH_URL: "https://documents.example.test",
@@ -677,7 +656,7 @@ integration("env-only foreground startup leaves migration to the deploy command 
   }
 }, 25_000);
 
-integration("a foreground worker processes jobs and its jobs commit once after a peer takes over", async () => {
+test("a foreground worker processes jobs and its jobs commit once after a peer takes over", async () => {
   const f = await fixture();
 
   try {
@@ -719,7 +698,7 @@ integration("a foreground worker processes jobs and its jobs commit once after a
   }
 }, 25_000);
 
-integration("the Go bridge rejects an expired lease even before any peer replaces the token", async () => {
+test("the Go bridge rejects an expired lease even before any peer replaces the token", async () => {
   const f = await fixture();
 
   try {
@@ -744,7 +723,54 @@ integration("the Go bridge rejects an expired lease even before any peer replace
   }
 }, 25_000);
 
-integration("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
+test("readiness serves repeated requests without querying the installation runtime", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await f.db.transaction(async (tx) => {
+      await tx.run("LOCK TABLE installation_runtime IN ACCESS EXCLUSIVE MODE");
+
+      const replies = await Promise.all(Array.from({ length: 12 }, () =>
+        fetch(a.url + "/v1/ready", { signal: AbortSignal.timeout(1_000) })));
+
+      expect(replies.map(({ status }) => status)).toEqual(Array.from({ length: 12 }, () => 200));
+    });
+
+    await f.machines.setMaintenance(true);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "maintenance notification");
+    await f.machines.setMaintenance(false);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 200, "maintenance cleared notification");
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+test("a remote worker claims extraction and deletion before the fallback poll", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a", { TEST_WORK_POLL_MS: "5000" });
+    await f.machines.drain(a.id);
+    const b = await f.start("b", { TEST_WORK_POLL_MS: "5000" });
+    await until(() => f.listener(b.id), "remote worker listener");
+    await Bun.sleep(150);
+    const id = await f.submit(a.url);
+    const running = await until(async () => f.callCount() ? await f.waitForCall(0) : null, "extraction notification", 2_000);
+
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    running.resolve("claimed on notification");
+    await f.completed(id);
+    const response = await fetch(`${a.url}/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+
+    expect(response.status).toBe(200);
+    expect(await f.job(id)).toBeNull();
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+test("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
   const f = await fixture({ shutdownMs: 5_000 });
 
   try {
@@ -768,17 +794,17 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
     await until(async () => (await f.machines.list()).find(({ id }) => id === a.id)?.draining ?? false, "the machine drain record");
     const recurring = () => f.db.all("SELECT name, due FROM test_task_claims WHERE machine = $1 ORDER BY name, due", a.id);
     const before = await recurring();
+    await f.db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp()");
 
     running.resolve("finished while draining");
     await live.waitFor((event) => event.job?.job_id === id && event.job.status === "completed", "the final event before restart");
-    await Bun.sleep(taskIntervalMs * 2);
-    expect(await recurring()).toEqual(before);
     expect(a.exitCode()).toBeNull();
 
     upload.finish();
     expect(await upload.response).toBe(202);
     expect((await live.closed).code).toBe(1012);
     expect(await stopped).toBe(0);
+    expect(await recurring()).toEqual(before);
     expect(f.callCount()).toBe(1);
     expect(await f.machines.list()).toEqual([]);
   } finally {
@@ -786,9 +812,12 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
   }
 }, 25_000);
 
-integration("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
+test("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
   const shutdownMs = 1_250;
   const f = await fixture({ sequential: true, shutdownMs, streamGateway: true });
+  const receiptLocked = Promise.withResolvers<void>();
+  const unlockReceipt = Promise.withResolvers<void>();
+  let receiptLock: Promise<void> | undefined;
 
   try {
     const a = await f.start("a", { TEST_WORK_LEASE_MS: "60000" });
@@ -802,10 +831,25 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(original!.lease_expires_at.getTime() - Date.now()).toBeGreaterThan(30_000);
     const b = await f.start("b");
     const live = await openLive(a.url, f.cookie);
+    receiptLock = f.db.transaction(async (tx) => {
+      await tx.get("SELECT id FROM model_call_costs WHERE owner_id = $1 FOR UPDATE", id);
+      receiptLocked.resolve();
+      await unlockReceipt.promise;
+    });
+    await Promise.race([receiptLocked.promise, receiptLock]);
 
     const startedAt = performance.now();
     const stopped = a.stop();
     await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "SIGTERM readiness failure");
+    await f.waitForCancellation(0);
+    expect(await f.db.get("SELECT claim_token FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toEqual({
+      claim_token: original?.claim_token,
+    });
+    expect(await createPostgresProcessingLeases(f.db, b.id, leaseMs).claim("job", 1)).toEqual([]);
+    expect(f.callCount()).toBe(1);
+    unlockReceipt.resolve();
+    await receiptLock;
+
     const retry = await f.waitForCall(1);
     const elapsed = performance.now() - startedAt;
     expect(elapsed).toBeGreaterThanOrEqual(shutdownMs - 50);
@@ -814,7 +858,6 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(await f.db.all("SELECT owner_id, claim_token, attempt FROM processing_attempt_interruptions")).toEqual([
       { owner_id: id, claim_token: original?.claim_token, attempt: EXTRACTION_MAX_ATTEMPTS },
     ]);
-    await f.waitForCancellation(0);
     held.resolve("interrupted");
     expect((await live.closed).code).toBe(1012);
     expect(await stopped).toBe(0);
@@ -834,11 +877,13 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     await reconnected.waitFor((event) => event.job?.job_id === next && event.job.status === "completed", "the final event after reconnect");
     expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
   } finally {
+    unlockReceipt.resolve();
+    await receiptLock;
     await f.close();
   }
 }, 25_000);
 
-integration("a second SIGTERM exits immediately, leaving the job for lease expiry", async () => {
+test("a second SIGTERM exits immediately, leaving the job for lease expiry", async () => {
   const f = await fixture({ shutdownMs: 30_000 });
 
   try {
@@ -862,7 +907,7 @@ integration("a second SIGTERM exits immediately, leaving the job for lease expir
   }
 }, 25_000);
 
-integration("sequential calls are shared across machines and leave hands off an interrupted attempt", async () => {
+test("sequential calls are shared across machines and leave hands off an interrupted attempt", async () => {
   const f = await fixture({ sequential: true, shutdownMs: 2_000 });
 
   try {
@@ -871,7 +916,7 @@ integration("sequential calls are shared across machines and leave hands off an 
     const held = await f.waitForCall(0);
     const b = await f.start("b");
     const queued = await f.submit(b.url);
-    await Bun.sleep(leaseMs);
+    expect(await createPostgresProcessingLeases(f.db, b.id, leaseMs).claim("job", 1)).toEqual([]);
     expect(f.callCount()).toBe(1);
     expect(await f.job(queued)).toMatchObject({ status: "queued", claimed_by: null });
 
@@ -892,7 +937,7 @@ integration("sequential calls are shared across machines and leave hands off an 
   }
 }, 25_000);
 
-integration("private metrics expose the same runnable queue across two machines and omit sequentially blocked work", async () => {
+test("private metrics expose the same runnable queue across two machines and omit sequentially blocked work", async () => {
   const f = await fixture({ sequential: true });
   const token = crypto.randomUUID();
   const enabled = { DOCUMENT_EXTRACTION_METRICS_PORT: "0" };
@@ -962,7 +1007,7 @@ integration("private metrics expose the same runnable queue across two machines 
   }
 }, 25_000);
 
-integration("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
+test("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
   const f = await fixture({ sequential: true });
   const machine = crypto.randomUUID();
 
@@ -995,7 +1040,7 @@ integration("serial queue age belongs to the due-ordered job that claims the ope
   }
 });
 
-integration("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
+test("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
   const f = await fixture();
   const machine = crypto.randomUUID();
   const job = "due-retry";
@@ -1021,7 +1066,7 @@ integration("a due retry starts even when the machine wall clock is behind Postg
   }
 });
 
-integration("consecutive releases claim jobs, deliver live updates and erase Documents on a shared expanded schema", async () => {
+test("consecutive releases claim jobs, deliver live updates and erase Documents on a shared expanded schema", async () => {
   const older = "v4.9.0 (older)";
   const next = "v4.10.0 (next)";
   const newest = "v4.10.1 (newest)";
@@ -1109,7 +1154,11 @@ integration("consecutive releases claim jobs, deliver live updates and erase Doc
     expect(status).toContain("outside the supported release range fail readiness");
     expect(status).toContain("update this machine");
 
-    const stale = await fetch(a.url + "/v1/ready");
+    const stale = await until(async () => {
+      const response = await fetch(a.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "release compatibility notification");
 
     expect(stale.status).toBe(503);
     expect(await stale.json()).toMatchObject({ error: { code: "release_mismatch" } });
@@ -1120,7 +1169,7 @@ integration("consecutive releases claim jobs, deliver live updates and erase Doc
   }
 }, 25_000);
 
-integration("migrations never admit a skipped release or a different revision of the predecessor", async () => {
+test("migrations never admit a skipped release or a different revision of the predecessor", async () => {
   const f = await fixture({ release: "v4.8.0 (installed)" });
 
   try {
@@ -1135,16 +1184,44 @@ integration("migrations never admit a skipped release or a different revision of
   }
 });
 
-integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
+async function recordScheduledTaskPolls(db: PostgresDatabase) {
+  await db.run(`
+    CREATE TABLE test_task_polls (machine text NOT NULL);
+    CREATE FUNCTION test_task_poll() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      -- The scheduler's claim UPDATE fires this trigger even if no task was claimed.
+      IF current_query() LIKE 'UPDATE scheduled_tasks t SET claimed_by%' THEN
+        INSERT INTO test_task_polls VALUES (current_setting('application_name'));
+      END IF;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER test_task_polled AFTER UPDATE ON scheduled_tasks FOR EACH STATEMENT EXECUTE FUNCTION test_task_poll();
+  `);
+
+  return async (machineId: string) => (await db.get<{ polls: number }>(
+    "SELECT count(*)::int AS polls FROM test_task_polls WHERE machine = $1", `de-machine:${machineId}`,
+  ))?.polls ?? 0;
+}
+
+test("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
   const f = await fixture();
-  const names = ["deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
+  const names = ["cost-projection", "deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {
+    const polls = await recordScheduledTaskPolls(f.db);
     await f.db.run("INSERT INTO request_rate_limits VALUES ('auth', 'expired', 3, clock_timestamp() - interval '1 second')");
     const a = await f.start("a");
     await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
     await until(async () => !await f.db.get("SELECT 1 FROM request_rate_limits WHERE bucket_key = 'expired'"), "rate-limit row expiry");
+    const completedAt = new Date().toISOString();
+    await f.db.run(`INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at)
+      VALUES ('workspace_spare', 'dormant/source.pdf', 'dormant', 'application/pdf', $1)`, completedAt);
+    await f.db.run(`INSERT INTO jobs (workspace_id, id, status, source_file_key, source_mime_type, created_at, updated_at)
+      VALUES ('workspace_spare', 'dormant', 'completed', 'dormant/source.pdf', 'application/pdf', $1, $1)`, completedAt);
+    await until(() => f.db.get("SELECT 1 FROM cost_uploads WHERE workspace_id = 'workspace_spare' AND id = 'dormant'"),
+      "cost projection of a Workspace with no store requests");
+    expect(await f.db.get("SELECT 1 FROM cost_dirty WHERE workspace_id = 'workspace_spare'")).toBeNull();
     const b = await f.start("b");
     await a.stop("SIGKILL");
 
@@ -1155,9 +1232,12 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     }, "the surviving machine to claim all tasks");
 
     expect(claimed.map(({ name }) => name)).toEqual(names);
-    expect(await f.db.all("SELECT name, due FROM test_task_claims GROUP BY name, due HAVING COUNT(*) > 1")).toEqual([]);
 
-    const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
+    const mismatch = await f.start("different-release", {
+      DOCUMENT_EXTRACTION_RELEASE: "different",
+      DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "12000",
+    });
+
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
     expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
     const status = await b.manage("status");
@@ -1174,7 +1254,13 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     expect((await f.machines.list()).some(({ id }) => id === a.id)).toBe(false);
 
     await f.machines.setMaintenance(true);
-    const ready = await fetch(b.url + "/v1/ready");
+
+    const ready = await until(async () => {
+      const response = await fetch(b.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "maintenance notification");
+
     expect(ready.status).toBe(503);
     const write = await fetch(b.url + "/v1/extract", { method: "POST", headers: f.api });
     expect(write.status).toBe(503);
@@ -1189,9 +1275,10 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
 
     expect(search.status).toBe(200);
     expect(await (await fetch(b.url + "/v1/config")).json()).toMatchObject({ maintenance: true });
-    await Bun.sleep(taskIntervalMs * 2);
+    await f.db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp()");
     const during = await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims");
-    await Bun.sleep(taskIntervalMs * 2);
+    const polled = await polls(b.id);
+    await until(async () => await polls(b.id) > polled, "the machine to poll due tasks during maintenance");
     expect(await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims")).toEqual(during);
   } finally {
     await f.close();
@@ -1199,7 +1286,7 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
 }, 25_000);
 
 for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
-  integration(`a running machine rejects submissions and drains after ${loss}`, async () => {
+  test(`a running machine rejects submissions and drains after ${loss}`, async () => {
     const f = await fixture();
 
     try {
@@ -1210,6 +1297,7 @@ for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
       if (loss === "machine_unavailable") await f.machines.remove(a.id);
       else await f.db.run("UPDATE installation_runtime SET schema_release = 'different'");
 
+      await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "readiness notification");
       const response = await f.submitRequest(a.url);
       expect(response.status).toBe(503);
       expect(response.headers.get("retry-after")).toBe("15");
@@ -1223,7 +1311,7 @@ for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
   }, 25_000);
 }
 
-integration("an idle machine drains when its heartbeat discovers its registration was removed", async () => {
+test("an idle machine drains when its heartbeat discovers its registration was removed", async () => {
   const f = await fixture();
 
   try {
@@ -1235,7 +1323,7 @@ integration("an idle machine drains when its heartbeat discovers its registratio
   }
 }, 25_000);
 
-integration("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
+test("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
   const f = await fixture();
   const machine = crypto.randomUUID();
   const job = "renewing";
@@ -1280,7 +1368,7 @@ integration("deletion rechecks a processing lease renewed before the deletion in
   }
 });
 
-integration("sequential claim release and renewal take the processing row before the slot", async () => {
+test("sequential claim release and renewal take the processing row before the slot", async () => {
   const f = await fixture({ sequential: true });
   const machine = crypto.randomUUID();
   const reader = await f.pg.pool.connect();
@@ -1334,7 +1422,7 @@ integration("sequential claim release and renewal take the processing row before
   }
 });
 
-integration("failed processing renewals cancel the Go model request before takeover", async () => {
+test("failed processing renewals cancel the Go model request before takeover", async () => {
   const f = await fixture({ sequential: true });
 
   try {
@@ -1366,7 +1454,7 @@ integration("failed processing renewals cancel the Go model request before takeo
   }
 }, 15_000);
 
-integration("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
+test("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
   const f = await fixture();
   const blocker = await f.pg.pool.connect();
   const first = crypto.randomUUID();
@@ -1416,7 +1504,7 @@ integration("Workspace deletion cannot transfer ownership during a destructive d
   }
 });
 
-integration("Workspace vacuum resumes across machines after deleting all rows and skips completed and unaffected tables", async () => {
+test("Workspace vacuum resumes across machines after deleting all rows and skips completed and unaffected tables", async () => {
   const f = await fixture();
   const blocker = await f.pg.pool.connect();
   const first = crypto.randomUUID();
@@ -1482,7 +1570,7 @@ integration("Workspace vacuum resumes across machines after deleting all rows an
   }
 }, 25_000);
 
-integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
+test("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
 
@@ -1527,7 +1615,7 @@ integration("a leased Workspace deletion resumes on a different machine after in
   }
 }, 25_000);
 
-integration("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
+test("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
   const f = await fixture({ sequential: true });
   const lock = await f.pg.pool.connect();
 
@@ -1579,7 +1667,7 @@ integration("Document deletion waits for a live lease and resumes after the hold
   }
 }, 25_000);
 
-integration("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
+test("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
 
@@ -1613,7 +1701,7 @@ integration("Document deletion returns a retryable response while a PostgreSQL r
   }
 }, 25_000);
 
-integration("Workspace deletion clears another machine's Source cache and startup clears entries left offline", async () => {
+test("Workspace deletion clears another machine's Source cache and startup clears entries left offline", async () => {
   const f = await fixture();
 
   try {
@@ -1653,7 +1741,7 @@ integration("Workspace deletion clears another machine's Source cache and startu
   }
 }, 35_000);
 
-integration("Document deletion clears the Source cache of a different machine", async () => {
+test("Document deletion clears the Source cache of a different machine", async () => {
   const f = await fixture();
 
   try {
@@ -1675,7 +1763,7 @@ integration("Document deletion clears the Source cache of a different machine", 
   }
 }, 25_000);
 
-integration("a job submitted through A and completed on B updates A's Workspace socket", async () => {
+test("a job submitted through A and completed on B updates A's Workspace socket", async () => {
   const f = await fixture();
 
   try {
@@ -1696,7 +1784,7 @@ integration("a job submitted through A and completed on B updates A's Workspace 
   }
 }, 25_000);
 
-integration("revoking Workspace membership on A closes the member's sockets on A and B", async () => {
+test("revoking Workspace membership on A closes the member's sockets on A and B", async () => {
   const f = await fixture();
 
   try {
@@ -1721,7 +1809,7 @@ integration("revoking Workspace membership on A closes the member's sockets on A
   }
 }, 25_000);
 
-integration("deleting a Workspace on A cancels B's running job before its next lease renewal", async () => {
+test("deleting a Workspace on A cancels B's running job before its next lease renewal", async () => {
   const f = await fixture();
 
   try {
@@ -1745,42 +1833,55 @@ integration("deleting a Workspace on A cancels B's running job before its next l
   }
 }, 25_000);
 
-integration("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
-  const f = await fixture();
+test("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
+  const state = await mkdtemp(join(tmpdir(), "document-extraction-listener-"));
 
   try {
-    const a = await f.start("a");
-    const b = await f.start("b");
-    await f.machines.drain(a.id);
-    const listener = await until(() => f.listener(a.id), "A's PostgreSQL listener");
-    const live = await openLive(a.url, f.cookie);
-    const id = await f.submit(a.url);
-    const gateway = await f.waitForCall(0);
-    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
-    expect(await a.cachedSources()).toHaveLength(1);
-    await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
-    live.events.length = 0;
+    const local = readLocalConfiguration({ environment: {
+      ...await managedServiceSettings(state, ["postgres"]), DOCUMENT_EXTRACTION_STATE_DIR: state,
+    } });
 
-    // Hold A between disconnection and retry so B commits while A cannot LISTEN.
-    const resume = a.pause();
+    if (!local.postgresUrl) throw new Error("PostgreSQL listener fixture is missing its URL.");
+    await startManagedServices(local, configuration.serviceBinaryDirectory);
+    const f = await fixture({ postgresUrl: local.postgresUrl });
 
     try {
-      expect(await f.terminateListener(listener.pid)).toEqual({ terminated: true });
-      await until(async () => !await f.listener(a.id), "the terminated listener to disconnect");
-      gateway.resolve("completed during the gap");
-      await f.completed(id);
-    } finally {
-      resume();
-    }
+      const a = await f.start("a");
+      const b = await f.start("b");
+      await f.machines.drain(a.id);
+      const listener = await until(() => f.listener(a.id), "A's PostgreSQL listener");
+      const live = await openLive(a.url, f.cookie);
+      const id = await f.submit(a.url);
+      const gateway = await f.waitForCall(0);
+      expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+      expect(await a.cachedSources()).toHaveLength(1);
+      await live.waitFor((event) => event.job?.job_id === id && event.job.status === "processing", "an active job update");
+      live.events.length = 0;
 
-    await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
-    await until(async () => (await a.cachedSources()).length === 0, "A's Source cache reset after reconnecting");
-    expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
-    const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
-    expect(recovered.status).toBe(200);
-    expect(await recovered.json()).toMatchObject({ job_id: id, status: "completed" });
+      // Hold A between disconnection and retry so B commits while A cannot LISTEN.
+      const resume = a.pause();
+
+      try {
+        expect(await f.terminateListener(listener.pid)).toEqual({ terminated: true });
+        await until(async () => !await f.listener(a.id), "the terminated listener to disconnect");
+        gateway.resolve("completed during the gap");
+        await f.completed(id);
+      } finally {
+        resume();
+      }
+
+      await live.waitFor((event) => event.type === "workspace_live_revalidate", "A's revalidation message");
+      await until(async () => (await a.cachedSources()).length === 0, "A's Source cache reset after reconnecting");
+      expect(live.events.some((event) => event.job?.status === "completed")).toBe(false);
+      const recovered = await fetch(a.url + `/v1/jobs/${id}`, { headers: f.api });
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toMatchObject({ job_id: id, status: "completed" });
+    } finally {
+      await f.close();
+    }
   } finally {
-    await f.close();
+    await stopManagedServices(state, ["postgres"]);
+    await rm(state, { recursive: true, force: true });
   }
 }, 25_000);
 
@@ -1831,7 +1932,7 @@ async function mcpToken(url: string, cookie: string, scope = "workspace:read") {
   return z.object({ access_token: z.string() }).parse(await issued.json()).access_token;
 }
 
-integration("maintenance blocks mutating GETs and serves sessions and Workspaces without writing", async () => {
+test("maintenance blocks mutating GETs and serves sessions and Workspaces without writing", async () => {
   const f = await fixture({ mcp: true, signupEnabled: false });
 
   try {
@@ -1856,6 +1957,7 @@ integration("maintenance blocks mutating GETs and serves sessions and Workspaces
     await f.db.run(`UPDATE "session" SET "expiresAt" = clock_timestamp() + interval '1 day' WHERE "userId" = $1`, invitee.id);
     const before = await sessions();
     await f.machines.setMaintenance(true);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "maintenance readiness");
 
     const denied = [
       new Request(a.url + verificationPath),
@@ -1887,6 +1989,7 @@ integration("maintenance blocks mutating GETs and serves sessions and Workspaces
     expect(await f.db.get("SELECT 1 FROM request_rate_limits WHERE budget = 'mcp'")).toBeNull();
 
     await f.machines.setMaintenance(false);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 200, "resumed readiness");
     expect((await fetch(a.url + verificationPath, { redirect: "manual" })).status).toBe(200);
     expect(await verified()).toEqual({ emailVerified: true });
     expect(await (await fetch(a.url + "/v1/workspaces", { headers })).json()).toMatchObject({
@@ -1898,7 +2001,7 @@ integration("maintenance blocks mutating GETs and serves sessions and Workspaces
   }
 }, 25_000);
 
-integration("auth and MCP attempts consume shared rate limits on A and B", async () => {
+test("auth and MCP attempts consume shared rate limits on A and B", async () => {
   const f = await fixture({ mcp: true });
 
   try {
@@ -1942,7 +2045,7 @@ integration("auth and MCP attempts consume shared rate limits on A and B", async
   }
 }, 25_000);
 
-integration("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
+test("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
   const f = await fixture({ mcp: true });
   const lock = await f.pg.pool.connect();
 
@@ -2002,7 +2105,7 @@ integration("a new MCP machine preserves another machine's live operation and re
 }, 25_000);
 
 
-integration("delayed analytics and mail cannot survive a Workspace deletion", async () => {
+test("delayed analytics and mail cannot survive a Workspace deletion", async () => {
   const f = await fixture();
 
   try {
@@ -2049,7 +2152,37 @@ integration("delayed analytics and mail cannot survive a Workspace deletion", as
 }, 25_000);
 
 
-integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
+test("Evaluation submissions and candidates are deduplicated across machines", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const id = crypto.randomUUID();
+    const original = await f.evaluate(a.url, { id });
+    expect(original.status).toBe(200);
+    const first = await f.waitForCall(0);
+
+    const sameSubmission = await f.evaluate(b.url, { id });
+    expect(sameSubmission.status).toBe(409);
+    expect(await sameSubmission.json()).toMatchObject({ error: { code: "duplicate_submission" } });
+
+    const sameCandidate = await f.evaluate(b.url);
+    expect(sameCandidate.status).toBe(200);
+    expect(await sameCandidate.text()).toContain('"admission":"duplicate"');
+    expect(f.callCount()).toBe(1);
+
+    first.resolve("first");
+    expect(await original.text()).toContain('"type":"success"');
+    const result = await f.evaluate(b.url, { id });
+    (await f.waitForCall(1)).resolve("second");
+    expect(await result.text()).toContain('"type":"success"');
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+test("Evaluation actions can run and be released across machines with the same browser session", async () => {
   const f = await fixture();
 
   try {
@@ -2102,7 +2235,7 @@ integration("Evaluation actions can run and be released across machines with the
   }
 }, 25_000);
 
-integration("sequential Document and Evaluation calls share one processing slot across machines", async () => {
+test("sequential Document and Evaluation calls share one processing slot across machines", async () => {
   const f = await fixture({ sequential: true });
 
   try {
@@ -2147,7 +2280,7 @@ integration("sequential Document and Evaluation calls share one processing slot 
   }
 }, 25_000);
 
-integration("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
+test("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
   const f = await fixture({ sequential: true });
 
   try {

@@ -481,7 +481,7 @@ function SplitPlanEditor({ packet, busy, onConfirm, loadPagePreview, showActionT
                   ? `Unassigned pages: ${formatPages(unassigned)}`
                   : "Every page is assigned"}
             </span>
-            <Button type="submit" pending={busy} pendingLabel="Confirming…">
+            <Button type="submit" requiresWrite pending={busy} pendingLabel="Confirming…">
               Confirm plan and extract
             </Button>
           </div>

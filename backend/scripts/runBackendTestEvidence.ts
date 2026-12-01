@@ -6,6 +6,7 @@ import {
   assertCoverageBaseline,
   discoverSensitiveValues,
   findMissingProductionModules,
+  junitSkippedTests,
   normalizePath,
   parseLcovSummary,
   sanitizeArtifact,
@@ -54,6 +55,8 @@ await Promise.all([
 await mkdir(coverageDirectory, { recursive: true });
 
 const { stdout, stderr, testExitCode, timedOut, junit, timings } = await runEvidenceTests();
+
+const skippedTests = junit === undefined ? 0 : junitSkippedTests(junit);
 
 const testTimeoutMessage = timedOut ? `Backend tests exceeded the ${testTimeoutMinutes}-minute time limit and were killed.` : undefined;
 
@@ -110,6 +113,7 @@ const summary = coverageMarkdown({
   coverageFailure,
   coverageSummary,
   missingModules,
+  skippedTests,
   testExitCode,
   testTimeoutMessage,
 });
@@ -122,7 +126,7 @@ console.log(`Artifacts: ${relative(workspaceDirectory, artifactDirectory)}`);
 
 if (testExitCode !== 0 && testOutput) console.log(testOutput);
 
-process.exitCode = testExitCode === 0 && coverageExitCode === 0 ? 0 : 1;
+process.exitCode = testExitCode === 0 && junit !== undefined && skippedTests === 0 && coverageExitCode === 0 ? 0 : 1;
 
 async function runEvidenceTests() {
   const reportDirectory = await mkdtemp(resolve(artifactDirectory, ".backend-reports-"));
@@ -152,6 +156,7 @@ async function runEvidenceTests() {
         cwd: backendDirectory,
         env: sanitizedTestEnvironment({
           DOCUMENT_EXTRACTION_STATE_DIR: resolve(artifactDirectory, "synthetic-state"),
+          BACKEND_TEST_SCHEMA_CACHE_DIR: reportDirectory,
         }),
         stderr: "pipe",
         stdout: "pipe",
@@ -206,10 +211,11 @@ function coverageMarkdown(options: {
   coverageFailure?: string;
   coverageSummary: LcovSummary;
   missingModules: string[];
+  skippedTests: number;
   testExitCode: number;
   testTimeoutMessage?: string;
 }) {
-  const { baseline, coverageFailure, coverageSummary, missingModules, testExitCode, testTimeoutMessage } = options;
+  const { baseline, coverageFailure, coverageSummary, missingModules, skippedTests, testExitCode, testTimeoutMessage } = options;
 
   return [
     "# Backend coverage evidence",
@@ -218,6 +224,7 @@ function coverageMarkdown(options: {
     `- Platform: ${process.platform} ${process.arch}`,
     `- Deterministic test seed: ${deterministicSeed}`,
     `- Test exit code: ${testExitCode}`,
+    `- Skipped tests: ${skippedTests}`,
     ...(testTimeoutMessage ? [`- Test timeout: ${testTimeoutMessage}`] : []),
     `- Coverage gate: ${coverageFailure ? `FAIL — ${coverageFailure}` : "PASS"}`,
     "",

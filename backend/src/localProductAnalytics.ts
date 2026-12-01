@@ -1,6 +1,3 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
-
 type WorkspaceProductAnalyticsEventBase = {
   workspaceId: string;
 };
@@ -77,19 +74,15 @@ export type LocalProductAnalytics = {
 };
 
 export function createLocalProductAnalytics({
-  append = appendJsonl,
   appendWorkspace,
   logger = console,
   now = () => new Date(),
-  stateDirectory,
 }: {
-  append?: (path: string, content: string) => Promise<void>;
-  appendWorkspace?: (workspaceId: string, lines: string[]) => Promise<void>;
+  appendWorkspace: (workspaceId: string, lines: string[]) => Promise<void>;
   logger?: LocalProductAnalyticsLogger;
   now?: () => Date;
-  stateDirectory: string;
 }): LocalProductAnalytics {
-  const pending: Array<{ path: string; workspaceId: string; line: string; bytes: number }> = [];
+  const pending: Array<{ day: string; workspaceId: string; line: string; bytes: number }> = [];
   let pendingBytes = 0;
   let dropped = 0;
   let writing: Promise<void> | null = null;
@@ -112,7 +105,7 @@ export function createLocalProductAnalytics({
           let bytes = first.bytes;
           pendingBytes -= first.bytes;
 
-          while (pending[0]?.path === first.path && (!appendWorkspace || pending[0].workspaceId === first.workspaceId) && bytes + pending[0].bytes <= 64 * 1024) {
+          while (pending[0]?.day === first.day && pending[0].workspaceId === first.workspaceId && bytes + pending[0].bytes <= 64 * 1024) {
             const next = pending.shift()!;
             lines.push(next.line);
             bytes += next.bytes;
@@ -120,8 +113,7 @@ export function createLocalProductAnalytics({
           }
 
           try {
-            if (appendWorkspace) await appendWorkspace(first.workspaceId, lines);
-            else await append(first.path, lines.join(""));
+            await appendWorkspace(first.workspaceId, lines);
           } catch (error) {
             warn("Local product analytics write failed", error);
           }
@@ -148,11 +140,11 @@ export function createLocalProductAnalytics({
       } while (pending.length || writing);
     },
     record: (event) => {
-      let path: string, line: string;
+      let day: string, line: string;
 
       try {
         const occurredAt = now();
-        path = join(stateDirectory, "analytics", `${occurredAt.toISOString().slice(0, 10)}.jsonl`);
+        day = occurredAt.toISOString().slice(0, 10);
         line = `${JSON.stringify(serializeEvent(event, occurredAt))}\n`;
       } catch (error) {
         warn("Local product analytics emission failed", error);
@@ -169,7 +161,7 @@ export function createLocalProductAnalytics({
         return;
       }
 
-      pending.push({ path, workspaceId: event.workspaceId, line, bytes });
+      pending.push({ day, workspaceId: event.workspaceId, line, bytes });
       pendingBytes += bytes;
       void drain();
     },
@@ -211,9 +203,4 @@ function serializeEvent(event: LocalWorkspaceProductAnalyticsEvent, occurredAt: 
   }
 
   return record;
-}
-
-async function appendJsonl(path: string, content: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  await appendFile(path, content, "utf8");
 }

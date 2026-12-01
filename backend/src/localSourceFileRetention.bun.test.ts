@@ -1,17 +1,18 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 test("Source retention deletes completed and expired failed binaries but preserves durable jobs", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"), ["workspace_retention"]);
   const workspaceId = "workspace_retention";
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({
     templateId: "template_retention", name: "Test", description: null,
@@ -83,10 +84,10 @@ test("Source retention deletes completed and expired failed binaries but preserv
   try {
     await retention.run();
     await retention.run();
-    expect(await sourceFiles.read(sourceKeys.get("job_completed")!)).toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_failed_old")!)).toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_failed_recent")!)).not.toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_queued")!)).not.toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_completed")!, workspaceId)).toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_failed_old")!, workspaceId)).toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_failed_recent")!, workspaceId)).not.toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_queued")!, workspaceId)).not.toBeNull();
     expect(retention.snapshot()).toMatchObject({ deleted: 2, failures: 0, runs: 2 });
   } finally {
     registry.closeAll();
@@ -106,9 +107,9 @@ test("Source retention deletes completed and expired failed binaries but preserv
 });
 
 test("a cleanup claim interrupted before the file is deleted is finished by the next sweep", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"), ["workspace_retention_crash"]);
   const workspaceId = "workspace_retention_crash";
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({
     templateId: "template_retention", name: "Test", description: null,
@@ -153,9 +154,9 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
   });
 
   try {
-    expect(await sourceFiles.read(sourceFileKey)).not.toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).not.toBeNull();
     await retention.run();
-    expect(await sourceFiles.read(sourceFileKey)).toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).toBeNull();
     expect(retention.snapshot()).toMatchObject({ deleted: 1, failures: 0 });
   } finally {
     registry.closeAll();
@@ -175,19 +176,18 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
 });
 
 test("interrupted working Source publications are reconciled by exact key after the late-write window", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "working-publication-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "working-publication-"), ["workspace_publication"]);
   const workspaceId = "workspace_publication";
   const jobId = "job_retry";
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = registry.acquire({ workspaceId, mode: "create" })!;
+  const lease = registry.acquire({ workspaceId })!;
   const { store } = lease;
   const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
-  let now = startedAt;
   const objects = new Set(["committed"]);
   let failDelete = true;
 
   const retention = createLocalSourceFileRetention({
-    now: () => now,
+    now: () => startedAt,
     productStoreRegistry: registry,
     sourceFileStore: {
       async delete(key) {
@@ -199,10 +199,10 @@ test("interrupted working Source publications are reconciled by exact key after 
   });
 
   try {
-    const at = new Date(now).toISOString();
+    const at = new Date(startedAt).toISOString();
 
     for (const sourceFileKey of ["interrupted", "committed", "never-committed"]) {
-      await store.prepareWorkingSourcePublication({ jobId, sourceFileKey, startedAt: at });
+      await store.prepareWorkingSourcePublication({ jobId, sourceFileKey });
     }
 
     await store.createTemplate({ templateId: "template", name: "Test", description: null, fields: [], createdAt: at });
@@ -210,13 +210,18 @@ test("interrupted working Source publications are reconciled by exact key after 
       jobId, templateId: "template", templateVersion: 1, sourceFileKey: "committed",
       sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1, submittedAt: at,
     });
-    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed", committedAt: at })).toBe(false);
-    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed", committedAt: at })).toBe(true);
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed" })).toBe(false);
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed" })).toBe(true);
+
+    // Even a worker with a clock far ahead cannot claim a publication before the database deadline.
+    expect(await store.claimSourceFileCleanup({ jobId, sourceFileKey: "interrupted", cleanedAt: "2099-01-01T00:00:00.000Z" })).toBe(false);
 
     // An ambiguous PUT can arrive after an eager cleanup removed the key.
     await retention.run();
     objects.add("interrupted");
-    now += 16 * 60_000;
+    await testProductQueries({ stateDirectory, workspaceId }).run(
+      "UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'",
+    );
     await retention.run();
     expect(objects.has("interrupted")).toBe(true);
     failDelete = false;

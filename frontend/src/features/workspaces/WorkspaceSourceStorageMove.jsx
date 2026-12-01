@@ -14,7 +14,6 @@ const formatDateTime = (value) =>
   new Date(value).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 function locationName(location) {
-  if (location.kind === "local") return "Local data folder";
 
   if (location.kind === "installation_bucket") return "Default bucket";
 
@@ -64,7 +63,7 @@ function unavailableMessage(summary) {
 }
 
 /** Where this workspace's originals are now, and moving them into its current location. */
-export function WorkspaceSourceStorageMove({ controller }) {
+export function WorkspaceSourceStorageMove({ controller, actionsDisabled = false }) {
   const { summary, error, running } = controller;
 
   if (!summary) return error ? <ErrorState message={error} onRetry={() => controller.reload()} /> : null;
@@ -110,12 +109,12 @@ export function WorkspaceSourceStorageMove({ controller }) {
       <div className="workspace-storage-move-heading">
         <h3>Where originals are stored</h3>
         {canStart ? (
-          <Button variant="secondary" size="sm" onClick={start}>
+          <Button variant="secondary" size="sm" disabled={actionsDisabled} onClick={start}>
             Move to current location…
           </Button>
         ) : null}
         {running ? (
-          <Button variant="secondary" size="sm" onClick={cancel}>
+          <Button variant="secondary" size="sm" disabled={actionsDisabled} onClick={cancel}>
             Cancel move…
           </Button>
         ) : null}

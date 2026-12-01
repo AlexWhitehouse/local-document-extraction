@@ -57,6 +57,7 @@ async function fixture(options: { configured?: boolean; assistantModel?: string;
   cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
 
   const database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a", "workspace_b");
   cleanups.push(database.close);
 
   if (options.configured !== false) {
@@ -110,7 +111,7 @@ async function fixture(options: { configured?: boolean; assistantModel?: string;
   });
 
   const lease = (workspaceId: string) => {
-    const acquired = registry.acquire({ workspaceId, mode: "create" })!;
+    const acquired = registry.acquire({ workspaceId })!;
     cleanups.push(acquired.release);
 
     return acquired.store;

@@ -1,7 +1,8 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -43,9 +44,9 @@ async function until(predicate: () => boolean) {
 }
 
 async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"), ["workspace"]);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
+  const lease = productStoreRegistry.acquire({ workspaceId: "workspace" })!;
 
   const configuration = {
     model_name: "model",
@@ -300,10 +301,22 @@ test("session-only setup hides secrets and rejects keys, foreign origins and Wor
 test("queue overflow rejects individual candidates and retry readmission settles without durable deferrals", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 1 });
   queue.setMaxConcurrent(0);
+  const schedule = queue.scheduleTransient;
+  let rejected = false;
+
+  // Candidates take their processing lease before the queue, so wait for the overflow itself.
+  queue.scheduleTransient = (task) => {
+    const admission = schedule(task);
+
+    if (admission === "full") rejected = true;
+
+    return admission;
+  };
+
   const f = await fixture({ queue });
   const response = await f.submit();
   const result = events(response);
-  await until(() => queue.snapshot().pending === 1);
+  await until(() => queue.snapshot().pending === 1 && rejected);
   expect(queue.snapshot()).toMatchObject({ durableDeferrals: 0 });
   queue.setMaxConcurrent(1);
   const updates = await result;
@@ -465,6 +478,27 @@ test("duplicate submission is rejected before a second upload and does not relea
   gate.resolve();
   await result;
   expect(calls).toBe(2);
+});
+
+test("an expired Evaluation reservation can be replaced and the old owner cannot release it", async () => {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-reservations-"), ["workspace"]);
+  const database = testProductDatabase(stateDirectory);
+  const first = createPostgresEvaluationActions(database);
+  const second = createPostgresEvaluationActions(database);
+  const scope = { workspaceId: "workspace", sessionId: "session" };
+  const original = await first.reserve(scope, "submission", "submit", 30_000);
+
+  if (!original) throw new Error("Could not reserve the original submission");
+  expect(await second.reserve(scope, "submission", "submit", 30_000)).toBeNull();
+  await database.admin.run("UPDATE evaluation_run_reservations SET expires_at = clock_timestamp()");
+  const replacement = await second.reserve(scope, "submission", "submit", 30_000);
+
+  if (!replacement) throw new Error("Could not replace the expired reservation");
+  expect(await original.extend()).toBe(false);
+  await original.release();
+  expect(await first.reserve(scope, "submission", "submit", 30_000)).toBeNull();
+  await replacement.release();
+  expect(await first.reserve(scope, "submission", "submit", 30_000)).not.toBeNull();
 });
 
 test("real Bun streamed fetch disconnect discards queued candidates and cleans after active work", async () => {
@@ -636,22 +670,12 @@ test("candidate inputs cannot change the controlled comparison or send arbitrary
   expect(f.files()).toEqual([]);
 });
 
-test("a queued Evaluation rehydrates its staged original after scratch is removed", async () => {
+test("a queued Evaluation keeps its local original until all candidates finish", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
   queue.setMaxConcurrent(0);
-  const staged = new Map<string, Blob>();
 
   const f = await fixture({
     queue,
-    sourceStaging: {
-      async put({ file }) {
-        staged.set("sample", new Blob([await file.arrayBuffer()]));
-
-        return "sample";
-      },
-      async open(key) { return staged.get(key) ?? null; },
-      async delete(key) { staged.delete(key); },
-    },
     extract: async (_configuration, _fields, source) => {
       const bytes = source instanceof Blob ? await source.arrayBuffer() : source;
       expect(new Uint8Array(bytes)).toEqual(new Uint8Array([1, 2, 3]));
@@ -663,11 +687,12 @@ test("a queued Evaluation rehydrates its staged original after scratch is remove
   const response = await f.submit();
 
   expect(response.status).toBe(200);
-  expect(staged.size).toBe(1);
-  await rm(join(f.stateDirectory, "scratch"), { force: true, recursive: true });
+  expect(f.files()).toHaveLength(1);
+  await f.service.sweep();
+  expect(f.files()).toHaveLength(1);
   queue.setMaxConcurrent(1);
   const updates = await events(response);
 
   expect(updates.filter((event) => event.type === "success")).toHaveLength(2);
-  expect(staged.size).toBe(0);
+  expect(f.files()).toHaveLength(0);
 });

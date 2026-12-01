@@ -1,8 +1,9 @@
+import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
 import { replacePostgresJobFieldValues } from "./jobFieldValueIndex";
 import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from "./documentProcessingJobs";
 import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
-import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob, LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob } from "./localWorkspaceProductStore";
 import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 type RecoveryJob = {
@@ -16,7 +17,13 @@ type RecoveryJob = {
 
 type PacketLock = { id: string; status: string };
 
-type RecoveryInput = Parameters<LocalWorkspaceProductStore["recoverExtractionJobs"]>[0];
+type RecoveryInput = {
+  limit?: number;
+  maxAttempts: number;
+  recoveredAt: string;
+  staleProcessingBefore: string;
+  isJobActive?: (jobId: string) => boolean;
+};
 
 function schedule(job: RecoveryJob, notBefore?: string | null): LocalScheduledExtractionJob {
   const scheduled: LocalScheduledExtractionJob = {
@@ -140,7 +147,7 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
   return {
     processingRoundPending: (jobId: string, packet: boolean) =>
-      transaction(async (db) => Boolean(await db.get(packet
+      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(packet
         ? "SELECT 1 FROM document_packets WHERE id = $1 AND round_pending"
         : "SELECT 1 FROM document_routing WHERE job_id = $1 AND round_pending", jobId))),
     lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>
@@ -160,7 +167,13 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
       }),
     createQueuedExtractionJob: (input: Parameters<DocumentProcessingJobs["createQueuedExtractionJob"]>[0]) =>
       transaction((db) => createPostgresQueuedExtractionJob(db, input)),
-    claimExtractionJobForProcessing: (input: Parameters<LocalWorkspaceProductStore["claimExtractionJobForProcessing"]>[0]) =>
+    claimExtractionJobForProcessing: (input: {
+      jobId: string;
+      attempt: number;
+      claimedAt: string;
+      claimToken?: string;
+      model?: { modelName: string; route: string; configurationRevision: number };
+    }) =>
       transaction((db) => db.get<LocalClaimedExtractionJob>(
         `WITH claimed AS (
            UPDATE jobs j SET status = 'processing', updated_at = $3, error_code = NULL, error_message = NULL,
@@ -187,13 +200,26 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
         input.jobId, input.attempt, input.claimedAt, input.model?.modelName ?? null,
         input.model?.route ?? null, input.model?.configurationRevision ?? null, input.claimToken ?? null,
       )),
-    recordExtractionJobModel: (input: Parameters<LocalWorkspaceProductStore["recordExtractionJobModel"]>[0]) =>
+    recordExtractionJobModel: (input: {
+      jobId: string;
+      attempt: number;
+      modelName: string;
+      route: string;
+      configurationRevision?: number;
+    }) =>
       transaction(async (db) => await db.run(
         `UPDATE jobs SET model_name = $3, model_gateway_route = $4, model_configuration_revision = $5
          WHERE id = $1 AND status = 'processing' AND current_attempt = $2`,
         input.jobId, input.attempt, input.modelName, input.route, input.configurationRevision ?? null,
       ) > 0),
-    completeExtractionJob: (input: Parameters<LocalWorkspaceProductStore["completeExtractionJob"]>[0]) =>
+    completeExtractionJob: (input: {
+      jobId: string;
+      attempt: number;
+      completedAt: string;
+      modelName: string;
+      route: string;
+      results: NormalizedModelField[];
+    }) =>
       transaction(async (db) => {
         const parent = await lockParent(db, input.jobId);
 
@@ -231,7 +257,12 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
         return true;
       }),
-    failQueuedExtractionJob: (input: Parameters<LocalWorkspaceProductStore["failQueuedExtractionJob"]>[0]) =>
+    failQueuedExtractionJob: (input: {
+      jobId: string;
+      failedAt: string;
+      errorCode: string;
+      errorMessage: string;
+    }) =>
       transaction(async (db) => {
         const parent = await lockParent(db, input.jobId);
 
@@ -245,7 +276,15 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
         return failed > 0;
       }),
-    failExtractionJob: (input: Parameters<LocalWorkspaceProductStore["failExtractionJob"]>[0]) =>
+    failExtractionJob: (input: {
+      jobId: string;
+      attempt: number;
+      failedAt: string;
+      errorCode: string;
+      errorMessage: string;
+      modelName?: string | null;
+      route?: string | null;
+    }) =>
       transaction(async (db) => {
         const parent = await lockParent(db, input.jobId);
 
@@ -261,7 +300,16 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
 
         return failed > 0;
       }),
-    requeueExtractionJob: (input: Parameters<LocalWorkspaceProductStore["requeueExtractionJob"]>[0]) =>
+    requeueExtractionJob: (input: {
+      jobId: string;
+      attempt: number;
+      requeuedAt: string;
+      errorCode: string;
+      errorMessage: string;
+      modelName?: string | null;
+      route?: string | null;
+      retryDelayMs: number;
+    }) =>
       transaction(async (db) => {
         const requeued = await db.get<{ next_retry_at: string }>(
           `UPDATE jobs SET status = 'queued', error_code = $3, error_message = $4, updated_at = $5,

@@ -1,12 +1,12 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectList, readObjectResponse, readTemplateCreation, readJobAdmission } from "./testing/responseFixture";
 
 import { fixtureRequestInit } from "./testing/requestFixture";
 import type { JsonValue } from "../../shared/json";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +16,8 @@ import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/te
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import type { LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import { createSignedInUser } from "./testing/localAuthTestClient";
@@ -43,10 +44,9 @@ async function temporaryDirectory() {
   return directory;
 }
 
-async function fixture(streamed = true) {
+async function fixture() {
   const stateDirectory = await temporaryDirectory();
-  const database = await createTestControlDatabase();
-  cleanups.push(() => database.close());
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -66,9 +66,8 @@ async function fixture(streamed = true) {
   const workspaceControl = createLocalWorkspaceControl(database);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
-  const sourceFileStore = createLocalSourceFileStore({ stateDirectory });
+  const sourceFileStore: LocalSourceFileStore = createTestSourceStorage(stateDirectory).files;
 
-  if (!streamed) delete sourceFileStore.promoteTemporary;
   const analytics: LocalWorkspaceProductAnalyticsEvent[] = [];
 
   const application = createLocalApplication({
@@ -251,55 +250,53 @@ test("tag mutations enforce template access, Workspace isolation, and validation
   expect((await f.tags()).map(({ name }) => name)).toEqual(["member edit"]);
 });
 
-for (const streamed of [true, false]) {
-  test(`extraction ${streamed ? "streamed" : "FormData"} accepts valid request tags without overriding explicit binding, validates malformed/duplicate parts`, async () => {
-    const f = await fixture(streamed);
-    const templateId = await f.create(["existing"]);
+test("extraction accepts valid request tags without overriding explicit binding and validates malformed or duplicate parts", async () => {
+  const f = await fixture();
+  const templateId = await f.create(["existing"]);
 
-    const submit = (values: Array<string | File>, includeTemplate = true) => {
-      const form = new FormData();
+  const submit = (values: Array<string | File>, includeTemplate = true) => {
+    const form = new FormData();
 
-      if (includeTemplate) form.append("template_id", templateId);
-      form.append("document", new File([new Uint8Array([137, 80, 78, 71])], "invoice.png", { type: "image/png" }));
-      form.append("options", JSON.stringify({ include_confidence: true }));
+    if (includeTemplate) form.append("template_id", templateId);
+    form.append("document", new File([new Uint8Array([137, 80, 78, 71])], "invoice.png", { type: "image/png" }));
+    form.append("options", JSON.stringify({ include_confidence: true }));
 
-      for (const value of values) form.append("template_tags", value);
+    for (const value of values) form.append("template_tags", value);
 
-      return f.request("/extract", "POST", form);
-    };
+    return f.request("/extract", "POST", form);
+  };
 
-    for (const value of [undefined, "[]", '["unknown future tag", " UNKNOWN  FUTURE TAG "]']) {
-      const response = await submit(value === undefined ? [] : [value]);
-      expect(response.status).toBe(202);
-      const queued = await readJobAdmission(response);
-      const job = await readObjectResponse(await f.request(`/jobs/${queued.job_id}`));
-      expect(job).toMatchObject({ template_id: templateId, template_version: 1 });
+  for (const value of [undefined, "[]", '["unknown future tag", " UNKNOWN  FUTURE TAG "]']) {
+    const response = await submit(value === undefined ? [] : [value]);
+    expect(response.status).toBe(202);
+    const queued = await readJobAdmission(response);
+    const job = await readObjectResponse(await f.request(`/jobs/${queued.job_id}`));
+    expect(job).toMatchObject({ template_id: templateId, template_version: 1 });
 
-      if (job.template_tags) expect(job).toMatchObject({ selection_mode: "explicit", routing_status: "resolved" });
-    }
+    if (job.template_tags) expect(job).toMatchObject({ selection_mode: "explicit", routing_status: "resolved" });
+  }
 
-    expect((await f.tags()).map(({ name }) => name)).toEqual(["existing"]);
+  expect((await f.tags()).map(({ name }) => name)).toEqual(["existing"]);
 
-    for (const value of [
-      "",
-      "not JSON",
-      "null",
-      '"tag"',
-      '[" "]',
-      "[1]",
-      '["a\\nb"]',
-      JSON.stringify(Array(51).fill("a")),
-    ]) {
-      const response = await submit([value]);
-      expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: { code: "invalid_template_tags" } });
-    }
+  for (const value of [
+    "",
+    "not JSON",
+    "null",
+    '"tag"',
+    '[" "]',
+    "[1]",
+    '["a\\nb"]',
+    JSON.stringify(Array(51).fill("a")),
+  ]) {
+    const response = await submit([value]);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_template_tags" } });
+  }
 
-    expect((await submit(["[]", "[]"])).status).toBe(400);
-    expect((await submit([new File(["[]"], "tags.json", { type: "application/json" })])).status).toBe(400);
-    expect((await submit(['["existing"]'], false)).status).toBe(202);
+  expect((await submit(["[]", "[]"])).status).toBe(400);
+  expect((await submit([new File(["[]"], "tags.json", { type: "application/json" })])).status).toBe(400);
+  expect((await submit(['["existing"]'], false)).status).toBe(202);
 
-    if (streamed) expect(readdirSync(join(f.stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
-    expect(JSON.stringify(f.analytics)).not.toContain("unknown future tag");
-  });
-}
+  expect(readdirSync(join(f.stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
+  expect(JSON.stringify(f.analytics)).not.toContain("unknown future tag");
+});

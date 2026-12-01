@@ -1,11 +1,14 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
+import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
+import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, readJobAdmission } from "./testing/responseFixture";
 
 import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,13 +18,13 @@ import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
-const LOCAL_RETENTION: LocalSourceStorageConfiguration = { provider: "local", originalRetentionEnabled: true, workspaceOverridesEnabled: false };
+const RETAIN_ORIGINALS: LocalSourceStorageConfiguration = { originalRetentionEnabled: true, workspaceOverridesEnabled: false };
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -34,11 +37,9 @@ type Workspace = ReturnType<typeof workspaceFixture>;
 async function apiKeyHarness({
   sourceStorage,
   sourceRetentionDisabled = false,
-  sourceFileStore,
 }: {
   sourceStorage?: LocalSourceStorageConfiguration;
   sourceRetentionDisabled?: boolean;
-  sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
 } = {}) {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-files-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
@@ -65,7 +66,7 @@ async function apiKeyHarness({
 
   for (const workspace of workspaces.values()) {
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-    const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const lease = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       await lease.store.createTemplate({
@@ -80,15 +81,28 @@ async function apiKeyHarness({
     }
   }
 
-  const sourceFiles = sourceFileStore?.(stateDirectory) ?? createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3, configuration } = createTestSourceStorage(stateDirectory);
+  const manifest = createLocalSourceObjectManifest(testProductDatabase(stateDirectory));
+
+  const sourceObjects = createLocalRetainedSourceObjects({
+    installation: configuration, manifest, namespace: await manifest.namespace(), installationObjectStore: sourceFiles.objects,
+  });
+
+  const workspaceControl = workspaceControlFixture({
+    authorizeApiKey: async ({ apiKey }) => workspaces.get(apiKey) ?? null,
+    hasPendingStarterTemplateBootstrap: async () => false,
+    workspaceExists: async () => true,
+  });
+
+  const cleanup = createLocalSourceObjectCleanup({
+    manifest, storeFor: sourceObjects.storeFor, productStoreRegistry: registry, workspaceControl,
+    now: () => Date.now() + 60 * 60_000,
+  });
 
   const application = createLocalApplication({
     auth: { handler: async () => new Response(null), getSession: async () => null },
-    workspaceControl: workspaceControlFixture({
-      authorizeApiKey: async ({ apiKey }: { apiKey: string }) => workspaces.get(apiKey) ?? null,
-      hasPendingStarterTemplateBootstrap: async () => false,
-      workspaceExists: async () => true,
-    }),
+    workspaceControl,
+    sourceObjects,
     stateDirectory,
     productStoreRegistry: registry,
     sourceFileStore: sourceFiles,
@@ -113,7 +127,7 @@ async function apiKeyHarness({
     return (await readJobAdmission(response)).job_id;
   };
 
-  return { application, call, registry, sourceFiles, stateDirectory, submit };
+  return { application, call, registry, sourceFiles, stateDirectory, submit, s3, sourceObjects, manifest, cleanup };
 }
 
 async function pdfBytes(): Promise<Uint8Array> {
@@ -124,7 +138,8 @@ async function pdfBytes(): Promise<Uint8Array> {
 }
 
 test("a retained original is streamed back byte-for-byte with safe download headers", async () => {
-  const harness = await apiKeyHarness({ sourceStorage: LOCAL_RETENTION });
+  const harness = await apiKeyHarness({ sourceStorage: RETAIN_ORIGINALS });
+
   const original = await pdfBytes();
   const jobId = await harness.submit(original);
 
@@ -135,12 +150,19 @@ test("a retained original is streamed back byte-for-byte with safe download head
   expect(response.status).toBe(200);
   expect(response.headers.get("content-type")).toBe("application/pdf");
   expect(response.headers.get("content-length")).toBe(String(original.byteLength));
-  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  expect(response.headers.get("cache-control")).toBe("private, max-age=0, must-revalidate");
+  expect(response.headers.get("vary")).toBe("Cookie, Authorization, X-Workspace-Id");
   expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("content-disposition")).toBe(
     `attachment; filename="Invoice M_rz.pdf"; filename*=UTF-8''${encodeURIComponent("Invoice März.pdf")}`,
   );
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(original));
+  const tag = response.headers.get("etag")!;
+  const conditional = { headers: { "if-none-match": tag } };
+
+  expect((await harness.call(`/jobs/${jobId}/source`, conditional)).status).toBe(304);
+  expect((await harness.call(`/jobs/${jobId}/source`, { ...conditional, key: "key-b" })).status).toBe(404);
+  expect(harness.s3.state.gets).toBe(1);
 
   const head = await harness.call(`/jobs/${jobId}/source`, { method: "HEAD" });
   expect(head.status).toBe(200);
@@ -148,11 +170,11 @@ test("a retained original is streamed back byte-for-byte with safe download head
   expect(await head.text()).toBe("");
 });
 
-test("originals are not retained without installation storage or when the Workspace opts out", async () => {
+test("originals are not retained when installation retention is disabled or the Workspace opts out", async () => {
   for (const options of [
     {},
-    { sourceStorage: LOCAL_RETENTION, sourceRetentionDisabled: true },
-    { sourceStorage: { provider: "local", originalRetentionEnabled: false, workspaceOverridesEnabled: false } as const },
+    { sourceStorage: RETAIN_ORIGINALS, sourceRetentionDisabled: true },
+    { sourceStorage: { originalRetentionEnabled: false, workspaceOverridesEnabled: false } as const },
   ]) {
     const harness = await apiKeyHarness(options);
     const jobId = await harness.submit(await pdfBytes());
@@ -165,23 +187,7 @@ test("originals are not retained without installation storage or when the Worksp
 });
 
 test("retrieval distinguishes missing and unavailable originals and never crosses Workspaces", async () => {
-  let failOpen = false;
-
-  const harness = await apiKeyHarness({
-    sourceStorage: LOCAL_RETENTION,
-    sourceFileStore: (stateDirectory) => {
-      const store = createLocalSourceFileStore({ stateDirectory });
-
-      return {
-        ...store,
-        open: async (key) => {
-          if (failOpen) throw new Error("disk offline");
-
-          return store.open!(key);
-        },
-      };
-    },
-  });
+  const harness = await apiKeyHarness({ sourceStorage: RETAIN_ORIGINALS });
 
   const jobId = await harness.submit(await pdfBytes());
 
@@ -190,30 +196,31 @@ test("retrieval distinguishes missing and unavailable originals and never crosse
   expect(await otherWorkspace.json()).toMatchObject({ error: { code: "not_found" } });
   expect((await harness.call(`/jobs/${jobId}/source`, { key: "unknown" })).status).toBe(403);
 
-  failOpen = true;
+  harness.s3.state.down = true;
   const unavailable = await harness.call(`/jobs/${jobId}/source`);
   expect(unavailable.status).toBe(503);
   expect(unavailable.headers.get("retry-after")).toBe("5");
   expect(await unavailable.json()).toMatchObject({ error: { code: "source_unavailable" } });
 
-  failOpen = false;
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  const key = (await lease.store.getRetainedSourceFile(jobId))!.source_file_key;
+  harness.s3.state.down = false;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
+  const key = (await lease.store.getRetainedSourceFile(jobId))!.retained_object_key!;
   lease.release();
-  await harness.sourceFiles.delete(key);
+  harness.s3.objects.delete(key);
   const missing = await harness.call(`/jobs/${jobId}/source`);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
 });
 
 test("processing completion and the terminal sweep keep retained originals; Document deletion removes them", async () => {
-  const harness = await apiKeyHarness({ sourceStorage: LOCAL_RETENTION });
+  const harness = await apiKeyHarness({ sourceStorage: RETAIN_ORIGINALS });
   const retainedJob = await harness.submit(await pdfBytes());
 
   const runner = createLocalExtractionRunner({
     extract: async () => [{ field_id: "total", status: "ok", answer: 1, confidence: 0.9, evidence: "Total" }],
     productStoreRegistry: harness.registry,
     sourceFileStore: harness.sourceFiles,
+    sourceObjects: harness.sourceObjects,
     stateDirectory: harness.stateDirectory,
   });
 
@@ -224,31 +231,32 @@ test("processing completion and the terminal sweep keep retained originals; Docu
     template_version: 1,
     enqueued_at: new Date().toISOString(),
   });
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
-  const key = (await lease.store.getRetainedSourceFile(retainedJob))!.source_file_key;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
+  const key = (await lease.store.getRetainedSourceFile(retainedJob))!.retained_object_key!;
   expect(await lease.store.getExtractionJob(retainedJob)).toMatchObject({ status: "completed", source_retained: true });
   lease.release();
-  expect(await harness.sourceFiles.read(key)).not.toBeNull();
+  expect(harness.s3.objects.has(key)).toBe(true);
 
   await createLocalSourceFileRetention({
     failedSourceRetentionMs: 0,
     productStoreRegistry: harness.registry,
     sourceFileStore: harness.sourceFiles,
     stateDirectory: harness.stateDirectory,
+    releaseRetainedObject: ({ objectKey }) => harness.manifest.markDeleting({ objectKey }),
   }).run();
-  expect(await harness.sourceFiles.read(key)).not.toBeNull();
+  expect(harness.s3.objects.has(key)).toBe(true);
 
   const deleted = await harness.call(`/jobs/${retainedJob}`, { method: "DELETE" });
   expect(deleted.status).toBe(200);
-  expect(await harness.sourceFiles.read(key)).toBeNull();
+  await harness.cleanup.run();
+  expect(harness.s3.objects.has(key)).toBe(false);
   expect((await harness.call(`/jobs/${retainedJob}/source`)).status).toBe(404);
 });
 
 test("Workspace owners and admins control source retention through the session-only settings route", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-settings-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = await createTestControlDatabase();
-  cleanups.push(async () => await database.close());
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -273,10 +281,10 @@ test("Workspace owners and admins control source retention through the session-o
       sourceStorage,
       stateDirectory,
       workspaceControl,
-      sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+      sourceFileStore: createTestSourceStorage(stateDirectory).files,
     });
 
-  const application = build(LOCAL_RETENTION);
+  const application = build(RETAIN_ORIGINALS);
 
   const owner = await createSignedInUser({
     application,
@@ -342,10 +350,7 @@ test("Workspace owners and admins control source retention through the session-o
     retains_new_originals: true,
   });
 
-  const withoutStorage = createFetchRequest(build(), owner.cookie);
-  await expect(get(withoutStorage)).resolves.toMatchObject({ storage_configured: false, retains_new_originals: false });
-  await expect(put(withoutStorage, false)).rejects.toMatchObject({
-    status: 409,
-    code: "source_storage_not_configured",
-  });
+  const withoutRetention = createFetchRequest(build(), owner.cookie);
+  await expect(get(withoutRetention)).resolves.toMatchObject({ storage_configured: true, retains_new_originals: false });
+  await expect(put(withoutRetention, false)).resolves.toMatchObject({ retains_new_originals: false });
 });

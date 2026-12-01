@@ -83,12 +83,14 @@ const SUMMARY_COLUMNS = `id, name, source_name, source_mime_type, source_byte_si
 const DOCUMENT_COLUMNS = `${SUMMARY_COLUMNS}, reference_json`;
 
 const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS owner_id, retained_object_key,
-    CASE WHEN retained_object_key IS NULL THEN source_file_key END AS source_file_key,
     source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
 export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) =>
     workspace.transaction((client) => work(postgresDatabase(client)), options);
+
+  const read = <T>(work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
 
   return {
     /** A concurrent retry waits for the winning save's receipt, then returns it without inserting an entry. */
@@ -161,17 +163,17 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
          RETURNING document_id, source_file_key, retained_object_key`, documentId, deletedAt,
       )),
     getEvaluationDocument: (documentId: string) =>
-      transaction((database) => database.get<LocalEvaluationDocument>(
+      read((database) => database.get<LocalEvaluationDocument>(
         `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`, documentId,
       )),
     getEvaluationDocumentSource: (documentId: string) =>
-      transaction((database) => database.get<LocalEvaluationDocumentSource>(
+      read((database) => database.get<LocalEvaluationDocumentSource>(
         `SELECT id, source_file_key, retained_object_key, source_mime_type, source_name,
                 source_byte_size::double precision AS source_byte_size
          FROM evaluation_documents WHERE id = $1`, documentId,
       )),
     getEvaluationDocumentSaveReceipt: (operationId: string) =>
-      transaction((database) => database.get<LocalEvaluationDocumentSaveReceipt>(
+      read((database) => database.get<LocalEvaluationDocumentSaveReceipt>(
         `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
          WHERE operation_id = $1`, operationId,
       )),
@@ -179,7 +181,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
       const term = search?.trim().toLowerCase();
       const pattern = term ? `%${term.replace(/[\\%_]/g, "\\$&")}%` : null;
 
-      return transaction((database) => database.all<LocalEvaluationDocumentSummary>(
+      return read((database) => database.all<LocalEvaluationDocumentSummary>(
         `SELECT ${SUMMARY_COLUMNS} FROM evaluation_documents
          WHERE ($1::text IS NULL OR LOWER(name) LIKE $1 OR LOWER(COALESCE(source_name, '')) LIKE $1)
            AND ($2::text IS NULL OR (updated_at, id) < ($2, $3))
@@ -188,37 +190,29 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
       ));
     },
     listEvaluationDocumentDeletionIntents: ({ limit }: { limit: number }) =>
-      transaction((database) => database.all<LocalEvaluationDocumentDeletionIntent>(
+      read((database) => database.all<LocalEvaluationDocumentDeletionIntent>(
         `SELECT document_id, source_file_key, retained_object_key FROM evaluation_document_deletion_intents
          ORDER BY created_at, document_id LIMIT $1`, limit,
       )),
     async completeEvaluationDocumentDeletionIntent(documentId: string) {
-      await transaction((database) => database.run(
+      await workspace.cleanupTransaction((client) => postgresDatabase(client).run(
         "DELETE FROM evaluation_document_deletion_intents WHERE document_id = $1", documentId,
       ));
     },
     listRetainedOriginals: (afterId: string | null, limit: number) =>
-      transaction((database) => database.all<LocalRetainedOriginal>(
+      read((database) => database.all<LocalRetainedOriginal>(
         `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents
-         WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2`, afterId, limit,
+         WHERE retained_object_key IS NOT NULL AND ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2`, afterId, limit,
       )),
     getRetainedOriginal: (id: string) =>
-      transaction((database) => database.get<LocalRetainedOriginal>(
-        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents WHERE id = $1`, id,
+      read((database) => database.get<LocalRetainedOriginal>(
+        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents WHERE id = $1 AND retained_object_key IS NOT NULL`, id,
       )),
-    async countLocalRetainedOriginals() {
-      const row = await transaction((database) => database.get<{ count: number }>(
-        "SELECT COUNT(*)::integer AS count FROM evaluation_documents WHERE retained_object_key IS NULL",
-      ));
-
-      return row?.count ?? 0;
-    },
-    async replaceRetainedOriginal(id: string, from: { objectKey: string | null; sourceFileKey: string | null }, objectKey: string) {
+    async replaceRetainedOriginal(id: string, from: { objectKey: string }, objectKey: string) {
       return await transaction((database) => database.run(
         `UPDATE evaluation_documents SET retained_object_key = $1, source_file_key = NULL
-         WHERE id = $2 AND retained_object_key IS NOT DISTINCT FROM $3
-           AND (retained_object_key IS NOT NULL OR source_file_key IS NOT DISTINCT FROM $4)`,
-        objectKey, id, from.objectKey, from.sourceFileKey,
+         WHERE id = $2 AND retained_object_key = $3`,
+        objectKey, id, from.objectKey,
       ), { joinWorkspaceTransaction: true }) === 1;
     },
   };

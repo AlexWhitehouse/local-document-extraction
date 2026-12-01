@@ -1,4 +1,4 @@
-import { moveInstallationData } from "./installationMove";
+import { cleanupInstallationMove, moveInstallationData } from "./installationMove";
 import { finishInstallationMove } from "./installationMoveFinish";
 import { dirname, join, resolve } from "node:path";
 import { readLocalConfiguration } from "../backend/src/localConfiguration";
@@ -25,8 +25,8 @@ export async function installationDataCommand(installation: Installation, comman
       : "Usage: document-extraction recovery-kit");
   }
 
-  if (command === "move-data" && (args.length > 1 || (args.length === 1 && args[0] !== "--finish"))) {
-    throw new Error("Usage: document-extraction move-data [--finish]");
+  if (command === "move-data" && (args.length > 1 || (args.length === 1 && !["--finish", "--cleanup"].includes(args[0]!)))) {
+    throw new Error("Usage: document-extraction move-data [--finish | --cleanup]");
   }
 
   const terminal = createSetupTerminal();
@@ -47,6 +47,10 @@ export async function installationDataCommand(installation: Installation, comman
       terminal.say(`Installation exported to ${resolve(args[1]!)}.`);
     } else if (command === "move-data") {
       if (args[0] === "--finish") await finishInstallationMove(installation, configuration, terminal, cancellation.signal);
+      else if (args[0] === "--cleanup") {
+        await cleanupInstallationMove(installation, configuration, cancellation.signal);
+        terminal.say("Abandoned move copies reconciled.");
+      }
       else await moveInstallationData(installation, configuration, terminal, cancellation.signal, moveId);
     } else {
       const database = createPostgresMaintenanceDatabase(postgresUrl);

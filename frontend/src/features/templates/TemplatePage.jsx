@@ -148,6 +148,7 @@ export function TemplatePage({
               disabled={isSaveDisabled}
               pending={isSavingTemplate}
               pendingLabel="Saving…"
+              requiresWrite
               onClick={onSaveTemplate}
             >
               {isEditingTemplate ? "Save changes" : "Save new template"}

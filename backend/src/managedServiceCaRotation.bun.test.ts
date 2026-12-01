@@ -52,7 +52,7 @@ test("CA rotation can resume after reissuing a leaf and retires the old root onl
 
   try {
     const machines = createPostgresMachineRegistry(admin);
-    await machines.register({ id: machineId, address: "services.example.test", release: "test" });
+    await machines.register({ id: machineId, address: "services.example.test", release: "test", usesServicesCa: true });
     await ensureServicesCa(state);
     await renewServiceCertificates(state, ["objects"], ["127.0.0.1"]);
 
@@ -115,7 +115,7 @@ test("CA rotation can resume after reissuing a leaf and retires the old root onl
   }
 }, 20_000);
 
-test("a machine missing the trust update blocks rotation and abort restores the original root", async () => {
+test("a stopped enrolled peer blocks CA rotation and abort restores the original root", async () => {
   await using database = await createTestControlDatabase();
   const { admin } = database;
   const state = await mkdtemp(join(tmpdir(), "services-ca-abort-"));
@@ -128,12 +128,13 @@ test("a machine missing the trust update blocks rotation and abort restores the 
     await ensureServicesCa(state);
 
     const original = await readFile(configuration.serviceCaFile, "utf8");
-    await machines.register({ id: primary, address: "localhost", release: "test" });
-    await machines.register({ id: peer, address: "peer.example.test", release: "test" });
+    await machines.register({ id: primary, address: "localhost", release: "test", usesServicesCa: true });
+    await machines.register({ id: peer, address: "peer.example.test", release: "test", usesServicesCa: true });
+    await machines.remove(peer);
 
     await expect(rotateServicesCa(admin, configuration, false, (status) => {
       if (status.waiting?.length) {
-        expect(status).toMatchObject({ phase: "trust", waiting: [{ id: peer, address: "peer.example.test" }] });
+        expect(status).toMatchObject({ phase: "trust", waiting: [{ id: peer, address: null }] });
         throw new Error("Stop while the other machine is offline");
       }
     })).rejects.toThrow("Stop while the other machine is offline");
@@ -145,7 +146,7 @@ test("a machine missing the trust update blocks rotation and abort restores the 
     const peerConfiguration = hostConfiguration(peerState, peer);
     await mkdir(join(peerState, "tls"), { recursive: true });
     await registerWithServicesTrust(admin, peerConfiguration.serviceCaFile,
-      () => machines.register({ id: peer, address: "peer.example.test", release: "test" }));
+      () => machines.register({ id: peer, address: "peer.example.test", release: "test", usesServicesCa: true }));
     expect(await readFile(peerConfiguration.serviceCaFile, "utf8")).toBe(`${replacement.trimEnd()}\n${original}`);
 
     const syncPeer = createServicesTrustSync(admin, peerConfiguration, peer);

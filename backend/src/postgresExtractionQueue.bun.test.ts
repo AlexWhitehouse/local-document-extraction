@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { normalizeSearchText } from "../../shared/documentSearch";
 import { createPostgresJobSearchStore } from "./jobSearchQuery";
 import { createPostgresJobRetryStore } from "./jobRetry";
 import { createPostgresDocumentRoutingStore } from "./postgresDocumentRouting";
@@ -9,6 +11,7 @@ import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./
 
 test("PostgreSQL extraction claims and recovery preserve attempt gating and packet completion", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first", "second");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -108,6 +111,7 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
 
 test("PostgreSQL routing rejects stale candidates and preserves manual selection", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -149,6 +153,7 @@ test("PostgreSQL routing rejects stale candidates and preserves manual selection
 
 test("PostgreSQL completion persists results and typed search values for the accepted attempt", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -224,4 +229,75 @@ test("PostgreSQL completion persists results and typed search values for the acc
   });
   expect((await search.searchExtractionJobs({ ...query, cursor: { createdAt: submittedAt, jobId } })).jobs).toEqual([]);
 
+});
+
+test("PostgreSQL completion stores and searches a 10 KiB string answer", async () => {
+  await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const templates = createPostgresWorkspaceTemplateStore(workspace);
+  const jobs = createPostgresExtractionQueueStore(workspace);
+  const search = createPostgresJobSearchStore(workspace);
+  const submittedAt = "2026-01-01T00:00:00.000Z";
+  const completedAt = "2026-01-01T00:01:00.000Z";
+  const templateId = "invoice";
+  const jobId = "extraction";
+  const fieldId = "vendor_name";
+  const answer = randomBytes(7_680).toString("base64url");
+  await templates.createTemplate({
+    templateId, name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: submittedAt,
+  });
+  await jobs.createQueuedExtractionJob({
+    jobId, sourceFileKey: "source.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1,
+    submittedAt, templateId, templateVersion: 1,
+  });
+  await jobs.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: submittedAt });
+  expect(await jobs.completeExtractionJob({
+    jobId, attempt: 1, completedAt, modelName: "model", route: "/chat",
+    results: [{ field_id: fieldId, status: "ok", answer, normalized_value: answer, confidence: 1, evidence: null }],
+  })).toBe(true);
+
+  await workspace.transaction(async (client) => {
+    const result = await client.query(
+      `SELECT j.status, r.answer_json, v.text_value, v.text_norm FROM jobs j
+       JOIN job_results r ON (r.workspace_id, r.job_id) = (j.workspace_id, j.id)
+       JOIN job_field_values v ON (v.workspace_id, v.job_id, v.field_id) = (r.workspace_id, r.job_id, r.field_id)
+       WHERE j.id = $1 AND r.field_id = $2`,
+      [jobId, fieldId],
+    );
+
+    expect(result.rows).toEqual([{
+      status: "completed", answer_json: JSON.stringify(answer), text_value: answer, text_norm: normalizeSearchText(answer),
+    }]);
+
+    // Show the available exact-match plan on a fixture with one value.
+    await client.query("SET LOCAL enable_seqscan = off");
+
+    const plan = await client.query<{ "QUERY PLAN": string }>(
+      `EXPLAIN (COSTS OFF) SELECT job_id FROM job_field_values
+       WHERE template_id = $1 AND field_id = $2 AND data_type = 'string' AND value_state = 'value'
+         AND md5(text_norm) = md5($3::text) AND text_norm = $3`,
+      [templateId, fieldId, normalizeSearchText(answer)],
+    );
+
+    const details = plan.rows.map((row) => row["QUERY PLAN"]).join("\n");
+    expect(details).toContain("idx_job_field_values_text_digest");
+    expect(details).toMatch(/Index Cond: .*md5\(text_norm\)/);
+  });
+  const catalog = await search.getSearchFields();
+
+  const matchingIds = async (op: "is" | "starts_with" | "contains" | "ends_with", value: string) => {
+    const result = await search.searchExtractionJobs({
+      catalog, cursor: null, limit: 10, countCap: 10, withMatches: false,
+      filter: { conditions: [{ template_id: templateId, field_id: fieldId, op, value }] },
+    });
+
+    return result.jobs.map((job) => job.job_id);
+  };
+
+  expect(await matchingIds("is", answer.toUpperCase())).toEqual([jobId]);
+  expect(await matchingIds("is", `${answer}x`)).toEqual([]);
+  expect(await matchingIds("starts_with", answer.slice(0, 2))).toEqual([jobId]);
+  expect(await matchingIds("contains", answer.slice(-32, -16))).toEqual([jobId]);
+  expect(await matchingIds("ends_with", answer.slice(-16))).toEqual([jobId]);
 });

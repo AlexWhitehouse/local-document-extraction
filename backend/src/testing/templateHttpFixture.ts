@@ -1,4 +1,5 @@
-import { onTestFinished } from "bun:test";
+import { createTestSourceStorage } from "./installationSourceFilesFixture";
+import { onFixtureTestFinished } from "./fixtureTest";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import type { LocalRetainedSourceObjects } from "../localRetainedSourceObjectRou
 import type { LocalSourceFileStore } from "../sourceFileStore";
 import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./productDatabaseFixture";
 import type { WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 import { workspaceControlFixture, workspaceFixture } from "./workspaceControlFixture";
 import { configureTestWorkspace } from "./workspaceModelFixture";
@@ -28,14 +29,14 @@ export async function createTemplateHttpFixture(options: {
   workspaceControl?: Pick<LocalWorkspaceControl, "hasPendingStarterTemplateBootstrap">;
 }) {
   const cleanup = new AsyncDisposableStack();
-  onTestFinished(() => cleanup.disposeAsync());
-
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-http-"));
+  onFixtureTestFinished(() => cleanup.disposeAsync());
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.defer(registry.closeAll);
   const operations = createLocalWorkspaceProductOperations();
   const workspace = workspaceFixture({ max_source_file_bytes: 100 });
   const acceptedWorkspaceIds = [workspace.id, ...(options.additionalWorkspaceIds ?? [])];
+  await testProductDatabase(stateDirectory).seedWorkspaces(...acceptedWorkspaceIds);
 
   const workspaceControl = workspaceControlFixture({
     getAcceptedWorkspaceContext: async ({ workspaceId, userId }) =>
@@ -81,6 +82,8 @@ export async function createTemplateHttpFixture(options: {
     },
   };
 
+  const sourceFileStore = options.sourceFileStore?.(stateDirectory) ?? createTestSourceStorage(stateDirectory).files;
+
   const application = await createLocalApplication({
     stateDirectory,
     auth,
@@ -88,7 +91,7 @@ export async function createTemplateHttpFixture(options: {
     productStoreRegistry: registry,
     workspaceProductOperations: operations,
     modelGatewayRequestTimeoutMs: options.timeout,
-    sourceFileStore: options.sourceFileStore?.(stateDirectory),
+    sourceFileStore,
     sourceObjects: options.sourceObjects,
   });
 
@@ -112,6 +115,7 @@ export async function createTemplateHttpFixture(options: {
     },
     operations,
     registry,
+    sourceFileStore,
     stateDirectory,
     workspace,
   };

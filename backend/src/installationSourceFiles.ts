@@ -3,23 +3,28 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
+import { installationStagingPrefix, isInstallationStagingKey } from "./installationSourceKeys";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createS3SourceObjectStore, SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { createSourceScratchCache, SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
-import type { EraseWorkspaceSource, LocalSourceFileStore, SourceStaging } from "./sourceFileStore";
+import type { EraseWorkspaceSource, LocalSourceFileStore, ScratchSourceFile } from "./sourceFileStore";
 
 const ID = /^[a-zA-Z0-9_-]+$/;
 
 const WORKING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/working\/jobs\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/source\.[a-z]+$/;
 
-const STAGING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/staging\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
+const LEGACY_STAGING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/staging\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
 
 export function createInstallationSourceFiles({
   configuration,
   namespace,
   stateDirectory,
   protectDelete = async (_key, remove) => await remove(),
+  queueDeletes,
+  useLegacyStaging = () => false,
+  protectPublication = async (_workspaceId, _key, put) => await put(),
   cacheBytes = 512 * 1024 * 1024,
 }: {
   configuration: S3SourceStorageConfiguration;
@@ -27,14 +32,14 @@ export function createInstallationSourceFiles({
   stateDirectory: string;
   cacheBytes?: number;
   protectDelete?: (key: string, remove: () => Promise<void>) => Promise<void>;
+  queueDeletes?: (keys: string[]) => Promise<void>;
+  useLegacyStaging?: () => boolean;
+  protectPublication?: (workspaceId: string, key: string, put: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
-  staging: SourceStaging;
-  deleteObjectImmediately: (key: string) => Promise<void>;
   clearCache(): Promise<void>;
   eraseWorkspaceCache(workspaceId: string): Promise<void>;
-  resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
-  sweepStaging(runItem?: RunScheduledItem): Promise<void>;
+  sweepStaging(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
 } {
   const storage = createS3SourceObjectStore(configuration, { writeOnce: true });
   const objects = { ...storage, delete: (key: string) => protectDelete(key, () => storage.delete(key)) };
@@ -43,7 +48,7 @@ export function createInstallationSourceFiles({
   const active = join(stateDirectory, SOURCE_ACTIVE_DIRECTORY);
 
   const qualified = (key: string) => {
-    if (!WORKING_KEY.test(key) && !STAGING_KEY.test(key)) throw new Error("Invalid installation Source key");
+    if (!WORKING_KEY.test(key) && !LEGACY_STAGING_KEY.test(key) && !isInstallationStagingKey(key)) throw new Error("Invalid installation Source key");
 
     return prefix + key;
   };
@@ -51,6 +56,13 @@ export function createInstallationSourceFiles({
   const cacheEntry = (key: string) => ({ key: qualified(key), scope: `${prefix}workspaces/${key.split("/")[1]}/` });
 
   const workspaceScope = (workspaceId: string) => `workspaces/${identifier(workspaceId)}/`;
+
+  const stagingScope = (workspaceId: string) => installationStagingPrefix + identifier(workspaceId) + "/";
+
+  const assertWorkspaceKey = (key: string, workspaceId: string) => {
+    if (!key.startsWith(workspaceScope(workspaceId)) && !key.startsWith(stagingScope(workspaceId))) throw new SourceObjectMissingError();
+    qualified(key);
+  };
 
   const eraseWorkspaceCache = (workspaceId: string) => cache.eraseScope(prefix + workspaceScope(workspaceId));
 
@@ -63,31 +75,34 @@ export function createInstallationSourceFiles({
     }
   };
 
-  const remove = async (key: string) => {
-    const object = qualified(key);
+  const remove = async (key: string, workspaceId: string, defer = false) => {
+    assertWorkspaceKey(key, workspaceId);
+    const keys = key.endsWith("/source.view") ? [key, backingKey(key)] : [key];
+    const objectsToDelete = keys.filter((item) => !item.endsWith("/source.retained")).map(qualified);
 
-    if (!key.endsWith("/source.retained")) await objects.delete(object);
-    await cache.remove(cacheEntry(key));
-
-    if (key.endsWith("/source.view")) {
-      const backing = backingKey(key);
-      await objects.delete(prefix + backing);
-      await cache.remove(cacheEntry(backing));
+    if (objectsToDelete.length) {
+      if (defer && queueDeletes) await queueDeletes(objectsToDelete);
+      else for (const object of objectsToDelete) await objects.delete(object);
     }
+
+    await Promise.all(keys.map((item) => cache.remove(cacheEntry(item))));
   };
 
   const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
     const object = qualified(key);
     const cacheRevision = cache.revision;
 
-    try {
-      await objects.put({ key: object, file, mimeType });
-    } catch (error) {
-      if (!(error instanceof SourceObjectExistsError)) await objects.delete(object).catch(() => {});
-      throw error;
-    }
+    const workspaceId = key.split("/")[1]!;
+    await protectPublication(workspaceId, object, async () => {
+      try {
+        await objects.put({ key: object, file, mimeType });
+      } catch (error) {
+        if (!(error instanceof SourceObjectExistsError)) await objects.delete(object).catch(() => {});
+        throw error;
+      }
 
-    if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
+      if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
+    });
   };
 
   const fileFor = async (key: string, path: string, cacheRevision: number): Promise<boolean> => {
@@ -100,19 +115,27 @@ export function createInstallationSourceFiles({
     if (created && await cache.pin(entry, path)) return true;
 
     if (key.endsWith("/source.retained")) return false;
-    const value = await bytes(key);
 
-    if (!value) return false;
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(path, new Uint8Array(value), { mode: 0o600 });
-    await cache.remember(entry, path, value.byteLength, cacheRevision).catch(() => {});
+    try {
+      const object = await objects.open(entry.key);
+      const size = await writeBoundedSourceStream(object.stream(), path, object.size);
+
+      if (size !== object.size) throw new Error("Source size changed while downloading");
+      await cache.remember(entry, path, size, cacheRevision).catch(() => {});
+    } catch (error) {
+      await rm(path, { force: true });
+
+      if (error instanceof SourceObjectMissingError) return false;
+      throw error;
+    }
 
     return true;
   };
 
   const resolveProcessingSource = async (
-    key: string, directory: string, cacheRevision = cache.revision,
-  ): ReturnType<NonNullable<LocalSourceFileStore["resolveProcessingSource"]>> => {
+    key: string, directory: string, workspaceId: string, cacheRevision = cache.revision,
+  ): ReturnType<LocalSourceFileStore["resolveProcessingSource"]> => {
+    assertWorkspaceKey(key, workspaceId);
     const path = join(directory, `source-${crypto.randomUUID()}`);
 
     if (key.endsWith("/source.pdfview")) {
@@ -120,11 +143,18 @@ export function createInstallationSourceFiles({
 
       try {
         if (!await fileFor(key, packedPath, cacheRevision)) return { path, identity: key };
-        const packed = unpackPdfView(await Bun.file(packedPath).arrayBuffer());
+        const packed = Bun.file(packedPath);
+        const header = await readPackedViewHeader(packed);
+        const size = packed.size - header.offset;
 
-        await writeFile(path, packed.pdf, { mode: 0o600 });
+        try {
+          await writeBoundedSourceStream(packed.slice(header.offset).stream(), path, size);
+        } catch (error) {
+          await rm(path, { force: true });
+          throw error;
+        }
 
-        return { path, ...packed.view };
+        return { path, ...header.view };
       } finally {
         await rm(packedPath, { force: true });
       }
@@ -143,7 +173,30 @@ export function createInstallationSourceFiles({
     return value && readView(value);
   };
 
-  const open = async (key: string): Promise<Blob | null> => {
+  async function pinForRead(load: (directory: string) => Promise<string | null>): Promise<ScratchSourceFile | null> {
+    await mkdir(active, { recursive: true, mode: 0o700 });
+    const directory = await mkdtemp(join(active, "read-"));
+
+    const release = () => {
+      void rm(directory, { recursive: true, force: true }).catch((error) => console.warn("Could not release a scratch Source read", error));
+    };
+
+    try {
+      const path = await load(directory);
+
+      if (path) return { path, file: Bun.file(path), release };
+      release();
+
+      return null;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  const open = async (key: string, workspaceId: string): Promise<Blob | null> => {
+    assertWorkspaceKey(key, workspaceId);
+
     if (!key.endsWith("/source.view") && !key.endsWith("/source.pdfview")) {
       const value = await bytes(key);
 
@@ -155,11 +208,11 @@ export function createInstallationSourceFiles({
     const directory = await mkdtemp(join(active, "view-"));
 
     try {
-      const source = await resolveProcessingSource(key, directory, cacheRevision);
+      const source = await resolveProcessingSource(key, directory, workspaceId, cacheRevision);
 
       if (!source.pages || !await Bun.file(source.path).exists()) return null;
 
-      return new Blob([Uint8Array.from(await materializePdfPages(Bun.file(source.path), source.pages))], { type: "application/pdf" });
+      return new Blob([Uint8Array.from(await materializePdfPages(source.path, source.pages))], { type: "application/pdf" });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -176,7 +229,6 @@ export function createInstallationSourceFiles({
 
   return {
     objects,
-    deleteObjectImmediately: storage.delete,
     clearCache: cache.clear,
     eraseWorkspaceCache,
     newJobKey,
@@ -184,13 +236,14 @@ export function createInstallationSourceFiles({
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
       const key = newJobKey({ workspaceId, jobId, extension: "retained" });
 
-      if (temporaryPath) await cache.remember(cacheEntry(key), temporaryPath, size).catch(() => {});
+      await cache.remember(cacheEntry(key), temporaryPath, size).catch(() => {});
 
       return key;
     },
     staging: {
       put: async ({ workspaceId, purpose, file, mimeType }) => {
-        const key = `workspaces/${identifier(workspaceId)}/staging/${identifier(purpose)}/${crypto.randomUUID()}`;
+        const scope = useLegacyStaging() ? workspaceScope(workspaceId) + "staging/" : stagingScope(workspaceId);
+        const key = `${scope}${identifier(purpose)}/${crypto.randomUUID()}`;
         await writeSource(key, file, mimeType);
 
         return key;
@@ -198,40 +251,98 @@ export function createInstallationSourceFiles({
       open,
       delete: remove,
     },
-    async sweepStaging(runItem = runUnclaimedScheduledItem) {
+    async sweepStaging(runItem = runUnclaimedScheduledItem, signal) {
       const cutoff = Date.now() - 24 * 60 * 60_000;
 
-      for await (const item of objects.list(prefix + "workspaces/")) {
-        const key = item.key.slice(prefix.length);
+      async function sweep(relative: string) {
+        for await (const item of objects.list(prefix + relative)) {
+          signal?.throwIfAborted();
+          const key = item.key.slice(prefix.length);
 
-        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) await runItem(key, () => remove(key));
+          if ((isInstallationStagingKey(key) || LEGACY_STAGING_KEY.test(key)) && Date.parse(item.lastModified ?? "") < cutoff) {
+            const workspaceId = key.split("/")[1]!;
+            await runItem(key, () => remove(key, workspaceId));
+          }
+        }
+      }
+
+      await sweep(installationStagingPrefix);
+
+      const workspaces = prefix + "workspaces/";
+
+      for await (const scope of objects.listPrefixes(workspaces)) {
+        signal?.throwIfAborted();
+        const workspaceId = scope.slice(workspaces.length, -1);
+
+        if (ID.test(workspaceId)) await sweep(workspaceScope(workspaceId) + "staging/");
       }
     },
     resolveProcessingSource,
+    openForRead(key, workspaceId) {
+      return pinForRead(async (directory) => {
+        const source = await resolveProcessingSource(key, directory, workspaceId);
+        const file = Bun.file(source.path);
+
+        if (!await file.exists()) return null;
+
+        if (source.pages) {
+          const path = join(directory, "view.pdf");
+
+          await writeFile(path, await materializePdfPages(source.path, source.pages), { mode: 0o600 });
+
+          return path;
+        }
+
+        return source.path;
+      });
+    },
+    async cachedFile({ workspaceId, identity, load }) {
+      const entry = { key: identity, scope: prefix + workspaceScope(workspaceId) };
+      const revision = cache.revision;
+
+      const read = await pinForRead(async (directory) => {
+        const path = join(directory, "file");
+
+        if (!await cache.pin(entry, path)) {
+          await load(path);
+          await cache.remember(entry, path, Bun.file(path).size, revision).catch(() => {});
+        }
+
+        return path;
+      });
+
+      if (!read) throw new Error("Scratch loader did not create a file");
+
+      return read;
+    },
     delete: remove,
+    deferDelete: (key, workspaceId) => remove(key, workspaceId, true),
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {
       const workspace = workspaceScope(workspaceId);
       await erasePrefix(workspace + "working/", run);
       await erasePrefix(workspace + "staging/", run);
+      await erasePrefix(stagingScope(workspaceId), run);
       await run(() => eraseWorkspaceCache(workspaceId));
     },
     open,
     async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
+      assertWorkspaceKey(key, workspaceId);
       await writeSource(key, Bun.file(temporaryPath), mimeType, temporaryPath);
       await rm(temporaryPath, { force: true });
 
       return key;
     },
-    async read(key) {
-      const file = await open(key);
+    async read(key, workspaceId) {
+      const file = await open(key, workspaceId);
 
       return file && new Uint8Array(await file.arrayBuffer());
     },
-    async write({ workspaceId, jobId, mimeType, bytes, destinationKey }) {
+    async write({ workspaceId, jobId, mimeType, bytes, localPath, destinationKey }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
-      const file = new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)]);
-      await writeSource(key, file, mimeType);
+      assertWorkspaceKey(key, workspaceId);
+      const file = localPath ? Bun.file(localPath) : new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)]);
+      await writeSource(key, file, mimeType, localPath);
 
       return key;
     },
@@ -264,12 +375,12 @@ function readView(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>) {
   return { identity: value.identity, pages: validatePdfPageSelection(value.pages, 10_000) };
 }
 
-function unpackPdfView(bytes: ArrayBuffer) {
-  const file = new Uint8Array(bytes);
+async function readPackedViewHeader(file: Bun.BunFile) {
   // Up to 10,000 page numbers and an opaque Source identity fit in 128 KiB.
-  const end = file.subarray(0, 128 * 1024).indexOf(0x0a);
+  const header = new Uint8Array(await file.slice(0, 128 * 1024).arrayBuffer());
+  const end = header.indexOf(0x0a);
 
-  if (end < 0 || end === file.length - 1) throw new Error("Invalid packed PDF Source view");
+  if (end < 0 || end === file.size - 1) throw new Error("Invalid packed PDF Source view");
 
-  return { view: readView(file.subarray(0, end)), pdf: file.subarray(end + 1) };
+  return { view: readView(header.subarray(0, end)), offset: end + 1 };
 }

@@ -1,9 +1,9 @@
-import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonObject } from "./testing/jsonFixture";
 import { jsonTextFields } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,14 +12,14 @@ import { join } from "node:path";
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
 
 test("a member can leave a non-final Workspace through the session-only adapter without erasing its resources", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-leave-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -37,7 +37,7 @@ test("a member can leave a non-final Workspace through the session-only adapter 
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth,
@@ -160,7 +160,7 @@ test("a member can leave a non-final Workspace through the session-only adapter 
       expect.objectContaining({ job_id: "job_preserved" }),
     );
     preservedStore.close();
-    await expect(sourceFiles.read(sourceFileKey)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
+    await expect(sourceFiles.read(sourceFileKey, workspace.id)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
 
     const ownerAdapter = createWorkspaceRequestAdapter({
       request: createFetchRequest(application, owner.cookie),
@@ -189,14 +189,13 @@ test("a member can leave a non-final Workspace through the session-only adapter 
 
     expect(apiKeyResponse.status).toBe(401);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("leaving a final Workspace creates one bootstrapped replacement without erasing the departed Workspace", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-leave-replacement-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -214,7 +213,7 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth,
@@ -339,7 +338,7 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
     const preservedStore = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
     expect(await preservedStore.listTemplates()).toEqual([expect.objectContaining({ id: "tpl_departed_workspace" })]);
     preservedStore.close();
-    await expect(sourceFiles.read(sourceFileKey)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
+    await expect(sourceFiles.read(sourceFileKey, workspace.id)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
 
     await expect(memberAdapter.leaveWorkspace(workspace.id)).rejects.toMatchObject({
       code: "not_found",
@@ -347,7 +346,6 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
     });
     expect(await workspaceControl.listAcceptedWorkspaces({ userId: member.session.id })).toHaveLength(1);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,34 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPacketHandoffUsesRenderedPagesWithoutCallingRenderer(t *testing.T) {
+	parent := t.TempDir()
+	for _, name := range []string{"one", "three"} {
+		if err := os.WriteFile(filepath.Join(parent, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transport := &Transport{pages: newPageCache(t.TempDir(), 32), Artifacts: newByteBudget(128 * 1024 * 1024)}
+	published := map[int]string{1: "p1", 3: "p3"}
+	transport.pages.put([]string{"p1", "p3"}, []string{filepath.Join(parent, "one"), filepath.Join(parent, "three")})
+	transport.pages.handoff("workspace", published, []childPageHandoff{{SourceKey: "child", Pages: []int{1, 3}}})
+	transport.releaseSharedPages(&preparationCache{published: published})
+	task := ModelTask{CacheID: "workspace/child", PageCount: 2, Render: true, Continuation: true}
+	cache := &preparationCache{paths: make(map[string][]string)}
+	dir := t.TempDir()
+	parts, err := transport.prepare(context.Background(), task, dir, cache, &Bridge{})
+	if err != nil || len(parts) != 2 || transport.pages.hits.Load() != 2 {
+		t.Fatalf("handoff: %v %v", parts, err)
+	}
+	transport.releaseSharedPages(cache)
+	for i, content := range []string{"one", "three"} {
+		got, err := os.ReadFile(cache.paths[task.Source+"[]true"][i])
+		if err != nil || string(got) != content {
+			t.Fatalf("page %d: %q %v", i+1, got, err)
+		}
+	}
+}
 
 func TestPageCacheEvictionKeepsReadersAndSelectionOrder(t *testing.T) {
 	source := t.TempDir()

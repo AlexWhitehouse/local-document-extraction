@@ -5,7 +5,7 @@ type RetainedSourceObjectFailure = { error: unknown };
 
 /**
  * Records the upload before its PUT so recovery can find it after a crash or a late write.
- * The caller holds the destination and links the manifest only after the owner commits.
+ * The caller holds the destination and links the manifest when accepting the owner.
  */
 export async function publishLocalRetainedSourceObject({
   destination,

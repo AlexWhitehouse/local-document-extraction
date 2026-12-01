@@ -1,11 +1,13 @@
 import React, { useRef, useState } from "react";
 import "./WorkspaceSourceStorage.css";
+import { useMaintenance } from "../../lib/maintenance";
 import { useUnsavedGuard } from "../../lib/unsavedChanges";
-import { confirmDialog } from "../ui/confirm.jsx";
+import { confirmDialog, DISCARD_CHANGES } from "../ui/confirm.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { CheckboxField, Field, TextInput } from "../ui/Field.jsx";
 import { ErrorState, Skeleton } from "../ui/States.jsx";
+import { useAsyncAction } from "../ui/useAsyncAction.js";
 import { Badge, StatusDot } from "../ui/Status.jsx";
 import { TestConnectionButton } from "./WorkspaceModelConfiguration.jsx";
 import { WorkspaceSourceStorageMove } from "./WorkspaceSourceStorageMove.jsx";
@@ -28,16 +30,21 @@ const UNREADABLE_KEYS_MESSAGE = "The saved access keys can't be read. Edit the s
 
 /** Where this workspace keeps new originals. Owners and admins only. */
 export function WorkspaceSourceStorage({ controller }) {
+  const maintenance = useMaintenance();
   const [editing, setEditing] = useState(false);
+  const [repairId, setRepairId] = useState(null);
+  const [repairing, runRepair] = useAsyncAction(controller.repairCredentials);
   const [errors, setErrors] = useState({});
   const formRef = useRef(null);
 
   const { record, draft, loading, saving, error, canManage } = controller;
+  const storageActionsDisabled = maintenance || saving || repairing;
   const override = record?.override ?? null;
   const overridesEnabled = record?.overrides_enabled === true;
-  const noDefault = record?.installation_provider === "none";
   const unavailable = override?.credential_status === "unavailable";
   const showForm = canManage && editing && Boolean(record) && overridesEnabled;
+  const repairs = record?.credential_repairs?.filter((bucket) => bucket.retired || !overridesEnabled) ?? [];
+  const activeRepairId = repairs.some((bucket) => bucket.id === repairId) ? repairId : null;
 
   const closeEditor = () => {
     setErrors({});
@@ -63,9 +70,7 @@ export function WorkspaceSourceStorage({ controller }) {
         ? "Access keys unavailable"
         : override
           ? "Workspace bucket"
-          : noDefault
-            ? "Not set up"
-            : "Default storage";
+          : "Default storage";
 
   const statusTone = override && !overridesEnabled ? "warning" : unavailable ? "danger" : override ? "success" : "neutral";
 
@@ -95,7 +100,7 @@ export function WorkspaceSourceStorage({ controller }) {
   const submit = async (event) => {
     event.preventDefault();
 
-    if (!check()) return;
+    if (storageActionsDisabled || !check()) return;
 
     if (locationChanged(override, draft)) {
       const confirmed = await confirmDialog({
@@ -114,10 +119,8 @@ export function WorkspaceSourceStorage({ controller }) {
   const removeOverride = async () => {
     const removed = await confirmDialog({
       title: `Stop using "${override.bucket}"?`,
-      body: noDefault
-        ? "New uploads won't keep their originals until a bucket is added. Originals already in this bucket stay there and remain available."
-        : "New uploads go to default storage. Originals already in this bucket stay there and remain available.",
-      confirmLabel: noDefault ? "Remove bucket" : "Use default storage",
+      body: "New uploads go to default storage. Originals already in this bucket stay there and remain available.",
+      confirmLabel: "Use default storage",
       pendingLabel: "Saving…",
       tone: "default",
       action: controller.remove,
@@ -168,7 +171,7 @@ export function WorkspaceSourceStorage({ controller }) {
                   form={FORM_ID}
                   pending={saving}
                   pendingLabel="Saving…"
-                  disabled={!controller.dirty}
+                  disabled={storageActionsDisabled || !controller.dirty}
                 >
                   Save storage
                 </Button>
@@ -178,11 +181,11 @@ export function WorkspaceSourceStorage({ controller }) {
                 {override ? (
                   <TestConnectionButton
                     controller={controller}
-                    disabled={saving || unavailable}
+                    disabled={storageActionsDisabled || unavailable}
                     onTest={() => controller.testConnection({ saved: true })}
                   />
                 ) : null}
-                <Button variant="secondary" size="sm" disabled={saving} onClick={() => setEditing(true)}>
+                <Button variant="secondary" size="sm" disabled={storageActionsDisabled || Boolean(activeRepairId)} onClick={() => setEditing(true)}>
                   {override ? "Edit" : "Add bucket…"}
                 </Button>
               </>
@@ -195,14 +198,26 @@ export function WorkspaceSourceStorage({ controller }) {
       {record && !showForm ? (
         <StorageSummary
           record={record}
-          saving={saving}
+          saving={storageActionsDisabled}
           onRemove={removeOverride}
-          removeLabel={noDefault ? "Remove bucket" : "Use default storage"}
+          removeLabel="Use default storage"
         />
       ) : null}
-      {record && !showForm ? record.credential_repairs?.filter((bucket) => bucket.retired || !overridesEnabled)
-        .map((bucket) => <StorageCredentialRepair key={bucket.id} bucket={bucket} onSave={controller.repairCredentials} />) : null}
-      {record && !showForm && controller.move ? <WorkspaceSourceStorageMove controller={controller.move} /> : null}
+      {record && !showForm ? repairs.map((bucket) => (
+          <StorageCredentialRepair
+            key={bucket.id}
+            bucket={bucket}
+            editing={activeRepairId === bucket.id}
+            disabled={storageActionsDisabled || Boolean(activeRepairId && activeRepairId !== bucket.id)}
+            pending={repairing && activeRepairId === bucket.id}
+            onOpen={() => setRepairId(bucket.id)}
+            onClose={() => setRepairId(null)}
+            onSave={runRepair}
+          />
+        )) : null}
+      {record && !showForm && controller.move ? (
+        <WorkspaceSourceStorageMove controller={controller.move} actionsDisabled={storageActionsDisabled} />
+      ) : null}
       {showForm ? (
         <form ref={formRef} id={FORM_ID} className="workspace-storage-form" noValidate onSubmit={submit}>
           {unavailable ? (
@@ -276,7 +291,7 @@ export function WorkspaceSourceStorage({ controller }) {
           <div className="workspace-storage-footer">
             <TestConnectionButton
               controller={controller}
-              disabled={saving}
+              disabled={storageActionsDisabled}
               onTest={() => {
                 if (check({ forSave: false })) void controller.testConnection();
               }}
@@ -289,50 +304,93 @@ export function WorkspaceSourceStorage({ controller }) {
   );
 }
 
-function StorageCredentialRepair({ bucket, onSave }) {
-  const [editing, setEditing] = useState(false);
-  const [saving, setSaving] = useState(false);
+const EMPTY_REPAIR_DRAFT = { access_key_id: "", secret_access_key: "", session_token: "" };
+
+const REPAIR_FIELDS = [
+  { name: "access_key_id", label: "Access key ID", maxLength: 256, required: true, error: "Enter the access key ID." },
+  { name: "secret_access_key", label: "Secret access key", maxLength: 8192, required: true, error: "Enter the secret access key." },
+  { name: "session_token", label: "Session token", maxLength: 8192, hint: "Only for temporary access keys." },
+];
+
+function StorageCredentialRepair({ bucket, editing, disabled, pending, onOpen, onClose, onSave }) {
+  const [draft, setDraft] = useState(EMPTY_REPAIR_DRAFT);
+  const [errors, setErrors] = useState({});
+  const dirty = Object.values(draft).some(Boolean);
+
+  const close = () => {
+    setDraft(EMPTY_REPAIR_DRAFT);
+    setErrors({});
+    onClose();
+  };
+
+  useUnsavedGuard(editing && dirty, `Access keys for ${bucket.bucket}`, { onDiscard: close });
 
   const submit = async (event) => {
     event.preventDefault();
-    const values = new FormData(event.currentTarget);
 
-    setSaving(true);
+    if (disabled) return;
+    const problems = {};
+    let firstInvalid;
 
-    try {
-      const repaired = await onSave(bucket, {
-        access_key_id: values.get("access_key_id"),
-        secret_access_key: values.get("secret_access_key"),
-        session_token: values.get("session_token"),
-      });
-
-      if (repaired) setEditing(false);
-    } finally {
-      setSaving(false);
+    for (const field of REPAIR_FIELDS) {
+      if (!field.required || draft[field.name].trim()) continue;
+      problems[field.name] = field.error;
+      firstInvalid ??= field.name;
     }
+
+    setErrors(problems);
+
+    if (firstInvalid) {
+      event.currentTarget.elements.namedItem(firstInvalid)?.focus();
+
+      return;
+    }
+
+    if (await onSave(bucket, draft)) close();
   };
 
   return (
     <Callout tone="danger">
-      <p>Re-enter the credentials for {bucket.bucket} in {bucket.region}.</p>
+      <p>Enter the access keys for {bucket.bucket} in {bucket.region} so Studio can open originals kept there.</p>
       {editing ? (
-        <form className="workspace-storage-form" onSubmit={submit}>
-          <Field label="Access key ID">
-            <TextInput name="access_key_id" type="password" required autoComplete="off" />
-          </Field>
-          <Field label="Secret access key">
-            <TextInput name="secret_access_key" type="password" required autoComplete="off" />
-          </Field>
-          <Field label="Session token" hint="Optional">
-            <TextInput name="session_token" type="password" autoComplete="off" />
-          </Field>
+        <form className="workspace-storage-form" noValidate onSubmit={submit}>
+          <fieldset disabled={pending}>
+            {REPAIR_FIELDS.map(({ name, label, hint, maxLength, required, error }) => (
+              <Field key={name} label={label} hint={hint} error={errors[name]}>
+                <TextInput
+                  name={name}
+                  type={name === "access_key_id" ? "text" : "password"}
+                  required={required}
+                  value={draft[name]}
+                  maxLength={maxLength}
+                  autoComplete={name === "access_key_id" ? "off" : "new-password"}
+                  spellCheck="false"
+                  onBlur={() => {
+                    if (required) setErrors((current) => ({ ...current, [name]: draft[name].trim() ? "" : error }));
+                  }}
+                  onChange={(event) => {
+                    setDraft({ ...draft, [name]: event.target.value });
+                    setErrors((current) => ({ ...current, [name]: "" }));
+                  }}
+                />
+              </Field>
+            ))}
+          </fieldset>
           <div className="workspace-storage-actions">
-            <Button variant="secondary" onClick={() => setEditing(false)} disabled={saving}>Cancel</Button>
-            <Button type="submit" pending={saving} pendingLabel="Saving…">Save credentials</Button>
+            <Button
+              variant="secondary"
+              disabled={pending}
+              onClick={async () => {
+                if (!dirty || await confirmDialog(DISCARD_CHANGES)) close();
+              }}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={disabled} pending={pending} pendingLabel="Saving…">Save access keys</Button>
           </div>
         </form>
       ) : (
-        <Button variant="secondary" onClick={() => setEditing(true)}>Re-enter credentials</Button>
+        <Button variant="secondary" disabled={disabled} onClick={onOpen}>Re-enter access keys</Button>
       )}
     </Callout>
   );
@@ -341,21 +399,14 @@ function StorageCredentialRepair({ bucket, onSave }) {
 function StorageSummary({ record, saving, onRemove, removeLabel }) {
   const override = record.override;
   const overridesEnabled = record.overrides_enabled === true;
-  const noDefault = record.installation_provider === "none";
 
   const intro = override
     ? overridesEnabled
       ? "New originals are saved in this workspace's own bucket."
-      : noDefault
-        ? "Your administrator has turned off workspace buckets, so new uploads don't use this bucket or keep their originals. Originals already in it stay available."
-        : "Your administrator has turned off workspace buckets, so new uploads use default storage instead of this bucket. Originals already in it stay available."
-    : noDefault
-      ? overridesEnabled
-        ? "Add a bucket to keep original documents in this workspace."
-        : "Original documents can't be kept. Your administrator has turned off workspace buckets."
-      : overridesEnabled
-        ? "New originals use default storage. You can add this workspace's own bucket instead."
-        : "New originals use default storage. Your administrator has turned off workspace buckets.";
+      : "Your administrator has turned off workspace buckets, so new uploads use default storage instead of this bucket. Originals already in it stay available."
+    : overridesEnabled
+      ? "New originals use default storage. You can add this workspace's own bucket instead."
+      : "New originals use default storage. Your administrator has turned off workspace buckets.";
 
   return (
     <div className="workspace-storage-summary">

@@ -34,7 +34,6 @@ type LocalResourceControllerSnapshot = {
   };
   memoryPressure: {
     activeLevel: LocalMemoryPressureLevel | null;
-    evictedIdleStores: number;
     healthySamples: number;
     lastLevel: LocalMemoryPressureLevel | null;
     permitAfter: number | null;
@@ -58,7 +57,6 @@ export function createLocalResourceController({
   adaptive = true,
   cpuLimitRatio = 0.85,
   diskReserveBytes = 1024 * 1024 * 1024,
-  evictIdleStores = () => 0,
   getQueueSnapshot,
   hasDurableBacklog = () => false,
   initialPermits = 16,
@@ -77,7 +75,6 @@ export function createLocalResourceController({
   adaptive?: boolean;
   cpuLimitRatio?: number;
   diskReserveBytes?: number;
-  evictIdleStores?: () => number;
   getQueueSnapshot: () => LocalExtractionQueueSnapshot;
   hasDurableBacklog?: () => boolean;
   initialPermits?: number;
@@ -161,7 +158,6 @@ export function createLocalResourceController({
     serviceCpuRatio: serviceResources.initial.cpuCores / cores,
     memoryPressure: {
       activeLevel: null,
-      evictedIdleStores: 0,
       healthySamples: 0,
       lastLevel: null,
       permitAfter: null,
@@ -351,11 +347,9 @@ export function createLocalResourceController({
 
       const permitBefore = currentPermits;
       const policyReason = `os_memory_pressure_${effectiveLevel}`;
-      const evicted = effectiveLevel === "critical" ? evictIdleStores() : 0;
       memoryPressureSignaledAtMs = signaledAt;
       state.memoryPressure = {
         activeLevel: effectiveLevel,
-        evictedIdleStores: evicted,
         healthySamples: 0,
         lastLevel: effectiveLevel,
         permitAfter: permitBefore,

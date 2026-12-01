@@ -20,13 +20,14 @@ import {
   createLocalExtractionQueue,
   type LocalExtractionQueue,
 } from "../src/localExtractionQueue";
+import { listRecoveryWorkspaces } from "../src/testing/extractionRunnerFixture";
 import { createLocalExtractionRunner } from "../src/testing/processingAdapter";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
-import { createLocalSourceFileStore } from "../src/testing/localSourceFileStore";
+import { startTestSourceStorage } from "../src/testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../src/localWorkspaceProductOperations";
 import { createPostgresWorkspaceProductStore } from "../src/postgresWorkspaceProductStore";
-import { bindPostgresWorkspace, listPostgresProductWorkspaces } from "../src/postgresConnection";
+import { bindPostgresWorkspace } from "../src/postgresConnection";
 import { createLocalWorkspaceProductStoreRegistry } from "../src/localWorkspaceProductStoreRegistry";
 import { testWorkspaceModelConfiguration } from "../src/testing/workspaceModelFixture";
 
@@ -517,7 +518,8 @@ async function runServer(profile: Profile): Promise<void> {
   });
   await setupStore.close();
 
-  const sourceFileStore = createLocalSourceFileStore({ stateDirectory });
+  const sourceStorage = startTestSourceStorage(stateDirectory);
+  const sourceFileStore = sourceStorage.files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ postgres: controlDatabase.pool });
 
@@ -538,7 +540,7 @@ async function runServer(profile: Profile): Promise<void> {
 
   const runner = createLocalExtractionRunner({
     extract: gateway.extract,
-    listRecoveryWorkspaces: () => listPostgresProductWorkspaces(controlDatabase.url, "extraction"),
+    listRecoveryWorkspaces: () => listRecoveryWorkspaces(controlDatabase.admin),
     onJobLifecycleChange: (_workspaceId, job) => {
       if (job.status !== "completed" || completedJobIds.has(job.job_id)) return;
       const recordedAtMs = performance.now();
@@ -620,6 +622,7 @@ async function runServer(profile: Profile): Promise<void> {
         setTimeout(() => {
           sampler.stop();
           server.stop(true);
+          sourceStorage.stop();
           productStoreRegistry.closeAll();
           void controlDatabase.close().then(() => rm(stateDirectory, { recursive: true, force: true })).finally(() => process.exit(0));
         }, 10);

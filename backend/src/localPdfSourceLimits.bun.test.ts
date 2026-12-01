@@ -1,13 +1,14 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { pdfWithPageTreeInObjectStream } from "./testing/pdfSourceFixtures";
@@ -34,7 +35,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
     const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
     cleanups.push(registry.closeAll);
-    const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const lease = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       await lease.store.createTemplate({
@@ -50,6 +51,8 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
 
     const scheduled: string[] = [];
 
+    const sourceStorage = createTestSourceStorage(stateDirectory);
+
     const application = createLocalApplication({
       auth: { handler: async () => new Response(null), getSession: async () => null },
       workspaceControl: workspaceControlFixture({
@@ -58,14 +61,15 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
       }),
       stateDirectory,
       productStoreRegistry: registry,
-      sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+      sourceFileStore: sourceStorage.files,
       scheduleQueuedJob: async (job) => {
         scheduled.push(job.job_id);
       },
     });
 
-    const gateway = spyOn(globalThis, "fetch").mockImplementation(
-      Object.assign(
+    const originalFetch = globalThis.fetch;
+
+    const gateway = mock(
         async () =>
           Response.json({
             choices: [
@@ -80,11 +84,17 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
               },
             ],
           }),
-        { preconnect: globalThis.fetch.preconnect },
-      ),
     );
 
-    cleanups.push(() => gateway.mockRestore());
+    globalThis.fetch = Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const url = input instanceof Request ? input.url : String(input);
+
+        return url.startsWith(sourceStorage.s3.endpoint + "/") ? originalFetch(input, init) : gateway();
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+    cleanups.push(() => { globalThis.fetch = originalFetch; });
 
     const submit = (bytes: Uint8Array) => {
       const body = new FormData();
@@ -110,8 +120,8 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     expect(gateway).not.toHaveBeenCalled();
     expect(scheduled).toEqual([]);
     expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
-    expect(await readdir(join(stateDirectory, "source-files", "workspaces", workspace.id)).catch(() => [])).toEqual([]);
-    const afterRejection = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    expect(sourceStorage.s3.objects.size).toBe(0);
+    const afterRejection = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       expect(await afterRejection.store.listExtractionJobs({ limit: 10 })).toEqual([]);

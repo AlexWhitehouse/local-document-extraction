@@ -41,3 +41,11 @@ export function httpErrorResponse(error: HttpError, headers?: HeadersInit): Resp
 }
 
 export const routeNotFound = () => errorResponse(404, "not_found", "Route not found");
+
+export function ifNoneMatchIncludes(value: string | null, currentEntityTag: string): boolean {
+  if (!value) return false;
+  const candidates = value.match(/(?:W\/)?"[^"\r\n]*"|\*/g) ?? [];
+  const normalizedCurrent = currentEntityTag.replace(/^W\//, "");
+
+  return candidates.some((candidate) => candidate === "*" || candidate.replace(/^W\//, "") === normalizedCurrent);
+}

@@ -179,7 +179,7 @@ function UploadForm({ upload, requests, isImpersonating, toast, isCurrent, onUpl
         </div>
         <p className="muted">Link expires {formatDateTime(upload.expires_at)}.</p>
         <div className="actions delegated-actions">
-          <Button type="submit" pending={isUploading} pendingLabel="Uploading…" disabled={isImpersonating}>
+          <Button type="submit" requiresWrite pending={isUploading} pendingLabel="Uploading…" disabled={isImpersonating}>
             Upload
           </Button>
         </div>

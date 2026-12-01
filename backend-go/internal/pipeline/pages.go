@@ -48,8 +48,29 @@ func (t *Transport) PageCacheStats() map[string]any {
 	return map[string]any{"bytes": c.bytes, "limit": c.limit, "pages": len(c.entries), "hits": c.hits.Load(), "misses": c.misses.Load()}
 }
 
+func handoffPageKey(source string, page int) string {
+	return fmt.Sprintf("handoff:%s:%d", source, page)
+}
+
 func pageKeys(task ModelTask) ([]string, error) {
-	if !task.Render || task.CacheID == "" || len(task.Pages) == 0 {
+	if !task.Render || task.CacheID == "" {
+		return nil, nil
+	}
+	if task.Continuation {
+		pages := task.Pages
+		if len(pages) == 0 && task.PageCount > 0 {
+			pages = make([]int, task.PageCount)
+			for i := range pages {
+				pages[i] = i + 1
+			}
+		}
+		keys := make([]string, len(pages))
+		for i, page := range pages {
+			keys[i] = handoffPageKey(task.CacheID, page)
+		}
+		return keys, nil
+	}
+	if len(task.Pages) == 0 {
 		return nil, nil
 	}
 	info, err := os.Stat(task.Source)
@@ -61,6 +82,47 @@ func pageKeys(task ModelTask) ([]string, error) {
 		keys[i] = fmt.Sprintf("%s:%d:%d:%d", task.CacheID, info.Size(), info.ModTime().UnixNano(), page)
 	}
 	return keys, nil
+}
+
+func (c *pageCache) contains(keys []string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, key := range keys {
+		if c.entries[key] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+type childPageHandoff struct {
+	SourceKey string `json:"source_key"`
+	Pages     []int  `json:"pages"`
+}
+
+// Each accepted packet page belongs to one child. Relabel the existing links
+// under the child's immutable publication key before it can be claimed.
+func (c *pageCache) handoff(workspace string, published map[int]string, children []childPageHandoff) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var keys []string
+	for _, child := range children {
+		for index, original := range child.Pages {
+			old := published[original]
+			e := c.entries[old]
+			if e == nil {
+				continue
+			}
+			key := handoffPageKey(workspace+"/"+child.SourceKey, index+1)
+			page := e.Value.(cachedPage)
+			page.key = key
+			delete(c.entries, old)
+			c.entries[key] = e
+			c.touch(e, page)
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // Lookup is all-or-nothing for a page selection. Links are made while locked;

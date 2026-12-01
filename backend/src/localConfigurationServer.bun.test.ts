@@ -1,13 +1,24 @@
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { startLocalRuntimeSmokeProcess } from "./testSupport/localRuntimeProcess";
 
 test("the real server publishes runtime capabilities and keeps analytics disabled independently of upload limits", async () => {
+  const configuration = {
+    LOCAL_ANALYTICS_ENABLED: "false",
+    AUTH_REQUIRE_EMAIL_VERIFICATION: "false",
+    MAX_SOURCE_FILE_BYTES: "512",
+    MAX_JSON_REQUEST_BYTES: "1048576",
+    GOOGLE_CLIENT_ID: "private-client",
+    GOOGLE_CLIENT_SECRET: "private-secret",
+  };
+
+  await using database = await createTestControlDatabase(configuration);
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-runtime-config-"));
   const backendDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   let runtime: Awaited<ReturnType<typeof startLocalRuntimeSmokeProcess>> | undefined;
@@ -18,12 +29,9 @@ test("the real server publishes runtime capabilities and keeps analytics disable
       env: {
         PATH: process.env.PATH,
         DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-        LOCAL_ANALYTICS_ENABLED: "false",
-        AUTH_REQUIRE_EMAIL_VERIFICATION: "false",
-        MAX_SOURCE_FILE_BYTES: "512",
-        MAX_JSON_REQUEST_BYTES: "1048576",
-        GOOGLE_CLIENT_ID: "private-client",
-        GOOGLE_CLIENT_SECRET: "private-secret",
+        DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href,
+        BETTER_AUTH_SECRET: database.secret,
+        ...configuration,
       },
     });
     const origin = runtime.origin;
@@ -75,8 +83,8 @@ test("the real server publishes runtime capabilities and keeps analytics disable
 
     expect(created.status).toBe(201);
     expect(await runtime.stop()).toBe(0);
-    expect(await readdir(join(stateDirectory, "analytics"))).toEqual([]);
-    expect(await readdir(join(stateDirectory, "mail"))).toEqual([]);
+    expect(await database.admin.get("SELECT 1 FROM product_analytics LIMIT 1")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM installation_mail LIMIT 1")).toBeNull();
   } finally {
     await runtime?.stop();
     await rm(stateDirectory, { recursive: true, force: true });

@@ -2,11 +2,12 @@ import { localMachineAddress } from "./machineAddresses";
 import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
 import { renewServiceCertificates } from "./managedServiceCertificates";
 import { createServicesTrustSync, registerWithServicesTrust } from "./managedServiceCaRotation";
+import { readInstallationRestoreState } from "./installationRestoreState";
 import { reloadManagedPostgres } from "./localManagedServiceResources";
 import {
   confirmMachineRelocation, installationMachineId, prepareMachineRelocation, restartRelocatedMachine,
 } from "./installationRelocation";
-import { deleteDeferredInstallationObjects, protectInstallationObjectDelete } from "./postgresInstallationObjects";
+import { deleteDeferredInstallationObjects, protectInstallationObjectDelete, queueInstallationObjectDeletes } from "./postgresInstallationObjects";
 import { startInstallationEvents } from "./installationEvents";
 import { expirePostgresRateLimits } from "./postgresRateLimits";
 import { createLocalWorkspaceConcurrencyLimits } from "./localWorkspaceConcurrency";
@@ -14,10 +15,10 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { sweepPostgresCostUpdates } from "./postgresCostProjection";
+import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
-import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -50,7 +51,8 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
@@ -90,10 +92,31 @@ const {
   memoryLimits,
   memoryPressureLargeSubmissionBytes,
   localDiskReserveBytes,
-  postgresUrl,
+  postgresUrl: configuredPostgresUrl,
   sourceRetentionSweepIntervalMs,
   drainTimeoutMs,
 } = configuration;
+
+if (!configuredPostgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
+
+if ((await readInstallationRestoreState(stateDirectory))?.phase === "pending") {
+  throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
+}
+
+const configFile = configuration.installationConfigFile;
+
+const machineId = await installationMachineId(configFile, configuration.machineId);
+
+const postgresUrl = postgresMachineUrl(configuredPostgresUrl, machineId);
+
+const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
+
+try {
+  await assertInstallationRestoreReady(maintenancePostgres.db);
+} catch (error) {
+  await maintenancePostgres.close();
+  throw error;
+}
 
 const serviceResourceSampler = createManagedServiceResourceSampler(
   configuration.serviceStateDirectory, configuration.managedServices, configuration.serviceReserve,
@@ -114,6 +137,8 @@ const SUBMISSION_PATHS = ["/v1/extract", "/v1/evaluations/documents", ...LONG_RU
 await ensureLocalStateDirectories(stateDirectory);
 
 let runtimeReady = false;
+
+let machineState: MachineReadiness | null = null;
 
 let shutdownObserved = false;
 
@@ -152,7 +177,7 @@ const server = Bun.serve<{ workspaceId: string }>({
     return localRuntimeRequestDrain.run(async (allowMaintenance) => {
       setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
-      const state = api ? await currentMachineState().catch(() => null) : null;
+      const state = api ? machineState : null;
       const maintenance = state?.maintenance ?? false;
 
       if (api) {
@@ -160,7 +185,6 @@ const server = Bun.serve<{ workspaceId: string }>({
 
         if (!state.release_supported) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
 
-        if (shutdownObserved && !health) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
       }
 
       if (readiness) {
@@ -245,13 +269,11 @@ const listeningPort = server.port!;
 
 const serverOrigin = localBrowserOrigin(configuration.host, listeningPort);
 
-if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
-
 const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl, configuration.postgresPoolMax);
 
 const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
 
-const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);
+const telemetry = createLocalPostgresTelemetry(applicationPostgres);
 
 const localAuth = await createLocalAuthRuntime({
   ...configuration.auth,
@@ -259,7 +281,7 @@ const localAuth = await createLocalAuthRuntime({
   email: configuration.email,
   pool: applicationPostgres,
   stateDirectory,
-  storeMail: telemetry?.captureMail,
+  storeMail: telemetry.captureMail,
 });
 
 const backgroundWork = createLocalRuntimeBackgroundWork();
@@ -288,12 +310,6 @@ let wakeExtraction = () => {};
 
 const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRunner.notify();
 
-const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
-
-const configFile = configuration.installationConfigFile;
-
-const machineId = await installationMachineId(configFile, configuration.machineId);
-
 const machineRegistry = createPostgresMachineRegistry(maintenancePostgres.db);
 
 const usesServicesCa = configuration.joinedManagedPostgres || configuration.joinedManagedObjects ||
@@ -303,18 +319,31 @@ const syncServicesTrust = usesServicesCa
   ? createServicesTrustSync(maintenancePostgres.db, configuration, machineId)
   : undefined;
 
-async function currentMachineState() {
-  const state = await machineRegistry.readiness(machineId, coordination.release);
+let readinessRefresh = Promise.resolve();
 
-  if (state && (!state.registered || !state.release_supported)) requestShutdown();
+function refreshMachineState() {
+  const refresh = readinessRefresh.then(async () => {
+    try {
+      machineState = await machineRegistry.readiness(machineId, coordination.release);
 
-  return state;
+      if (!machineState) console.warn("Installation readiness row is unavailable");
+    } catch (error) {
+      machineState = null;
+      console.warn("Could not refresh installation readiness", error);
+    }
+
+    return machineState;
+  });
+
+  readinessRefresh = refresh.then(() => {});
+
+  return refresh;
 }
 
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
 const localProductAnalytics = configuration.analyticsEnabled
-  ? createLocalProductAnalytics({ stateDirectory, appendWorkspace: telemetry?.appendAnalytics })
+  ? createLocalProductAnalytics({ appendWorkspace: telemetry.appendAnalytics })
   : undefined;
 
 localAuth.invitationEmails.setAnalytics(localProductAnalytics);
@@ -335,7 +364,10 @@ const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
   namespace: sourceNamespace,
+  useLegacyStaging: () => machineState?.legacy_staging_required ?? true,
+  protectPublication: (workspaceId, key, put) => protectInstallationSourcePublication(applicationPostgres, workspaceId, key, put),
   protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
+  queueDeletes: (keys) => queueInstallationObjectDeletes(maintenancePostgres.db, keys),
 });
 
 await localSourceFiles.clearCache();
@@ -344,7 +376,6 @@ const localResourceController = createLocalResourceController({
   adaptive: extractionAdaptiveConcurrency,
   cpuLimitRatio: localCpuLimitRatio,
   diskReserveBytes: localDiskReserveBytes,
-  evictIdleStores: localProductStoreRegistry.evictIdleStores,
   getQueueSnapshot: localExtractionQueue.snapshot,
   hasDurableBacklog: () => localExtractionRunner.mayHaveBacklog(),
   initialPermits: extractionMaxConcurrency,
@@ -410,7 +441,6 @@ const sourceObjectMover = createLocalSourceObjectMover({
   manifest: sourceObjectManifest,
   moves: localAuth.sourceObjectMoves,
   sourceObjects: retainedSourceObjects,
-  sourceFileStore: localSourceFiles,
   originals: localOriginals,
   workspaceControl: localAuth.workspaceControl,
 });
@@ -419,7 +449,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   workspaceControl: localAuth.workspaceControl,
   destinations: sourceStorageDestinations,
   manifest: sourceObjectManifest,
-  installationProvider: configuration.sourceStorage.provider,
   overridesEnabled: () => configuration.sourceStorage.workspaceOverridesEnabled,
   probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
@@ -428,7 +457,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
     destinations: sourceStorageDestinations,
     sourceObjects: retainedSourceObjects,
     installation: s3SourceStorage,
-    originals: localOriginals,
     onStarted: () => {
       void scheduledTasks.wake("original-moves").catch((error) => console.warn("Could not wake original moves", error));
     },
@@ -445,7 +473,7 @@ const reloadInstallationSettings = async () => {
 };
 
 const localSourceFileRetention = createLocalSourceFileRetention({
-  listCleanupWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "source-cleanup"),
+  listCleanupWorkspaces: () => listPostgresSourceCleanupWorkspaces(postgresUrl),
   failedSourceRetentionMs: () => failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),
@@ -454,7 +482,7 @@ const localSourceFileRetention = createLocalSourceFileRetention({
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
-  durable: { database: postgresDatabase(applicationPostgres), wake: () => deletionWorker.wake() },
+  durable: { pool: applicationPostgres, wake: () => deletionWorker.wake() },
   eraseWorkspaceData: async (workspaceId, lease) => {
     await localProductAnalytics?.flush();
     await erasePostgresWorkspaceData(postgresUrl, workspaceId, lease);
@@ -504,7 +532,9 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   trackCallback: backgroundWork.track,
 });
 
-const processingLeases = createPostgresProcessingLeases(maintenancePostgres.db, machineId, coordination.leaseMs);
+const processingLeases = createPostgresProcessingLeases(
+  maintenancePostgres.db, machineId, coordination.leaseMs, postgresDatabase(applicationPostgres),
+);
 
 const localExtractionRunner = createLocalExtractionRunner({
   execute: goProcessor.run,
@@ -538,8 +568,8 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 
 const localEvaluations = createLocalEvaluations({
   actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
-  runWithProcessingPermit: (workspaceId, waitSignal, work) => processingLeases.runEvaluation({
-    workspaceId, waitSignal, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+  runWithProcessingPermit: (workspaceId, waitSignal, capacity, work) => processingLeases.runEvaluation({
+    workspaceId, waitSignal, capacity, pollMs: Math.min(250, coordination.pollMs), renewalMs: coordination.renewalMs,
   }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
@@ -551,18 +581,16 @@ const localEvaluations = createLocalEvaluations({
   retryDelayMs: extractionRetryDelayMs,
   onGatewayOutcome: localResourceController.recordGatewayOutcome,
   libraryDocuments: localEvaluationDocuments.sources,
-  sourceStaging: localSourceFiles.staging,
 });
 
 const application = createLocalApplication({
   mcpOperationLeases: { machineId, leaseMs: coordination.leaseMs, renewalMs: coordination.renewalMs },
-  readSharedProcessingSettings: (workspaceId) =>
-    createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
   modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
+  installationStatus: machineRegistry.installationStatus,
   diagnostics: async () => {
     const snapshot = {
       goProcessor: await goProcessor.diagnostics().catch(() => ({})),
@@ -612,22 +640,28 @@ const managedNetworkAddress = configuration.machineAddress;
 const managesNetworkPostgres = managedNetworkAddress && configuration.managedServices.includes("postgres");
 
 const recurringTasks = [
+  { name: "cost-projection", intervalMs: 3_000, run: (runItem: RunScheduledItem, signal: AbortSignal) =>
+    sweepPostgresCostUpdates(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
   ...(managesNetworkPostgres ? [{
     name: "managed-postgres-access",
     intervalMs: 1_000,
-    run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.serviceStateDirectory, () =>
-      reloadManagedPostgres(configuration.serviceStateDirectory),
+    run: (_runItem: RunScheduledItem, signal: AbortSignal) => reconcileManagedPostgresAccess(
+      maintenancePostgres.db, configuration.serviceStateDirectory,
+      () => reloadManagedPostgres(configuration.serviceStateDirectory), [], signal,
     ),
   }] : []),
   ...(managedNetworkAddress && configuration.managedServices.length ? [{
     name: "managed-service-certificates",
     intervalMs: 24 * 60 * 60_000,
-    run: async () => {
-      const renewed = await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
+    run: async (_runItem: RunScheduledItem, signal: AbortSignal) => {
+      await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
         "127.0.0.1", configuration.host, managedNetworkAddress,
-      ]);
+      ], Date.now(), signal);
 
-      if (renewed.includes("postgres")) reloadManagedPostgres(configuration.serviceStateDirectory);
+      // A previous run may have installed the new certificate and stopped before reloading it.
+      signal.throwIfAborted();
+
+      if (managesNetworkPostgres) reloadManagedPostgres(configuration.serviceStateDirectory);
     },
   }] : []),
   { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
@@ -636,27 +670,32 @@ const recurringTasks = [
   { name: "retained-objects", intervalMs: 60_000, run: sourceObjectCleanup.run },
   { name: "original-moves", intervalMs: 5_000, run: sourceObjectMover.run },
   { name: "deferred-object-deletes", intervalMs: 10_000, run: (runItem: RunScheduledItem) =>
-    deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.deleteObjectImmediately, runItem) },
+    deleteDeferredInstallationObjects(maintenancePostgres.db, localSourceFiles.objects.deleteMany, runItem) },
   { name: "rate-limit-expiry", intervalMs: 60_000, run: () => expirePostgresRateLimits(maintenancePostgres.db) },
   {
     name: "stale-machines",
     intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
     run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
   },
-  { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
+  { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem, signal: AbortSignal) => {
     await maintenancePostgres.db.run(
       `WITH expired AS (
          SELECT id FROM "session" WHERE "expiresAt" <= clock_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM "session" WHERE id IN (SELECT id FROM expired)`,
     );
+    signal.throwIfAborted();
     await maintenancePostgres.db.run(
       `WITH expired AS (
          SELECT ctid FROM scheduled_task_items WHERE claim_expires_at <= clock_timestamp()
          LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
     );
+    signal.throwIfAborted();
     await expirePostgresEvaluationActions(maintenancePostgres.db);
-    await application.maintainMcp(runItem);
+    signal.throwIfAborted();
+    await processingLeases.expireEvaluationLeases();
+    signal.throwIfAborted();
+    await application.maintainMcp(runItem, signal);
   } },
 ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));
 
@@ -672,15 +711,14 @@ const scheduledTasks = await startLocalScheduledTasks({
 let reconciling: Promise<void> | undefined;
 
 function reconcileRelocation() {
-  if (!runtimeReady || !configFile || shutdownObserved || relocating || reconciling) return;
+  if (!runtimeReady || shutdownObserved || relocating || reconciling) return;
   const key = configuration.modelCredentialKey;
 
-  if (!key || !postgresUrl) return;
-  const databaseUrl = postgresUrl;
-  const credentials = { machineId, configFile, key, postgresUrl: databaseUrl };
+  if (!key || !configuredPostgresUrl) return;
+  const credentials = { machineId, configFile, key, postgresUrl: configuredPostgresUrl };
 
   reconciling = (async () => {
-    const state = await currentMachineState();
+    const state = await machineRegistry.readiness(machineId, coordination.release);
 
     if (!state?.registered || !state.release_supported || state.draining || shutdownObserved) return;
     const db = maintenancePostgres.db;
@@ -711,7 +749,16 @@ function reconcileRelocation() {
 }
 
 const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
+  revalidate: localLiveUpdateHub.revalidate,
+  wakeWorkers(event) {
+    if (event.kind === "deletion" || event.kind === "work") deletionWorker.wake();
+
+    if (event.kind === "job" || event.kind === "model" || event.kind === "workspace" || event.kind === "work") localExtractionRunner.notify();
+  },
   async subscribed() {
+    localExtractionRunner.notify();
+    deletionWorker.wake();
+    await refreshMachineState();
     reconcileRelocation();
     workspaceConcurrencyLimits.clear();
     localExtractionQueue.recheckWorkspaceLimits();
@@ -725,6 +772,17 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
     const occurredAt = new Date().toISOString();
 
     switch (event.kind) {
+      case "readiness":
+        if (!event.machineId || event.machineId === machineId) {
+          await refreshMachineState();
+          localExtractionRunner.notify();
+          deletionWorker.wake();
+          reconcileRelocation();
+        }
+
+        return;
+      case "work":
+        return;
       case "servicesCa":
         return syncServicesTrust?.();
       case "settings":
@@ -733,7 +791,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "workspace":
         workspaceConcurrencyLimits.invalidate(event.workspaceId);
         localExtractionQueue.recheckWorkspaceLimits();
-        localExtractionRunner.notify();
         await Promise.all([
           localProductStoreRegistry.refresh(event.workspaceId),
           localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
@@ -747,7 +804,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "deletion": {
         const aborted = localExtractionRunner.abort(event);
         localWorkspaceProductOperations.abort(event);
-        deletionWorker.wake();
         // A packet's reserved child Sources may have no corresponding job rows.
         const erased = localSourceFiles.eraseWorkspaceCache(event.workspaceId);
 
@@ -769,12 +825,8 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       }
 
       case "job": {
-        localExtractionRunner.notify();
-
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
-
-        if (!lease) return;
 
         try {
           const job = await lease.store.getExtractionJobSummary(event.jobId);
@@ -839,6 +891,7 @@ await registerWithServicesTrust(maintenancePostgres.db, trustPath, () =>
     release: coordination.release,
     machineAddress,
     hostsManagedServices: configuration.managedServices.length > 0,
+    usesServicesCa,
   }),
 );
 
@@ -931,16 +984,28 @@ const machineHeartbeat = setInterval(() => {
   if (shutdownObserved) return;
 
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
-    if (registered) await Promise.all([currentMachineState(), syncServicesTrust?.()]);
-    else requestShutdown();
+    if (!registered) {
+      requestShutdown();
+
+      return;
+    }
+
+    await Promise.all([refreshMachineState().then((state) => {
+      if (state && (!state.registered || !state.release_supported)) requestShutdown();
+    }), syncServicesTrust?.().catch((error) => console.warn("Managed services trust synchronization failed", error))]);
 
     reconcileRelocation();
-  }).catch((error) => console.warn("Machine heartbeat failed", error));
+  }).catch((error) => {
+    machineState = null;
+    console.warn("Machine heartbeat failed", error);
+  });
 }, Math.min(15_000, Math.floor(configuration.machineStaleAfterMs / 3)));
 
 localExtractionRunner.notify();
 
 deletionWorker.wake();
+
+await refreshMachineState();
 
 runtimeReady = true;
 

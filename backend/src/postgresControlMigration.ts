@@ -446,27 +446,31 @@ const controlSchema = `
     ON source_object_manifest(destination_id, next_attempt_at, object_key) WHERE phase = 'deleting';
 `;
 
-export const postgresWorkspaceControlTables = [
-  "source_object_move_failures",
-  "source_object_move_items",
-  "source_object_moves",
-  "source_object_manifest",
-  "source_storage_destinations",
-  "source_storage_revisions",
-  "mcp_security_activity",
-  "mcp_operations",
-  "mcp_uploads",
-  "mcp_grants",
-  "workspace_invitation_email_attempts",
-  "workspace_invitations",
-  "workspace_memberships",
-  "workspace_product_bootstraps",
-  "workspace_deletion_intents",
-] as const;
-
-export const postgresWorkspaceControlIsolationMigration: PostgresMigration = {
+export const postgresWorkspaceControlIsolationMigration = {
   version: 7,
-  async up(client, { protectWorkspaceTable, exposeWorkspaceOperation: expose }) {
+  workspaceTables: [
+    { table: "source_object_move_failures", erase: "rows" },
+    { table: "source_object_move_items", erase: "rows" },
+    { table: "source_object_moves", erase: "rows" },
+    // Source cleanup removes the manifest after deleting its objects.
+    { table: "source_object_manifest", erase: "retain" },
+    { table: "source_storage_destinations", erase: "rows" },
+    { table: "source_storage_revisions", erase: "rows" },
+    { table: "mcp_security_activity", erase: "rows" },
+    { table: "mcp_operations", erase: "rows" },
+    { table: "mcp_uploads", erase: "rows" },
+    // Grant erasure also removes OAuth provider references.
+    { table: "mcp_grants", erase: "retain" },
+    { table: "workspace_invitation_email_attempts", erase: "rows" },
+    { table: "workspace_invitations", erase: "rows" },
+    { table: "workspace_memberships", erase: "rows" },
+    { table: "workspace_product_bootstraps", erase: "rows" },
+    // The deletion worker holds the intent until erasure is complete.
+    { table: "workspace_deletion_intents", erase: "retain" },
+    // Access revocation removes the Workspace before the eraser starts.
+    { table: "workspaces", erase: "retain", workspaceColumn: "id" },
+  ],
+  async up(client, { exposeWorkspaceOperation: expose }) {
     await client.query(`
       ALTER TABLE source_object_move_failures ADD COLUMN workspace_id text;
       UPDATE source_object_move_failures f SET workspace_id = m.workspace_id
@@ -474,10 +478,6 @@ export const postgresWorkspaceControlIsolationMigration: PostgresMigration = {
       DELETE FROM source_object_move_failures WHERE workspace_id IS NULL;
       ALTER TABLE source_object_move_failures ALTER COLUMN workspace_id SET NOT NULL;
     `);
-
-    for (const table of postgresWorkspaceControlTables) await protectWorkspaceTable(table);
-
-    await protectWorkspaceTable("workspaces", "id");
 
     const workspaceFields = "w.id, w.name, w.created_at, w.max_source_file_bytes, w.source_retention_disabled, w.api_key_hash IS NOT NULL";
     const workspaceColumns = "id text, name text, created_at text, max_source_file_bytes double precision, source_retention_disabled integer, has_api_key boolean";
@@ -561,7 +561,7 @@ export const postgresWorkspaceControlIsolationMigration: PostgresMigration = {
     await expose("list_source_move_items(integer)", "SETOF source_object_move_items", `
       SELECT * FROM source_object_move_items ORDER BY created_at LIMIT $1`);
   },
-};
+} satisfies PostgresMigration;
 
 export const postgresInvitationEmailQuotaMigration: PostgresMigration = {
   version: 8,

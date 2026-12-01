@@ -23,6 +23,7 @@ export function startLocalDeletionWorker({
   let polling: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
+  let wakePending = false;
 
   async function run(claim: Claim, signal: AbortSignal) {
     if (claim.kind === "workspace") {
@@ -37,16 +38,16 @@ export function startLocalDeletionWorker({
       return;
     }
 
-    const scoped = registry.acquire({ workspaceId: claim.workspace_id, mode: "existing" });
+    const scoped = registry.acquire({ workspaceId: claim.workspace_id });
 
     try {
       signal.throwIfAborted();
-      const deleted = await scoped?.store.finishDocumentDeletion({ id: claim.id, packet: claim.packet, claimToken: claim.claim_token });
+      const deleted = await scoped.store.finishDocumentDeletion({ id: claim.id, packet: claim.packet, claimToken: claim.claim_token });
 
       if (deleted) onDocumentDeleted();
       else await jobs.retry(claim, pollMs);
     } finally {
-      scoped?.release();
+      scoped.release();
     }
   }
 
@@ -82,13 +83,16 @@ export function startLocalDeletionWorker({
     wakeup = setTimeout(() => {
       polling = poll().catch((error) => console.warn("Deletion claim failed", error)).finally(() => {
         polling = undefined;
-        arm(pollMs);
+        const delay = wakePending ? 0 : pollMs;
+        wakePending = false;
+        arm(delay);
       });
     }, delay);
   }
 
   function wake() {
-    if (!polling) arm(0);
+    if (polling) wakePending = true;
+    else arm(0);
   }
 
   const renewal = setInterval(() => {

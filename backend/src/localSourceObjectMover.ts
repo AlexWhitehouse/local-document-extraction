@@ -1,7 +1,6 @@
 import { runUnclaimedScheduledItem, type RunScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
 import { createHash } from "node:crypto";
 
-import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceObjectMoves, SourceObjectMove, SourceObjectMoveItem } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
@@ -60,7 +59,6 @@ export function createLocalSourceObjectMover({
   manifest,
   moves,
   sourceObjects,
-  sourceFileStore,
   originals,
   workspaceControl,
   now = Date.now,
@@ -69,9 +67,8 @@ export function createLocalSourceObjectMover({
   moves: LocalSourceObjectMoves;
   sourceObjects: {
     destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
-    storeFor(destinationId: string): Promise<Pick<SourceObjectStore, "open" | "put">>;
+    storeFor(destinationId: string, workspaceId: string): Promise<Pick<SourceObjectStore, "open" | "put">>;
   };
-  sourceFileStore: Pick<LocalSourceFileStore, "open" | "delete">;
   originals: Pick<ReturnType<typeof createLocalRetainedOriginals>, "get" | "replace" | "list">;
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists">;
   now?: () => number;
@@ -117,25 +114,13 @@ export function createLocalSourceObjectMover({
    * points at it; a copy nobody references, old or new, goes to cleanup. Returns false to retry later.
    */
   const settleItem = async (item: SourceObjectMoveItem, claim?: ScheduledItemClaim): Promise<boolean> => {
+    claim?.signal.throwIfAborted();
     const owner = await readOwner(item.workspace_id, item);
+    claim?.signal.throwIfAborted();
 
     if (owner === undefined) return false;
 
-    // A library entry's local original has no other cleanup once the entry stops referencing it.
-    const localLeftBehind =
-      item.owner_kind === "evaluation_document" && item.old_local_key && owner?.source_file_key !== item.old_local_key
-        ? item.old_local_key
-        : null;
-
     if (owner?.retained_object_key === item.new_key) {
-      if (localLeftBehind) {
-        // Reads that opened the local file before the swap get the same grace as remote old copies.
-        if (Date.parse(item.created_at) + READ_GRACE_MS > now())
-          return moves.endItem({ item, link: true, keep: true }, claim);
-
-        if (!(await deleteLocal(localLeftBehind))) return false;
-      }
-
       return moves.endItem({
         item,
         link: true,
@@ -148,44 +133,14 @@ export function createLocalSourceObjectMover({
     // Keys are unique to one owner, so an old copy its owner no longer references is unreferenced.
     if (item.old_key && owner?.retained_object_key !== item.old_key) release.push({ objectKey: item.old_key });
 
-    if (localLeftBehind && !(await deleteLocal(localLeftBehind))) return false;
-
     return moves.endItem({ item, release }, claim);
   };
 
-  const deleteLocal = async (sourceFileKey: string) => {
-    try {
-      await sourceFileStore.delete(sourceFileKey);
-
-      return true;
-    } catch (error) {
-      console.warn("A moved library original's local copy could not be deleted; it will be retried", error);
-
-      return false;
-    }
-  };
-
-  const readOriginal = async (original: LocalRetainedOriginal, sourceDestination: string | null) => {
-    if (sourceDestination === null) {
-      let file: Blob | null | undefined;
-
-      try {
-        file = await sourceFileStore.open?.(original.source_file_key!);
-      } catch (error) {
-        throw new SourceUnavailable("The local original could not be read", { cause: error });
-      }
-
-      if (!file) throw new OriginalFailed("The original is missing from the data folder.");
-
-      if (file.size > MAX_OBJECT_BYTES) throw new OriginalFailed("The original is larger than 32 MiB.");
-
-      return new Uint8Array(await file.arrayBuffer());
-    }
-
+  const readOriginal = async (key: string, sourceDestination: string, workspaceId: string) => {
     let object;
 
     try {
-      object = await (await sourceObjects.storeFor(sourceDestination)).open(original.retained_object_key!);
+      object = await (await sourceObjects.storeFor(sourceDestination, workspaceId)).open(key);
     } catch (error) {
       if (error instanceof SourceObjectMissingError)
         throw new OriginalFailed("The original is missing from its bucket.");
@@ -207,22 +162,18 @@ export function createLocalSourceObjectMover({
     original: LocalRetainedOriginal,
     claim?: ScheduledItemClaim,
   ): Promise<Outcome> => {
-    let sourceDestination: string | null = null;
+    const key = original.retained_object_key;
 
-    if (original.retained_object_key) {
-      const entry = await manifest.entry(original.retained_object_key);
+    const entry = await manifest.entry(key);
 
-      if (!entry) throw new OriginalFailed("This original has no storage record, so it can't be moved safely.");
+    if (!entry || entry.workspace_id !== move.workspace_id)
+      throw new OriginalFailed("This original has no storage record for its Workspace, so it can't be moved safely.");
 
-      if (entry.destination_id === target.id) return { kind: "skipped" };
+    if (entry.destination_id === target.id) return { kind: "skipped" };
 
-      // An upload that recovery hasn't linked yet, or an original already being released.
-      if (entry.phase !== "linked") return { kind: "waiting" };
-      sourceDestination = entry.destination_id;
-    } else if (!original.source_file_key) return { kind: "skipped" };
-
-    if (!original.settled) return { kind: "waiting" };
-    const source = sourceDestination ?? "local";
+    // An upload that recovery hasn't linked yet, or an original already being released.
+    if (entry.phase !== "linked" || !original.settled) return { kind: "waiting" };
+    const source = entry.destination_id;
     const failures = sourceFailuresOf(move);
 
     if ((failures.get(source) ?? 0) >= SOURCE_FAILURE_LIMIT) return { kind: "waiting" };
@@ -231,7 +182,7 @@ export function createLocalSourceObjectMover({
       let bytes: Uint8Array;
 
       try {
-        bytes = await readOriginal(original, sourceDestination);
+        bytes = await readOriginal(key, source, move.workspace_id);
         failures.delete(source);
       } catch (error) {
         if (!(error instanceof SourceUnavailable)) throw error;
@@ -266,12 +217,11 @@ export function createLocalSourceObjectMover({
         workspace_id: move.workspace_id,
         owner_kind: original.owner_kind,
         owner_id: original.owner_id,
-        old_key: original.retained_object_key,
-        old_local_key: original.retained_object_key ? null : original.source_file_key,
+        old_key: key,
         created_at: iso(),
       };
 
-      const store = await sourceObjects.storeFor(target.id);
+      const store = await sourceObjects.storeFor(target.id, move.workspace_id);
 
       if (!await moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength }, claim))
         return { kind: "waiting" };
@@ -299,7 +249,7 @@ export function createLocalSourceObjectMover({
       const replaced = await moves.promoteItem(item, () => originals.replace(move.workspace_id, {
         ownerKind: original.owner_kind,
         ownerId: original.owner_id,
-        from: { objectKey: original.retained_object_key, sourceFileKey: original.source_file_key },
+        from: { objectKey: key },
         objectKey: newKey,
       }), { move, bytes: bytes.byteLength }, claim);
 
@@ -322,7 +272,7 @@ export function createLocalSourceObjectMover({
       return "The Workspace's storage location changed during the move. Originals already moved stay readable where they are. Start a new move to continue.";
 
     try {
-      await sourceObjects.storeFor(target.id);
+      await sourceObjects.storeFor(target.id, move.workspace_id);
     } catch {
       return "The saved access keys for the new location can't be read. Enter them again, then start a new move.";
     }

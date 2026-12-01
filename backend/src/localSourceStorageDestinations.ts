@@ -1,12 +1,12 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { isJsonObject, isString, parseJson } from "../../shared/json";
-import type {
-  LocalSourceStorageConfiguration,
-  S3SourceStorageConfiguration,
-  S3SourceStorageLocation,
-  SourceStorageProvider,
+import {
+  assertS3EndpointTransport,
+  type LocalSourceStorageConfiguration,
+  type S3SourceStorageConfiguration,
+  type S3SourceStorageLocation,
 } from "./localConfiguration";
 import { nowIso } from "./lib/ids";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
@@ -68,7 +68,6 @@ export type LocalSourceStorageDestinations = {
 
 /** Where one Workspace's new originals go, after applying its own bucket, if any. */
 export type WorkspaceSourceStorage = {
-  provider: SourceStorageProvider;
   originalRetentionEnabled: boolean;
   location: "installation" | "workspace";
 };
@@ -86,9 +85,8 @@ export function workspaceSourceStorageResolver(
 ): WorkspaceSourceStorageResolver {
   return async (workspaceId) =>
     installation.workspaceOverridesEnabled && await destinations?.current(workspaceId)
-      ? { provider: "s3", originalRetentionEnabled: true, location: "workspace" }
+      ? { originalRetentionEnabled: true, location: "workspace" }
       : {
-          provider: installation.provider,
           originalRetentionEnabled: installation.originalRetentionEnabled,
           location: "installation",
         };
@@ -96,8 +94,6 @@ export function workspaceSourceStorageResolver(
 
 /** The first condition that prevents a new original from being retained at the effective destination. */
 export function newOriginalRetentionBlocker(storage: WorkspaceSourceStorage, workspaceOptedOut: boolean) {
-  if (storage.provider === "none") return "storage_unconfigured";
-
   if (!storage.originalRetentionEnabled) return "retention_disabled";
 
   if (workspaceOptedOut) return "workspace_opted_out";
@@ -174,11 +170,14 @@ export function createLocalSourceStorageDestinations({
 
       if (!row) throw new Error("The storage destination no longer exists");
 
+      if (destination.location.endpoint) assertS3EndpointTransport(destination.location.endpoint);
+
       return { ...destination.location, ...credentialsOf(row) };
     },
     save: ({ workspaceId, location, credentials, expectedRevision }) =>
       database.forWorkspace(workspaceId)
         .transaction(async (database) => {
+          await assertLivePostgresWorkspace(database, workspaceId);
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
 
@@ -208,6 +207,7 @@ export function createLocalSourceStorageDestinations({
     clear: ({ workspaceId, expectedRevision }) =>
       database.forWorkspace(workspaceId)
         .transaction(async (database) => {
+          await assertLivePostgresWorkspace(database, workspaceId);
           await database.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", workspaceId);
           const current = await currentRow(workspaceId);
 
@@ -237,6 +237,7 @@ export function createLocalSourceStorageDestinations({
       return destinations;
     },
     repairCredentials: ({ destination, credentials }) => database.forWorkspace(destination.workspaceId).transaction(async (tx) => {
+      await assertLivePostgresWorkspace(tx, destination.workspaceId);
       await tx.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", destination.workspaceId);
 
       return await tx.run(

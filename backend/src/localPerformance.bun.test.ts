@@ -1,17 +1,18 @@
 import { testProductQueries, withTestProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 
-import { expect, test } from "bun:test";
-import { rm, mkdir, writeFile, stat } from "node:fs/promises";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
+import { rm, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 test("indexed search preserves literal substring semantics, lifecycle updates and deletion", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"), ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl_test", name: "Test", description: null,
@@ -151,7 +152,7 @@ test("admission samples free disk without scanning Source history", async () => 
 });
 
 test("recovery preserves actively owned attempts while recovering abandoned work", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"), ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl", name: "Test", description: null,
@@ -189,27 +190,16 @@ test("recovery preserves actively owned attempts while recovering abandoned work
   }
 });
 
-test("Source deletion removes only its empty job directory and is idempotent", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-directories-"));
-  const sources = createLocalSourceFileStore({ stateDirectory: dir });
+test("Source deletion removes only its object and is idempotent", async () => {
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-deletion-"));
+  const { files } = createTestSourceStorage(dir);
+  const workspaceId = "test";
+  const source = { workspaceId, jobId: "job", mimeType: "image/png", bytes: new Uint8Array([1]) };
+  const key = await files.write(source);
+  const sibling = await files.write(source);
 
-  try {
-    const key = await sources.write({
-      workspaceId: "test",
-      jobId: "job",
-      mimeType: "image/png",
-      bytes: new Uint8Array([1]),
-    });
-
-    const jobDir = join(dir, "source-files/workspaces/test/jobs/job");
-    await writeFile(join(jobDir, "sibling"), "keep");
-    await sources.delete(key);
-    expect(await stat(join(jobDir, "sibling"))).toBeDefined();
-    await rm(join(jobDir, "sibling"));
-    await sources.delete(key);
-    await sources.delete(key);
-    expect(await stat(jobDir).catch(() => null)).toBeNull();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  await files.delete(key, workspaceId);
+  await files.delete(key, workspaceId);
+  expect(await files.read(key, workspaceId)).toBeNull();
+  expect(await files.read(sibling, workspaceId)).toEqual(source.bytes);
 });
