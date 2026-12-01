@@ -188,5 +188,19 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
        )`,
       "CREATE INDEX evaluation_run_reservations_expiry ON evaluation_run_reservations (expires_at)",
     ],
+  }, {
+    version: 44,
+    kind: "expand",
+    workspaceTables: [{ table: "workspace_parallel_evaluation_leases", erase: "rows" }],
+    statements: [
+      `CREATE TABLE workspace_parallel_evaluation_leases (
+         workspace_id text NOT NULL,
+         claim_token uuid NOT NULL,
+         claimed_by uuid NOT NULL,
+         lease_expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, claim_token)
+       )`,
+      "CREATE INDEX workspace_parallel_evaluation_leases_expiry ON workspace_parallel_evaluation_leases (lease_expires_at)",
+    ],
   }];
 }

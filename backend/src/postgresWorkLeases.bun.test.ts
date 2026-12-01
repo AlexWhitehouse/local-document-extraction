@@ -180,6 +180,60 @@ test("a sequential Workspace runs a Document claimed while an Evaluation enters 
   }
 });
 
+test("enabling sequential calls waits for a parallel Evaluation on another machine", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, standby, store } = await prepareWork(database);
+  const first = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const second = createPostgresProcessingLeases(database.admin, standby, 30_000);
+  const queue = createLocalExtractionQueue({ maxConcurrent: 2 });
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const configuration = {
+    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+    sequential_calls: false, supports_pdf_input: true, supports_structured_output: true,
+  };
+
+  try {
+    const original = await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration });
+
+    if (!original) throw new Error("Could not set the parallel model configuration");
+    expect(queue.scheduleTransient({
+      kind: "evaluation", job_id: "parallel-evaluation", owner: "fixture", workspace_id: workspaceId, enqueued_at: submittedAt,
+      discard: () => finished.reject(new Error("Evaluation discarded")),
+      async run(capacity) {
+        try {
+          await first.runEvaluation({
+            workspaceId, capacity, waitSignal: AbortSignal.timeout(1_000), pollMs: 20, renewalMs: 100,
+          }, async () => {
+            entered.resolve();
+            await finish.promise;
+          });
+          finished.resolve();
+        } catch (error) {
+          finished.reject(error);
+        }
+      },
+    })).toBe("accepted");
+    await Promise.race([entered.promise, finished.promise]);
+    expect(await store.putModelConfiguration({
+      expectedRevision: original.revision, updatedAt: submittedAt,
+      configuration: { ...configuration, sequential_calls: true },
+    })).not.toBeNull();
+    await enqueueJob(store, "serial-document");
+    expect(await readPostgresScalingQueue(database.admin)).toMatchObject({ runnable: 0, held_back: 1 });
+    expect(await second.claim("job", 1)).toEqual([]);
+
+    finish.resolve();
+    await finished.promise;
+    expect(await second.claim("job", 1)).toEqual([expect.objectContaining({ job_id: "serial-document" })]);
+  } finally {
+    finish.resolve();
+    await queue.close();
+    await store.close();
+  }
+});
+
 test("only the current processing lease can commit results after failover", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
   const { admin } = database;

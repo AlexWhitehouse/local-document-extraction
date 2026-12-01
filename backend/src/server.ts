@@ -671,6 +671,7 @@ const recurringTasks = [
        ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
     );
     await expirePostgresEvaluationActions(maintenancePostgres.db);
+    await processingLeases.expireEvaluationLeases();
     await application.maintainMcp(runItem);
   } },
 ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));
