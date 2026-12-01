@@ -3,7 +3,8 @@ import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, describe, expect, mock } from "bun:test";
+import { fixtureTest as it } from "./testing/fixtureTest";
 
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
 

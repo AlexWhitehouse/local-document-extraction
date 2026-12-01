@@ -1,6 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 
-import { onTestFinished } from "bun:test";
+import { onFixtureTestFinished } from "./fixtureTest";
 import { createLocalWorkspaceProductStoreRegistry as createRegistry } from "../localWorkspaceProductStoreRegistry";
 import { bindPostgresWorkspace, postgresDatabase } from "../postgresConnection";
 import { createPostgresWorkspaceProductStore } from "../postgresWorkspaceProductStore";
@@ -24,7 +24,7 @@ export function registerTestProductDatabase(stateDirectory: string, database: Te
 
 export async function createTestProductDirectory(prefix: string, workspaceIds: readonly string[] = []) {
   const cleanup = new AsyncDisposableStack();
-  onTestFinished(() => cleanup.disposeAsync());
+  onFixtureTestFinished(() => cleanup.disposeAsync());
   const stateDirectory = await mkdtemp(prefix);
   cleanup.defer(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = cleanup.use(await createTestControlDatabase());

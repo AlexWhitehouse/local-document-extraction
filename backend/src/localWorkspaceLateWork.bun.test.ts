@@ -1,7 +1,8 @@
 import { createTestProductDirectory, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { readUserResponse } from "./testing/responseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 

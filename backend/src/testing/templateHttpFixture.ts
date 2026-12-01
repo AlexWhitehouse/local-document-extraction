@@ -1,4 +1,4 @@
-import { onTestFinished } from "bun:test";
+import { onFixtureTestFinished } from "./fixtureTest";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,9 +28,8 @@ export async function createTemplateHttpFixture(options: {
   workspaceControl?: Pick<LocalWorkspaceControl, "hasPendingStarterTemplateBootstrap">;
 }) {
   const cleanup = new AsyncDisposableStack();
-  onTestFinished(() => cleanup.disposeAsync());
-
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-http-"));
+  onFixtureTestFinished(() => cleanup.disposeAsync());
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.defer(registry.closeAll);
   const operations = createLocalWorkspaceProductOperations();

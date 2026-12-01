@@ -1,12 +1,13 @@
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import type { JsonValue, JsonObject } from "../../shared/json";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
-import { SourceObjectMissingError } from "./s3SourceObjectStore";
+import { retainedObjectKey, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";
 import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
 
@@ -399,7 +400,8 @@ test("a local store without an opener reports missing retained evidence", async 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
   await using database = await createTestControlDatabase();
   const manifest = createLocalSourceObjectManifest(database);
-  const key = "retained-job-a";
+  const namespace = await manifest.namespace();
+  const key = retainedObjectKey({ prefix: "", namespace, workspaceId: "workspace_a", jobId: "job_a", mimeType: "image/png" });
   let missing = true;
   const reading = Promise.withResolvers<void>();
   let streams = 0;
@@ -415,7 +417,7 @@ test("remote evidence releases its read slot after a failed open, a probe and an
       secretAccessKey: "test-secret",
     },
     manifest,
-    namespace: await manifest.namespace(),
+    namespace,
     maxConcurrentReads: 1,
     createStore: () => ({
       put: async () => {},

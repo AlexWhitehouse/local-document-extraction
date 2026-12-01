@@ -1,5 +1,6 @@
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

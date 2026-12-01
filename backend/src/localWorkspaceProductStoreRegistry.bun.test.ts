@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
