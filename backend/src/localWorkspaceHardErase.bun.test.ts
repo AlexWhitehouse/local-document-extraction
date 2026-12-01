@@ -2,7 +2,6 @@ import { createLocalWorkspaceProductStore, createTestProductDirectory, testProdu
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +17,7 @@ import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createMcpOperationStore } from "./mcp/operations";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase, withWorkspaceTransaction } from "./postgresConnection";
@@ -46,7 +45,7 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
 
   const productAnalytics = createLocalProductAnalytics({
     now: () => new Date("2026-07-10T12:00:00.000Z"),
@@ -215,8 +214,8 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
   expect(await workspaceControl.authorizeApiKey({ apiKey })).toBeNull();
   expect(await workspaceControl.listPendingInvitations({ email: "grace@example.com" })).toEqual([]);
   expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
-  expect(await sourceFiles.read(sourceFileKey)).toBeNull();
-  await expectPathMissing(join(stateDirectory, "source-files", "workspaces", workspaceId));
+  expect(await sourceFiles.read(sourceFileKey, workspaceId)).toBeNull();
+  expect(s3.objects.size).toBe(0);
 
   const tables = await database.admin.all<{ name: string }>(`
     SELECT quote_ident(c.relname) AS name
@@ -271,7 +270,3 @@ test("Workspace reads skip the write lock and cleanup can run with an active del
   await expect(workspace.cleanupTransaction((client) => postgresDatabase(client).run("DELETE FROM workspace_deletion_intents")))
     .resolves.toBe(1);
 });
-
-async function expectPathMissing(path: string): Promise<void> {
-  await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
-}

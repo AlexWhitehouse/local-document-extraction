@@ -1,3 +1,6 @@
+import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
+import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
+import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
@@ -16,7 +19,7 @@ import { PDFDocument } from "pdf-lib";
 import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
@@ -67,7 +70,7 @@ type Change = {
   occurredAt: string;
 };
 
-async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
+async function harness() {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-documents-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = testProductDatabase(stateDirectory);
@@ -91,10 +94,21 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(productStoreRegistry.closeAll);
   const operations = createLocalWorkspaceProductOperations();
-  const files = createLocalSourceFileStore({ stateDirectory });
-  const sourceFileStore: LocalSourceFileStore = open ? { ...files, open } : files;
+  const { files: sourceFileStore, configuration, s3 } = createTestSourceStorage(stateDirectory);
+  const manifest = createLocalSourceObjectManifest(database);
+  const namespace = await manifest.namespace();
+
+  const sourceObjects = createLocalRetainedSourceObjects({
+    manifest, installation: configuration, namespace, installationObjectStore: sourceFileStore.objects,
+  });
+
+  const cleanup = createLocalSourceObjectCleanup({
+    manifest, storeFor: sourceObjects.storeFor, productStoreRegistry, workspaceControl,
+    evaluationStoreFor: (workspaceId) => storeFor(workspaceId), now: () => Date.now() + 60 * 60_000,
+  });
+
   // Mutable so a test can change installation settings between requests, as a restart would.
-  const sourceStorage: LocalSourceStorageConfiguration = { provider: "local", originalRetentionEnabled: true, workspaceOverridesEnabled: false };
+  const sourceStorage: LocalSourceStorageConfiguration = { originalRetentionEnabled: true, workspaceOverridesEnabled: false };
   const changes: Change[] = [];
 
   const storeFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(database.pool, workspaceId));
@@ -106,6 +120,7 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
     listCleanupWorkspaces: () => listEvaluationCleanupWorkspaces(database.url),
     operations,
     sourceFileStore,
+    sourceObjects,
     sourceStorage,
     stateDirectory,
     maxSourceFileBytes: 1024 * 1024,
@@ -121,6 +136,7 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
     workspaceControl,
     stateDirectory,
     sourceFileStore,
+    sourceObjects,
     sourceStorage,
     productStoreRegistry,
     workspaceProductOperations: operations,
@@ -201,10 +217,7 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
       headers: { "content-type": "application/json", ...headers },
     });
 
-  const libraryFiles = async () =>
-    (await readdir(join(stateDirectory, "source-files"), { recursive: true }).catch(() => new Array<string>()))
-      .map(String)
-      .filter((name) => /source\.[a-z]+$/.test(name));
+  const libraryFiles = () => Array.from(s3.objects.keys()).filter((key) => key.includes("/evaluation-documents/"));
 
   return {
     stateDirectory,
@@ -222,6 +235,9 @@ async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
     saveForm,
     patch,
     libraryFiles,
+    namespace,
+    s3,
+    cleanup,
     store: storeFor(workspace.id),
   };
 }
@@ -253,8 +269,8 @@ test("an accepted member saves, lists, reads and downloads a Workspace entry wit
   });
   // Zero stays zero and the unverified draft stays unverified.
   expect(stored).toEqual(reference(0));
-  expect(await h.libraryFiles()).toEqual([
-    `workspaces/${h.workspace.id}/evaluation-documents/${documentId}/source.pdf`,
+  expect(h.libraryFiles()).toEqual([
+    expect.stringContaining(`${h.namespace}/workspaces/${h.workspace.id}/evaluation-documents/${documentId}/`),
   ]);
   expect(h.changes).toEqual([
     { workspaceId: h.workspace.id, documentId, revision: 1, deleted: false, occurredAt: expect.any(String) },
@@ -322,7 +338,7 @@ test("API keys, missing sessions, other Workspaces, departed members and untrust
   const kept = await readDocumentResponse(await h.call(h.owner, `/${document.id}`));
   expect(kept.document).toMatchObject({ name: "Invoice March", revision: 1 });
   expect((await h.call(h.owner)).status).toBe(200);
-  expect(await h.libraryFiles()).toHaveLength(1);
+  expect(h.libraryFiles()).toHaveLength(1);
 });
 
 test("another member renames, updates and deletes a shared entry with conditional revisions", async () => {
@@ -368,7 +384,8 @@ test("another member renames, updates and deletes a shared entry with conditiona
     revision: null,
     deleted: true,
   });
-  expect(await h.libraryFiles()).toEqual([]);
+  await h.cleanup.run();
+  expect(h.libraryFiles()).toEqual([]);
 
   for (const response of [
     await h.call(h.owner, `/${document.id}`),
@@ -410,14 +427,16 @@ test("a retried save returns the committed entry, a changed payload conflicts, a
   }
 
   expect((await readObjectResponse(await h.call(h.owner))).documents).toHaveLength(1);
-  expect(await h.libraryFiles()).toHaveLength(1);
+  await h.cleanup.run();
+  expect(h.libraryFiles()).toHaveLength(1);
 
   expect((await h.call(h.owner, `/${first.document.id}`, { method: "DELETE" })).status).toBe(204);
   const deleted = await h.save(h.owner, { operationId });
   expect(deleted.status).toBe(410);
   expect(await deleted.json()).toMatchObject({ error: { code: "document_deleted" } });
   expect(await (await h.call(h.owner)).json()).toEqual({ documents: [], next_cursor: null });
-  expect(await h.libraryFiles()).toEqual([]);
+  await h.cleanup.run();
+  expect(h.libraryFiles()).toEqual([]);
   // Temporary uploads of replayed and rejected saves are all released.
   expect(await readdir(join(h.stateDirectory, "scratch", "active", "evaluation-documents"))).toEqual([]);
 
@@ -461,10 +480,8 @@ test("without effective retention new saves are refused while existing entries s
   });
   h.sourceStorage.originalRetentionEnabled = false;
   await refusedWith("retention_disabled");
-  h.sourceStorage.provider = "none";
-  await refusedWith("storage_unconfigured");
   expect((await readObjectResponse(await h.call(h.owner))).documents).toHaveLength(1);
-  expect(await h.libraryFiles()).toHaveLength(1);
+  expect(h.libraryFiles()).toHaveLength(1);
 });
 
 test("the library pages newest-updated first with opaque cursors bound to the name search", async () => {
@@ -514,21 +531,10 @@ test("the library pages newest-updated first with opaque cursors bound to the na
 });
 
 test("a missing original is distinguished from temporarily unreachable storage without losing the entry", async () => {
-  let failOpen = false;
-  const files: Pick<LocalSourceFileStore, "open"> = {};
-
-  const h = await harness({
-    open: async (key, workspaceId) => {
-      if (failOpen) throw new Error("EIO");
-
-      return files.open!(key, workspaceId);
-    },
-  });
-
-  files.open = createLocalSourceFileStore({ stateDirectory: h.stateDirectory }).open;
+  const h = await harness();
   const { document } = await h.saved(h.owner);
 
-  failOpen = true;
+  h.s3.state.down = true;
   const unavailable = await h.call(h.owner, `/${document.id}/source`);
   expect(unavailable.status).toBe(503);
   expect(unavailable.headers.get("retry-after")).toBe("5");
@@ -543,10 +549,8 @@ test("a missing original is distinguished from temporarily unreachable storage w
     }),
   ).toEqual({ ok: false, reason: "unavailable" });
 
-  failOpen = false;
-  await rm(join(h.stateDirectory, "source-files", "workspaces", h.workspace.id, "evaluation-documents", document.id), {
-    recursive: true,
-  });
+  h.s3.state.down = false;
+  h.s3.objects.delete(h.libraryFiles()[0]!);
   const missing = await h.call(h.owner, `/${document.id}/source`);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
@@ -623,6 +627,7 @@ test("invalid saves are rejected without creating an entry or keeping an upload"
   await invalid(noFile, "invalid_document");
   await invalid(h.saveForm({ type: "text/plain", fileName: "notes.txt" }), "invalid_document");
   expect(await (await h.call(h.owner)).json()).toEqual({ documents: [], next_cursor: null });
-  expect(await h.libraryFiles()).toEqual([]);
+  await h.cleanup.run();
+  expect(h.libraryFiles()).toEqual([]);
   expect(await readdir(join(h.stateDirectory, "scratch", "active", "evaluation-documents"))).toEqual([]);
 });

@@ -22,7 +22,7 @@ import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { readLocalConfiguration } from "./localConfiguration";
 
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
@@ -38,7 +38,7 @@ async function fixture(
   mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
-  { createSourceFiles = (stateDirectory) => createLocalSourceFileStore({ stateDirectory }), ...bridgeOptions }:
+  { createSourceFiles = (stateDirectory) => createTestSourceStorage(stateDirectory).files, ...bridgeOptions }:
     Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> & {
       createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
     } = {},
@@ -194,13 +194,11 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
   try {
     const resolveSource = f.sourceFiles.resolveProcessingSource;
 
-    if (!resolveSource) throw new Error("Expected a processing Source resolver");
-
     f.sourceFiles.resolveProcessingSource = async (key, directory, workspaceId) => {
       const source = await resolveSource(key, directory, workspaceId);
       callbackStarted.resolve();
       await releaseCallback.promise;
-      await pages.preview(source.path, 1);
+      await pages.preview(f.original(), 1);
       callbackUsedPool = true;
 
       return source;
@@ -475,7 +473,7 @@ goTest("split children own one-page PDFs and use isolated model context", async 
     }
 
     const stats = await f.processor.diagnostics();
-    expect(stats.render_operations).toBe(3);
+    expect(stats.render_operations).toBe(1);
     expect(stats.materialize_operations).toBe(1);
     expect(stats.page_cache).toMatchObject({ bytes: 0, pages: 0 });
     expect((await f.store.getDocumentPacket("document_test"))!.status).toBe("completed");
@@ -571,7 +569,7 @@ exec "$(dirname "$0")/processor"
     await symlink(resolve(processorConfiguration.binary), join(stateDirectory, "processor"));
 
     const starting = startGoProcessor(configuration.goProcessor, {
-      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     });
 
@@ -613,7 +611,7 @@ test("a missing processor fails startup clearly without selecting another engine
 
   try {
     await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
-      stateDirectory, sourceFiles: createLocalSourceFileStore({ stateDirectory }),
+      stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }

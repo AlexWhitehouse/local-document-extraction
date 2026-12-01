@@ -1,7 +1,7 @@
 import { createLocalApplication as createApplication } from "../localApplication";
 import { createLocalExtractionRunner as createRunner, listRecoveryWorkspaces } from "./extractionRunnerFixture";
 import { createLocalSourceFileRetention as createRetention } from "../localSourceFileRetention";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createTestSourceStorage } from "./installationSourceFilesFixture";
 import { createLocalWorkspaceDeletion as createDeletion } from "../localWorkspaceDeletion";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
 import { erasePostgresWorkspaceRows, listPostgresSourceCleanupWorkspaces } from "../postgresConnection";
@@ -15,7 +15,7 @@ export function createLocalApplication(input: NonNullable<Parameters<typeof crea
 
   const productStoreRegistry = input.productStoreRegistry ?? createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const workspaceProductOperations = input.workspaceProductOperations ?? createLocalWorkspaceProductOperations();
-  const sourceFileStore = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory });
+  const sourceFileStore = input.sourceFileStore ?? createTestSourceStorage(stateDirectory).files;
 
   const workspaceDeletion = input.workspaceDeletion ?? createLocalWorkspaceDeletion({
     stateDirectory, sourceFileStore, workspaceControl, workspaceProductOperations, productStoreRegistry,

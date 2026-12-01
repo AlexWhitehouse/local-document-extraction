@@ -52,8 +52,7 @@ import type { WorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
 
 const DEFAULT_JOB_PAGE_SIZE = 50;
 
-const NO_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
-  provider: "none",
+const DEFAULT_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
   originalRetentionEnabled: false,
   workspaceOverridesEnabled: false,
 };
@@ -74,7 +73,7 @@ export function createLocalApplication({
   productStoreRegistry,
   scheduleQueuedJob = async () => {},
   sourceFileStore,
-  sourceStorage = NO_SOURCE_STORAGE,
+  sourceStorage = DEFAULT_SOURCE_STORAGE,
   sourceStorageDestinations,
   sourceStorageControl,
   sourceObjects,
@@ -146,9 +145,7 @@ export function createLocalApplication({
     }
   }
 
-  const mcpStaging = product?.sourceFileStore.staging;
-
-  const mcpApplication = product && auth?.mcp && mcpStaging && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: mcpStaging, leases: mcpOperationLeases, runtime: {
+  const mcpApplication = product && auth?.mcp && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: product.sourceFileStore.staging, leases: mcpOperationLeases, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
     workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
@@ -645,14 +642,6 @@ async function handleControlRequest(
       const { disabled } = await readJsonObject(request);
 
       if (!isBoolean(disabled)) return errorResponse(400, "invalid_source_retention", "disabled must be true or false");
-
-      if (disabled === false && (await sourceStorage(workspaceId)).provider === "none") {
-        return errorResponse(
-          409,
-          "source_storage_not_configured",
-          "This installation has no storage configured for original documents",
-        );
-      }
 
       await workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled });
       const workspace = await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId });

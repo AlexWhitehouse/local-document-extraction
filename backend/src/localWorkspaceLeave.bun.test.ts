@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
@@ -37,7 +37,7 @@ test("a member can leave a non-final Workspace through the session-only adapter 
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth,
@@ -160,7 +160,7 @@ test("a member can leave a non-final Workspace through the session-only adapter 
       expect.objectContaining({ job_id: "job_preserved" }),
     );
     preservedStore.close();
-    await expect(sourceFiles.read(sourceFileKey)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
+    await expect(sourceFiles.read(sourceFileKey, workspace.id)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
 
     const ownerAdapter = createWorkspaceRequestAdapter({
       request: createFetchRequest(application, owner.cookie),
@@ -213,7 +213,7 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth,
@@ -338,7 +338,7 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
     const preservedStore = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
     expect(await preservedStore.listTemplates()).toEqual([expect.objectContaining({ id: "tpl_departed_workspace" })]);
     preservedStore.close();
-    await expect(sourceFiles.read(sourceFileKey)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
+    await expect(sourceFiles.read(sourceFileKey, workspace.id)).resolves.toEqual(new Uint8Array([137, 80, 78, 71]));
 
     await expect(memberAdapter.leaveWorkspace(workspace.id)).rejects.toMatchObject({
       code: "not_found",

@@ -27,7 +27,7 @@ const savedOverride = {
 const storageRecord = (override = null, extra = {}) => ({
   workspace_id: "workspace_a",
   overrides_enabled: true,
-  installation_provider: "local",
+  installation_provider: "s3",
   override,
   previous_locations_pending: 0,
   ...extra,
@@ -213,9 +213,9 @@ describe("Workspace original document storage", () => {
     );
   });
 
-  it("names AWS S3 when no endpoint is saved and says when no default storage exists", async () => {
+  it("names AWS S3 when no endpoint is saved", async () => {
     const api = storageApi(
-      storageRecord({ ...savedOverride, endpoint: null, force_path_style: false }, { installation_provider: "none" }),
+      storageRecord({ ...savedOverride, endpoint: null, force_path_style: false }),
     );
 
     renderPanel(api);
@@ -223,7 +223,7 @@ describe("Workspace original document storage", () => {
     expect(await screen.findByText("AWS S3")).toBeTruthy();
     expect(screen.getByText("Virtual-hosted style")).toBeTruthy();
     expect(screen.queryByText(/earlier locations/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Remove bucket" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Use default storage" })).toBeTruthy();
   });
 
   it("shows default storage before a bucket is added", async () => {
@@ -620,7 +620,7 @@ const spreadLocations = [
     originals: 10,
     bytes: 4.5 * 1024 * 1024,
   },
-  { ...installationLocation, id: "local", kind: "local", bucket: null, prefix: null, is_target: false, originals: 5, bytes: 1024 * 1024, unknown_size: 2 },
+  { ...installationLocation, id: "installation", kind: "installation_bucket", is_target: false, originals: 5, bytes: 1024 * 1024, unknown_size: 2 },
 ];
 
 const spreadSummary = (extra = {}) =>
@@ -672,7 +672,7 @@ describe("Moving originals to the current location", () => {
     expect(items[1].textContent).toContain("Earlier workspace bucket");
     expect(items[1].textContent).toContain("old-documents");
     expect(items[1].textContent).toContain("10 originals · 4.5 MB");
-    expect(items[2].textContent).toContain("Local data folder");
+    expect(items[2].textContent).toContain("Default bucket");
     expect(items[2].textContent).toContain("5 originals · 1 MB (2 of unknown size)");
     expect(screen.getByRole("button", { name: "Move to current location…" })).toBeTruthy();
   });
@@ -849,7 +849,7 @@ describe("Moving originals to the current location", () => {
   it("explains why a move can't start", async () => {
     renderPanel(
       storageApi(
-        storageRecord(null, { installation_provider: "local" }),
+        storageRecord(null, { installation_provider: "s3" }),
         moveSummary({
           target: null,
           unavailable_reason: "no_remote_storage",

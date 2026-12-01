@@ -23,7 +23,7 @@ import {
 import { listRecoveryWorkspaces } from "../src/testing/extractionRunnerFixture";
 import { createLocalExtractionRunner } from "../src/testing/processingAdapter";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
-import { createLocalSourceFileStore } from "../src/testing/localSourceFileStore";
+import { startTestSourceStorage } from "../src/testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../src/localWorkspaceProductOperations";
 import { createPostgresWorkspaceProductStore } from "../src/postgresWorkspaceProductStore";
@@ -518,7 +518,8 @@ async function runServer(profile: Profile): Promise<void> {
   });
   await setupStore.close();
 
-  const sourceFileStore = createLocalSourceFileStore({ stateDirectory });
+  const sourceStorage = startTestSourceStorage(stateDirectory);
+  const sourceFileStore = sourceStorage.files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ postgres: controlDatabase.pool });
 
@@ -621,6 +622,7 @@ async function runServer(profile: Profile): Promise<void> {
         setTimeout(() => {
           sampler.stop();
           server.stop(true);
+          sourceStorage.stop();
           productStoreRegistry.closeAll();
           void controlDatabase.close().then(() => rm(stateDirectory, { recursive: true, force: true })).finally(() => process.exit(0));
         }, 10);

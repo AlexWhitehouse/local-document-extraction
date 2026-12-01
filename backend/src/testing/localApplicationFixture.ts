@@ -1,9 +1,9 @@
 import { createLocalApplication } from "../localApplication";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createTestSourceStorage } from "./installationSourceFilesFixture";
 
 export function createTestLocalApplication(options: NonNullable<Parameters<typeof createLocalApplication>[0]> = {}) {
   if (options.stateDirectory && !options.sourceFileStore) {
-    options = { ...options, sourceFileStore: createLocalSourceFileStore({ stateDirectory: options.stateDirectory }) };
+    options = { ...options, sourceFileStore: createTestSourceStorage(options.stateDirectory).files };
   }
 
   return createLocalApplication(options);

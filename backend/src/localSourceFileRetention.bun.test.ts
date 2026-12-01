@@ -7,12 +7,12 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 test("Source retention deletes completed and expired failed binaries but preserves durable jobs", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"), ["workspace_retention"]);
   const workspaceId = "workspace_retention";
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({
     templateId: "template_retention", name: "Test", description: null,
@@ -84,10 +84,10 @@ test("Source retention deletes completed and expired failed binaries but preserv
   try {
     await retention.run();
     await retention.run();
-    expect(await sourceFiles.read(sourceKeys.get("job_completed")!)).toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_failed_old")!)).toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_failed_recent")!)).not.toBeNull();
-    expect(await sourceFiles.read(sourceKeys.get("job_queued")!)).not.toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_completed")!, workspaceId)).toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_failed_old")!, workspaceId)).toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_failed_recent")!, workspaceId)).not.toBeNull();
+    expect(await sourceFiles.read(sourceKeys.get("job_queued")!, workspaceId)).not.toBeNull();
     expect(retention.snapshot()).toMatchObject({ deleted: 2, failures: 0, runs: 2 });
   } finally {
     registry.closeAll();
@@ -109,7 +109,7 @@ test("Source retention deletes completed and expired failed binaries but preserv
 test("a cleanup claim interrupted before the file is deleted is finished by the next sweep", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"), ["workspace_retention_crash"]);
   const workspaceId = "workspace_retention_crash";
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({
     templateId: "template_retention", name: "Test", description: null,
@@ -154,9 +154,9 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
   });
 
   try {
-    expect(await sourceFiles.read(sourceFileKey)).not.toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).not.toBeNull();
     await retention.run();
-    expect(await sourceFiles.read(sourceFileKey)).toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).toBeNull();
     expect(retention.snapshot()).toMatchObject({ deleted: 1, failures: 0 });
   } finally {
     registry.closeAll();

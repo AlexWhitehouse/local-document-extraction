@@ -9,7 +9,7 @@ import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOper
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createS3SourceObjectStore, SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { createSourceScratchCache, SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
-import type { EraseWorkspaceSource, LocalSourceFileStore, ScratchSourceFile, SourceStaging } from "./sourceFileStore";
+import type { EraseWorkspaceSource, LocalSourceFileStore, ScratchSourceFile } from "./sourceFileStore";
 
 const ID = /^[a-zA-Z0-9_-]+$/;
 
@@ -37,10 +37,8 @@ export function createInstallationSourceFiles({
   protectPublication?: (workspaceId: string, key: string, put: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
-  staging: SourceStaging;
   clearCache(): Promise<void>;
   eraseWorkspaceCache(workspaceId: string): Promise<void>;
-  resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
   sweepStaging(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
 } {
   const storage = createS3SourceObjectStore(configuration, { writeOnce: true });
@@ -136,7 +134,7 @@ export function createInstallationSourceFiles({
 
   const resolveProcessingSource = async (
     key: string, directory: string, workspaceId: string, cacheRevision = cache.revision,
-  ): ReturnType<NonNullable<LocalSourceFileStore["resolveProcessingSource"]>> => {
+  ): ReturnType<LocalSourceFileStore["resolveProcessingSource"]> => {
     assertWorkspaceKey(key, workspaceId);
     const path = join(directory, `source-${crypto.randomUUID()}`);
 
@@ -238,7 +236,7 @@ export function createInstallationSourceFiles({
     async referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size }) {
       const key = newJobKey({ workspaceId, jobId, extension: "retained" });
 
-      if (temporaryPath) await cache.remember(cacheEntry(key), temporaryPath, size).catch(() => {});
+      await cache.remember(cacheEntry(key), temporaryPath, size).catch(() => {});
 
       return key;
     },

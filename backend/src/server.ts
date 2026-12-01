@@ -441,7 +441,6 @@ const sourceObjectMover = createLocalSourceObjectMover({
   manifest: sourceObjectManifest,
   moves: localAuth.sourceObjectMoves,
   sourceObjects: retainedSourceObjects,
-  sourceFileStore: localSourceFiles,
   originals: localOriginals,
   workspaceControl: localAuth.workspaceControl,
 });
@@ -450,7 +449,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   workspaceControl: localAuth.workspaceControl,
   destinations: sourceStorageDestinations,
   manifest: sourceObjectManifest,
-  installationProvider: configuration.sourceStorage.provider,
   overridesEnabled: () => configuration.sourceStorage.workspaceOverridesEnabled,
   probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
@@ -459,7 +457,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
     destinations: sourceStorageDestinations,
     sourceObjects: retainedSourceObjects,
     installation: s3SourceStorage,
-    originals: localOriginals,
     onStarted: () => {
       void scheduledTasks.wake("original-moves").catch((error) => console.warn("Could not wake original moves", error));
     },

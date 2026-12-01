@@ -1,3 +1,4 @@
+import { createTestSourceStorage } from "./installationSourceFilesFixture";
 import { onFixtureTestFinished } from "./fixtureTest";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,6 +82,8 @@ export async function createTemplateHttpFixture(options: {
     },
   };
 
+  const sourceFileStore = options.sourceFileStore?.(stateDirectory) ?? createTestSourceStorage(stateDirectory).files;
+
   const application = await createLocalApplication({
     stateDirectory,
     auth,
@@ -88,7 +91,7 @@ export async function createTemplateHttpFixture(options: {
     productStoreRegistry: registry,
     workspaceProductOperations: operations,
     modelGatewayRequestTimeoutMs: options.timeout,
-    sourceFileStore: options.sourceFileStore?.(stateDirectory),
+    sourceFileStore,
     sourceObjects: options.sourceObjects,
   });
 
@@ -112,6 +115,7 @@ export async function createTemplateHttpFixture(options: {
     },
     operations,
     registry,
+    sourceFileStore,
     stateDirectory,
     workspace,
   };

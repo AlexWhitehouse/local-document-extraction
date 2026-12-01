@@ -277,7 +277,7 @@ async function retainedSource(
     );
 
   try {
-    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing", workspaceId });
+    const read = await openRetainedSource(source, product, { workspaceId });
 
     if (!read.ok) {
       if (read.reason === "missing") throw new SourceObjectMissingError();

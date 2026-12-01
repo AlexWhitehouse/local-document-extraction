@@ -4,12 +4,12 @@ import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm, stat } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
@@ -26,7 +26,7 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const localSourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: localSourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   let failSourceErasure = true;
   let now = Date.now();
   let failedAttempts = 0;
@@ -93,7 +93,7 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
 
     expect(await workspaceControl.workspaceExists({ workspaceId: deletedWorkspace.id })).toBe(false);
     expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([deletedWorkspace.id]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", deletedWorkspace.id))).resolves.toBeDefined();
+    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(true);
 
     await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: "orphan" });
     await deletion.reconcileInterruptedDeletions();
@@ -110,9 +110,7 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
     expect(erased).toEqual(["orphan", deletedWorkspace.id]);
     expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
     expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", deletedWorkspace.id))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -131,7 +129,7 @@ test("reconciliation revokes a Workspace whose deletion intent was recorded befo
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
 
   try {
     const signUp = await auth.handler(
@@ -185,9 +183,7 @@ test("reconciliation revokes a Workspace whose deletion intent was recorded befo
     ).toEqual([remainingWorkspace.workspace_id]);
     expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
     expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", deletedWorkspace.id))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -197,7 +193,7 @@ test("reconciliation erases only explicitly recorded Workspace deletion intents"
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-reconcile-scope-"), ["workspace_orphan", "workspace_active"]);
   const database = testProductDatabase(stateDirectory);
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   const orphanWorkspaceId = "workspace_orphan";
   const activeWorkspaceId = "workspace_active";
 
@@ -226,11 +222,9 @@ test("reconciliation erases only explicitly recorded Workspace deletion intents"
     }).reconcileInterruptedDeletions();
 
     expect(await testProductQueries({ stateDirectory, workspaceId: orphanWorkspaceId }).all("SELECT id FROM templates")).toEqual([]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", orphanWorkspaceId))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${orphanWorkspaceId}/working/`))).toBe(false);
     expect(await testProductQueries({ stateDirectory, workspaceId: activeWorkspaceId }).all("SELECT id FROM templates")).not.toEqual([]);
-    await expect(stat(join(stateDirectory, "source-files", "workspaces", activeWorkspaceId))).resolves.toBeDefined();
+    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${activeWorkspaceId}/working/`))).toBe(true);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }

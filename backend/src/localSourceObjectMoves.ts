@@ -46,10 +46,8 @@ export type SourceObjectMoveItem = {
   workspace_id: string;
   owner_kind: SourceObjectOwnerKind;
   owner_id: string;
-  /** The remote original being replaced; null for a local original. */
+  /** The remote original being replaced. Older move rows can have no previous object. */
   old_key: string | null;
-  /** The local original being replaced; null for a remote original. */
-  old_local_key: string | null;
   created_at: string;
 };
 
@@ -229,8 +227,8 @@ export function createLocalSourceObjectMoves({
         if (!await lockLivePostgresWorkspace(database, item.workspace_id)) return false;
 
         if (!await lockScheduledItem(database, item.move_id, claim)) return false;
-        await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, old_local_key, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.old_local_key, item.created_at);
+        await database.run(`INSERT INTO source_object_move_items (new_key, move_id, workspace_id, owner_kind, owner_id, old_key, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`, item.new_key, item.move_id, item.workspace_id, item.owner_kind, item.owner_id, item.old_key, item.created_at);
         await manifest.prepare({
           objectKey: item.new_key,
           destinationId,

@@ -85,8 +85,6 @@ export function readMachineIdentity(environment = machineConfigurationEnvironmen
 
 export type ManagedService = "postgres" | "objects";
 
-export type SourceStorageProvider = "none" | "local" | "s3";
-
 export type S3SourceStorageConfiguration = {
   bucket: string;
   region: string;
@@ -102,12 +100,10 @@ export type S3SourceStorageConfiguration = {
 };
 
 export type LocalSourceStorageConfiguration = {
-  provider: SourceStorageProvider;
   /** Whether installation storage retains originals of new uploads; Workspaces may opt out. */
   originalRetentionEnabled: boolean;
   /** Workspace owners and admins may store their Workspace's originals in their own S3-compatible bucket. */
   workspaceOverridesEnabled: boolean;
-  s3?: S3SourceStorageConfiguration;
 };
 
 export type LocalEmailConfiguration = {
@@ -475,7 +471,6 @@ function providerConcurrency(goModelConcurrency: string | undefined, explicitLoc
  */
 export function readSourceStorageConfiguration(environment: Environment): LocalSourceStorageConfiguration {
   return {
-    provider: "s3",
     originalRetentionEnabled: configurationBoolean(environment, "SOURCE_ORIGINAL_RETENTION_ENABLED", false),
     workspaceOverridesEnabled: configurationBoolean(environment, "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
   };

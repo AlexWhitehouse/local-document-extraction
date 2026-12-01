@@ -7,12 +7,12 @@ import type {
 import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 const RETAINED_ORIGINALS = `SELECT CASE WHEN p.id IS NULL THEN 'job' ELSE 'packet' END AS owner_kind, s.job_id AS owner_id,
-    s.retained_key AS retained_object_key, CASE WHEN s.retained_key IS NULL THEN s.key END AS source_file_key,
+    s.retained_key AS retained_object_key,
     s.mime_type, s.name, COALESCE(j.status, p.status) IN ('completed', 'failed') AS settled
   FROM source_files s
   LEFT JOIN jobs j ON (j.workspace_id, j.id) = (s.workspace_id, s.job_id)
   LEFT JOIN document_packets p ON (p.workspace_id, p.id) = (s.workspace_id, s.job_id)
-  WHERE ${RETAINED_SOURCE_AVAILABLE_SQL} AND (j.id IS NOT NULL OR p.id IS NOT NULL)`;
+  WHERE s.retained = 1 AND s.retained_key IS NOT NULL AND (j.id IS NOT NULL OR p.id IS NOT NULL)`;
 
 const SOURCE_CLEANUP_DUE = `COALESCE(publication_expires_at <= clock_timestamp(),
   not_before <= ${postgresUtcTimestamp("clock_timestamp()")}, true)`;
@@ -56,17 +56,10 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         `SELECT * FROM (${RETAINED_ORIGINALS}) originals WHERE owner_kind = $1 AND owner_id = $2`,
         ownerKind, ownerId,
       )),
-    countLocalRetainedOriginals: () => read(async (db) => {
-      const row = await db.get<{ count: number }>(
-        `SELECT COUNT(*)::integer AS count FROM (${RETAINED_ORIGINALS}) originals WHERE retained_object_key IS NULL`,
-      );
-
-      return row?.count ?? 0;
-    }),
     replaceRetainedOriginal: ({ ownerKind, ownerId, from, objectKey }: {
       ownerKind: Exclude<LocalRetainedOriginal["owner_kind"], "evaluation_document">;
       ownerId: string;
-      from: { objectKey: string | null; sourceFileKey: string | null };
+      from: { objectKey: string };
       objectKey: string;
     }) =>
       transaction(async (db) => {
@@ -80,10 +73,8 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         if (!settled) return false;
 
         const replaced = await db.run(
-          `UPDATE source_files SET retained_key = $4 WHERE job_id = $1 AND retained = 1
-           AND retained_key IS NOT DISTINCT FROM $2
-           AND (retained_key IS NOT NULL OR (deleted_at IS NULL AND key IS NOT DISTINCT FROM $3))`,
-          ownerId, from.objectKey, from.sourceFileKey, objectKey,
+          `UPDATE source_files SET retained_key = $3 WHERE job_id = $1 AND retained = 1 AND retained_key = $2`,
+          ownerId, from.objectKey, objectKey,
         );
 
         if (replaced) {

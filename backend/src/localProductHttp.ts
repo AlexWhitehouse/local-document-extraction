@@ -15,7 +15,7 @@ import {
   PdfSourceFileCapacityError,
   PdfSourceFileLimitError,
 } from "./lib/sourceFilePageCount";
-import { parseJsonBody, validateExtractRequest } from "./lib/validation";
+import { parseJsonBody } from "./lib/validation";
 import { commitDelegatedProductMutation } from "./localActor";
 import { assertKnownDocumentRequestBodyLength } from "./localDocumentBodyLimit";
 import { publicDocumentPacket } from "./localDocumentProcessingHttp";
@@ -296,7 +296,7 @@ export async function handleLocalDocumentSubmission({
 
       // The bucket is fixed with the decision: this upload finishes there even if the settings change meanwhile.
       const destination =
-        sourceRetained && storage.provider === "s3" ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
+        sourceRetained ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
 
       const maximumBytes = workspace.max_source_file_bytes ?? maxSourceFileBytes;
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
@@ -310,47 +310,27 @@ export async function handleLocalDocumentSubmission({
         assertKnownDocumentRequestBodyLength(request, maximumBytes);
         await ensureStarterTemplate(workspaceControl, productStore, workspaceId);
 
-        let sourceMimeType: string;
-        let sourceName: string | null;
-        let sourceByteSize: number;
-        let sourceBytes: ArrayBuffer;
-        let temporaryPath: string | null = null;
-        let templateId: string | null;
-        let templateTags: string[] = [];
-        let pages: number[] | null = null;
         const processingPolicy = effectiveDocumentProcessingPolicy(await productStore.getDocumentProcessingSettings());
 
-        if (sourceFileStore.promoteTemporary) {
-          const streamed = await parseLocalMultipartSubmission({
-            maxSourceFileBytes: maximumBytes,
-            request: new Request(request, { signal }),
-            stateDirectory,
-          });
+        const streamed = await parseLocalMultipartSubmission({
+          maxSourceFileBytes: maximumBytes,
+          request: new Request(request, { signal }),
+          stateDirectory,
+        });
 
-          templateId = streamed.templateId;
-          templateTags = streamed.templateTags ?? [];
-          pages = streamed.pages ?? null;
-          sourceMimeType = streamed.source.mimeType;
-          sourceName = streamed.source.name.trim() || null;
-          sourceByteSize = streamed.source.size;
-          temporaryPath = streamed.source.temporaryPath;
-        } else {
-          const validated = await validateExtractRequest(request, maximumBytes);
-          templateId = validated.templateId;
-          templateTags = validated.templateTags;
-          pages = validated.pages;
-          sourceMimeType = validated.source.type;
-          sourceName = validated.source.name.trim() || null;
-          sourceByteSize = validated.source.size;
-          sourceBytes = await validated.source.arrayBuffer();
-        }
+        const { templateId } = streamed;
+        const templateTags = streamed.templateTags ?? [];
+        const pages = streamed.pages ?? null;
+        const { mimeType: sourceMimeType, size: sourceByteSize } = streamed.source;
+        const sourceName = streamed.source.name.trim() || null;
+        const temporaryPath = streamed.source.temporaryPath;
 
         try {
           const template = templateId ? await productStore.getSubmissionTemplate(templateId) : null;
 
           if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
-          let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath ?? sourceBytes!, signal);
+          let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath, signal);
 
           if (pages) validatePdfPageSelection(pages, sourceFilePageCount!);
 
@@ -365,13 +345,9 @@ export async function handleLocalDocumentSubmission({
             : [];
 
           if (pages && !isPacket) {
-            const pdf = temporaryPath ?? sourceBytes!;
-
-            const selected = await materializePdfPages(pdf, pages, signal);
-            sourceBytes = Uint8Array.from(selected).buffer;
+            const selected = await materializePdfPages(temporaryPath, pages, signal);
+            await Bun.write(temporaryPath, selected);
             sourceFilePageCount = pages.length;
-
-            if (temporaryPath) await Bun.write(temporaryPath, sourceBytes);
           }
 
           signal.throwIfAborted();
@@ -389,12 +365,12 @@ export async function handleLocalDocumentSubmission({
 
           let retainedObjectKey: string | null = null;
           let sourceFileKey: string;
-          let pendingPublication = false;
+          const reuseOriginal = destination?.id === INSTALLATION_DESTINATION_ID;
 
           signal.throwIfAborted();
 
-          if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
-            const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
+          if (reuseOriginal) {
+            const file = Bun.file(temporaryPath);
             sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: file.size });
             retainedObjectKey = await persistOriginal(file).catch(async (error) => {
               await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
@@ -402,33 +378,19 @@ export async function handleLocalDocumentSubmission({
             });
           } else {
             const extension = sourceFileExtension(sourceMimeType);
-            const destinationKey = extension && sourceFileStore.newJobKey?.({ workspaceId, jobId, extension });
 
-            if (destinationKey) {
-              await accept(() => productStore.prepareWorkingSourcePublication({
-                jobId, sourceFileKey: destinationKey,
-              }));
-              pendingPublication = true;
-            }
+            if (!extension) throw new Error("Unsupported Source file MIME type");
+            const destinationKey = sourceFileStore.newJobKey({ workspaceId, jobId, extension });
 
-            const source: Omit<Parameters<LocalSourceFileStore["write"]>[0], "bytes"> = { workspaceId, jobId, mimeType: sourceMimeType };
+            await accept(() => productStore.prepareWorkingSourcePublication({ jobId, sourceFileKey: destinationKey }));
 
-            if (destinationKey) source.destinationKey = destinationKey;
+            sourceFileKey = await sourceFileStore.promoteTemporary({
+              workspaceId, jobId, mimeType: sourceMimeType, temporaryPath, destinationKey,
+            });
 
-            if (pages && !isPacket && temporaryPath) {
-              sourceFileKey = await sourceFileStore.write({ ...source, bytes: sourceBytes!, localPath: temporaryPath });
-              await rm(temporaryPath, { force: true });
-            } else {
-              sourceFileKey = temporaryPath
-                ? await sourceFileStore.promoteTemporary!({ ...source, temporaryPath })
-                : await sourceFileStore.write({ ...source, bytes: sourceBytes! });
-            }
-
-            temporaryPath = null;
-
-            if (sourceRetained && storage.provider === "s3") {
+            if (sourceRetained) {
               try {
-                retainedObjectKey = await persistOriginal(await sourceFileStore.open?.(sourceFileKey, workspaceId));
+                retainedObjectKey = await persistOriginal(await sourceFileStore.open(sourceFileKey, workspaceId));
               } catch (error) {
                 await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
                 throw error;
@@ -436,12 +398,10 @@ export async function handleLocalDocumentSubmission({
             }
           }
 
-          sourceBytes = new ArrayBuffer(0);
-
           const acceptSubmission = <T>(operation: () => Promise<T>) => accept(async () => {
             const result = await operation();
 
-            if (pendingPublication && !await productStore.commitWorkingSourcePublication({ jobId, sourceFileKey })) {
+            if (!reuseOriginal && !await productStore.commitWorkingSourcePublication({ jobId, sourceFileKey })) {
               throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
             }
 
@@ -459,7 +419,7 @@ export async function handleLocalDocumentSubmission({
             if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId, ifPreparing: true });
 
             // The durable intent reclaims this key after the late-write window.
-            if (!pendingPublication) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
+            if (reuseOriginal) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
           };
 
           if (isPacket) {
@@ -606,7 +566,7 @@ export async function handleLocalDocumentSubmission({
             },
           });
         } finally {
-          if (temporaryPath) await rm(temporaryPath, { force: true });
+          await rm(temporaryPath, { force: true });
         }
       } catch (error) {
         if (error instanceof SourceStorageUnavailableError || error instanceof SourceObjectUnavailableError) {
@@ -944,7 +904,7 @@ export async function sourceRetentionSettings(sourceStorage: WorkspaceSourceStor
 
   return {
     workspace_id: workspace.id,
-    storage_configured: storage.provider !== "none",
+    storage_configured: true,
     storage_location: storage.location,
     installation_retains_originals: storage.originalRetentionEnabled,
     source_retention_disabled: workspace.source_retention_disabled,

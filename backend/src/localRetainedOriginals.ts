@@ -49,10 +49,5 @@ export function createLocalRetainedOriginals({
 
       return evaluation.concat(remaining);
     },
-    async countLocal(workspaceId: string) {
-      const count = await evaluationStoreFor(workspaceId).countLocalRetainedOriginals();
-
-      return count + await documents(workspaceId, (store) => store.countLocalRetainedOriginals());
-    },
   };
 }

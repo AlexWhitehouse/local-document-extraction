@@ -169,7 +169,6 @@ export async function handleDocumentProcessingRequest({
           const render = () => withPacketSourceAdmission(() => withPacketFile(product, source, workspace.id, signal,
             (file) => renderPdfPagePreview(file, page, signal)));
 
-          if (!product.sourceFileStore.cachedFile) return new Response(Uint8Array.from(await render()).buffer, { headers });
 
           const preview = await product.sourceFileStore.cachedFile({
             workspaceId: workspace.id, identity: `preview:${cache.etag}`,

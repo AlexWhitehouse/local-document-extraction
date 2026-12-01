@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import type { LocalAuth } from "./localAuth";
 
 import { createLocalApplication } from "./localApplication";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
@@ -93,7 +93,7 @@ test("workspace members can read lazy default policy; only owners and admins can
     stateDirectory,
     workspaceControl,
     productStoreRegistry: registry,
-    sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+    sourceFileStore: createTestSourceStorage(stateDirectory).files,
   });
 
   const request = (method: string, role: string, settings?: JsonValue) => {

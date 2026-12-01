@@ -1,3 +1,4 @@
+import type { WorkspaceSourceStorageDestination } from "./localSourceStorageDestinations";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
@@ -6,7 +7,6 @@ import { readTextFieldsResponse, readJobAdmission } from "./testing/responseFixt
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
@@ -14,7 +14,7 @@ import { PDFDocument } from "pdf-lib";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
@@ -79,7 +79,29 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
 
   const store = createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 });
   const namespace = await manifest.namespace();
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const { files: sourceFiles, s3: workingS3 } = createTestSourceStorage(stateDirectory);
+
+  const workspaceDestination: WorkspaceSourceStorageDestination = {
+    id: "fixture_bucket", workspaceId: workspace.id, location: configuration,
+    accessKeyIdHint: "test", revision: 1, createdAt: "", updatedAt: "", retiredAt: null,
+  };
+
+  const destinations = afterWorkingWrite ? {
+    current: async () => workspaceDestination,
+    get: async (id: string) => id === workspaceDestination.id ? workspaceDestination : null,
+    configuration: async () => configuration,
+  } : undefined;
+
+  const sourceObjects = createLocalRetainedSourceObjects({
+    manifest, destinations, installation: configuration, namespace, maxConcurrentReads,
+    createStore: () => afterOriginalPut ? {
+      ...store,
+      put: async (input) => {
+        await store.put(input);
+        await afterOriginalPut(input.key);
+      },
+    } : store,
+  });
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -94,28 +116,16 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
     productStoreRegistry: registry,
     sourceFileStore: afterWorkingWrite ? {
       ...sourceFiles,
-      newJobKey: ({ workspaceId, jobId, extension }) => `workspaces/${workspaceId}/jobs/${jobId}/source.${extension}`,
       promoteTemporary: async (input) => {
-        const key = await sourceFiles.promoteTemporary!(input);
+        const key = await sourceFiles.promoteTemporary(input);
         await afterWorkingWrite(input.jobId, key);
 
         return key;
       },
     } : sourceFiles,
-    sourceStorage: { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: false, s3: configuration },
-    sourceObjects: createLocalRetainedSourceObjects({
-      manifest,
-      installation: configuration,
-      namespace,
-      createStore: () => afterOriginalPut ? {
-        ...store,
-        put: async (input) => {
-          await store.put(input);
-          await afterOriginalPut(input.key);
-        },
-      } : store,
-      maxConcurrentReads,
-    }),
+    sourceStorage: { originalRetentionEnabled: true, workspaceOverridesEnabled: Boolean(destinations) },
+    sourceObjects,
+    sourceStorageDestinations: destinations,
     scheduleQueuedJob: async () => {},
   });
 
@@ -154,16 +164,14 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
     }
   };
 
-  const workingFiles = async () =>
-    (await readdir(join(stateDirectory, "source-files"), { recursive: true }).catch(() => new Array<string>())).filter(
-      (name) => /source\.[a-z]+$/.test(String(name)),
-    );
+  const workingFiles = () => Array.from(workingS3.objects.keys());
 
   return {
     s3,
     manifest,
     registry,
     sourceFiles,
+    sourceObjects,
     stateDirectory,
     workspace,
     call,
@@ -213,7 +221,7 @@ test.each([1, 2])("an expired working publication leaves no owner for a %i-page 
   });
 
   await retention.run();
-  expect(await h.workingFiles()).toEqual([]);
+  expect(h.workingFiles()).toEqual([]);
 });
 
 test.each([1, 2])("a %i-page submission rolls back when cleanup has claimed the retained original", async (pageCount) => {
@@ -249,6 +257,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
     extract: async () => [{ field_id: "total", status: "ok", answer: 1, confidence: 0.9, evidence: "Total" }],
     productStoreRegistry: harness.registry,
     sourceFileStore: harness.sourceFiles,
+    sourceObjects: harness.sourceObjects,
     stateDirectory: harness.stateDirectory,
   }).run({
     job_id: jobId,
@@ -257,7 +266,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
     template_version: 1,
     enqueued_at: new Date().toISOString(),
   });
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
 
   const detail = await readTextFieldsResponse(await harness.call(`/jobs/${jobId}`), "status");
   expect(detail).toMatchObject({ status: "completed", source_retained: true });
@@ -283,7 +292,7 @@ test("failed extraction releases its S3 working copy through the sweep while kee
     sourceFileStore: harness.sourceFiles,
     stateDirectory: harness.stateDirectory,
   }).run();
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
   expect((await harness.call(`/jobs/${jobId}/source`)).status).toBe(200);
 });
 
@@ -297,7 +306,7 @@ test("a storage outage rejects the upload without accepting a job and leaves onl
   const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   expect(await lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
   lease.release();
-  expect(await harness.workingFiles()).toEqual([]);
+  expect(harness.workingFiles()).toEqual([]);
   expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 1 });
 
   // Cleanup waits out the late-write window, then confirms absence and forgets the attempt.
@@ -491,7 +500,7 @@ test.each([1, 2])("a fresh retained original survives a fast cleanup clock durin
   });
 
   expect((await h.submit(await pdfBytes(pageCount))).status).toBe(202);
-  expect(await h.workingFiles()).toHaveLength(1);
+  expect(h.workingFiles()).toHaveLength(1);
   expect(h.s3.objects.size).toBe(1);
   expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 0 });
   expect(await testProductDatabase(h.stateDirectory).admin.all("SELECT job_id FROM source_file_deletion_intents")).toEqual([]);

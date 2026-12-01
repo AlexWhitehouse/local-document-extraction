@@ -7,7 +7,6 @@ import {
   type LocalSourceStorageConfiguration,
   type S3SourceStorageConfiguration,
   type S3SourceStorageLocation,
-  type SourceStorageProvider,
 } from "./localConfiguration";
 import { nowIso } from "./lib/ids";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
@@ -69,7 +68,6 @@ export type LocalSourceStorageDestinations = {
 
 /** Where one Workspace's new originals go, after applying its own bucket, if any. */
 export type WorkspaceSourceStorage = {
-  provider: SourceStorageProvider;
   originalRetentionEnabled: boolean;
   location: "installation" | "workspace";
 };
@@ -87,9 +85,8 @@ export function workspaceSourceStorageResolver(
 ): WorkspaceSourceStorageResolver {
   return async (workspaceId) =>
     installation.workspaceOverridesEnabled && await destinations?.current(workspaceId)
-      ? { provider: "s3", originalRetentionEnabled: true, location: "workspace" }
+      ? { originalRetentionEnabled: true, location: "workspace" }
       : {
-          provider: installation.provider,
           originalRetentionEnabled: installation.originalRetentionEnabled,
           location: "installation",
         };
@@ -97,8 +94,6 @@ export function workspaceSourceStorageResolver(
 
 /** The first condition that prevents a new original from being retained at the effective destination. */
 export function newOriginalRetentionBlocker(storage: WorkspaceSourceStorage, workspaceOptedOut: boolean) {
-  if (storage.provider === "none") return "storage_unconfigured";
-
   if (!storage.originalRetentionEnabled) return "retention_disabled";
 
   if (workspaceOptedOut) return "workspace_opted_out";

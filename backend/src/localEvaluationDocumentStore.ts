@@ -83,7 +83,6 @@ const SUMMARY_COLUMNS = `id, name, source_name, source_mime_type, source_byte_si
 const DOCUMENT_COLUMNS = `${SUMMARY_COLUMNS}, reference_json`;
 
 const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS owner_id, retained_object_key,
-    CASE WHEN retained_object_key IS NULL THEN source_file_key END AS source_file_key,
     source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
 export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
@@ -203,25 +202,17 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
     listRetainedOriginals: (afterId: string | null, limit: number) =>
       read((database) => database.all<LocalRetainedOriginal>(
         `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents
-         WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2`, afterId, limit,
+         WHERE retained_object_key IS NOT NULL AND ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2`, afterId, limit,
       )),
     getRetainedOriginal: (id: string) =>
       read((database) => database.get<LocalRetainedOriginal>(
-        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents WHERE id = $1`, id,
+        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents WHERE id = $1 AND retained_object_key IS NOT NULL`, id,
       )),
-    async countLocalRetainedOriginals() {
-      const row = await read((database) => database.get<{ count: number }>(
-        "SELECT COUNT(*)::integer AS count FROM evaluation_documents WHERE retained_object_key IS NULL",
-      ));
-
-      return row?.count ?? 0;
-    },
-    async replaceRetainedOriginal(id: string, from: { objectKey: string | null; sourceFileKey: string | null }, objectKey: string) {
+    async replaceRetainedOriginal(id: string, from: { objectKey: string }, objectKey: string) {
       return await transaction((database) => database.run(
         `UPDATE evaluation_documents SET retained_object_key = $1, source_file_key = NULL
-         WHERE id = $2 AND retained_object_key IS NOT DISTINCT FROM $3
-           AND (retained_object_key IS NOT NULL OR source_file_key IS NOT DISTINCT FROM $4)`,
-        objectKey, id, from.objectKey, from.sourceFileKey,
+         WHERE id = $2 AND retained_object_key = $3`,
+        objectKey, id, from.objectKey,
       ), { joinWorkspaceTransaction: true }) === 1;
     },
   };

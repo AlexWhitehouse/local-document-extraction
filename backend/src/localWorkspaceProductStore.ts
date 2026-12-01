@@ -63,10 +63,7 @@ export type LocalRetainedTerminalSourceFile = {
 export type LocalRetainedOriginal = {
   owner_kind: "job" | "packet" | "evaluation_document";
   owner_id: string;
-  /** The remote original; null when a local file is the original. */
-  retained_object_key: string | null;
-  /** The local original; null when it is held remotely. */
-  source_file_key: string | null;
+  retained_object_key: string;
   mime_type: string;
   name: string | null;
   /** Library entries, and jobs and packets that completed or failed; only these move. */

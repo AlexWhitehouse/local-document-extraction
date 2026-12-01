@@ -5,7 +5,7 @@ import type { JsonValue, JsonObject } from "../../shared/json";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { retainedObjectKey, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";
@@ -124,7 +124,7 @@ async function fixture({
       jobId,
       templateId: "template_a",
       templateVersion: 1,
-      sourceFileKey: `workspaces/workspace_a/jobs/${jobId}/source.png`,
+      sourceFileKey: shared.sourceFileStore.newJobKey({ workspaceId: "workspace_a", jobId, extension: "png" }),
       sourceMimeType: "image/png",
       sourceName: `${jobId}.png`,
       sourceFilePageCount: null,
@@ -367,8 +367,10 @@ test("chosen retained sources are explicit and unavailable sources never silentl
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true })).status).toBe(404);
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true }, { size: 4 })).status).toBe(400);
   expect(f.gateway.requests).toHaveLength(0);
-  const files = createLocalSourceFileStore({ stateDirectory: f.stateDirectory });
+  const files = f.sourceFileStore;
+  const key = (await f.store.getRetainedSourceFile("job_a"))!.source_file_key;
   await files.write({
+    destinationKey: key,
     workspaceId: "workspace_a",
     jobId: "job_a",
     mimeType: "image/png",
@@ -378,23 +380,8 @@ test("chosen retained sources are explicit and unavailable sources never silentl
   const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
   expect(response.status).toBe(200);
   expect((await response.json()).evidence.source).toBe("retained_source_of_selected_job");
-  expect(await files.open!("workspaces/workspace_a/jobs/job_a/source.png")).not.toBeNull();
+  expect(await files.open(key, "workspace_a")).not.toBeNull();
   expect(f.files()).toEqual([]);
-});
-
-test("a local store without an opener reports missing retained evidence", async () => {
-  const f = await fixture({
-    sourceFileStore: (stateDirectory) => {
-      const { open: _open, ...store } = createLocalSourceFileStore({ stateDirectory });
-
-      return store;
-    },
-  });
-
-  await f.seedJob("job_a", 12, true);
-  const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
-  expect(response.status).toBe(404);
-  expect(await response.json()).toMatchObject({ error: { code: "source_missing" } });
 });
 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
