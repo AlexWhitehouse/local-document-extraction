@@ -4,17 +4,91 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
+import { createLocalWorkspaceControl } from "./localWorkspaceControl";
+import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError } from "./s3SourceObjectStore";
 import { SOURCE_ACTIVE_DIRECTORY, SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { testObjectStorage } from "./testing/installationObjectStorage";
 
-async function fixture(cacheBytes?: number) {
+test("Workspace erasure waits for working and staging publications from another machine", async () => {
+  await using database = await createTestControlDatabase();
+
+  const f = await fixture(undefined, (workspaceId, key, put) =>
+    protectInstallationSourcePublication(database.pool, workspaceId, key, async () => {
+      started += 1;
+
+      if (started === 2) publishing.resolve();
+      await resume.promise;
+      await put();
+    }));
+
+  const publishing = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let started = 0;
+  const { workspaceId, sources } = f;
+  await database.seedWorkspaces(workspaceId);
+  const workspaceControl = createLocalWorkspaceControl(database);
+
+  const deletion = createLocalWorkspaceDeletion({
+    sourceFileStore: sources, workspaceControl, durable: { pool: database.pool, wake() {} },
+  });
+
+  const uploads = Promise.all([
+    f.write("job", new Uint8Array([1, 2, 3])),
+    sources.staging.put({ workspaceId, purpose: "upload", file: new Blob(["staged"]), mimeType: "image/png" }),
+  ]);
+
+  try {
+    await Promise.race([publishing.promise, uploads.then(() => { throw new Error("Uploads finished before the publication gate"); })]);
+    expect(await database.admin.all("SELECT id FROM source_object_publications WHERE workspace_id = $1", workspaceId)).toHaveLength(2);
+    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId });
+    await workspaceControl.revokeWorkspaceForDeletion({ workspaceId });
+    const lease = { claimToken: crypto.randomUUID() };
+    await database.admin.run(`UPDATE workspace_deletion_intents
+      SET cleanup_phase = 'working_objects', claim_token = $2, lease_expires_at = clock_timestamp() + interval '30 seconds'
+      WHERE workspace_id = $1`, workspaceId, lease.claimToken);
+
+    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(false);
+    expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
+      .toEqual({ cleanup_phase: "working_objects" });
+    await expect(f.write("too-late", new Uint8Array([1]))).rejects.toMatchObject({ code: "workspace_deleting" });
+
+    resume.resolve();
+    const [working, staged] = await uploads;
+    expect(await sources.read(working)).not.toBeNull();
+    expect(await sources.staging.open(staged)).not.toBeNull();
+    expect(await database.admin.all("SELECT id FROM source_object_publications WHERE workspace_id = $1", workspaceId)).toEqual([]);
+    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(true);
+    expect(await sources.read(working)).toBeNull();
+    expect(await sources.staging.open(staged)).toBeNull();
+    expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
+      .toEqual({ cleanup_phase: "database" });
+  } finally {
+    resume.resolve();
+    await uploads.catch(() => {});
+    await f.cleanup();
+  }
+});
+
+test("a lost PUT acknowledgement leaves a durable publication", async () => {
+  await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("publisher");
+  const objectKey = "workspaces/publisher/staging/upload/key";
+  await expect(protectInstallationSourcePublication(database.pool, "publisher", objectKey, async () => {
+    throw new Error("Lost upload acknowledgement");
+  })).rejects.toThrow("Lost upload acknowledgement");
+  expect(await database.admin.get("SELECT workspace_id, object_key FROM source_object_publications"))
+    .toEqual({ workspace_id: "publisher", object_key: objectKey });
+});
+
+async function fixture(cacheBytes?: number, protectPublication?: Parameters<typeof createInstallationSourceFiles>[0]["protectPublication"]) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "installation-source-files-"));
   const namespace = crypto.randomUUID();
   const configuration = testObjectStorage();
-  const sources = createInstallationSourceFiles({ configuration, namespace, stateDirectory, cacheBytes });
+  const sources = createInstallationSourceFiles({ configuration, namespace, stateDirectory, cacheBytes, protectPublication });
   const workspaceId = "shared-workspace";
   const active = join(stateDirectory, SOURCE_ACTIVE_DIRECTORY);
   await mkdir(active, { recursive: true });
@@ -77,6 +151,7 @@ test("the scratch cache evicts the least recently used file and refetches after 
 test("a second process with empty scratch can resolve a job and a staged MCP Source", async () => {
   const f = await fixture();
   await using control = await createTestControlDatabase();
+  await control.seedWorkspaces(f.workspaceId);
 
   try {
     const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));

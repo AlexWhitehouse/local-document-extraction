@@ -99,5 +99,21 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       "ALTER TABLE workspace_deletion_intents ADD COLUMN database_rows_erased boolean NOT NULL DEFAULT false",
       "ALTER TABLE workspace_deletion_intents ADD COLUMN pending_vacuum_tables text[] NOT NULL DEFAULT '{}'",
     ],
+  }, {
+    version: 37,
+    kind: "expand",
+    workspaceTables: [
+      // Publication acknowledgements, rather than the row eraser, settle these entries.
+      { table: "source_object_publications", erase: "retain" },
+    ],
+    statements: [`
+      CREATE TABLE source_object_publications (
+        workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+        id uuid NOT NULL DEFAULT gen_random_uuid(),
+        object_key text NOT NULL,
+        started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (workspace_id, id)
+      )
+    `],
   }];
 }

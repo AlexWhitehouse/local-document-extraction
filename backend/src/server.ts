@@ -51,6 +51,7 @@ import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
 import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
 import { startLocalScalingMetrics } from "./localScalingMetrics";
@@ -335,6 +336,7 @@ const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
   namespace: sourceNamespace,
+  protectPublication: (workspaceId, key, put) => protectInstallationSourcePublication(applicationPostgres, workspaceId, key, put),
   protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
 });
 
@@ -454,7 +456,7 @@ const localSourceFileRetention = createLocalSourceFileRetention({
 });
 
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
-  durable: { database: postgresDatabase(applicationPostgres), wake: () => deletionWorker.wake() },
+  durable: { pool: applicationPostgres, wake: () => deletionWorker.wake() },
   eraseWorkspaceData: async (workspaceId, lease) => {
     await localProductAnalytics?.flush();
     await erasePostgresWorkspaceData(postgresUrl, workspaceId, lease);

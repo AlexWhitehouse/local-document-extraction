@@ -20,6 +20,7 @@ export function createInstallationSourceFiles({
   namespace,
   stateDirectory,
   protectDelete = async (_key, remove) => await remove(),
+  protectPublication = async (_workspaceId, _key, put) => await put(),
   cacheBytes = 512 * 1024 * 1024,
 }: {
   configuration: S3SourceStorageConfiguration;
@@ -27,6 +28,7 @@ export function createInstallationSourceFiles({
   stateDirectory: string;
   cacheBytes?: number;
   protectDelete?: (key: string, remove: () => Promise<void>) => Promise<void>;
+  protectPublication?: (workspaceId: string, key: string, put: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
   staging: SourceStaging;
@@ -80,14 +82,17 @@ export function createInstallationSourceFiles({
     const object = qualified(key);
     const cacheRevision = cache.revision;
 
-    try {
-      await objects.put({ key: object, file, mimeType });
-    } catch (error) {
-      if (!(error instanceof SourceObjectExistsError)) await objects.delete(object).catch(() => {});
-      throw error;
-    }
+    const workspaceId = key.split("/")[1]!;
+    await protectPublication(workspaceId, object, async () => {
+      try {
+        await objects.put({ key: object, file, mimeType });
+      } catch (error) {
+        if (!(error instanceof SourceObjectExistsError)) await objects.delete(object).catch(() => {});
+        throw error;
+      }
 
-    if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
+      if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
+    });
   };
 
   const fileFor = async (key: string, path: string, cacheRevision: number): Promise<boolean> => {
