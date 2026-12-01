@@ -145,10 +145,15 @@ async function installPrepared(
 ) {
   const source = resolve(required("--source"));
   const joinCode = values.get("--join");
+  const joinCodeFile = values.get("--join-code-file");
+  const joinPrompt = values.get("--join-prompt") === "true";
   const joinFile = values.get("--join-file");
-  const joining = Boolean(joinCode || joinFile);
+  const joinMethods = [joinCode, joinCodeFile, joinPrompt, joinFile].filter(Boolean).length;
+  const joining = joinMethods > 0;
   const setupMode = values.get("--setup-mode") ?? "auto";
   const noStart = values.get("--no-start") === "true";
+
+  if (joinMethods > 1) throw new Error("Choose one machine join method.");
 
   if (joining && importData) throw new Error("Choose a machine join, restore or recovery.");
 
@@ -312,15 +317,29 @@ async function installPrepared(
       await privateDirectory(state);
 
       if (joining) {
-        await mkdir(pendingMachineJoinDirectory(state), { mode: 0o700 });
+        const pending = pendingMachineJoinDirectory(state);
+        await mkdir(pending, { mode: 0o700 });
         joinStarted = true;
 
-        const setup = spawnSync(bun, [
-          "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
-          setupMode, joinFile ? "file" : "online", joinFile || joinCode || "",
-        ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+        const temporaryCode = joinCode ? join(pending, "legacy-join-code") : null;
 
-        if (setup.status !== 0) throw new Error("Machine join did not complete.");
+        if (temporaryCode) {
+          console.warn("Deprecated: use --join for a hidden prompt or --join-code-file PATH.");
+          await writePrivateFile(temporaryCode, joinCode!);
+        }
+
+        try {
+          const method = joinFile ? "file" : joinPrompt ? "online-prompt" : "online-file";
+
+          const setup = spawnSync(bun, [
+            "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
+            setupMode, method, joinFile || joinCodeFile || temporaryCode || "",
+          ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+          if (setup.status !== 0) throw new Error("Machine join did not complete.");
+        } finally {
+          if (temporaryCode) await rm(temporaryCode, { force: true });
+        }
       } else if (importData && !existingConfig) {
         const { archive, kit, replaceSecrets } = importData;
         const environment = machineConfigurationEnvironment();
