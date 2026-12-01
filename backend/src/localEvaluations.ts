@@ -30,7 +30,7 @@ import type { LocalAuth } from "./localAuth";
 import { createEvaluationStaging } from "./localEvaluationStaging";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import type { LocalExtractionQueue } from "./localExtractionQueue";
+import type { LocalExtractionQueue, LocalTransientProcessingCapacity } from "./localExtractionQueue";
 import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { createPostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -81,7 +81,7 @@ type Submission = {
 
 /** Captured gateway settings; memory only, never serialized or sent in events. */
 type RunWithProcessingPermit = <T>(
-  workspaceId: string, waitSignal: AbortSignal, work: (leaseSignal?: AbortSignal) => Promise<T>,
+  workspaceId: string, waitSignal: AbortSignal, capacity: LocalTransientProcessingCapacity, work: (leaseSignal?: AbortSignal) => Promise<T>,
 ) => Promise<T>;
 
 type Captured = { gateway_url: string; sequential_calls: boolean; credential: string };
@@ -225,7 +225,7 @@ export function createLocalEvaluations({
   libraryDocuments,
   sourceStaging,
   actions,
-  runWithProcessingPermit = (_workspaceId, _waitSignal, work) => work(),
+  runWithProcessingPermit = (_workspaceId, _waitSignal, _capacity, work) => work(),
   deletionPollMs = 2000,
 }: {
   auth: LocalAuth;
@@ -737,7 +737,7 @@ export function createLocalEvaluations({
                         terminal();
                       }
                     },
-                    async run() {
+                    async run(capacity) {
                       if (abandoned || !await authorized() || deadline.signal.aborted) {
                         terminal();
 
@@ -758,7 +758,7 @@ export function createLocalEvaluations({
                         const receipts: ModelCallUsage[] = [];
                         const restored = await restoreSource();
 
-                        const extracted = await runWithProcessingPermit(workspaceId, waitSignal, async (leaseSignal) => {
+                        const extracted = await runWithProcessingPermit(workspaceId, waitSignal, capacity, async (leaseSignal) => {
                           if (!await authorized() || await removal()) throw new Error("Evaluation source or access is unavailable");
                           waitSignal.throwIfAborted();
                           const signal = leaseSignal ? AbortSignal.any([deadline.signal, leaseSignal]) : deadline.signal;

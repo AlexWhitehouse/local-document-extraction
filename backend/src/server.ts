@@ -540,8 +540,8 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 
 const localEvaluations = createLocalEvaluations({
   actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
-  runWithProcessingPermit: (workspaceId, waitSignal, work) => processingLeases.runEvaluation({
-    workspaceId, waitSignal, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+  runWithProcessingPermit: (workspaceId, waitSignal, capacity, work) => processingLeases.runEvaluation({
+    workspaceId, waitSignal, capacity, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
   }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { bindPostgresWorkspace, createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete } from "./postgresInstallationObjects";
@@ -79,6 +80,57 @@ test("four stalled installation object deletes leave the maintenance pool availa
     await store.close();
   }
 }, 10_000);
+
+test("a sequential Workspace runs a Document claimed while an Evaluation enters its local lane", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1, getWorkspaceMaxConcurrent: () => 1 });
+  const admitted = Promise.withResolvers<void>();
+  const scheduled = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const order: string[] = [];
+
+  try {
+    await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
+      gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+      sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
+    } });
+    await enqueueJob(store, "document");
+    const [claim] = await leases.claim("job", 1);
+
+    if (!claim) throw new Error("Document was not claimed");
+    queue.subscribe(async () => {
+      order.push("document");
+      await leases.release(claim);
+    });
+    expect(queue.scheduleTransient({
+      kind: "evaluation", job_id: "evaluation", owner: "fixture", workspace_id: workspaceId, enqueued_at: submittedAt,
+      discard: () => finished.reject(new Error("Evaluation discarded")),
+      async run(capacity) {
+        admitted.resolve();
+        await scheduled.promise;
+        await leases.runEvaluation({
+          workspaceId, capacity, waitSignal: AbortSignal.timeout(1_000), pollMs: 20, renewalMs: 100,
+        }, async () => { order.push("evaluation"); });
+        finished.resolve();
+      },
+    })).toBe("accepted");
+
+    await admitted.promise;
+    expect(await queue.schedule(claim)).toBe("accepted");
+    expect(queue.snapshot().pending).toBe(1);
+    scheduled.resolve();
+    await finished.promise;
+    await queue.waitForIdle();
+    expect(order).toEqual(["document", "evaluation"]);
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspaceId)).toBeNull();
+  } finally {
+    scheduled.resolve();
+    await queue.close();
+    await store.close();
+  }
+});
 
 test("only the current processing lease can commit results after failover", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
