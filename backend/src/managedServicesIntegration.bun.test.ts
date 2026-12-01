@@ -285,7 +285,7 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
 
   try {
     await migratePostgresInstallation(fixture.url, auth.secret!, environment);
-    await app.query(`
+    await fixture.pool.query(`
       UPDATE installation_settings SET settings = settings || '{"FUTURE_SETTING":{"mode":"next"}}'::jsonb WHERE id = 1
     `);
     const anotherMachine = { ...environment, AUTH_SIGNUP_ENABLED: "stale-setting" };

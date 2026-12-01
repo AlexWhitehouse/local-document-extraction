@@ -7,10 +7,10 @@ import { postgresEventsMigration } from "./postgresEventsMigration";
 import { installationReleaseTarget } from "./localConfiguration";
 import { postgresDataOperationsMigration, postgresMachineRegistrationMigration, postgresMachineNetworkMigration, postgresProcessingInterruptionsMigration, postgresRelocationPreflightMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemFenceMigration, postgresScheduledItemsMigration, postgresWorkspaceErasureMigration } from "./postgresRuntimeMigration";
 import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
-import { installationPublicUrlMigration, installationSettingsMigration } from "./localInstallationSettings";
+import { installationPublicUrlMigration, installationSettingsMigration, migrateInstallationProviderSettings } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";
 import { postgresRollingMigrations } from "./postgresRollingMigrations";
-import { runPostgresMigrations, type PostgresDatabase, type PostgresMigration } from "./postgresConnection";
+import { restrictPostgresInstallationSettings, runPostgresMigrations, type PostgresDatabase, type PostgresMigration } from "./postgresConnection";
 import { postgresCostGenerationMigration, postgresSourceLifecycleMigration, postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 
 export function migratePostgresInstallation(
@@ -27,7 +27,12 @@ export function migratePostgresInstallation(
   return runPostgresMigrations(url, installationSecret, [
     ...installationPostgresMigrations(environment),
     ...extraMigrations,
-  ], target, afterMigrate, restoreArchive);
+  ], target, async (db, fresh) => {
+    await migrateInstallationProviderSettings(db, environment, fresh);
+    await restrictPostgresInstallationSettings(db, url, installationSecret);
+
+    await afterMigrate?.(db);
+  }, restoreArchive);
 }
 
 export function installationPostgresMigrations(environment: NodeJS.ProcessEnv): readonly (PostgresMigration | RollingPostgresMigration)[] {

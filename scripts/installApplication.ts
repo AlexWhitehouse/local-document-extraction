@@ -7,7 +7,7 @@ import { checkS3Bucket } from "../backend/src/s3Client";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
 import { prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
-import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
+import { askArchivePassphrase, installRecoveryKitTrust, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries, prepareScheduledExportTools } from "./installationDataBinaries";
 import { configureExportSchedule } from "./scheduledExportSetup";
 import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
@@ -140,15 +140,20 @@ async function install() {
 
 async function installPrepared(
   { values, required }: ReturnType<typeof argumentsMap>,
-  importData?: { archive?: PreparedInstallationExport; kit?: Record<string, string>; replaceSecrets?: boolean },
+  importData?: { archive?: PreparedInstallationExport; kit?: Awaited<ReturnType<typeof readInstallationRecoveryKit>>; replaceSecrets?: boolean },
   terminal?: ReturnType<typeof createSetupTerminal>,
 ) {
   const source = resolve(required("--source"));
   const joinCode = values.get("--join");
+  const joinCodeFile = values.get("--join-code-file");
+  const joinPrompt = values.get("--join-prompt") === "true";
   const joinFile = values.get("--join-file");
-  const joining = Boolean(joinCode || joinFile);
+  const joinMethods = [joinCode, joinCodeFile, joinPrompt, joinFile].filter(Boolean).length;
+  const joining = joinMethods > 0;
   const setupMode = values.get("--setup-mode") ?? "auto";
   const noStart = values.get("--no-start") === "true";
+
+  if (joinMethods > 1) throw new Error("Choose one machine join method.");
 
   if (joining && importData) throw new Error("Choose a machine join, restore or recovery.");
 
@@ -312,20 +317,36 @@ async function installPrepared(
       await privateDirectory(state);
 
       if (joining) {
-        await mkdir(pendingMachineJoinDirectory(state), { mode: 0o700 });
+        const pending = pendingMachineJoinDirectory(state);
+        await mkdir(pending, { mode: 0o700 });
         joinStarted = true;
 
-        const setup = spawnSync(bun, [
-          "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
-          setupMode, joinFile ? "file" : "online", joinFile || joinCode || "",
-        ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+        const temporaryCode = joinCode ? join(pending, "legacy-join-code") : null;
 
-        if (setup.status !== 0) throw new Error("Machine join did not complete.");
+        if (temporaryCode) {
+          console.warn("Deprecated: use --join for a hidden prompt or --join-code-file PATH.");
+          await writePrivateFile(temporaryCode, joinCode!);
+        }
+
+        try {
+          const method = joinFile ? "file" : joinPrompt ? "online-prompt" : "online-file";
+
+          const setup = spawnSync(bun, [
+            "--no-env-file", join(release, "scripts/installMachineJoin.ts"), installation.configFile, state, installation.sha256,
+            setupMode, method, joinFile || joinCodeFile || temporaryCode || "",
+          ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+          if (setup.status !== 0) throw new Error("Machine join did not complete.");
+        } finally {
+          if (temporaryCode) await rm(temporaryCode, { force: true });
+        }
       } else if (importData && !existingConfig) {
         const { archive, kit, replaceSecrets } = importData;
         const environment = machineConfigurationEnvironment();
 
-        const data = kit ?? await collectDataConfiguration({
+        const recovered = kit && await installRecoveryKitTrust(kit, state);
+
+        const data = recovered ?? await collectDataConfiguration({
           state, environment, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
         });
 
@@ -333,7 +354,7 @@ async function installPrepared(
           BETTER_AUTH_SECRET: archive.metadata.authSecret,
           MODEL_CREDENTIAL_KEY: archive.metadata.modelCredentialKey,
           DOCUMENT_EXTRACTION_S3_PREFIX: archive.metadata.prefix,
-        } : kit ?? generateInstallationSecrets({});
+        } : recovered ?? generateInstallationSecrets({});
 
         const settings = { ...data, ...secrets };
 

@@ -16,17 +16,17 @@ Usage: bash install.sh [options]
   --archive PATH         Local release archive; requires --sha256
   --sha256 HEX           Expected archive checksum
   --service-assets DIR   Managed service release assets (default: next to --archive)
-  --postgres-url URL     Use an existing PostgreSQL database
+  --data-config-file PATH   Read PostgreSQL and S3 settings from a private dotenv file
+  --data-config-fd FD      Read the dotenv settings from an open file descriptor
   --s3-endpoint URL      Use a custom S3-compatible endpoint (optional for AWS S3)
   --s3-region REGION     S3 bucket region
   --s3-bucket BUCKET     Existing S3 bucket
-  --s3-access-key-id ID  S3 access key ID
-  --s3-secret-access-key KEY  S3 secret access key
-  --s3-session-token TOKEN   S3 session token (optional)
   --install-dir DIR      Application releases and launcher
   --config-dir DIR       Persistent config.env directory
   --state-dir DIR        Persistent databases, files, mail and secrets
-  --join CODE            Join a running installation using a one-time code
+  --join                 Prompt for a one-time machine join code
+  --join-code-file PATH  Read a one-time machine join code from a private file
+  --join-code-fd FD      Read the join code from an open file descriptor
   --join-file PATH       Join using a passphrase-encrypted bundle
   --restore FILE         Restore an encrypted installation export
   --recover [FILE]       Recover existing services, optionally using a recovery kit
@@ -49,7 +49,12 @@ setup_mode=auto
 service_assets=
 release_url=
 join_code=
+join_code_file=
+join_code_fd=
+join_prompt=false
 join_file=
+data_config_file=
+data_config_fd=
 restore=
 recover=false
 recovery_kit=
@@ -63,45 +68,78 @@ while [ "$#" -gt 0 ]; do
       recover=true; shift
       if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then recovery_kit=$1; shift; fi ;;
     --no-start) no_start=true; shift ;;
+    --join)
+      shift
+      if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+        printf '%s\n' 'Deprecated: use --join for a hidden prompt or --join-code-file PATH.' >&2
+        join_code=$1
+        shift
+      else
+        join_prompt=true
+      fi ;;
     --non-interactive|--interactive)
       [ "$setup_mode" = auto ] || [ "$setup_mode" = "${1#--}" ] || fail 'Choose --interactive or --non-interactive'
       setup_mode=${1#--}; shift ;;
-    --join|--join-file|--repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
+    --join-code-file|--join-code-fd|--join-file|--data-config-file|--data-config-fd|--repo|--version|--ref|--archive|--sha256|--install-dir|--config-dir|--state-dir|--service-assets|--postgres-url|--s3-endpoint|--s3-region|--s3-bucket|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
       case "$2" in -*) fail "Missing value for $1" ;; esac
       case "$1" in
-        --join) join_code=$2 ;;
+        --join-code-file) join_code_file=$2 ;;
+        --join-code-fd) join_code_fd=$2 ;;
         --join-file) join_file=$2 ;;
+        --data-config-file) data_config_file=$2 ;;
+        --data-config-fd) data_config_fd=$2 ;;
         --repo) repo=$2 ;; --version) version=$2 ;; --ref) ref=$2 ;;
         --archive) archive=$2 ;; --sha256) expected=$2 ;;
         --install-dir) install_dir=$2 ;; --config-dir) config_dir=$2 ;; --state-dir) state_dir=$2 ;;
         --service-assets) service_assets=$2 ;;
-        --postgres-url) export DOCUMENT_EXTRACTION_POSTGRES_URL="$2" ;;
+        --postgres-url|--s3-access-key-id|--s3-secret-access-key|--s3-session-token)
+          printf 'Deprecated: use --data-config-file instead of %s.\n' "$1" >&2
+          case "$1" in
+            --postgres-url) export DOCUMENT_EXTRACTION_POSTGRES_URL="$2" ;;
+            --s3-access-key-id) export DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID="$2" ;;
+            --s3-secret-access-key) export DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY="$2" ;;
+            --s3-session-token) export DOCUMENT_EXTRACTION_S3_SESSION_TOKEN="$2" ;;
+          esac ;;
         --s3-endpoint) export DOCUMENT_EXTRACTION_S3_ENDPOINT="$2" ;;
         --s3-region) export DOCUMENT_EXTRACTION_S3_REGION="$2" ;;
         --s3-bucket) export DOCUMENT_EXTRACTION_S3_BUCKET="$2" ;;
-        --s3-access-key-id) export DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID="$2" ;;
-        --s3-secret-access-key) export DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY="$2" ;;
-        --s3-session-token) export DOCUMENT_EXTRACTION_S3_SESSION_TOKEN="$2" ;;
       esac
       shift 2 ;;
     *) fail 'Unexpected argument. Run with --help for supported options.' ;;
   esac
 done
 [ -z "$restore" ] || [ "$recover" = false ] || fail 'Choose --restore or --recover'
+join_methods=0
+for method in "$join_code" "$join_code_file" "$join_code_fd" "$join_file"; do
+  if [ -n "$method" ]; then join_methods=$((join_methods + 1)); fi
+done
+if [ "$join_prompt" = true ]; then join_methods=$((join_methods + 1)); fi
+[ "$join_methods" -le 1 ] || fail 'Choose one machine join method'
+[ -z "$data_config_fd" ] || [[ "$data_config_fd" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid data configuration file descriptor'
+[ -z "$join_code_fd" ] || [[ "$join_code_fd" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid join code file descriptor'
+[ -z "$data_config_fd" ] || [ -z "$data_config_file" ] || fail 'Choose one data configuration input'
 if [ -n "$restore" ] || [ "$recover" = true ]; then
-  [ -z "$join_code$join_file" ] || fail 'Choose a machine join, restore or recovery'
+  [ "$join_methods" -eq 0 ] || fail 'Choose a machine join, restore or recovery'
   [ "$setup_mode" != auto ] || setup_mode=interactive
 fi
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'Invalid repository name'
 [[ "$version" =~ ^[A-Za-z0-9_.-]+$ ]] || fail 'Invalid release tag'
 [ -z "$ref" ] || [[ "$ref" =~ ^[a-fA-F0-9]{40}$ ]] || fail '--ref must be a full Git commit SHA'
 [ -z "$archive" ] || [ -z "$ref" ] || fail 'Choose --archive or --ref'
-[ -z "$join_code" ] || [ -z "$join_file" ] || fail 'Choose --join or --join-file'
 case "$join_file" in
   ""|/*) ;;
   *) join_file="$PWD/$join_file" ;;
 esac
+case "$join_code_file" in
+  ""|/*) ;;
+  *) join_code_file="$PWD/$join_code_file" ;;
+esac
+case "$data_config_file" in
+  ""|/*) ;;
+  *) data_config_file="$PWD/$data_config_file" ;;
+esac
+[ -z "$data_config_file" ] || [ -f "$data_config_file" ] || fail 'Data configuration file is missing'
 if [ -n "$archive$ref" ]; then
   [[ "$expected" =~ ^[a-fA-F0-9]{64}$ ]] || fail 'Local/source archives require --sha256 with 64 hexadecimal characters'
 fi
@@ -129,6 +167,14 @@ else
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/document-extraction-install.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+if [ -n "$data_config_fd" ]; then
+  data_config_file="$work/data-config.env"
+  cat <&"$data_config_fd" > "$data_config_file" || fail 'Cannot read data configuration file descriptor'
+fi
+if [ -n "$join_code_fd" ]; then
+  join_code_file="$work/join-code"
+  cat <&"$join_code_fd" > "$join_code_file" || fail 'Cannot read join code file descriptor'
+fi
 download() { curl --fail --location --silent --show-error --retry 2 --connect-timeout 15 --max-time 300 "$1" -o "$2"; }
 
 if [ -n "$archive" ]; then
@@ -160,6 +206,10 @@ else
   tar -xzf "$work/application.tar.gz" -C "$work/source"
 fi
 [ -f "$work/source/package.json" ] && [ -f "$work/source/scripts/installApplication.ts" ] || fail 'Archive does not contain the application installer'
+if { [ "$join_prompt" = true ] || [ -n "$join_code$join_code_file" ]; } &&
+  ! grep -q -- '--join-code-file' "$work/source/scripts/installApplication.ts"; then
+  fail 'This release installer does not support private online join input. Update the issuing machine or request an encrypted join bundle.'
+fi
 bun_version=$(sed -nE 's/.*"packageManager"[[:space:]]*:[[:space:]]*"bun@([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' "$work/source/package.json")
 [[ "$bun_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Archive does not pin a stable Bun version'
 if command -v bun >/dev/null 2>&1 && [ "$(bun --version)" = "$bun_version" ]; then
@@ -176,17 +226,26 @@ else
 fi
 chmod 700 "$work/bun"
 [ "$("$work/bun" --version)" = "$bun_version" ] || fail 'Pinned Bun runtime failed validation'
+if [ -n "$join_code" ]; then
+  join_code_file="$work/join-code"
+  printf '%s\n' "$join_code" > "$join_code_file"
+  unset join_code
+fi
 install_application() {
-  "$work/bun" --no-env-file "$work/source/scripts/installApplication.ts" \
+  # With no file, pass only --no-env-file. This keeps automatic dotenv loading disabled.
+  set -- --no-env-file
+  if [ -n "$data_config_file" ]; then set -- "$@" "--env-file=$data_config_file"; fi
+  "$work/bun" "$@" "$work/source/scripts/installApplication.ts" \
     --source "$work/source" --bun "$work/bun" --repo "$repo" --version "${ref:-$version}" \
     --sha256 "$expected" --install-dir "$install_dir" --config-dir "$config_dir" \
     --state-dir "$state_dir" --no-start "$no_start" --setup-mode "$setup_mode" \
-    --service-assets "$service_assets" --release-url "$release_url" --join "$join_code" --join-file "$join_file" \
+    --service-assets "$service_assets" --release-url "$release_url" --join-prompt "$join_prompt" \
+    --join-code-file "$join_code_file" --join-file "$join_file" \
     --restore "$restore" --recover "$recover" --recovery-kit "$recovery_kit"
 }
 # A curl | bash install uses stdin for the script. Reconnect to the terminal
 # for setup questions and restore or recovery prompts.
-if { [ "$setup_mode" != non-interactive ] || [ -n "$restore" ] || [ "$recover" = true ]; } &&
+if { [ "$setup_mode" != non-interactive ] || [ "$join_prompt" = true ] || [ -n "$restore" ] || [ "$recover" = true ]; } &&
   [ ! -t 0 ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
   # macOS cannot poll the /dev/tty alias with kqueue. Resolve the actual
   # terminal from stdout before capturing tty's output, then open that device.

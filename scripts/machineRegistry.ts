@@ -1,56 +1,78 @@
 import { parseMachineIdentity, readLocalConfiguration } from "../backend/src/localConfiguration";
-import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
+import { createPostgresMaintenanceDatabase, withPostgresMachineSessionTermination } from "../backend/src/postgresConnection";
 import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
 import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
-import { settleMachineRelocation } from "../backend/src/installationRelocation";
+import { installationMachineId, settleMachineRelocation } from "../backend/src/installationRelocation";
 import { reconcileManagedPostgresAccess } from "../backend/src/managedPostgresAccess";
 import { reloadManagedPostgres } from "../backend/src/localManagedServiceResources";
 import { waitForMachineAdmission } from "./machineJoinTransport";
 import { reportExportSchedule } from "./scheduledInstallationExport";
 
-const { postgresUrl, machineId, machineAddress, managedServices, serviceBinaryDirectory, serviceStateDirectory } = readLocalConfiguration();
+const { postgresUrl, auth, installationConfigFile, machineId, machineAddress, managedServices, serviceBinaryDirectory, serviceStateDirectory } = readLocalConfiguration();
 
 if (!postgresUrl) throw new Error("PostgreSQL must be configured to manage machines.");
 
-const connection = createPostgresMaintenanceDatabase(postgresUrl);
+const operatorUrl = new URL(postgresUrl);
+
+operatorUrl.searchParams.set("application_name", "document-extraction-machine-removal");
+
+const connection = createPostgresMaintenanceDatabase(operatorUrl);
 
 const [command, argument, ...rest] = process.argv.slice(2);
 
-async function removeMachine(id: string, retireRelocation = false) {
-  const receipt = await connection.db.get<{ relocation_id: string }>(`
-    SELECT relocation_id FROM installation_relocation_receipts c JOIN installation_runtime r ON r.maintenance_id = c.relocation_id
-    WHERE c.machine_id = $1 AND c.machine_id <> c.relocation_id AND r.retired_at IS NULL`, id);
+function removeMachine(id: string, retireRelocation = false) {
+  if (!auth.secret) throw new Error("The installation secret is required to revoke machine sessions.");
 
-  if (receipt && !retireRelocation) {
-    throw new Error("This machine is participating in a data move. Fence its access to both service sets, then run remove-machine <id> --confirm-access-revoked on the destination.");
-  }
+  return withPostgresMachineSessionTermination(operatorUrl, auth.secret, async (terminate) => {
+    const receipt = await connection.db.get<{ relocation_id: string }>(`
+      SELECT relocation_id FROM installation_relocation_receipts c JOIN installation_runtime r ON r.maintenance_id = c.relocation_id
+      WHERE c.machine_id = $1 AND c.machine_id <> c.relocation_id AND r.retired_at IS NULL`, id);
 
-  const removed = await connection.db.transaction(async (tx) => {
-    const revoked = await revokeMachineJoin(tx, id);
-    const deregistered = await createPostgresMachineRegistry(tx).remove(id);
-    const enrolled = await tx.run("UPDATE installation_machine_membership SET retired_at = clock_timestamp() WHERE machine_id = $1 AND retired_at IS NULL", id);
-
-    if (revoked || deregistered || receipt) await tx.run(`
-      INSERT INTO installation_machine_membership (machine_id, retired_at) VALUES ($1, clock_timestamp())
-      ON CONFLICT (machine_id) DO NOTHING`, id);
-
-    return revoked || deregistered || enrolled || Boolean(receipt);
-  });
-
-  const grant = await machineJoinAdmitted(connection.db, id);
-
-  if (grant?.admitted) {
-    if (receipt && machineAddress && managedServices.includes("postgres")) {
-      // The normal admission task cannot acquire a lease during cut-over.
-      await reconcileManagedPostgresAccess(connection.db, serviceStateDirectory, () => reloadManagedPostgres(serviceStateDirectory));
+    if (receipt && !retireRelocation) {
+      throw new Error("This machine is participating in a data move. Fence its access to both service sets, then run remove-machine <id> --confirm-access-revoked on the destination.");
     }
 
-    await waitForMachineAdmission(connection.db, id, false);
-  }
+    const removed = await connection.db.transaction(async (tx) => {
+      const revoked = await revokeMachineJoin(tx, id);
+      const deregistered = await createPostgresMachineRegistry(tx).remove(id);
+      const enrolled = await tx.run("UPDATE installation_machine_membership SET retired_at = clock_timestamp() WHERE machine_id = $1 AND retired_at IS NULL", id);
 
-  if (receipt) await settleMachineRelocation(connection.db, id, receipt.relocation_id, true);
+      if (revoked || deregistered || receipt) await tx.run(`
+        INSERT INTO installation_machine_membership (machine_id, retired_at) VALUES ($1, clock_timestamp())
+        ON CONFLICT (machine_id) DO NOTHING`, id);
 
-  return removed;
+      return revoked || deregistered || enrolled || Boolean(receipt);
+    });
+
+    const grant = await machineJoinAdmitted(connection.db, id);
+
+    if (grant?.admitted) {
+      if (machineAddress && managedServices.includes("postgres")) {
+        // The admission task may be paused during cut-over or local shutdown.
+        await reconcileManagedPostgresAccess(connection.db, serviceStateDirectory, () => reloadManagedPostgres(serviceStateDirectory));
+      }
+
+      await waitForMachineAdmission(connection.db, id, false);
+    }
+
+    if (!removed && !await connection.db.get("SELECT 1 FROM installation_machine_membership WHERE machine_id = $1 AND retired_at IS NOT NULL", id)) {
+      throw new Error("No machine has that ID.");
+    }
+
+    console.log(`Retired machine ${id}. Its registration and any existing join were revoked. It needs a fresh join to return.`);
+
+    if (grant?.admitted) console.log("Managed PostgreSQL admission for this join was updated. Addresses shared with other admitted machines remain allowed.");
+    else console.log("No active managed PostgreSQL admission was recorded for this machine.");
+
+    console.log("Shared PostgreSQL credentials, S3 access keys and installation secrets are still valid. Revoke or rotate them separately.");
+    const result = await terminate(id);
+
+    console.log(`Closed ${result.terminated} PostgreSQL session(s) tagged with this machine ID. Sessions using older releases or separate clients may have no machine tag.`);
+
+    if (result.remaining) throw new Error(`Could not confirm ${result.remaining} matched PostgreSQL session(s) closed. Check the provider and retry removal.`);
+
+    if (receipt) await settleMachineRelocation(connection.db, id, receipt.relocation_id, true);
+  });
 }
 
 try {
@@ -94,8 +116,7 @@ try {
   } else if (command === "export-health") {
     await reportExportSchedule(connection.db, serviceBinaryDirectory);
   } else if (command === "remove" && argument && (!rest.length || (rest.length === 1 && rest[0] === "--confirm-access-revoked"))) {
-    if (!await removeMachine(parseMachineIdentity(argument).id, Boolean(rest.length))) throw new Error("No machine has that ID.");
-    console.log(`Removed machine ${argument}. It needs a fresh join before it can return.`);
+    await removeMachine(parseMachineIdentity(argument).id, Boolean(rest.length));
   } else if (command === "check-leave" && rest.length <= 1 && (!rest.length || rest[0] === "--confirm-recovery-kit")) {
     await connection.db.transaction(async (tx) => {
       await lockMachineJoins(tx);
@@ -118,7 +139,7 @@ try {
       if (current) await machineRegistry.drain(current);
     });
   } else if (command === "leave") {
-    if (machineId) await removeMachine(machineId);
+    await removeMachine(await installationMachineId(installationConfigFile, machineId));
   } else {
     throw new Error("Usage: document-extraction leave [--confirm-recovery-kit] or remove-machine <id> [--confirm-access-revoked]");
   }

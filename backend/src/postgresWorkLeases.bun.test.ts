@@ -3,7 +3,7 @@ import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { bindPostgresWorkspace, createPostgresMaintenanceDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, createPostgresMaintenanceDatabase, postgresDatabase } from "./postgresConnection";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
@@ -297,8 +297,9 @@ test("only the current processing lease can commit results after failover", asyn
   const { primary, standby, store } = await prepareWork(database);
 
   try {
-    const first = createPostgresProcessingLeases(admin, primary, 30_000);
-    const second = createPostgresProcessingLeases(admin, standby, 30_000);
+    const application = postgresDatabase(database.pool);
+    const first = createPostgresProcessingLeases(admin, primary, 30_000, application);
+    const second = createPostgresProcessingLeases(admin, standby, 30_000, application);
     const jobId = "extract";
     await enqueueJob(store, jobId);
     expect(await readPostgresScalingQueue(admin)).toMatchObject({ runnable: 1, held_back: 0 });
@@ -357,7 +358,10 @@ test("only the current processing lease can commit results after failover", asyn
     await first.release(original, true);
     expect(await finish(original.claim_token, "stale")).toBe(false);
     expect(await finish(replacement.claim_token, "current")).toBe(true);
+    let releasedOnAppPool = false;
+    database.pool.once("acquire", () => { releasedOnAppPool = true; });
     await second.release(replacement);
+    expect(releasedOnAppPool).toBe(true);
     expect(await store.getExtractionJobSummary(jobId)).toMatchObject({ status: "completed" });
     expect(await store.getExtractionJobResults(jobId)).toMatchObject([{ field_id: "vendor_name", answer: "current" }]);
     expect(await second.claim("job", 1)).toEqual([]);

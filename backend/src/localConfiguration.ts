@@ -9,7 +9,7 @@ import { detectedMachineAddress, isMachineAddress } from "./machineAddresses";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
-import { parsePostgresUrl } from "./postgresConnection";
+import { isLoopbackDataService, parsePostgresUrl, requireVerifiedPostgresTransport } from "./postgresConnection";
 import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
@@ -45,9 +45,23 @@ export function readPostgresConfiguration(environment = machineConfigurationEnvi
   const postgresUrl = value ? parsePostgresUrl(value) : undefined;
   const authSecret = configurationSecret(environment, "BETTER_AUTH_SECRET");
 
+  if (postgresUrl) requireVerifiedPostgresTransport(postgresUrl, allowInsecureDataServices(environment));
+
   if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
 
   return { postgresUrl, authSecret };
+}
+
+function allowInsecureDataServices(environment: Environment) {
+  return configurationBoolean(environment, "DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES", false);
+}
+
+export function assertS3EndpointTransport(endpoint: string, allowInsecure = allowInsecureDataServices(machineConfigurationEnvironment())) {
+  const url = new URL(endpoint);
+
+  if (url.protocol === "http:" && !isLoopbackDataService(url.hostname) && !allowInsecure) {
+    throw new Error("Remote S3 requires HTTPS. For an insecure service, explicitly set DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES=true.");
+  }
 }
 
 export function parseMachineIdentity(value: string) {
@@ -321,6 +335,8 @@ export function readLocalConfiguration({
 
   const { postgresUrl, authSecret } = readPostgresConfiguration(env);
   const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+
+  if (objectStorage?.endpoint) assertS3EndpointTransport(objectStorage.endpoint, allowInsecureDataServices(env));
   const remoteServices = Boolean(postgresUrl && objectStorage && !managedServices.length && !joinedManagedPostgres && !joinedManagedObjects);
   const configuredHost = listenAddress ?? legacyHost;
   const automaticNetwork = !configuredHost && remoteServices && authBaseURL;

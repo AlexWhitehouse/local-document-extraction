@@ -95,7 +95,7 @@ export async function handleTemplateGeneration({
       releaseStagedObject = sample.source.releaseStagedObject;
 
       if (sample.source.mimeType === "application/pdf") {
-        await restoreStagedSource(sample.source, product.sourceFileStore.staging);
+        await restoreStagedSource(sample.source, workspace.id, product.sourceFileStore.staging);
         await countLocalSourceFilePages(sample.source.mimeType, temporaryPath, signal);
       }
 
@@ -106,7 +106,7 @@ export async function handleTemplateGeneration({
           workspaceId: workspace.id,
           requestTimeoutMs: modelGatewayRequestTimeoutMs,
         },
-        await restoreStagedSource(sample.source, product.sourceFileStore.staging),
+        await restoreStagedSource(sample.source, workspace.id, product.sourceFileStore.staging),
         sample.source.mimeType,
         sample.instructions || "",
         signal,
@@ -361,7 +361,7 @@ export async function handleLocalDocumentSubmission({
           if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
           if (temporaryPath && stagedObjectKey) {
-            await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging);
+            await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging);
           }
 
           let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath ?? sourceBytes!, signal);
@@ -380,7 +380,7 @@ export async function handleLocalDocumentSubmission({
 
           if (pages && !isPacket) {
             const pdf = temporaryPath
-              ? await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging)
+              ? await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging)
               : sourceBytes!;
 
             const selected = await materializePdfPages(pdf, pages, signal);
@@ -411,7 +411,7 @@ export async function handleLocalDocumentSubmission({
           let pendingPublication = false;
 
           if (temporaryPath && stagedObjectKey) {
-            await restoreStagedSource({ temporaryPath, stagedObjectKey }, sourceFileStore.staging);
+            await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging);
           }
 
           signal.throwIfAborted();
@@ -420,7 +420,7 @@ export async function handleLocalDocumentSubmission({
             const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
             sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: sourceByteSize });
             retainedObjectKey = await persistOriginal(file).catch(async (error) => {
-              await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+              await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
               throw error;
             });
           } else {
@@ -446,9 +446,9 @@ export async function handleLocalDocumentSubmission({
 
             if (sourceRetained && storage.provider === "s3") {
               try {
-                retainedObjectKey = await persistOriginal(await sourceFileStore.open?.(sourceFileKey));
+                retainedObjectKey = await persistOriginal(await sourceFileStore.open?.(sourceFileKey, workspaceId));
               } catch (error) {
-                await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+                await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
                 throw error;
               }
             }
@@ -477,7 +477,7 @@ export async function handleLocalDocumentSubmission({
             if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId, ifPreparing: true });
 
             // The durable intent reclaims this key after the late-write window.
-            if (!pendingPublication) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+            if (!pendingPublication) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
           };
 
           if (isPacket) {
@@ -609,7 +609,7 @@ export async function handleLocalDocumentSubmission({
                   });
               }
             } finally {
-              if (!failed) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+              if (!failed) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
             }
 
             throw error;
@@ -719,7 +719,7 @@ export async function handleDocumentDeletion({
       if (
         deleted &&
         releasedRemote &&
-        (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key))
+        (await deleteLocalSourceFileQuietly(sourceFileStore, deleted.source_file_key, workspaceId))
       ) {
         await productStore.markSourceFileCleaned({
           jobId,
@@ -1221,9 +1221,10 @@ function decodeJobCursor({
 async function deleteLocalSourceFileQuietly(
   sourceFileStore: LocalSourceFileStore,
   sourceFileKey: string,
+  workspaceId: string,
 ): Promise<boolean> {
   try {
-    await sourceFileStore.delete(sourceFileKey);
+    await sourceFileStore.delete(sourceFileKey, workspaceId);
 
     return true;
   } catch {

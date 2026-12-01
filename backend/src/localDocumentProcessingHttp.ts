@@ -305,7 +305,7 @@ export async function handleDocumentProcessingRequest({
                 await product.sourceObjects!.manifest.markDeleting({ objectKey: source.retained_object_key, workspaceId: workspace.id });
 
               try {
-                await product.sourceFileStore.delete(source.source_file_key);
+                await product.sourceFileStore.delete(source.source_file_key, workspace.id);
                 await store.markSourceFileCleaned({
                   jobId: source.job_id,
                   sourceFileKey: source.source_file_key,

@@ -517,10 +517,10 @@ test("a missing original is distinguished from temporarily unreachable storage w
   const files: Pick<LocalSourceFileStore, "open"> = {};
 
   const h = await harness({
-    open: async (key) => {
+    open: async (key, workspaceId) => {
       if (failOpen) throw new Error("EIO");
 
-      return files.open!(key);
+      return files.open!(key, workspaceId);
     },
   });
 

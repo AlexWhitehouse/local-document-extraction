@@ -23,6 +23,16 @@ async function readOfflineJoin(path: string) {
   }
 }
 
+async function promptJoinCode() {
+  const terminal = createSetupTerminal();
+
+  try {
+    return (await terminal.ask("Machine join code (hidden)", true)).trim();
+  } finally {
+    terminal.close();
+  }
+}
+
 async function checkJoin(bundle: JoinBundle, settings: Record<string, string>, state: string, secret: string | undefined) {
   const configuration = readLocalConfiguration({ environment: { ...settings, DOCUMENT_EXTRACTION_STATE_DIR: state } });
   requireInstallationSecrets(configuration);
@@ -128,9 +138,20 @@ async function installJoin(config: string, state: string, sha256: string, mode: 
 try {
   const [config, state, sha256, mode, kind, input] = process.argv.slice(2);
 
-  if (!config || !state || !sha256 || !mode || (kind !== "file" && kind !== "online") || !input)
-    throw new Error("Use install.sh --join or --join-file.");
-  await installJoin(config, state, sha256, mode, kind, input);
+  if (!config || !state || !sha256 || !mode || !kind || (kind !== "online-prompt" && !input))
+    throw new Error("Use install.sh --join, --join-code-file or --join-file.");
+  let answer: string;
+
+  switch (kind) {
+    case "file": answer = input!; break;
+    case "online": console.warn("Deprecated: supply the join code through a prompt or a file."); answer = input!; break;
+    case "online-file": answer = (await readFile(input!, "utf8")).trim(); break;
+    case "online-prompt": answer = await promptJoinCode(); break;
+    default: throw new Error("Unknown machine join method.");
+  }
+
+  if (!answer) throw new Error("Enter a machine join code.");
+  await installJoin(config, state, sha256, mode, kind, answer);
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Could not join the installation.");
   process.exitCode = 1;

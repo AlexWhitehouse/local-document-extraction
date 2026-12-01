@@ -141,17 +141,20 @@ test("a submission rejected before admission keeps the upload and key for a retr
 
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
   expect(await app.uploadStatus(sourceRef)).toBe("uploaded");
-  const uploaded = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", sourceRef);
+
+  const uploaded = await app.database.admin.get<{ object_key: string; workspace_id: string }>(
+    "SELECT object_key, workspace_id FROM mcp_uploads WHERE id = $1", sourceRef,
+  );
 
   if (!uploaded) throw new Error("Expected stored upload");
-  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).not.toBeNull();
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key, uploaded.workspace_id)).not.toBeNull();
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
 
   await app.configure();
   const accepted = await submit("submit-key-1");
   expect(accepted.job_id).toBeString();
   expect(await app.uploadStatus(sourceRef)).toBe("consumed");
-  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).toBeNull();
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key, uploaded.workspace_id)).toBeNull();
 
   expect((await submit("submit-key-1")).job_id).toBe(accepted.job_id);
   expect(errorResult.parse(await submit("submit-key-2")).error.code).toBe("mcp_upload_used");
@@ -246,9 +249,9 @@ test("an expired upload with unavailable storage cannot block unrelated MCP requ
   const staging = app.sourceFileStore.staging;
   const remove = staging.delete;
 
-  const deletes = spyOn(staging, "delete").mockImplementation(async (key) => {
+  const deletes = spyOn(staging, "delete").mockImplementation(async (key, workspaceId) => {
     if (key === failed.object_key) throw new Error("storage unavailable");
-    await remove(key);
+    await remove(key, workspaceId);
   });
 
   await app.database.admin.run("UPDATE mcp_uploads SET expires_at = $1", new Date(Date.now() - 1000).toISOString());

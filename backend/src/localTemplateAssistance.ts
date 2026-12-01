@@ -577,7 +577,7 @@ export async function handleTemplateAssistance({
         const evidence = input.jobId ? await evidenceSnapshot(store, input.jobId) : null;
 
         let source: { blob: Blob; mimeType: string } | undefined = multipart.source
-          ? { blob: await restoreStagedSource(multipart.source, product.sourceFileStore.staging), mimeType: multipart.source.mimeType }
+          ? { blob: await restoreStagedSource(multipart.source, workspace.id, product.sourceFileStore.staging), mimeType: multipart.source.mimeType }
           : undefined;
 
         if (input.useRetainedSource) {
@@ -617,7 +617,7 @@ export async function handleTemplateAssistance({
             : null,
         };
 
-        if (multipart.source && source) source.blob = await restoreStagedSource(multipart.source, product.sourceFileStore.staging);
+        if (multipart.source && source) source.blob = await restoreStagedSource(multipart.source, workspace.id, product.sourceFileStore.staging);
 
         const output = await assistTemplate(
           {

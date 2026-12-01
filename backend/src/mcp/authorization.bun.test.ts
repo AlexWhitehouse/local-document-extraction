@@ -14,7 +14,7 @@ import type { LocalMailMessage } from "../localMailSink";
 import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
 import { createMcpOperationStore } from "./operations";
 import { createMcpUploadStore } from "./uploads";
-import { actorFor } from "./grants";
+import { actorFor, createMcpGrantStore } from "./grants";
 import { actorCanReadCosts } from "../localActor";
 import { bindPostgresWorkspace, postgresDatabase } from "../postgresConnection";
 import { lockWorkspaceTemplateWrites, STARTER_INVOICE_FIELDS } from "../workspaceTemplates";
@@ -476,7 +476,7 @@ test("Document deletion approval commits the receipt and erases the Document wit
     expect(await approval.json()).toMatchObject({ status: "completed", result: receipt });
     expect(await store.getExtractionJob(jobId)).toBeNull();
     expect(await store.getMcpOperationReceipt(approvalId)).toEqual(receipt);
-    await expect(files.read(sourceFileKey)).resolves.toBeNull();
+    await expect(files.read(sourceFileKey, workspaceId)).resolves.toBeNull();
   } finally {
     lease.release();
   }
@@ -701,16 +701,52 @@ test("password recovery revokes offline grants and refresh replay cannot mint mo
 
   expect(replay.ok).toBe(false);
   const fresh = await app.connect();
+  await app.database.admin.run(`
+    INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+    SELECT 'older-grant-' || n, $1, $2, 'Fixture', $3, '[]', 'older-query-' || n,
+      '2000-01-01T00:00:00.000Z', '2000-02-01T00:00:00.000Z'
+    FROM generate_series(1, 101) n
+  `, app.userId, app.client.client_id, app.workspace.id);
+  await app.database.admin.run(`
+    INSERT INTO "oauthAccessToken" (id, token, "clientId", "referenceId", "expiresAt", "createdAt", scopes)
+    VALUES ('older-access', 'older-test-token', $1, 'older-grant-1', now() + interval '1 day', now(), '[]')
+  `, app.client.client_id);
   await app.request("/api/auth/request-password-reset", { email: "owner@example.com", redirectTo: "/reset-password" });
   const link = app.messages.find((message) => message.type === "account_password_reset")!.text.match(/https?:\/\/\S+/)![0];
   const reset = await app.request("/api/auth/reset-password", { token: new URL(link).pathname.split("/").at(-1)!, newPassword: "ChangedStrongPass1!" });
   expect(reset.status).toBe(200);
   expect((await app.mcp(fresh.access_token)).status).toBe(403);
+  expect(await app.database.admin.get("SELECT 1 FROM mcp_grants WHERE user_id = $1 AND revoked_at IS NULL", app.userId)).toBeNull();
+  expect(await app.database.admin.get('SELECT 1 FROM "oauthAccessToken" WHERE id = $1', "older-access")).toBeNull();
 
   const rejected = await app.request("/api/auth/oauth2/token", { grant_type: "refresh_token", client_id: app.client.client_id,
     refresh_token: rotated.refresh_token, resource: `${app.origin}/mcp` });
 
   expect(rejected.ok).toBe(false);
+});
+
+test("concurrent grants for one user cannot both take the last connection slot", async () => {
+  const app = await fixture();
+  const session = await app.database.admin.get<{ id: string }>('SELECT id FROM "session" WHERE "userId" = $1', app.userId);
+
+  if (!session) throw new Error("Missing fixture session");
+  await app.database.admin.run(`
+    INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+    SELECT 'grant-' || n, $1, $2, 'Fixture', $3, '[]', 'query-' || n, $4, $5
+    FROM generate_series(1, 99) n
+  `, app.userId, app.client.client_id, app.workspace.id, new Date().toISOString(), new Date(Date.now() + 60_000).toISOString());
+  const grants = createMcpGrantStore(app.database);
+
+  const create = (oauthQuery: string) => grants.create({
+    userId: app.userId, sessionId: session.id, clientId: app.client.client_id, clientName: "Fixture", clientUri: null,
+    workspaceId: app.workspace.id, scopes: ["offline_access"], oauthQuery,
+  });
+
+  const attempts = await Promise.allSettled([create("first"), create("second")]);
+  const rejected = attempts.find((attempt) => attempt.status === "rejected");
+
+  expect(attempts.filter((attempt) => attempt.status === "fulfilled")).toHaveLength(1);
+  expect(rejected?.reason).toMatchObject({ code: "mcp_connection_limit" });
 });
 
 test("two users and two workspaces cannot substitute grants, objects or approval authority", async () => {

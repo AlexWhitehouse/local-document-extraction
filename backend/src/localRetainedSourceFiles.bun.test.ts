@@ -199,7 +199,7 @@ test("retrieval distinguishes missing and unavailable originals and never crosse
   const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
   const key = (await lease.store.getRetainedSourceFile(jobId))!.source_file_key;
   lease.release();
-  await harness.sourceFiles.delete(key);
+  await harness.sourceFiles.delete(key, "workspace_a");
   const missing = await harness.call(`/jobs/${jobId}/source`);
   expect(missing.status).toBe(404);
   expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
@@ -227,7 +227,7 @@ test("processing completion and the terminal sweep keep retained originals; Docu
   const key = (await lease.store.getRetainedSourceFile(retainedJob))!.source_file_key;
   expect(await lease.store.getExtractionJob(retainedJob)).toMatchObject({ status: "completed", source_retained: true });
   lease.release();
-  expect(await harness.sourceFiles.read(key)).not.toBeNull();
+  expect(await harness.sourceFiles.read(key, "workspace_a")).not.toBeNull();
 
   await createLocalSourceFileRetention({
     failedSourceRetentionMs: 0,
@@ -235,11 +235,11 @@ test("processing completion and the terminal sweep keep retained originals; Docu
     sourceFileStore: harness.sourceFiles,
     stateDirectory: harness.stateDirectory,
   }).run();
-  expect(await harness.sourceFiles.read(key)).not.toBeNull();
+  expect(await harness.sourceFiles.read(key, "workspace_a")).not.toBeNull();
 
   const deleted = await harness.call(`/jobs/${retainedJob}`, { method: "DELETE" });
   expect(deleted.status).toBe(200);
-  expect(await harness.sourceFiles.read(key)).toBeNull();
+  expect(await harness.sourceFiles.read(key, "workspace_a")).toBeNull();
   expect((await harness.call(`/jobs/${retainedJob}/source`)).status).toBe(404);
 });
 

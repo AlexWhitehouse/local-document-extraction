@@ -73,8 +73,10 @@ Setup questions still use the terminal when the script is piped into Bash. You c
 | `--repo OWNER/REPO` | Install from a fork with compatible release files. |
 | `--archive PATH --sha256 HASH` | Install from a downloaded release archive. |
 | `--service-assets DIR` | Read the verified service assets from this folder. With `--archive`, the default is the archive’s folder. |
-| `--postgres-url URL` | Use an existing PostgreSQL 16+ database. |
-| `--s3-endpoint`, `--s3-region`, `--s3-bucket`, `--s3-access-key-id`, `--s3-secret-access-key`, `--s3-session-token` | Use an existing S3 bucket. The endpoint and session token are optional. |
+| `--data-config-file PATH`, `--data-config-fd FD` | Read existing PostgreSQL and S3 settings from a private dotenv file or an open file descriptor. See [Installation data and secrets](configuration.md#installation-data-and-secrets) for the variable names. |
+| `--s3-endpoint`, `--s3-region`, `--s3-bucket` | Supply non-secret S3 settings. Omit the endpoint for AWS S3. |
+| `--join`, `--join-code-file PATH`, `--join-code-fd FD` | Read a one-time machine join code from a hidden prompt, a private file or an open file descriptor. |
+| `--join-file PATH` | Read a passphrase-encrypted offline join bundle. |
 | `--ref COMMIT --sha256 HASH` | Install from a commit's GitHub source archive using remote services. To use managed services for local qualification, build a development release archive. |
 
 Examples:
@@ -136,7 +138,7 @@ Run `document-extraction add-machine` on a running machine. Select the address t
 
 If the issuing machine runs PostgreSQL or RustFS, the command restarts those services with TLS using a private installation CA. The existing app may be briefly unavailable. Keep the services host running. On-machine services make it a single point of failure. Use `move-data` to transfer the data to services that can survive the loss of that machine.
 
-Paste the printed installer command on the new machine within 30 minutes. It installs the same release, verifies the join listener certificate, and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
+Paste the printed installer command on the new machine within 30 minutes. It installs the same release and prompts for the join code, then verifies the join listener certificate and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
 
 An interrupted join leaves a `.pending-machine-join` directory in the state directory. Rerun the installer with the same directories to see the recovery instructions. If the launcher was published, stop the interrupted machine with the printed `stop` command. Request a fresh join code or bundle and use the fresh installation, configuration and state directories printed by the installer. If the interrupted machine registered with a custom ID, remove it from a surviving machine before reusing that ID.
 
@@ -165,7 +167,16 @@ The command lists any machines it is waiting for. Start an offline machine so it
 
 ## Removing a machine
 
-Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work, finishes or releases in-progress claims, and removes its PostgreSQL access. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.
+Take the machine out of the load balancer, then run `document-extraction leave` on it. It stops taking work and finishes or releases in-progress claims. If a machine is lost, get its ID from `status` and run `document-extraction remove-machine <id>` on a surviving machine.
+
+Both commands revoke the machine registration and its join and close PostgreSQL sessions tagged with its machine ID. Managed PostgreSQL removes network admission when an address no longer belongs to any admitted join. Older runtimes and separate clients may have untagged sessions. Shared credentials stay valid after either command.
+
+If a machine was lost or compromised, isolate it and complete revocation at the data services.
+
+1. Remove its source addresses from hosted PostgreSQL and S3 allowlists or security groups where you can identify them. Use the PostgreSQL provider's session controls to close any remaining sessions associated with the lost host.
+2. Rotate the shared PostgreSQL owner password and update `DOCUMENT_EXTRACTION_POSTGRES_URL` on surviving machines. Rotate the S3 access keys, update the surviving machines, then revoke the old access keys and any session tokens. Use the same installation bucket and prefix.
+3. For exposed installation secrets, coordinate a shutdown and use the kitless recovery procedure for surviving external data services. It replaces `BETTER_AUTH_SECRET`, the derived PostgreSQL application password and `MODEL_CREDENTIAL_KEY`. For managed services, plan the credential change with access to the services host. Update or rejoin every trusted machine with the new settings and keys. Sign in again, reconnect MCP clients, and re-enter saved provider, Workspace model and bucket credentials.
+4. Revoke any provider secrets exposed on the lost host and create a fresh recovery kit after the rotation.
 
 Move the data services before removing a services host that other machines still use. To remove the last machine, confirm that you have a current recovery kit with `document-extraction leave --confirm-recovery-kit`.
 
@@ -195,6 +206,8 @@ Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machi
 Recurring maintenance uses at-least-once execution for each due interval while an eligible machine is available. If a machine loses its lease before it records completion, another machine can repeat that occurrence. After downtime, the scheduler resumes due work from the stored schedule. Maintenance sweeps use repeatable changes, and scheduled exports use a stable archive name for each occurrence.
 
 ### Rolling deploys
+
+The first upgrade that encrypts installation provider credentials requires a coordinated restart. Stop earlier runtimes and confirm their machine registrations have cleared before running the migration. The migration reads existing provider settings, encrypts them with the installation key, and removes the runtime role's permission to update installation settings.
 
 Upgrade one stable release at a time. The first release with rolling upgrade support establishes the compatibility baseline. Schedule a maintenance window when upgrading from a release that requires all machines to match the schema release.
 
@@ -262,10 +275,10 @@ Set these machine settings in `config.env` or the process environment, then rest
 | Setting | Value |
 | --- | --- |
 | `DOCUMENT_EXTRACTION_METRICS_PORT` | TCP port for the dedicated `/metrics` listener, for example `9091`. Leave it unset to disable metrics. A value of `0` selects an ephemeral port. |
-| `DOCUMENT_EXTRACTION_METRICS_HOST` | IP address to bind, default `127.0.0.1`. For remote scrapers, use the machine's private IP or the Pod IP supplied by the Kubernetes Downward API. |
+| `DOCUMENT_EXTRACTION_METRICS_HOST` | IP address to bind, default `127.0.0.1`. Keep the loopback default when using a local TLS proxy, or bind to the encrypted overlay interface. |
 | `DOCUMENT_EXTRACTION_METRICS_TOKEN` | Bearer token required for a non-loopback bind and optional on loopback. Use a random secret, such as one generated with `openssl rand -hex 32`. |
 
-Scrape `GET /metrics` with `Authorization: Bearer <token>` over the private machine network. Restrict the port to your collectors with a firewall, security group or NetworkPolicy. Keep the metrics port out of the public load balancer. The app listener returns 404 for `/metrics`.
+The built-in metrics listener uses HTTP. For remote scraping, bind it to loopback and use a local TLS proxy that forwards `GET /metrics` and `Authorization: Bearer <token>`. Configure the collector to use HTTPS and verify the proxy certificate. You can also bind the listener to an encrypted overlay interface and scrape it over that overlay. Restrict ingress to your collectors and keep the metrics port out of the public load balancer. The app listener returns 404 for `/metrics`.
 
 Each target reports local processing permits, active jobs, uploads, WebSockets and drain state. Every target also reports the same PostgreSQL queue with `scope="installation"`. Use the maximum across targets for each gauge. Samples can differ briefly because each machine caches its read for two seconds. The runnable count and oldest age reflect work eligible for a claim, excluding jobs in retry backoff and work held by `sequential_calls`. A sequential Workspace with a free slot contributes at most one runnable job.
 
@@ -275,7 +288,7 @@ Start with two machines. Add one when runnable jobs exceed five per machine or t
 
 ### Kubernetes with Prometheus
 
-Scrape each Pod's private metrics port as a separate target in the `document-extraction` Prometheus job. Set `metrics_path` to `/metrics` and `authorization.credentials_file` to the mounted scrape token. This example uses one installation and a Deployment named `document-extraction` in the `documents` namespace. It uses kube-state-metrics for the Deployment's current replica count.
+Scrape each Pod as a separate target in the `document-extraction` Prometheus job over the TLS proxy or encrypted overlay. Set `metrics_path` to `/metrics` and `authorization.credentials_file` to the mounted scrape token. This example uses one installation and a Deployment named `document-extraction` in the `documents` namespace. It uses kube-state-metrics for the Deployment's current replica count.
 
 Save these Prometheus recording rules. The last rule asks for one more replica above either threshold and holds the current count until it has 21 consecutive empty readings at 30-second intervals. It then asks the autoscaler to return to its minimum. If a current source metric is missing, the rule has no sample.
 
@@ -452,9 +465,9 @@ document-extraction recovery-kit
 bash install.sh --recover recovery.dxa
 ```
 
-A kit contains service connection details and both installation secrets. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
+A kit contains service connection details, both installation secrets, and any configured public service CA bundles with their SHA-256 fingerprints. The installer verifies the fingerprints and writes the bundles to the recovery machine. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
 
-If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. The installer checks that the bucket matches the destination recorded in PostgreSQL and that no machines are live before resetting credentials. Everyone signs in again. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
+If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. The installer checks that the bucket matches the destination recorded in PostgreSQL and that no machines are live before resetting credentials. Everyone signs in again, and MCP clients must reconnect. The installer replaces the JWT signing key during recovery. Re-enter any encrypted Google and Cloudflare credentials in installation settings. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
 
 ## Moving to hosted services
 

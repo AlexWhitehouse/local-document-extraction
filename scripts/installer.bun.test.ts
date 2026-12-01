@@ -1,5 +1,5 @@
 import { isJsonObject, isString, parseJson } from "../shared/json";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, postgresDatabase } from "../backend/src/postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, checkPostgres, createPostgresPool, postgresDatabase, postgresMachineUrl } from "../backend/src/postgresConnection";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dataConfigurationValues, parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { createHash, X509Certificate } from "node:crypto";
@@ -509,9 +509,14 @@ describe("macOS/Linux release installer", () => {
       const refused = await command([...commandArgs, "--postgres-url", "postgresql://example@127.0.0.1:1/extraction"], remoteSettings);
       expect(refused.code).not.toBe(0);
       expect(refused.output).toContain("Could not connect to PostgreSQL");
+      expect(refused.output).toContain("Deprecated: use --data-config-file");
       expect(await Bun.file(join(configRoot, "config.env")).exists()).toBe(false);
+      await mkdir(fixture, { recursive: true });
+      const dataFile = join(fixture, "private-data.env");
+      await writeFile(dataFile, renderInstallerConfiguration("", remoteSettings), { mode: 0o600 });
 
-      passed(await command(commandArgs, remoteSettings));
+      passed(await command(["bash", "-c", 'exec 3<"$1"; shift; exec "$@"', "read-config-fd", dataFile, ...commandArgs,
+        "--data-config-fd", "3"]));
       const saved = parseConfigurationValues(await readFile(join(configRoot, "config.env"), "utf8"));
       expect(saved.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("");
       expect(await stat(join(installRoot, "service-binaries")).catch(() => null)).toBeNull();
@@ -1665,6 +1670,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
 
     passed(issued);
     const code = printedJoinCode(issued.output);
+    expect(issued.output.split("\n").find((line) => line.includes("curl -fsSL"))?.trim()).toEndWith("--join");
     const details = parseJson(Buffer.from(code, "base64url").toString("utf8"));
 
     if (!isJsonObject(details)) throw new Error("Expected a join code object.");
@@ -1678,12 +1684,14 @@ test("installed machines join with managed TLS on a separate interface, admit on
     const mismatch = Buffer.from(JSON.stringify({ ...details, fingerprint: "0".repeat(64) })).toString("base64url");
     await expect(fetchJoinBundle(mismatch)).rejects.toThrow("fingerprint");
 
-    const installed = await joinTerminal(joinInstallArgs(second, ["--join", code]), [
+    const installed = await joinTerminal(joinInstallArgs(second, ["--join"]), [
+      ["Machine join code (hidden)", code + "\n"],
       ["Load balancer address [", "127.0.0.1\n"],
     ]);
 
     passed(installed);
-    expect(installed.answered).toBe(1);
+    expect(installed.answered).toBe(2);
+    expect(installed.output).not.toContain(code);
     expect(installed.output).toMatch(/Add 127\.0\.0\.1:[1-9]\d* to your load balancer/);
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
     await verifyCertificateRenewal(first, peer, pg);
@@ -1730,7 +1738,34 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(status.output).toContain(thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID);
     passed(await command([second.launcher, "remove-machine", thirdSettings.DOCUMENT_EXTRACTION_MACHINE_ID!]));
     await expect(checkPostgres(pg)).resolves.toBeUndefined();
-    passed(await command([second.launcher, "leave"]));
+
+    if (!isString(details.id)) throw new Error("Expected the joined machine ID.");
+    const machineUrl = postgresMachineUrl(pg, details.id);
+    const appSession = createApplicationPostgresPool(machineUrl, firstSettings.BETTER_AUTH_SECRET!, 1);
+    const session = createPostgresPool(machineUrl, { max: 1, onIdleError: () => {} });
+    const survivor = createPostgresPool(pg, { max: 1 });
+    const host = createPostgresMaintenanceDatabase(new URL(firstSettings.DOCUMENT_EXTRACTION_POSTGRES_URL!));
+
+    try {
+      const backend = await postgresDatabase(session).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      const appBackend = await postgresDatabase(appSession).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      if (!backend || !appBackend) throw new Error("Expected both admitted PostgreSQL sessions.");
+      const survivingBackend = await postgresDatabase(survivor).get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
+      if (!survivingBackend) throw new Error("Expected an unrelated PostgreSQL session.");
+      const left = await command([second.launcher, "leave"]);
+      passed(left);
+      expect(left.output).toMatch(/Closed [1-9][0-9]* PostgreSQL session/);
+      expect(left.output).toContain("S3 access keys and installation secrets are still valid");
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", backend.pid)).toBeNull();
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", appBackend.pid)).toBeNull();
+      expect(await host.db.get("SELECT 1 FROM pg_stat_activity WHERE pid = $1", survivingBackend.pid)).not.toBeNull();
+    } finally {
+      await Promise.all([appSession.end(), session.end(), survivor.end(), host.close()]);
+    }
+
     await expect(checkPostgres(pg)).rejects.toThrow("Could not connect to PostgreSQL");
 
     const offline = await joinTerminal([first.launcher, "add-machine", "--file", bundlePath], [
@@ -2115,7 +2150,7 @@ async function testJoinPort() {
 }
 
 function printedJoinCode(output: string) {
-  const code = /--join ([A-Za-z0-9_-]+)/.exec(output)?.[1];
+  const code = /Join code \(enter when prompted\): ([A-Za-z0-9_-]+)/.exec(output)?.[1];
 
   if (!code) throw new Error("Expected an online join code.");
 
@@ -2191,7 +2226,9 @@ test("with external services, a joined peer can back up and issue a join after i
     ], await testJoinPort());
 
     passed(invitation);
-    passed(await command(joinInstallArgs(second, ["--non-interactive", "--join", printedJoinCode(invitation.output)]), {
+    const codeFile = join(fixture, "join-code");
+    await writeFile(codeFile, printedJoinCode(invitation.output), { mode: 0o600 });
+    passed(await command(joinInstallArgs(second, ["--non-interactive", "--join-code-file", codeFile]), {
       DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "127.0.0.1", DOCUMENT_EXTRACTION_MACHINE_ID: "mac-studio",
     }));
     const secondSettings = parseConfigurationValues(await readFile(join(second.config, "config.env"), "utf8"));

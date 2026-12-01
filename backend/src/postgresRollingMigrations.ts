@@ -202,5 +202,43 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
        )`,
       "CREATE INDEX workspace_parallel_evaluation_leases_expiry ON workspace_parallel_evaluation_leases (lease_expires_at)",
     ],
+  }, {
+    version: 45,
+    kind: "expand",
+    statements: [],
+    addOperation: {
+      signature: "revoke_user_mcp_grants(text, text)",
+      returns: "void",
+      sql: `
+        SELECT pg_advisory_xact_lock(hashtextextended('mcp-grants:' || $1, 0));
+        SELECT w.id FROM workspaces w WHERE EXISTS (
+          SELECT 1 FROM mcp_grants g WHERE g.user_id = $1 AND g.workspace_id = w.id AND g.revoked_at IS NULL
+        ) ORDER BY w.id FOR KEY SHARE;
+        WITH revoked AS (
+          UPDATE mcp_grants SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL
+          RETURNING id, user_id, client_id, workspace_id
+        )
+        INSERT INTO mcp_security_activity
+          (id, user_id, client_id, grant_id, workspace_id, action, request_id, outcome, created_at)
+        SELECT gen_random_uuid()::text, r.user_id, r.client_id, r.id, r.workspace_id,
+          'connection.revoke', gen_random_uuid()::text, 'completed', $2
+        FROM revoked r JOIN workspaces w ON w.id = r.workspace_id
+        WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents d WHERE d.workspace_id = r.workspace_id);
+        DELETE FROM "oauthRefreshToken" t WHERE t."userId" = $1 OR EXISTS (
+          SELECT 1 FROM mcp_grants g WHERE g.user_id = $1 AND g.id = t."referenceId"
+        );
+        DELETE FROM "oauthAccessToken" t WHERE t."userId" = $1 OR EXISTS (
+          SELECT 1 FROM mcp_grants g WHERE g.user_id = $1 AND g.id = t."referenceId"
+        );
+        DELETE FROM "oauthConsent" t WHERE t."userId" = $1 OR EXISTS (
+          SELECT 1 FROM mcp_grants g WHERE g.user_id = $1 AND g.id = t."referenceId"
+        )`,
+    },
+  }, {
+    version: 46,
+    kind: "expand",
+    // Older runtimes require the plaintext fields this migration removes.
+    requiresExclusiveRuntime: true,
+    statements: ["ALTER TABLE installation_settings ADD COLUMN provider_secrets_ciphertext jsonb NOT NULL DEFAULT '{}'"],
   }];
 }

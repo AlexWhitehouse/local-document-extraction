@@ -1,8 +1,11 @@
-import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID } from "node:crypto";
+import { symmetricEncrypt } from "better-auth/crypto";
+import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
-import { DatabaseError, escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
+import { Client, DatabaseError, escapeIdentifier, escapeLiteral, Pool, type ClientConfig, type PoolClient } from "pg";
 
 import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
 import { HttpError } from "./lib/http";
@@ -13,6 +16,31 @@ const workerIdleTransactionTimeoutMillis = 2_000;
 // pg accepts user and password from the query. The transfer tools also use
 // libpq, which can load credentials from a service definition or password file.
 const postgresCredentialParameters = new Set(["user", "password", "connectionstring", "service", "servicefile", "passfile"]);
+
+export function isLoopbackDataService(host: string) {
+  const address = host.replace(/^\[|\]$/g, "").toLowerCase();
+
+  return address === "localhost" || address === "::1" || (isIP(address) === 4 && address.startsWith("127."));
+}
+
+function postgresHost(url: URL) {
+  return url.searchParams.get("host") || decodeURIComponent(url.hostname.replace(/^\[|\]$/g, ""));
+}
+
+export function requireVerifiedPostgresTransport(url: URL, allowInsecure: boolean) {
+  const host = postgresHost(url);
+
+  if (host.startsWith("/") || isLoopbackDataService(host)) return;
+  const mode = url.searchParams.get("sslmode");
+
+  if ((mode !== null && mode !== "verify-full") || url.searchParams.has("ssl")) {
+    if (allowInsecure) return;
+    throw new Error("Remote PostgreSQL requires sslmode=verify-full. For an insecure service, explicitly set DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES=true.");
+  }
+
+  url.searchParams.set("sslmode", "verify-full");
+  url.searchParams.set("gssencmode", "disable");
+}
 
 export function parsePostgresUrl(value: string): URL {
   let url: URL;
@@ -28,11 +56,23 @@ export function parsePostgresUrl(value: string): URL {
     throw new Error("DOCUMENT_EXTRACTION_POSTGRES_URL must be a PostgreSQL URL with a host and database.");
   }
 
+  const routingParameters = new Set<string>();
+
   for (const name of url.searchParams.keys()) {
     if (postgresCredentialParameters.has(name.toLowerCase())) {
       throw new Error("Put PostgreSQL credentials in the URL authority (user:password@host), without credential query parameters.");
     }
+
+    if (!/^(?:host(?:addr)?|ssl\w*|gssencmode)$/i.test(name)) continue;
+
+    if (name === "hostaddr" || name !== name.toLowerCase() || routingParameters.has(name)) {
+      throw new Error("PostgreSQL connection parameters must use a single host and one value per TLS option.");
+    }
+
+    routingParameters.add(name);
   }
+
+  if (!postgresHost(url) || postgresHost(url).includes(",")) throw new Error("Configure a single PostgreSQL host.");
 
   return url;
 }
@@ -52,12 +92,12 @@ export function createPostgresPool(
   }: {
     max?: number; connectionTimeoutMillis?: number; queryTimeoutMillis?: number;
     onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
-    lockTimeoutMillis?: number; expectedRole?: string;
+    lockTimeoutMillis?: number; expectedRole?: { login: string; owner: string };
   } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
   const connection = parsePostgresUrl(url.href);
-  const options = connection.searchParams.get("options") || "-c application_name=document-extraction";
+  const options = connection.searchParams.get("options") || "-c client_min_messages=notice";
 
   // Release locks from a frozen client even when its socket is still open, and
   // bound the caller's wait when PostgreSQL is still executing the holder's query.
@@ -70,23 +110,62 @@ export function createPostgresPool(
   ].join("");
 
   connection.searchParams.set("options", options + timeouts);
-  let ssl;
 
-  if (ca) {
-    for (const key of ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl"]) connection.searchParams.delete(key);
-    const host = connection.hostname.replace(/^\[|\]$/g, "");
-    ssl = { ca, checkServerIdentity: (_hostname: string, certificate: Parameters<typeof checkServerIdentity>[1]) =>
-      checkServerIdentity(host, certificate) };
+  if (!connection.searchParams.has("application_name")) connection.searchParams.set("application_name", "document-extraction");
+  let Connection: typeof Client | undefined;
+
+  if (ca || connection.searchParams.get("sslmode") === "verify-full") {
+    const root = connection.searchParams.get("sslrootcert");
+    const certificate = connection.searchParams.get("sslcert");
+    const privateKey = connection.searchParams.get("sslkey");
+    const host = postgresHost(connection);
+    const negotiation = connection.searchParams.get("sslnegotiation");
+
+    if (negotiation !== null && negotiation !== "postgres" && negotiation !== "direct") {
+      throw new Error("PostgreSQL sslnegotiation must be postgres or direct.");
+    }
+
+    const sslnegotiation: ClientConfig["sslnegotiation"] = negotiation ?? undefined;
+
+    // Reload trust for each new connection so a pooled runtime follows CA rotation.
+    Connection = class VerifiedPostgresClient extends Client {
+      constructor(config?: ClientConfig) {
+        super({
+          ...config,
+          sslnegotiation,
+          ssl: {
+            ca: ca ?? (root && root !== "system" ? readFileSync(root, "utf8") : undefined),
+            cert: certificate ? readFileSync(certificate, "utf8") : undefined,
+            key: privateKey ? readFileSync(privateKey, "utf8") : undefined,
+            rejectUnauthorized: true,
+            checkServerIdentity: (_hostname, peer) => checkServerIdentity(host, peer),
+          },
+        });
+      }
+    };
+
+    // Do not let the connection-string parser override the verified TLS options.
+    for (const key of ["sslmode", "sslrootcert", "sslcert", "sslkey", "ssl", "sslnegotiation"]) connection.searchParams.delete(key);
   }
 
   const pool = new Pool({
-    connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: queryTimeoutMillis, ssl,
+    connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: queryTimeoutMillis, Client: Connection,
     onConnect: expectedRole === undefined ? undefined : async (client) => {
-      const result = await client.query<{ role: string; login: string }>("SELECT current_user AS role, session_user AS login");
+      const result = await client.query<{ role: string; login: string; restricted: boolean }>(`
+        SELECT current_user AS role, session_user AS login,
+          NOT r.rolsuper AND NOT r.rolbypassrls
+          AND NOT pg_has_role(r.oid, d.datdba, 'MEMBER')
+          AND NOT COALESCE(pg_has_role(r.oid, owner.oid, 'MEMBER'), false) AS restricted
+        FROM pg_roles r
+        JOIN pg_database d ON d.datname = current_database()
+        LEFT JOIN pg_roles owner ON owner.rolname = $1
+        WHERE r.rolname = current_user
+      `, [expectedRole.owner]);
+
       const identity = result.rows[0];
 
-      if (identity?.role !== expectedRole || identity.login !== expectedRole) {
-        throw new Error("PostgreSQL did not open a session as the restricted application role.");
+      if (identity?.role !== expectedRole.login || identity.login !== expectedRole.login || !identity.restricted) {
+        throw new Error("PostgreSQL did not open a session as the restricted application role. Remove superuser, BYPASSRLS and owner role membership.");
       }
     },
   });
@@ -364,6 +443,65 @@ function scopedConnection(ownerUrl: URL, installationSecret: string) {
   return url;
 }
 
+export function postgresMachineUrl(url: URL, machineId: string) {
+  const connection = new URL(url);
+  connection.searchParams.set("application_name", `de-machine:${machineId}`);
+
+  return connection;
+}
+
+export async function withPostgresMachineSessionTermination<T>(
+  ownerUrl: URL, secret: string,
+  work: (terminate: (machineId: string) => Promise<{ terminated: number; remaining: number }>) => Promise<T>,
+) {
+  const operatorUrl = new URL(ownerUrl);
+  operatorUrl.searchParams.set("application_name", "document-extraction-machine-removal");
+  const ownerPool = createPostgresPool(operatorUrl, { max: 1 });
+  const appPool = createApplicationPostgresPool(operatorUrl, secret, 1);
+  const clients: PoolClient[] = [];
+
+  try {
+    // A departing machine may lose admission before the termination query runs.
+    // Open both sessions first. Each login may signal its own sessions.
+    clients.push(await ownerPool.connect());
+    clients.push(await appPool.connect());
+
+    return await work(async (machineId) => {
+      const tags = [`de-machine:${machineId}`, `de-events:${machineId}`];
+      let terminated = 0;
+      let remaining = 0;
+
+      for (const client of clients) {
+        const result = await client.query<{ pid: number; terminated: boolean }>(`
+          SELECT pid, pg_terminate_backend(pid, 1000) AS terminated
+          FROM pg_stat_activity
+          WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+            AND usename = session_user AND application_name = ANY($1::text[])
+        `, [tags]);
+
+        const unconfirmed: number[] = [];
+
+        for (const session of result.rows) {
+          if (!session.terminated) unconfirmed.push(session.pid);
+        }
+
+        const active = unconfirmed.length ? (await client.query(
+          "SELECT 1 FROM pg_stat_activity WHERE pid = ANY($1::int[]) AND application_name = ANY($2::text[])",
+          [unconfirmed, tags],
+        )).rows.length : 0;
+
+        terminated += result.rows.length - active;
+        remaining += active;
+      }
+
+      return { terminated, remaining };
+    });
+  } finally {
+    for (const client of clients) client.release();
+    await Promise.all([ownerPool.end(), appPool.end()]);
+  }
+}
+
 export async function readPostgresApplicationConnectionLimit(ownerUrl: URL, machineLimit: number) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
@@ -392,7 +530,10 @@ export function createApplicationPostgresPool(ownerUrl: URL, installationSecret:
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
   // Better Auth hashes passwords between queries in a sign-up transaction.
-  return createPostgresPool(url, { max, idleTransactionTimeoutMillis: 8_000, expectedRole: url.username });
+  return createPostgresPool(url, {
+    max, idleTransactionTimeoutMillis: 8_000,
+    expectedRole: { login: url.username, owner: decodeURIComponent(ownerUrl.username) },
+  });
 }
 
 /** Owns a dedicated restricted session for asynchronous notifications. */
@@ -402,7 +543,7 @@ export async function openPostgresListener(
 ) {
   const url = scopedConnection(ownerUrl, secret);
   url.searchParams.set("application_name", `de-events:${machineId}`);
-  const pool = createPostgresPool(url, { max: 1, expectedRole: url.username });
+  const pool = createPostgresPool(url, { max: 1, expectedRole: { login: url.username, owner: decodeURIComponent(ownerUrl.username) } });
   const { promise: disconnected, resolve: lost } = Promise.withResolvers<void>();
   let closing: Promise<void> | undefined;
 
@@ -438,7 +579,7 @@ export async function openPostgresListener(
   }
 }
 
-export async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
   return transact(pool, "BEGIN", operation);
 }
 
@@ -856,7 +997,7 @@ export async function runPostgresMigrations(
   installationSecret: string,
   migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
   target?: InstallationReleaseTarget,
-  afterMigrate?: (db: PostgresDatabase) => Promise<void>,
+  afterMigrate?: (db: PostgresDatabase, fresh: boolean) => Promise<void>,
   restoreArchive?: string,
 ) {
   // Allow five minutes for each DDL statement, but only five seconds for each lock.
@@ -978,6 +1119,22 @@ export async function runPostgresMigrations(
 
       const pending = migrations.filter(({ version }) => !versions.has(version));
 
+      const exclusiveRuntime = pending.some((migration) =>
+        "kind" in migration && migration.kind === "expand" && migration.requiresExclusiveRuntime,
+      );
+
+      if (exclusiveRuntime && target && hasRuntime) {
+        const incompatible = await client.query(
+          "SELECT 1 FROM machines WHERE release <> $1 LIMIT 1", [target.release],
+        );
+
+        if (incompatible.rowCount) {
+          throw new Error("Stop and remove machines from older releases before migrating installation provider credentials.");
+        }
+
+        previousRelease = undefined;
+      }
+
       for (const migration of pending) {
         if (!("kind" in migration)) {
           if (migration.version >= firstRollingMigrationVersion) {
@@ -1013,6 +1170,11 @@ export async function runPostgresMigrations(
             await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
           }
 
+          if (migration.kind === "expand" && migration.addOperation) {
+            const { signature, returns, sql } = migration.addOperation;
+            await exposeWorkspaceOperation(signature, returns, sql);
+          }
+
           if (migration.kind === "expand" && migration.replaceOperation) {
             const { signature, returns, sql } = migration.replaceOperation;
             // PostgreSQL checks the existing signature and return type on replacement.
@@ -1038,8 +1200,24 @@ export async function runPostgresMigrations(
         );
       }
 
-      await afterMigrate?.(postgresDatabase(client));
+      await afterMigrate?.(postgresDatabase(client), !versions.has(1));
     });
+  } finally {
+    await pool.end();
+  }
+}
+
+export function restrictPostgresInstallationSettings(db: PostgresDatabase, ownerUrl: URL, secret: string) {
+  const role = escapeIdentifier(scopedConnection(ownerUrl, secret).username);
+
+  return db.run(`REVOKE UPDATE ON installation_settings FROM ${role}`);
+}
+
+export async function withPostgresInstallationSettingsWrite<T>(ownerUrl: URL, work: (db: PostgresDatabase) => Promise<T>) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    return await transaction(pool, (client) => work(postgresDatabase(client)));
   } finally {
     await pool.end();
   }
@@ -1190,10 +1368,37 @@ export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: st
       `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
       await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
       await client.query(`
+        DELETE FROM "oauthConsent";
+        DELETE FROM "oauthAccessToken";
+        DELETE FROM "oauthRefreshToken";
+        DELETE FROM jwks;
+        DELETE FROM verification;
         DELETE FROM "session";
+        UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ${postgresUtcTimestamp("statement_timestamp()")});
         UPDATE workspace_model_configuration SET credential_reentry_required = true;
         UPDATE source_storage_destinations SET credential_reentry_required = true;
       `);
+
+      // Match Better Auth's encrypted JWK representation before publishing the new credentials.
+      const keys = await generateExportedKeyPair(undefined);
+      const privateKey = await symmetricEncrypt({ key: secret, data: JSON.stringify(keys.privateWebKey) });
+
+      await db.run(`INSERT INTO jwks (id, "publicKey", "privateKey", "createdAt", alg, crv)
+        VALUES ($1, $2, $3, clock_timestamp(), $4, $5)`, randomUUID(), JSON.stringify(keys.publicWebKey),
+      JSON.stringify(privateKey), keys.alg, keys.publicWebKey.crv ?? null);
+
+      if (await db.get(`SELECT 1 FROM pg_attribute WHERE attrelid = 'installation_settings'::regclass
+        AND attname = 'provider_secrets_ciphertext' AND NOT attisdropped`)) {
+        await db.run(`UPDATE installation_settings SET
+          settings = CASE WHEN provider_secrets_ciphertext ? 'GOOGLE_CLIENT_SECRET' AND NOT settings ? 'GOOGLE_CLIENT_SECRET'
+              THEN (settings - 'GOOGLE_CLIENT_ID') || '{"AUTH_GOOGLE_ENABLED":"false","AUTH_EMAIL_PASSWORD_ENABLED":"true"}'::jsonb
+              ELSE settings END
+            || CASE WHEN provider_secrets_ciphertext ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN'
+              THEN '{"EMAIL_PROVIDER":"local"}'::jsonb ELSE '{}'::jsonb END,
+          provider_secrets_ciphertext = '{}'::jsonb WHERE id = 1`);
+        await db.run(`UPDATE installation_settings SET settings = settings - 'CLOUDFLARE_ACCOUNT_ID'
+          WHERE id = 1 AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND settings->>'EMAIL_PROVIDER' = 'local'`);
+      }
     });
   } finally {
     await pool.end();

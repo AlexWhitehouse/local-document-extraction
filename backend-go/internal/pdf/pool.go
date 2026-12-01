@@ -55,7 +55,13 @@ func New(command, env []string, capacity int, renderer bool) *Pool {
 func (p *Pool) start() (*worker, error) {
 	cmd := exec.Command(p.command[0], p.command[1:]...)
 	cmd.Stderr = io.Discard
-	cmd.Env = append(os.Environ(), p.env...)
+	cmd.Env = make([]string, 0, 5+len(p.env))
+	for _, name := range []string{"PDFIUM_LIBRARY", "GO_PDF_WORKER_DOCUMENTS", "GO_PDF_WORKER_RECYCLE_RSS_MIB", "GO_PDF_WORKER_HARD_RSS_MIB", "TMPDIR"} {
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
+	cmd.Env = append(cmd.Env, p.env...)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

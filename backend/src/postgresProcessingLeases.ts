@@ -89,7 +89,7 @@ export async function readPostgresScalingQueue(db: PostgresDatabase) {
   return snapshot;
 }
 
-export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number) {
+export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: string, leaseMs: number, workspaceDb = db) {
   const safetyMarginMs = Math.min(1_000, leaseMs / 4);
 
   // Charge the entire request and commit round trip against the database's
@@ -366,7 +366,7 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       const packet = job.kind === "packet";
       const table = packet ? "document_packets" : "jobs";
 
-      return retryPostgresTransaction(() => db.transaction(async (tx) => {
+      return retryPostgresTransaction(() => workspaceDb.forWorkspace(job.workspace_id).transaction(async (tx) => {
         if (interrupted) {
           // A processing job resumes its current attempt when reclaimed. Record the
           // interrupted execution separately from the retry counter and model receipts.

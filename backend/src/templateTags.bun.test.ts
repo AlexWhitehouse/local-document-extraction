@@ -15,7 +15,7 @@ import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/te
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import type { LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import { createSignedInUser } from "./testing/localAuthTestClient";
@@ -64,7 +64,7 @@ async function fixture(streamed = true) {
   const workspaceControl = createLocalWorkspaceControl(database);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
-  const sourceFileStore = createLocalSourceFileStore({ stateDirectory });
+  const sourceFileStore: LocalSourceFileStore = createLocalSourceFileStore({ stateDirectory });
 
   if (!streamed) delete sourceFileStore.promoteTemporary;
   const analytics: LocalWorkspaceProductAnalyticsEvent[] = [];

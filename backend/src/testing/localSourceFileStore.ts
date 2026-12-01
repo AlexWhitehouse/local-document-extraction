@@ -10,9 +10,7 @@ import type { LocalEvaluationDocumentDirectory, LocalSourceFileStore } from "../
 
 export type { LocalSourceFileStore } from "../sourceFileStore";
 
-export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }): LocalSourceFileStore & {
-  createPdfView(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[] }): Promise<string>;
-} {
+export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory: string }) {
   const rootDirectory = resolve(stateDirectory, "source-files");
   const temporaryDirectory = resolve(stateDirectory, "scratch", "active", "submissions");
   const goDirectory = resolve(stateDirectory, "scratch", "active", "go");
@@ -32,7 +30,7 @@ export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory:
   };
 
   return {
-    resolveProcessingSource: async (sourceFileKey) => {
+    resolveProcessingSource: async (sourceFileKey, _directory?: string): ReturnType<NonNullable<LocalSourceFileStore["resolveProcessingSource"]>> => {
       const path = pathForKey(rootDirectory, sourceFileKey);
 
       // A moved child's view is removed once its original is held remotely; the missing path lets processing restore it.
@@ -161,6 +159,8 @@ export function createLocalSourceFileStore({ stateDirectory }: { stateDirectory:
 
       return sourceFileKey;
     },
+  } satisfies LocalSourceFileStore & {
+    createPdfView(input: { workspaceId: string; jobId: string; sourceFileKey: string; pages: number[] }): Promise<string>;
   };
 }
 

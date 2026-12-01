@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { isBoolean, isJsonObject, isString, parseJson, type JsonObject, type JsonValue } from "../../shared/json";
 import { errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import {
+  assertS3EndpointTransport,
   parseS3SourceStorageLocation,
   type S3SourceStorageConfiguration,
   type S3SourceStorageLocation,
@@ -367,6 +368,8 @@ function parseLocation(body: JsonObject): S3SourceStorageLocation {
   const prefix = text("prefix", false);
 
   try {
+    if (endpoint) assertS3EndpointTransport(endpoint);
+
     return parseS3SourceStorageLocation(
       {
         bucket: text("bucket", true)!,

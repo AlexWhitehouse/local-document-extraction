@@ -561,7 +561,7 @@ test("a mover cannot link a destination copy already queued for deletion", async
   const sourceObjects = {
     ...h.sourceObjects,
     async storeFor(id: string): Promise<SourceObjectStore> {
-      const store = await h.sourceObjects.storeFor(id);
+      const store = await h.sourceObjects.storeFor(id, WORKSPACE_ID);
 
       if (id !== targetId) return store;
 
@@ -603,7 +603,7 @@ test("an original-move runner cannot change cursor or counters after another mac
   const sourceObjects = {
     ...h.sourceObjects,
     async storeFor(id: string): Promise<SourceObjectStore> {
-      const store = await h.sourceObjects.storeFor(id);
+      const store = await h.sourceObjects.storeFor(id, WORKSPACE_ID);
 
       if (id !== move.target_id) return store;
 
@@ -657,7 +657,7 @@ test("deleting a Document, packet or library entry mid-move leaves no orphaned c
   const packetKey = `document-extraction/${await h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/packets/pkt_a/original.pdf`;
   await h.manifest.prepare({ objectKey: packetKey, destinationId: INSTALLATION_DESTINATION_ID, workspaceId: WORKSPACE_ID, ownerKind: "packet", ownerId: "pkt_a" });
   await h.manifest.link({ objectKey: packetKey });
-  await (await h.sourceObjects.storeFor(INSTALLATION_DESTINATION_ID)).put({ key: packetKey, file: new Blob(["packet"]), mimeType: "application/pdf" });
+  await (await h.sourceObjects.storeFor(INSTALLATION_DESTINATION_ID, WORKSPACE_ID)).put({ key: packetKey, file: new Blob(["packet"]), mimeType: "application/pdf" });
   const product = productDatabase(h.stateDirectory);
   const at = new Date().toISOString();
   await product.run(
@@ -675,12 +675,12 @@ test("deleting a Document, packet or library entry mid-move leaves no orphaned c
   expect((await start(h)).status).toBe(202);
 
   // Delete the plain Document while its copy is being written; the swap then finds nothing to update.
-  const store = await h.sourceObjects.storeFor((await h.sourceObjects.destinationFor(WORKSPACE_ID))!.id);
+  const store = await h.sourceObjects.storeFor((await h.sourceObjects.destinationFor(WORKSPACE_ID))!.id, WORKSPACE_ID);
 
   const racing = {
     ...h.sourceObjects,
     storeFor: async (id: string): Promise<SourceObjectStore> => {
-      const real = await h.sourceObjects.storeFor(id);
+      const real = await h.sourceObjects.storeFor(id, WORKSPACE_ID);
 
       return id !== (await h.sourceObjects.destinationFor(WORKSPACE_ID))!.id
         ? real
@@ -765,7 +765,7 @@ test("one original that can't be read holds back only itself, then fails on the 
   const flaky = {
     ...h.sourceObjects,
     storeFor: async (id: string): Promise<SourceObjectStore> => {
-      const real = await h.sourceObjects.storeFor(id);
+      const real = await h.sourceObjects.storeFor(id, WORKSPACE_ID);
 
       return {
         ...real,

@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
+import { jwt } from "better-auth/plugins";
+import { escapeIdentifier } from "pg";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,8 +17,9 @@ import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
   bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
-  withPostgresDataOperation,
+  withPostgresDataOperation, createPostgresPool,
 } from "./postgresConnection";
+import { postgresAdminUser } from "./managedPostgresAccess";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "./workspaceModelConfiguration";
@@ -118,8 +121,8 @@ integration("online export releases the database snapshot before downloading pro
   const targetApp = createApplicationPostgresPool(target.postgresUrl, secrets.BETTER_AUTH_SECRET, 1);
   const origin = "http://localhost:8787";
 
-  const auth = (database: typeof sourceApp) => betterAuth({
-    database, secret: secrets.BETTER_AUTH_SECRET, baseURL: origin, emailAndPassword: { enabled: true },
+  const auth = (database: typeof sourceApp, secret = secrets.BETTER_AUTH_SECRET) => betterAuth({
+    database, secret, baseURL: origin, emailAndPassword: { enabled: true }, plugins: [jwt()],
   });
 
   const vault = createWorkspaceCredentialVault({ key: source.modelCredentialKey });
@@ -139,11 +142,21 @@ integration("online export releases the database snapshot before downloading pro
     const user = await src.db.get<{ id: string }>('SELECT id FROM "user" WHERE email = $1', "export@example.test");
 
     if (!cookie || !user) throw new Error("Could not create a session for the export fixture.");
+    await auth(sourceApp).api.signJWT({ body: { payload: { sub: user.id } } });
+    const oldKeys = (await auth(sourceApp).api.getJwks()).keys;
+    expect(oldKeys).toHaveLength(1);
 
     await src.db.run("INSERT INTO source_storage_installation (singleton, namespace, created_at, destination) VALUES (1, $1, $2, $3)",
       namespace, now, sourceObjectDestination(source.objectStorage));
     await src.db.run("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, 'Export Workspace', $2, $3)", workspace, now, user.id);
     await src.db.run("INSERT INTO workspace_memberships VALUES ($1, $2, 'owner', $3)", workspace, user.id, now);
+    await src.db.run(`INSERT INTO "oauthClient" (id, "clientId", "redirectUris") VALUES ('fixture-client', 'fixture-client', '[]')`);
+    await src.db.run(`INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
+      VALUES ('fixture-grant', $1, 'fixture-client', 'Export client', $2, '[]', 'fixture-query', $3, $4)`,
+    user.id, workspace, now, new Date(Date.now() + 60_000).toISOString());
+    await src.db.run(`INSERT INTO "oauthRefreshToken" (id, token, "clientId", "userId", "referenceId", "expiresAt", "createdAt", scopes)
+      VALUES ('fixture-refresh', 'fixture-token', 'fixture-client', $1, 'fixture-grant', now() + interval '1 day', now(), '[]')`, user.id);
+
     await src.db.run("INSERT INTO templates (workspace_id, id, name, current_version, created_at, updated_at) VALUES ($1, 'tpl', 'Invoice', 1, $2, $2)", workspace, now);
     await src.db.run("INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at) VALUES ($1, $2, 'doc', 'application/pdf', $3)", workspace, sourceKey, now);
     await src.db.run(`INSERT INTO jobs (workspace_id, id, template_id, template_version, status, source_file_key,
@@ -298,6 +311,7 @@ integration("online export releases the database snapshot before downloading pro
     const destination = sourceObjectDestination(target.objectStorage);
     const registry = createPostgresMachineRegistry(dst.db);
     const live = crypto.randomUUID();
+    expect((await auth(targetApp).api.getJwks()).keys).toEqual(oldKeys);
 
     await expect(resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, "different bucket"))
       .rejects.toThrow("do not match");
@@ -316,7 +330,17 @@ integration("online export releases the database snapshot before downloading pro
 
       expect(publicModelConfiguration(record, workspace, true, unreadable)).toMatchObject({ credential_status: "unavailable" });
       expect(await dst.db.get('SELECT 1 FROM "session"')).toBeNull();
+      expect(await dst.db.get('SELECT 1 FROM "oauthRefreshToken" WHERE id = $1', "fixture-refresh")).toBeNull();
+      expect(await dst.db.get("SELECT 1 FROM mcp_grants WHERE id = $1 AND revoked_at IS NOT NULL", "fixture-grant")).not.toBeNull();
       expect(await dst.db.get("SELECT credential_reentry_required FROM workspace_model_configuration")).toEqual({ credential_reentry_required: true });
+      const recoveredAuth = auth(recovered, replacement.BETTER_AUTH_SECRET);
+      const replacementKey = await dst.db.get<{ id: string }>("SELECT id FROM jwks");
+      expect(replacementKey?.id).toBeString();
+      expect(replacementKey?.id).not.toBe(oldKeys[0]?.kid);
+      expect((await recoveredAuth.api.signJWT({ body: { payload: { sub: user.id } } })).token).toBeString();
+      const newKeys = (await recoveredAuth.api.getJwks()).keys;
+      expect(newKeys).toHaveLength(1);
+      expect(newKeys[0]?.kid).not.toBe(oldKeys[0]?.kid);
     } finally {
       await recovered.end();
     }
@@ -327,6 +351,69 @@ integration("online export releases the database snapshot before downloading pro
     await stopManagedServices(sourceState);
     await stopManagedServices(targetState);
     await rm(directory, { recursive: true, force: true });
+  }
+}, 60_000);
+
+integration("the application pool rejects elevated privileges in a private PostgreSQL cluster", async () => {
+  const state = await mkdtemp(join(tmpdir(), "installation-role-"));
+  const secrets = generateInstallationSecrets({});
+  const configuration = servicesConfiguration(state, { ...await managedServiceSettings(state, ["postgres"]), ...secrets });
+  const { postgresUrl } = configuration;
+
+  if (!postgresUrl) throw new Error("Missing fixture PostgreSQL configuration.");
+  const adminUrl = new URL(postgresUrl);
+  adminUrl.username = postgresAdminUser();
+  adminUrl.password = "";
+  const admin = createPostgresPool(adminUrl, { max: 1 });
+  const application = () => createApplicationPostgresPool(postgresUrl, secrets.BETTER_AUTH_SECRET, 1);
+
+  async function checkout() {
+    const pool = application();
+
+    try {
+      return (await pool.query<{ role: string }>("SELECT session_user AS role")).rows[0]?.role;
+    } finally {
+      await pool.end();
+    }
+  }
+
+  try {
+    await startManagedServices(configuration, binaries);
+    await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    const login = await checkout();
+
+    if (!login) throw new Error("Expected a fixture application login.");
+    const app = escapeIdentifier(login);
+    const owner = escapeIdentifier(decodeURIComponent(postgresUrl.username));
+
+    for (const privilege of ["BYPASSRLS", "SUPERUSER"]) {
+      await admin.query(`ALTER ROLE ${app} ${privilege}`);
+
+      try {
+        await expect(checkout()).rejects.toThrow("restricted application role");
+      } finally {
+        await admin.query(`ALTER ROLE ${app} NO${privilege}`);
+      }
+    }
+
+    await admin.query(`CREATE ROLE fixture_effective_role; GRANT fixture_effective_role TO ${app}`);
+    const changedRole = new URL(postgresUrl);
+    changedRole.searchParams.set("options", "-c role=fixture_effective_role");
+    const mismatched = createApplicationPostgresPool(changedRole, secrets.BETTER_AUTH_SECRET, 1);
+
+    try {
+      await expect(mismatched.query("SELECT 1")).rejects.toThrow("did not open a session as the restricted application role");
+    } finally {
+      await mismatched.end();
+    }
+
+    await admin.query(`REVOKE ${app} FROM ${owner}`);
+    await admin.query(`GRANT ${owner} TO ${app} WITH INHERIT FALSE`);
+    await expect(checkout()).rejects.toThrow("owner role membership");
+  } finally {
+    await admin.end();
+    await stopManagedServices(state);
+    await rm(state, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -754,12 +841,12 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
       expect(await remove()).toMatchObject({ code: 1, output: expect.stringContaining("--confirm-access-revoked") });
       expect(await remoteDb.db.get("SELECT maintenance FROM installation_runtime")).toEqual({ maintenance: true });
       expect(await remove("--confirm-access-revoked")).toMatchObject({ code: 0, output: expect.stringContaining("fresh join") });
-      await expect(createPostgresMachineRegistry(remoteDb.db).register({ id: lostId, address: "http://localhost:1", release: "development" }))
-        .rejects.toThrow("revoked");
       expect(await remoteDb.db.get("SELECT 1 FROM installation_relocation_receipts WHERE machine_id = $1 AND retired_at IS NOT NULL", lostId)).not.toBeNull();
     };
 
     await Promise.all([cutover, reconnectAndRetire()]);
+    await expect(createPostgresMachineRegistry(remoteDb.db).register({ id: lostId, address: "http://localhost:1", release: "development" }))
+      .rejects.toThrow("revoked");
     await Promise.all(environmentMachines.map((machine) => machine.stop()));
     current = servicesConfiguration(oldState, parseConfigurationValues(await readFile(file, "utf8")));
     expect(current.postgresUrl?.href === remote.postgresUrl.href).toBe(true);
@@ -768,6 +855,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect((await sourceStore.open(key)).size).toBe(16);
     expect((await remoteStore.open(key)).size).toBe(16);
     expect(await remoteStore.open(discarded).catch(() => null)).toBeNull();
+
 
     const managedMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "1\n"],
@@ -834,6 +922,7 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     expect(await readFile(current.serviceCaFile, "utf8")).toBe(renewedCa);
     await checkPostgres(joined.postgresUrl);
     expect((await installationObjectStore(joined.objectStorage).open(key)).size).toBe(16);
+
 
     const returnMove = await inTerminal(launcher, [
       ["Choose 1 or 2", "2\n"],

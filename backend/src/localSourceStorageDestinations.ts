@@ -2,11 +2,12 @@ import { assertLivePostgresWorkspace, type PostgresDatabase } from "./postgresCo
 import { randomBytes } from "node:crypto";
 
 import { isJsonObject, isString, parseJson } from "../../shared/json";
-import type {
-  LocalSourceStorageConfiguration,
-  S3SourceStorageConfiguration,
-  S3SourceStorageLocation,
-  SourceStorageProvider,
+import {
+  assertS3EndpointTransport,
+  type LocalSourceStorageConfiguration,
+  type S3SourceStorageConfiguration,
+  type S3SourceStorageLocation,
+  type SourceStorageProvider,
 } from "./localConfiguration";
 import { nowIso } from "./lib/ids";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
@@ -173,6 +174,8 @@ export function createLocalSourceStorageDestinations({
       const row = await select(database.forWorkspace(destination.workspaceId), "id = $1", destination.id);
 
       if (!row) throw new Error("The storage destination no longer exists");
+
+      if (destination.location.endpoint) assertS3EndpointTransport(destination.location.endpoint);
 
       return { ...destination.location, ...credentialsOf(row) };
     },

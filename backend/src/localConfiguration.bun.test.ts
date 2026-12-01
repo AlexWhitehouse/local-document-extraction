@@ -64,6 +64,35 @@ test("metrics is opt-in and a non-loopback listener requires a bearer token", ()
   expect(read({ ...remote, DOCUMENT_EXTRACTION_METRICS_TOKEN: "scrape-token" }).metrics?.token).toBe("scrape-token");
 });
 
+test("remote data services use verified TLS unless the operator opts out", () => {
+  const postgres = "postgres://owner:example@postgres.example.test/documents";
+  const remote = { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres };
+  const weak = { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres + "?sslmode=require" };
+  const insecure = { DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES: "true" };
+
+  expect(read(remote).postgresUrl?.searchParams.get("sslmode")).toBe("verify-full");
+  expect(() => read(weak)).toThrow("requires sslmode=verify-full");
+  expect(read({ ...weak, ...insecure }).postgresUrl?.searchParams.get("sslmode")).toBe("require");
+  expect(read({ ...remote, ...insecure }).postgresUrl?.searchParams.get("sslmode")).toBe("verify-full");
+  expect(read({ ...insecure, DOCUMENT_EXTRACTION_POSTGRES_URL: postgres + "?sslmode=disable" }).postgresUrl?.searchParams.get("sslmode")).toBe("disable");
+  expect(() => read({ DOCUMENT_EXTRACTION_POSTGRES_URL: postgres + "?sslmode=verify-full&sslmode=disable" })).toThrow("one value");
+  expect(read({ DOCUMENT_EXTRACTION_POSTGRES_URL: "postgres://localhost/db?host=/private/socket" }).postgresUrl?.searchParams.has("sslmode")).toBe(false);
+  expect(read({ DOCUMENT_EXTRACTION_POSTGRES_URL: "postgres://127.0.0.2/db" }).postgresUrl?.searchParams.has("sslmode")).toBe(false);
+
+  const objects = {
+    DOCUMENT_EXTRACTION_S3_BUCKET: "documents",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "example",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example",
+  };
+
+  const plaintext = { ...objects, DOCUMENT_EXTRACTION_S3_ENDPOINT: "http://storage.example.test" };
+
+  expect(() => read(plaintext)).toThrow("Remote S3 requires HTTPS");
+  expect(read({ ...plaintext, ...insecure }).objectStorage?.endpoint).toBe("http://storage.example.test");
+  expect(read({ ...objects, DOCUMENT_EXTRACTION_S3_ENDPOINT: "http://[::1]:9000" }).objectStorage?.endpoint).toBe("http://[::1]:9000");
+});
+
 test("a clean local install has usable private defaults and a secret-free public configuration", () => {
   const config = read();
   expect(config.stateDirectory).toBe("/tmp/document-extraction-config-test/.local");
@@ -109,7 +138,7 @@ test("installation storage is configured separately from retention and keeps cre
   const s3 = {
     DOCUMENT_EXTRACTION_S3_BUCKET: "document-extraction-qual",
     DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
-    DOCUMENT_EXTRACTION_S3_ENDPOINT: "http://rustfs.internal:9000/",
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: "https://rustfs.internal:9000/",
     DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "private-access",
     DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "private-secret",
   };
@@ -118,7 +147,7 @@ test("installation storage is configured separately from retention and keeps cre
 
   expect(config.objectStorage).toMatchObject({
     bucket: "document-extraction-qual",
-    endpoint: "http://rustfs.internal:9000",
+    endpoint: "https://rustfs.internal:9000",
     prefix: "document-extraction/",
     forcePathStyle: true,
   });

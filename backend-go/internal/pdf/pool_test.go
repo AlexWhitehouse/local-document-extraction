@@ -2,12 +2,30 @@ package pdf
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 )
+
+func TestWorkerEnvironment(t *testing.T) {
+	t.Setenv("GO_PROCESSOR_TOKEN", "parent-token")
+	t.Setenv("DOCUMENT_EXTRACTION_POSTGRES_URL", "parent-credential")
+	t.Setenv("GO_PDF_WORKER_DOCUMENTS", "42")
+	pool := New([]string{"/bin/sh", "-c", `printf '%s:%s:%s' "$GO_PDF_WORKER_DOCUMENTS" "$GO_PROCESSOR_TOKEN" "$DOCUMENT_EXTRACTION_POSTGRES_URL"`}, nil, 1, false)
+	defer pool.Close()
+	worker, err := pool.start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop(worker)
+	output, err := io.ReadAll(worker.out)
+	if err != nil || string(output) != "42::" {
+		t.Fatalf("worker environment probe: %q, %v", output, err)
+	}
+}
 
 func TestWarmWorkerSurvivesCompletedOperationCancellation(t *testing.T) {
 	bun, err := exec.LookPath("bun")
