@@ -1,6 +1,7 @@
 import { createLocalWorkspaceProductStoreRegistry, createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

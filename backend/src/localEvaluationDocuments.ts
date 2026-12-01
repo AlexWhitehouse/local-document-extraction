@@ -180,7 +180,8 @@ export function createLocalEvaluationDocuments({
 
         return { ok: true, mimeType: source.source_mime_type, size, name: source.source_name };
       } catch (error) {
-        await rm(destinationPath, { force: true }).catch(() => {});
+        await rm(destinationPath, { force: true }).catch((cleanupError) =>
+          console.warn("Could not remove partial Evaluation document copy", { workspaceId, documentId, error: cleanupError }));
 
         if (signal.aborted) throw error;
         console.warn("Evaluation document original could not be copied for processing", error);
@@ -267,7 +268,8 @@ export function createLocalEvaluationDocuments({
 
           // A leftover directory is reclaimed by the orphan sweep.
           if (sourceFileKey)
-            await sourceFileStore.deleteEvaluationDocumentDirectory?.({ workspaceId, documentId }).catch(() => {});
+            await sourceFileStore.deleteEvaluationDocumentDirectory?.({ workspaceId, documentId }).catch((error) =>
+              console.warn("Could not release uncommitted Evaluation document files", { workspaceId, documentId, error }));
         };
 
         if (storage.provider === "s3") {
@@ -370,7 +372,8 @@ export function createLocalEvaluationDocuments({
         throw error;
       } finally {
         if (temporaryPath) {
-          await rm(temporaryPath, { force: true }).catch(() => {});
+          await rm(temporaryPath, { force: true }).catch((error) =>
+            console.warn("Could not remove Evaluation document upload scratch", { workspaceId, error }));
           staging.release(temporaryPath);
         }
 

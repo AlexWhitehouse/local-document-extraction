@@ -3,7 +3,8 @@ import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as o
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

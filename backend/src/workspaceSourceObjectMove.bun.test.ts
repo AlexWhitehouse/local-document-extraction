@@ -4,7 +4,8 @@ import { createLocalApplication, createLocalSourceFileRetention } from "./testin
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { bindPostgresWorkspace } from "./postgresConnection";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

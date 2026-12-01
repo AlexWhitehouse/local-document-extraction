@@ -124,7 +124,7 @@ The app sends account verification, password reset and Workspace invitation emai
 
 Invitation emails reveal the Workspace name and the inviter’s name and email address to the invited address. Check the recipient before sending. Cancelling an invitation sends no email.
 
-**By default, the app does not send emails.** It saves them on this machine. Email links appear in the server log and in `mail/YYYY-MM-DD.jsonl` inside the data folder. Installer users can read them with the launcher’s `mail` command.
+**By default, the app captures email in PostgreSQL for the installation.** Email links appear in the server log. Installer users can retrieve them with the launcher’s `mail` command.
 
 Open each link in the browser you use for the app. These links give access to accounts. Do not share them or include them in screenshots.
 
@@ -151,7 +151,7 @@ BETTER_AUTH_URL=https://documents.your-domain.example
 7. Request a password reset for an inbox you control.
 8. Verify that the email arrives.
 
-`BETTER_AUTH_URL` must be accessible to the email recipient. With Cloudflare enabled, the app does not save email links locally. Cloudflare acceptance does not guarantee delivery. Examine Cloudflare’s delivery logs if an email does not arrive. This configuration does not need a Cloudflare Worker.
+`BETTER_AUTH_URL` must be accessible to the email recipient. Cloudflare delivery bypasses the PostgreSQL mail sink. Cloudflare acceptance does not guarantee delivery. Examine Cloudflare’s delivery logs if an email does not arrive. This configuration does not need a Cloudflare Worker.
 
 ### Require email verification
 
@@ -270,7 +270,7 @@ Notes:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `EMAIL_PROVIDER` | `local` | `local` saves emails on this machine; `cloudflare` sends them. |
+| `EMAIL_PROVIDER` | `local` | `local` captures email in PostgreSQL. `cloudflare` sends it. |
 | `EMAIL_FROM_ADDRESS` | `no-reply@example.com` (local only) | Sender address. With Cloudflare, it must be on your sending domain. |
 | `EMAIL_FROM_NAME` | `Document Extraction` | Sender name. |
 | `CLOUDFLARE_ACCOUNT_ID` | Not set | 32-character Cloudflare account ID. Required for Cloudflare. |

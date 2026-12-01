@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
 
 const proposal = {

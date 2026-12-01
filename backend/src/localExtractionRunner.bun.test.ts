@@ -1,6 +1,7 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

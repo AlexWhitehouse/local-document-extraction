@@ -4,7 +4,8 @@ import { testProductDatabase, testProductQueries } from "./testing/productDataba
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";

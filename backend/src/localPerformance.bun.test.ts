@@ -1,7 +1,8 @@
 import { testProductQueries, withTestProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm, mkdir, writeFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

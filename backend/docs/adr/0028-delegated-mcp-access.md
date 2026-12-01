@@ -1,5 +1,7 @@
 # Delegated MCP access in the existing local runtime
 
+**Updated for v3.** OAuth and MCP control records now live in shared PostgreSQL. Installation-wide leases and rate limits coordinate MCP across machines. Migration 45 adds the database operation used to revoke all of a user’s MCP grants on password reset.
+
 Issue 71 extends browser-only Workspace operations with explicit OAuth delegation. It preserves ADR-0005's single Bun runtime, ADR-0008's Workspace-owned Model gateway, ADR-0011's portable installation configuration and ADR-0015's temporary Evaluation boundary. Application admin and account management remain outside delegation.
 
 Use Better Auth's MCP plugin, which includes the OAuth provider, with the JWT plugin and official TypeScript server SDK. Do not mount a second OAuth provider or turn on bearer-to-session authentication. Better Auth and its extensions are 1.7.28; the server SDK is 2.4.0. OAuth tables and application grant bindings live in control SQLite. Discovery uses the configured canonical origin. The SDK serves modern requests and stateless legacy traffic; no persistent subscriptions or distributed state are introduced.

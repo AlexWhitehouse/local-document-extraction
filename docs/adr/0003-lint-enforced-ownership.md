@@ -11,7 +11,7 @@ Some responsibilities have one owner, and drift from them was easy to reintroduc
 | Bun S3 clients and bucket signing | `s3Client.ts` | Tests and test fixtures | Installation and Workspace operations share addressing and credential handling. |
 | Browser `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` | `lib/appRuntime.js` (session, 304 and 401 rechecks), `lib/runtimeConfiguration.js` (public bootstrap), `useEvaluations.js` (streaming and best-effort retirement) and `useWorkspaceLiveUpdates.js` (the live socket) | None | Features call the request function they are given, so session recovery and Workspace scoping apply to every product request. |
 
-Shared contracts may not use host globals such as `Bun`, `process`, `window`, `document` or browser storage; callers pass host values in. Browser network rules also cover `window.fetch`, `globalThis.fetch` and `self.fetch`. Protocol modules exempt from the error envelope remain subject to the SQLite and workbook rules.
+Shared contracts may not use host globals such as `Bun`, `process`, `window`, `document` or browser storage; callers pass host values in. Browser network rules also cover `window.fetch`, `globalThis.fetch` and `self.fetch`. Protocol modules exempt from the error envelope remain subject to the PostgreSQL and workbook rules.
 
 In the frontend, clipboard writes go through `copyWithFeedback`, and App may import only `Toaster` from Sonner while every toast goes through `lib/notify.js`. The CSS token check also rejects `!important` and doubled class selectors. An exception needs a `token-exempt` comment that gives the reason.
 

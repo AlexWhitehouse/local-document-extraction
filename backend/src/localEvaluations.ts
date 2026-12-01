@@ -259,7 +259,7 @@ export function createLocalEvaluations({
   const ready = sweep();
 
   const timer = setInterval(() => {
-    void sweep().catch(() => {});
+    void sweep().catch((error) => console.warn("Could not sweep Evaluation staging files", error));
   }, 30000);
 
   timer.unref();
@@ -619,7 +619,7 @@ export function createLocalEvaluations({
           clearInterval(deletionPoll);
           request.signal.removeEventListener("abort", abandon);
           abandonments.delete(abandon);
-          await finishActionRun?.().catch(() => {});
+          await finishActionRun?.().catch((error) => console.warn("Could not finish Evaluation action run", { workspaceId, error }));
           await send({ type: "complete" });
           close();
         };
@@ -916,11 +916,11 @@ export function createLocalEvaluations({
       } finally {
         if (!transferred) {
           if (finishSubmission) await releaseReservation(finishSubmission);
-          await finishActionRun?.().catch(() => {});
+          await finishActionRun?.().catch((error) => console.warn("Could not finish aborted Evaluation action run", error));
         }
 
         if (path && !transferred) {
-          await remove(path).catch(() => {});
+          await remove(path).catch((error) => console.warn("Could not remove Evaluation upload scratch", error));
           staging.release(path);
         }
       }
