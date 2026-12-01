@@ -76,7 +76,9 @@ export async function withAuthorizedProductStore(
         await product.delegation?.assertCurrent?.(context.store);
       };
 
-      await assertAuthorized();
+      // Browser and API key authorization already ran before synchronous store
+      // acquisition. Delegated calls also validate their operation in the store.
+      if (product.delegation) await assertAuthorized();
 
       const canReadCosts = async () =>
         await actorCanReadCosts({

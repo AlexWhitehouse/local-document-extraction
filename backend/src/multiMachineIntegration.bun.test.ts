@@ -714,6 +714,29 @@ integration("the Go bridge rejects an expired lease even before any peer replace
   }
 }, 25_000);
 
+integration("readiness serves repeated requests without querying the installation runtime", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await f.db.transaction(async (tx) => {
+      await tx.run("LOCK TABLE installation_runtime IN ACCESS EXCLUSIVE MODE");
+
+      const replies = await Promise.all(Array.from({ length: 12 }, () =>
+        fetch(a.url + "/v1/ready", { signal: AbortSignal.timeout(1_000) })));
+
+      expect(replies.map(({ status }) => status)).toEqual(Array.from({ length: 12 }, () => 200));
+    });
+
+    await f.machines.setMaintenance(true);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "maintenance notification");
+    await f.machines.setMaintenance(false);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 200, "maintenance cleared notification");
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
 integration("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
   const f = await fixture({ shutdownMs: 5_000 });
 
@@ -1098,7 +1121,11 @@ integration("consecutive releases claim jobs, deliver live updates and erase Doc
     expect(status).toContain("outside the supported release range fail readiness");
     expect(status).toContain("update this machine");
 
-    const stale = await fetch(a.url + "/v1/ready");
+    const stale = await until(async () => {
+      const response = await fetch(a.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "release compatibility notification");
 
     expect(stale.status).toBe(503);
     expect(await stale.json()).toMatchObject({ error: { code: "release_mismatch" } });
@@ -1145,7 +1172,11 @@ integration("recurring tasks survive peer loss and respect maintenance and relea
 
     expect(claimed.map(({ name }) => name)).toEqual(names);
 
-    const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
+    const mismatch = await f.start("different-release", {
+      DOCUMENT_EXTRACTION_RELEASE: "different",
+      DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "12000",
+    });
+
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
     expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
     const status = await b.manage("status");
@@ -1162,7 +1193,13 @@ integration("recurring tasks survive peer loss and respect maintenance and relea
     expect((await f.machines.list()).some(({ id }) => id === a.id)).toBe(false);
 
     await f.machines.setMaintenance(true);
-    const ready = await fetch(b.url + "/v1/ready");
+
+    const ready = await until(async () => {
+      const response = await fetch(b.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "maintenance notification");
+
     expect(ready.status).toBe(503);
     const write = await fetch(b.url + "/v1/extract", { method: "POST", headers: f.api });
     expect(write.status).toBe(503);
@@ -1198,6 +1235,7 @@ for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
       if (loss === "machine_unavailable") await f.machines.remove(a.id);
       else await f.db.run("UPDATE installation_runtime SET schema_release = 'different'");
 
+      await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "readiness notification");
       const response = await f.submitRequest(a.url);
       expect(response.status).toBe(503);
       expect(response.headers.get("retry-after")).toBe("15");

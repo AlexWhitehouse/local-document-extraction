@@ -10,6 +10,7 @@ export const eventChannels = {
   relocation: "de_relocation",
   settings: "de_installation_settings",
   servicesCa: "de_services_ca",
+  readiness: "de_installation_readiness",
 } as const;
 
 type EventIds = {
@@ -21,6 +22,7 @@ type EventIds = {
   relocation: { machineId: string };
   settings: { installationId: string };
   servicesCa: { rotationId: string };
+  readiness: { machineId?: string };
 };
 
 type EventKind = keyof EventIds;
@@ -60,6 +62,14 @@ function parseEvent(channel: string, payload: string): InstallationEvent | undef
   if (channel === eventChannels.settings && isString(installationId)) return { kind: "settings", installationId };
 
   if (channel === eventChannels.servicesCa && isString(rotationId)) return { kind: "servicesCa", rotationId };
+
+  if (channel === eventChannels.readiness) {
+    if (machineId === undefined) return { kind: "readiness" };
+
+    if (isString(machineId)) return { kind: "readiness", machineId };
+
+    return;
+  }
 
   if (!isString(workspaceId)) return;
 

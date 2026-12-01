@@ -15,7 +15,7 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
+import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
@@ -138,6 +138,8 @@ await ensureLocalStateDirectories(stateDirectory);
 
 let runtimeReady = false;
 
+let machineState: MachineReadiness | null = null;
+
 let shutdownObserved = false;
 
 let relocating = false;
@@ -175,7 +177,7 @@ const server = Bun.serve<{ workspaceId: string }>({
     return localRuntimeRequestDrain.run(async (allowMaintenance) => {
       setLocalAuthRequestPeerAddress(request, bunServer.requestIP(request)?.address);
 
-      const state = api ? await currentMachineState().catch(() => null) : null;
+      const state = api ? machineState : null;
       const maintenance = state?.maintenance ?? false;
 
       if (api) {
@@ -183,7 +185,6 @@ const server = Bun.serve<{ workspaceId: string }>({
 
         if (!state.release_supported) return errorResponse(503, "release_mismatch", "Update this machine", maintenanceRetryHeaders);
 
-        if (shutdownObserved && !health) return errorResponse(503, "machine_unavailable", "This machine is unavailable", maintenanceRetryHeaders);
       }
 
       if (readiness) {
@@ -318,12 +319,25 @@ const syncServicesTrust = usesServicesCa
   ? createServicesTrustSync(maintenancePostgres.db, configuration, machineId)
   : undefined;
 
-async function currentMachineState() {
-  const state = await machineRegistry.readiness(machineId, coordination.release);
+let readinessRefresh = Promise.resolve();
 
-  if (state && (!state.registered || !state.release_supported)) requestShutdown();
+function refreshMachineState() {
+  const refresh = readinessRefresh.then(async () => {
+    try {
+      machineState = await machineRegistry.readiness(machineId, coordination.release);
 
-  return state;
+      if (!machineState) console.warn("Installation readiness row is unavailable");
+    } catch (error) {
+      machineState = null;
+      console.warn("Could not refresh installation readiness", error);
+    }
+
+    return machineState;
+  });
+
+  readinessRefresh = refresh.then(() => {});
+
+  return refresh;
 }
 
 const localLiveUpdateHub = createLocalLiveUpdateHub();
@@ -707,7 +721,6 @@ function reconcileRelocation() {
   const credentials = { machineId, configFile, key, postgresUrl: configuredPostgresUrl };
 
   reconciling = (async () => {
-    // Read readiness without its shutdown side effect; the heartbeat and requests retire mismatched machines.
     const state = await machineRegistry.readiness(machineId, coordination.release);
 
     if (!state?.registered || !state.release_supported || state.draining || shutdownObserved) return;
@@ -741,6 +754,7 @@ function reconcileRelocation() {
 const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
   revalidate: localLiveUpdateHub.revalidate,
   async subscribed() {
+    await refreshMachineState();
     reconcileRelocation();
     workspaceConcurrencyLimits.clear();
     localExtractionQueue.recheckWorkspaceLimits();
@@ -754,6 +768,13 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
     const occurredAt = new Date().toISOString();
 
     switch (event.kind) {
+      case "readiness":
+        if (!event.machineId || event.machineId === machineId) {
+          await refreshMachineState();
+          reconcileRelocation();
+        }
+
+        return;
       case "servicesCa":
         return syncServicesTrust?.();
       case "settings":
@@ -961,16 +982,28 @@ const machineHeartbeat = setInterval(() => {
   if (shutdownObserved) return;
 
   void machineRegistry.heartbeat(machineId).then(async (registered) => {
-    if (registered) await Promise.all([currentMachineState(), syncServicesTrust?.()]);
-    else requestShutdown();
+    if (!registered) {
+      requestShutdown();
+
+      return;
+    }
+
+    await Promise.all([refreshMachineState().then((state) => {
+      if (state && (!state.registered || !state.release_supported)) requestShutdown();
+    }), syncServicesTrust?.().catch((error) => console.warn("Managed services trust synchronization failed", error))]);
 
     reconcileRelocation();
-  }).catch((error) => console.warn("Machine heartbeat failed", error));
+  }).catch((error) => {
+    machineState = null;
+    console.warn("Machine heartbeat failed", error);
+  });
 }, Math.min(15_000, Math.floor(configuration.machineStaleAfterMs / 3)));
 
 localExtractionRunner.notify();
 
 deletionWorker.wake();
+
+await refreshMachineState();
 
 runtimeReady = true;
 

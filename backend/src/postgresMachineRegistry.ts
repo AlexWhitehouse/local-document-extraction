@@ -11,6 +11,8 @@ type Machine = {
   update_required: boolean;
 };
 
+export type MachineReadiness = { maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean };
+
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
     async register(machine: {
@@ -138,7 +140,7 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
       });
     },
     async readiness(id: string, runtimeRelease: string) {
-      return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean }>(
+      return db.get<MachineReadiness>(
         `SELECT r.maintenance, m.id IS NOT NULL AS registered, COALESCE(m.draining, false) AS draining,
            (m.release = $2 AND $2 IN (r.schema_release, r.oldest_supported_release)) IS TRUE AS release_supported
          FROM installation_runtime r LEFT JOIN machines m ON m.id = $1`,

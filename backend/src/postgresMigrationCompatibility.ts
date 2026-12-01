@@ -31,7 +31,13 @@ function expandsSchema(sql: string) {
   // Expand statements use plain SQL, with one statement per entry.
   const statement = sql.trim().replace(/;$/, "").replace(/'(?:''|[^'])*'/g, "''");
 
-  if (/[;\\]|--|\/\*|\$/.test(statement) ||
+  if (/[;\\]|--|\/\*|\$/.test(statement)) return false;
+
+  if (/^CREATE TRIGGER \w+ AFTER (?:INSERT |UPDATE |DELETE |OR )+ON \w+\s+FOR EACH ROW\s+(?:WHEN \([^;]*\)\s+)?EXECUTE FUNCTION notify_installation_event\(''(?:, '')*\)$/i.test(statement)) {
+    return true;
+  }
+
+  if (
       /\b(DROP|RENAME|TRUNCATE|DELETE|REPLACE|REVOKE|CASCADE)\b/i.test(statement)) return false;
 
   if (/^(CREATE\s+(?:TABLE|INDEX)|UPDATE)\s/i.test(statement)) return true;

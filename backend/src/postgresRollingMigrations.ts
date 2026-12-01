@@ -1,4 +1,5 @@
 import { readSourceStorageConfiguration } from "./localConfiguration";
+import { eventChannels } from "./installationEvents";
 import { postgresUtcTimestamp } from "./postgresConnection";
 import { firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
 
@@ -240,5 +241,21 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
     // Older runtimes require the plaintext fields this migration removes.
     requiresExclusiveRuntime: true,
     statements: ["ALTER TABLE installation_settings ADD COLUMN provider_secrets_ciphertext jsonb NOT NULL DEFAULT '{}'"],
+  }, {
+    version: 47,
+    kind: "expand",
+    statements: [
+      `CREATE TRIGGER installation_readiness_changed AFTER UPDATE ON installation_runtime
+         FOR EACH ROW WHEN (OLD.maintenance IS DISTINCT FROM NEW.maintenance
+           OR OLD.maintenance_id IS DISTINCT FROM NEW.maintenance_id
+           OR OLD.schema_release IS DISTINCT FROM NEW.schema_release
+           OR OLD.oldest_supported_release IS DISTINCT FROM NEW.oldest_supported_release)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}')`,
+      `CREATE TRIGGER machine_readiness_update AFTER UPDATE ON machines
+         FOR EACH ROW WHEN (OLD.draining IS DISTINCT FROM NEW.draining OR OLD.release IS DISTINCT FROM NEW.release)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}', 'machineId', 'id')`,
+      `CREATE TRIGGER machine_readiness_insert_delete AFTER INSERT OR DELETE ON machines
+         FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}', 'machineId', 'id')`,
+    ],
   }];
 }
