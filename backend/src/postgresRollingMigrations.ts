@@ -54,7 +54,10 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
   }, {
     version: 31,
     kind: "expand",
-    workspaceTables: ["evaluation_actions", "evaluation_action_runs"],
+    workspaceTables: [
+      { table: "evaluation_action_runs", erase: "rows" },
+      { table: "evaluation_actions", erase: "rows" },
+    ],
     statements: [
       `CREATE TABLE evaluation_actions (
          workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),

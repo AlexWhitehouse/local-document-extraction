@@ -1,43 +1,40 @@
 import type { PostgresMigration } from "./postgresConnection";
 
-/** Dependent tables precede referenced tables for batched erasure. */
-export const postgresWorkspaceProductTables = [
-  "mcp_operation_receipts",
-  "evaluation_document_deletion_intents",
-  "evaluation_document_save_receipts",
-  "evaluation_documents",
-  "cost_dirty",
-  "cost_buckets",
-  "cost_documents",
-  "cost_uploads",
-  "model_call_costs",
-  "workspace_model_costs",
-  "workspace_document_processing_settings",
-  "workspace_model_revision",
-  "workspace_model_configuration",
-  "document_packet_children",
-  "document_routing",
-  "document_packets",
-  "job_field_values",
-  "job_results",
-  "jobs",
-  "job_status_totals",
-  "source_file_deletion_intents",
-  "source_files",
-  "template_tag_assignments",
-  "template_tags",
-  "template_fields",
-  "templates",
-] as const;
-
-export const postgresWorkspaceProductMigration: PostgresMigration = {
+export const postgresWorkspaceProductMigration = {
   version: 3,
-  async up(client, { protectWorkspaceTable }) {
+  // Dependent tables precede referenced tables for batched erasure.
+  workspaceTables: [
+    { table: "mcp_operation_receipts", erase: "rows" },
+    { table: "evaluation_document_deletion_intents", erase: "rows" },
+    { table: "evaluation_document_save_receipts", erase: "rows" },
+    { table: "evaluation_documents", erase: "rows" },
+    { table: "cost_dirty", erase: "rows" },
+    { table: "cost_buckets", erase: "rows" },
+    { table: "cost_documents", erase: "rows" },
+    { table: "cost_uploads", erase: "rows" },
+    { table: "model_call_costs", erase: "rows" },
+    { table: "workspace_model_costs", erase: "rows" },
+    { table: "workspace_document_processing_settings", erase: "rows" },
+    { table: "workspace_model_revision", erase: "rows" },
+    { table: "workspace_model_configuration", erase: "rows" },
+    { table: "document_packet_children", erase: "rows" },
+    { table: "document_routing", erase: "rows" },
+    { table: "document_packets", erase: "rows" },
+    { table: "job_field_values", erase: "rows" },
+    { table: "job_results", erase: "rows" },
+    { table: "jobs", erase: "rows" },
+    { table: "job_status_totals", erase: "rows" },
+    { table: "source_file_deletion_intents", erase: "rows" },
+    { table: "source_files", erase: "rows" },
+    { table: "template_tag_assignments", erase: "rows" },
+    { table: "template_tags", erase: "rows" },
+    { table: "template_fields", erase: "rows" },
+    { table: "templates", erase: "rows" },
+  ],
+  async up(client) {
     await client.query(workspaceProductSchema);
-
-    for (const table of postgresWorkspaceProductTables) await protectWorkspaceTable(table);
   },
-};
+} satisfies PostgresMigration;
 
 function markWorkspaceCostDirty(onConflict: string) {
   return `

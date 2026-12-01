@@ -5,7 +5,7 @@ import { createLocalSourceFileStore } from "./localSourceFileStore";
 import { createLocalWorkspaceDeletion as createDeletion } from "../localWorkspaceDeletion";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
 import { erasePostgresWorkspaceRows, listPostgresProductWorkspaces } from "../postgresConnection";
-import { postgresWorkspaceProductTables } from "../postgresWorkspaceProductMigration";
+import { postgresWorkspaceProductMigration } from "../postgresWorkspaceProductMigration";
 import { createLocalWorkspaceProductStoreRegistry, testProductDatabase } from "./productDatabaseFixture";
 
 export function createLocalApplication(input: NonNullable<Parameters<typeof createApplication>[0]> = {}) {
@@ -56,7 +56,7 @@ export function createLocalWorkspaceDeletion(input: Parameters<typeof createDele
   return createDeletion({
     ...input,
     async eraseWorkspaceData(workspaceId) {
-      await erasePostgresWorkspaceRows(testProductDatabase(input.stateDirectory).url, workspaceId, postgresWorkspaceProductTables);
+      await erasePostgresWorkspaceRows(testProductDatabase(input.stateDirectory).url, workspaceId, postgresWorkspaceProductMigration.workspaceTables.map(({ table }) => table));
       await input.eraseWorkspacePostgresData?.(workspaceId);
     },
   });

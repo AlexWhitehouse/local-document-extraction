@@ -10,6 +10,8 @@ import { createWorkspaceRequestAdapter } from "../../frontend/src/features/works
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
+import { installationPostgresMigrations } from "./localPostgresMigrations";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
@@ -178,6 +180,24 @@ test("the Workspace deletion adapter preserves policy errors and hard-erases an 
     expect(remaining, name).toBeNull();
   }
 
+});
+
+test("every Workspace-scoped table in the migrated PostgreSQL schema declares an erasure policy", async () => {
+  await using database = await createTestControlDatabase();
+
+  const tables = await database.admin.all<{ table: string; workspace_column: "id" | "workspace_id" }>(`
+    SELECT c.relname AS table, a.attname AS workspace_column
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND NOT a.attisdropped
+      AND (a.attname = 'workspace_id' OR (c.relname = 'workspaces' AND a.attname = 'id'))
+    ORDER BY c.relname
+  `);
+
+  const declared = installationPostgresMigrations({}).flatMap(({ workspaceTables }) =>
+    workspaceTables?.map(({ table, workspaceColumn }) => ({ table, workspace_column: workspaceColumn ?? "workspace_id" })) ?? [],
+  );
+
+  expect(declared.sort((a, b) => a.table.localeCompare(b.table))).toEqual(tables);
 });
 
 async function expectPathMissing(path: string): Promise<void> {

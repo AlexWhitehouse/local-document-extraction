@@ -2,11 +2,13 @@ import type { Pool } from "pg";
 import type { CapturedLocalMail } from "./localMailSink";
 import { bindPostgresWorkspace, lockLivePostgresWorkspace, postgresDatabase, type PostgresMigration } from "./postgresConnection";
 
-export const postgresWorkspaceTelemetryTables = ["workspace_mail", "product_analytics"] as const;
-
-export const postgresTelemetryMigration: PostgresMigration = {
+export const postgresTelemetryMigration = {
   version: 2,
-  async up(client, { grantApplicationAccess, protectWorkspaceTable }) {
+  workspaceTables: [
+    { table: "workspace_mail", erase: "rows" },
+    { table: "product_analytics", erase: "rows" },
+  ],
+  async up(client, { grantApplicationAccess }) {
     await client.query(`
       CREATE TABLE installation_mail (
         id uuid PRIMARY KEY,
@@ -37,10 +39,8 @@ export const postgresTelemetryMigration: PostgresMigration = {
       )
     `);
     await grantApplicationAccess("installation_mail", ["INSERT"]);
-
-    for (const table of postgresWorkspaceTelemetryTables) await protectWorkspaceTable(table);
   },
-};
+} satisfies PostgresMigration;
 
 export function createLocalPostgresTelemetry(pool: Pool) {
   return {

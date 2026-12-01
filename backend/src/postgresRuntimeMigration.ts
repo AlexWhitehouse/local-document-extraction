@@ -2,6 +2,7 @@ import type { PostgresMigration } from "./postgresConnection";
 
 export const postgresRuntimeMigration: PostgresMigration = {
   version: 9,
+  workspaceTables: [{ table: "document_deletion_jobs", erase: "rows" }],
   async up(client, access) {
     for (const table of ["jobs", "document_packets"]) {
       await client.query(`
@@ -62,14 +63,13 @@ export const postgresRuntimeMigration: PostgresMigration = {
       );
     `);
     await access.grantApplicationAccess("installation_runtime", ["SELECT"]);
-    await access.protectWorkspaceTable("document_deletion_jobs");
   },
 };
 
 export const postgresScheduledItemsMigration: PostgresMigration = {
   version: 10,
-  async up(client, access) {
-    await access.protectWorkspaceTable("workspace_processing_slots");
+  workspaceTables: [{ table: "workspace_processing_slots", erase: "rows" }],
+  async up(client) {
     await client.query(`
       CREATE TABLE scheduled_task_items (
         task_name text REFERENCES scheduled_tasks(name) ON DELETE CASCADE,
@@ -182,7 +182,8 @@ export const postgresMachineNetworkMigration: PostgresMigration = {
 
 export const postgresProcessingInterruptionsMigration: PostgresMigration = {
   version: 20,
-  async up(client, access) {
+  workspaceTables: [{ table: "processing_attempt_interruptions", erase: "rows" }],
+  async up(client) {
     await client.query(`
       CREATE TABLE processing_attempt_interruptions (
         workspace_id text NOT NULL,
@@ -194,7 +195,6 @@ export const postgresProcessingInterruptionsMigration: PostgresMigration = {
         PRIMARY KEY (workspace_id, claim_token)
       );
     `);
-    await access.protectWorkspaceTable("processing_attempt_interruptions");
   },
 };
 

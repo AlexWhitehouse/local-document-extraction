@@ -3,10 +3,10 @@ import { betterAuth } from "better-auth";
 import { readLocalConfiguration } from "./localConfiguration";
 import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
-import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
+import { createLocalPostgresTelemetry, postgresTelemetryMigration } from "./localPostgresTelemetry";
 import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
-import { postgresWorkspaceControlTables } from "./postgresControlMigration";
-import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+import { postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
+import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
@@ -83,7 +83,7 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
         AND (a.attname = 'workspace_id' OR (c.relname = 'workspaces' AND a.attname = 'id'))
     `);
 
-    const controls = [...postgresWorkspaceControlTables, "workspaces"];
+    const controls = postgresWorkspaceControlIsolationMigration.workspaceTables.map(({ table }) => table);
     let testedControlTables = 0;
 
     for (const { name, workspace_column, forced } of tables.rows) {
@@ -182,7 +182,8 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
   try {
     const migrations: PostgresMigration[] = [{
       version: 1,
-      async up(client, { protectWorkspaceTable }) {
+      workspaceTables: [{ table: "child", erase: "rows" }, { table: "parent", erase: "rows" }],
+      async up(client) {
         await client.query(`
           CREATE TABLE parent (
             workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
@@ -197,8 +198,6 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
             FOREIGN KEY (workspace_id, parent_id) REFERENCES parent (workspace_id, id)
           )
         `);
-        await protectWorkspaceTable("parent");
-        await protectWorkspaceTable("child");
       },
     }];
 
@@ -284,7 +283,7 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
       INSERT INTO product_analytics (occurred_at, event)
       SELECT now(), '{}' FROM generate_series(1, 1000)
     `));
-    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceTelemetryTables);
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresTelemetryMigration.workspaceTables.map(({ table }) => table));
     const captured = await readCapturedPostgresMail(fixture.url);
     expect(captured.map(({ recipient }) => recipient).sort()).toEqual(["second@example.test", "test@example.test"]);
     expect((await fixture.pool.query("SELECT workspace_id FROM product_analytics")).rows).toEqual([{ workspace_id: "second" }]);
@@ -401,7 +400,7 @@ test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualifi
       client.query(`INSERT INTO template_fields (template_id, version, field_id, name, description, data_type, position)
         VALUES ('first-only', 1, 'field', '', '', 'string', 0)`),
     )).rejects.toMatchObject({ code: "23503" });
-    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceProductTables);
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceProductMigration.workspaceTables.map(({ table }) => table));
 
     for (const { name } of tables.rows) {
       expect((await fixture.pool.query(`SELECT DISTINCT workspace_id FROM ${name}`)).rows).toEqual([{ workspace_id: "second" }]);

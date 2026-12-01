@@ -2,10 +2,17 @@ import { compareInstallationReleases } from "./installationRelease";
 
 export const firstRollingMigrationVersion = 25;
 
+export type WorkspaceTablePolicy = {
+  table: string;
+  erase: "rows" | "retain";
+  workspaceColumn?: "id" | "workspace_id";
+};
+
 export type RollingPostgresMigration = {
   version: number;
   statements: readonly string[];
-} & ({ kind: "expand"; workspaceTables?: readonly string[]; replaceOperation?: { signature: string; returns: string; sql: string } } | { kind: "contract"; retirement: string; contractIn: string });
+  workspaceTables?: readonly WorkspaceTablePolicy[];
+} & ({ kind: "expand"; replaceOperation?: { signature: string; returns: string; sql: string } } | { kind: "contract"; retirement: string; contractIn: string });
 
 // Append a shape here in the release that stops reading and writing it.
 const retiredContracts: ReadonlyMap<string, string> = new Map();
@@ -35,7 +42,7 @@ export function checkRollingMigration(
   } = {},
 ) {
   if (migration.kind === "expand") {
-    const invalidWorkspaceTable = migration.workspaceTables?.some((table) =>
+    const invalidWorkspaceTable = migration.workspaceTables?.some(({ table }) =>
       !/^[a-z_][a-z_0-9]*$/.test(table) ||
       !migration.statements.some((sql) => sql.trimStart().toLowerCase().startsWith(`create table ${table} (`)),
     );

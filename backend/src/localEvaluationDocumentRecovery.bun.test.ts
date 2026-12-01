@@ -3,7 +3,7 @@ import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } 
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore, type EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import { bindPostgresWorkspace, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces } from "./postgresConnection";
-import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { type JsonValue, isNumber } from "../../shared/json";
 
@@ -255,7 +255,7 @@ async function harness({
     submitJob,
     product,
     evaluationStore: evaluationStoreFor(WORKSPACE_ID),
-    eraseEvaluationData: (workspaceId: string) => erasePostgresWorkspaceRows(controlDatabase.url, workspaceId, postgresWorkspaceProductTables),
+    eraseEvaluationData: (workspaceId: string) => erasePostgresWorkspaceRows(controlDatabase.url, workspaceId, postgresWorkspaceProductMigration.workspaceTables.map(({ table }) => table)),
     cleanupAt,
     libraryFiles,
     uploads,

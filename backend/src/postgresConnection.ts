@@ -5,7 +5,7 @@ import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { DatabaseError, escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
 import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
-import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration, type WorkspaceTablePolicy } from "./postgresMigrationCompatibility";
 
 const workerIdleTransactionTimeoutMillis = 2_000;
 
@@ -752,9 +752,9 @@ export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceI
 
 export type PostgresMigration = {
   version: number;
+  workspaceTables?: readonly WorkspaceTablePolicy[];
   up(client: PoolClient, access: {
     grantApplicationAccess(table: string, privileges: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[]): Promise<void>;
-    protectWorkspaceTable(table: string, workspaceColumn?: "id" | "workspace_id"): Promise<void>;
     exposeWorkspaceOperation(signature: string, returns: string, sql: string): Promise<void>;
   }): Promise<void>;
 };
@@ -902,10 +902,6 @@ export async function runPostgresMigrations(
         if ("kind" in migration) {
           for (const statement of migration.statements) await client.query(statement);
 
-          if (migration.kind === "expand") {
-            for (const table of migration.workspaceTables ?? []) await protectWorkspaceTable(table);
-          }
-
           if (migration.kind === "expand" && migration.replaceOperation) {
             const { signature, returns, sql } = migration.replaceOperation;
             // PostgreSQL checks the existing signature and return type on replacement.
@@ -913,9 +909,10 @@ export async function runPostgresMigrations(
             await exposeWorkspaceOperation(signature, returns, sql, true);
           }
         } else {
-          await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
+          await migration.up(client, { grantApplicationAccess, exposeWorkspaceOperation });
         }
 
+        for (const policy of migration.workspaceTables ?? []) await protectWorkspaceTable(policy.table, policy.workspaceColumn);
         await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
       }
 
