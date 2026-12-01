@@ -126,9 +126,6 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run build
 
-      - name: Check storage against managed services
-        run: bun run test:services
-
       - name: Generate backend test evidence
         id: backend-evidence
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

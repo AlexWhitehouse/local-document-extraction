@@ -187,7 +187,11 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
 
       return Response.json({ id: upload.id, status: "uploaded", source_ref: upload.id });
     } catch (error) {
-      if (objectKey) await uploads.staging.delete(objectKey, upload.workspace_id).catch(() => {});
+      if (objectKey) {
+        await uploads.staging.delete(objectKey, upload.workspace_id).catch((cleanupError) =>
+          console.warn("Could not remove rejected MCP upload object", { uploadId: upload.id, error: cleanupError }));
+      }
+
       await uploads.release(upload.workspace_id, upload.id);
 
       if (error instanceof SourceObjectUnavailableError)
@@ -259,7 +263,8 @@ export async function registerMcpUploadTools(server: McpServer, context: McpTool
 
         const output = await approvalResponse(response);
         await context.operations.complete(operation.id, output);
-        await uploads.remove(upload).catch(() => {});
+        await uploads.remove(upload).catch((error) =>
+          console.warn("Could not remove consumed MCP upload", { uploadId: upload.id, error }));
 
         return { ...output, request_id: operation.id, poll_after_seconds: 2 };
       } catch (error) {
@@ -352,7 +357,10 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
 
   await context.operations.fail(operationId, errorCode);
 
-  if (await uploads.consumedBy(upload.workspace_id, upload.id, operationId)) await uploads.remove(upload).catch(() => {});
+  if (await uploads.consumedBy(upload.workspace_id, upload.id, operationId)) {
+    await uploads.remove(upload).catch((error) =>
+      console.warn("Could not remove MCP upload after a failed submission", { uploadId: upload.id, error }));
+  }
 }
 
 function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {

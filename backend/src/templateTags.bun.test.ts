@@ -5,7 +5,8 @@ import { readObjectList, readObjectResponse, readTemplateCreation, readJobAdmiss
 
 import { fixtureRequestInit } from "./testing/requestFixture";
 import type { JsonValue } from "../../shared/json";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

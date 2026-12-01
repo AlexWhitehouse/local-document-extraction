@@ -2,7 +2,8 @@ import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } 
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

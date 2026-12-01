@@ -39,26 +39,16 @@ Submission validates and stores a document, then queues a job through `src/local
 
 The WebSocket sends changes to browsers. API clients poll the returned job or packet location, discover children, and read each job for results. An accepted one-document split retains its packet API identity. The frontend presents it as one ordinary Document.
 
-## Local data
+## Installation data
 
-`bun run migrate` creates the control database, Better Auth tables, session signing secret, and data folders. You can run it repeatedly. Each Workspace database initializes on first use.
+`bun run services` starts development PostgreSQL and RustFS. `bun run migrate` applies the versioned PostgreSQL schema, including Better Auth and Workspace product tables. Repeated runs are safe.
 
-By default everything lives in `.local/`:
+- **PostgreSQL** stores accounts, sessions, Workspace membership and controls, product data, installation settings, captured mail and privacy-filtered analytics. Workspace requests use a restricted role and row-level security.
+- **S3-compatible storage** holds working Sources, staged uploads and PDF page views in the installation bucket. Retained originals can also live in a Workspace bucket.
+- **Machine state** defaults to `.local/`. For development services, `.local/services/config.env` contains connection settings, the Better Auth secret and the model credential encryption key. Managed PostgreSQL and RustFS keep their data under `.local/services/`.
+- **Scratch** under `.local/scratch/active/` holds temporary uploads and worker files. `.local/scratch/source-cache/` contains evictable local copies of Sources.
 
-| Path | Contents |
-| --- | --- |
-| `data/control.sqlite` | Accounts, sessions, Workspaces, members, invitations, and API key hashes. |
-| `data/workspaces/*.sqlite` | One database per Workspace: templates/tags, jobs/results, document packets and split plans, processing settings, and its encrypted model credential. |
-| `data/better-auth-secret` | Key that signs sessions. |
-| `secrets/model-gateway.key` | Key that encrypts model credentials. Created the first time a credential is saved. |
-| `scratch/source-cache/` | Evictable local copies of S3 Sources. Safe to remove while the app runs. |
-| `scratch/active/` | Private temporary files for uploads and active Go and PDF workers. |
-| `mail/YYYY-MM-DD.jsonl` | Captured verification and password-reset emails, when email is not sent through Cloudflare. |
-| `analytics/YYYY-MM-DD.jsonl` | Local usage events (see [Analytics](#analytics)). |
-
-Keep both key files with the databases. A restored Workspace database retains model settings without `secrets/model-gateway.key`, but requires a new credential entry. Exports, analytics, diagnostics, and live updates exclude both plaintext and encrypted credentials.
-
-Deleting `.local/` deletes every account, Workspace, and result. For backups, see [Backing up and restoring](../docs/setup.md#backing-up-and-restoring).
+Keep the installation configuration and secrets with your backups. See [Backing up and restoring](../docs/setup.md#backing-up-and-restoring).
 
 ## Workspace model gateway
 
@@ -120,19 +110,19 @@ Each connection permits at most 64 KiB of unsent data. Reaching this limit close
 
 ## Transactional email
 
-With the default `EMAIL_PROVIDER=local`, the app captures verification and password reset emails without sending them. It writes links to the server log and `mail/YYYY-MM-DD.jsonl`. Installer users can read them with the launcher’s `mail` command.
+With the default `EMAIL_PROVIDER=local`, the app captures verification and password reset emails without sending them. It stores captured messages in PostgreSQL and writes their links to the server log. Installer users can read them with the launcher’s `mail` command.
 
-With `EMAIL_PROVIDER=cloudflare`, the app sends emails through Cloudflare’s Email REST API. It does not save them locally. See [Send email with Cloudflare](../docs/configuration.md#send-email-with-cloudflare).
+With `EMAIL_PROVIDER=cloudflare`, the app sends emails through Cloudflare’s Email REST API. Cloudflare delivery bypasses the PostgreSQL mail sink. See [Send email with Cloudflare](../docs/configuration.md#send-email-with-cloudflare).
 
-Workspace invitations appear in the app and are not emailed. The frontend offers only configured sign-in and verification options.
+Workspace invitations appear in the app and use the configured mail provider for best-effort delivery. The frontend offers only configured sign-in and verification options.
 
 ## Analytics
 
-With the default `LOCAL_ANALYTICS_ENABLED=true`, `.local/analytics/YYYY-MM-DD.jsonl` records template changes, submissions, and extraction outcomes. Records include IDs and limited metadata. They exclude emails, API keys, filenames, document content, and answers. No analytics leave the machine.
+With the default `LOCAL_ANALYTICS_ENABLED=true`, PostgreSQL records template changes, submissions and extraction outcomes. Records include IDs and limited metadata. They exclude emails, API keys, filenames, document content and answers. The installation does not send these events to a third-party analytics service.
 
 ## Tests
 
-From the repository root, `bun run test` runs tooling, builds the Go binaries, and runs backend and frontend tests. Run `bun run build:go` from the root before using the backend-only commands below from `backend/`.
+From the repository root, `bun run test` runs tooling, builds the Go binaries, and runs backend and frontend tests. `bun run test:services` runs just the managed storage, multi-machine and installation transfer suites. Both commands require running PostgreSQL and RustFS. Start them with `bun run services` or point `BACKEND_TEST_SERVICES_CONFIG_FILE` at an existing development services configuration. Run `bun run build:go` from the root before using the backend-only commands below from `backend/`.
 
 | Command | Use it to |
 | --- | --- |
@@ -141,7 +131,7 @@ From the repository root, `bun run test` runs tooling, builds the Go binaries, a
 | `bun run test:target <filter>` | Run matching tests, stopping at the first failure. |
 | `bun run test:bun:changed` | Run tests affected by changes since `HEAD` (or `BUN_CHANGED_BASE`), excluding the smoke test. |
 | `bun run test:evidence` | Run the full suite, including the smoke test, with automatic parallelism and a fixed randomization seed. This CI lane writes JUnit, timings, and coverage to `.scratch/ci/backend/` by default. |
-| `bun run test:bun:flake` | Rerun tests, excluding the smoke test, in random orders to find flakes. Reproduce a run with the command it prints, for example `BUN_TEST_SEED=90909 BUN_TEST_RERUNS=20 bun run test:bun:flake`. |
+| `bun run test:bun:flake` | Rerun tests, excluding the smoke test and three services suites, in random orders to find flakes. Reproduce a run with the command it prints, for example `BUN_TEST_SEED=90909 BUN_TEST_RERUNS=20 bun run test:bun:flake`. |
 
 From the root, `bun run check:agent` builds the Go binaries, then runs typecheck, lint, backend tests, and frontend tests concurrently. It reports every check result.
 

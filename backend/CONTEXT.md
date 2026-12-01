@@ -17,7 +17,7 @@ A self-service procedure to reset an email/password Account password. A person w
 _Avoid_: forgot password, password recovery, Workspace password reset
 
 **Local mail sink**:
-Local storage for transactional email content and action links. It does not send outbound email.
+Installation PostgreSQL storage for transactional email content and action links. It does not send outbound email.
 _Avoid_: outbound delivery, SMTP, email bypass
 
 **Application admin**:
@@ -553,20 +553,19 @@ _Avoid_: nested field limit, table array field limit, max table fields
 - **Document** admission returns `409 workspace_model_not_configured` for absent configuration. An unreadable **Model gateway credential** returns `503 workspace_model_configuration_unavailable`. Configuration-unavailable responses omit retry timing because repair requires an owner or admin.
 - Multipart **Document** admission streams a bounded `document` part to private scratch for inspection. It validates metadata and the PDF page count, then writes the **Source file** to the installation bucket before **Extraction job** acceptance.
 - Admission count, reserved bytes, process memory, and disk reserve are local capacity limits; shared pressure returns retry guidance without creating an **Extraction job**.
-- If local **Workspace product data** rejects a queued **Extraction job** after its **Source file** is written, the unaccepted working **Source file** is deleted.
-- If queuing an **Extraction processor** fails during Document submission, the **Extraction job** is marked `failed` and its **Source file** follows the failed-source retention window.
+- If **Workspace product data** rejects a queued **Extraction job** after its **Source file** is written, the unaccepted working **Source file** is deleted.
+- After the **Extraction job** is committed, a machine can claim it even if the submitting machine exits before notifying a runner.
 - A processing failure marks the **Extraction job** `failed` with durable error details. A Source file that is not retained is kept for recovery or inspection for seven days by default.
 - Configuration-related terminal processing failures follow the same failed **Source file** retention policy as other processing failures.
 - Successful processing immediately deletes non-retained **Source files**. A sweep that survives restarts completes interrupted cleanup and removes expired failed-source binaries. It preserves job metadata, errors, and results. Neither cleanup path removes retained originals.
-- The memory queue is a bounded, Workspace-fair metadata accelerator for authoritative queued **Workspace product data**. Periodic reconciliation recovers work stored only in SQLite. It visits Workspaces recorded at admission as possibly having pending work. An infrequent full sweep covers every Workspace (ADR-0026).
+- The runner claims due `jobs` and `document_packets` directly from shared PostgreSQL. Notifications wake local claimers, and polling recovers due work and expired claims. Local queues and permits bound execution on each machine.
 - A **Document packet** that is extracting its children finishes in the same transaction that completes, fails or deletes its last remaining child. Deleted children neither block nor fail it. Reading a packet never changes its state.
 - Individual **Extraction job** retrieval uses entity validators and server-directed retry timing so unchanged polls do not hydrate or serialize **Extraction results**.
-- Each active **Workspace product data** database has one process owner that tracks leases. SQLite write transactions remain short. Use rollback journaling until the bundled SQLite passes the WAL safety gate.
+- Machines share **Workspace product data** in PostgreSQL. Each processing claim has a machine, token and expiry. Completion and renewal must match the current claim.
 - **Workspace** deletion cleanup sweeps residual **Source files** that normal **Extraction job lifecycle** cleanup did not delete.
 - The server records **Source file retention** once when it starts accepting a Document upload. Retention requires the installation retention switch or a Workspace bucket, subject to the **Workspace source retention** opt-out. Later setting changes affect later uploads only.
 - **Workspace control data** stores **Workspace source retention**. Only signed-in owners or admins can change it. **Workspace API keys** cannot change this setting.
-- Existing **Extraction jobs** migrate as not retained, whether or not their processing file still exists.
-- With S3-compatible storage, original storage must succeed before **Extraction job** acceptance. Failure returns a retryable upload error without creating a job. Processing uses a local copy, removed when processing ends.
+- The working **Source file** must be published to installation object storage before **Extraction job** acceptance. Failure returns a retryable upload error without creating a job. Processing uses a local copy, removed when processing ends.
 - **Document** or **Workspace** deletion removes access immediately. Durable background cleanup removes remote originals. Logical deletion does not wait for remote storage. Its confirmation does not assert physical erasure.
 - Sessions and **Workspace API keys** can stream retained originals through their owning **Extraction job** or **Document packet** in the same **Workspace**. Responses use `private, no-store` caching. Active or held template/split resolution can read available working sources without completed-original retention. Retrieval failure does not change processing state or results. The app distinguishes non-retained, missing, and temporarily unavailable sources.
 - A **Template** must have at least one **Template field** before it can be used for extraction.
@@ -577,7 +576,7 @@ _Avoid_: nested field limit, table array field limit, max table fields
 
 ## Processing implementations
 
-The **Go document processor** executes Document processing stages through a private durable adapter. Bun remains the owner of Workspace product data and public API behavior. ADR-0019 revises the single-runtime execution boundary; Template binding, split-plan, accounting, retention and recovery rules above apply to the Go processor and its Bun adapter. ADR-0020 adds durable local Source views and bounded reuse of packet pixels by children. ADR-0021 adds bounded render/encode overlap. ADR-0022 makes Go the sole background processor and removes unsuccessful intake/result experiments; the SQLite acceptance and result/accounting transaction remains authoritative. ADR-0023 replaces PDF.js rendering in the Go processor with isolated PDFium workers and removes redundant adapter round trips. ADR-0024 moves subset materialization to the same PDFium workers and lets the completion call reacquire the local permit. ADR-0025 makes PDFium the only PDF engine: upload inspection, previews, blank-page checks and the API's own rendering use the same isolated workers.
+The **Go document processor** executes Document processing stages through a private durable adapter. Bun remains the owner of Workspace product data and public API behavior. ADR-0019 revises the single-runtime execution boundary; Template binding, split-plan, accounting, retention and recovery rules above apply to the Go processor and its Bun adapter. ADR-0020 adds Source views and bounded reuse of packet pixels by children. Durable views and their backing Sources now live in object storage. ADR-0021 adds bounded render/encode overlap. ADR-0022 makes Go the sole background processor. PostgreSQL transactions now own acceptance, results and accounting. ADR-0023 replaces PDF.js rendering in the Go processor with isolated PDFium workers and removes redundant adapter round trips. ADR-0024 moves subset materialization to the same PDFium workers and lets the completion call reacquire the local permit. ADR-0025 makes PDFium the only PDF engine: upload inspection, previews, blank-page checks and the API's own rendering use the same isolated workers.
 
 ## Relationships
 

@@ -2,7 +2,8 @@ import { createLocalWorkspaceProductStore, createTestProductDirectory, testProdu
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { readObjectResponse, responseError, readUserResponse } from "./testing/responseFixture";
 
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

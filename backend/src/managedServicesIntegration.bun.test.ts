@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
-import { readLocalConfiguration } from "./localConfiguration";
 import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createLocalPostgresTelemetry, postgresTelemetryMigration } from "./localPostgresTelemetry";
@@ -11,19 +10,21 @@ import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
-const { auth, postgresUrl, objectStorage } = readLocalConfiguration();
+import { requireTestServices } from "./testing/installationObjectStorage";
 
-test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can persist a Better Auth session and Workspace membership", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
-  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 2);
+const { auth, postgresUrl, objectStorage } = requireTestServices();
+
+test("the restricted PostgreSQL role can persist a Better Auth session and Workspace membership", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret, 2);
 
   try {
-    await migratePostgresInstallation(fixture.url, auth.secret!, {});
-    await migratePostgresInstallation(fixture.url, auth.secret!, {});
+    await migratePostgresInstallation(fixture.url, auth.secret, {});
+    await migratePostgresInstallation(fixture.url, auth.secret, {});
 
     const accounts = betterAuth({
       database: app,
-      secret: auth.secret!,
+      secret: auth.secret,
       baseURL: "http://localhost:8787",
       emailAndPassword: { enabled: true },
     });
@@ -114,9 +115,9 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
   }
 });
 
-test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports private test schemas", async () => {
-  await checkPostgres(postgresUrl!);
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+test("managed PostgreSQL uses a Unix socket and supports private test schemas", async () => {
+  await checkPostgres(postgresUrl);
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
 
   try {
     const connected = await fixture.pool.query<{ socket: boolean; superuser: string }>(
@@ -132,8 +133,8 @@ test.skipIf(!postgresUrl)("managed PostgreSQL uses a Unix socket and supports pr
   }
 });
 
-test.skipIf(!postgresUrl)("the PostgreSQL pool respects the machine cap and leaves server headroom", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+test("the PostgreSQL pool respects the machine cap and leaves server headroom", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
 
   try {
     const { rows: [settings] } = await fixture.pool.query<{ name: string; setting: string }>(
@@ -149,8 +150,8 @@ test.skipIf(!postgresUrl)("the PostgreSQL pool respects the machine cap and leav
   }
 });
 
-test.skipIf(!postgresUrl)("a checked-out PostgreSQL client can be replaced after its open transaction times out", async () => {
-  const pool = createPostgresPool(postgresUrl!, { max: 1, idleTransactionTimeoutMillis: 100 });
+test("a checked-out PostgreSQL client can be replaced after its open transaction times out", async () => {
+  const pool = createPostgresPool(postgresUrl, { max: 1, idleTransactionTimeoutMillis: 100 });
 
   try {
     const client = await pool.connect();
@@ -170,18 +171,18 @@ test.skipIf(!postgresUrl)("a checked-out PostgreSQL client can be replaced after
   }
 });
 
-test.skipIf(!objectStorage)("RustFS passes the installation storage check and rejects a duplicate conditional PUT", async () => {
-  await checkS3BucketPolicy(objectStorage!);
-  await probeS3SourceStorage(objectStorage!, { writeOnce: true });
+test("RustFS passes the installation storage check and rejects a duplicate conditional PUT", async () => {
+  await checkS3BucketPolicy(objectStorage);
+  await probeS3SourceStorage(objectStorage, { writeOnce: true });
 });
 
-test.skipIf(!postgresUrl || !auth.secret)("PostgreSQL bounds runtime statements and gives migration DDL a larger budget", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+test("PostgreSQL bounds runtime statements and gives migration DDL a larger budget", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
   const shortDeadline = createPostgresPool(fixture.url, { max: 1, queryTimeoutMillis: 500, idleTransactionTimeoutMillis: 2_000 });
 
   try {
     await expect(shortDeadline.query("SELECT pg_sleep(2)")).rejects.toMatchObject({ code: "57014" });
-    await runPostgresMigrations(fixture.url, auth.secret!, [{
+    await runPostgresMigrations(fixture.url, auth.secret, [{
       version: 1,
       async up(client) {
         expect((await client.query(`SELECT current_setting('statement_timeout') AS statement,
@@ -193,7 +194,7 @@ test.skipIf(!postgresUrl || !auth.secret)("PostgreSQL bounds runtime statements 
 
     try {
       await blocked.query("BEGIN; LOCK TABLE migration_lock_target IN ACCESS SHARE MODE");
-      await expect(runPostgresMigrations(fixture.url, auth.secret!, [{
+      await expect(runPostgresMigrations(fixture.url, auth.secret, [{
         version: 2,
         async up(client) {
           // The shared fixture database serializes migrations across test schemas.
@@ -211,9 +212,9 @@ test.skipIf(!postgresUrl || !auth.secret)("PostgreSQL bounds runtime statements 
   }
 }, 12_000);
 
-test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforce reads, writes and references", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
-  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+test("scoped PostgreSQL transactions enforce reads, writes and references", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret, 1);
 
   try {
     const migrations: PostgresMigration[] = [{
@@ -238,8 +239,8 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
     }];
 
     await Promise.all([
-      runPostgresMigrations(fixture.url, auth.secret!, migrations),
-      runPostgresMigrations(fixture.url, auth.secret!, migrations),
+      runPostgresMigrations(fixture.url, auth.secret, migrations),
+      runPostgresMigrations(fixture.url, auth.secret, migrations),
     ]);
 
     await withWorkspaceCleanupTransaction(app, "first", async (client) => {
@@ -273,9 +274,9 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
   }
 });
 
-test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail and analytics use shared PostgreSQL state", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
-  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+test("installation settings, captured mail and analytics use shared PostgreSQL state", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret, 1);
 
   const environment = {
     DOCUMENT_EXTRACTION_POSTGRES_URL: fixture.url.href,
@@ -284,7 +285,7 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
   };
 
   try {
-    await migratePostgresInstallation(fixture.url, auth.secret!, environment);
+    await migratePostgresInstallation(fixture.url, auth.secret, environment);
     await fixture.pool.query(`
       UPDATE installation_settings SET settings = settings || '{"FUTURE_SETTING":{"mode":"next"}}'::jsonb WHERE id = 1
     `);
@@ -330,12 +331,12 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
 });
 
 // This case exercises RLS on every table and runs the full durable erase and VACUUM pass.
-test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualified reads to one Workspace", async () => {
-  const fixture = await createPostgresSchemaFixture(postgresUrl!);
-  const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);
+test("every product table filters unqualified reads to one Workspace", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl);
+  const app = createApplicationPostgresPool(fixture.url, auth.secret, 1);
 
   try {
-    await runPostgresMigrations(fixture.url, auth.secret!, [postgresWorkspaceProductMigration]);
+    await runPostgresMigrations(fixture.url, auth.secret, [postgresWorkspaceProductMigration]);
 
     for (const workspaceId of ["first", "second"]) {
       await withWorkspaceCleanupTransaction(app, workspaceId, (client) => client.query(`

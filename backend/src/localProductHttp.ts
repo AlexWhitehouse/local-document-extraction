@@ -131,7 +131,8 @@ export async function handleTemplateGeneration({
       return errorResponse(500, "template_generation_failed", "Template generation failed. Please try again.");
     } finally {
       if (temporaryPath) await rm(temporaryPath, { force: true });
-      await releaseStagedObject?.().catch(() => {});
+      await releaseStagedObject?.().catch((error) =>
+        console.warn("Could not release staged Template generation upload", { workspaceId: workspace.id, error }));
     }
   });
 }
@@ -625,7 +626,8 @@ export async function handleLocalDocumentSubmission({
           });
         } finally {
           if (temporaryPath) await rm(temporaryPath, { force: true });
-          await releaseStagedObject?.().catch(() => {});
+          await releaseStagedObject?.().catch((error) =>
+            console.warn("Could not release staged Document submission", { workspaceId, error }));
         }
       } catch (error) {
         if (error instanceof SourceStorageUnavailableError || error instanceof SourceObjectUnavailableError) {

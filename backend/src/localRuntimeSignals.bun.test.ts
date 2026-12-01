@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { testServiceConfigurationFile } from "./testing/installationObjectStorage";
+import { testServiceConfigurationFile } from "./testing/testServicesConfigPath";
 
 const entrypoint = resolve(import.meta.dir, "server.ts");
 

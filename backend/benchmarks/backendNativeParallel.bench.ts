@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-import { backendTestCommand } from "../scripts/runBackendTests";
+import { backendTestCommand, backendTestSchemaCache } from "../scripts/runBackendTests";
 
 const workerCounts = [2, 4];
 
@@ -17,7 +17,7 @@ console.log(`- Runtime: Bun ${Bun.version} (${Bun.revision})`);
 
 console.log(`- Platform: ${process.platform} ${process.arch}`);
 
-console.log("- Scope: isolated native files excluding the serial real-process smoke");
+console.log("- Scope: isolated native files excluding the real-process smoke and services suites");
 
 console.log("- Retries: 0\n");
 
@@ -40,10 +40,13 @@ async function measureLane(workers: number): Promise<{
 }> {
   const startedAt = performance.now();
 
+  await using cache = await backendTestSchemaCache();
+
   const child = Bun.spawn(
-    backendTestCommand({ smoke: "exclude", args: [`--parallel=${workers}`] }),
+    backendTestCommand({ smoke: "exclude", repeatServices: false, args: [`--parallel=${workers}`] }),
     {
       cwd: new URL("..", import.meta.url).pathname,
+      env: { ...process.env, BACKEND_TEST_SCHEMA_CACHE_DIR: cache.directory },
       stderr: "pipe",
       stdout: "pipe",
       timeout: 120_000,

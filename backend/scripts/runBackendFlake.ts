@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve } from "node:path";
 
 import { discoverSensitiveValues, sanitizeArtifact, sanitizedTestEnvironment } from "./backendTestEvidence";
-import { backendTestCommand } from "./runBackendTests";
+import { backendTestCommand, backendTestSchemaCache } from "./runBackendTests";
 
 const backendDirectory = resolve(import.meta.dir, "..");
 
@@ -22,15 +22,18 @@ console.log(`Backend flake seed: ${seed}`);
 
 console.log(`Reproduce: ${reproduction}`);
 
+await using cache = await backendTestSchemaCache();
+
 const child = Bun.spawn(
   backendTestCommand({
     smoke: "exclude",
     noEnvFile: true,
+    repeatServices: false,
     args: ["--only-failures", "--parallel=2", "--randomize", `--seed=${seed}`, `--rerun-each=${reruns}`],
   }),
   {
     cwd: backendDirectory,
-    env: sanitizedTestEnvironment(),
+    env: sanitizedTestEnvironment({ BACKEND_TEST_SCHEMA_CACHE_DIR: cache.directory }),
     stderr: "pipe",
     stdout: "pipe",
   },

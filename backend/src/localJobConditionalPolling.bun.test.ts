@@ -4,7 +4,8 @@ import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse, readUserResponse, readJobAdmission } from "./testing/responseFixture";
 
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

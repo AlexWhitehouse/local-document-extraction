@@ -89,7 +89,9 @@ export function createEvaluationStaging(stateDirectory: string, purpose: Evaluat
         if (!entry.isFile() || !/^[a-f0-9-]{36}\.upload$/.test(entry.name)) continue;
         const path = join(directory, entry.name);
 
-        if (!owned.has(path)) await remove(path).catch(() => {});
+        if (!owned.has(path)) {
+          await remove(path).catch((error) => console.warn("Could not remove orphaned Evaluation staging file", { purpose, error }));
+        }
       }
     },
   };

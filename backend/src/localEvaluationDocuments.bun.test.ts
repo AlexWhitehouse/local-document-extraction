@@ -6,7 +6,8 @@ import { jsonArray, jsonText } from "./testing/jsonFixture";
 import { isNumber, isString, type JsonValue } from "../../shared/json";
 import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
