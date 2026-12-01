@@ -107,7 +107,7 @@ test("relocation authenticates the machine and key, stages the new configuration
   }
 });
 
-test("concurrent starts read a complete machine identity and a configured identity replaces it", async () => {
+test("concurrent starts read a complete machine identity and a configured identity needs no sidecar", async () => {
   const state = await mkdtemp(join(tmpdir(), "relocation-machine-id-"));
 
   try {
@@ -124,8 +124,9 @@ test("concurrent starts read a complete machine identity and a configured identi
 
     const configFile = join(state, "config-0.env");
     const configured = crypto.randomUUID();
+    const generated = await readInstallationMachineId(configFile);
     expect(await installationMachineId(configFile, configured)).toBe(configured);
-    expect(await readInstallationMachineId(configFile)).toBe(configured);
+    expect(await readInstallationMachineId(configFile)).toBe(generated);
     expect(await installationMachineId(undefined, configured)).toBe(configured);
     await writeFile(configFile + ".machine-id", "invalid");
     await expect(readInstallationMachineId(configFile)).rejects.toThrow("machine ID is invalid");
