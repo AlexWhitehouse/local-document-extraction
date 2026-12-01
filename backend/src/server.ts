@@ -274,7 +274,7 @@ const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl
 
 const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
 
-const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);
+const telemetry = createLocalPostgresTelemetry(applicationPostgres);
 
 const localAuth = await createLocalAuthRuntime({
   ...configuration.auth,
@@ -282,7 +282,7 @@ const localAuth = await createLocalAuthRuntime({
   email: configuration.email,
   pool: applicationPostgres,
   stateDirectory,
-  storeMail: telemetry?.captureMail,
+  storeMail: telemetry.captureMail,
 });
 
 const backgroundWork = createLocalRuntimeBackgroundWork();
@@ -344,7 +344,7 @@ function refreshMachineState() {
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
 const localProductAnalytics = configuration.analyticsEnabled
-  ? createLocalProductAnalytics({ stateDirectory, appendWorkspace: telemetry?.appendAnalytics })
+  ? createLocalProductAnalytics({ appendWorkspace: telemetry.appendAnalytics })
   : undefined;
 
 localAuth.invitationEmails.setAnalytics(localProductAnalytics);

@@ -1,8 +1,7 @@
 import { isJsonObject, isString, parseJson, type JsonValue } from "../../shared/json";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import { sanitizeConsoleText } from "./browserEvidence";
 import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
@@ -146,7 +145,6 @@ export async function startRuntimeHarness({
         expectedPath: "/api/auth/verify-email",
         controlOrigin: payload.controlOrigin,
         origin: payload.origin,
-        stateDirectory: payload.stateDirectory,
         type: "account_email_verification",
       }),
     waitForPasswordResetMail: (email: string) =>
@@ -156,7 +154,6 @@ export async function startRuntimeHarness({
         controlOrigin: payload.controlOrigin,
         pathMatch: "prefix",
         origin: payload.origin,
-        stateDirectory: payload.stateDirectory,
         type: "account_password_reset",
       }),
     waitForInvitationMail: (email: string) =>
@@ -166,7 +163,6 @@ export async function startRuntimeHarness({
         controlOrigin: payload.controlOrigin,
         pathMatch: "prefix",
         origin: payload.origin,
-        stateDirectory: payload.stateDirectory,
         type: "workspace_invitation",
       }),
     async endInvitationEmailCooldown(): Promise<void> {
@@ -197,18 +193,15 @@ async function waitForTransactionalMail({
   expectedPath,
   origin,
   pathMatch = "exact",
-  stateDirectory,
   type,
 }: {
   controlOrigin: string;
   email: string;
   expectedPath: string;
   origin: string;
-  stateDirectory: string;
   type: "account_email_verification" | "account_password_reset" | "workspace_invitation";
   pathMatch?: "exact" | "prefix";
 }): Promise<{ actionUrl: string }> {
-  const mailDirectory = join(stateDirectory, "mail");
   const deadline = Date.now() + 10_000;
   const mailUrl = new URL(runtimeHarnessProtocol.mailPath, controlOrigin);
   mailUrl.searchParams.set("recipient", email);
@@ -216,9 +209,9 @@ async function waitForTransactionalMail({
 
   while (Date.now() < deadline) {
     const response = await fetch(mailUrl);
-    const records = response.status === 501 ? await readMailFiles(mailDirectory) : parseJson(await response.text());
+    const records = parseJson(await response.text());
 
-    if (!Array.isArray(records)) throw new Error(`Couldn't read captured mail (${response.status})`);
+    if (!response.ok || !Array.isArray(records)) throw new Error(`Couldn't read captured mail (${response.status})`);
 
     for (const record of records) {
       if (!isJsonObject(record) || record.type !== type || (record.to ?? record.recipient) !== email) continue;
@@ -236,19 +229,6 @@ async function waitForTransactionalMail({
   }
 
   throw new Error(`Timed out waiting for isolated ${type} mail`);
-}
-
-async function readMailFiles(directory: string) {
-  const files = await readdir(directory).catch(() => []);
-  const records: JsonValue[] = [];
-
-  for (const file of files.filter((value) => value.endsWith(".jsonl")).sort()) {
-    const content = await readFile(join(directory, file), "utf8");
-
-    for (const line of content.trim().split("\n").filter(Boolean)) records.push(parseJson(line));
-  }
-
-  return records;
 }
 
 function validateReadyPayload(candidate: JsonValue): RuntimeHarnessReady {

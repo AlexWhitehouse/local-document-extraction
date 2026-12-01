@@ -50,7 +50,6 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
 
   const productAnalytics = createLocalProductAnalytics({
     now: () => new Date("2026-07-10T12:00:00.000Z"),
-    stateDirectory,
     appendWorkspace: createLocalPostgresTelemetry(database.pool).appendAnalytics,
   });
 

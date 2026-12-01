@@ -1,8 +1,3 @@
-import { constants } from "node:fs";
-import { open } from "node:fs/promises";
-import { join } from "node:path";
-import { assertRegularStateFile, ensurePrivateStateDirectory } from "./localStatePaths";
-
 export type LocalMailAddress = string | { email: string; name?: string };
 
 export type LocalMailMessage = {
@@ -25,13 +20,11 @@ export type LocalMailLogger = {
 };
 
 export function createLocalMailSink({
-  directory,
-  write = (mail) => writeLocalMail(directory, mail),
+  write,
   logger = console,
   now = () => new Date(),
 }: {
-  directory: string;
-  write?: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
+  write: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
   logger?: LocalMailLogger;
   now?: () => Date;
 }): LocalMailSink {
@@ -61,19 +54,4 @@ export function createLocalMailSink({
       );
     },
   };
-}
-
-async function writeLocalMail(directory: string, mail: CapturedLocalMail) {
-  await ensurePrivateStateDirectory(directory, { recursive: true });
-  const path = join(directory, `${mail.occurred_at.slice(0, 10)}.jsonl`);
-  await assertRegularStateFile(path);
-
-  const file = await open(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-
-  try {
-    await file.chmod(0o600);
-    await file.writeFile(`${JSON.stringify(mail)}\n`, "utf8");
-  } finally {
-    await file.close();
-  }
 }

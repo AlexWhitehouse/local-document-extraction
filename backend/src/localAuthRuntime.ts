@@ -1,5 +1,4 @@
 import { createWorkspaceInvitationEmails, type WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
-import { join } from "node:path";
 import type { Pool } from "pg";
 import { postgresDatabase } from "./postgresConnection";
 
@@ -45,19 +44,18 @@ export async function createLocalAuthRuntime({
   googleClientId?: string;
   googleClientSecret?: string;
   logger?: LocalMailLogger & { error(message: string, cause: unknown): void };
-  storeMail?: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
+  storeMail: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
   stateDirectory: string;
   pool: Pool;
   secret: string;
   email?: LocalEmailConfiguration;
 }): Promise<LocalAuthRuntime> {
-  const mailDirectory = join(stateDirectory, "mail");
   await ensureLocalStateDirectories(stateDirectory);
   const database = postgresDatabase(pool);
 
   const mailSink = email.provider === "cloudflare"
     ? createCloudflareMailSink({ accountId: email.cloudflareAccountId ?? "", apiToken: email.cloudflareApiToken ?? "" })
-    : createLocalMailSink({ directory: mailDirectory, logger, write: storeMail });
+    : createLocalMailSink({ logger, write: storeMail });
 
   const auth = await createLocalAuth({
     ...settings,

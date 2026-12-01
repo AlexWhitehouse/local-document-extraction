@@ -18,8 +18,6 @@ test("startup protects new and existing state without erasing user data", async 
     for (const relative of [
       "",
       "data",
-      "mail",
-      "analytics",
     ]) {
       expect((await stat(join(state, relative))).mode & 0o777).toBe(0o700);
     }

@@ -11,8 +11,6 @@ export async function ensureLocalStateDirectories(stateDirectory: string): Promi
 
   for (const directory of [
     "data",
-    "mail",
-    "analytics",
   ]) {
     await ensurePrivateStateDirectory(resolve(stateDirectory, directory));
   }
