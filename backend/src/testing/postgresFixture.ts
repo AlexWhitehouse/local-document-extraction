@@ -1,12 +1,12 @@
 import { createPostgresPool } from "../postgresConnection";
 
-/** Private search path for a test file. Use one fixture per file and close it after the suite. */
-export async function createPostgresSchemaFixture(connection: URL) {
+/** Private search path and ownership for a fixture's database state. */
+export async function createPostgresSchemaFixture(connection: URL, restore?: (schema: string) => string) {
   const admin = createPostgresPool(connection, { max: 1 });
   const schema = `test_${crypto.randomUUID().replaceAll("-", "")}`;
 
   try {
-    await admin.query(`CREATE SCHEMA ${schema}`);
+    await admin.query(restore?.(schema) ?? `CREATE SCHEMA ${schema}`);
   } catch (error) {
     await admin.end();
     throw error;
@@ -16,16 +16,14 @@ export async function createPostgresSchemaFixture(connection: URL) {
   url.searchParams.set("options", `-c search_path=${schema}`);
   const pool = createPostgresPool(url);
 
-  return {
-    url,
-    pool,
-    async close() {
-      try {
-        await pool.end();
-        await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-      } finally {
-        await admin.end();
-      }
-    },
-  };
+  async function close() {
+    try {
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    } finally {
+      await admin.end();
+    }
+  }
+
+  return { url, schema, pool, close, [Symbol.asyncDispose]: close };
 }
