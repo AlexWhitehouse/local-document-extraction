@@ -3,6 +3,7 @@ import { parseEnv } from "node:util";
 import { readLocalConfiguration } from "../localConfiguration";
 import { migratePostgresInstallation } from "../localPostgresMigrations";
 import { createApplicationPostgresPool, postgresDatabase } from "../postgresConnection";
+import { testInstallationSecrets } from "./installationSecrets";
 import { createPostgresSchemaFixture } from "./postgresFixture";
 
 async function testPostgresConfiguration() {
@@ -31,7 +32,10 @@ export async function createTestControlDatabase(environment: NodeJS.ProcessEnv =
   const fixture = await createPostgresSchemaFixture(postgresUrl);
 
   try {
-    await migratePostgresInstallation(fixture.url, secret, environment);
+    // Provider secrets are sealed during migration, as the runtime started by the fixture would read them.
+    await migratePostgresInstallation(fixture.url, secret, {
+      MODEL_CREDENTIAL_KEY: testInstallationSecrets.MODEL_CREDENTIAL_KEY, ...environment,
+    });
   } catch (error) {
     await fixture.close();
     throw error;
