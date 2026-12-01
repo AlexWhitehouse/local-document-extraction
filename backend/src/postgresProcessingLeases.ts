@@ -264,9 +264,9 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         // before inspecting deletion intents or extending any lease.
         const workspaces = await tx.all<{ id: string }>(
           `SELECT w.id FROM workspaces w WHERE w.id IN (
-             SELECT workspace_id FROM document_packets WHERE claim_token = ANY($1::uuid[])
-             UNION SELECT workspace_id FROM jobs WHERE claim_token = ANY($1::uuid[])
-           ) ORDER BY w.id FOR KEY SHARE`, tokens,
+             SELECT workspace_id FROM document_packets WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[])
+             UNION SELECT workspace_id FROM jobs WHERE claimed_by = $1 AND claim_token = ANY($2::uuid[])
+           ) ORDER BY w.id FOR KEY SHARE`, machineId, tokens,
         );
 
         const workspaceIds = workspaces.map(({ id }) => id);
