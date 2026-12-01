@@ -399,7 +399,11 @@ test("a local store without an opener reports missing retained evidence", async 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
   await using database = await createTestControlDatabase();
   const manifest = createLocalSourceObjectManifest(database);
-  const key = "retained-job-a";
+  const namespace = await manifest.namespace();
+  const key = `${namespace}/workspaces/workspace_a/jobs/job_a/retained.png`;
+  await database.seedWorkspaces("workspace_a");
+  await manifest.prepare({ objectKey: key, destinationId: "installation", workspaceId: "workspace_a", ownerKind: "job", ownerId: "job_a" });
+  await manifest.link({ objectKey: key, workspaceId: "workspace_a" });
   let missing = true;
   const reading = Promise.withResolvers<void>();
   let streams = 0;
@@ -415,7 +419,7 @@ test("remote evidence releases its read slot after a failed open, a probe and an
       secretAccessKey: "test-secret",
     },
     manifest,
-    namespace: await manifest.namespace(),
+    namespace,
     maxConcurrentReads: 1,
     createStore: () => ({
       put: async () => {},

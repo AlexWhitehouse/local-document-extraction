@@ -53,6 +53,7 @@ export type LocalSourceFileStore = {
     jobId: string;
     mimeType: string;
     bytes: ArrayBuffer | Uint8Array;
+    localPath?: string;
     destinationKey?: string;
   }): Promise<string>;
 };

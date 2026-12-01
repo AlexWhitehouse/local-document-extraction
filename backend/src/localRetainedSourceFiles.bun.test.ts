@@ -130,10 +130,10 @@ test("a retained original is streamed back byte-for-byte with safe download head
     sourceFileStore: (stateDirectory) => {
       const store = createLocalSourceFileStore({ stateDirectory });
 
-      return { ...store, open: async (key, workspaceId) => {
+      return { ...store, open: async (key) => {
         reads += 1;
 
-        return store.open!(key, workspaceId);
+        return store.open!(key);
       } };
     },
   });

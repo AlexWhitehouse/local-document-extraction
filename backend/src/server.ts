@@ -584,7 +584,6 @@ const localEvaluations = createLocalEvaluations({
   retryDelayMs: extractionRetryDelayMs,
   onGatewayOutcome: localResourceController.recordGatewayOutcome,
   libraryDocuments: localEvaluationDocuments.sources,
-  sourceStaging: localSourceFiles.staging,
 });
 
 const application = createLocalApplication({

@@ -1,4 +1,3 @@
-import type { SourceStaging } from "./sourceFileStore";
 import { DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from "./localConfiguration";
 import {
   isJsonObject,
@@ -31,7 +30,7 @@ import { createEvaluationStaging } from "./localEvaluationStaging";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import type { LocalExtractionQueue, LocalTransientProcessingCapacity } from "./localExtractionQueue";
-import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import {
@@ -223,7 +222,6 @@ export function createLocalEvaluations({
   remove = (path: string) => rm(path, { force: true }),
   onGatewayOutcome,
   libraryDocuments,
-  sourceStaging,
   actions,
   runWithProcessingPermit = (_workspaceId, _waitSignal, _capacity, work) => work(),
   deletionPollMs = 2000,
@@ -240,7 +238,6 @@ export function createLocalEvaluations({
   remove?: (path: string) => Promise<void>;
   onGatewayOutcome?: (outcome: "failed" | "success" | "throttled" | "timeout") => void;
   libraryDocuments?: EvaluationDocumentSourceAccess;
-  sourceStaging?: SourceStaging;
   actions: ReturnType<typeof createPostgresEvaluationActions>;
   runWithProcessingPermit?: RunWithProcessingPermit;
   deletionPollMs?: number;
@@ -301,9 +298,7 @@ export function createLocalEvaluations({
       for (const abandon of abandonments) abandon();
     },
     async handle(request: Request): Promise<Response> {
-      let releaseStagedObject: (() => Promise<void>) | undefined;
       let path: string | undefined;
-      let stagedObjectKey: string | undefined;
       let transferred = false;
       let finishSubmission: (() => Promise<void>) | undefined;
       let finishActionRun: (() => Promise<void>) | undefined;
@@ -438,14 +433,11 @@ export function createLocalEvaluations({
               request: new Request(request, { signal }),
               stateDirectory,
               purpose: "evaluation",
-              staging: sourceStaging && { store: sourceStaging, workspaceId },
               maxSourceFileBytes: maxBytes,
             }),
           );
 
           path = upload.source.temporaryPath;
-          stagedObjectKey = upload.source.stagedObjectKey;
-          releaseStagedObject = upload.source.releaseStagedObject;
           mimeType = upload.source.mimeType;
 
           try {
@@ -540,11 +532,8 @@ export function createLocalEvaluations({
         }
 
         const sourcePath = path!;
-        const source = { temporaryPath: sourcePath, stagedObjectKey };
-        const restoreSource = () => restoreStagedSource(source, workspace.id, sourceStaging);
 
         if (mimeType! === "application/pdf") {
-          await restoreSource();
           await countPdfSourceFilePages(sourcePath, request.signal);
         }
 
@@ -617,7 +606,6 @@ export function createLocalEvaluations({
 
           try {
             await remove(sourcePath);
-            await releaseStagedObject?.();
             cleaned = true;
           } catch {
             /* Disconnected streams and failed deletion are settled independently. */
@@ -757,7 +745,6 @@ export function createLocalEvaluations({
                         let usage: ExtractionUsage | null = null;
                         // Receipts stay in memory: evaluation spend is shown per run, never persisted.
                         const receipts: ModelCallUsage[] = [];
-                        const restored = await restoreSource();
 
                         const extracted = await runWithProcessingPermit(workspaceId, waitSignal, capacity, async (leaseSignal) => {
                           if (!await authorized() || await removal()) throw new Error("Evaluation source or access is unavailable");
@@ -787,7 +774,7 @@ export function createLocalEvaluations({
                               },
                             },
                             candidate.fields,
-                            restored,
+                            Bun.file(sourcePath),
                             sourceMimeType,
                             signal,
                             (value) => {
@@ -930,7 +917,6 @@ export function createLocalEvaluations({
         if (!transferred) {
           if (finishSubmission) await releaseReservation(finishSubmission);
           await finishActionRun?.().catch(() => {});
-          await releaseStagedObject?.().catch(() => {});
         }
 
         if (path && !transferred) {

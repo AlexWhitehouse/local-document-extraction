@@ -17,6 +17,9 @@ import { testWorkspaceModelConfiguration } from "./testing/workspaceModelFixture
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createInstallationSourceFiles } from "./installationSourceFiles";
+import { startFakeS3Server } from "./testing/fakeS3Server";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 
@@ -30,7 +33,8 @@ afterEach(async () => {
 
 const time = "2026-10-02T18:00:00.000Z";
 
-async function fixture() {
+async function fixture(createSourceFiles: (stateDirectory: string) => LocalSourceFileStore =
+  (stateDirectory) => createLocalSourceFileStore({ stateDirectory })) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "processing-api-")),
     workspaceId = "workspace_a";
 
@@ -61,7 +65,7 @@ async function fixture() {
   });
 
 
-  const sourceFileStore = createLocalSourceFileStore({ stateDirectory }),
+  const sourceFileStore = createSourceFiles(stateDirectory),
     scheduled: LocalQueuedExtractionJob[] = [];
 
   const workspace = workspaceFixture({
@@ -157,7 +161,7 @@ async function fixture() {
     extract: async () => [],
   });
 
-  return { store, processingSettings, request, sessionRequest, send, submit, scheduled, sourceFileStore, runner };
+  return { store, processingSettings, request, sessionRequest, send, submit, scheduled, sourceFileStore, runner, workspaceId };
 }
 
 test("admission requires ID or tags, normalizes scope, rejects overrides and never falls back from an explicit invalid ID", async () => {
@@ -221,7 +225,17 @@ test("manual routing holds preserve preview source and resolve the same job with
 });
 
 test("page selection validates before acceptance and creates the real subset with splitting disabled", async () => {
-  const f = await fixture();
+  const fake = startFakeS3Server();
+  cleanups.push(fake.stop);
+
+  const f = await fixture((stateDirectory) => createInstallationSourceFiles({
+    stateDirectory, namespace: "page-selection",
+    configuration: {
+      endpoint: fake.endpoint, bucket: "sources", region: "us-east-1", accessKeyId: "test", secretAccessKey: "test",
+      prefix: "", forcePathStyle: true,
+    },
+  }));
+
   await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
 
   for (const pages of ["[]", "[1,1]", "[0]", "[4]", "[1.5]"])
@@ -234,8 +248,13 @@ test("page selection validates before acceptance and creates the real subset wit
 
   const job = (await f.store.getExtractionJobSummary(job_id))!;
   expect(job).toMatchObject({ source_file_page_count: 2, source_pages: [1, 3], template_id: "tpl_invoice" });
-  const bytes = await f.sourceFileStore.read((await f.store.getProcessingSource(job_id))!.source_file_key);
-  const pdf = await PDFDocument.load(bytes!);
+  expect(fake.state.puts).toBe(1);
+  expect(fake.state.deleteRequests).toBe(0);
+  fake.state.down = true;
+  const source = (await f.store.getProcessingSource(job_id))!;
+  const pinned = await f.sourceFileStore.openForRead!(source.source_file_key, f.workspaceId);
+  const pdf = await PDFDocument.load(await pinned!.file.arrayBuffer());
+  pinned!.release();
   expect(pdf.getPages().map((page) => page.getWidth())).toEqual([101, 103]);
   expect(await f.store.listDocumentPackets()).toEqual([]);
 });
@@ -375,7 +394,7 @@ test("smart splitting captures workspace policy, holds without children, preview
   expect((await f.request(`/packets/${packet.packet_id}`, "DELETE")).status).toBe(200);
   expect((await f.store.getExtractionJobCounts()).total).toBe(0);
 
-  for (const slot of slots) expect(await f.sourceFileStore.read(slot.source_file_key!)).toBeNull();
+  for (const slot of slots) expect(await f.sourceFileStore.read(slot.source_file_key!, f.workspaceId)).toBeNull();
   expect((await f.request(`/packets/${packet.packet_id}`)).status).toBe(404);
 });
 

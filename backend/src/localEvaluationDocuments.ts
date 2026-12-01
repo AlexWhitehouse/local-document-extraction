@@ -26,7 +26,7 @@ import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import type { EvaluationDocumentSourceAccess } from "./localEvaluations";
 import { createEvaluationStaging, evaluationStagingDirectory } from "./localEvaluationStaging";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
+import { LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES, parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalWorkspace, LocalWorkspaceControl } from "./localWorkspaceControl";
@@ -208,7 +208,6 @@ export function createLocalEvaluationDocuments({
     return access.run({ workspaceId, mode: "create" }, async ({ store, signal: workspaceSignal }) => {
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
       let temporaryPath: string | null = null;
-      let releaseStagedObject: (() => Promise<void>) | undefined;
 
       try {
         const upload = await staging.stageUpload(() =>
@@ -216,16 +215,14 @@ export function createLocalEvaluationDocuments({
             request: new Request(request, { signal }),
             stateDirectory,
             purpose: "evaluation-document",
-            staging: sourceFileStore.staging && { store: sourceFileStore.staging, workspaceId },
             maxSourceFileBytes: workspace.max_source_file_bytes ?? maxSourceFileBytes,
           }),
         );
 
         temporaryPath = upload.source.temporaryPath;
-        releaseStagedObject = upload.source.releaseStagedObject;
 
         const metadata = parseSaveMetadata(upload.metadata!);
-        const file = await restoreStagedSource(upload.source, workspaceId, sourceFileStore.staging);
+        const file = Bun.file(temporaryPath);
         const bytes = await file.arrayBuffer();
         const sourceName = upload.source.name.trim() || null;
         const mimeType = upload.source.mimeType;
@@ -258,7 +255,7 @@ export function createLocalEvaluationDocuments({
           );
         }
 
-        const pageCount = await countLocalSourceFilePages(mimeType, bytes, signal);
+        const pageCount = await countLocalSourceFilePages(mimeType, temporaryPath, signal);
         signal.throwIfAborted();
 
         const documentId = newId("evd");
@@ -377,7 +374,6 @@ export function createLocalEvaluationDocuments({
           staging.release(temporaryPath);
         }
 
-        await releaseStagedObject?.().catch(() => {});
       }
       // Every exit releases the held bucket, including replays, rejections and failed uploads.
     }).finally(() => destination?.release());
