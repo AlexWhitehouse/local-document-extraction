@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createLocalExtractionRunner as createRunner, type TestRunnerOptions } from "./productRuntimeFixture";
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createTestSourceStorage } from "./installationSourceFilesFixture";
+import type { LocalSourceFileStore } from "../sourceFileStore";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
 import { runExtraction, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
@@ -35,26 +36,15 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
   onJobLifecycleChange?: GoProcessingOptions["notify"];
   onGatewayOutcome?: GoProcessingOptions["outcome"];
 }) {
-  const sourceFiles: LocalSourceFileStore = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory: input.stateDirectory });
+  const sourceFiles: LocalSourceFileStore = input.sourceFileStore ?? createTestSourceStorage(input.stateDirectory).files;
 
   return createRunner({ ...input, execute: async (context) => {
     const root = join(input.stateDirectory, "scratch", "active", "submissions");
     await mkdir(root, { recursive: true });
     const directory = await mkdtemp(join(root, "adapter-test-"));
-    const files: LocalSourceFileStore = { ...sourceFiles };
-
-    // Tests with in-memory Source stores still supply a real private file to the adapter.
-    if (!files.resolveProcessingSource) files.resolveProcessingSource = async (key) => {
-      const bytes = await files.read(key, context.job.workspace_id);
-      const path = join(directory, "source");
-
-      if (bytes) await Bun.write(path, bytes);
-
-      return { path, identity: key };
-    };
 
     const session = createGoProcessingSession(context, {
-      stateDirectory: input.stateDirectory, sourceFiles: files, sourceObjects: input.sourceObjects,
+      stateDirectory: input.stateDirectory, sourceFiles, sourceObjects: input.sourceObjects,
       timeoutMs: input.modelGatewayRequestTimeoutMs ?? 120000, retryDelayMs: input.retryDelayMs ?? 0,
       schedule: input.scheduleJob ?? (() => {}), notify: input.onJobLifecycleChange ?? (() => {}),
       outcome: input.onGatewayOutcome ?? (() => {}), productAnalytics: input.productAnalytics,
@@ -113,7 +103,7 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
         };
 
         const metadata = (await context.store.getProcessingSource(context.job.job_id))!;
-        const source = await sourceFiles.open?.(metadata.source_file_key, context.job.workspace_id) ?? Bun.file(task.source);
+        const source = await sourceFiles.open(metadata.source_file_key, context.job.workspace_id) ?? Bun.file(task.source);
         let result: Completion;
 
         for (let retry = 0; ; retry++) {

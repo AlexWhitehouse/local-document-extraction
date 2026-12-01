@@ -37,7 +37,7 @@ describe("local Bun runtime", () => {
 
     await ensureLocalStateDirectories(stateDirectory);
 
-    const directories = ["data", "mail", "analytics"];
+    const directories = ["data"];
 
     await Promise.all(
       directories.map(async (directory) => {

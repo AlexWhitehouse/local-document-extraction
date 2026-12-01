@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
@@ -19,7 +19,7 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
   const database = testProductDatabase(stateDirectory);
   const userId = "owner";
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
   const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];
   const scheduledJobs: string[] = [];

@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { RetryableError } from "./consumer/modelGateway";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import {
   createConfiguredTestProductStore as createLocalWorkspaceProductStore,
   configureTestWorkspace,
@@ -226,7 +226,7 @@ test("runner retries transient model failures within bounds and protects termina
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-runner-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
 
   try {
@@ -328,7 +328,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-delay-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ attempt: number; not_before?: string }> = [];
 
   try {

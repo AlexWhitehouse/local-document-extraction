@@ -741,17 +741,15 @@ export function createPostgresMaintenanceDatabase(ownerUrl: URL, { runtime = fal
 }
 
 /** Maintenance enumerates scopes, then each store works through the restricted app pool. */
-export async function listPostgresProductWorkspaces(ownerUrl: URL, work: "extraction" | "source-cleanup") {
+export async function listPostgresSourceCleanupWorkspaces(ownerUrl: URL) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
-  const query = work === "extraction"
-    ? `SELECT workspace_id FROM jobs WHERE status IN ('queued', 'processing')
-       UNION SELECT workspace_id FROM document_packets WHERE status IN ('queued', 'processing', 'materializing')`
-    : `SELECT workspace_id FROM source_file_deletion_intents
-       UNION SELECT workspace_id FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)`;
-
   try {
-    const result = await pool.query<{ workspace_id: string }>(`${query} ORDER BY workspace_id`);
+    const result = await pool.query<{ workspace_id: string }>(
+      `SELECT workspace_id FROM source_file_deletion_intents
+       UNION SELECT workspace_id FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)
+       ORDER BY workspace_id`,
+    );
 
     return result.rows.map((row) => row.workspace_id);
   } finally {

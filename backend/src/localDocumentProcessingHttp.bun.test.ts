@@ -16,7 +16,7 @@ import { createLocalApplication } from "./localApplication";
 import { testWorkspaceModelConfiguration } from "./testing/workspaceModelFixture";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
 import { startFakeS3Server } from "./testing/fakeS3Server";
 import type { LocalSourceFileStore } from "./sourceFileStore";
@@ -34,7 +34,7 @@ afterEach(async () => {
 const time = "2026-10-02T18:00:00.000Z";
 
 async function fixture(createSourceFiles: (stateDirectory: string) => LocalSourceFileStore =
-  (stateDirectory) => createLocalSourceFileStore({ stateDirectory })) {
+  (stateDirectory) => createTestSourceStorage(stateDirectory).files) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "processing-api-")),
     workspaceId = "workspace_a";
 

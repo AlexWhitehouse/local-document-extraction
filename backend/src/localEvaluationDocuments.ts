@@ -55,16 +55,10 @@ import {
 export type LocalEvaluationDocumentsSnapshot = {
   deletionsCompleted: number;
   failures: number;
-  orphansReclaimed: number;
   lastCompletedAt: string | null;
 };
 
-/** Longer than any save can take, so an in-flight save's original is never treated as abandoned. */
-const ORPHAN_GRACE_MS = 15 * 60_000;
-
 const SWEEP_BATCH_SIZE = 500;
-
-const ORPHAN_BATCH_SIZE = 1_000;
 
 const DEFAULT_PAGE_SIZE = 50;
 
@@ -103,7 +97,7 @@ export function createLocalEvaluationDocuments({
   /** The installation's storage; Workspaces with their own bucket override it for new saves. */
   sourceStorage: LocalSourceStorageConfiguration;
   sourceStorageDestinations?: Pick<LocalSourceStorageDestinations, "current">;
-  sourceObjects?: LocalRetainedSourceObjects;
+  sourceObjects: LocalRetainedSourceObjects;
   stateDirectory: string;
   liveUpdateHub?: Pick<LocalLiveUpdateHub, "broadcastEvaluationDocument">;
   maxSourceFileBytes: number;
@@ -118,12 +112,10 @@ export function createLocalEvaluationDocuments({
   const evaluationDirectory = evaluationStagingDirectory(stateDirectory, "evaluation");
   const storageFor = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
   let activeSweep: Promise<void> | null = null;
-  let orphanCursor: string | null = null;
 
   const snapshot: LocalEvaluationDocumentsSnapshot = {
     deletionsCompleted: 0,
     failures: 0,
-    orphansReclaimed: 0,
     lastCompletedAt: null,
   };
 
@@ -203,10 +195,10 @@ export function createLocalEvaluationDocuments({
     const storage = await storageFor(workspace.id);
     const status = saveStatus(storage, workspace);
     // The bucket is fixed with the decision: this save finishes there even if the settings change meanwhile.
-    const destination = storage.provider === "s3" ? (await sourceObjects?.destinationFor(workspace.id) ?? null) : null;
+    const destination = await sourceObjects.destinationFor(workspace.id) ?? null;
     const workspaceId = workspace.id;
 
-    return access.run({ workspaceId, mode: "create" }, async ({ store, signal: workspaceSignal }) => {
+    return access.run({ workspaceId }, async ({ store, signal: workspaceSignal }) => {
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
       let temporaryPath: string | null = null;
 
@@ -260,47 +252,18 @@ export function createLocalEvaluationDocuments({
         signal.throwIfAborted();
 
         const documentId = newId("evd");
-        let sourceFileKey: string | null = null;
-        let objectKey: string | null = null;
 
-        const release = async () => {
-          if (objectKey) await sourceObjects?.manifest.markDeleting({ objectKey, workspaceId });
+        const objectKey = await publishOriginal({
+          objects: sourceObjects,
+          destination,
+          workspaceId,
+          documentId,
+          mimeType,
+          file: new Blob([bytes]),
+          signal,
+        });
 
-          // A leftover directory is reclaimed by the orphan sweep.
-          if (sourceFileKey)
-            await sourceFileStore.deleteEvaluationDocumentDirectory?.({ workspaceId, documentId }).catch((error) =>
-              console.warn("Could not release uncommitted Evaluation document files", { workspaceId, documentId, error }));
-        };
-
-        if (storage.provider === "s3") {
-          objectKey = await publishOriginal({
-            objects: sourceObjects,
-            destination,
-            workspaceId,
-            documentId,
-            mimeType,
-            file: new Blob([bytes]),
-            signal,
-          });
-        } else {
-          if (!sourceFileStore.promoteEvaluationDocument)
-            throw new SourceUnavailableError("Local library storage is unavailable");
-
-          try {
-            sourceFileKey = await sourceFileStore.promoteEvaluationDocument({
-              workspaceId,
-              documentId,
-              mimeType,
-              temporaryPath,
-            });
-          } catch (error) {
-            console.warn("Evaluation document original could not be saved", error);
-            throw new SourceUnavailableError("The original could not be saved");
-          }
-
-          staging.release(temporaryPath);
-          temporaryPath = null;
-        }
+        const release = () => sourceObjects.manifest.markDeleting({ objectKey, workspaceId });
 
         if (!await current() || signal.aborted) {
           await release();
@@ -321,7 +284,7 @@ export function createLocalEvaluationDocuments({
               source_mime_type: mimeType,
               source_byte_size: bytes.byteLength,
               source_page_count: pageCount,
-              source_file_key: sourceFileKey,
+              source_file_key: null,
               retained_object_key: objectKey,
               reference_json: metadata.referenceJson,
               reference_fields_json: JSON.stringify(referenceFields(reference)),
@@ -344,12 +307,10 @@ export function createLocalEvaluationDocuments({
         }
 
         // The entry transaction is the durable save. Linking only records it for recovery, which links stale entries itself.
-        if (objectKey) {
-          try {
-            await sourceObjects!.manifest.link({ objectKey, workspaceId });
-          } catch (error) {
-            console.warn("Library object manifest link failed; recovery will link it", error);
-          }
+        try {
+          await sourceObjects.manifest.link({ objectKey, workspaceId });
+        } catch (error) {
+          console.warn("Library object manifest link failed; recovery will link it", error);
         }
 
         broadcast(workspaceId, documentId, committed.document.revision);
@@ -399,8 +360,7 @@ export function createLocalEvaluationDocuments({
       return failure(400, "invalid_evaluation_document", "The update could not be read.");
     }
 
-    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      if (!store) return notFound();
+    return access.run({ workspaceId }, async ({ store }) => {
 
       const result = await store.updateEvaluationDocument({
         documentId,
@@ -434,8 +394,7 @@ export function createLocalEvaluationDocuments({
   };
 
   const remove = (workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      if (!store) return notFound();
+    access.run({ workspaceId }, async ({ store }) => {
       const intent = await store.deleteEvaluationDocument({ documentId, deletedAt: nowIso() });
 
       if (!intent) return notFound();
@@ -452,8 +411,8 @@ export function createLocalEvaluationDocuments({
     });
 
   const download = (request: Request, workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const source = await store?.getEvaluationDocumentSource(documentId);
+    access.run({ workspaceId }, async ({ store }) => {
+      const source = await store.getEvaluationDocumentSource(documentId);
 
       if (!source) return notFound();
       const read = await openRetainedSource(source, { sourceObjects, sourceFileStore }, { workspaceId });
@@ -495,8 +454,8 @@ export function createLocalEvaluationDocuments({
     if (cursor === false)
       return failure(400, "invalid_cursor", "The library cursor is invalid or does not match this search.");
 
-    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const candidates = (await store?.listEvaluationDocuments({ cursor, search, limit: limit + 1 })) ?? [];
+    return access.run({ workspaceId }, async ({ store }) => {
+      const candidates = await store.listEvaluationDocuments({ cursor, search, limit: limit + 1 });
       const documents = candidates.slice(0, limit);
       const last = documents.at(-1);
 
@@ -508,8 +467,8 @@ export function createLocalEvaluationDocuments({
   };
 
   const read = (workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const document = await store?.getEvaluationDocument(documentId);
+    access.run({ workspaceId }, async ({ store }) => {
+      const document = await store.getEvaluationDocument(documentId);
 
       return document
         ? respond({ document: summary(document), reference: JSON.parse(document.reference_json) })
@@ -543,53 +502,6 @@ export function createLocalEvaluationDocuments({
     }
   };
 
-  /** Reclaims local originals no committed entry references. Unreadable product data is uncertainty, not proof. */
-  const reclaimOrphans = async (signal?: AbortSignal) => {
-    const before = now() - ORPHAN_GRACE_MS;
-
-    const directories =
-      (await sourceFileStore.listEvaluationDocumentDirectories?.({ limit: ORPHAN_BATCH_SIZE, after: orphanCursor })) ??
-      [];
-
-    // Each sweep resumes where the last stopped, so large libraries are eventually covered.
-    orphanCursor =
-      directories.length < ORPHAN_BATCH_SIZE
-        ? null
-        : `${directories.at(-1)!.workspaceId}/${directories.at(-1)!.documentId}`;
-
-    for (const directory of directories) {
-      signal?.throwIfAborted();
-
-      if (directory.modifiedAtMs > before) continue;
-
-      // Workspace erasure removes a deleted Workspace's files.
-      if (!await workspaceControl.workspaceExists({ workspaceId: directory.workspaceId })) continue;
-      let committed: boolean;
-
-      try {
-        committed = Boolean(await storeFor(directory.workspaceId).getEvaluationDocumentSource(directory.documentId));
-      } catch (error) {
-        snapshot.failures += 1;
-        console.warn("Library orphan recovery could not read Workspace product data", error);
-        continue;
-      }
-
-      if (committed) continue;
-      signal?.throwIfAborted();
-
-      try {
-        await sourceFileStore.deleteEvaluationDocumentDirectory!({
-          workspaceId: directory.workspaceId,
-          documentId: directory.documentId,
-        });
-        snapshot.orphansReclaimed += 1;
-      } catch (error) {
-        snapshot.failures += 1;
-        console.warn("Library orphan cleanup failed; it will be retried", error);
-      }
-    }
-  };
-
   // The code is repeated in a header because HEAD responses carry no body.
   const failure = (
     status: number,
@@ -604,7 +516,7 @@ export function createLocalEvaluationDocuments({
   return {
     sources,
     snapshot: () => ({ ...snapshot }),
-    /** Background recovery: abandoned uploads, unfinished deletion cleanup and uncommitted local originals. */
+    /** Background recovery: abandoned uploads and unfinished deletion cleanup. */
     sweep: (runItem = runUnclaimedScheduledItem, signal?: AbortSignal) => {
       activeSweep ??= (async () => {
         await ready;
@@ -615,7 +527,6 @@ export function createLocalEvaluationDocuments({
         signal?.throwIfAborted();
         await retryDeletions(runItem, signal);
         signal?.throwIfAborted();
-        await reclaimOrphans(signal);
         snapshot.lastCompletedAt = new Date(now()).toISOString();
       })().finally(() => {
         activeSweep = null;
@@ -689,15 +600,6 @@ export function createLocalEvaluationDocuments({
           if (error.code === "workspace_deleting" || error.code === "workspace_invalidated")
             return failure(409, "workspace_deleting", "Workspace deletion is in progress");
 
-          if (error.code === "capacity_exhausted" || error.code === "store_unavailable") {
-            return failure(
-              503,
-              "local_product_store_unavailable",
-              "Local Workspace product storage is temporarily unavailable.",
-              undefined,
-              { "retry-after": "1" },
-            );
-          }
         }
 
         console.error("Evaluation library request failed", error);
@@ -771,7 +673,7 @@ async function publishOriginal({
   file,
   signal,
 }: {
-  objects?: LocalRetainedSourceObjects;
+  objects: LocalRetainedSourceObjects;
   destination: HeldRetainedObjectDestination | null;
   workspaceId: string;
   documentId: string;
@@ -779,7 +681,7 @@ async function publishOriginal({
   file: Blob;
   signal: AbortSignal;
 }): Promise<string> {
-  if (!objects || !destination)
+  if (!destination)
     throw new SourceUnavailableError("Object storage is not available for library originals");
   const objectKey = destination.documentKeyFor({ workspaceId, documentId, mimeType });
 

@@ -1,3 +1,5 @@
+import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceProductStoreRegistry } from "./testing/productDatabaseFixture";
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
@@ -598,10 +600,10 @@ test("authenticated local Document submission queues the selected Template and n
   }
 });
 
-test("local Document submission removes a written Source file when product job creation fails", async () => {
+test("local Document submission sweeps a working Source after product job creation fails", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-store-failure-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
-  const deletedSourceFileKeys: string[] = [];
+  const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
 
   const application = createLocalApplication({
@@ -613,7 +615,7 @@ test("local Document submission removes a written Source file when product job c
       acquire(input) {
         const lease = registry.acquire(input);
 
-        return lease && { ...lease, store: {
+        return { ...lease, store: {
           ...lease.store,
           createQueuedExtractionJob: () => {
             throw new Error("Workspace product data unavailable");
@@ -621,14 +623,7 @@ test("local Document submission removes a written Source file when product job c
         } };
       },
     },
-    sourceFileStore: {
-      delete: async (sourceFileKey) => {
-        deletedSourceFileKeys.push(sourceFileKey);
-      },
-      eraseWorkspace: async () => {},
-      read: async () => null,
-      write: async ({ jobId }) => `memory/${jobId}/source.png`,
-    },
+    sourceFileStore: sourceFiles,
   });
 
   try {
@@ -639,7 +634,12 @@ test("local Document submission removes a written Source file when product job c
     await expect(response.json()).resolves.toEqual({
       error: { code: "document_submission_failed", message: "Document submission could not be queued" },
     });
-    expect(deletedSourceFileKeys).toEqual([expect.stringMatching(/^memory\/job_/)]);
+    expect(s3.objects.size).toBe(1);
+    await testProductDatabase(stateDirectory).admin.run(
+      "UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'",
+    );
+    await createLocalSourceFileRetention({ stateDirectory, productStoreRegistry: registry, sourceFileStore: sourceFiles }).run();
+    expect(s3.objects.size).toBe(0);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -649,6 +649,7 @@ test("local Document submission fails the queued job and retains its Source file
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-schedule-failure-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const deletedSourceFileKeys: string[] = [];
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth: fixture.auth,
@@ -658,12 +659,11 @@ test("local Document submission fails the queued job and retains its Source file
       throw new Error("Local runner is unavailable");
     },
     sourceFileStore: {
+      ...sourceFiles,
       delete: async (sourceFileKey) => {
         deletedSourceFileKeys.push(sourceFileKey);
+        await sourceFiles.delete(sourceFileKey, fixture.workspace.id);
       },
-      eraseWorkspace: async () => {},
-      read: async () => null,
-      write: async ({ jobId }) => `memory/${jobId}/source.png`,
     },
   });
 
@@ -687,7 +687,7 @@ test("local Document submission fails the queued job and retains its Source file
         await productStore.listRetainedTerminalSourceFiles({
           failedBefore: new Date(Date.now() + 1_000).toISOString(),
         }),
-      ).toEqual([expect.objectContaining({ source_file_key: expect.stringMatching(/^memory\/job_/) })]);
+      ).toEqual([expect.objectContaining({ source_file_key: expect.stringMatching(/\/working\/jobs\/job_/) })]);
     } finally {
       productStore.close();
     }
@@ -699,18 +699,7 @@ test("local Document submission fails the queued job and retains its Source file
 test("local Document submission rejects unsafe input before Source file storage", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-safety-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
-  const writtenSourceFiles: string[] = [];
-
-  const sourceFileStore = {
-    delete: async () => {},
-    eraseWorkspace: async () => {},
-    read: async () => null,
-    write: async ({ jobId }: { jobId: string }) => {
-      writtenSourceFiles.push(jobId);
-
-      return `memory/${jobId}/source.bin`;
-    },
-  };
+  const { files: sourceFileStore, s3 } = createTestSourceStorage(stateDirectory);
 
   const application = createLocalApplication({
     auth: fixture.auth,
@@ -754,7 +743,7 @@ test("local Document submission rejects unsafe input before Source file storage"
     const oversized = await submitPngDocument(oversizedApplication, fixture.headers, templateId);
     expect(oversized.status).toBe(400);
     await expect(oversized.json()).resolves.toMatchObject({ error: { code: "source_file_too_large" } });
-    expect(writtenSourceFiles).toEqual([]);
+    expect(s3.state.puts).toBe(0);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }

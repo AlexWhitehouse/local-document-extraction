@@ -2,17 +2,17 @@ import type { DocumentProcessingStore, ProcessingSource } from "./localDocumentP
 import { RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import { linkPreparedSourceObject } from "./localSourceObjectManifest";
 import type {
-  LocalRetainedOriginal, LocalRetainedSourceFile, LocalRetainedTerminalSourceFile, LocalWorkspaceProductStore,
+  LocalRetainedOriginal, LocalRetainedSourceFile, LocalRetainedTerminalSourceFile,
 } from "./localWorkspaceProductStore";
 import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 const RETAINED_ORIGINALS = `SELECT CASE WHEN p.id IS NULL THEN 'job' ELSE 'packet' END AS owner_kind, s.job_id AS owner_id,
-    s.retained_key AS retained_object_key, CASE WHEN s.retained_key IS NULL THEN s.key END AS source_file_key,
+    s.retained_key AS retained_object_key,
     s.mime_type, s.name, COALESCE(j.status, p.status) IN ('completed', 'failed') AS settled
   FROM source_files s
   LEFT JOIN jobs j ON (j.workspace_id, j.id) = (s.workspace_id, s.job_id)
   LEFT JOIN document_packets p ON (p.workspace_id, p.id) = (s.workspace_id, s.job_id)
-  WHERE ${RETAINED_SOURCE_AVAILABLE_SQL} AND (j.id IS NOT NULL OR p.id IS NOT NULL)`;
+  WHERE s.retained = 1 AND s.retained_key IS NOT NULL AND (j.id IS NOT NULL OR p.id IS NOT NULL)`;
 
 const SOURCE_CLEANUP_DUE = `COALESCE(publication_expires_at <= clock_timestamp(),
   not_before <= ${postgresUtcTimestamp("clock_timestamp()")}, true)`;
@@ -39,25 +39,29 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
        FROM source_files s WHERE s.job_id = $1 AND ${RETAINED_SOURCE_AVAILABLE_SQL}`,
       jobId,
     )),
-    listRetainedOriginals: ({ after, limit }: Parameters<LocalWorkspaceProductStore["listRetainedOriginals"]>[0]) =>
+    listRetainedOriginals: ({ after, limit }: {
+      after?: { kind: string; id: string } | null;
+      limit: number;
+    }) =>
       read((db) => db.all<LocalRetainedOriginal>(
         `SELECT * FROM (${RETAINED_ORIGINALS}) originals WHERE (owner_kind, owner_id) > ($1, $2)
          ORDER BY owner_kind, owner_id LIMIT $3`,
         after?.kind ?? "", after?.id ?? "", limit,
       )),
-    getRetainedOriginal: ({ ownerKind, ownerId }: Parameters<LocalWorkspaceProductStore["getRetainedOriginal"]>[0]) =>
+    getRetainedOriginal: ({ ownerKind, ownerId }: {
+      ownerKind: Exclude<LocalRetainedOriginal["owner_kind"], "evaluation_document">;
+      ownerId: string;
+    }) =>
       read((db) => db.get<LocalRetainedOriginal>(
         `SELECT * FROM (${RETAINED_ORIGINALS}) originals WHERE owner_kind = $1 AND owner_id = $2`,
         ownerKind, ownerId,
       )),
-    countLocalRetainedOriginals: () => read(async (db) => {
-      const row = await db.get<{ count: number }>(
-        `SELECT COUNT(*)::integer AS count FROM (${RETAINED_ORIGINALS}) originals WHERE retained_object_key IS NULL`,
-      );
-
-      return row?.count ?? 0;
-    }),
-    replaceRetainedOriginal: ({ ownerKind, ownerId, from, objectKey }: Parameters<LocalWorkspaceProductStore["replaceRetainedOriginal"]>[0]) =>
+    replaceRetainedOriginal: ({ ownerKind, ownerId, from, objectKey }: {
+      ownerKind: Exclude<LocalRetainedOriginal["owner_kind"], "evaluation_document">;
+      ownerId: string;
+      from: { objectKey: string };
+      objectKey: string;
+    }) =>
       transaction(async (db) => {
         const owner = ownerKind === "packet" ? "document_packets" : "jobs";
 
@@ -69,10 +73,8 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         if (!settled) return false;
 
         const replaced = await db.run(
-          `UPDATE source_files SET retained_key = $4 WHERE job_id = $1 AND retained = 1
-           AND retained_key IS NOT DISTINCT FROM $2
-           AND (retained_key IS NOT NULL OR (deleted_at IS NULL AND key IS NOT DISTINCT FROM $3))`,
-          ownerId, from.objectKey, from.sourceFileKey, objectKey,
+          `UPDATE source_files SET retained_key = $3 WHERE job_id = $1 AND retained = 1 AND retained_key = $2`,
+          ownerId, from.objectKey, objectKey,
         );
 
         if (replaced) {
@@ -98,7 +100,7 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         input.jobId, input.sourceFileKey,
       ) > 0),
     linkSubmittedSourceObject: (objectKey: string) => transaction((db) => linkPreparedSourceObject(db, objectKey)),
-    listRetainedTerminalSourceFiles: (input: Parameters<LocalWorkspaceProductStore["listRetainedTerminalSourceFiles"]>[0]) =>
+    listRetainedTerminalSourceFiles: (input: { failedBefore: string; limit?: number }) =>
       read(async (db) => {
         const limit = input.limit ?? 1_000;
 
@@ -131,7 +133,12 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
 
         return [...deleted, ...terminal, ...packets];
       }),
-    markSourceFileCleaned: (input: Parameters<LocalWorkspaceProductStore["markSourceFileCleaned"]>[0]) =>
+    markSourceFileCleaned: (input: {
+      jobId: string;
+      sourceFileKey: string;
+      cleanedAt: string;
+      retainedObjectKey: string | null;
+    }) =>
       workspace.cleanupTransaction(async (client) => {
         const db = postgresDatabase(client);
 
@@ -148,7 +155,7 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
 
         return source > 0 || intent > 0;
       }),
-    claimSourceFileCleanup: (input: Parameters<LocalWorkspaceProductStore["claimSourceFileCleanup"]>[0]) =>
+    claimSourceFileCleanup: (input: { jobId: string; sourceFileKey: string; cleanedAt: string }) =>
       transaction(async (db) => {
         // Retry and cleanup must serialize on the job before reading or updating its Source record.
         const job = await db.get<{ status: string }>("SELECT status FROM jobs WHERE id = $1 FOR NO KEY UPDATE", input.jobId);
@@ -200,7 +207,7 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
 
         return claimed > 0 || Boolean(intent);
       }),
-    releaseSourceFileCleanup: (input: Parameters<LocalWorkspaceProductStore["releaseSourceFileCleanup"]>[0]) =>
+    releaseSourceFileCleanup: (input: { jobId: string; sourceFileKey: string; cleanedAt: string }) =>
       transaction(async (db) => {
         const released = await db.run(
           "UPDATE source_files SET deleted_at = NULL WHERE job_id = $1 AND key = $2 AND deleted_at = $3",

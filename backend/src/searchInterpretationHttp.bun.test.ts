@@ -111,7 +111,7 @@ async function fixture(options: { configured?: boolean; assistantModel?: string;
   });
 
   const lease = (workspaceId: string) => {
-    const acquired = registry.acquire({ workspaceId, mode: "create" })!;
+    const acquired = registry.acquire({ workspaceId })!;
     cleanups.push(acquired.release);
 
     return acquired.store;

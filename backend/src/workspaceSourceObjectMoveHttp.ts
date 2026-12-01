@@ -8,18 +8,16 @@ import {
 } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
-import type { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const noStore = { "cache-control": "no-store" };
 
-const LOCAL_LOCATION_ID = "local";
 
 const FAILURE_LIMIT = 20;
 
 const FAILURE_KINDS = { job: "document", packet: "packet", evaluation_document: "library_document" } as const;
 
-type LocationKind = "local" | "installation_bucket" | "workspace_bucket";
+type LocationKind = "installation_bucket" | "workspace_bucket";
 
 type Location = {
   id: string;
@@ -48,7 +46,6 @@ export function createWorkspaceSourceObjectMoveHttp({
   destinations,
   sourceObjects,
   installation,
-  originals,
   onStarted,
 }: {
   moves: LocalSourceObjectMoves;
@@ -61,7 +58,6 @@ export function createWorkspaceSourceObjectMoveHttp({
   };
   /** The installation's own bucket, if it has one. */
   installation: S3SourceStorageLocation | undefined;
-  originals: Pick<ReturnType<typeof createLocalRetainedOriginals>, "countLocal">;
   /** Wakes the mover so a new move starts without waiting for the next sweep. */
   onStarted?: () => void;
 }): WorkspaceSourceObjectMoveHttp {
@@ -95,22 +91,6 @@ export function createWorkspaceSourceObjectMoveHttp({
           unknown_size: usage.unknownSize,
         });
     }
-
-    const local = await originals.countLocal(workspaceId);
-
-    if (local > 0)
-      locations.push({
-        id: LOCAL_LOCATION_ID,
-        kind: "local",
-        is_target: false,
-        retired: false,
-        bucket: null,
-        prefix: null,
-        endpoint: null,
-        originals: local,
-        bytes: 0,
-        unknown_size: local,
-      });
 
     if (target && !locations.some((location) => location.is_target)) {
       const where = await describeDestination(target.id, workspaceId);
@@ -234,9 +214,9 @@ function publicLocation(location: S3SourceStorageLocation) {
   return { bucket: location.bucket, prefix: location.prefix, endpoint: location.endpoint ?? null };
 }
 
-/** The target first, then other Workspace buckets, the installation bucket, and the data folder. */
+/** The target first, then other Workspace buckets, the installation bucket. */
 function locationRank(location: Location): number {
   if (location.is_target) return 0;
 
-  return { workspace_bucket: 1, installation_bucket: 2, local: 3 }[location.kind];
+  return { workspace_bucket: 1, installation_bucket: 2 }[location.kind];
 }

@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { HttpError } from "./lib/http";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 test("multipart submission streams the document to a promotable temporary file", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-multipart-"));
@@ -30,7 +30,7 @@ test("multipart submission streams the document to a promotable temporary file",
       new Uint8Array([1, 2, 3, 4]),
     );
 
-    const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+    const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
     const key = await sourceFiles.promoteTemporary!({
       workspaceId: "workspace_one",
@@ -39,8 +39,8 @@ test("multipart submission streams the document to a promotable temporary file",
       temporaryPath: parsed.source.temporaryPath,
     });
 
-    expect(key).toBe("workspaces/workspace_one/jobs/job_one/source.pdf");
-    expect(await sourceFiles.read(key)).not.toBeNull();
+    expect(key).toMatch(/^workspaces\/workspace_one\/working\/jobs\/job_one\/[^/]+\/source\.pdf$/);
+    expect(await sourceFiles.read(key, "workspace_one")).not.toBeNull();
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }

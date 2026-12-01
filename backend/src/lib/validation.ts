@@ -336,48 +336,6 @@ function extractObjectMetadata(description: string) {
   };
 }
 
-export async function validateExtractRequest(
-  request: Request,
-  maxSourceFileBytes: number,
-): Promise<ExtractSubmissionMetadata & { source: File }> {
-  const contentType = request.headers.get("content-type") || "";
-
-  if (!contentType.includes("multipart/form-data")) {
-    throw new HttpError(415, "unsupported_media_type", "Use multipart/form-data");
-  }
-
-  const form = await request.formData();
-
-  for (const field of ["template_id", "template_tags", "pages", "document", "options"]) {
-    if (form.getAll(field).length > 1)
-      throw new HttpError(400, "invalid_multipart", `Duplicate multipart field: ${field}`);
-  }
-
-  for (const field of ["enable_smart_splitting", "exclude_blank_pages", "smart_split"]) {
-    if (form.has(field))
-      throw new HttpError(400, "invalid_options", "Document processing policy is configured in workspace settings");
-  }
-
-  const sourcePart = form.get("document");
-
-  if (!(sourcePart instanceof File)) {
-    throw new HttpError(400, "invalid_document", "document is required");
-  }
-
-  const metadata = validateExtractSubmissionMetadata({
-    hasInlineFields: form.has("fields"),
-    maxSourceFileBytes,
-    optionsRaw: form.get("options"),
-    sourceMimeType: sourcePart.type,
-    sourceSize: sourcePart.size,
-    templateIdRaw: form.get("template_id"),
-    templateTagsRaw: form.get("template_tags"),
-    pagesRaw: form.get("pages"),
-  });
-
-  return { ...metadata, source: sourcePart };
-}
-
 export type ExtractSubmissionMetadata = { templateId: string | null; templateTags: string[]; pages: number[] | null };
 
 export function validateExtractSubmissionMetadata({

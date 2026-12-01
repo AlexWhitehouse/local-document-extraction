@@ -56,15 +56,9 @@ test("OS memory pressure applies immediate admission policy and recovers only af
   await mkdir(join(stateDirectory, "source-files"), { recursive: true });
   const permits: number[] = [];
   let clock = Date.parse("2026-08-20T12:00:00.000Z");
-  let evictedIdleStores = 0;
 
   const controller = createLocalResourceController({
     diskReserveBytes: 0,
-    evictIdleStores: () => {
-      evictedIdleStores += 2;
-
-      return 2;
-    },
     getQueueSnapshot: () => ({
       accepting: true,
       active: 2,
@@ -91,7 +85,6 @@ test("OS memory pressure applies immediate admission policy and recovers only af
     expect(await controller.canReserveSubmission({ requestBytes: 100, reservedBytes: 0 })).toBe(false);
     expect(controller.snapshot().memoryPressure).toMatchObject({
       activeLevel: "warning",
-      evictedIdleStores: 0,
       healthySamples: 1,
       lastLevel: "warning",
       permitAfter: 4,
@@ -119,11 +112,9 @@ test("OS memory pressure applies immediate admission policy and recovers only af
     clock += 1_000;
     await controller.handleMemoryPressure("critical");
     expect(permits).toEqual([4, 8, 0]);
-    expect(evictedIdleStores).toBe(2);
     expect(await controller.canReserveSubmission({ requestBytes: 1, reservedBytes: 0 })).toBe(false);
     expect(controller.snapshot().memoryPressure).toMatchObject({
       activeLevel: "critical",
-      evictedIdleStores: 2,
       lastLevel: "critical",
       permitAfter: 0,
       permitBefore: 8,

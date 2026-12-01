@@ -19,7 +19,6 @@ import { sweepPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
-import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -52,7 +51,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -274,7 +273,7 @@ const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl
 
 const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
 
-const telemetry = applicationPostgres && createLocalPostgresTelemetry(applicationPostgres);
+const telemetry = createLocalPostgresTelemetry(applicationPostgres);
 
 const localAuth = await createLocalAuthRuntime({
   ...configuration.auth,
@@ -282,7 +281,7 @@ const localAuth = await createLocalAuthRuntime({
   email: configuration.email,
   pool: applicationPostgres,
   stateDirectory,
-  storeMail: telemetry?.captureMail,
+  storeMail: telemetry.captureMail,
 });
 
 const backgroundWork = createLocalRuntimeBackgroundWork();
@@ -344,7 +343,7 @@ function refreshMachineState() {
 const localLiveUpdateHub = createLocalLiveUpdateHub();
 
 const localProductAnalytics = configuration.analyticsEnabled
-  ? createLocalProductAnalytics({ stateDirectory, appendWorkspace: telemetry?.appendAnalytics })
+  ? createLocalProductAnalytics({ appendWorkspace: telemetry.appendAnalytics })
   : undefined;
 
 localAuth.invitationEmails.setAnalytics(localProductAnalytics);
@@ -377,7 +376,6 @@ const localResourceController = createLocalResourceController({
   adaptive: extractionAdaptiveConcurrency,
   cpuLimitRatio: localCpuLimitRatio,
   diskReserveBytes: localDiskReserveBytes,
-  evictIdleStores: localProductStoreRegistry.evictIdleStores,
   getQueueSnapshot: localExtractionQueue.snapshot,
   hasDurableBacklog: () => localExtractionRunner.mayHaveBacklog(),
   initialPermits: extractionMaxConcurrency,
@@ -443,7 +441,6 @@ const sourceObjectMover = createLocalSourceObjectMover({
   manifest: sourceObjectManifest,
   moves: localAuth.sourceObjectMoves,
   sourceObjects: retainedSourceObjects,
-  sourceFileStore: localSourceFiles,
   originals: localOriginals,
   workspaceControl: localAuth.workspaceControl,
 });
@@ -452,7 +449,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
   workspaceControl: localAuth.workspaceControl,
   destinations: sourceStorageDestinations,
   manifest: sourceObjectManifest,
-  installationProvider: configuration.sourceStorage.provider,
   overridesEnabled: () => configuration.sourceStorage.workspaceOverridesEnabled,
   probe: (storage) => probeS3SourceStorage(withManagedObjectTrust(storage)),
   moves: createWorkspaceSourceObjectMoveHttp({
@@ -461,7 +457,6 @@ const workspaceSourceStorageHttp = createWorkspaceSourceStorageHttp({
     destinations: sourceStorageDestinations,
     sourceObjects: retainedSourceObjects,
     installation: s3SourceStorage,
-    originals: localOriginals,
     onStarted: () => {
       void scheduledTasks.wake("original-moves").catch((error) => console.warn("Could not wake original moves", error));
     },
@@ -478,7 +473,7 @@ const reloadInstallationSettings = async () => {
 };
 
 const localSourceFileRetention = createLocalSourceFileRetention({
-  listCleanupWorkspaces: () => listPostgresProductWorkspaces(postgresUrl, "source-cleanup"),
+  listCleanupWorkspaces: () => listPostgresSourceCleanupWorkspaces(postgresUrl),
   failedSourceRetentionMs: () => failedSourceRetentionMs,
   productStoreRegistry: localProductStoreRegistry,
   releaseRetainedObject: ({ objectKey }) => sourceObjectManifest.markDeleting({ objectKey }),
@@ -590,8 +585,6 @@ const localEvaluations = createLocalEvaluations({
 
 const application = createLocalApplication({
   mcpOperationLeases: { machineId, leaseMs: coordination.leaseMs, renewalMs: coordination.renewalMs },
-  readSharedProcessingSettings: (workspaceId) =>
-    createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
@@ -834,8 +827,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "job": {
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
-
-        if (!lease) return;
 
         try {
           const job = await lease.store.getExtractionJobSummary(event.jobId);

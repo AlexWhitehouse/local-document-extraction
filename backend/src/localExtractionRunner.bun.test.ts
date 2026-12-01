@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import {
   createConfiguredTestProductStore as createLocalWorkspaceProductStore,
   configureTestWorkspace,
@@ -18,7 +18,7 @@ test("the local extraction runner completes a queued job with normalized results
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   try {
     await productStore.createTemplate({
@@ -79,7 +79,7 @@ test("the local extraction runner completes a queued job with normalized results
         },
       ],
     });
-    expect(await sourceFiles.read(sourceFileKey)).toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).toBeNull();
   } finally {
     productStore.close();
     await rm(stateDirectory, { recursive: true, force: true });
@@ -90,7 +90,7 @@ test("the local extraction runner resolves current model settings for each extra
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-dynamic-model-"));
   const workspaceId = "workspace_dynamic_model";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
   await configureTestWorkspace({
     stateDirectory,
@@ -179,7 +179,7 @@ test("the local extraction runner records durable failures for missing Source fi
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-failures-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
 
   const productAnalytics: LocalProductAnalytics = {
@@ -199,7 +199,7 @@ test("the local extraction runner records durable failures for missing Source fi
       jobId: "job_missing_source",
       templateId: "tpl_invoice",
       templateVersion: 1,
-      sourceFileKey: "workspaces/workspace_research/jobs/job_missing_source/source.png",
+      sourceFileKey: sourceFiles.newJobKey({ workspaceId, jobId: "job_missing_source", extension: "png" }),
       sourceMimeType: "image/png",
       sourceName: "missing.png",
       sourceFilePageCount: null,
@@ -269,7 +269,7 @@ test("the local extraction runner records durable failures for missing Source fi
       model_name: "failure/model",
       results: [],
     });
-    expect(await sourceFiles.read(modelSourceFileKey)).not.toBeNull();
+    expect(await sourceFiles.read(modelSourceFileKey, workspaceId)).not.toBeNull();
     expect(analyticsEvents).toEqual([
       expect.objectContaining({
         type: "extraction_failed",
@@ -292,7 +292,7 @@ test("a Source file cleanup failure leaves completed results intact", async () =
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-cleanup-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const originalConsoleError = console.error;
   console.error = () => {};
 
@@ -326,12 +326,10 @@ test("a Source file cleanup failure leaves completed results intact", async () =
     const runner = createLocalExtractionRunner({
       extract: async () => [{ field_id: "total_amount", status: "ok", answer: 12.5 }],
       sourceFileStore: {
-        delete: async () => {
-          throw new Error("Disk unavailable");
+        ...sourceFiles,
+        deferDelete: async () => {
+          throw new Error("Object storage unavailable");
         },
-        eraseWorkspace: async () => {},
-        read: sourceFiles.read,
-        write: sourceFiles.write,
       },
       stateDirectory,
     });
@@ -348,7 +346,7 @@ test("a Source file cleanup failure leaves completed results intact", async () =
       status: "completed",
       results: [expect.objectContaining({ field_id: "total_amount", answer: 12.5 })],
     });
-    expect(await sourceFiles.read(sourceFileKey)).not.toBeNull();
+    expect(await sourceFiles.read(sourceFileKey, workspaceId)).not.toBeNull();
   } finally {
     console.error = originalConsoleError;
     productStore.close();

@@ -1,3 +1,4 @@
+import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { testInstallationSecrets } from "./testing/installationSecrets";
 import { fetchFixture } from "./testing/fetchFixture";
@@ -15,7 +16,7 @@ test("the auth runtime stores accounts in PostgreSQL and captures verification m
 
   const runtime = await createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET,
     requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
+    baseURL: "http://127.0.0.1:8787", storeMail: createLocalPostgresTelemetry(database.pool).captureMail,
     logger: {
       error: () => undefined,
       info: () => undefined,
@@ -36,10 +37,8 @@ test("the auth runtime stores accounts in PostgreSQL and captures verification m
     expect(await database.get('SELECT email FROM "user" WHERE email = $1', "ada@example.com")).toEqual({ email: "ada@example.com" });
     expect(await Bun.file(join(stateDirectory, "data", "better-auth-secret")).exists()).toBe(false);
 
-    const mailFile = join(stateDirectory, "mail", `${new Date().toISOString().slice(0, 10)}.jsonl`);
-    await waitForFile(mailFile);
-    const mailRecord = JSON.parse((await readFile(mailFile, "utf8")).trim());
-    expect((await stat(mailFile)).mode & 0o777).toBe(0o600);
+    const captured = await database.admin.get<{ message: unknown }>("SELECT message FROM installation_mail WHERE recipient = $1", "ada@example.com");
+    const mailRecord = captured?.message;
     expect(mailRecord).toMatchObject({
       type: "account_email_verification",
       to: "ada@example.com",
@@ -69,7 +68,7 @@ test("Cloudflare mode sends through the selected transport without local mail ca
   try {
     const runtime = await createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET,
       requireEmailVerification: true,
-      baseURL: "http://127.0.0.1:8787",
+      baseURL: "http://127.0.0.1:8787", storeMail: createLocalPostgresTelemetry(database.pool).captureMail,
       stateDirectory,
       email: {
         provider: "cloudflare",
@@ -98,7 +97,7 @@ test("Cloudflare mode sends through the selected transport without local mail ca
 
     expect(response.status).toBe(200);
     expect(sends).toBe(1);
-    expect(await readdir(join(stateDirectory, "mail"))).toEqual([]);
+    expect(await database.admin.get("SELECT id FROM installation_mail LIMIT 1")).toBeNull();
     expect(logs).toEqual([]);
   } finally {
     globalThis.fetch = originalFetch;
@@ -106,43 +105,25 @@ test("Cloudflare mode sends through the selected transport without local mail ca
   }
 });
 
-test("auth state refuses linked data and mail directories without changing their targets", async () => {
-  for (const child of ["data", "mail"]) {
-    const fixture = await mkdtemp(join(tmpdir(), "document-extraction-auth-linked-directory-"));
-    const stateDirectory = join(fixture, "state");
-    const outside = join(fixture, "outside");
+test("auth state refuses a linked data directory without changing their targets", async () => {
+  const fixture = await mkdtemp(join(tmpdir(), "document-extraction-auth-linked-directory-"));
+  const stateDirectory = join(fixture, "state");
+  const outside = join(fixture, "outside");
 
-    try {
-      await mkdir(stateDirectory);
-      await mkdir(outside);
-      await chmod(outside, 0o755);
-      await writeFile(join(outside, "sentinel"), "unchanged");
-      await symlink(outside, join(stateDirectory, child));
-      await using database = await createTestControlDatabase();
-      await expect(createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET, baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
-        "real directories",
-      );
-      expect((await stat(outside)).mode & 0o777).toBe(0o755);
-      expect(await readdir(outside)).toEqual(["sentinel"]);
-      expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
-    } finally {
-      await rm(fixture, { recursive: true, force: true });
-    }
+  try {
+    await mkdir(stateDirectory);
+    await mkdir(outside);
+    await chmod(outside, 0o755);
+    await writeFile(join(outside, "sentinel"), "unchanged");
+    await symlink(outside, join(stateDirectory, "data"));
+    await using database = await createTestControlDatabase();
+    await expect(createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET, baseURL: "http://127.0.0.1:8787", storeMail: createLocalPostgresTelemetry(database.pool).captureMail, stateDirectory })).rejects.toThrow(
+      "real directories",
+    );
+    expect((await stat(outside)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside)).toEqual(["sentinel"]);
+    expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
   }
 });
-
-async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (
-      await stat(path)
-        .then(() => true)
-        .catch(() => false)
-    ) {
-      return;
-    }
-
-    await Bun.sleep(10);
-  }
-
-  throw new Error(`Timed out waiting for ${path}`);
-}

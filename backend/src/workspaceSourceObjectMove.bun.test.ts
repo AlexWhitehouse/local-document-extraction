@@ -1,15 +1,15 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
-import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { afterEach, expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
@@ -17,7 +17,7 @@ import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceObjectMover, readBody } from "./localSourceObjectMover";
@@ -53,9 +53,9 @@ function fakeBucket() {
 }
 
 async function harness({
-  installationProvider = "s3",
+  installationBucketEnabled = true,
   role = "owner",
-}: { installationProvider?: "s3" | "local"; role?: LocalWorkspace["role"] } = {}) {
+}: { installationBucketEnabled?: boolean; role?: LocalWorkspace["role"] } = {}) {
   const installationS3 = fakeBucket();
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-move-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
@@ -99,15 +99,13 @@ async function harness({
     secretAccessKey: "installation-secret",
   };
 
-  const installationBucket = installationProvider === "s3" ? installation : undefined;
+  const installationBucket = installationBucketEnabled ? installation : undefined;
 
   const sourceStorage: LocalSourceStorageConfiguration = {
-    provider: installationProvider,
-    originalRetentionEnabled: true,
+    originalRetentionEnabled: installationBucketEnabled,
     workspaceOverridesEnabled: true,
   };
 
-  if (installationBucket) sourceStorage.s3 = installationBucket;
 
   const sourceObjects = createLocalRetainedSourceObjects({
     manifest,
@@ -118,7 +116,7 @@ async function harness({
       createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 }),
   });
 
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -142,7 +140,6 @@ async function harness({
       workspaceControl,
       destinations,
       manifest,
-      installationProvider: sourceStorage.provider,
       overridesEnabled: () => true,
       resolveAddresses: async () => ["10.0.0.5"],
       moves: createWorkspaceSourceObjectMoveHttp({
@@ -151,7 +148,6 @@ async function harness({
         destinations,
         sourceObjects,
         installation: installationBucket,
-        originals,
       }),
     }),
     sourceObjects,
@@ -227,7 +223,6 @@ async function harness({
       manifest,
       moves,
       sourceObjects: options.sourceObjects ?? sourceObjects,
-      sourceFileStore: sourceFiles,
       originals,
       workspaceControl,
       now: options.now,
@@ -292,7 +287,7 @@ function withStore<T>(
   registry: ReturnType<typeof createLocalWorkspaceProductStoreRegistry>,
   work: (store: NonNullable<ReturnType<typeof registry.acquire>>["store"]) => T,
 ): T {
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     return work(lease.store);
@@ -394,75 +389,14 @@ test("members cannot see or start moves, and a move needs a bucket to move into"
   expect(await errorCode(await member.summary().then(() => member.storage("/move")))).toBe("insufficient_workspace_role");
   expect(await errorCode(await start(member))).toBe("insufficient_workspace_role");
 
-  const local = await harness({ installationProvider: "local" });
-  await local.submit();
-  expect(await local.summary()).toMatchObject({
+  const withoutBucket = await harness({ installationBucketEnabled: false });
+  expect(await withoutBucket.summary()).toMatchObject({
     target: null,
     unavailable_reason: "no_remote_storage",
-    movable: 1,
-    locations: [{ kind: "local", originals: 1 }],
+    movable: 0,
+    locations: [],
   });
-  expect(await errorCode(await start(local))).toBe("source_storage_move_unavailable");
-});
-
-test("local originals move into the Workspace bucket; retention cleanup then removes the local copy", async () => {
-  const h = await harness({ installationProvider: "local" });
-  const bucket = fakeBucket();
-  const jobId = await h.submit();
-  const localKey = (await h.original("job", jobId))!.source_file_key!;
-
-  // A library entry kept in the data folder.
-  const documentKey = `workspaces/${WORKSPACE_ID}/evaluation-documents/edoc_local/source.pdf`;
-  const documentPath = join(h.stateDirectory, "source-files", documentKey);
-  await mkdir(dirname(documentPath), { recursive: true });
-  await writeFile(documentPath, "%PDF-1.4 library original");
-  await h.evaluationStore.insertEvaluationDocument({
-    document: {
-      id: "edoc_local",
-      name: "Library invoice",
-      source_name: "library.pdf",
-      source_mime_type: "application/pdf",
-      source_byte_size: 25,
-      source_page_count: 1,
-      source_file_key: documentKey,
-      retained_object_key: null,
-      reference_json: "{}",
-      reference_fields_json: "[]",
-      created_at: new Date().toISOString(),
-    },
-    author: { userId: "user_a", name: "Ada" },
-    operationId: "op_local",
-    digest: "digest",
-  });
-
-  await h.useBucket(bucket);
-  expect(await h.summary()).toMatchObject({ movable: 2, locations: [{ is_target: true }, { kind: "local", originals: 2 }] });
-  expect((await start(h)).status).toBe(202);
-  expect((await h.runMove()).move).toMatchObject({ status: "completed", moved: 2 });
-
-  const job = (await h.original("job", jobId))!;
-  expect(bucket.objects.has(job.retained_object_key!)).toBe(true);
-  const entry = (await h.evaluationStore.getRetainedOriginal("edoc_local"))!;
-  expect(entry.source_file_key).toBeNull();
-  expect(await h.evaluationStore.getEvaluationDocumentSource("edoc_local")).toMatchObject({
-    source_file_key: null,
-    retained_object_key: entry.retained_object_key,
-  });
-  expect(new TextDecoder().decode(bucket.objects.get(entry.retained_object_key!)!.bytes)).toBe("%PDF-1.4 library original");
-  // The library's local file stays for reads that opened it before the swap, then goes.
-  expect(await Bun.file(documentPath).exists()).toBe(true);
-  expect((await h.manifest.entry(entry.retained_object_key!))?.phase).toBe("linked");
-  await h.mover({ now: () => Date.now() + HOUR }).run();
-  expect(await Bun.file(documentPath).exists()).toBe(false);
-  expect(await h.moves.listItems(10)).toEqual([]);
-
-  await createLocalSourceFileRetention({
-    productStoreRegistry: h.registry,
-    sourceFileStore: h.sourceFiles,
-    stateDirectory: h.stateDirectory,
-  }).run();
-  expect(await Bun.file(join(h.stateDirectory, "source-files", localKey)).exists()).toBe(false);
-  expect((await h.api(`/jobs/${jobId}/source`)).status).toBe(200);
+  expect(await errorCode(await start(withoutBucket))).toBe("source_storage_move_unavailable");
 });
 
 test("Documents still processing wait for a later pass instead of moving under the processor", async () => {
@@ -506,7 +440,6 @@ test("a restart settles each interrupted original from what its owner references
       owner_kind: "job",
       owner_id: jobId,
       old_key: old.retained_object_key,
-      old_local_key: null,
       created_at: new Date().toISOString(),
       destinationId: target.id,
       byteSize: 4,
@@ -518,7 +451,7 @@ test("a restart settles each interrupted original from what its owner references
         await store.replaceRetainedOriginal({
           ownerKind: "job",
           ownerId: jobId,
-          from: { objectKey: old.retained_object_key, sourceFileKey: old.source_file_key },
+          from: { objectKey: old.retained_object_key },
           objectKey: newKey,
         }),
       );

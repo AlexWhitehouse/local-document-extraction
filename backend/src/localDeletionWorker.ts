@@ -38,16 +38,16 @@ export function startLocalDeletionWorker({
       return;
     }
 
-    const scoped = registry.acquire({ workspaceId: claim.workspace_id, mode: "existing" });
+    const scoped = registry.acquire({ workspaceId: claim.workspace_id });
 
     try {
       signal.throwIfAborted();
-      const deleted = await scoped?.store.finishDocumentDeletion({ id: claim.id, packet: claim.packet, claimToken: claim.claim_token });
+      const deleted = await scoped.store.finishDocumentDeletion({ id: claim.id, packet: claim.packet, claimToken: claim.claim_token });
 
       if (deleted) onDocumentDeleted();
       else await jobs.retry(claim, pollMs);
     } finally {
-      scoped?.release();
+      scoped.release();
     }
   }
 

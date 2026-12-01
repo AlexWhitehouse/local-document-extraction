@@ -154,9 +154,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!source) throw new SourceObjectMissingError();
     signal.throwIfAborted();
 
-    const resolved = options.sourceFiles.resolveProcessingSource
-      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory, workspaceId)
-      : { path: join(directory, "source-missing"), identity: source.source_file_key };
+    const resolved = await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory, workspaceId);
 
     const path = resolved.path;
 
@@ -186,17 +184,13 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       };
 
       try {
-        if (options.sourceFiles.cachedFile) {
-          const cached = await options.sourceFiles.cachedFile({ workspaceId, identity: key, load });
+        const cached = await options.sourceFiles.cachedFile({ workspaceId, identity: key, load });
 
-          try {
-            if (cached.file.size > maxBytes) throw new Error("Source exceeds processing limit");
-            await link(cached.path, restored);
-          } finally {
-            cached.release();
-          }
-        } else {
-          await load(restored);
+        try {
+          if (cached.file.size > maxBytes) throw new Error("Source exceeds processing limit");
+          await link(cached.path, restored);
+        } finally {
+          cached.release();
         }
       } finally {
         release();
@@ -291,7 +285,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!source || (source.source_retained && !source.retained_object_key)) return;
 
     try {
-      await (options.sourceFiles.deferDelete ?? options.sourceFiles.delete)(source.source_file_key, workspaceId);
+      await options.sourceFiles.deferDelete(source.source_file_key, workspaceId);
       // Only the local working copy goes; an intent naming a remote original stays for the sweep.
       await write(async () => await store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
     } catch {
@@ -499,7 +493,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         const newJobKey = options.sourceFiles.newJobKey;
         const handoff = [];
 
-        if (newJobKey && !packetSource?.retained_object_key && !sourceView?.pages) {
+        if (!packetSource?.retained_object_key && !sourceView?.pages) {
           for (const slot of children) {
             const key = newJobKey({ workspaceId, jobId: slot.job_id, extension: "pdf" });
             childWorkingKeys.set(slot.job_id, key);
@@ -534,16 +528,15 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             ? await objects?.destinationOf(packetSource.retained_object_key, workspaceId)
             : null;
 
-          const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
+          const reuseOriginal = destination?.id === INSTALLATION_DESTINATION_ID;
           const artifactFile = Bun.file(temporaryPath);
           signal.throwIfAborted();
 
           const sourceFileKey = reuseOriginal
-            ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
-            : childWorkingKeys.get(slot.job_id) ?? options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ??
-              `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
+            ? await options.sourceFiles.referenceRetainedOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
+            : childWorkingKeys.get(slot.job_id) ?? options.sourceFiles.newJobKey({ workspaceId, jobId: slot.job_id, extension: "pdf" });
 
-          const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey?.(sourceFileKey) : undefined;
+          const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey(sourceFileKey) : undefined;
 
           if (packetSource?.source_retained && packetSource.retained_object_key && !destination) {
             throw new Error("Retained document storage unavailable");
@@ -574,18 +567,12 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           try {
             if (!reuseOriginal) {
-              if (options.sourceFiles.promoteTemporary) {
-                assertUploadWindow();
-                await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
-              } else {
-                const bytes = await artifactFile.arrayBuffer();
-                assertUploadWindow();
-                await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes, destinationKey: sourceFileKey });
-              }
+              assertUploadWindow();
+              await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
             }
 
             if (destination && retainedObjectKey) {
-              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey, workspaceId);
+              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open(sourceFileKey, workspaceId);
 
               if (!file) throw new Error("Working document Source is missing");
               assertUploadWindow();

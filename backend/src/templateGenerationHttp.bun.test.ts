@@ -59,7 +59,7 @@ test("generates under workspace credentials with no saved template/job and delet
   const body = JSON.parse(f.gateway.requests[0].body);
   expect(body.model).toBe("workspace-model");
   expect(f.gateway.requests[0].headers.get("authorization")).toBe("Bearer dummy-test-key");
-  const lease = f.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = f.registry.acquire({ workspaceId: "workspace_a" })!;
 
   try {
     expect(await lease.store.listTemplates()).toEqual([]);

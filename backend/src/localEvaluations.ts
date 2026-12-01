@@ -337,9 +337,7 @@ export function createLocalEvaluations({
         const readStore = async <T>(
           read: (store: NonNullable<ReturnType<typeof productStoreRegistry.acquire>>["store"]) => T | Promise<T>,
         ) => {
-          const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
-
-          if (!lease) throw configurationMissing();
+          const lease = productStoreRegistry.acquire({ workspaceId });
 
           try {
             return await read(lease.store);

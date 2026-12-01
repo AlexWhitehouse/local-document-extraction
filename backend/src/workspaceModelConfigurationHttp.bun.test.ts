@@ -179,7 +179,7 @@ test("cached Workspace concurrency follows committed saves and clears without re
     onUpdated: () => notify?.(),
     read: async (workspaceId) => {
       reads += 1;
-      const lease = harness.registry.acquire({ workspaceId, mode: "existing" });
+      const lease = harness.registry.acquire({ workspaceId });
 
       if (!lease) return null;
 
@@ -261,7 +261,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
   expect(created.status).toBe(201);
 
   const stored = async () => {
-    const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+    const lease = registry.acquire({ workspaceId: "workspace_a" })!;
 
     try {
       return (await lease.store.getModelConfiguration())!;
@@ -334,7 +334,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect(await failed.json()).toMatchObject({ error: { code: "workspace_model_configuration_unavailable" } });
   expect(await (await request("GET")).json()).toMatchObject({ configured: true, credential_status: "unavailable" });
   expect(await (await request("GET", undefined, { cookie: "member" })).json()).toEqual({ configured: true });
-  const lease = registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: "workspace_a" })!;
   expect((await lease.store.getExtractionJobCounts()).total).toBe(0);
   lease.release();
   expect(readdirSync(stateDirectory)).not.toContain("source-files");

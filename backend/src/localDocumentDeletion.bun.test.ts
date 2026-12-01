@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
@@ -37,7 +37,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
   });
 
   const workspaceControl = createLocalWorkspaceControl(database);
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
     auth,
@@ -82,7 +82,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
       deleted: true,
       job_id: "job_completed",
     });
-    await expect(sourceFiles.read(sourceKeys.completed)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceKeys.completed, workspace.id)).resolves.toBeNull();
     const afterCompleted = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
     expect(await afterCompleted.getExtractionJob("job_completed")).toBeNull();
     expect(await afterCompleted.getExtractionJob("job_failed")).toEqual(expect.objectContaining({ status: "failed" }));
@@ -100,7 +100,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
       deleted: true,
       job_id: "job_failed",
     });
-    await expect(sourceFiles.read(sourceKeys.failed)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceKeys.failed, workspace.id)).resolves.toBeNull();
     await expect(ownerAdapter.deleteDocument("job_completed")).rejects.toMatchObject({
       code: "not_found",
       status: 404,
@@ -109,7 +109,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
       deleted: true,
       job_id: "job_queued",
     });
-    await expect(sourceFiles.read(sourceKeys.queued)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceKeys.queued, workspace.id)).resolves.toBeNull();
 
     const strangerAdapter = createDocumentRequestAdapter({
       request: createFetchRequest(application, stranger.cookie, workspace.id),
@@ -141,7 +141,7 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     );
 
     expect(apiKeyResponse.status).toBe(200);
-    await expect(sourceFiles.read(sourceKeys.apiKey)).resolves.toBeNull();
+    await expect(sourceFiles.read(sourceKeys.apiKey, workspace.id)).resolves.toBeNull();
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -160,7 +160,7 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
   });
 
   const control = createLocalWorkspaceControl(database);
-  const files = createLocalSourceFileStore({ stateDirectory });
+  const files = createTestSourceStorage(stateDirectory).files;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   let restarted: ReturnType<typeof createLocalWorkspaceProductStoreRegistry> | undefined;
 
@@ -207,9 +207,9 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
     }
 
     registry.closeAll();
-    expect(await files.read(keys.failed)).not.toBeNull();
+    expect(await files.read(keys.failed, workspace.workspace_id)).not.toBeNull();
     restarted = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-    const lease = restarted.acquire({ workspaceId: workspace.workspace_id, mode: "existing" })!;
+    const lease = restarted.acquire({ workspaceId: workspace.workspace_id })!;
 
     try {
       expect(await lease.store.getExtractionJob("job_failed")).toBeNull();
@@ -230,7 +230,7 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
 
     await retention.run();
     await retention.run();
-    expect(await files.read(keys.failed)).toBeNull();
+    expect(await files.read(keys.failed, workspace.workspace_id)).toBeNull();
     expect(retention.snapshot().failures).toBe(0);
   } finally {
     registry.closeAll();
@@ -244,7 +244,7 @@ async function createTerminalJobs({
   stateDirectory,
   workspaceId,
 }: {
-  sourceFiles: ReturnType<typeof createLocalSourceFileStore>;
+  sourceFiles: ReturnType<typeof createTestSourceStorage>["files"];
   stateDirectory: string;
   workspaceId: string;
 }) {
@@ -329,7 +329,7 @@ async function createTerminalJobs({
 }
 
 async function writeSource(
-  sourceFiles: ReturnType<typeof createLocalSourceFileStore>,
+  sourceFiles: ReturnType<typeof createTestSourceStorage>["files"],
   workspaceId: string,
   jobId: string,
 ) {

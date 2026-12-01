@@ -28,8 +28,8 @@ export async function openRetainedSource(
     sourceObjects?: Pick<LocalRetainedSourceObjects, "acquireRead" | "store">;
     sourceFileStore: Pick<LocalSourceFileStore, "open" | "openForRead" | "cachedFile">;
   },
-  { missingLocalOpen = "unavailable", workspaceId, scratchSignal }: {
-    missingLocalOpen?: "missing" | "unavailable"; workspaceId: string; scratchSignal?: AbortSignal;
+  { workspaceId, scratchSignal }: {
+    workspaceId: string; scratchSignal?: AbortSignal;
   },
 ): Promise<RetainedSourceRead> {
   if (source.retained_object_key) {
@@ -42,7 +42,7 @@ export async function openRetainedSource(
       if (!release) return { ok: false, reason: "unavailable" };
       const key = source.retained_object_key;
 
-      if (scratchSignal && sourceFileStore.cachedFile) {
+      if (scratchSignal) {
         const acquired = release;
 
         const pinned = await sourceFileStore.cachedFile({
@@ -75,17 +75,12 @@ export async function openRetainedSource(
   }
 
   try {
-    if (scratchSignal && sourceFileStore.openForRead && source.source_file_key) {
+    if (scratchSignal && source.source_file_key) {
       const pinned = await sourceFileStore.openForRead(source.source_file_key, workspaceId);
 
       return pinned
         ? { ok: true, size: pinned.file.size, stream: () => pinned.file.stream(), release: pinned.release, file: null, path: pinned.path }
         : { ok: false, reason: "missing" };
-    }
-
-    if (!sourceFileStore.open) {
-      if (missingLocalOpen === "missing") return { ok: false, reason: "missing" };
-      throw new Error("Source file store cannot open retained originals");
     }
 
     if (source.source_file_key === null) throw new Error("Retained Source has no local file key");

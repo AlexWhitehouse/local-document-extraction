@@ -8,7 +8,6 @@ import {
   parseS3SourceStorageLocation,
   type S3SourceStorageConfiguration,
   type S3SourceStorageLocation,
-  type SourceStorageProvider,
 } from "./localConfiguration";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type {
@@ -66,7 +65,6 @@ export function createWorkspaceSourceStorageHttp({
   workspaceControl,
   destinations,
   manifest,
-  installationProvider,
   overridesEnabled,
   moves,
   probe = probeS3SourceStorage,
@@ -75,7 +73,6 @@ export function createWorkspaceSourceStorageHttp({
   workspaceControl: Pick<LocalWorkspaceControl, "getAcceptedWorkspaceContext">;
   destinations: LocalSourceStorageDestinations;
   manifest: Pick<LocalSourceObjectManifest, "countsByDestination">;
-  installationProvider: SourceStorageProvider;
   overridesEnabled: () => boolean;
   moves?: WorkspaceSourceObjectMoveHttp;
   probe?: (configuration: S3SourceStorageConfiguration) => Promise<void>;
@@ -94,7 +91,7 @@ export function createWorkspaceSourceStorageHttp({
     const data = {
       workspace_id: workspaceId,
         overrides_enabled: overridesEnabled(),
-        installation_provider: installationProvider,
+        installation_provider: "s3",
         override: current && publicOverride(current, await credentialStatus(destinations, current)),
       previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
     };

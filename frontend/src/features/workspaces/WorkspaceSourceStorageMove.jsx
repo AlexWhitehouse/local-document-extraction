@@ -14,7 +14,6 @@ const formatDateTime = (value) =>
   new Date(value).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 function locationName(location) {
-  if (location.kind === "local") return "Local data folder";
 
   if (location.kind === "installation_bucket") return "Default bucket";
 

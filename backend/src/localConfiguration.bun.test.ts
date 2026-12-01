@@ -116,12 +116,10 @@ test("a clean local install has usable private defaults and a secret-free public
   });
   // No installation store; Workspace buckets keep originals under their own switch.
   expect(config.sourceStorage).toEqual({
-    provider: "s3",
     originalRetentionEnabled: false,
     workspaceOverridesEnabled: true,
   });
   expect(read({ SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED: "false" }).sourceStorage).toEqual({
-    provider: "s3",
     originalRetentionEnabled: false,
     workspaceOverridesEnabled: false,
   });

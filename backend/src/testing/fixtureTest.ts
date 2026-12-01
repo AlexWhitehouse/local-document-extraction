@@ -3,13 +3,14 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 const testBody = new AsyncLocalStorage<Promise<void>>();
 
-export function onFixtureTestFinished(cleanup: () => Promise<void>) {
+export function onFixtureTestFinished(cleanup: () => Promise<void>, { allowUnwrapped = false } = {}) {
   const settled = testBody.getStore();
 
-  if (!settled) throw new Error("Register tests using this fixture with fixtureTest.");
+  if (!settled && !allowUnwrapped) throw new Error("Register tests using this fixture with fixtureTest.");
+  const bodyFinished = settled ?? Promise.resolve();
   // Bun can report a timeout while the async body is still using the fixture.
   onTestFinished((done: (error?: Error) => void) => {
-    void settled.then(cleanup).then(() => done(), (error) => {
+    void bodyFinished.then(cleanup).then(() => done(), (error) => {
       done(error instanceof Error ? error : new Error(String(error)));
     });
   }, { timeout: 30_000 });

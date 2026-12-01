@@ -13,7 +13,7 @@ import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
@@ -68,7 +68,7 @@ async function harness({
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     await lease.store.createTemplate({
@@ -104,9 +104,9 @@ async function harness({
   };
 
   const sourceStorage: LocalSourceStorageConfiguration = installationBucket
-    ? { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: overridesEnabled, s3: installation }
+    ? { originalRetentionEnabled: true, workspaceOverridesEnabled: overridesEnabled }
     : // Installers write SOURCE_ORIGINAL_RETENTION_ENABLED=false with no store; Workspace buckets still retain.
-      { provider: "none", originalRetentionEnabled: false, workspaceOverridesEnabled: overridesEnabled };
+      { originalRetentionEnabled: false, workspaceOverridesEnabled: overridesEnabled };
 
   const createdStores: string[] = [];
 
@@ -123,7 +123,7 @@ async function harness({
     },
   });
 
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -147,8 +147,7 @@ async function harness({
       workspaceControl,
       destinations,
       manifest,
-      installationProvider: sourceStorage.provider,
-      overridesEnabled: () => overridesEnabled,
+        overridesEnabled: () => overridesEnabled,
       resolveAddresses,
       probe,
     }),
@@ -226,7 +225,7 @@ async function harness({
     );
 
   const retainedKey = async (jobId: string) => {
-    const current = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
     try {
       return (await current.store.getRetainedSourceFile(jobId))!.retained_object_key!;

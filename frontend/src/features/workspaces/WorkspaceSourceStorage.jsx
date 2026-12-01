@@ -41,7 +41,6 @@ export function WorkspaceSourceStorage({ controller }) {
   const storageActionsDisabled = maintenance || saving || repairing;
   const override = record?.override ?? null;
   const overridesEnabled = record?.overrides_enabled === true;
-  const noDefault = record?.installation_provider === "none";
   const unavailable = override?.credential_status === "unavailable";
   const showForm = canManage && editing && Boolean(record) && overridesEnabled;
   const repairs = record?.credential_repairs?.filter((bucket) => bucket.retired || !overridesEnabled) ?? [];
@@ -71,9 +70,7 @@ export function WorkspaceSourceStorage({ controller }) {
         ? "Access keys unavailable"
         : override
           ? "Workspace bucket"
-          : noDefault
-            ? "Not set up"
-            : "Default storage";
+          : "Default storage";
 
   const statusTone = override && !overridesEnabled ? "warning" : unavailable ? "danger" : override ? "success" : "neutral";
 
@@ -122,10 +119,8 @@ export function WorkspaceSourceStorage({ controller }) {
   const removeOverride = async () => {
     const removed = await confirmDialog({
       title: `Stop using "${override.bucket}"?`,
-      body: noDefault
-        ? "New uploads won't keep their originals until a bucket is added. Originals already in this bucket stay there and remain available."
-        : "New uploads go to default storage. Originals already in this bucket stay there and remain available.",
-      confirmLabel: noDefault ? "Remove bucket" : "Use default storage",
+      body: "New uploads go to default storage. Originals already in this bucket stay there and remain available.",
+      confirmLabel: "Use default storage",
       pendingLabel: "Saving…",
       tone: "default",
       action: controller.remove,
@@ -205,7 +200,7 @@ export function WorkspaceSourceStorage({ controller }) {
           record={record}
           saving={storageActionsDisabled}
           onRemove={removeOverride}
-          removeLabel={noDefault ? "Remove bucket" : "Use default storage"}
+          removeLabel="Use default storage"
         />
       ) : null}
       {record && !showForm ? repairs.map((bucket) => (
@@ -404,21 +399,14 @@ function StorageCredentialRepair({ bucket, editing, disabled, pending, onOpen, o
 function StorageSummary({ record, saving, onRemove, removeLabel }) {
   const override = record.override;
   const overridesEnabled = record.overrides_enabled === true;
-  const noDefault = record.installation_provider === "none";
 
   const intro = override
     ? overridesEnabled
       ? "New originals are saved in this workspace's own bucket."
-      : noDefault
-        ? "Your administrator has turned off workspace buckets, so new uploads don't use this bucket or keep their originals. Originals already in it stay available."
-        : "Your administrator has turned off workspace buckets, so new uploads use default storage instead of this bucket. Originals already in it stay available."
-    : noDefault
-      ? overridesEnabled
-        ? "Add a bucket to keep original documents in this workspace."
-        : "Original documents can't be kept. Your administrator has turned off workspace buckets."
-      : overridesEnabled
-        ? "New originals use default storage. You can add this workspace's own bucket instead."
-        : "New originals use default storage. Your administrator has turned off workspace buckets.";
+      : "Your administrator has turned off workspace buckets, so new uploads use default storage instead of this bucket. Originals already in it stay available."
+    : overridesEnabled
+      ? "New originals use default storage. You can add this workspace's own bucket instead."
+      : "New originals use default storage. Your administrator has turned off workspace buckets.";
 
   return (
     <div className="workspace-storage-summary">

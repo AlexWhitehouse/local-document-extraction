@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
@@ -53,7 +53,7 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
 
     await createLocalWorkspaceDeletion({
       onWorkspaceAccessRevoked: liveUpdateHub.broadcastWorkspaceContextInvalidation,
-      sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
+      sourceFileStore: createTestSourceStorage(stateDirectory).files,
       stateDirectory,
       workspaceControl,
     }).deleteWorkspace({ workspaceId: deletedWorkspace.id, userId: user.user.id });

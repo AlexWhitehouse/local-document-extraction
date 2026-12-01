@@ -65,12 +65,12 @@ export function createLocalSourceObjectCleanup({
   /** Buckets in-flight uploads hold before they have recorded any object there. */
   heldDestinations?: () => ReadonlySet<string>;
   productStoreRegistry: {
-    acquire(input: { workspaceId: string; mode: "existing" }): {
+    acquire(input: { workspaceId: string }): {
       store: {
         getRetainedSourceFile(id: string): { retained_object_key: string | null } | null | Promise<{ retained_object_key: string | null } | null>;
       };
       release(): void;
-    } | null;
+    };
   };
   evaluationStoreFor?: EvaluationDocumentStoreFor;
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists">;
@@ -117,13 +117,13 @@ export function createLocalSourceObjectCleanup({
   }
 
   async function documentReference(workspaceId: string, ownerId: string) {
-    const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+    const lease = productStoreRegistry.acquire({ workspaceId });
 
     try {
       // Packet originals also have a source_files row under their packet ID.
-      return (await lease?.store.getRetainedSourceFile(ownerId))?.retained_object_key;
+      return (await lease.store.getRetainedSourceFile(ownerId))?.retained_object_key;
     } finally {
-      lease?.release();
+      lease.release();
     }
   }
 

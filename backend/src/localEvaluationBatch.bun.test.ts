@@ -120,7 +120,7 @@ async function fixture(
   await database.admin.run(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('user', 'User', 'user@example.test', true)`);
   await database.admin.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('workspace', 'Workspace', '', 'user')`);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
+  const lease = productStoreRegistry.acquire({ workspaceId: "workspace" })!;
   const vault = createWorkspaceCredentialVault();
 
   const configuration = {

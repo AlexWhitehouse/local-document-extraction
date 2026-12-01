@@ -1,12 +1,9 @@
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, setSystemTime, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createLocalAuth } from "./localAuth";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl, invitationEmailResendPolicy } from "./localWorkspaceControl";
-import { createLocalMailSink, type LocalMailMessage, type LocalMailSink } from "./localMailSink";
+import { createLocalMailSink, type CapturedLocalMail, type LocalMailMessage, type LocalMailSink } from "./localMailSink";
 import { createCloudflareMailSink } from "./cloudflareMailSink";
 import { createWorkspaceInvitationEmails, InvitationEmailRateLimitError } from "./workspaceInvitationEmails";
 import { readUserResponse } from "./testing/responseFixture";
@@ -77,8 +74,12 @@ async function fixture(mailSink?: LocalMailSink, provider: "local" | "cloudflare
 }
 
 test("create captures invitation mail with the emailed action URL and an inviter-safe link", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "invitation-mail-"));
-  const app = await fixture(createLocalMailSink({ directory, logger: { info() {} } }));
+  const captured: CapturedLocalMail[] = [];
+
+  const app = await fixture(createLocalMailSink({
+    write: async (mail) => { captured.push(mail); },
+    logger: { info() {} },
+  }));
 
   try {
     const response = await app.request("", { email: app.value.email });
@@ -86,14 +87,13 @@ test("create captures invitation mail with the emailed action URL and an inviter
     const invitation = await response.json();
     expect(invitation.email_delivery.status).toBe("captured");
     expect(new URL(invitation.invite_url).searchParams.has("auth")).toBe(false);
-    const record = JSON.parse((await readFile(join(directory, `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8")).trim());
-    expect(record.type).toBe("workspace_invitation");
-    expect(record.action_url).toBe(`${invitation.invite_url}&auth=signup`);
+    const [record] = captured;
+    expect(record?.type).toBe("workspace_invitation");
+    expect(record?.action_url).toBe(`${invitation.invite_url}&auth=signup`);
     expect(invitation.email_last_sent_at).toBeString();
     expect(invitation.email_resends_remaining).toBe(3);
   } finally {
     await app.database.close();
-    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -223,7 +223,7 @@ test("invitation copy falls back to the inviter email and escapes hostile names"
 test("invitation analytics serializes only approved fields", async () => {
   const app = await fixture();
   const lines: string[] = [];
-  const analytics = createLocalProductAnalytics({ stateDirectory: "/unused", append: async (_path, text) => { lines.push(text); } });
+  const analytics = createLocalProductAnalytics({ appendWorkspace: async (_workspaceId, events) => { lines.push(...events); } });
   app.emails.setAnalytics(analytics);
 
   try {
