@@ -446,7 +446,7 @@ describe("macOS/Linux release installer", () => {
     }
   }, 180_000);
 
-  test("a PID write failure reaps the new RustFS child and leaves existing PostgreSQL running", async () => {
+  test("a conflicting PID record keeps RustFS behind its startup gate and leaves existing PostgreSQL running", async () => {
     const fixture = await mkdtemp(join(temporary, "service-rollback-"));
     const binaryDirectory = join(fixture, "bin");
     const objectDirectory = join(fixture, "services/objects");
@@ -472,7 +472,7 @@ describe("macOS/Linux release installer", () => {
 
       const result = await serviceCommand("start");
       expect(result.code).toBe(1);
-      expect(result.output).toContain("EACCES");
+      expect(result.output).toContain("EEXIST");
       expect(result.output).toContain("rustfs.pid");
       expect((await serviceCommand("status", "postgres")).output).toContain("PostgreSQL: running");
       await Bun.sleep(100);
@@ -1570,6 +1570,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
   const second = joinPaths(fixture, "second");
   const third = joinPaths(fixture, "third");
   const fileJoin = joinPaths(fixture, "file");
+  const interrupted = joinPaths(fixture, "interrupted");
   const bundlePath = join(fixture, "join.bundle");
   const publicAddress = "https://documents.example.test";
 
@@ -1637,6 +1638,29 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(await Bun.file(join(second.state, "tls/services-ca.key")).exists()).toBe(false);
     expect((await command([first.launcher, "leave", "--confirm-recovery-kit"])).output).toContain("Run move-data");
 
+    const interruptedInvitation = await joinTerminal([first.launcher, "add-machine"], [
+      ["Load balancer address [", "127.0.0.1\n"],
+      ["Machine-to-machine address [", peer + "\n"],
+    ], await testJoinPort());
+
+    passed(interruptedInvitation);
+    const interruptedCode = printedJoinCode(interruptedInvitation.output);
+    const interruptedArgs = joinInstallArgs(interrupted, ["--join", interruptedCode]);
+    const cancelled = await joinTerminal(interruptedArgs, [["Load balancer address [", "\x03"]]);
+    expect(cancelled.answered).toBe(1);
+    expect(cancelled.code).not.toBe(0);
+    expect(await readdir(interrupted.state)).toEqual([".pending-machine-join"]);
+    expect(await Bun.file(join(interrupted.config, "config.env")).exists()).toBe(false);
+    const repeated = await command(interruptedArgs);
+    expect(repeated.code).toBe(1);
+    expect(repeated.output).toContain("An interrupted machine join was recorded");
+    expect(repeated.output).toContain("Request a fresh join code or bundle");
+    await expect(fetchJoinBundle(interruptedCode)).rejects.toThrow();
+    const interruptedGrant = parseJson(Buffer.from(interruptedCode, "base64url").toString("utf8"));
+
+    if (!isJsonObject(interruptedGrant) || !isString(interruptedGrant.id)) throw new Error("Expected the abandoned join grant ID.");
+    passed(await command([first.launcher, "remove-machine", interruptedGrant.id]));
+
     const forwarded = await joinTerminal([second.launcher, "add-machine"], [
       ["Load balancer address [", "127.0.0.1\n"],
       ["Machine-to-machine address [", peer + "\n"],
@@ -1693,7 +1717,7 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect((await command([first.launcher, "leave"])).output).toContain("current recovery kit");
     passed(await command([first.launcher, "leave", "--confirm-recovery-kit"]));
   } finally {
-    for (const machine of [fileJoin, third, second, first]) {
+    for (const machine of [fileJoin, interrupted, third, second, first]) {
       if (await Bun.file(machine.launcher).exists()) await command([machine.launcher, "stop"]);
     }
   }
@@ -2155,8 +2179,33 @@ test("with external services, a joined peer can back up and issue a join after i
       }
 
       expect(await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL")).not.toBeNull();
-      const backup = await installationObjectStore(bucket).list("document-extraction-exports/").next();
+      const backupStore = installationObjectStore(bucket);
+      const backup = await backupStore.list("document-extraction-exports/").next();
       expect(backup.done).toBe(false);
+
+      if (backup.done) throw new Error("The scheduled export did not publish an archive.");
+
+      const completed = await connection.db.get<{ destination_id: string; last_success_at: Date }>(
+        "SELECT destination_id, last_success_at FROM installation_export_schedule",
+      );
+
+      if (!completed) throw new Error("The scheduled export was not recorded.");
+      const due = new Date(Date.now() - 1_000);
+      const id = completed.destination_id;
+      const damaged = `document-extraction-exports/${id}/document-extraction-${id}-${due.toISOString().replaceAll(":", "-")}.dxa`;
+      const bytes = await backupStore.bytes(backup.value.key);
+      await backupStore.put({ key: damaged, file: new Blob([bytes.slice(0, -1)]), mimeType: "application/octet-stream" });
+      await connection.db.run("UPDATE scheduled_tasks SET next_run_at = $1 WHERE name = 'installation-export'", due);
+      const failureDeadline = Date.now() + 20_000;
+
+      while (Date.now() < failureDeadline && !await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_run_failed")) {
+        await Bun.sleep(100);
+      }
+
+      expect(await connection.db.get("SELECT last_success_at, last_run_failed FROM installation_export_schedule")).toEqual({
+        last_success_at: completed.last_success_at, last_run_failed: true,
+      });
+      expect(await backupStore.bytes(backup.value.key)).toEqual(bytes);
       const client = join(peerBinaries, `postgres-${major}`);
       await rename(client, `${client}-offline`);
 

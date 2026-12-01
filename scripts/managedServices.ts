@@ -11,8 +11,10 @@ import { totalmem, userInfo } from "node:os";
 import { join } from "node:path";
 import { readLocalConfiguration, type LocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
 import { assertRegularStateFile, ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
+import { writePrivateFile } from "../backend/src/localConfigurationFile";
 import { managedServicePidFile, readManagedServiceProcess } from "../backend/src/localManagedServiceResources";
-import { managedServiceProcess, managedServiceStartTime, preparePostgresLocks, stopManagedServices } from "./managedServiceProcesses";
+import { managedServiceProcess, preparePostgresLocks, stopManagedServices, withManagedServicesLock } from "./managedServiceProcesses";
+import { spawnRecordedProcess } from "./recordedProcess";
 import { checkPostgres, createPostgresMaintenanceDatabase, postgresRoundTrip, provisionManagedPostgres } from "../backend/src/postgresConnection";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { checkS3Bucket, checkS3BucketPolicy, ensureS3Bucket } from "../backend/src/s3Client";
@@ -192,11 +194,22 @@ async function launch(
   binary: string,
   args: string[],
   log: string,
-  { environment, cwd }: { environment: NodeJS.ProcessEnv; cwd?: string },
+  { environment, cwd = process.cwd(), pidFile }: { environment: NodeJS.ProcessEnv; cwd?: string; pidFile?: string },
 ) {
   const file = await open(log, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
 
   try {
+    if (pidFile) {
+      const { child } = await spawnRecordedProcess(binary, args, { cwd, env: environment, log: file.fd }, async (pid, startedAt) => {
+        await writePrivateFile(pidFile, `${pid}\n${binary}\n${startedAt}\n`, { replaceExisting: false });
+      });
+
+      const started = { child, service, pidFile };
+      launches.push(started);
+
+      return started;
+    }
+
     const child = spawn(binary, args, { cwd, env: environment, detached: true, stdio: ["ignore", file.fd, file.fd] });
     const started: ServiceLaunch = { child, service };
     launches.push(started);
@@ -231,11 +244,6 @@ async function undoServiceLaunch({ child, service, pidFile }: ServiceLaunch) {
 
 async function launchManagedServices(configuration: LocalConfiguration, binaryDirectory: string, launches: ServiceLaunch[]) {
   const { managedServices, objectStorage, postgresUrl: url, serviceStateDirectory: state } = configuration;
-
-  if (managedServices.length) {
-    await ensurePrivateStateDirectory(state, { recursive: true });
-    await ensurePrivateStateDirectory(join(state, "services"));
-  }
 
   const networkAddress = configuration.machineAddress;
   const bindAddress = networkAddress ? await localMachineAddress(networkAddress) : undefined;
@@ -332,14 +340,9 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
       const started = await launch(launches, "objects", binary, [
         "server", "--address", bindAddress ? addressWithPort(bindAddress, endpoint.port) : endpoint.host,
         "--console-address", "127.0.0.1:0", "./data",
-      ], log, { cwd: directory, environment });
+      ], log, { cwd: directory, environment, pidFile });
 
       const { child } = started;
-      const startedAt = child.pid ? managedServiceStartTime(child.pid) : undefined;
-
-      if (!startedAt) throw new Error("Could not identify the RustFS process.");
-      await writeFile(pidFile, `${child.pid}\n${binary}\n${startedAt}\n`, { mode: 0o600 });
-      started.pidFile = pidFile;
       await waitForService(() => ensureS3Bucket(objectStorage), log, () => childRunning(child));
     } else {
       await checkS3Bucket(objectStorage);
@@ -348,6 +351,16 @@ async function launchManagedServices(configuration: LocalConfiguration, binaryDi
 }
 
 export async function startManagedServices(configuration: LocalConfiguration, binaryDirectory: string) {
+  const { managedServices, serviceStateDirectory: state } = configuration;
+
+  if (!managedServices.length) return await startServices(configuration, binaryDirectory);
+  await ensurePrivateStateDirectory(state, { recursive: true });
+  await ensurePrivateStateDirectory(join(state, "services"));
+
+  await withManagedServicesLock(state, () => startServices(configuration, binaryDirectory));
+}
+
+async function startServices(configuration: LocalConfiguration, binaryDirectory: string) {
   const launches: ServiceLaunch[] = [];
 
   try {

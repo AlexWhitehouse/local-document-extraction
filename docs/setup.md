@@ -138,6 +138,8 @@ If the issuing machine runs PostgreSQL or RustFS, the command restarts those ser
 
 Paste the printed installer command on the new machine within 30 minutes. It installs the same release, verifies the join listener certificate, and prompts for the new machine's load balancer address. Add the address and port it prints to the load balancer and check `GET /v1/ready`. Run `document-extraction status` to see the new machine. Treat an unused join code as a credential.
 
+An interrupted join leaves a `.pending-machine-join` directory in the state directory. Rerun the installer with the same directories to see the recovery instructions. If the launcher was published, stop the interrupted machine with the printed `stop` command. Request a fresh join code or bundle and use the fresh installation, configuration and state directories printed by the installer. If the interrupted machine registered with a custom ID, remove it from a surviving machine before reusing that ID.
+
 Allow the following connections in your firewall or overlay ACLs.
 
 | Destination | Allow traffic from |
@@ -227,7 +229,7 @@ For Packer or cloud-init, export the installation variables before running the n
 
 The [systemd unit](../deploy/document-extraction.service) runs as the `document-extraction` user. Create the account and give it ownership of the app, configuration and state directories before running the installer as that user. For the unit's paths, pass `--install-dir /opt/document-extraction --config-dir /etc/document-extraction --state-dir /var/lib/document-extraction`. Apply migrations as a deploy step, copy the unit to `/etc/systemd/system/document-extraction.service`, then run `systemctl daemon-reload` and `systemctl enable --now document-extraction`. Read foreground logs with `journalctl -u document-extraction`.
 
-The [AWS launch template and Auto Scaling group](../deploy/aws-launch-template.yaml) use cloud-init to read the environment from an SSM SecureString, install a pinned release, and start the systemd unit. Supply an AMI with AWS CLI, `curl`, `unzip`, `jq` and systemd. Allow the instance profile to read and decrypt the SecureString. Store Bash-compatible environment assignments in that parameter. Configure the target group to check `/v1/ready` on port 8787 and run the release's migrations before deploying the stack. For scale-in, configure the lifecycle hook described below.
+The [AWS launch template and Auto Scaling group](../deploy/aws-launch-template.yaml) use cloud-init to read the environment from an SSM SecureString, install a pinned release, and start the systemd unit. Supply an AMI with AWS CLI, `curl`, `unzip`, `sha256sum` and systemd. Set `SystemdUnitSha256` to the lowercase SHA-256 of `deploy/document-extraction.service` from the trusted checkout of the exact release tag. The instance verifies the unit as root before installing the application under the service account. The account's home is `/var/lib/document-extraction-home`, and the service's state is `/var/lib/document-extraction`. Allow the instance profile to read and decrypt the SecureString. Store Bash-compatible environment assignments in that parameter. Configure the target group to check `/v1/ready` on port 8787 and run the release's migrations before deploying the stack. For scale-in, configure the lifecycle hook described below.
 
 Validate the example YAML with `scripts/validateProvisioning.sh` using Ruby and, when installed, kubeconform. Run `scripts/containerSmoke.sh provisioning.env` on Linux with Docker or Podman, or `sudo scripts/systemdSmoke.sh dist/release/document-extraction.tar.gz provisioning.env` on a Linux host with systemd. Use a disposable PostgreSQL database and S3 bucket reachable from the test host. For these scripts, the environment file uses unquoted `KEY=value` lines.
 
@@ -407,7 +409,7 @@ Run an export while the installation is online.
 document-extraction export --output backup.dxa
 ```
 
-The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
+The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Relative output paths resolve from the directory where you ran the launcher. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
 
 Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 
@@ -421,18 +423,19 @@ Enter the archive passphrase and choose on-machine or hosted services. The insta
 
 Run `document-extraction export schedule` to choose an interval, start time and destination. The defaults are daily at 02:00 in the setup machine's time zone and seven retained archives. Other intervals repeat after the chosen number of hours. Interactive setup also offers daily exports to a local folder when you choose **On this machine**.
 
-- **Local folder.** To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
+- **Local folder.** Relative folder paths resolve from the directory where you ran `document-extraction export schedule`. To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
 - **S3-compatible bucket.** Create a backup bucket with a different name from the installation bucket. The backup credentials need to list, write, read and delete objects under the backup prefix. Each export worker needs access to the endpoint.
 
 The command verifies the destination before saving it. Keep the passphrase somewhere outside the installation, such as a password manager. The schedule stores it encrypted with the installation's `MODEL_CREDENTIAL_KEY`. Restore a scheduled `.dxa` file with `install.sh --restore` and its passphrase. Set up automatic exports again after a restore.
 
 One eligible machine runs each export while the app is online. The installer prepares matching PostgreSQL client tools on joined peers. The container includes clients for PostgreSQL 16 through 19. Other native installations can fetch the matching client when an export becomes due, including after a PostgreSQL major-version change. If a machine lacks a client for the server's major version, `document-extraction status` and `document-extraction doctor` report that it cannot run scheduled exports.
 
-After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. It keeps the archive it just saved. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
+After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. If an archive already has the due name, the app authenticates it through the end of the file before counting it as a success. If verification fails, it reports the run as failed and leaves older archives in place. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
 
 ### Recover an installation from its existing services
 
 Interactive setup writes a recovery kit using a passphrase you choose. Make another kit after changing service credentials or after unattended setup.
+Relative paths you enter in `document-extraction recovery-kit` resolve from the directory where you ran the launcher.
 
 ```bash
 document-extraction recovery-kit

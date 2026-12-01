@@ -27,15 +27,10 @@ export async function readInstallationMachineId(configFile: string) {
 }
 
 export async function installationMachineId(configFile?: string, configuredId?: string) {
-  const id = configuredId ?? crypto.randomUUID();
+  if (configuredId) return configuredId;
+  const id = crypto.randomUUID();
 
   if (!configFile) return id;
-
-  if (configuredId) {
-    await writePrivateFile(machineIdentity(configFile), configuredId + "\n");
-
-    return configuredId;
-  }
 
   try {
     await writePrivateFile(machineIdentity(configFile), id + "\n", { replaceExisting: false });
