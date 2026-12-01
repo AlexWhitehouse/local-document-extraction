@@ -41,6 +41,7 @@ try {
     EMAIL_PROVIDER: "local",
     MCP_ENABLED: process.env.MCP_ENABLED ?? "false",
     MCP_SENSITIVE_ACTIONS_ENABLED: process.env.MCP_SENSITIVE_ACTIONS_ENABLED ?? "false",
+    SOURCE_ORIGINAL_RETENTION_ENABLED: process.env.SOURCE_ORIGINAL_RETENTION_ENABLED ?? "false",
   };
 
   const postgres = await createPostgresSchemaFixture(postgresUrl);
@@ -66,7 +67,6 @@ try {
     DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
     DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
     DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "5000",
-    SOURCE_ORIGINAL_RETENTION_ENABLED: process.env.SOURCE_ORIGINAL_RETENTION_ENABLED ?? "false",
     NODE_ENV: "test",
   };
 

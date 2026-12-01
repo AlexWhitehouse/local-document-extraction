@@ -284,6 +284,7 @@ export async function moveInstallationData(
 
             return captureInstallationDatabaseInventory(snapshotDb, destination);
           });
+
           prompt.say("PostgreSQL copied. Verifying objects…");
           await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);
           await destination.transaction(async (tx) => {
