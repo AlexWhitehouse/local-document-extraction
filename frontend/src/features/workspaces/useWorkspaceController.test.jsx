@@ -262,6 +262,55 @@ describe("workspace creation permission", () => {
     return renderHook((value) => useWorkspaceController(value), { initialProps: props });
   }
 
+  it("keeps a foreground create's forced navigation while background access recovery runs", async () => {
+    const foreground = deferred();
+    const onWorkspaceNavigation = vi.fn();
+    const created = { id: "workspace_new", name: "New workspace", role: "owner" };
+
+    const coreRequest = vi.fn(async (path, options) => {
+      if (path === "/workspaces" && options.method === "POST") return { workspace_id: created.id, name: created.name };
+
+      if (path === "/workspaces") return { workspaces };
+
+      return { invitations: [], users: [] };
+    });
+
+    const { result } = renderHook(() => useWorkspaceController({
+      coreRequest,
+      hasSession: true,
+      sessionUserId: "user_1",
+      sessionId: "session_1",
+      requestedWorkspaceId: "workspace_a",
+      showActionToast: vi.fn(),
+      onActivePageChange: vi.fn(),
+      onClearWorkspaceScopedData: vi.fn(),
+      onWorkspaceNavigation,
+    }));
+
+    await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
+    coreRequest.mockImplementation(async (path, options) => {
+      if (path === "/workspaces" && options.method === "POST") return { workspace_id: created.id, name: created.name };
+
+      if (path === "/workspaces") return foreground.promise;
+
+      return { invitations: [], users: [] };
+    });
+    let create;
+
+    await act(async () => {
+      create = result.current.toolbar.onCreateWorkspace();
+    });
+    await act(async () => {
+      const background = result.current.actions.recoverForbiddenWorkspaceAccess({ background: true });
+
+      foreground.resolve({ workspaces: [...workspaces, created] });
+      await Promise.all([create, background]);
+    });
+
+    expect(onWorkspaceNavigation).toHaveBeenCalledWith(created.id, { force: true });
+    expect(result.current.context.workspaceId).toBe(created.id);
+  });
+
   it("allows creation when an older server doesn't say", async () => {
     const { result } = renderWith({ workspaces });
 
