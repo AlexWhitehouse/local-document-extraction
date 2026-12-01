@@ -69,30 +69,14 @@ const SAVE_FAILURES = {
   document_deleted: "This document was saved earlier and then deleted from the library. Save it again as a new entry.",
 };
 
-async function readEvaluationError(response) {
-  const body = await response.json().catch(() => null);
-  const error = new Error(body?.error?.message || "Request failed. Try again.");
-  error.code = body?.error?.code || response.headers.get("x-error-code") || undefined;
-  error.status = response.status;
-  error.body = body;
-
-  return error;
-}
-
-// Retirement is best-effort and must never clear the new Workspace on an old access denial.
-const deleteRetiredAction = (workspaceId, id) =>
-  fetch(`/v1/evaluations/actions/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    credentials: "same-origin",
-    headers: { "x-workspace-id": workspaceId },
-  });
-
 export function useEvaluations({
   workspaceId,
   sessionId,
   enabled,
   active,
   onForbidden,
+  request,
+  retireRequest,
   createCache = createResultCache,
 }) {
   const [state, setState] = useState(empty);
@@ -116,7 +100,12 @@ export function useEvaluations({
       readState: () => stateRef.current,
       updateState: setState,
       request: (...args) => apiRef.current(...args),
-      deleteRetiredAction,
+      // Old Workspace cleanup must not trigger access or session recovery in the new context.
+      deleteRetiredAction: (workspaceId, id) => retireRequest(`/evaluations/actions/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { "x-workspace-id": workspaceId },
+        recoverUnauthorized: false,
+      }),
     });
 
   const runs = runsRef.current;
@@ -173,29 +162,22 @@ export function useEvaluations({
     async (path, options = {}) => {
       const ownerGeneration = generation.current;
 
-      const response = await fetch(`/v1${path}`, {
-        credentials: "same-origin",
-        ...options,
-        headers: { "x-workspace-id": workspaceId, ...options.headers },
-      });
-
-      if (!response.ok) {
-        const error = await readEvaluationError(response);
-
+      try {
+        return await request(path, { ...options, responseType: "response", recoverForbiddenAccess: false });
+      } catch (error) {
         if (
           (error.status === 401 || (error.status === 403 && error.code !== "save_unavailable")) &&
           ownerGeneration === generation.current
         ) {
           clear();
-          onForbidden?.();
+
+          if (error.status === 403) onForbidden?.();
         }
 
         throw error;
       }
-
-      return response;
     },
-    [workspaceId, clear, onForbidden],
+    [request, clear, onForbidden],
   );
 
   apiRef.current = api;

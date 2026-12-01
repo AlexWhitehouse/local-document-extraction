@@ -345,6 +345,8 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     enabled: hasApiAccess && !isWorkspaceInvitationSelected,
     active: activePage === "evaluations",
     onForbidden: recoverForbiddenWorkspaceAccess,
+    request: documentRequests.request,
+    retireRequest: coreRequest,
   });
 
   const workspaceLiveUpdates = useWorkspaceLiveUpdates({

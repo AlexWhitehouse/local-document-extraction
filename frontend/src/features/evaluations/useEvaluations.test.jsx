@@ -1,5 +1,6 @@
 import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createAppRuntimeCore, createWorkspaceRequestLayer } from "../../lib/appRuntime.js";
 import { useEvaluations } from "./useEvaluations.js";
 import { createResultCache } from "./resultCache.js";
 import { FakeKeyRange, createFakeIndexedDB } from "../../test/fakeIndexedDB.js";
@@ -26,6 +27,18 @@ const props = {
   active: true,
   createCache: () => createResultCache({ indexedDB: database, keyRange: FakeKeyRange }),
 };
+
+const onUnauthorized = vi.fn();
+
+const onMaintenance = vi.fn();
+
+const { request: coreRequest } = createAppRuntimeCore({ apiBase: "/v1", onUnauthorized, onMaintenance });
+
+function useTestEvaluations(options) {
+  const { request } = createWorkspaceRequestLayer({ coreRequest, workspaceId: options.workspaceId, hasSession: true });
+
+  return useEvaluations({ ...options, request, retireRequest: coreRequest });
+}
 
 const calls = (method, path) =>
   fetch.mock.calls.filter(([url, options = {}]) => (options.method || "GET") === method && url === `/v1${path}`);
@@ -106,7 +119,7 @@ afterEach(() => vi.unstubAllGlobals());
 const file = (name) => new File(["image"], name, { type: "image/png" });
 
 async function initialized({ documents = 1, extra = {} } = {}) {
-  const hook = renderHook((value) => useEvaluations(value), { initialProps: { ...props, ...extra } });
+  const hook = renderHook(useTestEvaluations, { initialProps: { ...props, ...extra } });
   await waitFor(() => expect(hook.result.current.state.setup).toEqual(setup));
   act(() => {
     hook.result.current.start("models", [{ template }, { template }]);
@@ -324,7 +337,7 @@ it.each(["pagehide", "unmount"])("aborts open requests before invalidating the c
 it("aborts the setup request on leaving the page while keeping an open run on same-Workspace navigation", async () => {
   const pending = Promise.withResolvers();
   overrides["GET /evaluations/setup"] = () => pending.promise;
-  const { result, rerender } = renderHook((value) => useEvaluations(value), { initialProps: props });
+  const { result, rerender } = renderHook(useTestEvaluations, { initialProps: props });
   const [, firstSetup] = calls("GET", "/evaluations/setup").at(-1);
   rerender({ ...props, active: false });
   expect(firstSetup.signal.aborted).toBe(true);
@@ -451,7 +464,7 @@ it("preserves the current Evaluation on a storage refusal and reports structured
     await expect(result.current.api(path, { method: "POST" })).rejects.toMatchObject({
       status: 503,
       code: "save_unavailable",
-      message: "Request failed. Try again.",
+      message: "Request failed (503)",
       body: null,
     });
   });
@@ -503,7 +516,7 @@ it.each([
 });
 
 it("starts the chosen candidates in the chosen mode and removes idle candidates", async () => {
-  const hook = renderHook((value) => useEvaluations(value), { initialProps: props });
+  const hook = renderHook(useTestEvaluations, { initialProps: props });
   await waitFor(() => expect(hook.result.current.state.setup).toEqual(setup));
   let ids;
   act(() => {
@@ -874,7 +887,7 @@ it("replaces an expired action once, then keeps the refreshed action for the ret
   expect(calls("POST", "/evaluations/run")).toHaveLength(2);
 
   const [expired, retried] = calls("POST", "/evaluations/run").map(
-    ([, options]) => options.headers["x-evaluation-submission"],
+    ([, options]) => options.headers.get("x-evaluation-submission"),
   );
 
   expect(expired).not.toBe(retried);
@@ -985,7 +998,7 @@ it("sends saved entries by identity and handles deletion and missing originals p
     result.current.run(result.current.state.candidates.map((c) => c.id));
   });
   await waitFor(() => expect(streams).toHaveLength(1));
-  expect(streams[0].options.headers["content-type"]).toBe("application/json");
+  expect(streams[0].options.headers.get("content-type")).toBe("application/json");
   expect(JSON.parse(streams[0].options.body).document).toEqual({ kind: "saved", id: "evd_a" });
   await waitFor(() => expect(result.current.state.documents[1].availability).toBe("missing"));
   overrides["HEAD /evaluations/documents/evd_b/source"] = () =>
@@ -1180,4 +1193,24 @@ it("pauses staging when result details can't be stored and resumes only after an
   });
   expect(result.current.state.cacheError).toBeNull();
   await waitFor(() => expect(streams).toHaveLength(opened + 1));
+});
+
+it("uses shared maintenance and session handling for Evaluation JSON requests", async () => {
+  vi.useFakeTimers();
+  overrides["GET /evaluations/setup"] = vi.fn()
+    .mockImplementationOnce(() => Response.json({ error: { code: "maintenance" } }, {
+      status: 503, headers: { "Retry-After": "2" },
+    }))
+    .mockImplementationOnce(() => Response.json({ error: { code: "session_required" } }, { status: 401 }));
+
+  renderHook(useTestEvaluations, { initialProps: props });
+
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(onMaintenance).toHaveBeenCalledOnce();
+  expect(calls("GET", "/evaluations/setup")).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(1999));
+  expect(calls("GET", "/evaluations/setup")).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(calls("GET", "/evaluations/setup")).toHaveLength(2);
+  expect(onUnauthorized).toHaveBeenCalledOnce();
 });
