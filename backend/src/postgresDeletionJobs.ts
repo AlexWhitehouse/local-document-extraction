@@ -103,6 +103,12 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
 
         if (phase !== "database") throw new Error("Workspace Source erasure has not finished");
 
+        await tx.get("SELECT 1 FROM installation_runtime WHERE singleton FOR SHARE");
+
+        if (await tx.get("SELECT 1 FROM installation_move_copies WHERE singleton")) {
+          throw new Error("Workspace erasure is waiting for data move copies to be reconciled.");
+        }
+
         await tx.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", claim.workspace_id);
         await postgresEventPublisher(tx)({ kind: "deletion", workspaceId: claim.workspace_id });
       });

@@ -96,5 +96,23 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       "ALTER TABLE workspace_deletion_intents ADD COLUMN database_rows_erased boolean NOT NULL DEFAULT false",
       "ALTER TABLE workspace_deletion_intents ADD COLUMN pending_vacuum_tables text[] NOT NULL DEFAULT '{}'",
     ],
+  }, {
+    version: 37,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE installation_relocation_receipts ADD COLUMN retired_at timestamptz",
+      "ALTER TABLE installation_runtime ADD COLUMN restored_archive text",
+      `CREATE TABLE installation_machine_membership (
+        machine_id uuid PRIMARY KEY,
+        services_ca boolean NOT NULL DEFAULT false,
+        retired_at timestamptz
+      )`,
+      `CREATE TABLE installation_move_copies (
+        singleton boolean PRIMARY KEY CHECK (singleton),
+        relocation_id uuid NOT NULL,
+        destination text NOT NULL
+      )`,
+      "CREATE TABLE installation_retirement_attempts (relocation_id uuid PRIMARY KEY, published_at timestamptz)",
+    ],
   }];
 }

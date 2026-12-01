@@ -1,13 +1,15 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, verifyKitlessRecovery, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { readInstallationRestoreState, writeInstallationRestoreState } from "../backend/src/installationRestoreState";
+import { checkS3Bucket } from "../backend/src/s3Client";
+import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
-import { restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
+import { prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
 import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries, prepareScheduledExportTools } from "./installationDataBinaries";
 import { configureExportSchedule } from "./scheduledExportSetup";
-import { requireEmptyInstallationDatabase } from "./installationPostgres";
 import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
 import { isJsonObject, isString, parseJson } from "../shared/json";
 import { isInstallationSetting } from "../backend/src/localInstallationSettings";
@@ -66,6 +68,18 @@ function argumentsMap() {
 const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 const exists = async (path: string) => Boolean(await lstat(path).catch(() => null));
+
+async function verifyKitlessServices(configuration: LocalConfiguration) {
+  const { postgresUrl, objectStorage } = configuration;
+
+  if (!postgresUrl || !objectStorage) throw new Error("Kitless recovery needs the existing PostgreSQL and object services.");
+  const destination = sourceObjectDestination(objectStorage);
+
+  await checkS3Bucket(objectStorage);
+  await withPostgresDataOperation(postgresUrl, (db) => verifyKitlessRecovery(db, destination));
+
+  return destination;
+}
 
 async function ensureArchiveSafe(directory: string) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -148,8 +162,6 @@ async function installPrepared(
 
   if (joining && existingConfig) throw new Error("Joining requires fresh installation, config and state directories.");
 
-  if (existingConfig && importData) throw new Error("Use a new config directory for restore or recovery.");
-
   if (existingConfig && !existingConfig.isFile()) throw new Error("Existing config.env must be a regular file.");
 
   for (const marker of ["data/better-auth-secret", "secrets/model-gateway.key"]) {
@@ -168,6 +180,16 @@ async function installPrepared(
   const upgradeMarker = join(root, UPGRADE_INCOMPLETE_FILE);
   await ensureArchiveSafe(source);
   await withManagementLock(root, async () => {
+    const archive = importData?.archive;
+    const configFile = join(configDirectory, "config.env");
+    let restoreState = await readInstallationRestoreState(state);
+
+    if (restoreState && (restoreState.archive !== archive?.identity || restoreState.installRoot !== root || restoreState.configFile !== configFile)) {
+      throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
+    }
+
+    if (existingConfig && importData && !restoreState) throw new Error("Use a new config directory for restore or recovery.");
+
     const interruptedPostgresUpgrade = join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE);
 
     if (await exists(interruptedPostgresUpgrade)) {
@@ -186,7 +208,7 @@ async function installPrepared(
       (service) => oldServices.includes(service) && managedServiceProcess(oldServiceState, service),
     );
 
-    if (await runningInstallation(root) || (!importData && servicesRunning))
+    if ((await runningInstallation(root) && restoreState?.phase !== "verified") || (!importData && servicesRunning))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
     const metadataPath = join(root, "installation.json");
 
@@ -277,7 +299,7 @@ async function installPrepared(
         ], { cwd: release, env: applicationEnvironment(installation), stdio: "inherit" });
 
         if (setup.status !== 0) throw new Error("Machine join did not complete.");
-      } else if (importData) {
+      } else if (importData && !existingConfig) {
         const { archive, kit, replaceSecrets } = importData;
         const environment = machineConfigurationEnvironment();
 
@@ -296,6 +318,13 @@ async function installPrepared(
         if (environment.HOST !== undefined) Object.assign(settings, { HOST: environment.HOST });
 
         if (environment.PORT !== undefined) Object.assign(settings, { PORT: environment.PORT });
+
+        if (replaceSecrets) await verifyKitlessServices(readLocalConfiguration({ environment: settings }));
+
+        if (archive && !restoreState) {
+          restoreState = { archive: archive.identity, configFile, installRoot: root, phase: "pending" };
+          await writeInstallationRestoreState(state, restoreState);
+        }
 
         await writePrivateFile(installation.configFile, renderInstallerConfiguration(
           await readFile(join(release, ".env.example"), "utf8"), settings,
@@ -342,6 +371,22 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       const { postgresUrl } = dataConfiguration;
 
       if (!postgresUrl) throw new Error("PostgreSQL must be configured.");
+
+      if (archive && restoreState) {
+        if (!dataConfiguration.objectStorage) throw new Error("Restore requires object storage.");
+
+        const destination = new Bun.CryptoHasher("sha256").update(JSON.stringify([
+          postgresUrl.href, sourceObjectDestination(dataConfiguration.objectStorage),
+        ])).digest("hex");
+
+        if (restoreState.destination && restoreState.destination !== destination) {
+          throw new Error("Restore the saved destination configuration before resuming this archive.");
+        }
+
+        restoreState.destination = destination;
+        await writeInstallationRestoreState(state, restoreState);
+      }
+
       const releaseMetadataPath = join(release, "release.json");
       const suppliedAssets = values.get("--service-assets");
       const assetsDirectory = suppliedAssets ? resolve(suppliedAssets) : undefined;
@@ -386,16 +431,18 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
 
         runServiceCommand(installation, "start");
 
-        const archive = importData?.archive;
-
-        if (archive) {
+        if (archive && restoreState) {
           const binaries = await installationDataBinaries(installation, ["postgres"], values.get("--service-assets") || undefined, releaseUrl);
 
           await withPostgresDataOperation(postgresUrl, async (db) => {
-            await requireEmptyInstallationDatabase(db);
-            runApplicationCommand(installation, "backend/src/migrate.ts");
-            await restoreInstallationData(archive, dataConfiguration, binaries, db);
+            const phase = await prepareInstallationRestore(archive, dataConfiguration, db);
+
+            if (phase === "pending") runApplicationCommand(installation, "backend/src/migrate.ts", [archive.identity]);
+
+            if (phase !== "verified") await restoreInstallationData(archive, dataConfiguration, binaries, db);
           });
+          restoreState.phase = "verified";
+          await writeInstallationRestoreState(state, restoreState);
         } else if (previousMajor === undefined) {
           if (importData) {
             const database = createPostgresMaintenanceDatabase(postgresUrl);
@@ -413,7 +460,10 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
           runApplicationCommand(installation, "backend/src/migrate.ts");
 
           if (importData?.replaceSecrets) {
-            await resetPostgresApplicationPassword(postgresUrl, dataConfiguration.auth.secret);
+            const destination = await verifyKitlessServices(dataConfiguration);
+
+            await withPostgresDataOperation(postgresUrl, () =>
+              resetPostgresApplicationPassword(postgresUrl, dataConfiguration.auth.secret, destination));
           }
         }
       }
@@ -465,6 +515,8 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
       await writePrivateFile(metadataPath, `${JSON.stringify(installation, null, 2)}\n`);
       await writePrivateFile(join(root, "document-extraction"), launcher, { mode: 0o700 });
       await rm(upgradeMarker, { force: true });
+
+      if (archive) await rm(join(state, "restore-incomplete.json"), { force: true });
       complete = true;
 
       if (joining && running) console.log(`Add ${new URL(running.origin).host} to your load balancer.`);
@@ -481,9 +533,9 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         await stopInstallation(
           root, serviceConfiguration?.serviceStateDirectory, importData?.kit ? [] : serviceConfiguration?.managedServices,
         ).catch(() => undefined);
-        console.error(
-          `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`,
-        );
+        console.error(archive
+          ? "Restore did not complete. Rerun the installer with the same --restore archive, passphrase and directories."
+          : `Installation did not complete after migration began. State was preserved; no automatic rollback was attempted. Inspect ${upgradeMarker} and the private backup before recovery. Retry the installation after resolving the error.`);
       } else if (!complete) {
         if (joining) {
           await stopInstallation(root, state).catch(() => undefined);

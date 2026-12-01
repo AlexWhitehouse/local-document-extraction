@@ -21,7 +21,7 @@ import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "./workspaceModelConfiguration";
 import { generateInstallationSecrets, type SetupPrompt } from "../../scripts/installerConfiguration";
-import { exportInstallationData, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
+import { exportInstallationData, prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport } from "../../scripts/installationExport";
 import { installationObjectStore } from "../../scripts/installationObjects";
 import { startManagedServices, managedServiceSettings } from "../../scripts/managedServices";
 import { installationMoveHistoryPath, installationMoveHistoryVault, moveInstallationData } from "../../scripts/installationMove";
@@ -107,7 +107,6 @@ integration("online export retains its snapshot across deletion and restores pro
     await startManagedServices(source, binaries);
     await startManagedServices(target, binaries);
     await migratePostgresInstallation(source.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
-    await migratePostgresInstallation(target.postgresUrl, secrets.BETTER_AUTH_SECRET, {});
 
     const signedUp = await auth(sourceApp).handler(new Request(origin + "/api/auth/sign-up/email", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -184,13 +183,59 @@ integration("online export retains its snapshot across deletion and restores pro
     expect(await src.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     expect(await src.db.get("SELECT 1 FROM installation_object_deletions WHERE object_key = $1", objectPrefix + sourceKey)).not.toBeNull();
     expect(await src.db.get("SELECT 1 FROM jobs WHERE id = 'doc'")).toBeNull();
-    expect(await deletions.claim("workspace")).toMatchObject({ workspace_id: "ws_erasing", cleanup_phase: "working_objects" });
+    const erasing = await deletions.claim("workspace");
+
+    expect(erasing).toMatchObject({ workspace_id: "ws_erasing", cleanup_phase: "working_objects" });
+
+    if (erasing?.kind !== "workspace") throw new Error("Missing Workspace deletion claim.");
+    await src.db.run("UPDATE workspace_deletion_intents SET cleanup_phase = 'database' WHERE workspace_id = $1", erasing.workspace_id);
+    await src.db.run("INSERT INTO installation_move_copies VALUES (true, $1, 'fixture')", crypto.randomUUID());
+    await expect(deletions.completeWorkspace(erasing, new AbortController().signal)).rejects.toThrow("waiting for data move copies");
+    expect(await src.db.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", erasing.workspace_id)).not.toBeNull();
+    await src.db.run("DELETE FROM installation_move_copies");
+    await deletions.completeWorkspace(erasing, new AbortController().signal);
 
     const remoteTarget = servicesConfiguration(targetState, { ...targetSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" });
 
     await withPreparedInstallationExport(path, "archive fixture", async (archive) => {
       expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + packetKey, objectPrefix + sourceKey].sort());
+      const { postgresUrl } = target;
+
+      if (!postgresUrl) throw new Error("The restore fixture has no PostgreSQL URL.");
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("pending");
+      await expect(migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {})).rejects.toThrow("restore is incomplete");
+      await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {}, { restoreArchive: archive.identity });
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db, async (phase) => {
+        if (phase === "object-uploaded") throw new Error("Interrupted after an object upload.");
+      })).rejects.toThrow("Interrupted after an object upload.");
+      await expect(prepareInstallationRestore({ ...archive, identity: "different" }, remoteTarget, dst.db)).rejects.toThrow("restore is incomplete");
+      const store = installationObjectStore(remoteTarget.objectStorage!);
+      const object = archive.objects[0]!;
+
+      await store.delete(object.key);
+      await store.put({ key: object.key, file: new Blob(["damaged"]), mimeType: "text/plain" });
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db)).rejects.toThrow("size or checksum differs");
+      await store.delete(object.key);
+      await expect(restoreInstallationData(archive, remoteTarget, binaries, dst.db, async (phase) => {
+        if (phase === "database-copied") throw new Error("Interrupted after copying PostgreSQL.");
+      })).rejects.toThrow("Interrupted after copying PostgreSQL.");
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("initialized");
+      await expect(migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {})).rejects.toThrow("restore is incomplete");
+
+      const early = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "server.ts")], {
+        env: {
+          ...targetSettings, ...secrets, NODE_ENV: "test", PORT: "0",
+          DOCUMENT_EXTRACTION_STATE_DIR: targetState, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+        },
+        signal: AbortSignal.timeout(3000), stdout: "ignore", stderr: "pipe",
+      });
+
+      const [earlyExit, earlyError] = await Promise.all([early.exited, new Response(early.stderr).text()]);
+
+      expect(earlyExit, earlyError).toBe(1);
+      expect(earlyError).toContain("Installation restore is incomplete");
       await restoreInstallationData(archive, remoteTarget, binaries, dst.db);
+      expect(await prepareInstallationRestore(archive, remoteTarget, dst.db)).toBe("verified");
     });
     const restoredPackets = createPostgresDocumentPacketStore(bindPostgresWorkspace(targetApp, workspace));
     expect(await restoredPackets.getDocumentPacketChild("packet", "child")).toMatchObject({
@@ -217,10 +262,20 @@ integration("online export retains its snapshot across deletion and restores pro
     const stored = await createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(targetApp, workspace)).get();
 
     expect(stored && vault.decrypt(workspace, stored.credential_ciphertext)).toBe(credential);
-    await targetApp.end();
     const replacement = generateInstallationSecrets({});
+    const destination = sourceObjectDestination(target.objectStorage);
+    const registry = createPostgresMachineRegistry(dst.db);
+    const live = crypto.randomUUID();
 
-    await resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET);
+    await expect(resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, "different bucket"))
+      .rejects.toThrow("do not match");
+    await registry.register({ id: live, address: origin, release: "development" });
+    await expect(resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, destination))
+      .rejects.toThrow("Stop all machines");
+    expect((await auth(targetApp).api.getSession({ headers: new Headers({ cookie }) }))?.user.email).toBe("export@example.test");
+    await registry.remove(live);
+    await targetApp.end();
+    await resetPostgresApplicationPassword(target.postgresUrl, replacement.BETTER_AUTH_SECRET, destination);
     const recovered = createApplicationPostgresPool(target.postgresUrl, replacement.BETTER_AUTH_SECRET, 1);
 
     try {
