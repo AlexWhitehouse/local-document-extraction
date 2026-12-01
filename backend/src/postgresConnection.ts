@@ -260,7 +260,7 @@ export function withWorkspaceCleanupTransaction<T>(
   return scopedWorkspaceTransaction(pool, workspaceId, "cleanup", operation);
 }
 
-type WorkspaceTransactionMode = "write" | "read" | "cleanup";
+type WorkspaceTransactionMode = "write" | "read" | "snapshot" | "cleanup";
 
 async function scopedWorkspaceTransaction<T>(
   pool: Pool,
@@ -270,7 +270,9 @@ async function scopedWorkspaceTransaction<T>(
   { synchronousCommit = true }: { synchronousCommit?: boolean } = {},
 ): Promise<T> {
   const durability = synchronousCommit ? "" : "; SET LOCAL synchronous_commit = off";
-  const begin = mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
+
+  const begin = mode === "snapshot" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    : mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
 
   return transact(pool, `${begin}; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, async (client) => {
     if (mode === "write") await assertLivePostgresWorkspace(postgresDatabase(client), workspaceId);
@@ -291,7 +293,7 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   function run<T>(mode: WorkspaceTransactionMode, operation: (client: PoolClient) => Promise<T>, options?: Options) {
     const current = workspaceTransaction.getStore();
 
-    if (current?.active && current.pool === pool && current.workspaceId === workspaceId
+    if (mode !== "snapshot" && current?.active && current.pool === pool && current.workspaceId === workspaceId
       && (current.binding === binding || options?.joinWorkspaceTransaction)) {
       if (mode === "write" && current.mode !== "write") {
         return assertLivePostgresWorkspace(postgresDatabase(current.client), workspaceId).then(() => operation(current.client));
@@ -316,6 +318,7 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   return {
     transaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Options) => run("write", operation, options),
     read: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
+    readSnapshot: <T>(operation: (client: PoolClient) => Promise<T>) => run("snapshot", operation),
     cleanupTransaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "synchronousCommit">) => run("cleanup", operation, options),
   };
 }
