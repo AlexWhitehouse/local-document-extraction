@@ -73,6 +73,7 @@ export function WorkspacePageHeader({
     overflowActions = [
       {
         key: "delete-documents",
+        requiresWrite: true,
         label: isDeletingDocument
           ? "Deleting…"
           : selectedDocumentCount > 1
@@ -95,6 +96,7 @@ export function WorkspacePageHeader({
       },
       {
         key: "delete-template",
+        requiresWrite: true,
         label: isDeletingTemplate ? "Deleting…" : "Delete template",
         danger: true,
         disabled: isDeletingTemplate || !hasApiAccess || !updateTemplateId.trim(),
@@ -107,6 +109,7 @@ export function WorkspacePageHeader({
       canCreateWorkspace
         ? {
             key: "create-workspace",
+            requiresWrite: true,
             label: isCreatingWorkspace ? "Creating…" : "Create workspace",
             disabled: isCreatingWorkspace,
             onSelect: onCreateWorkspace,
@@ -121,6 +124,7 @@ export function WorkspacePageHeader({
       overflowActions = [
         {
           key: "workspace-primary",
+            requiresWrite: true,
           label: isDeletingWorkspace
             ? isLeaving
               ? "Leaving…"

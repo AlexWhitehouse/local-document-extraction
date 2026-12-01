@@ -468,7 +468,7 @@ function ResultView({ assistant }) {
           role="alert"
           title="This proposal is out of date"
           action={
-            <Button type="button" onClick={assistant.onSubmit}>
+            <Button type="button" requiresWrite onClick={assistant.onSubmit}>
               Regenerate
             </Button>
           }
@@ -741,7 +741,7 @@ function FooterActions({ assistant, appliedActions, savesOnApply }) {
         <Button type="button" variant="secondary" onClick={assistant.onClose}>
           Discard
         </Button>
-        <Button type="button" disabled={stale || !selection?.canApply} onClick={assistant.onApply}>
+        <Button type="button" disabled={stale || !selection?.canApply} requiresWrite={savesOnApply} onClick={assistant.onApply}>
           {savesOnApply
             ? count ? `Apply and save ${pluralize(count, "change")}` : "Apply and save"
             : count ? `Apply ${pluralize(count, "change")} to draft` : "Apply to draft"}
@@ -774,7 +774,7 @@ function FooterActions({ assistant, appliedActions, savesOnApply }) {
         <Button type="button" variant="secondary" onClick={assistant.onClose}>
           Cancel
         </Button>
-        <Button type="button" onClick={assistant.onSubmit}>
+        <Button type="button" requiresWrite onClick={assistant.onSubmit}>
           <MagicIcon />
           {assistant.error || stale ? "Try again" : assistant.instructions.trim() ? "Send" : "Review draft"}
         </Button>

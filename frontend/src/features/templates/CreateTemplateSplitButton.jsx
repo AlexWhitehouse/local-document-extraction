@@ -7,7 +7,7 @@ import "./CreateTemplateSplitButton.css";
 export function CreateTemplateSplitButton({ disabled = false, onCreate, onAutoGenerate }) {
   return (
     <div className="create-template-split" role="group" aria-label="Create template">
-      <Button variant="secondary" data-tour="create-template" disabled={disabled} onClick={onCreate}>
+      <Button variant="secondary" data-tour="create-template" disabled={disabled} requiresWrite onClick={onCreate}>
         Create template
       </Button>
       <IconButton
@@ -17,6 +17,7 @@ export function CreateTemplateSplitButton({ disabled = false, onCreate, onAutoGe
         size="md"
         disabled={disabled}
         className="create-template-magic"
+        requiresWrite
         onClick={onAutoGenerate}
       />
     </div>

@@ -104,6 +104,7 @@ export function DocumentUploadModal({
           }
           pending={isUploadingDocuments}
           pendingLabel="Uploading…"
+          requiresWrite
           onClick={onSubmit}
         >
           Upload documents

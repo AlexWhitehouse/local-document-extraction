@@ -84,6 +84,7 @@ export function TemplateJsonModal({
           <Button
             type="button"
             disabled={isSavingTemplate || !hasApiAccess}
+            requiresWrite
             onClick={onSave}
           >
             {isSavingTemplate ? "Saving…" : "Save JSON"}

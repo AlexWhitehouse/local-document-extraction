@@ -480,11 +480,12 @@ export function EvaluationsPage({
                 variant="secondary"
                 pending={savingAssistant}
                 pendingLabel="Saving…"
+                requiresWrite
                 onClick={() => void finishAssistant(applyToCandidate)}
               >
                 Apply and save
               </Button>
-              <Button disabled={Boolean(testLimit) || savingAssistant} onClick={() => void finishAssistant(testChanges)}>
+              <Button disabled={Boolean(testLimit) || savingAssistant} requiresWrite onClick={() => void finishAssistant(testChanges)}>
                 Test changes
               </Button>
             </>
@@ -494,7 +495,7 @@ export function EvaluationsPage({
           notice:
             "Ready. Every candidate shares this template, so saving the changes to it applies them to all of them. Run again to test.",
           actions: (
-            <Button pending={savingAssistant} pendingLabel="Saving…" onClick={() => void finishAssistant(applyToCandidate)}>
+            <Button pending={savingAssistant} pendingLabel="Saving…" requiresWrite onClick={() => void finishAssistant(applyToCandidate)}>
               Apply and save
             </Button>
           ),
@@ -740,6 +741,7 @@ export function EvaluationsPage({
             {!editingLibrary && (
               <Button
                 disabled={runDisabled}
+                requiresWrite
                 onClick={() => evaluation.run(state.candidates.map((c) => c.id))}
               >{`Run all${state.candidates.length ? ` (${pluralize(state.candidates.length, "candidate")}${batch ? `, ${pluralize(runnable.length, "document")}` : ""})` : ""}`}</Button>
             )}
@@ -811,6 +813,7 @@ export function EvaluationsPage({
                   <Button variant="text"
                     disabled={!!saveUnavailable || document.save === "saving"}
                     title={saveUnavailable || undefined}
+                    requiresWrite
                     onClick={() => openSave("save")}
                   >
                     {document.save === "saving" ? "Saving…" : "Save to library…"}
@@ -819,6 +822,7 @@ export function EvaluationsPage({
                 {document && documentDirty(document) && (
                   <>
                     <Button variant="text"
+                      requiresWrite
                       onClick={() => openSave("update")}
                     >
                       Update saved answers…

@@ -426,6 +426,7 @@ export function ManageLibrary({ evaluation, fields, onClose, notify }) {
                 Use saved name
               </Button>
               <Button variant="text"
+                requiresWrite
                 onClick={() => rename(renaming.conflict, renaming.name, renaming.conflict.revision)}
               >
                 Replace with mine
@@ -433,7 +434,7 @@ export function ManageLibrary({ evaluation, fields, onClose, notify }) {
             </span>
           ) : (
             <span className="evaluation-actions start">
-              <Button variant="text" type="submit">
+              <Button variant="text" type="submit" requiresWrite>
                 Save name
               </Button>
               <Button variant="text" onClick={() => setRenaming(null)}>
@@ -462,6 +463,7 @@ export function ManageLibrary({ evaluation, fields, onClose, notify }) {
         <Button variant="danger-text"
           aria-label={`Delete ${entry.name}`}
           disabled={!!editing}
+          requiresWrite
           onClick={() => remove(entry)}
         >
           Delete
@@ -541,12 +543,13 @@ export function SaveDialog({ evaluation, document, fields, onClose, onSaved }) {
           Cancel
         </Button>
         {document.saveConflict && (
-          <Button variant="secondary" disabled={document.save === "saving"} onClick={() => save(true)}>
+          <Button variant="secondary" disabled={document.save === "saving"} requiresWrite onClick={() => save(true)}>
             Save as a new entry
           </Button>
         )}
         <Button
           disabled={!name.trim() || document.save === "saving" || !!unavailable}
+          requiresWrite
           onClick={() => save(false)}
         >
           {document.save === "saving"
@@ -692,7 +695,7 @@ export function UpdateReview({ evaluation, document, onClose, onDone }) {
             Use saved version
           </Button>
         )}
-        <Button disabled={busy} onClick={submit}>
+        <Button requiresWrite disabled={busy} onClick={submit}>
           {busy ? "Updating…" : conflict ? "Replace with mine" : "Update saved answers"}
         </Button>
       </div>

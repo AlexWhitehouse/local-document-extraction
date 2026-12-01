@@ -1,3 +1,4 @@
+import { useMaintenance } from "../../lib/maintenance";
 import React, { useEffect, useId, useState } from "react";
 import { formatRoleLabel } from "../../lib/workspaceSelection";
 import { pluralize } from "../../lib/text";
@@ -80,6 +81,7 @@ export function WorkspaceInvitationPage({
               pending={isAcceptingWorkspaceInvitation}
               pendingLabel="Accepting…"
               disabled={actionsDisabled}
+              requiresWrite
               onClick={onAcceptInvitation}
             >
               Accept invitation
@@ -89,6 +91,7 @@ export function WorkspaceInvitationPage({
               pending={isDecliningWorkspaceInvitation}
               pendingLabel="Declining…"
               disabled={actionsDisabled}
+              requiresWrite
               onClick={onDeclineInvitation}
             >
               Decline invitation
@@ -102,6 +105,7 @@ export function WorkspaceInvitationPage({
 
 // `canAddBucket`: the viewer can give this workspace its own bucket, which makes retention possible.
 function WorkspaceSourceRetention({ controller, canAddBucket }) {
+  const maintenance = useMaintenance();
   const { settings, loading, saving, error, canManage } = controller;
   const configured = settings?.storage_configured === true;
   const retaining = settings?.source_retention_disabled === false && configured;
@@ -137,7 +141,7 @@ function WorkspaceSourceRetention({ controller, canAddBucket }) {
               label="Retain original documents"
               description={explanation}
               checked={retaining}
-              disabled={!settings || !configured || !canManage || saving}
+              disabled={maintenance || !settings || !configured || !canManage || saving}
               onChange={(checked) => void controller.setRetainOriginals(checked)}
             />
           </div>
@@ -202,6 +206,7 @@ export function AcceptedWorkspacePage({
   resendingInvitationId,
   onResendWorkspaceInvitation,
 }) {
+  const maintenance = useMaintenance();
   const [inviteOpen, setInviteOpen] = useState(false);
   // Remembers which key was copied, so the one-time callout hides for that key only.
   const [copiedApiKey, setCopiedApiKey] = useState("");
@@ -227,19 +232,21 @@ export function AcceptedWorkspacePage({
             data-tour="workspace-name"
             onSubmit={(event) => {
               event.preventDefault();
-              void onSaveWorkspaceChanges();
+
+              if (!maintenance) void onSaveWorkspaceChanges();
             }}
           >
             <Field label="Workspace name" className="studio-name-field">
               <TextInput
                 value={workspaceName}
-                disabled={isSavingWorkspace || !hasApiAccess}
+                disabled={maintenance || isSavingWorkspace || !hasApiAccess}
                 onChange={(event) => onWorkspaceNameChange(event.target.value)}
               />
             </Field>
             <Button
               type="submit"
               variant="primary"
+              requiresWrite
               pending={isSavingWorkspace}
               pendingLabel="Saving…"
               disabled={!hasApiAccess || !isWorkspaceNameDirty}
@@ -283,6 +290,7 @@ export function AcceptedWorkspacePage({
                   pending={isIssuingApiKey}
                   pendingLabel={workspaceApiKeyPendingLabel}
                   disabled={!canRotateWorkspaceApiKey}
+                  requiresWrite
                   onClick={onRefreshApiKey}
                 >
                   {workspaceApiKeyActionLabel}
@@ -329,6 +337,7 @@ export function AcceptedWorkspacePage({
             disabled={!hasApiAccess || !canManageWorkspaceInvitations}
             aria-expanded={inviteOpen}
             aria-controls="workspace-invite-form"
+            requiresWrite={!inviteOpen}
             onClick={() => setInviteOpen(!inviteOpen)}
           >
             {inviteOpen ? (
@@ -342,7 +351,7 @@ export function AcceptedWorkspacePage({
         </div>
         {inviteOpen ? (
           <WorkspaceInviteForm
-            disabled={!hasApiAccess || !canManageWorkspaceInvitations}
+            disabled={maintenance || !hasApiAccess || !canManageWorkspaceInvitations}
             email={inviteEmail}
             isInviting={isInvitingUser}
             role={inviteRole}
@@ -390,6 +399,7 @@ export function AcceptedWorkspacePage({
                       size="sm"
                       label={`Edit ${String(user.name || user.email || "user")}`}
                       icon={EditIcon}
+                      requiresWrite
                       onClick={() => onSelectWorkspaceUserActionTarget(user)}
                     />
                   ) : (
@@ -558,6 +568,7 @@ function PendingInvitationRow({ invitation, now, isResending, resendBusy, onCopy
               disabled={!email.canResend || resendBusy}
               aria-busy={isResending || undefined}
               aria-describedby={!email.canResend && note ? noteId : undefined}
+              requiresWrite
               onClick={() => onResend(invitation)}
             />
           ) : null}
@@ -566,6 +577,7 @@ function PendingInvitationRow({ invitation, now, isResending, resendBusy, onCopy
             variant="danger"
             label={`Cancel invitation for ${target}`}
             icon={CloseIcon}
+            requiresWrite
             onClick={() => onCancel(invitation)}
           />
         </div>
@@ -649,6 +661,8 @@ function WorkspaceInviteForm({ disabled, email, isInviting, role, onEmailChange,
       className="studio-invite-form"
       onSubmit={(event) => {
         event.preventDefault();
+
+        if (disabled) return;
 
         if (checkEmail()) {
           document.getElementById(emailInputId)?.focus();
@@ -758,6 +772,7 @@ function WorkspaceUserActionDialog({ target, options, onClose, onApplyAction }) 
           {orderedOptions.map((action) => (
             <Button
               key={action}
+              requiresWrite
               variant={action === "remove_user" ? "danger" : "ghost"}
               disabled={Boolean(pendingAction)}
               pending={pendingAction === action}

@@ -35,6 +35,10 @@ const PAGES = [
   { page: "connected_apps", appPage: "connected-apps", label: "Connected apps" },
 ];
 
+export function isWriteAction(action) {
+  return !["find_documents", "find_templates", "go_to", "export", "switch_workspace"].includes(action);
+}
+
 export function appPageFor(page) {
   return PAGES.find((candidate) => candidate.page === page)?.appPage || "";
 }
@@ -64,7 +68,7 @@ function matchesAll(words, text) {
   return words.every((word) => haystack.includes(word));
 }
 
-function actionItem(entry, { failedCount }) {
+function actionItem(entry, { failedCount, maintenance }) {
   return {
     id: `action:${entry.action}`,
     kind: "action",
@@ -72,6 +76,7 @@ function actionItem(entry, { failedCount }) {
     label: entry.label,
     sub: entry.action === "retry" && failedCount ? pluralize(failedCount, "failed document") : entry.hint,
     danger: Boolean(entry.danger),
+    disabled: maintenance && isWriteAction(entry.action),
   };
 }
 
@@ -113,6 +118,7 @@ export function localMatches(query, sources) {
     recentDocuments = [],
     documentMatches = [],
     failedCount = 0,
+    maintenance = false,
     interpretationAvailable = false,
     localComplete = false,
     askFirst = false,
@@ -126,7 +132,7 @@ export function localMatches(query, sources) {
     for (const action of SUGGESTED_ACTIONS) {
       const entry = ACTIONS.find((candidate) => candidate.action === action);
 
-      items.push({ ...actionItem(entry, { failedCount }), group: "Actions" });
+      items.push({ ...actionItem(entry, { failedCount, maintenance }), group: "Actions" });
     }
 
     for (const job of recentDocuments.slice(0, 3)) items.push(documentItem(job, { templateNames, group: "Recent documents" }));
@@ -141,7 +147,7 @@ export function localMatches(query, sources) {
 
   for (const entry of ACTIONS) {
     if (allowed(entry, role) && matchesAll(words, `${entry.label} ${entry.keywords}`))
-      items.push({ ...actionItem(entry, { failedCount }), group: "Actions" });
+      items.push({ ...actionItem(entry, { failedCount, maintenance }), group: "Actions" });
   }
 
   for (const template of templates) {

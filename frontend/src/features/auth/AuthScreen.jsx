@@ -1,5 +1,7 @@
 import React, { useEffect } from "react";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
+import { useMaintenance } from "../../lib/maintenance";
+import { ConnectivityBanner } from "../layout/ConnectivityBanner.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { Field, TextInput } from "../ui/Field.jsx";
@@ -41,6 +43,7 @@ export function AuthScreen({
   onProviderSignIn,
   onSwitchMode,
 }) {
+  const maintenance = useMaintenance();
   // With sign-up off, only invited email addresses can create an account.
   const { emailPasswordEnabled, googleEnabled, signupEnabled } = authOptions;
   const isSignUp = emailPasswordEnabled && mode === "signup";
@@ -74,6 +77,8 @@ export function AuthScreen({
             </p>
           </div>
 
+          <ConnectivityBanner message={maintenance ? "Sign-in and account changes are paused during maintenance." : ""} />
+
           {invitation && !isResetRequest ? (
             <InvitationContext
               email={invitation.email}
@@ -84,7 +89,7 @@ export function AuthScreen({
             />
           ) : null}
 
-          <form className="panel auth-panel" onSubmit={onSubmit} noValidate>
+          <form className="panel auth-panel" onSubmit={(event) => maintenance ? event.preventDefault() : onSubmit(event)} noValidate>
             <h2>{formTitle}</h2>
             {emailPasswordEnabled ? null : <p className="muted">Use your identity provider to continue.</p>}
             {emailPasswordEnabled ? (
@@ -166,7 +171,7 @@ export function AuthScreen({
                 ) : null}
                 {isSignIn ? (
                   <>
-                    <Button type="submit" className="auth-primary-action" pending={isSigningIn} pendingLabel="Signing in…">
+                    <Button type="submit" disabled={maintenance} className="auth-primary-action" pending={isSigningIn} pendingLabel="Signing in…">
                       Sign in
                     </Button>
                     <p className="auth-switch-copy">
@@ -178,7 +183,7 @@ export function AuthScreen({
                   </>
                 ) : isResetRequest ? (
                   <>
-                    <Button type="submit" className="auth-primary-action" pending={isSendingResetLink} pendingLabel="Sending link…">
+                    <Button type="submit" disabled={maintenance} className="auth-primary-action" pending={isSendingResetLink} pendingLabel="Sending link…">
                       Send reset link
                     </Button>
                     <p className="auth-switch-copy">
@@ -190,7 +195,7 @@ export function AuthScreen({
                   </>
                 ) : (
                   <>
-                    <Button type="submit" className="auth-primary-action" pending={isCreatingAccount} pendingLabel="Creating account…">
+                    <Button type="submit" disabled={maintenance} className="auth-primary-action" pending={isCreatingAccount} pendingLabel="Creating account…">
                       Create account
                     </Button>
                     <p className="auth-switch-copy">
@@ -210,7 +215,7 @@ export function AuthScreen({
                     <span>or continue with</span>
                   </div>
                 ) : null}
-                <Button variant="secondary" className="auth-provider-action" disabled={isAuthPending} onClick={onProviderSignIn}>
+                <Button variant="secondary" className="auth-provider-action" disabled={isAuthPending || maintenance} onClick={onProviderSignIn}>
                   Sign in with Google
                 </Button>
                 {!emailPasswordEnabled && !signupEnabled ? (

@@ -108,6 +108,27 @@ describe("Application admin page gate", () => {
     expect(authClientMock.listUsers).not.toHaveBeenCalled();
   });
 
+  it("pauses signed-in writes immediately after a maintenance response and keeps navigation usable", async () => {
+    const request = vi.fn((url, options) => options?.method === "PATCH"
+      ? Promise.resolve(Response.json({ error: { code: "maintenance" } }, { status: 503 }))
+      : mockWorkspaceFetch(url));
+
+    globalThis.fetch = request;
+    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    const user = userEvent.setup();
+    const name = await screen.findByRole("textbox", { name: "Workspace name" });
+
+    await user.type(name, " renamed");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    expect(await screen.findByText(/Maintenance in progress/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save name" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Create workspace" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Upload documents" }).disabled).toBe(true);
+    expect(request.mock.calls.filter(([, options]) => options?.method === "PATCH")).toHaveLength(1);
+    await user.click(screen.getByRole("link", { name: /Documents/ }));
+    expect(window.location.pathname.endsWith("/documents")).toBe(true);
+  });
+
   it("shows Application admins an Admin sidebar item with no count badge", async () => {
     currentSession = sessionForRole("admin");
 

@@ -91,7 +91,7 @@ export function WorkspaceModelConfiguration({ controller }) {
             {showSummary ? (
               <>
                 <TestConnectionButton controller={controller} disabled={!configured || saving} />
-                <Button variant="secondary" onClick={() => setEditing(true)}>
+                <Button variant="secondary" requiresWrite onClick={() => setEditing(true)}>
                   Edit
                 </Button>
               </>
@@ -111,6 +111,7 @@ export function WorkspaceModelConfiguration({ controller }) {
                 ) : null}
                 <Button
                   type="submit"
+                  requiresWrite
                   form={FORM_ID}
                   pending={saving}
                   pendingLabel="Saving…"
@@ -258,7 +259,7 @@ export function WorkspaceModelConfiguration({ controller }) {
                   <TestConnectionButton controller={controller} disabled={saving || conflict} />
                 </div>
                 {configured ? (
-                  <Button variant="danger-text" disabled={saving || conflict} onClick={clearGateway}>
+                  <Button variant="danger-text" disabled={saving || conflict} requiresWrite onClick={clearGateway}>
                     Clear configuration
                   </Button>
                 ) : null}
@@ -297,6 +298,7 @@ export function TestConnectionButton({ controller, disabled, onTest = controller
       pendingLabel="Testing…"
       disabled={disabled}
       aria-label={passed ? "Test passed" : undefined}
+      requiresWrite
       onClick={() => onTest()}
     >
       <span className="workspace-model-test-label">
