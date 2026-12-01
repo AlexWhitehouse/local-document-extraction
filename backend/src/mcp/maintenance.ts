@@ -13,7 +13,7 @@ export async function pruneUnusedMcpClients(database: PostgresDatabase, now = Da
 export function createMcpMaintenance(authorization: McpAuthorization, uploads: McpUploadStore, recoverInterrupted: () => Promise<void>) {
   let running: Promise<void> | null = null;
 
-  return async (runItem = runUnclaimedScheduledItem) => {
+  return async (runItem = runUnclaimedScheduledItem, signal?: AbortSignal) => {
     if (running) return running;
 
     running = (async () => {
@@ -24,20 +24,25 @@ export function createMcpMaintenance(authorization: McpAuthorization, uploads: M
         await runItem(`grant/${grant.id}`, async () => { await grants.revoke(grant.id, grant.user_id); });
       }
 
+      signal?.throwIfAborted();
       await recoverInterrupted();
+      signal?.throwIfAborted();
       await uploads.sweep(runItem);
+      signal?.throwIfAborted();
       const cutoff = new Date(Date.now() - 90 * 86400_000).toISOString();
       await database.transaction(async (database) => {
         await database.run("SELECT prune_mcp_control_history($1)", cutoff);
 
         // Expired provider tokens cannot authorize access.
         for (const table of ['"oauthAccessToken"', '"oauthRefreshToken"']) {
+          signal?.throwIfAborted();
           await database.run(
             `WITH expired AS (SELECT ctid FROM ${table} WHERE "expiresAt" < $1 LIMIT 1000 FOR UPDATE SKIP LOCKED)
              DELETE FROM ${table} WHERE ctid IN (SELECT ctid FROM expired)`, now,
           );
         }
 
+        signal?.throwIfAborted();
         await pruneUnusedMcpClients(database);
       });
     })();

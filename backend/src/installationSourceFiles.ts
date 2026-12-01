@@ -36,7 +36,7 @@ export function createInstallationSourceFiles({
   clearCache(): Promise<void>;
   eraseWorkspaceCache(workspaceId: string): Promise<void>;
   resolveProcessingSource: NonNullable<LocalSourceFileStore["resolveProcessingSource"]>;
-  sweepStaging(runItem?: RunScheduledItem): Promise<void>;
+  sweepStaging(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
 } {
   const storage = createS3SourceObjectStore(configuration, { writeOnce: true });
   const objects = { ...storage, delete: (key: string) => protectDelete(key, () => storage.delete(key)) };
@@ -203,10 +203,11 @@ export function createInstallationSourceFiles({
       open,
       delete: remove,
     },
-    async sweepStaging(runItem = runUnclaimedScheduledItem) {
+    async sweepStaging(runItem = runUnclaimedScheduledItem, signal) {
       const cutoff = Date.now() - 24 * 60 * 60_000;
 
       for await (const item of objects.list(prefix + "workspaces/")) {
+        signal?.throwIfAborted();
         const key = item.key.slice(prefix.length);
 
         if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) await runItem(key, () => remove(key));

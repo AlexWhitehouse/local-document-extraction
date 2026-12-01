@@ -117,7 +117,9 @@ export function createLocalSourceObjectMover({
    * points at it; a copy nobody references, old or new, goes to cleanup. Returns false to retry later.
    */
   const settleItem = async (item: SourceObjectMoveItem, claim?: ScheduledItemClaim): Promise<boolean> => {
+    claim?.signal.throwIfAborted();
     const owner = await readOwner(item.workspace_id, item);
+    claim?.signal.throwIfAborted();
 
     if (owner === undefined) return false;
 

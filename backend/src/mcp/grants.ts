@@ -117,12 +117,13 @@ export function createMcpGrantStore(database: PostgresDatabase, requireEmailVeri
     if (!grant || grant.user_id !== userId) throw new HttpError(404, "mcp_connection_not_found", "Connection not found.");
 
     return database.forWorkspace(grant.workspace_id).transaction(async (database) => {
-      await database.run("UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2", new Date().toISOString(), id);
+      const revoked = await database.run("UPDATE mcp_grants SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL", new Date().toISOString(), id);
       // Provider records carry the immutable grant ID as their consent reference.
       await database.run('DELETE FROM "oauthRefreshToken" WHERE "referenceId" = $1', id);
       await database.run('DELETE FROM "oauthAccessToken" WHERE "referenceId" = $1', id);
       await database.run('DELETE FROM "oauthConsent" WHERE "referenceId" = $1', id);
-      await audit({ actor: actorFor(grant), action: "connection.revoke", requestId: randomUUID(), outcome: "completed" });
+
+      if (revoked) await audit({ actor: actorFor(grant), action: "connection.revoke", requestId: randomUUID(), outcome: "completed" });
     });
   }
 

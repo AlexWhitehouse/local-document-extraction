@@ -630,19 +630,23 @@ const recurringTasks = [
   ...(managesNetworkPostgres ? [{
     name: "managed-postgres-access",
     intervalMs: 1_000,
-    run: () => reconcileManagedPostgresAccess(maintenancePostgres.db, configuration.serviceStateDirectory, () =>
-      reloadManagedPostgres(configuration.serviceStateDirectory),
+    run: (_runItem: RunScheduledItem, signal: AbortSignal) => reconcileManagedPostgresAccess(
+      maintenancePostgres.db, configuration.serviceStateDirectory,
+      () => reloadManagedPostgres(configuration.serviceStateDirectory), [], signal,
     ),
   }] : []),
   ...(managedNetworkAddress && configuration.managedServices.length ? [{
     name: "managed-service-certificates",
     intervalMs: 24 * 60 * 60_000,
-    run: async () => {
-      const renewed = await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
+    run: async (_runItem: RunScheduledItem, signal: AbortSignal) => {
+      await renewServiceCertificates(configuration.serviceStateDirectory, configuration.managedServices, [
         "127.0.0.1", configuration.host, managedNetworkAddress,
-      ]);
+      ], Date.now(), signal);
 
-      if (renewed.includes("postgres")) reloadManagedPostgres(configuration.serviceStateDirectory);
+      // A previous run may have installed the new certificate and stopped before reloading it.
+      signal.throwIfAborted();
+
+      if (managesNetworkPostgres) reloadManagedPostgres(configuration.serviceStateDirectory);
     },
   }] : []),
   { name: "source-retention", intervalMs: sourceRetentionSweepIntervalMs, run: localSourceFileRetention.run },
@@ -658,21 +662,25 @@ const recurringTasks = [
     intervalMs: Math.min(60_000, configuration.machineStaleAfterMs),
     run: () => machineRegistry.removeStale(configuration.machineStaleAfterMs),
   },
-  { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem) => {
+  { name: "expired-rows", intervalMs: 60_000, run: async (runItem: RunScheduledItem, signal: AbortSignal) => {
     await maintenancePostgres.db.run(
       `WITH expired AS (
          SELECT id FROM "session" WHERE "expiresAt" <= clock_timestamp() LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM "session" WHERE id IN (SELECT id FROM expired)`,
     );
+    signal.throwIfAborted();
     await maintenancePostgres.db.run(
       `WITH expired AS (
          SELECT ctid FROM scheduled_task_items WHERE claim_expires_at <= clock_timestamp()
          LIMIT 1000 FOR UPDATE SKIP LOCKED
        ) DELETE FROM scheduled_task_items WHERE ctid IN (SELECT ctid FROM expired)`,
     );
+    signal.throwIfAborted();
     await expirePostgresEvaluationActions(maintenancePostgres.db);
+    signal.throwIfAborted();
     await processingLeases.expireEvaluationLeases();
-    await application.maintainMcp(runItem);
+    signal.throwIfAborted();
+    await application.maintainMcp(runItem, signal);
   } },
 ].map((task) => ({ ...task, intervalMs: coordination.taskIntervalMs ?? task.intervalMs }));
 

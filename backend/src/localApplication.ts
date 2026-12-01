@@ -120,7 +120,7 @@ export function createLocalApplication({
   readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   mcpOperationLeases?: McpOperationLeases;
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
-} = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem): Promise<void> } {
+} = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void> } {
   const localJobPageSize = Number.isSafeInteger(jobPageSize) && jobPageSize > 0 ? jobPageSize : DEFAULT_JOB_PAGE_SIZE;
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
