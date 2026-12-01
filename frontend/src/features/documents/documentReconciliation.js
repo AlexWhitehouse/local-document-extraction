@@ -255,7 +255,7 @@ export function createDocumentReconciliation({
   }
 
   function scheduleRefresh(ctx) {
-    if (!isCurrent(ctx) || ctx.refreshTimer) return;
+    if (!ctx || !isCurrent(ctx) || ctx.refreshTimer) return;
     ctx.refreshTimer = setTimeout(() => {
       ctx.refreshTimer = null;
 
@@ -903,6 +903,7 @@ export function createDocumentReconciliation({
     configure,
     clear,
     refresh,
+    scheduleRefresh: () => scheduleRefresh(context),
     loadDetails,
     loadModels,
     loadAll,

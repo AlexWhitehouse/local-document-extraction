@@ -94,7 +94,7 @@ export function useDocumentController({
 
     return subscribeToDocuments({
       receive: (jobs) => reconciliation.receiveLiveUpdates(jobs, scopeKey),
-      refresh: reconciliation.refresh,
+      scheduleRefresh: reconciliation.scheduleRefresh,
     });
   }, [reconciliation, scopeKey, subscribeToDocuments]);
 
