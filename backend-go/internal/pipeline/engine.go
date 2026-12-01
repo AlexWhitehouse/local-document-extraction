@@ -150,12 +150,23 @@ func (e *Engine) fail(ctx context.Context, b *Bridge, stage string, err error) e
 
 func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, cache *preparationCache, claim json.RawMessage) error {
 	var task struct {
-		Source string  `json:"source"`
-		Groups [][]int `json:"groups"`
+		Source  string             `json:"source"`
+		Groups  [][]int            `json:"groups"`
+		Handoff []childPageHandoff `json:"handoff"`
 	}
 	if err := json.Unmarshal(claim, &task); err != nil {
 		return err
 	}
+	var handedOff []string
+	if e.transport.pages != nil && len(task.Handoff) > 0 {
+		handedOff = e.transport.pages.handoff(input.Workspace, cache.published, task.Handoff)
+	}
+	accepted := false
+	defer func() {
+		if !accepted && len(handedOff) > 0 {
+			e.transport.pages.remove(handedOff)
+		}
+	}()
 	if err := e.transport.clearPreparation(input.Directory, cache); err != nil {
 		return err
 	}
@@ -175,5 +186,7 @@ func (e *Engine) materialize(ctx context.Context, b *Bridge, input RunRequest, c
 			artifacts = append(artifacts, filepath.Base(path))
 		}
 	}
-	return b.Call(ctx, "materialize/complete", map[string]any{"artifacts": artifacts}, nil)
+	err := b.Call(ctx, "materialize/complete", map[string]any{"artifacts": artifacts}, nil)
+	accepted = err == nil
+	return err
 }

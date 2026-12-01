@@ -96,6 +96,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   let packet: DocumentPacket | null = null;
   let claimed: LocalClaimedExtractionJob | null = null;
   let children: PacketChildSlot[] = [];
+  const childWorkingKeys = new Map<string, string>();
   let observer: ModelCallObserver | null = null;
   let model: { modelName: string; route: string } | null = null;
   const receipts = new Map<string, ModelCallObserver>();
@@ -470,11 +471,23 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "materialize/claim": {
         packet = await store.getDocumentPacket(ownerId);
         children = packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
-
+        childWorkingKeys.clear();
 
         if (!children.length) return { groups: [] };
+        const source = await sourcePath();
+        const packetSource = await store.getProcessingSource(ownerId);
+        const newJobKey = options.sourceFiles.newJobKey;
+        const handoff = [];
 
-        return { source: await sourcePath(), groups: children.map((slot) => slot.pages) };
+        if (newJobKey && !packetSource?.retained_object_key && !sourceView?.pages) {
+          for (const slot of children) {
+            const key = newJobKey({ workspaceId, jobId: slot.job_id, extension: "pdf" });
+            childWorkingKeys.set(slot.job_id, key);
+            handoff.push({ source_key: key, pages: slot.pages });
+          }
+        }
+
+        return { source, groups: children.map((slot) => slot.pages), handoff };
       }
 
       case "materialize/complete": {
@@ -507,7 +520,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           const sourceFileKey = reuseOriginal
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
-            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
+            : childWorkingKeys.get(slot.job_id) ?? options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ??
+              `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
 
           const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey?.(sourceFileKey) : undefined;
 
