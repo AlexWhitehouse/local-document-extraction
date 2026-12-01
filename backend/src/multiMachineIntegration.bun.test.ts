@@ -420,10 +420,9 @@ async function fixture({
       return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
     }
 
-    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace }: {
-      actionId?: string; cookie?: string; workspaceId?: string;
+    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace, id = crypto.randomUUID() }: {
+      actionId?: string; cookie?: string; workspaceId?: string; id?: string;
     } = {}) {
-      const id = crypto.randomUUID();
       const form = new FormData();
       form.append("document", pdf, "coordination.pdf");
       form.append("evaluation", JSON.stringify({
@@ -2067,6 +2066,36 @@ integration("delayed analytics and mail cannot survive a Workspace deletion", as
   }
 }, 25_000);
 
+
+integration("Evaluation submissions and candidates are deduplicated across machines", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const id = crypto.randomUUID();
+    const original = await f.evaluate(a.url, { id });
+    expect(original.status).toBe(200);
+    const first = await f.waitForCall(0);
+
+    const sameSubmission = await f.evaluate(b.url, { id });
+    expect(sameSubmission.status).toBe(409);
+    expect(await sameSubmission.json()).toMatchObject({ error: { code: "duplicate_submission" } });
+
+    const sameCandidate = await f.evaluate(b.url);
+    expect(sameCandidate.status).toBe(200);
+    expect(await sameCandidate.text()).toContain('"admission":"duplicate"');
+    expect(f.callCount()).toBe(1);
+
+    first.resolve("first");
+    expect(await original.text()).toContain('"type":"success"');
+    const result = await f.evaluate(b.url, { id });
+    (await f.waitForCall(1)).resolve("second");
+    expect(await result.text()).toContain('"type":"success"');
+  } finally {
+    await f.close();
+  }
+}, 25_000);
 
 integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
   const f = await fixture();

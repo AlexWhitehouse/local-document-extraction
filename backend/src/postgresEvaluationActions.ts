@@ -14,6 +14,39 @@ const hasLiveRun = `EXISTS (SELECT 1 FROM evaluation_action_runs r
 
 export function createPostgresEvaluationActions(database: PostgresDatabase, idleMs = 600_000) {
   return {
+    async reserve({ workspaceId, sessionId }: ActionScope, kind: "submission" | "candidate", identity: string, lifetimeMs: number) {
+      const scoped = database.forWorkspace(workspaceId);
+      const token = randomUUID();
+
+      const reserved = await scoped.transaction(async (tx) => {
+        if (!await lockLivePostgresWorkspace(tx, workspaceId)) {
+          throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+        }
+
+        return await tx.run(`
+          INSERT INTO evaluation_run_reservations AS r (session_id, kind, identity, token, expires_at)
+          VALUES ($1, $2, $3, $4, clock_timestamp() + $5 * interval '1 millisecond')
+          ON CONFLICT (workspace_id, session_id, kind, identity) DO UPDATE
+          SET token = $4, expires_at = clock_timestamp() + $5 * interval '1 millisecond'
+          WHERE r.expires_at <= clock_timestamp()
+        `, sessionId, kind, identity, token, lifetimeMs);
+      });
+
+      if (!reserved) return null;
+      const reservation = "session_id = $1 AND kind = $2 AND identity = $3 AND token = $4";
+
+      return {
+        async extend() {
+          return await scoped.run(`
+            UPDATE evaluation_run_reservations SET expires_at = clock_timestamp() + $5 * interval '1 millisecond'
+            WHERE ${reservation} AND expires_at > clock_timestamp()
+          `, sessionId, kind, identity, token, lifetimeMs) === 1;
+        },
+        async release() {
+          await scoped.run(`DELETE FROM evaluation_run_reservations WHERE ${reservation}`, sessionId, kind, identity, token);
+        },
+      };
+    },
     create({ workspaceId, sessionId }: ActionScope, evaluationId: string, snapshot: Snapshot) {
       return database.forWorkspace(workspaceId).transaction(async (tx) => {
         if (!await lockLivePostgresWorkspace(tx, workspaceId)) {
@@ -99,5 +132,9 @@ export async function expirePostgresEvaluationActions(database: PostgresDatabase
       SELECT ctid FROM evaluation_action_runs WHERE expires_at <= clock_timestamp()
       LIMIT 1000 FOR UPDATE SKIP LOCKED
     ) DELETE FROM evaluation_action_runs WHERE ctid IN (SELECT ctid FROM expired)`);
+    await tx.run(`WITH expired AS (
+      SELECT ctid FROM evaluation_run_reservations WHERE expires_at <= clock_timestamp()
+      ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+    ) DELETE FROM evaluation_run_reservations WHERE ctid IN (SELECT ctid FROM expired)`);
   });
 }
