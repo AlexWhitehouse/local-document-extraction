@@ -195,8 +195,8 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
 
     if (!resolveSource) throw new Error("Expected a processing Source resolver");
 
-    f.sourceFiles.resolveProcessingSource = async (key, directory) => {
-      const source = await resolveSource(key, directory);
+    f.sourceFiles.resolveProcessingSource = async (key, directory, workspaceId) => {
+      const source = await resolveSource(key, directory, workspaceId);
       callbackStarted.resolve();
       await releaseCallback.promise;
       await pages.preview(source.path, 1);
@@ -329,7 +329,7 @@ goTest("Go retains failed sources and does not retry deterministic gateway rejec
     expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("failed");
     expect(f.scheduled).toHaveLength(0);
     expect(f.calls()).toBe(1);
-    expect(await f.sourceFiles.read((await f.store.getProcessingSource("document_test"))!.source_file_key)).not.toBeNull();
+    expect(await f.sourceFiles.read((await f.store.getProcessingSource("document_test"))!.source_file_key, f.workspaceId)).not.toBeNull();
   } finally { await f.close(); }
 }, 15000);
 
@@ -466,7 +466,7 @@ goTest("split children own one-page PDFs and use isolated model context", async 
     for (const [index, child] of f.scheduled.splice(0).entries()) {
       const source = (await f.store.getProcessingSource(child.job_id))!;
       expect(source.source_file_key.endsWith("/source.pdf")).toBe(true);
-      const download = await f.sourceFiles.open!(source.source_file_key);
+      const download = await f.sourceFiles.open!(source.source_file_key, f.workspaceId);
       expect((await PDFDocument.load(await download!.arrayBuffer())).getPageCount()).toBe(1);
       await f.runner.run(child);
       expect(f.attachments[1 + index * 2]).toEqual([parentPages[index]!]);
@@ -557,9 +557,12 @@ test.each([
   });
 
   let processor: Awaited<ReturnType<typeof startGoProcessor>> | undefined;
+  const parentCredential = process.env.TEST_GO_PARENT_CREDENTIAL;
+  process.env.TEST_GO_PARENT_CREDENTIAL = "test-only";
 
   try {
     await Bun.write(wrapper, `#!/bin/sh
+test -z "$TEST_GO_PARENT_CREDENTIAL" || exit 1
 printf '%s' "$GO_MODEL_CONCURRENCY" > "$GO_PROCESSOR_PAGE_CACHE/../model-concurrency"
 exec "$(dirname "$0")/processor"
 `);
@@ -597,6 +600,8 @@ exec "$(dirname "$0")/processor"
       expect(await Bun.file(recorded).text()).toBe(forwarded);
     }
   } finally {
+    if (parentCredential === undefined) delete process.env.TEST_GO_PARENT_CREDENTIAL;
+    else process.env.TEST_GO_PARENT_CREDENTIAL = parentCredential;
     await processor?.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -678,7 +683,7 @@ goTest("a confirmed missing working Source fails with its own code", async () =>
     const job = await f.submit(false, false, false);
     const source = (await f.store.getProcessingSource(job.job_id))!;
 
-    await f.sourceFiles.delete(source.source_file_key);
+    await f.sourceFiles.delete(source.source_file_key, f.workspaceId);
     await f.runner.run(job);
     expect(await f.store.getExtractionJobSummary(job.job_id)).toMatchObject({
       status: "failed",
@@ -723,11 +728,11 @@ goTest("RustFS packet children upload only their selected PDF pages with no warm
     const packet = await f.submit(true, false, false);
     const parent = (await f.store.getProcessingSource(packet.job_id))!;
     const scratch = join(f.stateDirectory, "warm");
-    await reader.resolveProcessingSource(parent.source_file_key, scratch);
+    await reader.resolveProcessingSource(parent.source_file_key, scratch, f.workspaceId);
     await f.runner.run(packet);
 
     expect(f.scheduled).toHaveLength(2);
-    expect(await reader.read(parent.source_file_key)).toBeNull();
+    expect(await reader.read(parent.source_file_key, f.workspaceId)).toBeNull();
 
     for (const child of f.scheduled) {
       const source = (await f.store.getProcessingSource(child.job_id))!;

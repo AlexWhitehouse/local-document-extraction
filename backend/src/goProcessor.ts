@@ -55,7 +55,15 @@ export async function startGoProcessor(
 
     const child = Bun.spawn([binary], {
       env: {
-        ...process.env,
+        GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS,
+        GO_PDF_WORKER_BINARY: process.env.GO_PDF_WORKER_BINARY,
+        GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS,
+        GO_PDF_WORKER_RECYCLE_RSS_MIB: process.env.GO_PDF_WORKER_RECYCLE_RSS_MIB,
+        GO_PDF_WORKER_HARD_RSS_MIB: process.env.GO_PDF_WORKER_HARD_RSS_MIB,
+        PDFIUM_LIBRARY: process.env.PDFIUM_LIBRARY,
+        SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+        SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+        TMPDIR: process.env.TMPDIR,
         GO_PROCESSOR_TOKEN: token,
         GO_PROCESSOR_PAGE_CACHE: cacheDirectory,
         GO_RESPONSE_BUFFER_MIB: process.env.GO_RESPONSE_BUFFER_MIB ?? String(Math.max(64, Math.min(512, Math.floor(totalmem() / (16 * 1024 * 1024))))),
