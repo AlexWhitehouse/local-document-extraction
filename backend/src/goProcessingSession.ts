@@ -532,7 +532,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey };
 
           if (!await write(() => store.reservePacketChildSource({
-            ...reservation, expectedSourceFileKey: slot.source_file_key, updatedAt: now(), uploads,
+            ...reservation, expectedSourceFileKey: slot.source_file_key, uploads,
           }))) continue;
           let accepted = false;
 

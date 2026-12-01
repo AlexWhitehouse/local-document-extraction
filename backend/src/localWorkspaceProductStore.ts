@@ -152,7 +152,7 @@ export type LocalWorkspaceProductStore = {
       search?: string;
       status?: "completed";
     }): LocalWorkspaceExtractionJobSummary[];
-    listRetainedTerminalSourceFiles(input: { now?: string; failedBefore: string; limit?: number }): LocalRetainedTerminalSourceFile[];
+    listRetainedTerminalSourceFiles(input: { failedBefore: string; limit?: number }): LocalRetainedTerminalSourceFile[];
     markSourceFileCleaned(input: {
       jobId: string;
       sourceFileKey: string;

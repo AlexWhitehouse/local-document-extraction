@@ -1,4 +1,5 @@
 import { readSourceStorageConfiguration } from "./localConfiguration";
+import { postgresUtcTimestamp } from "./postgresConnection";
 import { firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
 
 export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): readonly RollingPostgresMigration[] {
@@ -123,5 +124,25 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         PRIMARY KEY (workspace_id, id)
       )
     `],
+  }, {
+    version: 39,
+    kind: "expand",
+    statements: ["ALTER TABLE source_file_deletion_intents ADD COLUMN publication_expires_at timestamptz"],
+  }, {
+    version: 40,
+    kind: "expand",
+    // The default also protects preparations inserted by a machine that still supplies its own created_at.
+    statements: ["ALTER TABLE source_object_manifest ADD COLUMN prepared_at timestamptz DEFAULT statement_timestamp()"],
+    replaceOperation: {
+      signature: "list_stale_source_preparations(text, integer)",
+      returns: "SETOF source_object_manifest",
+      sql: `
+        WITH cutoff AS (SELECT statement_timestamp() - interval '15 minutes' AS at)
+        SELECT m.* FROM source_object_manifest m CROSS JOIN cutoff
+        WHERE m.phase = 'preparing'
+          AND COALESCE(${postgresUtcTimestamp("m.prepared_at")}, m.created_at) <= LEAST($1, ${postgresUtcTimestamp("cutoff.at")})
+          AND NOT EXISTS (SELECT 1 FROM source_object_move_items i WHERE i.new_key = m.object_key)
+        ORDER BY m.created_at, m.object_key LIMIT $2`,
+    },
   }];
 }

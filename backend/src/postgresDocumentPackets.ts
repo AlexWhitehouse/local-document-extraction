@@ -5,7 +5,7 @@ import {
   decodeColumn, decodePacket, isPageList, isStringList, type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketRow,
 } from "./localDocumentProcessingStore";
 import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
-import { prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { linkPreparedSourceObject, prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
@@ -282,12 +282,11 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
         if (child.source_file_key && child.source_file_key !== input.sourceFileKey) {
           // A superseded PUT can still arrive after the reservation changes.
-          const notBefore = new Date(Date.parse(input.updatedAt) + 10 * 60_000).toISOString();
-
           await db.run(
-            `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key, not_before) VALUES ($1, $2, $3, $4)
+            `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key, not_before)
+             VALUES ($1, $2, $3, ${postgresUtcTimestamp("clock_timestamp() + interval '10 minutes'")})
              ON CONFLICT (workspace_id, job_id, source_file_key) DO NOTHING`,
-            input.jobId, child.source_file_key, child.retained_object_key, notBefore,
+            input.jobId, child.source_file_key, child.retained_object_key,
           );
         }
 
@@ -322,8 +321,8 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
             await db.run("DELETE FROM source_object_manifest WHERE object_key = $1 AND destination_id = $2", input.workingObjectKey, INSTALLATION_DESTINATION_ID);
           }
 
-          if (input.retainedObjectKey) {
-            await db.run("UPDATE source_object_manifest SET phase = 'linked', updated_at = $2 WHERE object_key = $1", input.retainedObjectKey, input.updatedAt);
+          if (input.retainedObjectKey && !await linkPreparedSourceObject(db, input.retainedObjectKey)) {
+            throw new Error("The packet child's original publication could not be linked");
           }
         }
 

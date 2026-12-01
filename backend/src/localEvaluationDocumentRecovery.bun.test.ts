@@ -1,5 +1,4 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore, type EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import { bindPostgresWorkspace, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces } from "./postgresConnection";
@@ -100,9 +99,7 @@ async function harness({
     lease.release();
   }
 
-  const controlDatabase = await createTestControlDatabase();
-  await controlDatabase.seedWorkspaces(WORKSPACE_ID);
-  cleanups.push(async () => await controlDatabase.close());
+  const controlDatabase = testProductDatabase(stateDirectory);
   const realManifest = createLocalSourceObjectManifest(controlDatabase);
   const manifest = { ...realManifest, ...manifestOverride };
 
@@ -431,6 +428,9 @@ test("recovery links a committed library object whose link was lost and releases
 
   await h.cleanupAt(Date.now()).run();
   expect(await h.manifest.counts()).toEqual({ preparing: 2, linked: 0, deleting: 0 });
+  await testProductDatabase(h.stateDirectory).admin.run(
+    "UPDATE source_object_manifest SET created_at = '2000-01-01T00:00:00.000Z', prepared_at = '2000-01-01T00:00:00.000Z'",
+  );
 
   // Unreadable product data is uncertainty: neither entry is settled.
   const unreadable = createLocalSourceObjectCleanup({

@@ -288,12 +288,12 @@ export async function handleLocalDocumentSubmission({
     async ({ store: productStore, signal: workspaceSignal, workspace, assertAuthorized }) => {
       const workspaceId = workspace.id;
 
-      const accept = async <T>(operation: () => T | Promise<T>) => {
+      const accept = <T>(operation: () => T | Promise<T>) => productStore.transaction(async () => {
         workspaceSignal.throwIfAborted();
         await assertAuthorized();
 
         return operation();
-      };
+      });
 
       // Captured once, when the server begins accepting the upload; later setting changes apply to later uploads.
       const storage = await sourceStorage(workspaceId);
@@ -429,7 +429,7 @@ export async function handleLocalDocumentSubmission({
 
             if (destinationKey) {
               await accept(() => productStore.prepareWorkingSourcePublication({
-                jobId, sourceFileKey: destinationKey, startedAt: nowIso(),
+                jobId, sourceFileKey: destinationKey,
               }));
               pendingPublication = true;
             }
@@ -459,12 +459,26 @@ export async function handleLocalDocumentSubmission({
           const acceptSubmission = <T>(operation: () => Promise<T>) => accept(async () => {
             const result = await operation();
 
-            if (pendingPublication && !await productStore.commitWorkingSourcePublication({ jobId, sourceFileKey, committedAt: nowIso() })) {
+            if (pendingPublication && !await productStore.commitWorkingSourcePublication({ jobId, sourceFileKey })) {
               throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
+            }
+
+            if (retainedObjectKey && !await productStore.linkSubmittedSourceObject(retainedObjectKey)) {
+              throw new HttpError(503, "source_storage_unavailable", "The retained original publication expired. Please try again.");
             }
 
             return result;
           });
+
+          const discardUnacceptedSource = async () => {
+            // Another submission with this ID may have committed a different attempt.
+            if ((await productStore.getProcessingSource(jobId))?.source_file_key === sourceFileKey) return;
+
+            if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId, ifPreparing: true });
+
+            // The durable intent reclaims this key after the late-write window.
+            if (!pendingPublication) await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
+          };
 
           if (isPacket) {
             let packet;
@@ -486,20 +500,8 @@ export async function handleLocalDocumentSubmission({
                 submittedAt,
               }));
             } catch (error) {
-              if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
-                if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
-                await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
-              }
-
+              await discardUnacceptedSource();
               throw error;
-            }
-
-            if (retainedObjectKey) {
-              try {
-                await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId });
-              } catch {
-                /* Durable reconciliation links accepted originals. */
-              }
             }
 
             try {
@@ -542,23 +544,8 @@ export async function handleLocalDocumentSubmission({
             if (pages) submission.sourcePages = pages;
             queued = await acceptSubmission(() => productStore.createQueuedExtractionJob(submission));
           } catch (error) {
-            // Another submission with this ID may have committed a different attempt.
-            if ((await productStore.getProcessingSource(jobId))?.source_file_key !== sourceFileKey) {
-              if (retainedObjectKey) await product.sourceObjects!.manifest.markDeleting({ objectKey: retainedObjectKey, workspaceId });
-              await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey);
-            }
-
+            await discardUnacceptedSource();
             throw error;
-          }
-
-          // The job transaction is the durable acceptance point. Linking only records it for recovery,
-          // which links stale entries itself, so later bookkeeping failures must not undo acceptance.
-          if (retainedObjectKey) {
-            try {
-              await product.sourceObjects!.manifest.link({ objectKey: retainedObjectKey, workspaceId });
-            } catch (error) {
-              console.warn("Retained object manifest link failed; recovery will link it", error);
-            }
           }
 
           try {

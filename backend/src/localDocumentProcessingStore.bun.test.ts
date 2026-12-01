@@ -495,7 +495,6 @@ test("terminal packet failure cleans crash-left reserved artifacts without delet
     jobId: abandoned!.job_id,
     sourceFileKey: "abandoned/source.pdf",
     expectedSourceFileKey: null,
-    updatedAt: at,
     retainedObjectKey: "abandoned-remote",
   });
   h.reopen();
@@ -546,7 +545,10 @@ test("a stale packet child reservation cannot replace or publish another attempt
   })).toBe(false);
   expect(await h.store.materializePacketChild({ ...input, jobId: second!.job_id, sourceFileKey: "interrupted" })).toBeNull();
   expect(await h.store.materializePacketChild({ ...input, jobId: second!.job_id, sourceFileKey: "recovered" })).not.toBeNull();
-  expect(await h.store.listRetainedTerminalSourceFiles({ failedBefore: earlier, now: "2026-10-02T12:11:00.000Z" })).toEqual([
+  await testProductQueries(h.path).run(
+    "UPDATE source_file_deletion_intents SET not_before = '2000-01-01T00:00:00.000Z' WHERE source_file_key = 'interrupted'",
+  );
+  expect(await h.store.listRetainedTerminalSourceFiles({ failedBefore: earlier })).toEqual([
     { job_id: second!.job_id, source_file_key: "interrupted", retained_object_key: null },
   ]);
 });
