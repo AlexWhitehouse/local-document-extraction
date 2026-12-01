@@ -6,6 +6,7 @@ import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
 test("PostgreSQL Source cleanup retains the matching intent and serializes against active work", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first", "second");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const jobs = createPostgresExtractionQueueStore(workspace);
   const sources = createPostgresSourceRecordStore(workspace);

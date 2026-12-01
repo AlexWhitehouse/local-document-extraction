@@ -8,7 +8,7 @@ import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
 test("each claimed attempt checks configuration before reading Source bytes, without gateway retries or outcomes", async () => {
-  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`);
+  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`, ["workspace_a"]);
   const workspaceId = "workspace_a";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate({

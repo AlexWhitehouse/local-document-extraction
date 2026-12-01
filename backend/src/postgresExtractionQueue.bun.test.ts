@@ -11,6 +11,7 @@ import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./
 
 test("PostgreSQL extraction claims and recovery preserve attempt gating and packet completion", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first", "second");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -110,6 +111,7 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
 
 test("PostgreSQL routing rejects stale candidates and preserves manual selection", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -151,6 +153,7 @@ test("PostgreSQL routing rejects stale candidates and preserves manual selection
 
 test("PostgreSQL completion persists results and typed search values for the accepted attempt", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -230,6 +233,7 @@ test("PostgreSQL completion persists results and typed search values for the acc
 
 test("PostgreSQL completion stores and searches a 10 KiB string answer", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);

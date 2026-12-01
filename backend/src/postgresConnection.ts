@@ -5,7 +5,8 @@ import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { DatabaseError, escapeIdentifier, escapeLiteral, Pool, type PoolClient } from "pg";
 
 import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
-import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+import { HttpError } from "./lib/http";
+import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration, type WorkspaceTablePolicy } from "./postgresMigrationCompatibility";
 
 const workerIdleTransactionTimeoutMillis = 2_000;
 
@@ -230,37 +231,72 @@ export async function withWorkspaceTransaction<T>(
   pool: Pool,
   workspaceId: string,
   operation: (client: PoolClient) => Promise<T>,
+  options?: { synchronousCommit?: boolean },
+): Promise<T> {
+  return scopedWorkspaceTransaction(pool, workspaceId, "write", operation, options);
+}
+
+export function withWorkspaceCleanupTransaction<T>(
+  pool: Pool, workspaceId: string, operation: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  return scopedWorkspaceTransaction(pool, workspaceId, "cleanup", operation);
+}
+
+type WorkspaceTransactionMode = "write" | "read" | "cleanup";
+
+async function scopedWorkspaceTransaction<T>(
+  pool: Pool,
+  workspaceId: string,
+  mode: WorkspaceTransactionMode,
+  operation: (client: PoolClient) => Promise<T>,
   { synchronousCommit = true }: { synchronousCommit?: boolean } = {},
 ): Promise<T> {
   const durability = synchronousCommit ? "" : "; SET LOCAL synchronous_commit = off";
+  const begin = mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
 
-  return transact(pool, `BEGIN; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, operation);
+  return transact(pool, `${begin}; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, async (client) => {
+    if (mode === "write") await assertLivePostgresWorkspace(postgresDatabase(client), workspaceId);
+
+    return operation(client);
+  });
 }
 
 const workspaceTransaction = new AsyncLocalStorage<{
-  pool: Pool; binding: symbol; workspaceId: string; client: PoolClient; active: boolean;
+  pool: Pool; binding: symbol; workspaceId: string; client: PoolClient; active: boolean; mode: WorkspaceTransactionMode;
 }>();
 
 export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   const binding = Symbol();
 
+  type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean };
+
+  function run<T>(mode: WorkspaceTransactionMode, operation: (client: PoolClient) => Promise<T>, options?: Options) {
+    const current = workspaceTransaction.getStore();
+
+    if (current?.active && current.pool === pool && current.workspaceId === workspaceId
+      && (current.binding === binding || options?.joinWorkspaceTransaction)) {
+      if (mode === "write" && current.mode !== "write") {
+        return assertLivePostgresWorkspace(postgresDatabase(current.client), workspaceId).then(() => operation(current.client));
+      }
+
+      return operation(current.client);
+    }
+
+    return scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
+      const scope = { pool, binding, workspaceId, client, active: true, mode };
+
+      try {
+        return await workspaceTransaction.run(scope, () => operation(client));
+      } finally {
+        scope.active = false;
+      }
+    }, options);
+  }
+
   return {
-    transaction<T>(operation: (client: PoolClient) => Promise<T>, options?: { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean }) {
-      const current = workspaceTransaction.getStore();
-
-      if (current?.active && current.pool === pool && current.workspaceId === workspaceId
-        && (current.binding === binding || options?.joinWorkspaceTransaction)) return operation(current.client);
-
-      return withWorkspaceTransaction(pool, workspaceId, async (client) => {
-        const scope = { pool, binding, workspaceId, client, active: true };
-
-        try {
-          return await workspaceTransaction.run(scope, () => operation(client));
-        } finally {
-          scope.active = false;
-        }
-      }, options);
-    },
+    transaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Options) => run("write", operation, options),
+    read: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
+    cleanupTransaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "synchronousCommit">) => run("cleanup", operation, options),
   };
 }
 
@@ -433,11 +469,13 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
 
       const client = unscopedClient();
 
-      if (!client) return binding.transaction(work);
+      // Control stores also scope bootstrap, revocation and post-revocation cleanup.
+      // Their accepting transactions take the live lock explicitly.
+      if (!client) return binding.cleanupTransaction(work);
 
       return (async () => {
         await client.query("SELECT set_config('app.workspace_id', $1, true)", [workspaceId]);
-        const current = { pool: connection, workspaceId, binding: Symbol(), client, active: true };
+        const current = { pool: connection, workspaceId, binding: Symbol(), client, active: true, mode: "cleanup" as const };
 
         try {
           const result = await workspaceTransaction.run(current, () => work(client));
@@ -745,16 +783,32 @@ export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: str
 
 /** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
 export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
-  if (!await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR KEY SHARE", workspaceId)) return false;
+  return await workspaceWriteBlock(tx, workspaceId) === null;
+}
 
-  return !await tx.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId);
+async function workspaceWriteBlock(tx: PostgresDatabase, workspaceId: string) {
+  const workspace = await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR KEY SHARE", workspaceId);
+
+  // Use a fresh statement snapshot after waiting on a concurrent deletion request.
+  if (await tx.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId)) return "workspace_deleting";
+
+  return workspace ? null : "not_found";
+}
+
+/** Use inside the accepting transaction for writes to Workspace control records. */
+export async function assertLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string) {
+  const blocked = await workspaceWriteBlock(tx, workspaceId);
+
+  if (blocked === "workspace_deleting") throw new HttpError(409, blocked, "Workspace deletion is in progress");
+
+  if (blocked === "not_found") throw new HttpError(404, blocked, "Workspace not found");
 }
 
 export type PostgresMigration = {
   version: number;
+  workspaceTables?: readonly WorkspaceTablePolicy[];
   up(client: PoolClient, access: {
     grantApplicationAccess(table: string, privileges: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[]): Promise<void>;
-    protectWorkspaceTable(table: string, workspaceColumn?: "id" | "workspace_id"): Promise<void>;
     exposeWorkspaceOperation(signature: string, returns: string, sql: string): Promise<void>;
   }): Promise<void>;
 };
@@ -918,12 +972,8 @@ export async function runPostgresMigrations(
         if ("kind" in migration) {
           for (const statement of migration.statements) await client.query(statement);
 
-          if (migration.kind === "expand") {
-            for (const table of migration.workspaceTables ?? []) await protectWorkspaceTable(table);
-
-            if (migration.replaceIndex) {
-              await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
-            }
+          if (migration.kind === "expand" && migration.replaceIndex) {
+            await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
           }
 
           if (migration.kind === "expand" && migration.replaceOperation) {
@@ -933,9 +983,10 @@ export async function runPostgresMigrations(
             await exposeWorkspaceOperation(signature, returns, sql, true);
           }
         } else {
-          await migration.up(client, { grantApplicationAccess, protectWorkspaceTable, exposeWorkspaceOperation });
+          await migration.up(client, { grantApplicationAccess, exposeWorkspaceOperation });
         }
 
+        for (const policy of migration.workspaceTables ?? []) await protectWorkspaceTable(policy.table, policy.workspaceColumn);
         await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
       }
 

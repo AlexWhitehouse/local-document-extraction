@@ -1,7 +1,6 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
@@ -19,7 +18,7 @@ import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestC
 
 test("terminal Document deletion crosses the adapter and Fetch application without affecting other product data", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-document-delete-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -143,14 +142,13 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     expect(apiKeyResponse.status).toBe(200);
     await expect(sourceFiles.read(sourceKeys.apiKey)).resolves.toBeNull();
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives restart after %s", async (failure) => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-delete-recovery-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     pool: database.pool,
@@ -236,7 +234,6 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
   } finally {
     registry.closeAll();
     restarted?.closeAll();
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

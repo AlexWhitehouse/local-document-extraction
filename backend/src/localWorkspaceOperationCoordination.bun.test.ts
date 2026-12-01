@@ -1,7 +1,6 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect, test } from "bun:test";
 import { rm, stat } from "node:fs/promises";
@@ -14,7 +13,7 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion drains admitted product work and rejects new product HTTP requests", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-operation-coordination-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -178,7 +177,6 @@ test("Workspace deletion drains admitted product work and rejects new product HT
     });
   } finally {
     releaseSourceWrite();
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

@@ -22,13 +22,15 @@ export function registerTestProductDatabase(stateDirectory: string, database: Te
   };
 }
 
-export async function createTestProductDirectory(prefix: string) {
+export async function createTestProductDirectory(prefix: string, workspaceIds: readonly string[] = []) {
   const cleanup = new AsyncDisposableStack();
   onTestFinished(() => cleanup.disposeAsync());
   const stateDirectory = await mkdtemp(prefix);
   cleanup.defer(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = cleanup.use(await createTestControlDatabase());
   cleanup.defer(registerTestProductDatabase(stateDirectory, database));
+
+  if (workspaceIds.length) await database.seedWorkspaces(...workspaceIds);
 
   return stateDirectory;
 }
@@ -60,7 +62,7 @@ export function createLocalWorkspaceProductStoreRegistry({ stateDirectory }: { s
 }
 
 export function withTestProductDatabase<T>({ stateDirectory, workspaceId }: TestProductLocation, work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) {
-  return bindPostgresWorkspace(testProductDatabase(stateDirectory).pool, workspaceId).transaction((client) => work(postgresDatabase(client)));
+  return bindPostgresWorkspace(testProductDatabase(stateDirectory).pool, workspaceId).cleanupTransaction((client) => work(postgresDatabase(client)));
 }
 
 type QueryParameters = Parameters<ReturnType<typeof postgresDatabase>["run"]> extends [string, ...infer Rest] ? Rest : never;

@@ -1,8 +1,7 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { bindPostgresWorkspace, listEvaluationCleanupWorkspaces } from "./postgresConnection";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonArray, jsonText } from "./testing/jsonFixture";
 import { isNumber, isString, type JsonValue } from "../../shared/json";
 import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
@@ -70,8 +69,7 @@ type Change = {
 async function harness({ open }: { open?: LocalSourceFileStore["open"] } = {}) {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-documents-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = await createTestControlDatabase();
-  cleanups.push(async () => await database.close());
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({

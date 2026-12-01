@@ -3,10 +3,10 @@ import { betterAuth } from "better-auth";
 import { readLocalConfiguration } from "./localConfiguration";
 import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
-import { createLocalPostgresTelemetry, postgresWorkspaceTelemetryTables } from "./localPostgresTelemetry";
-import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceTransaction, type PostgresMigration } from "./postgresConnection";
-import { postgresWorkspaceControlTables } from "./postgresControlMigration";
-import { postgresWorkspaceProductMigration, postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+import { createLocalPostgresTelemetry, postgresTelemetryMigration } from "./localPostgresTelemetry";
+import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceCleanupTransaction, type PostgresMigration } from "./postgresConnection";
+import { postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
+import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";
 import { probeS3SourceStorage } from "./s3SourceObjectStore";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
@@ -39,7 +39,7 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
     const workspaces = ["first", "second"];
 
     for (const workspace of workspaces) {
-      await withWorkspaceTransaction(app, workspace, async (client) => {
+      await withWorkspaceCleanupTransaction(app, workspace, async (client) => {
         await client.query("INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash) VALUES ($1, 'Workspace', '', $2, $1)", [workspace, user.id]);
         await client.query("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, 'owner', '')", [workspace, user.id]);
 
@@ -83,7 +83,7 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
         AND (a.attname = 'workspace_id' OR (c.relname = 'workspaces' AND a.attname = 'id'))
     `);
 
-    const controls = [...postgresWorkspaceControlTables, "workspaces"];
+    const controls = postgresWorkspaceControlIsolationMigration.workspaceTables.map(({ table }) => table);
     let testedControlTables = 0;
 
     for (const { name, workspace_column, forced } of tables.rows) {
@@ -93,11 +93,11 @@ test.skipIf(!postgresUrl || !auth.secret)("the restricted PostgreSQL role can pe
       if (!controls.some((table) => table === name)) continue;
       testedControlTables++;
 
-      await withWorkspaceTransaction(app, "first", async (client) => {
+      await withWorkspaceCleanupTransaction(app, "first", async (client) => {
         expect((await client.query(`SELECT DISTINCT ${workspace_column} AS scope FROM ${name}`)).rows).toEqual([{ scope: "first" }]);
         expect((await client.query(`DELETE FROM ${name} WHERE ${workspace_column} = 'second'`)).rowCount).toBe(0);
       });
-      await expect(withWorkspaceTransaction(app, "first", (client) =>
+      await expect(withWorkspaceCleanupTransaction(app, "first", (client) =>
         client.query(`UPDATE ${name} SET ${workspace_column} = 'second'`),
       )).rejects.toMatchObject({ code: "42501" });
     }
@@ -182,7 +182,8 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
   try {
     const migrations: PostgresMigration[] = [{
       version: 1,
-      async up(client, { protectWorkspaceTable }) {
+      workspaceTables: [{ table: "child", erase: "rows" }, { table: "parent", erase: "rows" }],
+      async up(client) {
         await client.query(`
           CREATE TABLE parent (
             workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
@@ -197,8 +198,6 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
             FOREIGN KEY (workspace_id, parent_id) REFERENCES parent (workspace_id, id)
           )
         `);
-        await protectWorkspaceTable("parent");
-        await protectWorkspaceTable("child");
       },
     }];
 
@@ -207,16 +206,16 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
       runPostgresMigrations(fixture.url, auth.secret!, migrations),
     ]);
 
-    await withWorkspaceTransaction(app, "first", async (client) => {
+    await withWorkspaceCleanupTransaction(app, "first", async (client) => {
       await client.query("INSERT INTO parent (id) VALUES ('first-parent')");
       await client.query("INSERT INTO child (id, parent_id) VALUES ('first-child', 'first-parent')");
     });
-    await withWorkspaceTransaction(app, "second", async (client) => {
+    await withWorkspaceCleanupTransaction(app, "second", async (client) => {
       await client.query("INSERT INTO parent (id) VALUES ('second-parent')");
       await client.query("INSERT INTO child (id, parent_id) VALUES ('second-child', 'second-parent')");
     });
 
-    await withWorkspaceTransaction(app, "first", async (client) => {
+    await withWorkspaceCleanupTransaction(app, "first", async (client) => {
       expect((await client.query("SELECT id FROM parent")).rows).toEqual([{ id: "first-parent" }]);
       expect((await client.query("SELECT id FROM child")).rows).toEqual([{ id: "first-child" }]);
       expect((await client.query("DELETE FROM child WHERE id = 'second-child'")).rowCount).toBe(0);
@@ -226,10 +225,10 @@ test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforc
       { id: "first-parent" },
       { id: "second-parent" },
     ]);
-    await expect(withWorkspaceTransaction(app, "first", (client) =>
+    await expect(withWorkspaceCleanupTransaction(app, "first", (client) =>
       client.query("INSERT INTO parent (workspace_id, id) VALUES ('second', 'forbidden')"),
     )).rejects.toMatchObject({ code: "42501" });
-    await expect(withWorkspaceTransaction(app, "first", (client) =>
+    await expect(withWorkspaceCleanupTransaction(app, "first", (client) =>
       client.query("INSERT INTO child (id, parent_id) VALUES ('cross-workspace', 'second-parent')"),
     )).rejects.toMatchObject({ code: "23503" });
   } finally {
@@ -274,17 +273,17 @@ test.skipIf(!postgresUrl || !auth.secret)("installation settings, captured mail 
       await telemetry.appendAnalytics(workspace, [JSON.stringify({ occurred_at: occurredAt, workspace_id: workspace })]);
     }
 
-    await withWorkspaceTransaction(app, "second", async (client) => {
+    await withWorkspaceCleanupTransaction(app, "second", async (client) => {
       expect((await client.query("SELECT recipient FROM workspace_mail")).rows).toEqual([{ recipient: "second@example.test" }]);
       expect((await client.query("SELECT workspace_id FROM product_analytics")).rows).toEqual([{ workspace_id: "second" }]);
       expect((await client.query("DELETE FROM workspace_mail WHERE recipient = 'first@example.test'")).rowCount).toBe(0);
       expect((await client.query("DELETE FROM product_analytics WHERE workspace_id = 'first'")).rowCount).toBe(0);
     });
-    await withWorkspaceTransaction(app, "first", (client) => client.query(`
+    await withWorkspaceCleanupTransaction(app, "first", (client) => client.query(`
       INSERT INTO product_analytics (occurred_at, event)
       SELECT now(), '{}' FROM generate_series(1, 1000)
     `));
-    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceTelemetryTables);
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresTelemetryMigration.workspaceTables.map(({ table }) => table));
     const captured = await readCapturedPostgresMail(fixture.url);
     expect(captured.map(({ recipient }) => recipient).sort()).toEqual(["second@example.test", "test@example.test"]);
     expect((await fixture.pool.query("SELECT workspace_id FROM product_analytics")).rows).toEqual([{ workspace_id: "second" }]);
@@ -303,7 +302,7 @@ test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualifi
     await runPostgresMigrations(fixture.url, auth.secret!, [postgresWorkspaceProductMigration]);
 
     for (const workspaceId of ["first", "second"]) {
-      await withWorkspaceTransaction(app, workspaceId, (client) => client.query(`
+      await withWorkspaceCleanupTransaction(app, workspaceId, (client) => client.query(`
         INSERT INTO templates (id, name, current_version, created_at, updated_at) VALUES ('template', 'Template', 1, '', '');
         INSERT INTO template_fields (template_id, version, field_id, name, description, data_type, position)
           VALUES ('template', 1, 'field', 'Field', '', 'string', 0);
@@ -376,7 +375,7 @@ test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualifi
       if (kind === "f") expect(target).toBe("workspace_id");
     }
 
-    await withWorkspaceTransaction(app, "first", async (client) => {
+    await withWorkspaceCleanupTransaction(app, "first", async (client) => {
       for (const { name, forced } of tables.rows) {
         expect(forced).toBe(true);
         expect((await client.query(`SELECT DISTINCT workspace_id FROM ${name}`)).rows).toEqual([{ workspace_id: "first" }]);
@@ -389,19 +388,19 @@ test.skipIf(!postgresUrl || !auth.secret)("every product table filters unqualifi
     });
 
     for (const { name } of tables.rows) {
-      await expect(withWorkspaceTransaction(app, "first", (client) =>
+      await expect(withWorkspaceCleanupTransaction(app, "first", (client) =>
         client.query(`UPDATE ${name} SET workspace_id = 'second'`),
       )).rejects.toMatchObject({ code: "42501" });
     }
 
-    await withWorkspaceTransaction(app, "first", (client) =>
+    await withWorkspaceCleanupTransaction(app, "first", (client) =>
       client.query("INSERT INTO templates (id, name, current_version, created_at, updated_at) VALUES ('first-only', '', 1, '', '')"),
     );
-    await expect(withWorkspaceTransaction(app, "second", (client) =>
+    await expect(withWorkspaceCleanupTransaction(app, "second", (client) =>
       client.query(`INSERT INTO template_fields (template_id, version, field_id, name, description, data_type, position)
         VALUES ('first-only', 1, 'field', '', '', 'string', 0)`),
     )).rejects.toMatchObject({ code: "23503" });
-    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceProductTables);
+    await erasePostgresWorkspaceRows(fixture.url, "first", postgresWorkspaceProductMigration.workspaceTables.map(({ table }) => table));
 
     for (const { name } of tables.rows) {
       expect((await fixture.pool.query(`SELECT DISTINCT workspace_id FROM ${name}`)).rows).toEqual([{ workspace_id: "second" }]);

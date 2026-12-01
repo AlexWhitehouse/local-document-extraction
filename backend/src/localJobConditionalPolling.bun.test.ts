@@ -1,6 +1,5 @@
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse, readUserResponse, readJobAdmission } from "./testing/responseFixture";
 
@@ -17,7 +16,7 @@ import { readModelCallUsage } from "./consumer/modelUsage";
 
 test("individual job reads use validators and hydrate results only for changed completed jobs", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-conditional-poll-"));
-  const controlDatabase = await createTestControlDatabase();
+  const controlDatabase = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -204,7 +203,6 @@ test("individual job reads use validators and hydrate results only for changed c
     expect(unauthorized.status).toBe(401);
   } finally {
     registry.closeAll();
-    await controlDatabase.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 
@@ -223,7 +221,7 @@ test("individual job reads use validators and hydrate results only for changed c
 
 test("accepted submissions direct clients to the job resource and initial delay", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submission-location-"));
-  const controlDatabase = await createTestControlDatabase();
+  const controlDatabase = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -276,7 +274,6 @@ test("accepted submissions direct clients to the job resource and initial delay"
     expect(response.headers.get("retry-after")).toBe("2");
     expect(response.headers.get("cache-control")).toBe("no-store");
   } finally {
-    await controlDatabase.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

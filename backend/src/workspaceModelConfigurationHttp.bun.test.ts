@@ -31,7 +31,7 @@ const draft = {
 };
 
 async function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void } = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-http-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-http-"), ["workspace_a"]);
   cleanups.push(() => rmSync(stateDirectory, { recursive: true, force: true }));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);

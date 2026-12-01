@@ -3,7 +3,7 @@ import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } 
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore, type EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import { bindPostgresWorkspace, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces } from "./postgresConnection";
-import { postgresWorkspaceProductTables } from "./postgresWorkspaceProductMigration";
+import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { type JsonValue, isNumber } from "../../shared/json";
 
@@ -101,6 +101,7 @@ async function harness({
   }
 
   const controlDatabase = await createTestControlDatabase();
+  await controlDatabase.seedWorkspaces(WORKSPACE_ID);
   cleanups.push(async () => await controlDatabase.close());
   const realManifest = createLocalSourceObjectManifest(controlDatabase);
   const manifest = { ...realManifest, ...manifestOverride };
@@ -255,7 +256,7 @@ async function harness({
     submitJob,
     product,
     evaluationStore: evaluationStoreFor(WORKSPACE_ID),
-    eraseEvaluationData: (workspaceId: string) => erasePostgresWorkspaceRows(controlDatabase.url, workspaceId, postgresWorkspaceProductTables),
+    eraseEvaluationData: (workspaceId: string) => erasePostgresWorkspaceRows(controlDatabase.url, workspaceId, postgresWorkspaceProductMigration.workspaceTables.map(({ table }) => table)),
     cleanupAt,
     libraryFiles,
     uploads,
@@ -595,6 +596,7 @@ test("a remote release that fails at deletion is marked for cleanup by the next 
 
 test("manifest deletion is scoped to the owner kind", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("w");
   const manifest = createLocalSourceObjectManifest(database);
 
   for (const [jobId, phase] of [["job_a", "linked"], ["job_b", "preparing"], ["job_c", "deleting"]] as const) {

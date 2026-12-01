@@ -36,6 +36,7 @@ async function fixture() {
 
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = await createTestControlDatabase();
+  await database.seedWorkspaces(workspaceId);
   cleanups.push(database.close);
   const workspaceDatabase = bindPostgresWorkspace(database.pool, workspaceId);
   const processingSettings = createPostgresWorkspaceProcessingSettingsStore(workspaceDatabase);

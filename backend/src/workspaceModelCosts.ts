@@ -40,7 +40,7 @@ export function createWorkspaceModelCostStore(workspace: ReturnType<typeof bindP
       };
     },
     async readSearchCosts(range: Range, previous: Range | null) {
-      const [current, prior] = await workspace.transaction((client) => postgresDatabase(client).all<CostRow>(
+      const [current, prior] = await workspace.read((client) => postgresDatabase(client).all<CostRow>(
         `SELECT COUNT(cost.id)::integer AS calls, COALESCE(SUM(cost.amount), 0) AS amount,
                 COUNT(cost.amount)::integer AS reported
          FROM (VALUES (0, $1::text, $2::text), (1, $3::text, $4::text)) AS bounds(position, start_at, end_at)

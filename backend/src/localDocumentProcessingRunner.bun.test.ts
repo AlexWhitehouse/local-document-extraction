@@ -119,7 +119,7 @@ test("real gateway calls retain split reassessments, automatic selection, and re
 });
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"), ["workspace_a"]);
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const workspaceId = "workspace_a";
   const store = await createConfiguredTestProductStore({ stateDirectory, workspaceId });

@@ -4,12 +4,18 @@ export const firstRollingMigrationVersion = 25;
 
 type IndexReplacement = { oldIndex: string; newIndex: string };
 
+export type WorkspaceTablePolicy = {
+  table: string;
+  erase: "rows" | "retain";
+  workspaceColumn?: "id" | "workspace_id";
+};
+
 export type RollingPostgresMigration = {
   version: number;
   statements: readonly string[];
+  workspaceTables?: readonly WorkspaceTablePolicy[];
 } & ({
   kind: "expand";
-  workspaceTables?: readonly string[];
   replaceOperation?: { signature: string; returns: string; sql: string };
   replaceIndex?: IndexReplacement;
 } | { kind: "contract"; retirement: string; contractIn: string });
@@ -49,7 +55,7 @@ export function checkRollingMigration(
   } = {},
 ) {
   if (migration.kind === "expand") {
-    const invalidWorkspaceTable = migration.workspaceTables?.some((table) =>
+    const invalidWorkspaceTable = migration.workspaceTables?.some(({ table }) =>
       !/^[a-z_][a-z_0-9]*$/.test(table) ||
       !migration.statements.some((sql) => sql.trimStart().toLowerCase().startsWith(`create table ${table} (`)),
     );

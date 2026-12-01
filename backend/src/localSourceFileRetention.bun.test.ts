@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("Source retention deletes completed and expired failed binaries but preserves durable jobs", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"), ["workspace_retention"]);
   const workspaceId = "workspace_retention";
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
@@ -106,7 +106,7 @@ test("Source retention deletes completed and expired failed binaries but preserv
 });
 
 test("a cleanup claim interrupted before the file is deleted is finished by the next sweep", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"), ["workspace_retention_crash"]);
   const workspaceId = "workspace_retention_crash";
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
@@ -175,7 +175,7 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
 });
 
 test("interrupted working Source publications are reconciled by exact key after the late-write window", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "working-publication-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "working-publication-"), ["workspace_publication"]);
   const workspaceId = "workspace_publication";
   const jobId = "job_retry";
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });

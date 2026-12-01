@@ -17,7 +17,7 @@ const fixtures: Array<{
 }> = [];
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-product-access-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-product-access-"), ["first"]);
   const operations = createLocalWorkspaceProductOperations();
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   fixtures.push({ stateDirectory, registry });

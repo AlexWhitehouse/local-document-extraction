@@ -66,7 +66,7 @@ async function seedCompletedJob(
 }
 
 async function withWorkspaceStore(run: (store: LocalWorkspaceProductStore, databasePath: TestProductLocation) => void | Promise<void>) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-field-index-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-field-index-"), ["workspace"]);
   const databasePath = { stateDirectory, workspaceId: "workspace" };
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
 

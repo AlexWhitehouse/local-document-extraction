@@ -19,7 +19,7 @@ afterEach(async () => {
 const at = "2026-10-04T12:00:00.000Z";
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "model-costs-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "model-costs-"), ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   cleanups.push(async () => {
     store.close();

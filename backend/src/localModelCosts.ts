@@ -140,6 +140,9 @@ export function createPostgresModelCostStore(workspace: ReturnType<typeof bindPo
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
 
+  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
+
   return {
     modelCallObserver(input: ModelCostObserverInput): ModelCallObserver {
       return {
@@ -172,7 +175,7 @@ export function createPostgresModelCostStore(workspace: ReturnType<typeof bindPo
         }),
       };
     },
-    getDocumentCostsBatch: (jobIds: readonly string[]) => transaction((db) => readPostgresDocumentCosts(db, jobIds)),
-    getPacketCostsBatch: (packetIds: readonly string[]) => transaction((db) => readPostgresPacketCosts(db, packetIds)),
+    getDocumentCostsBatch: (jobIds: readonly string[]) => read((db) => readPostgresDocumentCosts(db, jobIds)),
+    getPacketCostsBatch: (packetIds: readonly string[]) => read((db) => readPostgresPacketCosts(db, packetIds)),
   };
 }

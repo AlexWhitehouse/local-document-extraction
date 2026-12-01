@@ -1,7 +1,6 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectList, readObjectResponse, readTemplateCreation, readJobAdmission } from "./testing/responseFixture";
 
 import { fixtureRequestInit } from "./testing/requestFixture";
@@ -45,8 +44,7 @@ async function temporaryDirectory() {
 
 async function fixture(streamed = true) {
   const stateDirectory = await temporaryDirectory();
-  const database = await createTestControlDatabase();
-  cleanups.push(() => database.close());
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({

@@ -22,6 +22,9 @@ export class SourceObjectUnavailableError extends Error {
 
 export class SourceObjectExistsError extends Error {}
 
+/** The storage service returned a definitive rejection of the PUT. */
+export class SourceObjectPutRejectedError extends SourceObjectUnavailableError {}
+
 export type SourceObjectStore = {
   /** Uploads a validated local file as one object (never multipart). */
   put(input: { key: string; file: Blob; mimeType: string }): Promise<void>;
@@ -136,6 +139,10 @@ export function createS3SourceObjectStore(
         const status = await withDeadline("upload", writeObject({ key, file, mimeType, deadlineMs: writeDeadlineMs }), writeDeadlineMs);
 
         if (status === 412 || status === 409) throw new SourceObjectExistsError("The Source key has already been used");
+
+        if ([400, 401, 403, 404, 405, 411, 413, 415].includes(status)) {
+          throw new SourceObjectPutRejectedError(`S3 upload returned HTTP ${status}`);
+        }
 
         if (status !== 200) throw new SourceObjectUnavailableError(`S3 upload returned HTTP ${status}`);
 

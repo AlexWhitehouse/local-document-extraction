@@ -1,6 +1,5 @@
-import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
@@ -15,7 +14,7 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion emits a privacy-safe Workspace access invalidation after revocation", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-invalidation-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -72,7 +71,6 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
     expect(messages[0]).not.toContain("ada@example.com");
     expect(messages[0]).not.toContain("source");
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

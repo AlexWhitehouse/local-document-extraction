@@ -43,7 +43,7 @@ async function until(predicate: () => boolean) {
 }
 
 async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"), ["workspace"]);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
 

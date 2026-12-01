@@ -1,9 +1,8 @@
 import { createInstallationSourceFiles } from "../installationSourceFiles";
 import { testObjectStorage } from "../testing/installationObjectStorage";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "../testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "../testing/productDatabaseFixture";
 import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
 import { createLocalApplication } from "../testing/productRuntimeFixture";
-import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +31,7 @@ const errorResult = z.object({ error: z.object({ code: z.string() }) });
 async function fixture() {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "mcp-uploads-test-"));
   await ensureLocalStateDirectories(stateDirectory);
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => fetchApplication(request) });
   const origin = server.url.origin;
@@ -50,7 +49,7 @@ async function fixture() {
     mcpOperationLeases: { machineId, leaseMs: 120_000, renewalMs: 30_000 }, sourceFileStore, auth, workspaceControl: control, stateDirectory });
 
   fetchApplication = application;
-  cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
+  cleanups.push(async () => { await server.stop(true); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string) {
     const headers = new Headers({ origin });

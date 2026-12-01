@@ -18,7 +18,7 @@ import {
 const directories: string[] = [];
 
 const temporaryState = async () => {
-  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"));
+  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"), ["workspace_a", "workspace_classification"]);
   directories.push(directory);
 
   return directory;
@@ -325,6 +325,7 @@ test("classification model survives reopening and clearing restores extraction i
 
 test("only one concurrent model configuration write can use a revision", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a", "workspace_b");
   const workspaceId = "workspace_a";
   const store = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, workspaceId));
   const other = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, "workspace_b"));

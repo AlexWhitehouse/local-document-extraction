@@ -370,6 +370,7 @@ test("Workspace deletion releases every remote original without waiting on objec
 
 test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", async () => {
   const database = await createTestControlDatabase();
+  await database.seedWorkspaces("workspace_a");
   cleanups.push(async () => await database.close());
   const manifest = createLocalSourceObjectManifest(database);
   await manifest.assertDestination(null);

@@ -1,4 +1,4 @@
-import type { PostgresDatabase } from "./postgresConnection";
+import { assertLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
 
 import { nowIso } from "./lib/ids";
@@ -165,7 +165,10 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
           await database.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination) VALUES (1, $1, $2, $3)
          ON CONFLICT(singleton) DO UPDATE SET destination = excluded.destination`, randomBytes(12).toString("hex"), nowIso(), destination);
         }),
-    prepare: (input) => prepareSourceObject(database.forWorkspace(input.workspaceId), input),
+    prepare: (input) => database.forWorkspace(input.workspaceId).transaction(async (tx) => {
+      await assertLivePostgresWorkspace(tx, input.workspaceId);
+      await prepareSourceObject(tx, input);
+    }),
     destinationOf: async (objectKey, workspaceId) =>
       (await (await forObject(objectKey, workspaceId))?.get<{ destination_id: string }>("SELECT destination_id FROM source_object_manifest WHERE object_key = $1", objectKey))?.destination_id ?? null,
     entry: async (objectKey) =>

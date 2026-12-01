@@ -54,7 +54,10 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
   }, {
     version: 31,
     kind: "expand",
-    workspaceTables: ["evaluation_actions", "evaluation_action_runs"],
+    workspaceTables: [
+      { table: "evaluation_action_runs", erase: "rows" },
+      { table: "evaluation_actions", erase: "rows" },
+    ],
     statements: [
       `CREATE TABLE evaluation_actions (
          workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
@@ -104,5 +107,21 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       "CREATE INDEX idx_jobs_completed_id ON jobs (workspace_id, completed_at DESC NULLS LAST, id DESC) WHERE status = 'completed'",
     ],
     replaceIndex: { oldIndex: "idx_job_field_values_text", newIndex: "idx_job_field_values_text_digest" },
+  }, {
+    version: 38,
+    kind: "expand",
+    workspaceTables: [
+      // Publication acknowledgements, rather than the row eraser, settle these entries.
+      { table: "source_object_publications", erase: "retain" },
+    ],
+    statements: [`
+      CREATE TABLE source_object_publications (
+        workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+        id uuid NOT NULL DEFAULT gen_random_uuid(),
+        object_key text NOT NULL,
+        started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        PRIMARY KEY (workspace_id, id)
+      )
+    `],
   }];
 }

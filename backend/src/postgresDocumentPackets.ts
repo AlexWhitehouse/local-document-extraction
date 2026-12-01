@@ -93,6 +93,9 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
 
+  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.read((client) => work(postgresDatabase(client)));
+
   async function readPackets(db: PostgresDatabase, ids: readonly string[]) {
     const packets = new Map<string, DocumentPacket>();
 
@@ -154,9 +157,9 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
         return packet;
       }),
-    getDocumentPacket: (id: string) => transaction((db) => readPacket(db, id)),
-    getDocumentPackets: (ids: readonly string[]) => transaction((db) => readPackets(db, ids)),
-    getDocumentPacketChild: (packetId: string, jobId: string) => transaction((db) => readChild(db, packetId, jobId)),
+    getDocumentPacket: (id: string) => read((db) => readPacket(db, id)),
+    getDocumentPackets: (ids: readonly string[]) => read((db) => readPackets(db, ids)),
+    getDocumentPacketChild: (packetId: string, jobId: string) => read((db) => readChild(db, packetId, jobId)),
     listDocumentPackets: (input: Parameters<DocumentProcessingStore["listDocumentPackets"]>[0] = {}) =>
       transaction(async (db) => {
         const cursor = input.cursor;
