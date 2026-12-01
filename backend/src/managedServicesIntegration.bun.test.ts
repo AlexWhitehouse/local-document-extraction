@@ -175,6 +175,42 @@ test.skipIf(!objectStorage)("RustFS passes the installation storage check and re
   await probeS3SourceStorage(objectStorage!, { writeOnce: true });
 });
 
+test.skipIf(!postgresUrl || !auth.secret)("PostgreSQL bounds runtime statements and gives migration DDL a larger budget", async () => {
+  const fixture = await createPostgresSchemaFixture(postgresUrl!);
+  const shortDeadline = createPostgresPool(fixture.url, { max: 1, queryTimeoutMillis: 500, idleTransactionTimeoutMillis: 2_000 });
+
+  try {
+    await expect(shortDeadline.query("SELECT pg_sleep(2)")).rejects.toMatchObject({ code: "57014" });
+    await runPostgresMigrations(fixture.url, auth.secret!, [{
+      version: 1,
+      async up(client) {
+        expect((await client.query(`SELECT current_setting('statement_timeout') AS statement,
+          current_setting('lock_timeout') AS lock`)).rows).toEqual([{ statement: "5min", lock: "5s" }]);
+        await client.query("CREATE TABLE migration_lock_target (id integer)");
+      },
+    }]);
+    const blocked = await fixture.pool.connect();
+
+    try {
+      await blocked.query("BEGIN; LOCK TABLE migration_lock_target IN ACCESS SHARE MODE");
+      await expect(runPostgresMigrations(fixture.url, auth.secret!, [{
+        version: 2,
+        async up(client) {
+          // The shared fixture database serializes migrations across test schemas.
+          await client.query("SET LOCAL lock_timeout = '100ms'");
+          await client.query("ALTER TABLE migration_lock_target ADD COLUMN value text");
+        },
+      }])).rejects.toMatchObject({ code: "55P03" });
+    } finally {
+      await blocked.query("ROLLBACK");
+      blocked.release();
+    }
+  } finally {
+    await shortDeadline.end();
+    await fixture.close();
+  }
+}, 12_000);
+
 test.skipIf(!postgresUrl || !auth.secret)("scoped PostgreSQL transactions enforce reads, writes and references", async () => {
   const fixture = await createPostgresSchemaFixture(postgresUrl!);
   const app = createApplicationPostgresPool(fixture.url, auth.secret!, 1);

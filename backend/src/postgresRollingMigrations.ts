@@ -162,5 +162,15 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
           AND NOT EXISTS (SELECT 1 FROM source_object_move_items i WHERE i.new_key = m.object_key)
         ORDER BY m.created_at, m.object_key LIMIT $2`,
     },
+  }, {
+    version: 42,
+    kind: "expand",
+    statements: [`
+      CREATE TABLE installation_object_delete_reservations (
+        object_key text PRIMARY KEY,
+        token uuid NOT NULL,
+        retry_at timestamptz NOT NULL
+      )
+    `],
   }];
 }

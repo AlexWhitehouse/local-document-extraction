@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-  deleteDeferredInstallationObjects, holdInstallationObjectCleanup, protectInstallationObjectDelete,
+  deleteDeferredInstallationObjects, holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete,
 } from "./postgresInstallationObjects";
 import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectWriter } from "./s3Client";
 import { createPostgresMaintenanceDatabase } from "./postgresConnection";
@@ -59,13 +59,26 @@ test("conditional object writes preserve the first contents and an export holds 
     await expect(objects.stat(key)).rejects.toMatchObject({ code: "NoSuchKey" });
 
     expect(await objects.write(immediate, new Blob(["temporary"]), { type: "text/plain" })).toBe(9);
-    await protectInstallationObjectDelete(runtime.db, immediate, async () => {
-      // Object storage can take longer than the runtime's normal idle transaction timeout.
-      await Bun.sleep(2_200);
-      await objects.delete(immediate);
-    });
+    await protectInstallationObjectDelete(runtime.db, immediate, () => objects.delete(immediate));
     expect((await objects.list({ prefix, continuationToken: undefined })).contents).toEqual([]);
   } finally {
     await Promise.all([objects.delete(key), objects.delete(immediate), runtime.close()]);
   }
 }, 10_000);
+
+test("an interrupted delete blocks export until deferred cleanup settles the reservation", async () => {
+  await using database = await createTestControlDatabase();
+  const { admin } = database;
+  const key = "ambiguous-delete";
+  await expect(protectInstallationObjectDelete(admin, key, async () => {
+    throw new Error("The delete acknowledgement was lost");
+  })).rejects.toThrow("acknowledgement was lost");
+  expect(await installationObjectCleanupIsBusy(admin)).toBe(true);
+  await admin.run("UPDATE installation_object_delete_reservations SET retry_at = clock_timestamp() WHERE object_key = $1", key);
+  await expect(installationObjectCleanupIsBusy(admin)).rejects.toThrow("unfinished Source delete");
+
+  const deleted: string[] = [];
+  await deleteDeferredInstallationObjects(admin, async (objectKey) => { deleted.push(objectKey); }, runUnclaimedScheduledItem);
+  expect(deleted).toEqual([key]);
+  expect(await installationObjectCleanupIsBusy(admin)).toBe(false);
+});

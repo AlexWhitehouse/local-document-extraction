@@ -50,16 +50,35 @@ export async function readPostgresJobSummaries(db: PostgresDatabase, ids: readon
   return summaries;
 }
 
-async function readJobResults(db: PostgresDatabase, jobId: string): Promise<LocalWorkspaceExtractionResult[]> {
-  const rows = await db.all<Omit<LocalWorkspaceExtractionResult, "answer"> & { answer_json: string | null }>(
-    `SELECT r.field_id, f.name, f.data_type, r.status, r.answer_json, r.confidence, r.evidence_text AS evidence
+async function readJobResultBatch(db: PostgresDatabase, jobIds: readonly string[]) {
+  const results = new Map<string, LocalWorkspaceExtractionResult[]>();
+
+  if (!jobIds.length) return results;
+
+  const rows = await db.all<Omit<LocalWorkspaceExtractionResult, "answer"> & { job_id: string; answer_json: string | null }>(
+    `SELECT r.job_id, r.field_id, f.name, f.data_type, r.status, r.answer_json, r.confidence, r.evidence_text AS evidence
      FROM job_results r JOIN jobs j ON (j.workspace_id, j.id) = (r.workspace_id, r.job_id)
      JOIN template_fields f ON (f.workspace_id, f.template_id, f.version, f.field_id) = (j.workspace_id, j.template_id, j.template_version, r.field_id)
-     WHERE r.job_id = $1 AND NOT j.deletion_requested ORDER BY f.position`,
-    jobId,
+     WHERE r.job_id = ANY($1) AND NOT j.deletion_requested ORDER BY r.job_id, f.position`,
+    jobIds,
   );
 
-  return rows.map(({ answer_json, ...row }) => ({ ...row, answer: parseStoredAnswer(answer_json) }));
+  for (const { job_id, answer_json, ...row } of rows) {
+    let fields = results.get(job_id);
+
+    if (!fields) {
+      fields = [];
+      results.set(job_id, fields);
+    }
+
+    fields.push({ ...row, answer: parseStoredAnswer(answer_json) });
+  }
+
+  return results;
+}
+
+async function readJobResults(db: PostgresDatabase, jobId: string) {
+  return (await readJobResultBatch(db, [jobId])).get(jobId) ?? [];
 }
 
 export function createPostgresExtractionReadStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
@@ -136,8 +155,9 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
         return inListedOrder(rows, await readPostgresJobSummaries(db, rows.map((row) => row.id)));
       }),
     listDocumentEntries: (input: DocumentListQuery) => transaction((db) => listEntries(db, input)),
-    getExtractionJobExports: (ids: string[]) => transaction(async (db) => {
+    getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (client) => {
       if (!ids.length) return [];
+      const db = postgresDatabase(client);
 
       const size = await db.get<{ bytes: string }>(
         `SELECT COALESCE(SUM(${resultByteSize}), 0) AS bytes FROM job_results
@@ -150,6 +170,11 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
         throw new RangeError("Selected results exceed the 32 MiB export limit; select fewer Documents");
 
       const summaries = await readPostgresJobSummaries(db, ids);
+
+      const completedIds = [...summaries.values()].flatMap((job) =>
+        job.status === "completed" && job.template_id && job.template_version ? [job.job_id] : []);
+
+      const results = await readJobResultBatch(db, completedIds);
       const templates = new Map<string, ExportTemplate>();
       const exports: LocalWorkspaceExtractionJobExport[] = [];
 
@@ -165,7 +190,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
           templates.set(key, template);
         }
 
-        exports.push({ ...await readJob(db, job), ...template });
+        exports.push({ ...job, results: results.get(job.job_id) ?? [], ...template });
       }
 
       return exports;

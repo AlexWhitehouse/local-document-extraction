@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import { lockLivePostgresWorkspace, postgresUtcTimestamp, type PostgresDatabase } from "./postgresConnection";
+import type { LocalQueuedExtractionJob, LocalTransientProcessingCapacity } from "./localExtractionQueue";
+import { lockLivePostgresWorkspace, postgresUtcTimestamp, retryPostgresTransaction, type PostgresDatabase } from "./postgresConnection";
 
 type ProcessingLease = { claim_token: string };
 
@@ -14,10 +14,6 @@ function remainingLeaseTime(expires: string) {
 }
 
 const leaseTables = ["document_packets", "jobs"] as const;
-
-function releaseCanRetry(error: unknown): error is Error & { code: "40P01" | "40001" } {
-  return error instanceof Error && "code" in error && (error.code === "40P01" || error.code === "40001");
-}
 
 const sequentialCalls = "(m.sequential_calls = 1) IS TRUE";
 
@@ -141,75 +137,101 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
     });
   }
 
-  return {
-    async runEvaluation<T>(
-      { workspaceId, waitSignal, pollMs, renewalMs }: { workspaceId: string; waitSignal: AbortSignal; pollMs: number; renewalMs: number },
-      work: (leaseSignal?: AbortSignal) => Promise<T>,
-    ): Promise<T> {
-      const token = randomUUID();
-      waitSignal.throwIfAborted();
-      let slot = await claimEvaluationSlot(workspaceId, token);
+  async function runWithEvaluationSlot<T>(
+    workspaceId: string, token: string, initialDeadline: number, renewalMs: number,
+    work: (leaseSignal: AbortSignal) => Promise<T>,
+  ) {
+    const lease = new AbortController();
+    const expire = () => lease.abort(new Error("Evaluation processing lease expired or was transferred"));
+    let deadline = initialDeadline;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    let renewing = false;
+    let finished = false;
 
-      while (!slot) {
-        await delay(pollMs, undefined, { signal: waitSignal });
-        slot = await claimEvaluationSlot(workspaceId, token);
-      }
+    function armWatchdog() {
+      clearTimeout(watchdog);
+      const remaining = deadline - performance.now();
 
-      if ("parallel" in slot) {
-        waitSignal.throwIfAborted();
+      if (remaining <= 0) expire();
+      else watchdog = setTimeout(expire, Math.floor(remaining));
+    }
 
-        return await work();
-      }
+    armWatchdog();
 
-      const lease = new AbortController();
-      const expire = () => lease.abort(new Error("Evaluation processing lease expired or was transferred"));
-      let deadline = slot.deadline;
-      let watchdog: ReturnType<typeof setTimeout> | undefined;
-      let renewing = false;
-      let finished = false;
-
-      function armWatchdog() {
-        clearTimeout(watchdog);
-        const remaining = deadline - performance.now();
-
-        if (remaining <= 0) expire();
-        else watchdog = setTimeout(expire, Math.floor(remaining));
-      }
-
-      armWatchdog();
-
-      const renewal = setInterval(async () => {
-        if (renewing || lease.signal.aborted) return;
-        renewing = true;
-
-        try {
-          const replacement = await renewEvaluationSlot(workspaceId, token);
-
-          if (finished || lease.signal.aborted) return;
-
-          if (replacement === null || performance.now() >= deadline) expire();
-          else {
-            deadline = replacement;
-            armWatchdog();
-          }
-        } catch (error) {
-          console.warn("Evaluation processing lease renewal failed", error);
-        } finally {
-          renewing = false;
-        }
-      }, renewalMs);
+    const renewal = setInterval(async () => {
+      if (renewing || lease.signal.aborted) return;
+      renewing = true;
 
       try {
-        waitSignal.throwIfAborted();
-        lease.signal.throwIfAborted();
+        const replacement = await renewEvaluationSlot(workspaceId, token);
 
-        return await work(lease.signal);
+        if (finished || lease.signal.aborted) return;
+
+        if (replacement === null || performance.now() >= deadline) expire();
+        else {
+          deadline = replacement;
+          armWatchdog();
+        }
+      } catch (error) {
+        console.warn("Evaluation processing lease renewal failed", error);
       } finally {
-        finished = true;
-        clearInterval(renewal);
-        clearTimeout(watchdog);
-        await db.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", workspaceId, token)
-          .catch((error) => console.warn("Evaluation processing lease release failed", error));
+        renewing = false;
+      }
+    }, renewalMs);
+
+    try {
+      lease.signal.throwIfAborted();
+
+      return await work(lease.signal);
+    } finally {
+      finished = true;
+      clearInterval(renewal);
+      clearTimeout(watchdog);
+    }
+  }
+
+  return {
+    async runEvaluation<T>(
+      { workspaceId, waitSignal, capacity, pollMs, renewalMs }: {
+        workspaceId: string; waitSignal: AbortSignal; capacity: LocalTransientProcessingCapacity; pollMs: number; renewalMs: number;
+      },
+      work: (leaseSignal?: AbortSignal) => Promise<T>,
+    ): Promise<T> {
+      const waiting = AbortSignal.any([waitSignal, capacity.closed]);
+
+      // Use the queue for admission, then give back both local permits before
+      // competing for PostgreSQL. Documents also take the database slot first.
+      capacity.suspend();
+
+      for (;;) {
+        waiting.throwIfAborted();
+        const token = randomUUID();
+        const slot = await claimEvaluationSlot(workspaceId, token);
+
+        if (slot && "parallel" in slot) {
+          waiting.throwIfAborted();
+
+          if (capacity.tryResume()) return await work();
+        } else if (slot) {
+          let running = false;
+
+          try {
+            if (!waiting.aborted && performance.now() < slot.deadline && capacity.tryResume()) {
+              running = true;
+
+              return await runWithEvaluationSlot(workspaceId, token, slot.deadline, renewalMs, work);
+            }
+          } finally {
+            // If the local lane filled while the slot was claimed, release the
+            // partial reservation before trying again.
+            const released = db.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", workspaceId, token);
+
+            if (running) await released.catch((error) => console.warn("Evaluation processing lease release failed", error));
+            else await released;
+          }
+        }
+
+        await delay(pollMs, undefined, { signal: waiting });
       }
     },
     async claim(kind: "job" | "packet", limit: number): Promise<ClaimedJob[]> {
@@ -321,45 +343,37 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
-    async release(job: ClaimedJob, interrupted = false) {
+    release(job: ClaimedJob, interrupted = false) {
       const packet = job.kind === "packet";
       const table = packet ? "document_packets" : "jobs";
 
-      for (let retries = 0; ; retries += 1) {
-        try {
-          await db.transaction(async (tx) => {
-            if (interrupted) {
-              // A processing job resumes its current attempt when reclaimed. Record the
-              // interrupted execution separately from the retry counter and model receipts.
-              const statuses = packet ? "'queued', 'processing', 'materializing'"
-                : job.template_id ? "'processing'" : "'queued', 'processing'";
+      return retryPostgresTransaction(() => db.transaction(async (tx) => {
+        if (interrupted) {
+          // A processing job resumes its current attempt when reclaimed. Record the
+          // interrupted execution separately from the retry counter and model receipts.
+          const statuses = packet ? "'queued', 'processing', 'materializing'"
+            : job.template_id ? "'processing'" : "'queued', 'processing'";
 
-              await tx.run(
-                `WITH expired AS (
-                   UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = clock_timestamp()
-                   WHERE workspace_id = $1 AND id = $2 AND claim_token = $3
-                   RETURNING workspace_id, id, status, lease_expires_at
-                 )
-                 INSERT INTO processing_attempt_interruptions (workspace_id, owner_id, packet, claim_token, attempt, interrupted_at)
-                 SELECT workspace_id, id, $4, $3, $5, lease_expires_at FROM expired WHERE status IN (${statuses})`,
-                job.workspace_id, job.job_id, job.claim_token, packet, job.attempt,
-              );
-            } else {
-              await tx.run(
-                `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
-                 WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
-                job.workspace_id, job.job_id, job.claim_token,
-              );
-            }
-
-            await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
-          });
-
-          return;
-        } catch (error) {
-          if (retries >= 2 || !releaseCanRetry(error)) throw error;
+          await tx.run(
+            `WITH expired AS (
+               UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = clock_timestamp()
+               WHERE workspace_id = $1 AND id = $2 AND claim_token = $3
+               RETURNING workspace_id, id, status, lease_expires_at
+             )
+             INSERT INTO processing_attempt_interruptions (workspace_id, owner_id, packet, claim_token, attempt, interrupted_at)
+             SELECT workspace_id, id, $4, $3, $5, lease_expires_at FROM expired WHERE status IN (${statuses})`,
+            job.workspace_id, job.job_id, job.claim_token, packet, job.attempt,
+          );
+        } else {
+          await tx.run(
+            `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL
+             WHERE workspace_id = $1 AND id = $2 AND claim_token = $3`,
+            job.workspace_id, job.job_id, job.claim_token,
+          );
         }
-      }
+
+        await tx.run("DELETE FROM workspace_processing_slots WHERE workspace_id = $1 AND claim_token = $2", job.workspace_id, job.claim_token);
+      }));
     },
   };
 }

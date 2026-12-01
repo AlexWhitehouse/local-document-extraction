@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace } from "./postgresConnection";
+import { createLocalExtractionQueue } from "./localExtractionQueue";
+import { bindPostgresWorkspace, createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy } from "./postgresInstallationObjects";
+import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
@@ -40,6 +41,96 @@ async function enqueueJob(store: Awaited<ReturnType<typeof prepareWork>>["store"
     sourceFilePageCount: 1, submittedAt, templateId: "invoice", templateVersion: 1,
   });
 }
+
+test("four stalled installation object deletes leave the maintenance pool available for lease renewal", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const runtime = createPostgresMaintenanceDatabase(database.url, { runtime: true });
+  const leases = createPostgresProcessingLeases(runtime.db, primary, 30_000);
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let started = 0;
+  const deletes: Promise<void>[] = [];
+
+  try {
+    await enqueueJob(store, "renew-during-delete");
+    const [claim] = await leases.claim("job", 1);
+
+    if (!claim) throw new Error("Document was not claimed");
+
+    for (let index = 0; index < 4; index += 1) {
+      deletes.push(protectInstallationObjectDelete(runtime.db, `deleting-${index}`, async () => {
+        if (++started === 4) entered.resolve();
+        await finish.promise;
+      }));
+    }
+
+    await Promise.race([entered.promise, Promise.all(deletes)]);
+    expect((await leases.renew([claim.claim_token])).has(claim.claim_token)).toBe(true);
+    await holdInstallationObjectCleanup(database.admin, true);
+    expect(await installationObjectCleanupIsBusy(database.admin)).toBe(true);
+
+    finish.resolve();
+    await Promise.all(deletes);
+    expect(await installationObjectCleanupIsBusy(database.admin)).toBe(false);
+  } finally {
+    finish.resolve();
+    await Promise.allSettled(deletes);
+    await runtime.close();
+    await store.close();
+  }
+}, 10_000);
+
+test("a sequential Workspace runs a Document claimed while an Evaluation enters its local lane", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1, getWorkspaceMaxConcurrent: () => 1 });
+  const admitted = Promise.withResolvers<void>();
+  const scheduled = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const order: string[] = [];
+
+  try {
+    await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
+      gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+      sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
+    } });
+    await enqueueJob(store, "document");
+    const [claim] = await leases.claim("job", 1);
+
+    if (!claim) throw new Error("Document was not claimed");
+    queue.subscribe(async () => {
+      order.push("document");
+      await leases.release(claim);
+    });
+    expect(queue.scheduleTransient({
+      kind: "evaluation", job_id: "evaluation", owner: "fixture", workspace_id: workspaceId, enqueued_at: submittedAt,
+      discard: () => finished.reject(new Error("Evaluation discarded")),
+      async run(capacity) {
+        admitted.resolve();
+        await scheduled.promise;
+        await leases.runEvaluation({
+          workspaceId, capacity, waitSignal: AbortSignal.timeout(1_000), pollMs: 20, renewalMs: 100,
+        }, async () => { order.push("evaluation"); });
+        finished.resolve();
+      },
+    })).toBe("accepted");
+
+    await admitted.promise;
+    expect(await queue.schedule(claim)).toBe("accepted");
+    expect(queue.snapshot().pending).toBe(1);
+    scheduled.resolve();
+    await finished.promise;
+    await queue.waitForIdle();
+    expect(order).toEqual(["document", "evaluation"]);
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots WHERE workspace_id = $1", workspaceId)).toBeNull();
+  } finally {
+    scheduled.resolve();
+    await queue.close();
+    await store.close();
+  }
+});
 
 test("only the current processing lease can commit results after failover", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
@@ -160,6 +251,45 @@ test("document deletion waits for processing and resumes under a fresh lease", a
     expect(await store.finishDocumentDeletion({ ...document, claimToken: resumed.claim_token })).toBe(true);
     expect(await store.getExtractionJobSummary(jobId)).toBeNull();
     expect(await store.documentDeletionPending(document)).toBe(false);
+  } finally {
+    await store.close();
+  }
+});
+
+test("packet deletion can commit if its lease expires after locking its deletion job", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin } = database;
+  const { primary, store } = await prepareWork(database);
+  const document = { id: "packet", packet: true };
+
+  try {
+    await store.createDocumentPacket({
+      packetId: document.id, templateId: "invoice", templateVersion: 1, templateTags: [],
+      sourceFileKey: "packet.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 2,
+      selectedPages: [1, 2], processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
+      submittedAt,
+    });
+    await enqueueJob(store, "child");
+    await admin.run(`INSERT INTO document_packet_children (workspace_id, packet_id, job_id, position, pages)
+      VALUES ($1, $2, 'child', 0, '[1]')`, workspaceId, document.id);
+    await admin.run(`
+      CREATE FUNCTION expire_deletion_on_child_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        UPDATE document_deletion_jobs SET lease_expires_at = clock_timestamp() - interval '1 second'
+        WHERE workspace_id = OLD.workspace_id AND packet;
+        RETURN OLD;
+      END $$;
+      CREATE TRIGGER expire_deletion_on_child_delete BEFORE DELETE ON jobs
+      FOR EACH ROW EXECUTE FUNCTION expire_deletion_on_child_delete()
+    `);
+    expect(await store.requestDocumentDeletion(document)).toBe(true);
+    const deletion = await createPostgresDeletionJobs(admin, primary, 30_000).claim("document");
+
+    if (!deletion) throw new Error("Packet deletion was not claimed");
+    expect(await store.finishDocumentDeletion({ ...document, claimToken: deletion.claim_token })).toBe(true);
+    expect(await store.documentDeletionPending(document)).toBe(false);
+    expect(await admin.get("SELECT 1 FROM jobs WHERE id = 'child'")).toBeNull();
+    expect(await admin.get("SELECT 1 FROM document_packets WHERE id = 'packet'")).toBeNull();
   } finally {
     await store.close();
   }

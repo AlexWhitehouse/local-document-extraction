@@ -56,7 +56,7 @@ async function waitFor(predicate: () => Promise<boolean>) {
 
 const integration = test.skipIf(!development.postgresUrl || !development.objectStorage);
 
-integration("online export retains its snapshot across deletion and restores product data to external services", async () => {
+integration("online export releases the database snapshot before downloading protected Sources and restores it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-transfer-"));
   const sourceState = join(directory, "source");
   const targetState = join(directory, "target");
@@ -77,6 +77,27 @@ integration("online export retains its snapshot across deletion and restores pro
   }
 
   const sourceStore = installationObjectStore(source.objectStorage);
+  const objectReadStarted = Promise.withResolvers<void>();
+  const resumeObjectRead = Promise.withResolvers<void>();
+
+  const objectProxy = Bun.serve({
+    port: 0, hostname: "127.0.0.1",
+    async fetch(request) {
+      objectReadStarted.resolve();
+      await resumeObjectRead.promise;
+      const key = decodeURIComponent(new URL(request.url).pathname.split("/").slice(2).join("/"));
+      const object = await sourceStore.open(key);
+
+      return new Response(request.method === "HEAD" ? null : object.stream(), {
+        headers: { "content-length": String(object.size), "content-type": object.mimeType, etag: '"fixture"' },
+      });
+    },
+  });
+
+  const exportConfiguration = { ...source, objectStorage: {
+    ...source.objectStorage, endpoint: objectProxy.url.href, caFile: undefined, forcePathStyle: true,
+  } };
+
   const objectPrefix = source.objectStorage.prefix + namespace + "/";
   const sourceKey = "workspaces/ws_export/working/jobs/doc/attempt/source.pdf";
   const libraryKey = "workspaces/ws_export/working/jobs/library/attempt/source.pdf";
@@ -169,17 +190,27 @@ integration("online export retains its snapshot across deletion and restores pro
     await src.db.run(`INSERT INTO workspace_deletion_intents (workspace_id, requested_at, cleanup_phase)
       VALUES ('ws_erasing', $1, 'working_objects')`, now);
     const deletions = createPostgresDeletionJobs(src.db, machineId, 60_000);
-    const exportRun = exportInstallationData(source, transferTools, path, "archive fixture");
+    const exportRun = exportInstallationData(exportConfiguration, transferTools, path, "archive fixture");
 
     const deleted = (async () => {
-      await waitFor(async () => (await readdir(directory)).some((entry) => entry.endsWith(".partial")));
-      expect(await deletions.claim("workspace")).toBeNull();
-      await src.db.run("DELETE FROM jobs WHERE workspace_id = $1 AND id = 'doc'", workspace);
-      await src.db.run("DELETE FROM source_files WHERE workspace_id = $1 AND key = $2", workspace, sourceKey);
-      await protectInstallationObjectDelete(src.db, objectPrefix + sourceKey, () => sourceStore.delete(objectPrefix + sourceKey));
+      try {
+        await Promise.race([objectReadStarted.promise, exportRun]);
+        expect(await src.db.get(`SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+          AND backend_xmin IS NOT NULL AND state = 'idle in transaction'`)).toBeNull();
+        expect(await deletions.claim("workspace")).toBeNull();
+        await src.db.run("DELETE FROM jobs WHERE workspace_id = $1 AND id = 'doc'", workspace);
+        await src.db.run("DELETE FROM source_files WHERE workspace_id = $1 AND key = $2", workspace, sourceKey);
+        await protectInstallationObjectDelete(src.db, objectPrefix + sourceKey, () => sourceStore.delete(objectPrefix + sourceKey));
+      } finally {
+        resumeObjectRead.resolve();
+      }
     })();
 
-    await Promise.all([deleted, exportRun]);
+    const [deletionResult, exportResult] = await Promise.allSettled([deleted, exportRun]);
+
+    if (deletionResult.status === "rejected") throw deletionResult.reason;
+
+    if (exportResult.status === "rejected") throw exportResult.reason;
 
     expect(await src.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     expect(await src.db.get("SELECT 1 FROM installation_object_deletions WHERE object_key = $1", objectPrefix + sourceKey)).not.toBeNull();
@@ -290,6 +321,8 @@ integration("online export retains its snapshot across deletion and restores pro
       await recovered.end();
     }
   } finally {
+    resumeObjectRead.resolve();
+    await objectProxy.stop(true);
     await Promise.allSettled([sourceApp.end(), targetApp.end(), src.close(), dst.close()]);
     await stopManagedServices(sourceState);
     await stopManagedServices(targetState);

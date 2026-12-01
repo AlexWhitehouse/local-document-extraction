@@ -70,6 +70,50 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
   expect(await costs.listCostExport(range)).toMatchObject({ uploadCount: 1, uploads: [{ id: jobId, deleted: true }] });
 });
 
+test("Document export counts and reads results from the same PostgreSQL snapshot", async () => {
+  await using database = await createTestControlDatabase();
+  const { admin } = database;
+  await database.seedWorkspaces("first");
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const jobs = createPostgresExtractionQueueStore(workspace);
+  const reads = createPostgresExtractionReadStore(workspace);
+  const submittedAt = "2026-01-01T00:00:00.000Z";
+  const jobId = "finishing";
+  await createPostgresWorkspaceTemplateStore(workspace).createTemplate({
+    templateId: "invoice", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: submittedAt,
+  });
+  await jobs.createQueuedExtractionJob({
+    jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: "source.pdf", sourceMimeType: "application/pdf",
+    sourceName: "invoice.pdf", sourceFilePageCount: 1, submittedAt,
+  });
+  await admin.run(`
+    INSERT INTO job_results (workspace_id, job_id, field_id, status, answer_json, created_at, updated_at)
+    VALUES ('first', $1, 'vendor_name', 'ok', to_json(repeat('a', 32 * 1024 * 1024))::text, $2, $2)`,
+  jobId, submittedAt);
+  let exporting: ReturnType<typeof reads.getExtractionJobExports> | undefined;
+
+  try {
+    await admin.transaction(async (tx) => {
+      // The size query does not touch source_files. Wait for the export's
+      // later summary read before making the oversized result visible.
+      await tx.run("LOCK TABLE source_files IN ACCESS EXCLUSIVE MODE");
+      exporting = reads.getExtractionJobExports([jobId]);
+      const deadline = performance.now() + 1_500;
+
+      while (!await tx.get("SELECT 1 FROM pg_locks WHERE relation = 'source_files'::regclass AND NOT granted")) {
+        if (performance.now() >= deadline) throw new Error("Export did not reach the summary read");
+        await Bun.sleep(10);
+      }
+
+      await tx.run("UPDATE jobs SET status = 'completed' WHERE id = $1", jobId);
+    });
+    expect(await exporting).toEqual([]);
+    await expect(reads.getExtractionJobExports([jobId])).rejects.toThrow("32 MiB export limit");
+  } finally {
+    await exporting?.catch(() => {});
+  }
+});
+
 test("PostgreSQL MCP receipts and product mutations commit together", async () => {
   await using database = await createTestControlDatabase();
   await database.seedWorkspaces("first");

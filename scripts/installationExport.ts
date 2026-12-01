@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isNumber, isString, parseJson } from "../shared/json";
 import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { assertInstallationRestoreReady, lockInstallationMigration, type PostgresDatabase, withPostgresDataOperation, withPostgresExportSnapshot } from "../backend/src/postgresConnection";
+import { assertInstallationRestoreReady, lockInstallationMigration, openPostgresExportSnapshot, type PostgresDatabase, withPostgresDataOperation } from "../backend/src/postgresConnection";
 import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy } from "../backend/src/postgresInstallationObjects";
 import { SourceObjectExistsError, SourceObjectMissingError, sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { readInstallationArchive, writeInstallationArchive } from "./installationArchive";
@@ -130,39 +130,40 @@ export async function exportInstallationDataUnderLock(
   try {
     while (await installationObjectCleanupIsBusy(db)) await wait(200, undefined, { signal: cancellation });
 
-    await withPostgresExportSnapshot(postgresUrl, async (snapshotDb, snapshot) => {
-      const store = installationObjectStore(objectStorage);
-      const namespace = await installationObjectNamespace(snapshotDb);
-      const prefix = objectStorage.prefix + namespace + "/";
-      const keys = await snapshotObjectReferences(snapshotDb, prefix);
-      const tables = await installationTableCounts(snapshotDb);
-      const settings = await snapshotDb.get<{ settings: string }>("SELECT settings::text AS settings FROM installation_settings WHERE id = 1");
+    const store = installationObjectStore(objectStorage);
+    const archivePrefix = objectStorage.prefix;
+    const database = postgresUrl;
 
-      if (!settings) throw new Error("Installation settings are missing.");
+    async function* entries() {
+      let keys: Awaited<ReturnType<typeof snapshotObjectReferences>>;
 
-      const archivedSettings = settings.settings;
-      const archivePrefix = objectStorage.prefix;
-      const database = postgresUrl;
+      {
+        await using opened = await openPostgresExportSnapshot(database);
+        const namespace = await installationObjectNamespace(opened.db);
+        keys = await snapshotObjectReferences(opened.db, archivePrefix + namespace + "/");
+        const tables = await installationTableCounts(opened.db);
+        const settings = await opened.db.get<{ settings: string }>("SELECT settings::text AS settings FROM installation_settings WHERE id = 1");
 
-      async function* entries() {
+        if (!settings) throw new Error("Installation settings are missing.");
+
         yield { name: metadataEntry, content: [Buffer.from(JSON.stringify({
           version: 1, prefix: archivePrefix, namespace, authSecret: auth.secret,
           modelCredentialKey: modelCredentialKey.toString("hex"), objects: keys.size, tables,
         }))] };
-        yield { name: "settings.json", content: [Buffer.from(archivedSettings)] };
-        yield { name: databaseEntry, content: dumpInstallationPostgres(binaries, database, snapshot, cancellation) };
-
-        for (const key of keys) {
-          cancellation.throwIfAborted();
-
-          const object = await openSnapshotObject(store, key);
-
-          yield { name: objectDirectory + key, content: object.stream() };
-        }
+        yield { name: "settings.json", content: [Buffer.from(settings.settings)] };
+        yield { name: databaseEntry, content: dumpInstallationPostgres(binaries, database, opened.snapshot, cancellation) };
       }
 
-      await writeInstallationArchive(output, passphrase, entries(), cancellation);
-    });
+      // The archive has consumed pg_dump. Keep only the cleanup hold during S3 reads.
+      for (const key of keys) {
+        cancellation.throwIfAborted();
+        const object = await openSnapshotObject(store, key);
+
+        yield { name: objectDirectory + key, content: object.stream() };
+      }
+    }
+
+    await writeInstallationArchive(output, passphrase, entries(), cancellation);
   } finally {
     done.abort();
     await keepHold;

@@ -186,6 +186,8 @@ Supply these environment variables to the migration job and every machine. Use t
 
 `document-extraction migrate` initializes PostgreSQL and applies pending migrations under an advisory lock. Run it for the release you intend to deploy, then start app machines with `document-extraction run`. Installation settings are loaded from PostgreSQL. The migration job seeds those settings when it creates a fresh installation, and `document-extraction config set` changes them on an installed machine.
 
+PostgreSQL allows five minutes per migration statement and five seconds per lock acquisition. A timed-out migration rolls back. Retry after the blocking transaction ends. Runtime statements have a nine-second PostgreSQL deadline and a ten-second client deadline.
+
 The app listens on port 8787 by default. Remote machines detect the network interface to advertise and listen on all interfaces by default. Use `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` for a specific load balancer-facing bind and `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` for the private address published in `status`. Both take a hostname or IP address without a port. Use `PORT` to override 8787.
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
@@ -412,6 +414,8 @@ document-extraction export --output backup.dxa
 ```
 
 The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Relative output paths resolve from the directory where you ran the launcher. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
+
+Exports wait for in-flight Source deletes before taking the PostgreSQL snapshot. If an interrupted delete needs a retry, run the export again after deferred cleanup succeeds. During a rolling upgrade that introduces Source delete reservations, use the new release for manual exports and schedule the rollout between automatic exports. Earlier exporters cannot see the new reservations.
 
 Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 

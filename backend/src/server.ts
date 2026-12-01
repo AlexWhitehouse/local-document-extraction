@@ -552,8 +552,8 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 
 const localEvaluations = createLocalEvaluations({
   actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
-  runWithProcessingPermit: (workspaceId, waitSignal, work) => processingLeases.runEvaluation({
-    workspaceId, waitSignal, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+  runWithProcessingPermit: (workspaceId, waitSignal, capacity, work) => processingLeases.runEvaluation({
+    workspaceId, waitSignal, capacity, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
   }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
@@ -695,7 +695,8 @@ function reconcileRelocation() {
   const credentials = { machineId, configFile, key, postgresUrl: databaseUrl };
 
   reconciling = (async () => {
-    const state = await currentMachineState();
+    // Read readiness without its shutdown side effect; the heartbeat and requests retire mismatched machines.
+    const state = await machineRegistry.readiness(machineId, coordination.release);
 
     if (!state?.registered || !state.release_supported || state.draining || shutdownObserved) return;
     const db = maintenancePostgres.db;

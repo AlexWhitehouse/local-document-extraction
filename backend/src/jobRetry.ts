@@ -127,6 +127,6 @@ export function createPostgresJobRetryStore(workspace: ReturnType<typeof bindPos
         }
 
         return result;
-      }),
+      }, { retry: true }),
   };
 }

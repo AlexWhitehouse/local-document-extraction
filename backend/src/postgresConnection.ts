@@ -47,10 +47,12 @@ export function createPostgresPool(
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
     idleTransactionTimeoutMillis,
+    lockTimeoutMillis = idleTransactionTimeoutMillis === undefined ? undefined : 3_000,
     expectedRole,
   }: {
     max?: number; connectionTimeoutMillis?: number; queryTimeoutMillis?: number;
-    onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number; expectedRole?: string;
+    onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
+    lockTimeoutMillis?: number; expectedRole?: string;
   } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
@@ -59,8 +61,13 @@ export function createPostgresPool(
 
   // Release locks from a frozen client even when its socket is still open, and
   // bound the caller's wait when PostgreSQL is still executing the holder's query.
-  const timeouts = idleTransactionTimeoutMillis === undefined ? ""
-    : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis} -c lock_timeout=3000`;
+  const statementTimeoutMillis = queryTimeoutMillis - Math.min(1_000, Math.floor(queryTimeoutMillis / 2));
+
+  const timeouts = [
+    ` -c statement_timeout=${statementTimeoutMillis}`,
+    lockTimeoutMillis === undefined ? "" : ` -c lock_timeout=${lockTimeoutMillis}`,
+    idleTransactionTimeoutMillis === undefined ? "" : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis}`,
+  ].join("");
 
   connection.searchParams.set("options", options + timeouts);
   let ssl;
@@ -97,6 +104,17 @@ export function createPostgresPool(
 
 export function isPostgresLockUnavailable(error: unknown): error is DatabaseError & { code: "55P03" } {
   return error instanceof DatabaseError && error.code === "55P03";
+}
+
+/** Replay only complete transactions whose effects are all transactional. */
+export async function retryPostgresTransaction<T>(work: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (retries >= 2 || !(error instanceof DatabaseError) || (error.code !== "40P01" && error.code !== "40001")) throw error;
+    }
+  }
 }
 
 export async function checkPostgres(url: URL, connectionTimeoutMillis?: number, ca?: string) {
@@ -242,7 +260,7 @@ export function withWorkspaceCleanupTransaction<T>(
   return scopedWorkspaceTransaction(pool, workspaceId, "cleanup", operation);
 }
 
-type WorkspaceTransactionMode = "write" | "read" | "cleanup";
+type WorkspaceTransactionMode = "write" | "read" | "snapshot" | "cleanup";
 
 async function scopedWorkspaceTransaction<T>(
   pool: Pool,
@@ -252,7 +270,9 @@ async function scopedWorkspaceTransaction<T>(
   { synchronousCommit = true }: { synchronousCommit?: boolean } = {},
 ): Promise<T> {
   const durability = synchronousCommit ? "" : "; SET LOCAL synchronous_commit = off";
-  const begin = mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
+
+  const begin = mode === "snapshot" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    : mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
 
   return transact(pool, `${begin}; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, async (client) => {
     if (mode === "write") await assertLivePostgresWorkspace(postgresDatabase(client), workspaceId);
@@ -268,12 +288,12 @@ const workspaceTransaction = new AsyncLocalStorage<{
 export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   const binding = Symbol();
 
-  type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean };
+  type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean; retry?: boolean };
 
   function run<T>(mode: WorkspaceTransactionMode, operation: (client: PoolClient) => Promise<T>, options?: Options) {
     const current = workspaceTransaction.getStore();
 
-    if (current?.active && current.pool === pool && current.workspaceId === workspaceId
+    if (mode !== "snapshot" && current?.active && current.pool === pool && current.workspaceId === workspaceId
       && (current.binding === binding || options?.joinWorkspaceTransaction)) {
       if (mode === "write" && current.mode !== "write") {
         return assertLivePostgresWorkspace(postgresDatabase(current.client), workspaceId).then(() => operation(current.client));
@@ -282,7 +302,7 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
       return operation(current.client);
     }
 
-    return scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
+    const execute = () => scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
       const scope = { pool, binding, workspaceId, client, active: true, mode };
 
       try {
@@ -291,11 +311,14 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
         scope.active = false;
       }
     }, options);
+
+    return options?.retry ? retryPostgresTransaction(execute) : execute();
   }
 
   return {
     transaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Options) => run("write", operation, options),
     read: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
+    readSnapshot: <T>(operation: (client: PoolClient) => Promise<T>) => run("snapshot", operation),
     cleanupTransaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "synchronousCommit">) => run("cleanup", operation, options),
   };
 }
@@ -614,11 +637,6 @@ export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: Abor
 
 export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
 
-/** A fenced Source delete can await object storage for up to 60 seconds. */
-export async function allowPostgresSourceDeletionIo(db: PostgresDatabase) {
-  await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
-}
-
 /** Call inside the transaction that will use the deletion lease. */
 export async function lockPostgresWorkspaceDeletionLease(
   db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease, { erasesSources = false } = {},
@@ -628,7 +646,8 @@ export async function lockPostgresWorkspaceDeletionLease(
   // query. Bound the server statement below the client query timeout as well.
   await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
 
-  if (erasesSources) await allowPostgresSourceDeletionIo(db);
+  // Fenced Workspace erasure still holds this row while it deletes each Source.
+  if (erasesSources) await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
 
   const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
     `WITH locked AS MATERIALIZED (
@@ -840,7 +859,8 @@ export async function runPostgresMigrations(
   afterMigrate?: (db: PostgresDatabase) => Promise<void>,
   restoreArchive?: string,
 ) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  // Allow five minutes for each DDL statement, but only five seconds for each lock.
+  const pool = createPostgresPool(ownerUrl, { max: 1, queryTimeoutMillis: 301_000, lockTimeoutMillis: 5_000 });
 
   try {
     await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
@@ -1083,24 +1103,49 @@ export async function withPostgresDataOperation<T>(
   }
 }
 
-export async function withPostgresExportSnapshot<T>(
-  url: URL,
-  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
-): Promise<T> {
+export async function openPostgresExportSnapshot(url: URL) {
   const pool = createPostgresPool(url, { max: 1 });
 
   try {
-    return await transact(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", async (client) => {
+    const client = await pool.connect();
+    // A lost session will reject the next query, including snapshot disposal.
+    client.on("error", () => {});
+
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const result = await client.query<{ snapshot: string }>("SELECT pg_export_snapshot() AS snapshot");
       const snapshot = result.rows[0]?.snapshot;
 
       if (!snapshot) throw new Error("PostgreSQL did not export a snapshot.");
 
-      return await work(postgresDatabase(client), snapshot);
-    });
-  } finally {
+      return {
+        db: postgresDatabase(client), snapshot,
+        async [Symbol.asyncDispose]() {
+          try {
+            await client.query("ROLLBACK");
+          } finally {
+            client.release(true);
+            await pool.end();
+          }
+        },
+      };
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+  } catch (error) {
     await pool.end();
+    throw error;
   }
+}
+
+export async function withPostgresExportSnapshot<T>(
+  url: URL,
+  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
+): Promise<T> {
+  await using opened = await openPostgresExportSnapshot(url);
+
+  return await work(opened.db, opened.snapshot);
 }
 
 export function postgresIdentifier(name: string) {
