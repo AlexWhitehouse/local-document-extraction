@@ -36,6 +36,7 @@ export function createLocalExtractionRunner({
   let claiming: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
+  let wakePending = false;
   let accepting = true;
   let interrupting = false;
   let hasWork = false;
@@ -115,10 +116,24 @@ export function createLocalExtractionRunner({
   };
 
   function wake() {
-    if (!accepting || !hasWork || wakeup || claiming) return;
+    if (!accepting || !hasWork || wakeup) return;
+
+    if (claiming) {
+      wakePending = true;
+
+      return;
+    }
+
     wakeup = setTimeout(() => {
       wakeup = undefined;
-      claiming = claim().catch((error) => console.warn("Extraction claim failed", error)).finally(() => { claiming = undefined; });
+      claiming = claim().catch((error) => console.warn("Extraction claim failed", error)).finally(() => {
+        claiming = undefined;
+
+        if (wakePending) {
+          wakePending = false;
+          wake();
+        }
+      });
     }, 5);
   }
 

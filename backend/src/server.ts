@@ -572,7 +572,7 @@ const localEvaluationDocuments = createLocalEvaluationDocuments({
 const localEvaluations = createLocalEvaluations({
   actions: createPostgresEvaluationActions(postgresDatabase(applicationPostgres)),
   runWithProcessingPermit: (workspaceId, waitSignal, capacity, work) => processingLeases.runEvaluation({
-    workspaceId, waitSignal, capacity, pollMs: coordination.pollMs, renewalMs: coordination.renewalMs,
+    workspaceId, waitSignal, capacity, pollMs: Math.min(250, coordination.pollMs), renewalMs: coordination.renewalMs,
   }, work),
   auth: localAuth.auth,
   workspaceControl: localAuth.workspaceControl,
@@ -753,7 +753,14 @@ function reconcileRelocation() {
 
 const installationEvents = startInstallationEvents(postgresUrl, configuration.auth.secret, machineId, {
   revalidate: localLiveUpdateHub.revalidate,
+  wakeWorkers(event) {
+    if (event.kind === "deletion" || event.kind === "work") deletionWorker.wake();
+
+    if (event.kind === "job" || event.kind === "model" || event.kind === "workspace" || event.kind === "work") localExtractionRunner.notify();
+  },
   async subscribed() {
+    localExtractionRunner.notify();
+    deletionWorker.wake();
     await refreshMachineState();
     reconcileRelocation();
     workspaceConcurrencyLimits.clear();
@@ -771,9 +778,13 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "readiness":
         if (!event.machineId || event.machineId === machineId) {
           await refreshMachineState();
+          localExtractionRunner.notify();
+          deletionWorker.wake();
           reconcileRelocation();
         }
 
+        return;
+      case "work":
         return;
       case "servicesCa":
         return syncServicesTrust?.();
@@ -783,7 +794,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "workspace":
         workspaceConcurrencyLimits.invalidate(event.workspaceId);
         localExtractionQueue.recheckWorkspaceLimits();
-        localExtractionRunner.notify();
         await Promise.all([
           localProductStoreRegistry.refresh(event.workspaceId),
           localLiveUpdateHub.broadcastWorkspaceContextInvalidation({
@@ -797,7 +807,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "deletion": {
         const aborted = localExtractionRunner.abort(event);
         localWorkspaceProductOperations.abort(event);
-        deletionWorker.wake();
         // A packet's reserved child Sources may have no corresponding job rows.
         const erased = localSourceFiles.eraseWorkspaceCache(event.workspaceId);
 
@@ -819,8 +828,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       }
 
       case "job": {
-        localExtractionRunner.notify();
-
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
 

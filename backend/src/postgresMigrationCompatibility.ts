@@ -33,7 +33,7 @@ function expandsSchema(sql: string) {
 
   if (/[;\\]|--|\/\*|\$/.test(statement)) return false;
 
-  if (/^CREATE TRIGGER \w+ AFTER (?:INSERT |UPDATE |DELETE |OR )+ON \w+\s+FOR EACH ROW\s+(?:WHEN \([^;]*\)\s+)?EXECUTE FUNCTION notify_installation_event\(''(?:, '')*\)$/i.test(statement)) {
+  if (/^CREATE TRIGGER \w+ AFTER (?:UPDATE OF \w+ |(?:INSERT |UPDATE |DELETE |OR )+)ON \w+\s+FOR EACH ROW\s+(?:WHEN \([^;]*\)\s+)?EXECUTE FUNCTION notify_installation_event\(''(?:, '')*\)$/i.test(statement)) {
     return true;
   }
 

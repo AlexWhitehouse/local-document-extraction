@@ -737,6 +737,30 @@ integration("readiness serves repeated requests without querying the installatio
   }
 }, 25_000);
 
+integration("a remote worker claims extraction and deletion before the fallback poll", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a", { TEST_WORK_POLL_MS: "5000" });
+    await f.machines.drain(a.id);
+    const b = await f.start("b", { TEST_WORK_POLL_MS: "5000" });
+    await until(() => f.listener(b.id), "remote worker listener");
+    await Bun.sleep(150);
+    const id = await f.submit(a.url);
+    const running = await until(async () => f.callCount() ? await f.waitForCall(0) : null, "extraction notification", 2_000);
+
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    running.resolve("claimed on notification");
+    await f.completed(id);
+    const response = await fetch(`${a.url}/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+
+    expect(response.status).toBe(200);
+    expect(await f.job(id)).toBeNull();
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
 integration("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
   const f = await fixture({ shutdownMs: 5_000 });
 

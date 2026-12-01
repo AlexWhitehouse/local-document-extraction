@@ -257,5 +257,16 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       `CREATE TRIGGER machine_readiness_insert_delete AFTER INSERT OR DELETE ON machines
          FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}', 'machineId', 'id')`,
     ],
+  }, {
+    version: 48,
+    kind: "expand",
+    statements: [
+      ...["jobs", "document_packets"].map((table) => `CREATE TRIGGER notify_processing_release AFTER UPDATE OF claim_token ON ${table}
+         FOR EACH ROW WHEN (OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.work}')`),
+      ...["workspace_processing_slots", "workspace_parallel_evaluation_leases"].map((table) =>
+        `CREATE TRIGGER notify_processing_slot_release AFTER DELETE ON ${table}
+           FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.work}')`),
+    ],
   }];
 }
