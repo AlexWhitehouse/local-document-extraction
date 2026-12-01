@@ -31,7 +31,7 @@ function managedPostgresHba(addresses: string[]) {
   return [`local all "${postgresAdminUser()}" peer`, "local all all scram-sha-256", ...lines, ""].join("\n");
 }
 
-export async function replaceManagedPostgresHba(state: string, addresses: string[]) {
+export async function replaceManagedPostgresHba(state: string, addresses: string[], signal?: AbortSignal) {
   const path = join(state, "services/postgres/data/pg_hba.conf");
   const contents = managedPostgresHba(addresses);
 
@@ -45,6 +45,7 @@ export async function replaceManagedPostgresHba(state: string, addresses: string
 
   try {
     await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
+    signal?.throwIfAborted();
     await rename(temporary, path);
   } finally {
     await rm(temporary, { force: true });
@@ -53,7 +54,9 @@ export async function replaceManagedPostgresHba(state: string, addresses: string
   return true;
 }
 
-export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state: string, reload: () => void, stagedPeers: string[] = []) {
+export async function reconcileManagedPostgresAccess(
+  db: PostgresDatabase, state: string, reload: () => void, stagedPeers: string[] = [], signal?: AbortSignal,
+) {
   await db.transaction(async (tx) => {
     // Keep the access rules guarded while replacing the file and reloading PostgreSQL.
     await tx.run("SET LOCAL idle_in_transaction_session_timeout = '30s'");
@@ -67,7 +70,8 @@ export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state
       SELECT host(peer) AS peer FROM relocated_postgres_peers WHERE revoked_at IS NULL
     `);
 
-    const changed = await replaceManagedPostgresHba(state, [...peers, ...relocated].map(({ peer }) => peer).concat(stagedPeers));
+    signal?.throwIfAborted();
+    const changed = await replaceManagedPostgresHba(state, [...peers, ...relocated].map(({ peer }) => peer).concat(stagedPeers), signal);
 
     const pending = await tx.get(`SELECT id FROM machine_joins WHERE admitted_at IS NOT NULL AND (
       revoked_at IS NOT NULL OR (registered_at IS NULL AND expires_at <= clock_timestamp())
@@ -75,9 +79,11 @@ export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state
 
     if (changed || pending || peers.some(({ admitted }) => !admitted)) {
       const before = await tx.get<{ loaded: string }>("SELECT pg_conf_load_time()::text AS loaded");
+      signal?.throwIfAborted();
       reload();
 
       for (let attempt = 0; ; attempt++) {
+        signal?.throwIfAborted();
         const after = await tx.get<{ loaded: string }>("SELECT pg_conf_load_time()::text AS loaded");
 
         if (after?.loaded !== before?.loaded) break;
@@ -87,6 +93,7 @@ export async function reconcileManagedPostgresAccess(db: PostgresDatabase, state
       }
     }
 
+    signal?.throwIfAborted();
     await acknowledgeMachinePeers(tx, peers.map(({ id }) => id));
     await tx.run(`UPDATE machine_joins SET admitted_at = NULL WHERE admitted_at IS NOT NULL AND (
       revoked_at IS NOT NULL OR (registered_at IS NULL AND expires_at <= clock_timestamp())

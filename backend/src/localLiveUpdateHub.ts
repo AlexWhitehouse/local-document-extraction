@@ -150,7 +150,13 @@ export function createLocalLiveUpdateHub() {
     }) => {
       return deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt });
     },
-    revalidate: async () => {
+    revalidate: async (workspaceId?: string) => {
+      if (workspaceId !== undefined) {
+        await deliver(workspaceId, { type: "workspace_live_revalidate" });
+
+        return;
+      }
+
       await Promise.all(Array.from(socketsByWorkspace.keys(), (workspaceId) =>
         deliver(workspaceId, { type: "workspace_live_revalidate" }),
       ));

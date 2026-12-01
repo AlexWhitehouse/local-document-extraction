@@ -172,5 +172,35 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         retry_at timestamptz NOT NULL
       )
     `],
+  }, {
+    version: 43,
+    kind: "expand",
+    workspaceTables: [{ table: "evaluation_run_reservations", erase: "rows" }],
+    statements: [
+      `CREATE TABLE evaluation_run_reservations (
+         workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+         session_id text NOT NULL,
+         kind text NOT NULL CHECK (kind IN ('submission', 'candidate')),
+         identity text NOT NULL,
+         token uuid NOT NULL,
+         expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, session_id, kind, identity)
+       )`,
+      "CREATE INDEX evaluation_run_reservations_expiry ON evaluation_run_reservations (expires_at)",
+    ],
+  }, {
+    version: 44,
+    kind: "expand",
+    workspaceTables: [{ table: "workspace_parallel_evaluation_leases", erase: "rows" }],
+    statements: [
+      `CREATE TABLE workspace_parallel_evaluation_leases (
+         workspace_id text NOT NULL,
+         claim_token uuid NOT NULL,
+         claimed_by uuid NOT NULL,
+         lease_expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, claim_token)
+       )`,
+      "CREATE INDEX workspace_parallel_evaluation_leases_expiry ON workspace_parallel_evaluation_leases (lease_expires_at)",
+    ],
   }];
 }

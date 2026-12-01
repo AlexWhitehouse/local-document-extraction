@@ -49,8 +49,9 @@ export function serviceCertificateFiles(state: string, service: ManagedService) 
     : { directory, certificate: join(directory, "server.pem"), key: join(directory, "server.key") };
 }
 
-async function runOpenSsl(args: string[]) {
-  await openssl("openssl", args).catch(() => {
+async function runOpenSsl(args: string[], signal?: AbortSignal) {
+  await openssl("openssl", args, { signal }).catch(() => {
+    signal?.throwIfAborted();
     throw new Error("Could not create an installation TLS certificate. Check that openssl is installed.");
   });
 }
@@ -178,7 +179,7 @@ export function hasServicesCaKey(state: string) {
 }
 
 export async function renewServiceCertificates(
-  state: string, services: ManagedService[], addresses: string[], now = Date.now(),
+  state: string, services: ManagedService[], addresses: string[], now = Date.now(), signal?: AbortSignal,
 ) {
   if (await Bun.file(reissueMarker(state)).exists()) return [];
   const signer = activeSigner(state);
@@ -187,7 +188,7 @@ export async function renewServiceCertificates(
   // While machines are installing both roots, continue normal renewal under the current CA.
   if (await Bun.file(previous).exists()) signer.certificate = previous;
 
-  return issueServiceCertificates(state, services, addresses, signer, now, true);
+  return issueServiceCertificates(state, services, addresses, signer, now, true, signal);
 }
 
 export async function reissueServiceCertificates(state: string, services: ManagedService[], addresses: string[]) {
@@ -200,7 +201,7 @@ export async function reissueServiceCertificates(state: string, services: Manage
 
 async function issueServiceCertificates(
   state: string, services: ManagedService[], addresses: string[], signer: ReturnType<typeof activeSigner>, now: number,
-  checkForRotation: boolean,
+  checkForRotation: boolean, signal?: AbortSignal,
 ) {
   const renewed: ManagedService[] = [];
   const ca = await readCertificate(signer.certificate);
@@ -208,6 +209,7 @@ async function issueServiceCertificates(
   if (!ca) throw new Error("The installation services CA certificate is missing.");
 
   for (const service of services) {
+    signal?.throwIfAborted();
     const { directory, key, certificate } = serviceCertificateFiles(state, service);
     const current = await readCertificate(certificate);
 
@@ -225,22 +227,24 @@ async function issueServiceCertificates(
       const existingKey = await Bun.file(key).exists();
       const signingKey = existingKey ? key : join(stage, "server.key");
 
-      if (!existingKey) await runOpenSsl(["genrsa", "-out", signingKey, "2048"]);
-      await runOpenSsl(["req", "-new", "-key", signingKey, "-subj", "/CN=Document Extraction Service", "-out", request]);
+      if (!existingKey) await runOpenSsl(["genrsa", "-out", signingKey, "2048"], signal);
+      await runOpenSsl(["req", "-new", "-key", signingKey, "-subj", "/CN=Document Extraction Service", "-out", request], signal);
       await writeFile(extensions, `basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=${namesExtension(addresses)}\n`);
 
       if (checkForRotation && await Bun.file(reissueMarker(state)).exists()) return renewed;
       await runOpenSsl(["x509", "-req", "-in", request, "-CA", signer.certificate, "-CAkey", signer.key,
-        "-set_serial", `0x${crypto.randomUUID().replaceAll("-", "")}`, "-days", "365", "-sha256", "-extfile", extensions, "-out", next]);
+        "-set_serial", `0x${crypto.randomUUID().replaceAll("-", "")}`, "-days", "365", "-sha256", "-extfile", extensions, "-out", next], signal);
 
       if (!existingKey) {
         await chmod(signingKey, 0o600);
+        signal?.throwIfAborted();
         await rename(signingKey, key);
       }
 
       if (checkForRotation && await Bun.file(reissueMarker(state)).exists()) return renewed;
 
       if (!checkForRotation) await syncPath(next);
+      signal?.throwIfAborted();
       await rename(next, certificate);
 
       if (!checkForRotation) await syncPath(directory);

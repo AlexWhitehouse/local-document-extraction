@@ -51,7 +51,7 @@ export function createLocalSourceFileRetention({
     runs: 0,
   };
 
-  const sweep = async (runItem = runUnclaimedScheduledItem) => {
+  const sweep = async (runItem = runUnclaimedScheduledItem, signal?: AbortSignal) => {
     const startedAt = now();
     snapshot.lastStartedAt = new Date(startedAt).toISOString();
     snapshot.runs += 1;
@@ -61,6 +61,8 @@ export function createLocalSourceFileRetention({
     let visited = 0;
 
     for (const workspaceId of workspaceIds) {
+      signal?.throwIfAborted();
+
       if (visited >= MAX_FILES_PER_RUN) break;
 
       if (workspaceControl && !await workspaceControl.workspaceExists({ workspaceId })) continue;
@@ -79,6 +81,8 @@ export function createLocalSourceFileRetention({
 
       try {
         while (visited < MAX_FILES_PER_RUN) {
+          signal?.throwIfAborted();
+
           const due = await lease.store.listRetainedTerminalSourceFiles({
             failedBefore,
             limit: Math.min(BATCH_SIZE, MAX_FILES_PER_RUN - visited),
@@ -135,9 +139,9 @@ export function createLocalSourceFileRetention({
   };
 
   return {
-    run: (runItem = runUnclaimedScheduledItem) => {
+    run: (runItem = runUnclaimedScheduledItem, signal?: AbortSignal) => {
       if (activeRun) return activeRun;
-      activeRun = sweep(runItem).finally(() => {
+      activeRun = sweep(runItem, signal).finally(() => {
         activeRun = null;
       });
 

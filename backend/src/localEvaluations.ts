@@ -246,11 +246,11 @@ export function createLocalEvaluations({
   deletionPollMs?: number;
 }) {
   const staging = createEvaluationStaging(stateDirectory, "evaluation");
-  const outstanding = new Set<string>();
-  const submissions = new Set<string>();
   const abandonments = new Set<() => void>();
   // Bound gateway attempts, preparation, queue waits and retry delays.
   const operationMs = Math.max(60_000, requestTimeoutMs * 4 + 120_000);
+  // Keep duplicate suppression in place while canceled calls and Source cleanup settle.
+  const reservationMs = operationMs + 30_000;
 
   let closed = false;
 
@@ -289,6 +289,9 @@ export function createLocalEvaluations({
       ? httpErrorResponse(cause, cause.status === 503 ? { "retry-after": "5" } : {})
       : errorResponse(400, "evaluation_failed", "Evaluation could not be started. Check the document and try again.");
 
+  const releaseReservation = (release: () => Promise<void>) =>
+    release().catch((error) => console.warn("Could not release Evaluation reservation", error));
+
   return {
     sweep,
     close() {
@@ -302,8 +305,7 @@ export function createLocalEvaluations({
       let path: string | undefined;
       let stagedObjectKey: string | undefined;
       let transferred = false;
-      let submissionKey: string | undefined;
-      let ownsSubmission = false;
+      let finishSubmission: (() => Promise<void>) | undefined;
       let finishActionRun: (() => Promise<void>) | undefined;
 
       try {
@@ -417,12 +419,11 @@ export function createLocalEvaluations({
         const submissionHeader = request.headers.get("x-evaluation-submission") || "";
 
         if (!/^[a-zA-Z0-9_-]{1,80}$/.test(submissionHeader)) throw invalid();
-        submissionKey = [sessionOwner, workspaceId, submissionHeader].join(":");
+        const reservation = await actions.reserve(actionScope, "submission", submissionHeader, reservationMs);
 
-        if (submissions.has(submissionKey))
+        if (!reservation)
           throw new HttpError(409, "duplicate_submission", "This submission is already in progress.");
-        submissions.add(submissionKey);
-        ownsSubmission = true;
+        finishSubmission = reservation.release;
         const saved = (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
         const maxBytes = workspace.max_source_file_bytes ?? maxSourceFileBytes;
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(60000, requestTimeoutMs))]);
@@ -547,6 +548,8 @@ export function createLocalEvaluations({
           await countPdfSourceFilePages(sourcePath, request.signal);
         }
 
+        if (!await reservation.extend()) throw new HttpError(409, "duplicate_submission", "This submission is already in progress.");
+
         const sourceMimeType = mimeType!;
         const owner = randomUUID();
         const deadline = new AbortController();
@@ -621,7 +624,7 @@ export function createLocalEvaluations({
           }
 
           staging.release(sourcePath);
-          submissions.delete(submissionKey!);
+          await releaseReservation(reservation.release);
           await send({ type: "cleanup", status: cleaned ? "complete" : "pending" });
           clearTimeout(timeout);
           clearInterval(heartbeat);
@@ -655,8 +658,8 @@ export function createLocalEvaluations({
         const deletionPoll = documentId ? setInterval(removal, deletionPollMs) : undefined;
 
         const timeout = setTimeout(async () => {
-          await send({ type: "interrupted", message: "Evaluation operation timed out. Run again manually." });
           deadline.abort();
+          await send({ type: "interrupted", message: "Evaluation operation timed out. Run again manually." });
           abandon();
         }, operationMs);
 
@@ -670,24 +673,22 @@ export function createLocalEvaluations({
 
               for (const candidate of submission.candidates) {
                 // Pair ownership spans revisions and disconnected streams until the pair truly settles.
-                const key = [
-                  sessionOwner,
-                  workspaceId,
+                const identity = JSON.stringify([
                   submission.evaluationId,
                   submission.documentInstanceId,
                   candidate.id,
-                ].join(":");
+                ]);
 
                 let done = false;
-                let ownsKey = false;
+                let releaseCandidate: (() => Promise<void>) | undefined;
                 let queueMs = 0;
                 let processingMs = 0;
 
-                const terminal = () => {
+                const terminal = async () => {
                   if (done) return;
                   done = true;
 
-                  if (ownsKey) outstanding.delete(key);
+                  if (releaseCandidate) await releaseReservation(releaseCandidate);
 
                   if (--remaining === 0) void finish();
                 };
@@ -697,12 +698,12 @@ export function createLocalEvaluations({
 
                 const deletedFailure = async (attempt: number, extra: JsonObject = {}) => {
                   await event("failure", attempt, { code: "document_deleted", message: deletedMessage, ...extra });
-                  terminal();
+                  await terminal();
                 };
 
                 const schedule = async (attempt: number, delay = 0) => {
                   if (abandoned || !await authorized() || deadline.signal.aborted) {
-                    terminal();
+                    await terminal();
 
                     return;
                   }
@@ -717,7 +718,7 @@ export function createLocalEvaluations({
 
                   if (delay > expiresAt - queuedAt) {
                     await event("failure", attempt, { message: "Retry delay exceeds this run’s deadline. Try again later." });
-                    terminal();
+                    await terminal();
 
                     return;
                   }
@@ -734,12 +735,12 @@ export function createLocalEvaluations({
                       if (removed) await deletedFailure(attempt);
                       else {
                         await event("failure", attempt, { message: "Run interrupted. Run again manually." });
-                        terminal();
+                        await terminal();
                       }
                     },
                     async run(capacity) {
                       if (abandoned || !await authorized() || deadline.signal.aborted) {
-                        terminal();
+                        await terminal();
 
                         return;
                       }
@@ -838,7 +839,7 @@ export function createLocalEvaluations({
                             cost: receiptCost(receipts),
                           },
                         });
-                        terminal();
+                        await terminal();
                       } catch (error) {
                         if (startedAt !== undefined) processingMs += Date.now() - startedAt;
                         outcome(
@@ -871,7 +872,7 @@ export function createLocalEvaluations({
                             queueMs,
                             processingMs,
                           });
-                          terminal();
+                          await terminal();
                         }
                       }
                     },
@@ -884,19 +885,29 @@ export function createLocalEvaluations({
                       admission,
                       message: admission === "full" ? "Queue full—try again" : "Run unavailable. Try again.",
                     });
-                    terminal();
+                    await terminal();
                   }
                 };
 
-                if (outstanding.has(key)) {
+                let reserved;
+
+                try {
+                  reserved = await actions.reserve(actionScope, "candidate", identity, reservationMs);
+                } catch (error) {
+                  console.warn("Could not reserve Evaluation candidate", error);
+                  await event("failure", 0, { message: "Run unavailable. Try again." });
+                  await terminal();
+                  continue;
+                }
+
+                if (!reserved) {
                   await event("failure", 0, {
                     admission: "duplicate",
                     message: "This candidate already has an outstanding run.",
                   });
-                  terminal();
+                  await terminal();
                 } else {
-                  outstanding.add(key);
-                  ownsKey = true;
+                  releaseCandidate = reserved.release;
                   await schedule(1);
                 }
               }
@@ -916,9 +927,8 @@ export function createLocalEvaluations({
       } catch (error) {
         return fail(error);
       } finally {
-        if (!transferred && ownsSubmission && submissionKey) submissions.delete(submissionKey);
-
         if (!transferred) {
+          if (finishSubmission) await releaseReservation(finishSubmission);
           await finishActionRun?.().catch(() => {});
           await releaseStagedObject?.().catch(() => {});
         }

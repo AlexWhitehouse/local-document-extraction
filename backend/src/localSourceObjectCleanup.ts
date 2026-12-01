@@ -31,7 +31,7 @@ export type LocalSourceObjectCleanupSnapshot = {
 };
 
 export type LocalSourceObjectCleanup = {
-  run(runItem?: RunScheduledItem): Promise<void>;
+  run(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
   snapshot(): Promise<LocalSourceObjectCleanupSnapshot & Awaited<ReturnType<LocalSourceObjectManifest["counts"]>>>;
 };
 
@@ -190,11 +190,12 @@ export function createLocalSourceObjectCleanup({
       .map((turn) => turn.destinationId);
   };
 
-  const sweep = async (runItem: RunScheduledItem) => {
+  const sweep = async (runItem: RunScheduledItem, signal?: AbortSignal) => {
     for (const entry of await manifest.listStalePreparing({ limit: BATCH_SIZE })) {
       await runItem(entry.object_key, async () => { await settlePreparing(entry); });
     }
 
+    signal?.throwIfAborted();
     const at = new Date(now()).toISOString();
     const queue = await destinationsInTurn(at);
 
@@ -204,17 +205,19 @@ export function createLocalSourceObjectCleanup({
     };
 
     await Promise.all(Array.from({ length: Math.min(DESTINATION_CONCURRENCY, queue.length) }, worker));
+    signal?.throwIfAborted();
     // A bucket stays while any object or in-flight upload depends on it, and for a grace period after retirement.
     const pending = await manifest.countsByDestination();
 
     for (const destinationId of heldDestinations()) pending.set(destinationId, (pending.get(destinationId) ?? 0) + 1);
+    signal?.throwIfAborted();
     await destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - RETIRED_DESTINATION_GRACE_MS).toISOString() });
     snapshot.lastCompletedAt = new Date(now()).toISOString();
   };
 
   return {
-    run: (runItem = runUnclaimedScheduledItem) => {
-      activeRun ??= sweep(runItem).finally(() => {
+    run: (runItem = runUnclaimedScheduledItem, signal) => {
+      activeRun ??= sweep(runItem, signal).finally(() => {
         activeRun = null;
       });
 

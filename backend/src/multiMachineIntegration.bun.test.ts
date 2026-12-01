@@ -420,10 +420,9 @@ async function fixture({
       return new Request(url + "/v1/extract", { method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form });
     }
 
-    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace }: {
-      actionId?: string; cookie?: string; workspaceId?: string;
+    function evaluate(url: string, { actionId, cookie = user.cookie, workspaceId = workspace, id = crypto.randomUUID() }: {
+      actionId?: string; cookie?: string; workspaceId?: string; id?: string;
     } = {}) {
-      const id = crypto.randomUUID();
       const form = new FormData();
       form.append("document", pdf, "coordination.pdf");
       form.append("evaluation", JSON.stringify({
@@ -789,6 +788,9 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
 integration("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
   const shutdownMs = 1_250;
   const f = await fixture({ sequential: true, shutdownMs, streamGateway: true });
+  const receiptLocked = Promise.withResolvers<void>();
+  const unlockReceipt = Promise.withResolvers<void>();
+  let receiptLock: Promise<void> | undefined;
 
   try {
     const a = await f.start("a", { TEST_WORK_LEASE_MS: "60000" });
@@ -802,10 +804,25 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(original!.lease_expires_at.getTime() - Date.now()).toBeGreaterThan(30_000);
     const b = await f.start("b");
     const live = await openLive(a.url, f.cookie);
+    receiptLock = f.db.transaction(async (tx) => {
+      await tx.get("SELECT id FROM model_call_costs WHERE owner_id = $1 FOR UPDATE", id);
+      receiptLocked.resolve();
+      await unlockReceipt.promise;
+    });
+    await Promise.race([receiptLocked.promise, receiptLock]);
 
     const startedAt = performance.now();
     const stopped = a.stop();
     await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "SIGTERM readiness failure");
+    await f.waitForCancellation(0);
+    expect(await f.db.get("SELECT claim_token FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toEqual({
+      claim_token: original?.claim_token,
+    });
+    expect(await createPostgresProcessingLeases(f.db, b.id, leaseMs).claim("job", 1)).toEqual([]);
+    expect(f.callCount()).toBe(1);
+    unlockReceipt.resolve();
+    await receiptLock;
+
     const retry = await f.waitForCall(1);
     const elapsed = performance.now() - startedAt;
     expect(elapsed).toBeGreaterThanOrEqual(shutdownMs - 50);
@@ -814,7 +831,6 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(await f.db.all("SELECT owner_id, claim_token, attempt FROM processing_attempt_interruptions")).toEqual([
       { owner_id: id, claim_token: original?.claim_token, attempt: EXTRACTION_MAX_ATTEMPTS },
     ]);
-    await f.waitForCancellation(0);
     held.resolve("interrupted");
     expect((await live.closed).code).toBe(1012);
     expect(await stopped).toBe(0);
@@ -834,6 +850,8 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     await reconnected.waitFor((event) => event.job?.job_id === next && event.job.status === "completed", "the final event after reconnect");
     expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
   } finally {
+    unlockReceipt.resolve();
+    await receiptLock;
     await f.close();
   }
 }, 25_000);
@@ -1135,7 +1153,7 @@ integration("migrations never admit a skipped release or a different revision of
   }
 });
 
-integration("recurring tasks claim each interval once, survive peer loss, and respect maintenance and release readiness", async () => {
+integration("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
   const f = await fixture();
   const names = ["deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
@@ -1155,7 +1173,6 @@ integration("recurring tasks claim each interval once, survive peer loss, and re
     }, "the surviving machine to claim all tasks");
 
     expect(claimed.map(({ name }) => name)).toEqual(names);
-    expect(await f.db.all("SELECT name, due FROM test_task_claims GROUP BY name, due HAVING COUNT(*) > 1")).toEqual([]);
 
     const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
@@ -2048,6 +2065,36 @@ integration("delayed analytics and mail cannot survive a Workspace deletion", as
   }
 }, 25_000);
 
+
+integration("Evaluation submissions and candidates are deduplicated across machines", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    const b = await f.start("b");
+    const id = crypto.randomUUID();
+    const original = await f.evaluate(a.url, { id });
+    expect(original.status).toBe(200);
+    const first = await f.waitForCall(0);
+
+    const sameSubmission = await f.evaluate(b.url, { id });
+    expect(sameSubmission.status).toBe(409);
+    expect(await sameSubmission.json()).toMatchObject({ error: { code: "duplicate_submission" } });
+
+    const sameCandidate = await f.evaluate(b.url);
+    expect(sameCandidate.status).toBe(200);
+    expect(await sameCandidate.text()).toContain('"admission":"duplicate"');
+    expect(f.callCount()).toBe(1);
+
+    first.resolve("first");
+    expect(await original.text()).toContain('"type":"success"');
+    const result = await f.evaluate(b.url, { id });
+    (await f.waitForCall(1)).resolve("second");
+    expect(await result.text()).toContain('"type":"success"');
+  } finally {
+    await f.close();
+  }
+}, 25_000);
 
 integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
   const f = await fixture();

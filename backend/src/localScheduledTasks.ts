@@ -6,11 +6,18 @@ type Task = {
   /** Configured tasks have no default row and advance their own next_run_at. */
   intervalMs: number | null;
   available?(): Promise<boolean>;
-  run(item: RunScheduledItem): Promise<void>;
+  run(item: RunScheduledItem, signal: AbortSignal): Promise<void>;
 };
 
-type TaskClaim = { name: string; claim_token: string };
+type TaskClaim = { name: string; claim_token: string; remaining_ms: number };
 
+const remainingTime = "EXTRACT(epoch FROM (claim_expires_at - clock_timestamp()))::double precision * 1000 AS remaining_ms";
+
+/**
+ * Recurring work runs at least once per due interval when a machine is available.
+ * A machine can lose its lease after applying an effect and before acknowledging
+ * completion. Make effects safe to repeat, or fence them with the item claim.
+ */
 export async function startLocalScheduledTasks({
   db, machineId, leaseMs, renewalMs, pollMs, tasks,
 }: {
@@ -22,8 +29,14 @@ export async function startLocalScheduledTasks({
   tasks: readonly Task[];
 }) {
   const registered = new Map(tasks.map((task) => [task.name, task]));
-  const active = new Map<string, { claim: TaskClaim; abort: AbortController; work: Promise<void> }>();
+
+  const active = new Map<string, {
+    claim: TaskClaim; abort: AbortController; updateDeadline(deadline: number | undefined): void; work: Promise<void>;
+  }>();
+
   const enabledByDefault = tasks.flatMap(({ name, intervalMs }) => intervalMs === null ? [] : [name]);
+  const safetyMarginMs = Math.min(1_000, leaseMs / 4);
+  const localDeadline = (startedAt: number, claim: TaskClaim) => startedAt + claim.remaining_ms - safetyMarginMs;
 
   await db.run(
     "INSERT INTO scheduled_tasks (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", enabledByDefault,
@@ -50,21 +63,22 @@ export async function startLocalScheduledTasks({
 
       const acquired = await db.get(
         `WITH owner AS MATERIALIZED (
-           SELECT name, claim_token FROM scheduled_tasks WHERE name = $1 AND claim_token = $2 AND claim_expires_at > clock_timestamp()
+           SELECT name, claim_token, claim_expires_at FROM scheduled_tasks
+           WHERE name = $1 AND claim_token = $2 AND claim_expires_at > clock_timestamp() FOR SHARE
          ), expired AS (
            SELECT i.item_id FROM scheduled_task_items i JOIN owner o ON o.name = i.task_name
            WHERE i.item_id = $3 AND i.claim_expires_at <= clock_timestamp() FOR UPDATE OF i SKIP LOCKED
          ), recovered AS (
-           UPDATE scheduled_task_items i SET claim_token = $2, claim_expires_at = clock_timestamp() + $4 * interval '1 millisecond'
-           FROM expired e WHERE i.task_name = $1 AND i.item_id = e.item_id RETURNING 1
+           UPDATE scheduled_task_items i SET claim_token = $2, claim_expires_at = o.claim_expires_at
+           FROM expired e CROSS JOIN owner o WHERE i.task_name = $1 AND i.item_id = e.item_id RETURNING 1
          ), inserted AS (
            INSERT INTO scheduled_task_items (task_name, item_id, claim_token, claim_expires_at)
-           SELECT name, $3, claim_token, clock_timestamp() + $4 * interval '1 millisecond' FROM owner
+           SELECT name, $3, claim_token, claim_expires_at FROM owner
            WHERE NOT EXISTS (SELECT 1 FROM scheduled_task_items WHERE task_name = $1 AND item_id = $3)
            ON CONFLICT DO NOTHING RETURNING 1
          )
          SELECT * FROM recovered UNION ALL SELECT * FROM inserted`,
-        claim.name, claim.claim_token, id, leaseMs,
+        claim.name, claim.claim_token, id,
       );
 
       if (!acquired) return false;
@@ -90,6 +104,7 @@ export async function startLocalScheduledTasks({
     }
 
     if (!available.length) return;
+    const startedAt = performance.now();
 
     const claims = await db.all<TaskClaim>(
       `UPDATE scheduled_tasks t SET claimed_by = $1, claim_token = gen_random_uuid(),
@@ -106,7 +121,7 @@ export async function startLocalScheduledTasks({
            )
          ORDER BY next_run_at FOR UPDATE SKIP LOCKED
        )
-       RETURNING name, claim_token`,
+       RETURNING name, claim_token, ${remainingTime}`,
       machineId, leaseMs, available,
     );
 
@@ -114,22 +129,53 @@ export async function startLocalScheduledTasks({
       const task = registered.get(claim.name);
 
       if (!task || stopped) {
-        await settle(claim, task?.intervalMs === null ? null : 0, false);
+        await settle(claim, null, false);
         continue;
       }
 
       const abort = new AbortController();
+      const expire = () => abort.abort(new Error("Scheduled task lease expired or was transferred"));
+      let deadline = localDeadline(startedAt, claim);
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
 
-      const work = Promise.resolve().then(() => task.run(itemRunner(claim, abort.signal)))
-        .then(() => settle(claim, task.intervalMs, task.intervalMs !== null && !abort.signal.aborted))
+      function armWatchdog() {
+        clearTimeout(watchdog);
+        const remaining = deadline - performance.now();
+
+        if (remaining <= 0) expire();
+        else watchdog = setTimeout(expire, Math.floor(remaining));
+      }
+
+      armWatchdog();
+
+      const work = Promise.resolve().then(() => {
+        abort.signal.throwIfAborted();
+
+        return task.run(itemRunner(claim, abort.signal), abort.signal);
+      })
+        .then(() => settle(claim, abort.signal.aborted ? null : task.intervalMs, task.intervalMs !== null && !abort.signal.aborted))
         .catch(async (error) => {
-          console.warn(`Scheduled task ${claim.name} failed`, error);
-          await settle(claim, task.intervalMs === null ? null : Math.min(task.intervalMs, 30_000), false);
+          if (!abort.signal.aborted) console.warn(`Scheduled task ${claim.name} failed`, error);
+          await settle(claim, abort.signal.aborted || task.intervalMs === null ? null : Math.min(task.intervalMs, 30_000), false);
         })
         .catch((error) => console.warn(`Could not release scheduled task ${claim.name}`, error))
-        .finally(() => active.delete(claim.name));
+        .finally(() => {
+          clearTimeout(watchdog);
+          active.delete(claim.name);
+        });
 
-      active.set(claim.name, { claim, abort, work });
+      active.set(claim.name, {
+        claim, abort, work,
+        updateDeadline(replacement) {
+          if (abort.signal.aborted) return;
+
+          if (replacement === undefined || performance.now() >= deadline) expire();
+          else {
+            deadline = replacement;
+            armWatchdog();
+          }
+        },
+      });
     }
   }
 
@@ -145,26 +191,33 @@ export async function startLocalScheduledTasks({
 
   const renewal = setInterval(() => {
     if (renewing || !active.size) return;
-    const tasks = [...active.values()];
+    const tasks = Array.from(active.values()).filter(({ abort }) => !abort.signal.aborted);
+
+    if (!tasks.length) return;
+    const startedAt = performance.now();
     renewing = db.transaction(async (tx) => {
-      await tx.run("SET LOCAL synchronous_commit = off");
+      await tx.run("SET LOCAL synchronous_commit = on");
 
       const renewed = await tx.all<TaskClaim>(
         `UPDATE scheduled_tasks SET claim_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
          WHERE claimed_by = $1 AND claim_token = ANY($3::uuid[]) AND claim_expires_at > clock_timestamp()
-           AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1) RETURNING name, claim_token`,
+           AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $1) RETURNING name, claim_token, ${remainingTime}`,
         machineId, leaseMs, tasks.map(({ claim }) => claim.claim_token),
       );
 
-      const names = new Set(renewed.map(({ name }) => name));
       await tx.run(
-        `UPDATE scheduled_task_items SET claim_expires_at = clock_timestamp() + $2 * interval '1 millisecond'
-         WHERE claim_token = ANY($1::uuid[]) AND claim_expires_at > clock_timestamp()`,
-        renewed.map(({ claim_token }) => claim_token), leaseMs,
+        `UPDATE scheduled_task_items i SET claim_expires_at = t.claim_expires_at FROM scheduled_tasks t
+         WHERE i.claim_token = t.claim_token AND i.task_name = t.name AND i.claim_token = ANY($1::uuid[])
+           AND i.claim_expires_at > clock_timestamp()`,
+        renewed.map(({ claim_token }) => claim_token),
       );
 
-      for (const { claim, abort } of tasks) {
-        if (!names.has(claim.name)) abort.abort(new Error("Scheduled task lease expired or was transferred"));
+      return renewed;
+    }).then((renewed) => {
+      const deadlines = new Map(renewed.map((claim) => [claim.claim_token, localDeadline(startedAt, claim)]));
+
+      for (const task of tasks) {
+        if (active.get(task.claim.name) === task) task.updateDeadline(deadlines.get(task.claim.claim_token));
       }
     }).catch((error) => console.warn("Scheduled task lease renewal failed", error)).finally(() => { renewing = undefined; });
   }, renewalMs);
@@ -182,11 +235,10 @@ export async function startLocalScheduledTasks({
         arm(0);
       }
     },
-    async interrupt() {
-      const interrupted = [...active.values()];
-
-      for (const { abort } of interrupted) abort.abort(new Error("Machine is leaving the installation"));
-      await Promise.all(interrupted.map(({ claim }) => settle(claim, registered.get(claim.name)?.intervalMs === null ? null : 0, false)));
+    interrupt() {
+      // Work in an atomic file or database operation can settle before giving
+      // up its claim. If this process exits first, the next machine uses expiry.
+      for (const { abort } of active.values()) abort.abort(new Error("Machine is leaving the installation"));
     },
     async stop() {
       stopped = true;

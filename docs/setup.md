@@ -192,6 +192,8 @@ The app listens on port 8787 by default. Remote machines detect the network inte
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
 
+Recurring maintenance uses at-least-once execution for each due interval while an eligible machine is available. If a machine loses its lease before it records completion, another machine can repeat that occurrence. After downtime, the scheduler resumes due work from the stored schedule. Maintenance sweeps use repeatable changes, and scheduled exports use a stable archive name for each occurrence.
+
 ### Rolling deploys
 
 Upgrade one stable release at a time. The first release with rolling upgrade support establishes the compatibility baseline. Schedule a maintenance window when upgrading from a release that requires all machines to match the schema release.
@@ -239,7 +241,7 @@ Validate the example YAML with `scripts/validateProvisioning.sh` using Ruby and,
 
 ### Drain on scale-in
 
-Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it immediately returns `503` and the machine stops claiming jobs and scheduled tasks. The machine finishes active requests, uploads and jobs for up to `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` (two minutes by default). At the deadline, it expires any remaining processing leases so another machine can resume the jobs. Interrupted attempts keep their retry budget and any model usage already reported by the gateway. The machine closes live connections with code `1012`, which prompts browsers to reconnect through the load balancer and refresh job state, then deregisters. A second `SIGTERM` or `SIGKILL` leaves other machines to wait for the original leases to expire.
+Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it immediately returns `503` and the machine stops claiming jobs and scheduled tasks. The machine finishes active requests, uploads and jobs for up to `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` (two minutes by default). At the deadline, it cancels active Document processing and waits up to seven seconds for the processor to acknowledge cancellation before releasing its leases. Other machines resume interrupted attempts with the same retry budget and any model usage already reported by the gateway. The machine closes live connections with code `1012`, which prompts browsers to reconnect through the load balancer and refresh job state, then deregisters. A second `SIGTERM` or `SIGKILL` leaves other machines to wait for the original leases to expire.
 
 Set the platform's grace period longer than the drain timeout. Include time for load balancer propagation, lifecycle hooks, lease release and process cleanup. A model request can run for up to `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` (five minutes by default). A shorter drain lets you scale in sooner, but an interrupted call may already be billable and the next machine may pay for a replacement call. Usage the gateway never returned stays unknown.
 

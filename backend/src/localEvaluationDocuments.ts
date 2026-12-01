@@ -517,14 +517,18 @@ export function createLocalEvaluationDocuments({
         : notFound();
     });
 
-  const retryDeletions = async (runItem: RunScheduledItem) => {
+  const retryDeletions = async (runItem: RunScheduledItem, signal?: AbortSignal) => {
     for (const workspaceId of await listCleanupWorkspaces()) {
+      signal?.throwIfAborted();
+
       if (!await workspaceControl.workspaceExists({ workspaceId })) continue;
 
       try {
         const store = storeFor(workspaceId);
 
         for (const intent of await store.listEvaluationDocumentDeletionIntents({ limit: SWEEP_BATCH_SIZE })) {
+          signal?.throwIfAborted();
+
           try {
             await runItem(`${workspaceId}/${intent.document_id}`, () => releaseDeletedSource(workspaceId, store, intent));
           } catch (error) {
@@ -533,6 +537,7 @@ export function createLocalEvaluationDocuments({
           }
         }
       } catch (error) {
+        signal?.throwIfAborted();
         snapshot.failures += 1;
         console.warn("Library cleanup could not read Workspace product data", error);
       }
@@ -540,7 +545,7 @@ export function createLocalEvaluationDocuments({
   };
 
   /** Reclaims local originals no committed entry references. Unreadable product data is uncertainty, not proof. */
-  const reclaimOrphans = async () => {
+  const reclaimOrphans = async (signal?: AbortSignal) => {
     const before = now() - ORPHAN_GRACE_MS;
 
     const directories =
@@ -554,6 +559,8 @@ export function createLocalEvaluationDocuments({
         : `${directories.at(-1)!.workspaceId}/${directories.at(-1)!.documentId}`;
 
     for (const directory of directories) {
+      signal?.throwIfAborted();
+
       if (directory.modifiedAtMs > before) continue;
 
       // Workspace erasure removes a deleted Workspace's files.
@@ -569,6 +576,7 @@ export function createLocalEvaluationDocuments({
       }
 
       if (committed) continue;
+      signal?.throwIfAborted();
 
       try {
         await sourceFileStore.deleteEvaluationDocumentDirectory!({
@@ -598,12 +606,17 @@ export function createLocalEvaluationDocuments({
     sources,
     snapshot: () => ({ ...snapshot }),
     /** Background recovery: abandoned uploads, unfinished deletion cleanup and uncommitted local originals. */
-    sweep: (runItem = runUnclaimedScheduledItem) => {
+    sweep: (runItem = runUnclaimedScheduledItem, signal?: AbortSignal) => {
       activeSweep ??= (async () => {
         await ready;
-        await staging.sweep({ tolerateUnreadableDirectory: true });
-        await retryDeletions(runItem);
-        await reclaimOrphans();
+        const stagingOptions: Parameters<typeof staging.sweep>[0] = { tolerateUnreadableDirectory: true };
+
+        if (signal) stagingOptions.signal = signal;
+        await staging.sweep(stagingOptions);
+        signal?.throwIfAborted();
+        await retryDeletions(runItem, signal);
+        signal?.throwIfAborted();
+        await reclaimOrphans(signal);
         snapshot.lastCompletedAt = new Date(now()).toISOString();
       })().finally(() => {
         activeSweep = null;

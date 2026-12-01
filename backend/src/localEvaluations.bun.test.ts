@@ -467,6 +467,27 @@ test("duplicate submission is rejected before a second upload and does not relea
   expect(calls).toBe(2);
 });
 
+test("an expired Evaluation reservation can be replaced and the old owner cannot release it", async () => {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-reservations-"), ["workspace"]);
+  const database = testProductDatabase(stateDirectory);
+  const first = createPostgresEvaluationActions(database);
+  const second = createPostgresEvaluationActions(database);
+  const scope = { workspaceId: "workspace", sessionId: "session" };
+  const original = await first.reserve(scope, "submission", "submit", 30_000);
+
+  if (!original) throw new Error("Could not reserve the original submission");
+  expect(await second.reserve(scope, "submission", "submit", 30_000)).toBeNull();
+  await database.admin.run("UPDATE evaluation_run_reservations SET expires_at = clock_timestamp()");
+  const replacement = await second.reserve(scope, "submission", "submit", 30_000);
+
+  if (!replacement) throw new Error("Could not replace the expired reservation");
+  expect(await original.extend()).toBe(false);
+  await original.release();
+  expect(await first.reserve(scope, "submission", "submit", 30_000)).toBeNull();
+  await replacement.release();
+  expect(await first.reserve(scope, "submission", "submit", 30_000)).not.toBeNull();
+});
+
 test("real Bun streamed fetch disconnect discards queued candidates and cleans after active work", async () => {
   const gate = deferred();
   let calls = 0;

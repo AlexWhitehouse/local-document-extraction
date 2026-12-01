@@ -156,8 +156,13 @@ test("real OAuth PKCE flow grants one workspace, rotates refresh, and revokes is
   const next = z.object({ access_token: z.string(), refresh_token: z.string() }).parse(await refreshed.json());
   const grants = await app.auth.mcp!.grants.list(app.userId);
   expect(grants).toHaveLength(1);
-  const revoked = await app.request(`/v1/mcp/connections/${grants[0]!.id}`, undefined, app.cookie, "DELETE");
-  expect(revoked.status).toBe(200);
+  const grantId = grants[0]!.id;
+  const revoke = () => app.request(`/v1/mcp/connections/${grantId}`, undefined, app.cookie, "DELETE");
+  const revoked = await Promise.all([revoke(), revoke()]);
+  expect(revoked.map(({ status }) => status)).toEqual([200, 200]);
+  expect(await app.database.admin.get(`
+    SELECT count(*)::integer AS count FROM mcp_security_activity WHERE grant_id = $1 AND action = 'connection.revoke'
+  `, grantId)).toEqual({ count: 1 });
   expect((await app.mcp(token.access_token)).status).toBe(403);
   expect((await app.mcp(next.access_token)).status).toBe(403);
 

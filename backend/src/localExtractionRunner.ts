@@ -25,7 +25,8 @@ export function createLocalExtractionRunner({
   type ActiveClaim = {
     job: Claim;
     controller: AbortController;
-    running: boolean;
+    execution?: Promise<void>;
+    interrupted?: boolean;
     deadline: number;
     timeout?: ReturnType<typeof setTimeout>;
     release?: Promise<void>;
@@ -36,22 +37,19 @@ export function createLocalExtractionRunner({
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
   let accepting = true;
+  let interrupting = false;
   let hasWork = false;
   let filledCapacity = false;
   let revision = 0;
   let first: "job" | "packet" = "job";
 
-  function release(entry: ActiveClaim, interrupted = false) {
+  function release(entry: ActiveClaim) {
     const token = entry.job.claim_token;
 
     if (active.get(token) !== entry || entry.release) return entry.release;
 
-    if (!interrupted) clearTimeout(entry.timeout);
-    entry.release = leases.release(entry.job, interrupted).catch((error) => {
-      if (interrupted) entry.controller.abort(error);
-      throw error;
-    }).finally(() => {
-      clearTimeout(entry.timeout);
+    clearTimeout(entry.timeout);
+    entry.release = leases.release(entry.job, entry.interrupted).finally(() => {
       active.delete(token);
     });
 
@@ -61,7 +59,7 @@ export function createLocalExtractionRunner({
   function loseLease(entry: ActiveClaim) {
     entry.controller.abort(new Error("Processing lease expired or was transferred"));
 
-    if (!entry.running) void release(entry)?.catch((error) => console.warn("Extraction lease release failed", error));
+    if (!entry.execution) void release(entry)?.catch((error) => console.warn("Extraction lease release failed", error));
   }
 
   function armDeadline(entry: ActiveClaim, deadline: number) {
@@ -87,6 +85,10 @@ export function createLocalExtractionRunner({
     const second = first === "job" ? "packet" : "job";
     const jobs = await leases.claim(first, available);
 
+    // A sequential Workspace can fill its slot even when the batch has room.
+    // Give the other kind first refusal on the next batch in that case too.
+    if (jobs.length) first = second;
+
     if (jobs.length < available && accepting) {
       try {
         jobs.push(...await leases.claim(second, available - jobs.length));
@@ -98,12 +100,11 @@ export function createLocalExtractionRunner({
 
     filledCapacity = jobs.length === available;
 
-    if (filledCapacity) first = second;
     hasWork = jobs.length > 0 || revision !== started;
 
     await Promise.all(jobs.map(async (job) => {
       if (active.has(job.claim_token)) return;
-      const entry = { job, controller: new AbortController(), running: false, deadline: job.lease_deadline_ms };
+      const entry = { job, controller: new AbortController(), deadline: job.lease_deadline_ms };
       active.set(job.claim_token, entry);
       const discard = async () => { await release(entry); };
 
@@ -131,22 +132,21 @@ export function createLocalExtractionRunner({
     if (!job.claim_token) throw new Error("Extraction requires a processing lease");
     const entry = active.get(job.claim_token);
 
-    if (!entry || entry.release) return;
+    if (!entry || entry.release || interrupting) return;
     const { controller } = entry;
-    entry.running = true;
+    entry.execution = (async () => {
+      try {
+        if (controller.signal.aborted || performance.now() >= entry.deadline) return;
+        await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
+          if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
+        });
+      } catch (error) {
+        if (!(error instanceof LocalWorkspaceProductDataAccessError)) throw error;
 
-    try {
-      if (controller.signal.aborted || performance.now() >= entry.deadline) return;
-      await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
-        if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
-      });
-    } catch (error) {
-      if (!(error instanceof LocalWorkspaceProductDataAccessError)) throw error;
-
-      if (error.code === "unexpected" && !controller.signal.aborted) throw error.cause;
-    } finally {
-      await release(entry);
-    }
+        if (error.code === "unexpected" && !controller.signal.aborted) throw error.cause;
+      }
+    })();
+    await entry.execution.finally(() => release(entry));
   });
 
   const polling = setInterval(notify, pollMs);
@@ -155,7 +155,9 @@ export function createLocalExtractionRunner({
     if (renewing || !active.size) return;
     const tokens: string[] = [];
 
-    for (const [token, entry] of active) if (!entry.release && !entry.controller.signal.aborted) tokens.push(token);
+    for (const [token, entry] of active) {
+      if (!entry.release && (!entry.controller.signal.aborted || entry.interrupted)) tokens.push(token);
+    }
 
     if (!tokens.length) return;
 
@@ -163,7 +165,7 @@ export function createLocalExtractionRunner({
       for (const token of tokens) {
         const entry = active.get(token);
 
-        if (!entry || entry.release || entry.controller.signal.aborted) continue;
+        if (!entry || entry.release || (entry.controller.signal.aborted && !entry.interrupted)) continue;
         const deadline = renewed.get(token);
 
         if (deadline === undefined || performance.now() >= entry.deadline) loseLease(entry);
@@ -176,6 +178,13 @@ export function createLocalExtractionRunner({
 
   notify();
 
+  async function stopClaiming() {
+    accepting = false;
+    clearInterval(polling);
+    clearTimeout(wakeup);
+    await claiming;
+  }
+
   return {
     notify,
     wake,
@@ -184,28 +193,38 @@ export function createLocalExtractionRunner({
       const releases: Array<Promise<void> | undefined> = [];
 
       for (const entry of active.values()) {
-        const { job, controller, running } = entry;
+        const { job, controller, execution } = entry;
 
         if (job.workspace_id !== workspaceId || (documentId && documentId !== job.job_id)) continue;
         controller.abort();
 
         // Running work releases its lease when it stops. Work still in the queue can release now.
-        if (!running) releases.push(release(entry));
+        if (!execution) releases.push(release(entry));
       }
 
       await Promise.all(releases);
     },
     mayHaveBacklog: () => filledCapacity,
-    async stopClaiming() {
-      accepting = false;
-      clearInterval(polling);
-      clearTimeout(wakeup);
-      await claiming;
-    },
+    stopClaiming,
     async interrupt() {
-      // Expiry fences product writes. Keep running processor sessions connected
-      // until the processor shuts down so it can settle their model receipts.
-      const results = await Promise.allSettled(Array.from(active.values(), (entry) => release(entry, entry.running)));
+      interrupting = true;
+      const claimsStopped = stopClaiming();
+      const interrupted = [...active.values()];
+      const deadline = Promise.withResolvers<void>();
+      const timeout = setTimeout(deadline.resolve, 7_000);
+
+      for (const entry of interrupted) {
+        entry.interrupted = Boolean(entry.execution);
+        entry.controller.abort(new Error("Machine is leaving the installation"));
+      }
+
+      const results = await Promise.allSettled(interrupted.map(async (entry) => {
+        if (entry.execution) await Promise.race([deadline.promise, Promise.allSettled([entry.execution])]);
+        await release(entry);
+      }));
+
+      clearTimeout(timeout);
+      await claimsStopped;
       const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
 
       if (failures.length) throw new AggregateError(failures, "Could not expire interrupted processing leases");
