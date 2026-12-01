@@ -345,7 +345,10 @@ describe("macOS/Linux release installer", () => {
     const workspaces = await fetch(`${running.origin}/v1/workspaces`, { headers: { cookie } });
     expect(workspaces.status).toBe(200);
     expect(await workspaces.json()).toMatchObject({ workspaces: [expect.objectContaining({ role: "owner" })] });
-    expect(await readdir(join(state, "mail"))).toEqual([]);
+    // Captured mail lives in PostgreSQL; nothing has been sent before the explicit request below.
+    const noMail = await command([launcher, "mail"]);
+    passed(noMail);
+    expect(noMail.output).not.toContain("/api/auth/verify-email");
 
     // Request an optional link explicitly so backup/restore still verifies signed-token preservation.
     const verification = await fetch(`${running.origin}/api/auth/send-verification-email`, {
@@ -686,7 +689,7 @@ describe("macOS/Linux release installer", () => {
         google: true,
         verify: true,
         provider: "cloudflare",
-        storage: { provider: "s3", originalRetentionEnabled: true, workspaceOverridesEnabled: true },
+        storage: { originalRetentionEnabled: true, workspaceOverridesEnabled: true },
         secret: googleSecret,
         token: emailToken,
       });
