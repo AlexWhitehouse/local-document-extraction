@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
+import { createLocalExtractionRunner } from "./localExtractionRunner";
+import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
+import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { bindPostgresWorkspace, createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete } from "./postgresInstallationObjects";
@@ -22,10 +25,7 @@ async function prepareWork(database: TestControlDatabase) {
   const standby = crypto.randomUUID();
 
   for (const id of [primary, standby]) await machines.register({ id, address: "localhost", release });
-  await admin.run(`INSERT INTO "user" (id, name, email, "emailVerified")
-    VALUES ('owner', 'Owner', 'owner@example.test', true)`);
-  await admin.run("INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ($1, $1, $2, 'owner')",
-    workspaceId, submittedAt);
+  await database.seedWorkspaces(workspaceId);
 
   const store = createPostgresWorkspaceProductStore(bindPostgresWorkspace(pool, workspaceId));
   await store.createTemplate({
@@ -80,6 +80,54 @@ test("four stalled installation object deletes leave the maintenance pool availa
     await store.close();
   }
 }, 10_000);
+
+test("the local runner gives a waiting packet the next turn after a partial sequential batch", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
+  const queue = createLocalExtractionQueue({ maxConcurrent: 4 });
+  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
+    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+    sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
+  } });
+  await store.createDocumentPacket({
+    packetId: "packet", templateId: "invoice", templateVersion: 1, templateTags: [],
+    sourceFileKey: "packet.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 2,
+    selectedPages: [1, 2], processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
+    submittedAt: "2025-12-31T23:00:00.000Z",
+  });
+  await enqueueJob(store, "job-a");
+  await enqueueJob(store, "job-b");
+
+  const order: string[] = [];
+  const second = Promise.withResolvers<void>();
+  const runner = createLocalExtractionRunner({
+    queue, leases, productStoreRegistry: registry, operations: createLocalWorkspaceProductOperations(),
+    maxWaiting: 4, pollMs: 20, renewalMs: 1_000,
+    async execute({ job }) {
+      order.push(job.job_id);
+
+      if (order.length === 2) {
+        await runner.stopClaiming();
+        second.resolve();
+      } else {
+        await database.admin.run("UPDATE jobs SET status = 'failed' WHERE id = $1", job.job_id);
+      }
+    },
+  });
+
+  try {
+    await second.promise;
+    expect(order).toEqual(["job-a", "packet"]);
+  } finally {
+    await runner.stopClaiming();
+    await queue.close();
+    await runner.close();
+    await registry.closeAll();
+    await store.close();
+  }
+});
 
 test("a sequential Workspace runs a Document claimed while an Evaluation enters its local lane", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });

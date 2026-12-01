@@ -85,6 +85,10 @@ export function createLocalExtractionRunner({
     const second = first === "job" ? "packet" : "job";
     const jobs = await leases.claim(first, available);
 
+    // A sequential Workspace can fill its slot even when the batch has room.
+    // Give the other kind first refusal on the next batch in that case too.
+    if (jobs.length) first = second;
+
     if (jobs.length < available && accepting) {
       try {
         jobs.push(...await leases.claim(second, available - jobs.length));
@@ -96,12 +100,11 @@ export function createLocalExtractionRunner({
 
     filledCapacity = jobs.length === available;
 
-    if (filledCapacity) first = second;
     hasWork = jobs.length > 0 || revision !== started;
 
     await Promise.all(jobs.map(async (job) => {
       if (active.has(job.claim_token)) return;
-      const entry = { job, controller: new AbortController(), running: false, deadline: job.lease_deadline_ms };
+      const entry = { job, controller: new AbortController(), deadline: job.lease_deadline_ms };
       active.set(job.claim_token, entry);
       const discard = async () => { await release(entry); };
 
