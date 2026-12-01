@@ -96,5 +96,13 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       "ALTER TABLE workspace_deletion_intents ADD COLUMN database_rows_erased boolean NOT NULL DEFAULT false",
       "ALTER TABLE workspace_deletion_intents ADD COLUMN pending_vacuum_tables text[] NOT NULL DEFAULT '{}'",
     ],
+  }, {
+    version: 37,
+    kind: "expand",
+    statements: [
+      "CREATE INDEX idx_job_field_values_text_digest ON job_field_values (workspace_id, template_id, field_id, md5(text_norm))",
+      "CREATE INDEX idx_jobs_completed_id ON jobs (workspace_id, completed_at DESC NULLS LAST, id DESC) WHERE status = 'completed'",
+    ],
+    replaceIndex: { oldIndex: "idx_job_field_values_text", newIndex: "idx_job_field_values_text_digest" },
   }];
 }

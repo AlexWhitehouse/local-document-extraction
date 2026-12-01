@@ -369,3 +369,31 @@ test("grouped cursors traverse Documents and packets that share a created_at exa
     }
   }
 });
+
+test("grouped pages and cursors skip packets pending deletion", async () => {
+  const { adapter, store } = await fixture();
+  await addPacket(store, "pending_newest", "bundle pending.pdf", at(59));
+  expect(await store.requestDocumentDeletion({ id: "pending_newest", packet: true })).toBe(true);
+  expect(await store.requestDocumentDeletion({ id: "packet_2", packet: true })).toBe(true);
+
+  for (const filters of [{}, { dateFrom: "2026-10-02" }]) {
+    const first = await adapter.listDocumentEntries({ filters });
+    expect(first.jobs).toHaveLength(46);
+    expect(first.packets.map((packet: { packet_id: string }) => packet.packet_id)).toEqual([
+      "packet_4", "packet_3", "packet_1", "packet_0",
+    ]);
+    expect(first.has_more).toBe(true);
+
+    const second = await adapter.listDocumentEntries({ filters, cursor: first.next_cursor });
+    expect(second.jobs.map((job: { job_id: string }) => job.job_id)).toEqual([
+      "job_03", "job_02", "job_01", "job_00",
+    ]);
+    expect(second.packets).toEqual([]);
+    expect(second.has_more).toBe(false);
+  }
+
+  const filtered = await adapter.listDocumentEntries({ search: "bundle", filters: { model: "split-model" } });
+  expect(filtered.jobs).toEqual([]);
+  expect(filtered.packets.map((packet: { packet_id: string }) => packet.packet_id)).toEqual(["packet_3", "packet_1"]);
+  expect(filtered.has_more).toBe(false);
+});

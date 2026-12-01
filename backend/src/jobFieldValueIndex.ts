@@ -110,9 +110,8 @@ const KNOWN_VALUE_CHARACTERS = 60;
 const KNOWN_VALUES_TOTAL = 1_500;
 
 /**
- * Known values are counted over the Workspace's most recent short text values, so building the
- * catalogue reads a bounded number of rows however many fields there are, and fields without
- * values cost nothing.
+ * Bound both the number of completed jobs inspected and the number of short text values counted.
+ * Workspaces with few recent short answers may contribute fewer values than the sample limit.
  */
 const KNOWN_VALUE_SAMPLE = 25_000;
 
@@ -197,10 +196,17 @@ export async function readPostgresSearchCatalog(db: PostgresDatabase) {
   const templates = await readPostgresSearchFields(db);
 
   const rows = await db.all<KnownValueRow>(
-    `WITH recent AS (
-       SELECT v.template_id, v.field_id, v.text_norm, v.text_value FROM job_field_values v
-       JOIN jobs j ON (j.workspace_id, j.id) = (v.workspace_id, v.job_id)
-       WHERE v.data_type = 'string' AND v.value_state = 'value' AND length(v.text_value) <= ${KNOWN_VALUE_CHARACTERS}
+    `WITH recent_jobs AS (
+       SELECT workspace_id, id, completed_at FROM jobs WHERE status = 'completed'
+       ORDER BY completed_at DESC NULLS LAST, id DESC LIMIT ${KNOWN_VALUE_SAMPLE}
+     ), recent AS (
+       SELECT v.template_id, v.field_id, v.text_norm, v.text_value FROM recent_jobs j
+       CROSS JOIN LATERAL (
+         SELECT template_id, field_id, text_norm, text_value FROM job_field_values
+         WHERE (workspace_id, job_id) = (j.workspace_id, j.id)
+           AND data_type = 'string' AND value_state = 'value' AND length(text_value) <= ${KNOWN_VALUE_CHARACTERS}
+         ORDER BY field_id LIMIT ${KNOWN_VALUE_SAMPLE}
+       ) v
        ORDER BY j.completed_at DESC NULLS LAST, j.id DESC, v.field_id LIMIT ${KNOWN_VALUE_SAMPLE}
      ), counted AS (
        SELECT template_id, field_id, MIN(text_value COLLATE "C") AS value, COUNT(*) AS uses

@@ -61,7 +61,26 @@ test("only the current processing lease can commit results after failover", asyn
       jobId, attempt: original.attempt, claimedAt: submittedAt, claimToken: original.claim_token,
     })).not.toBeNull();
     expect(await second.claim("job", 1)).toEqual([]);
-    expect((await second.renew([original.claim_token])).size).toBe(0);
+
+    const locked = Promise.withResolvers<void>();
+    const unlock = Promise.withResolvers<void>();
+
+    const workspaceLock = admin.transaction(async (db) => {
+      await db.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+      locked.resolve();
+      await unlock.promise;
+    });
+
+    try {
+      await Promise.race([locked.promise, workspaceLock]);
+      await admin.transaction(async (db) => {
+        await db.run("SET LOCAL lock_timeout = '250ms'");
+        expect((await second.renew([original.claim_token])).size).toBe(0);
+      });
+    } finally {
+      unlock.resolve();
+      await workspaceLock;
+    }
 
     await admin.run("UPDATE jobs SET lease_expires_at = clock_timestamp() + interval '2 seconds' WHERE id = $1", jobId);
     expect((await first.renew([original.claim_token])).get(original.claim_token)).toBeGreaterThan(performance.now() + 2_000);

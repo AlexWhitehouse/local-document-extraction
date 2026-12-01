@@ -1,4 +1,4 @@
-import { testProductQueries, type TestProductLocation } from "./testing/productDatabaseFixture";
+import { testProductQueries, withTestProductDatabase, type TestProductLocation } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect, test } from "bun:test";
 
@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { JsonValue } from "../../shared/json";
-import { indexedFieldValue } from "./jobFieldValueIndex";
+import { indexedFieldValue, readPostgresSearchCatalog } from "./jobFieldValueIndex";
 import type { FieldDefinition } from "./lib/types";
+import type { PostgresDatabase } from "./postgresConnection";
 
 type IndexRow = {
   job_id: string;
@@ -203,6 +204,28 @@ test("the catalogue lists active Templates' current fields with frequent short t
           ],
         },
       ],
+    });
+  });
+});
+
+test("the catalogue can limit its recent jobs using the completion-order index", async () => {
+  await withWorkspaceStore(async (_store, location) => {
+    await withTestProductDatabase(location, async (db) => {
+      // Make the available plan visible on the empty test schema.
+      await db.run("SET LOCAL enable_seqscan = off");
+      const plans: string[] = [];
+
+      const explain: PostgresDatabase["all"] = async (sql, ...parameters) => {
+        if (sql.includes("FROM ranked")) {
+          const rows = await db.all<{ "QUERY PLAN": string }>(`EXPLAIN (COSTS OFF) ${sql}`, ...parameters);
+          plans.push(...rows.map((row) => row["QUERY PLAN"]));
+        }
+
+        return db.all(sql, ...parameters);
+      };
+
+      await readPostgresSearchCatalog({ ...db, all: explain });
+      expect(plans.join("\n")).toMatch(/Limit\n\s+->\s+Index Only Scan using idx_jobs_completed_id/);
     });
   });
 });

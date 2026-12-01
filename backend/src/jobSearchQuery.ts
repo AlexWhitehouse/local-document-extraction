@@ -74,9 +74,6 @@ type ResolvedCondition = FieldCondition & { data_type: string; field_name: strin
 
 const VALUE = "v.value_state = 'value'";
 
-/** Above every valid UTF-8 continuation, so `[prefix, prefix + MAX)` bounds every string starting with prefix. */
-const MAX_CHARACTER = "\u{10FFFF}";
-
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
@@ -121,14 +118,11 @@ function valuePredicate(condition: ResolvedCondition): Clause {
       case "contains":
         return { sql: `${VALUE} AND v.text_norm LIKE ? ESCAPE '\\'`, parameters: [`%${escapeLike(text)}%`] };
       case "starts_with":
-        return {
-          sql: `${VALUE} AND v.text_norm >= ? AND v.text_norm < ? AND v.text_norm LIKE ? ESCAPE '\\'`,
-          parameters: [text, `${text}${MAX_CHARACTER}`, `${escapeLike(text)}%`],
-        };
+        return { sql: `${VALUE} AND v.text_norm LIKE ? ESCAPE '\\'`, parameters: [`${escapeLike(text)}%`] };
       case "ends_with":
         return { sql: `${VALUE} AND v.text_norm LIKE ? ESCAPE '\\'`, parameters: [`%${escapeLike(text)}`] };
       case "is":
-        return { sql: `${VALUE} AND v.text_norm = ?`, parameters: [text] };
+        return { sql: `${VALUE} AND md5(v.text_norm) = md5(?::text) AND v.text_norm = ?`, parameters: [text, text] };
       case "is_not":
         return { sql: `${VALUE} AND v.text_norm <> ?`, parameters: [text] };
       default:
