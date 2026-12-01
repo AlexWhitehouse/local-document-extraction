@@ -158,7 +158,6 @@ export type DocumentProcessingStore = {
     expectedSourceFileKey: string | null;
     retainedObjectKey?: string | null;
     uploads?: { objectKey: string; destinationId: string; byteSize: number }[];
-    updatedAt: string;
   }): boolean;
   materializePacketChild(input: {
     packetId: string;

@@ -182,12 +182,11 @@ test("interrupted working Source publications are reconciled by exact key after 
   const lease = registry.acquire({ workspaceId, mode: "create" })!;
   const { store } = lease;
   const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
-  let now = startedAt;
   const objects = new Set(["committed"]);
   let failDelete = true;
 
   const retention = createLocalSourceFileRetention({
-    now: () => now,
+    now: () => startedAt,
     productStoreRegistry: registry,
     sourceFileStore: {
       async delete(key) {
@@ -199,10 +198,10 @@ test("interrupted working Source publications are reconciled by exact key after 
   });
 
   try {
-    const at = new Date(now).toISOString();
+    const at = new Date(startedAt).toISOString();
 
     for (const sourceFileKey of ["interrupted", "committed", "never-committed"]) {
-      await store.prepareWorkingSourcePublication({ jobId, sourceFileKey, startedAt: at });
+      await store.prepareWorkingSourcePublication({ jobId, sourceFileKey });
     }
 
     await store.createTemplate({ templateId: "template", name: "Test", description: null, fields: [], createdAt: at });
@@ -210,13 +209,18 @@ test("interrupted working Source publications are reconciled by exact key after 
       jobId, templateId: "template", templateVersion: 1, sourceFileKey: "committed",
       sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1, submittedAt: at,
     });
-    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed", committedAt: at })).toBe(false);
-    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed", committedAt: at })).toBe(true);
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed" })).toBe(false);
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed" })).toBe(true);
+
+    // Even a worker with a clock far ahead cannot claim a publication before the database deadline.
+    expect(await store.claimSourceFileCleanup({ jobId, sourceFileKey: "interrupted", cleanedAt: "2099-01-01T00:00:00.000Z" })).toBe(false);
 
     // An ambiguous PUT can arrive after an eager cleanup removed the key.
     await retention.run();
     objects.add("interrupted");
-    now += 16 * 60_000;
+    await testProductQueries({ stateDirectory, workspaceId }).run(
+      "UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'",
+    );
     await retention.run();
     expect(objects.has("interrupted")).toBe(true);
     failDelete = false;

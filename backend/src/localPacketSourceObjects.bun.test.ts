@@ -26,7 +26,7 @@ test("packet upload recovery links accepted originals and deletes only abandoned
   const manifest = createLocalSourceObjectManifest(db);
   await manifest.prepare({ objectKey: "packet-accepted", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt_accepted" });
   await manifest.prepare({ objectKey: "packet-abandoned", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt_abandoned" });
-  await db.admin.run("UPDATE source_object_manifest SET created_at=$1", at);
+  await db.admin.run("UPDATE source_object_manifest SET created_at = $1::text, prepared_at = $1::text::timestamptz", at);
   let releases = 0;
 
   const registry = {
@@ -71,7 +71,7 @@ test("an unreadable packet database is not evidence that its original is orphane
   const db = await database();
   const manifest = createLocalSourceObjectManifest(db);
   await manifest.prepare({ objectKey: "packet", destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "w", ownerKind: "packet", ownerId: "pkt" });
-  await db.admin.run("UPDATE source_object_manifest SET created_at=$1", at);
+  await db.admin.run("UPDATE source_object_manifest SET created_at = $1::text, prepared_at = $1::text::timestamptz", at);
   let deletes = 0;
 
   const registry = {
