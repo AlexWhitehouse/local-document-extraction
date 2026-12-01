@@ -365,6 +365,7 @@ const localSourceFiles = createInstallationSourceFiles({
   stateDirectory,
   configuration: s3SourceStorage,
   namespace: sourceNamespace,
+  useLegacyStaging: () => machineState?.legacy_staging_required ?? true,
   protectPublication: (workspaceId, key, put) => protectInstallationSourcePublication(applicationPostgres, workspaceId, key, put),
   protectDelete: (key, remove) => protectInstallationObjectDelete(maintenancePostgres.db, key, remove),
   queueDeletes: (keys) => queueInstallationObjectDeletes(maintenancePostgres.db, keys),

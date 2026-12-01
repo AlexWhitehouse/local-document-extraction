@@ -1,3 +1,4 @@
+import { isInstallationStagingKey } from "../backend/src/installationSourceKeys";
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
@@ -45,7 +46,7 @@ export async function snapshotObjectReferences(db: PostgresDatabase, prefix: str
   for (const { key } of working) {
     if (key.endsWith("/source.retained")) continue;
 
-    if (!key.startsWith("workspaces/")) throw new Error("Invalid working Source reference in the snapshot.");
+    if (!key.startsWith("workspaces/") && !isInstallationStagingKey(key)) throw new Error("Invalid working Source reference in the snapshot.");
 
     keys.add(prefix + key);
 

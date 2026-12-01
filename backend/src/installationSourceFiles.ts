@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
+import { installationStagingPrefix, isInstallationStagingKey } from "./installationSourceKeys";
 import { writeBoundedSourceStream } from "./sourceFileStreams";
 import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
@@ -14,7 +15,7 @@ const ID = /^[a-zA-Z0-9_-]+$/;
 
 const WORKING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/working\/jobs\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/source\.[a-z]+$/;
 
-const STAGING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/staging\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
+const LEGACY_STAGING_KEY = /^workspaces\/[a-zA-Z0-9_-]+\/staging\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
 
 export function createInstallationSourceFiles({
   configuration,
@@ -22,6 +23,7 @@ export function createInstallationSourceFiles({
   stateDirectory,
   protectDelete = async (_key, remove) => await remove(),
   queueDeletes,
+  useLegacyStaging = () => false,
   protectPublication = async (_workspaceId, _key, put) => await put(),
   cacheBytes = 512 * 1024 * 1024,
 }: {
@@ -31,6 +33,7 @@ export function createInstallationSourceFiles({
   cacheBytes?: number;
   protectDelete?: (key: string, remove: () => Promise<void>) => Promise<void>;
   queueDeletes?: (keys: string[]) => Promise<void>;
+  useLegacyStaging?: () => boolean;
   protectPublication?: (workspaceId: string, key: string, put: () => Promise<void>) => Promise<void>;
 }): LocalSourceFileStore & {
   objects: ReturnType<typeof createS3SourceObjectStore>;
@@ -47,7 +50,7 @@ export function createInstallationSourceFiles({
   const active = join(stateDirectory, SOURCE_ACTIVE_DIRECTORY);
 
   const qualified = (key: string) => {
-    if (!WORKING_KEY.test(key) && !STAGING_KEY.test(key)) throw new Error("Invalid installation Source key");
+    if (!WORKING_KEY.test(key) && !LEGACY_STAGING_KEY.test(key) && !isInstallationStagingKey(key)) throw new Error("Invalid installation Source key");
 
     return prefix + key;
   };
@@ -56,8 +59,10 @@ export function createInstallationSourceFiles({
 
   const workspaceScope = (workspaceId: string) => `workspaces/${identifier(workspaceId)}/`;
 
+  const stagingScope = (workspaceId: string) => installationStagingPrefix + identifier(workspaceId) + "/";
+
   const assertWorkspaceKey = (key: string, workspaceId: string) => {
-    if (!key.startsWith(workspaceScope(workspaceId))) throw new SourceObjectMissingError();
+    if (!key.startsWith(workspaceScope(workspaceId)) && !key.startsWith(stagingScope(workspaceId))) throw new SourceObjectMissingError();
     qualified(key);
   };
 
@@ -239,7 +244,8 @@ export function createInstallationSourceFiles({
     },
     staging: {
       put: async ({ workspaceId, purpose, file, mimeType }) => {
-        const key = `workspaces/${identifier(workspaceId)}/staging/${identifier(purpose)}/${crypto.randomUUID()}`;
+        const scope = useLegacyStaging() ? workspaceScope(workspaceId) + "staging/" : stagingScope(workspaceId);
+        const key = `${scope}${identifier(purpose)}/${crypto.randomUUID()}`;
         await writeSource(key, file, mimeType);
 
         return key;
@@ -250,14 +256,27 @@ export function createInstallationSourceFiles({
     async sweepStaging(runItem = runUnclaimedScheduledItem, signal) {
       const cutoff = Date.now() - 24 * 60 * 60_000;
 
-      for await (const item of objects.list(prefix + "workspaces/")) {
-        signal?.throwIfAborted();
-        const key = item.key.slice(prefix.length);
+      async function sweep(relative: string) {
+        for await (const item of objects.list(prefix + relative)) {
+          signal?.throwIfAborted();
+          const key = item.key.slice(prefix.length);
 
-        if (STAGING_KEY.test(key) && Date.parse(item.lastModified ?? "") < cutoff) {
-          const workspaceId = key.split("/")[1]!;
-          await runItem(key, () => remove(key, workspaceId));
+          if ((isInstallationStagingKey(key) || LEGACY_STAGING_KEY.test(key)) && Date.parse(item.lastModified ?? "") < cutoff) {
+            const workspaceId = key.split("/")[1]!;
+            await runItem(key, () => remove(key, workspaceId));
+          }
         }
+      }
+
+      await sweep(installationStagingPrefix);
+
+      const workspaces = prefix + "workspaces/";
+
+      for await (const scope of objects.listPrefixes(workspaces)) {
+        signal?.throwIfAborted();
+        const workspaceId = scope.slice(workspaces.length, -1);
+
+        if (ID.test(workspaceId)) await sweep(workspaceScope(workspaceId) + "staging/");
       }
     },
     resolveProcessingSource,
@@ -304,6 +323,7 @@ export function createInstallationSourceFiles({
       const workspace = workspaceScope(workspaceId);
       await erasePrefix(workspace + "working/", run);
       await erasePrefix(workspace + "staging/", run);
+      await erasePrefix(stagingScope(workspaceId), run);
       await run(() => eraseWorkspaceCache(workspaceId));
     },
     open,

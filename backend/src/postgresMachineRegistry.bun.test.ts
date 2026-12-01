@@ -28,8 +28,12 @@ test("registry tracks readiness and keeps managed and recently active machines d
     expect.objectContaining({ id: idle, update_required: true }),
   ]));
   expect(await registry.readiness(active, release)).toEqual({
-    maintenance: false, registered: true, draining: false, release_supported: true,
+    maintenance: false, registered: true, draining: false, release_supported: true, legacy_staging_required: false,
   });
+  await admin.run("UPDATE installation_runtime SET oldest_supported_release = 'v1.0.0', legacy_staging_release = 'v1.0.0'");
+  expect(await registry.readiness(active, release)).toMatchObject({ legacy_staging_required: true });
+  await admin.run("UPDATE installation_runtime SET oldest_supported_release = 'v1.1.0'");
+  expect(await registry.readiness(active, release)).toMatchObject({ legacy_staging_required: false });
   await registry.drain(active);
   expect(await registry.readiness(active, release)).toMatchObject({ draining: true });
   await registry.register({ id: active, address: "active.example.test", name: "Replacement", release });

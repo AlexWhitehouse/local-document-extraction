@@ -281,5 +281,12 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
            (NEW.status, NEW.selected_pages, NEW.exclusions_json, NEW.template_id, NEW.source_name, NEW.created_at)
          ) EXECUTE FUNCTION mark_workspace_cost_dirty()`,
     ],
+  }, {
+    version: 50,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE installation_runtime ADD COLUMN legacy_staging_release text",
+      "UPDATE installation_runtime SET legacy_staging_release = schema_release",
+    ],
   }];
 }

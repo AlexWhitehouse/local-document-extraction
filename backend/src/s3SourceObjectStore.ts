@@ -143,6 +143,16 @@ export function createS3SourceObjectStore(
         continuationToken = page.nextContinuationToken;
       } while (continuationToken);
     },
+    listPrefixes: async function* (prefix: string) {
+      let continuationToken: string | undefined;
+
+      do {
+        const page = await withDeadline("list", client.list({ prefix, continuationToken, delimiter: "/" }), readDeadlineMs);
+
+        for (const item of page.commonPrefixes ?? []) yield item.prefix;
+        continuationToken = page.nextContinuationToken;
+      } while (continuationToken);
+    },
     put: async ({ key, file, mimeType }: Parameters<SourceObjectStore["put"]>[0]) => {
       if (writeObject) {
         const status = await withDeadline("upload", writeObject({ key, file, mimeType, deadlineMs: writeDeadlineMs }), writeDeadlineMs);

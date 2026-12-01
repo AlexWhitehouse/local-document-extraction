@@ -77,6 +77,7 @@ type ListedObject = { key: string; size: number; eTag?: string; lastModified?: s
 
 function parseObjectListing(xml: string) {
   const contents: ListedObject[] = [];
+  const commonPrefixes: { prefix: string }[] = [];
   const parser = new SaxesParser({ xmlns: true });
   const path: string[] = [];
   let fields = new Map<string, string>();
@@ -86,7 +87,7 @@ function parseObjectListing(xml: string) {
   parser.on("opentag", ({ local }) => {
     path.push(local);
 
-    if (local === "Contents" && path.length === 2) fields = new Map();
+    if ((local === "Contents" || local === "CommonPrefixes") && path.length === 2) fields = new Map();
   });
   parser.on("text", (value) => {
     const field = path.join("/");
@@ -110,6 +111,11 @@ function parseObjectListing(xml: string) {
 
         if (lastModified !== undefined) item.lastModified = lastModified;
         contents.push(item);
+      } else if (local === "CommonPrefixes") {
+        const prefix = fields.get("ListBucketResult/CommonPrefixes/Prefix");
+
+        if (prefix === undefined) throw new Error("An S3 listing entry is missing its common prefix.");
+        commonPrefixes.push({ prefix });
       } else if (local === "EncodingType") {
         encoded = fields.get("ListBucketResult/EncodingType") === "url";
       } else if (local === "NextContinuationToken") {
@@ -124,9 +130,11 @@ function parseObjectListing(xml: string) {
 
   if (encoded) {
     for (const item of contents) item.key = decodeURIComponent(item.key);
+
+    for (const item of commonPrefixes) item.prefix = decodeURIComponent(item.prefix);
   }
 
-  return { contents, nextContinuationToken };
+  return { contents, commonPrefixes, nextContinuationToken };
 }
 
 export function createManagedS3ObjectClient(configuration: S3SourceStorageConfiguration, readDeadlineMs: number, writeDeadlineMs: number) {
@@ -178,8 +186,12 @@ export function createManagedS3ObjectClient(configuration: S3SourceStorageConfig
 
       return { size, type: response.headers.get("content-type") ?? "application/octet-stream" };
     },
-    async list({ prefix, continuationToken }: { prefix: string; continuationToken: string | undefined }) {
+    async list({ prefix, continuationToken, delimiter }: {
+      prefix: string; continuationToken: string | undefined; delimiter?: string;
+    }) {
       const query = new URLSearchParams({ "list-type": "2", "encoding-type": "url", prefix });
+
+      if (delimiter) query.set("delimiter", delimiter);
 
       if (continuationToken) query.set("continuation-token", continuationToken);
       const response = await request("GET", { query: query.toString(), signal: AbortSignal.timeout(readDeadlineMs) });
