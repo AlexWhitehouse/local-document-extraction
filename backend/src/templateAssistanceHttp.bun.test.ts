@@ -6,7 +6,7 @@ import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
-import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
+import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { retainedObjectKey, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";
 import { createTemplateHttpFixture } from "./testing/templateHttpFixture";
@@ -403,6 +403,7 @@ test("remote evidence releases its read slot after a failed open, a probe and an
   const namespace = await manifest.namespace();
   const key = retainedObjectKey({ prefix: "", namespace, workspaceId: "workspace_a", jobId: "job_a", mimeType: "image/png" });
   let missing = true;
+  let opens = 0;
   const reading = Promise.withResolvers<void>();
   let streams = 0;
   let cancellations = 0;
@@ -423,6 +424,8 @@ test("remote evidence releases its read slot after a failed open, a probe and an
       put: async () => {},
       delete: async () => {},
       open: async () => {
+        opens += 1;
+
         if (missing) throw new SourceObjectMissingError();
 
         return {
@@ -444,10 +447,20 @@ test("remote evidence releases its read slot after a failed open, a probe and an
     }),
   });
 
+  await database.seedWorkspaces("workspace_a");
+  await manifest.prepare({
+    objectKey: key,
+    destinationId: INSTALLATION_DESTINATION_ID,
+    workspaceId: "workspace_a",
+    ownerKind: "job",
+    ownerId: "job_a",
+  });
   const f = await fixture({ sourceObjects });
   await f.seedJob("job_a", 12, true, true, f.store, key);
+  await manifest.link({ objectKey: key, workspaceId: "workspace_a" });
   const input = { jobId: "job_a", useRetainedSource: true };
   expect((await f.submit(input)).status).toBe(404);
+  expect(opens).toBe(1);
   missing = false;
   expect(await (await f.get("/job_a")).json()).toMatchObject({ source_available: true });
   expect(streams).toBe(0);
