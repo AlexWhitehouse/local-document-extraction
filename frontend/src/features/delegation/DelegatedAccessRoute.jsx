@@ -18,6 +18,7 @@ const TITLES = { "mcp-connect": "Connect app", "mcp-approval": "Approval request
 export function DelegatedAccessRoute({
   route,
   configuration,
+  maintenanceOptions,
   createAuthClient,
   createDelegatedAuthClient,
   toast,
@@ -47,7 +48,7 @@ export function DelegatedAccessRoute({
   const oauthQuery = isConnect ? oauthQueryFromSearch(search) : "";
 
   const requests = useMemo(() => {
-    const { request } = createAppRuntimeCore({ apiBase: "/v1", toast });
+    const { request } = createAppRuntimeCore({ apiBase: "/v1", toast, ...maintenanceOptions });
 
     // An ended session shows the sign-in form again; the page reloads once it is back.
     return createDelegationRequests(async (path, options) => {
@@ -59,7 +60,7 @@ export function DelegatedAccessRoute({
         throw error;
       }
     });
-  }, [toast, refetch]);
+  }, [toast, refetch, maintenanceOptions]);
 
   const { authScreen } = useAuthProfileController({
     toast,

@@ -37,10 +37,10 @@ export function TemplateContextList({
         emptyMessage="No templates yet."
         emptyAction={
           <>
-            <Button type="button" onClick={() => onCreateTemplate()}>
+            <Button type="button" requiresWrite onClick={() => onCreateTemplate()}>
               Create template
             </Button>
-            <Button type="button" variant="secondary" onClick={() => onAutoGenerateTemplate()}>
+            <Button type="button" variant="secondary" requiresWrite onClick={() => onAutoGenerateTemplate()}>
               Generate from a sample
             </Button>
           </>

@@ -3,6 +3,10 @@ import { isString } from "../../../../shared/json.ts";
 
 const RECONNECT_DELAY_MS = 1000;
 
+const MAX_RETRY_DELAY_MS = 30_000;
+
+const DOCUMENT_POLL_INTERVAL_MS = 30_000;
+
 const ACCESS_REVALIDATION_RETRY_MS = 3000;
 
 const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_DELAY_MS = 150;
@@ -22,16 +26,17 @@ export function useWorkspaceLiveUpdates({
   onEvaluationDocumentChanged,
 }) {
   const normalizedWorkspaceId = String(workspaceId || "").trim();
-  const canOpenLiveUpdates = hasApiAccess && Boolean(normalizedWorkspaceId) && typeof WebSocket !== "undefined";
+  const canUseWorkspace = hasApiAccess && Boolean(normalizedWorkspaceId);
 
   const scope = useMemo(
-    () => ({ apiBase, workspaceId: normalizedWorkspaceId, sessionId, canOpenLiveUpdates }),
-    [apiBase, normalizedWorkspaceId, sessionId, canOpenLiveUpdates],
+    () => ({ apiBase, workspaceId: normalizedWorkspaceId, sessionId, canUseWorkspace }),
+    [apiBase, normalizedWorkspaceId, sessionId, canUseWorkspace],
   );
 
   const [connection, setConnection] = useState(null);
   const connectionStatus = connection?.scope === scope ? connection.status : "connecting";
   const waitingToReconnect = connectionStatus === "waiting";
+  const socketOpen = connectionStatus === "open";
   const liveUpdatesPaused = waitingToReconnect || connectionStatus === "reconnecting";
   const lifetimeRef = useRef(null);
   const documentSubscriber = useRef(null);
@@ -59,11 +64,16 @@ export function useWorkspaceLiveUpdates({
   useLayoutEffect(() => {
     const lifetime = {
       reconnectTimer: null,
+      reconnectAttempts: 0,
       revalidateAfterReconnect: false,
       capacityRefreshTimer: null,
       lastCapacityRefreshAt: 0,
       accessRevalidationPending: false,
-      lastAccessRevalidationAt: null,
+      accessRetryTimer: null,
+      accessRetryAttempts: 0,
+      accessCheckNeeded: false,
+      documentsNeedRefresh: false,
+      socketOpen: false,
     };
 
     lifetimeRef.current = lifetime;
@@ -71,6 +81,7 @@ export function useWorkspaceLiveUpdates({
     return () => {
       lifetimeRef.current = null;
       window.clearTimeout(lifetime.reconnectTimer);
+      window.clearTimeout(lifetime.accessRetryTimer);
       window.clearTimeout(lifetime.capacityRefreshTimer);
     };
   }, [scope]);
@@ -110,24 +121,70 @@ export function useWorkspaceLiveUpdates({
     }, delay);
   }, []);
 
-  const revalidateAccess = useCallback(() => {
-    const lifetime = lifetimeRef.current;
-    const revalidate = callbacks.current?.onWorkspaceAccessRevalidation;
-
-    if (!lifetime || !revalidate || lifetime.accessRevalidationPending) return;
-    cancelCapacityRefresh(lifetime);
-    lifetime.lastAccessRevalidationAt = Date.now();
-    lifetime.lastCapacityRefreshAt = lifetime.lastAccessRevalidationAt;
-    lifetime.accessRevalidationPending = true;
-    Promise.resolve(revalidate())
-      .catch(() => {})
-      .finally(() => {
-        lifetime.accessRevalidationPending = false;
-      });
+  const refreshDocuments = useCallback((lifetime) => {
+    if (lifetime.accessRevalidationPending) {
+      lifetime.documentsNeedRefresh = true;
+    } else {
+      documentSubscriber.current?.scheduleRefresh();
+    }
   }, []);
 
+  const revalidateAccess = useCallback(function checkAccess() {
+    const lifetime = lifetimeRef.current;
+    const current = callbacks.current;
+
+    if (!lifetime || !current?.onWorkspaceAccessRevalidation || current.isWorkspaceDeletionInProgress) return;
+    lifetime.accessCheckNeeded = true;
+
+    if (lifetime.accessRevalidationPending || lifetime.accessRetryTimer !== null) return;
+    cancelCapacityRefresh(lifetime);
+    lifetime.lastCapacityRefreshAt = Date.now();
+    lifetime.accessRevalidationPending = true;
+    lifetime.accessCheckNeeded = false;
+
+    async function run() {
+      try {
+        await current.onWorkspaceAccessRevalidation();
+
+        if (lifetime.socketOpen) lifetime.accessRetryAttempts = 0;
+      } catch {
+        lifetime.accessCheckNeeded = true;
+      }
+
+      if (lifetimeRef.current !== lifetime) return;
+      lifetime.accessRevalidationPending = false;
+
+      if (lifetime.documentsNeedRefresh) {
+        lifetime.documentsNeedRefresh = false;
+        refreshDocuments(lifetime);
+      }
+
+      const delay = retryDelay(ACCESS_REVALIDATION_RETRY_MS, lifetime.accessRetryAttempts++);
+
+      lifetime.accessRetryTimer = window.setTimeout(() => {
+        lifetime.accessRetryTimer = null;
+
+        if (lifetime.accessCheckNeeded || !lifetime.socketOpen) checkAccess();
+      }, delay);
+    }
+
+    void run();
+  }, [refreshDocuments]);
+
+  // Poll slowly until the socket can deliver updates again, including when WebSocket is unavailable.
   useEffect(() => {
-    if (!scope.canOpenLiveUpdates || waitingToReconnect) return;
+    if (!scope.canUseWorkspace || socketOpen) return;
+    const lifetime = lifetimeRef.current;
+
+    const timer = window.setInterval(() => {
+      if (lifetimeRef.current === lifetime) refreshDocuments(lifetime);
+    }, DOCUMENT_POLL_INTERVAL_MS);
+
+    return () => window.clearInterval(timer);
+  }, [scope, socketOpen, refreshDocuments]);
+
+  useEffect(() => {
+    if (!scope.canUseWorkspace || waitingToReconnect || typeof WebSocket === "undefined") return;
     const lifetime = lifetimeRef.current;
     const socket = new WebSocket(createWorkspaceLiveUpdateUrl(scope.apiBase, scope.workspaceId));
     let active = true;
@@ -137,26 +194,25 @@ export function useWorkspaceLiveUpdates({
     socket.onopen = () => {
       if (!isCurrent()) return;
       opened = true;
+      lifetime.socketOpen = true;
+      lifetime.reconnectAttempts = 0;
+      lifetime.accessRetryAttempts = 0;
+      lifetime.accessCheckNeeded = false;
       setConnection({ scope, status: "open" });
       void callbacks.current.onModelConfigurationInvalidation?.();
 
       if (lifetime.revalidateAfterReconnect) {
         lifetime.revalidateAfterReconnect = false;
-        void documentSubscriber.current?.refresh();
+        refreshDocuments(lifetime);
       }
     };
 
     const scheduleReconnect = (event) => {
       if (!isCurrent()) return;
-      const failedReconnect = lifetime.revalidateAfterReconnect && !opened;
-      const lastCheck = lifetime.lastAccessRevalidationAt;
+      lifetime.socketOpen = false;
+      lifetime.accessCheckNeeded = true;
 
-      if (!callbacks.current.isWorkspaceDeletionInProgress && (
-        event?.code === 1008 ||
-        (failedReconnect && (lastCheck === null || Date.now() - lastCheck >= ACCESS_REVALIDATION_RETRY_MS))
-      )) {
-        revalidateAccess();
-      }
+      if (event?.code === 1008 || (!opened && lifetime.revalidateAfterReconnect)) revalidateAccess();
 
       active = false;
       lifetime.revalidateAfterReconnect = true;
@@ -165,7 +221,7 @@ export function useWorkspaceLiveUpdates({
         if (lifetimeRef.current !== lifetime) return;
         lifetime.reconnectTimer = null;
         setConnection({ scope, status: "reconnecting" });
-      }, event?.code === 1012 ? 0 : RECONNECT_DELAY_MS);
+      }, retryDelay(RECONNECT_DELAY_MS, lifetime.reconnectAttempts++));
     };
 
     socket.onclose = scheduleReconnect;
@@ -181,13 +237,13 @@ export function useWorkspaceLiveUpdates({
         void callbacks.current.onModelConfigurationInvalidation?.();
       }
 
-      if (invalidationReasons.includes("workspace_access")) {
-        if (!callbacks.current.isWorkspaceDeletionInProgress) revalidateAccess();
+      if (invalidationReasons.includes("workspace_access")) revalidateAccess();
+
+      if (lifetime.accessRevalidationPending || lifetime.accessCheckNeeded) {
+        if (revalidateWorkspace || revalidateJobs || jobs.length) lifetime.documentsNeedRefresh = true;
 
         return;
       }
-
-      if (lifetime.accessRevalidationPending) return;
 
       if (revalidateWorkspace) callbacks.current.onEvaluationLibraryRevalidation?.();
 
@@ -195,7 +251,7 @@ export function useWorkspaceLiveUpdates({
         scheduleCapacityRefresh();
       }
 
-      if (revalidateWorkspace || revalidateJobs) void documentSubscriber.current?.refresh();
+      if (revalidateWorkspace || revalidateJobs) refreshDocuments(lifetime);
       documentSubscriber.current?.receive(jobs);
     };
 
@@ -203,7 +259,7 @@ export function useWorkspaceLiveUpdates({
       active = false;
       socket.close();
     };
-  }, [scope, waitingToReconnect, revalidateAccess, scheduleCapacityRefresh]);
+  }, [scope, waitingToReconnect, revalidateAccess, scheduleCapacityRefresh, refreshDocuments]);
 
   return {
     subscribeToDocuments,
@@ -211,8 +267,15 @@ export function useWorkspaceLiveUpdates({
     resetCapacityRefresh,
     revalidateAccess,
     shouldUseLiveUpdates: connectionStatus === "open",
-    liveUpdatesPaused,
+    liveUpdatesPaused: liveUpdatesPaused || (canUseWorkspace && typeof WebSocket === "undefined"),
   };
+}
+
+function retryDelay(base, attempts) {
+  const delay = Math.min(MAX_RETRY_DELAY_MS, base * 2 ** attempts);
+  const jitter = Math.random() * 0.25;
+
+  return Math.round(delay < MAX_RETRY_DELAY_MS ? Math.min(MAX_RETRY_DELAY_MS, delay * (1 + jitter)) : delay * (1 - jitter));
 }
 
 function cancelCapacityRefresh(lifetime) {

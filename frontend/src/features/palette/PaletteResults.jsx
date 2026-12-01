@@ -237,11 +237,11 @@ function BulkActions({ targets, total, onBulk }) {
         Export {exportCount}
       </Button>
       {failed ? (
-        <Button variant="secondary" size="sm" onClick={() => onBulk("retry")}>
+        <Button variant="secondary" size="sm" requiresWrite onClick={() => onBulk("retry")}>
           Try {failed} failed again
         </Button>
       ) : null}
-      <Button variant="secondary" size="sm" disabled={!ready} onClick={() => onBulk("delete")}>
+      <Button variant="secondary" size="sm" disabled={!ready} requiresWrite onClick={() => onBulk("delete")}>
         Delete…
       </Button>
       <Button variant="secondary" size="sm" onClick={() => onBulk("open")}>

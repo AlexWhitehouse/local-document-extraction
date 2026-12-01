@@ -66,7 +66,7 @@ function EmptyWorkspace({ canUploadDocuments, onUploadDocument, onOpenWorkspace 
         <StateNotice
           title="Upload your first document"
           message="PDF, PNG, JPG or WEBP files."
-          action={<Button onClick={onUploadDocument}>Upload documents</Button>}
+          action={<Button requiresWrite onClick={onUploadDocument}>Upload documents</Button>}
         />
       ) : (
         <StateNotice
@@ -214,6 +214,7 @@ function DocumentDetail({
             size="sm"
             className="document-improve-template"
             title={`Open ${improvable.name || "the template"} with the assistant and this document’s results`}
+            requiresWrite
             onClick={() => onImproveTemplate(selectedDocument)}
           >
             <AssistantIcon />

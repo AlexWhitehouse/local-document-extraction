@@ -217,7 +217,7 @@ export function TemplateTags({
                       >
                         Cancel rename
                       </Button>
-                      <Button type="submit" size="sm" disabled={busy || !name.trim()}>
+                      <Button type="submit" requiresWrite size="sm" disabled={busy || !name.trim()}>
                         Save tag name
                       </Button>
                     </div>
@@ -250,6 +250,7 @@ export function TemplateTags({
                         variant="danger-text"
                         aria-label={`Delete ${tag.name}`}
                         disabled={busy}
+                        requiresWrite
                         onClick={() => remove(tag)}
                       >
                         Delete

@@ -106,6 +106,7 @@ export function TemplateGenerationModal({
           <Button
             type="button"
             disabled={isGenerating || !hasApiAccess || !file || (hasUnsavedChanges && !confirmed)}
+            requiresWrite
             onClick={onGenerate}
           >
             {isGenerating ? "Generating…" : error ? "Try again" : "Generate template"}

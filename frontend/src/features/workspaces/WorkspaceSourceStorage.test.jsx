@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceSourceStorage } from "./WorkspaceSourceStorage.jsx";
 import {
@@ -8,6 +8,7 @@ import {
   useWorkspaceSourceStorage,
 } from "./useWorkspaceSourceStorage.js";
 import { getActionToast } from "../../lib/toastNotifications.js";
+import { unsavedEditLabels } from "../../lib/unsavedChanges.js";
 import { describeError } from "../../lib/describeError.js";
 import { formatSize, MOVE_POLL_MS } from "./useWorkspaceSourceStorageMove.js";
 
@@ -148,6 +149,49 @@ const type = (label, value) => fireEvent.change(screen.getByLabelText(label), { 
 const lastBody = (api, kind) => JSON.parse(api.calls(kind).at(-1)[1].body);
 
 describe("Workspace original document storage", () => {
+  it("validates and guards unsaved repair keys and locks other storage actions while saving", async () => {
+    const repair = { id: "retired", bucket: "older-originals", region: "eu-west-2", revision: 3, retired: true };
+    const another = { ...repair, id: "archived", bucket: "oldest-originals" };
+
+    const api = storageApi(storageRecord(savedOverride, { credential_repairs: [repair, another] }), moveSummary({
+      movable: 3,
+      locations: [installationLocation, { ...installationLocation, id: repair.id, is_target: false, originals: 3 }],
+    }));
+
+    const repairResponse = Promise.withResolvers();
+    const original = api.request.getMockImplementation();
+
+    api.request.mockImplementation((path, options) => path.includes("?repair=") ? repairResponse.promise : original(path, options));
+    renderPanel(api);
+    const prompt = await screen.findByText(/Enter the access keys for older-originals/);
+    const repairSection = within(prompt.closest(".ui-callout"));
+
+    fireEvent.click(repairSection.getByRole("button", { name: "Re-enter access keys" }));
+    const save = repairSection.getByRole("button", { name: "Save access keys" });
+
+    expect(save.closest("form").noValidate).toBe(true);
+    fireEvent.click(save);
+    expect(screen.getByText("Enter the access key ID.")).toBeTruthy();
+    expect(document.activeElement).toBe(repairSection.getByLabelText("Access key ID"));
+    fireEvent.change(repairSection.getByLabelText("Access key ID"), { target: { value: "test-id" } });
+    fireEvent.change(repairSection.getByLabelText("Secret access key"), { target: { value: "test-secret" } });
+    expect(unsavedEditLabels()).toEqual(["Access keys for older-originals"]);
+
+    fireEvent.click(save);
+    expect(repairSection.getByRole("button", { name: "Saving…" }).disabled).toBe(true);
+
+    for (const name of ["Edit", "Test", "Use default storage", "Move to current location…", "Re-enter access keys"]) {
+      expect(screen.getByRole("button", { name }).disabled).toBe(true);
+    }
+
+    expect(api.request).toHaveBeenCalledWith(
+      expect.stringContaining("?repair=retired"), expect.objectContaining({ method: "PUT" }),
+    );
+    await act(async () => repairResponse.resolve(response(storageRecord(savedOverride, { credential_repairs: [another] }))));
+    expect(unsavedEditLabels()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Edit" }).disabled).toBe(false);
+  });
+
   it("summarises a saved Workspace bucket without exposing its keys", async () => {
     const api = storageApi(storageRecord(savedOverride, { previous_locations_pending: 2 }));
     renderPanel(api);

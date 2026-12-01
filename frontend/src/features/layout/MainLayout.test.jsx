@@ -96,12 +96,35 @@ describe("MainLayout upload and connectivity", () => {
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
+  it("updates the existing live region inside the layout and disables document uploads during maintenance", () => {
+    const args = {
+      activePage: "documents",
+      counts: {},
+      onNavigate: vi.fn(),
+      onUploadDocument: vi.fn(),
+    };
+
+    const { rerender } = render(<MainLayout {...args}><p>Existing document</p></MainLayout>);
+    const status = screen.getByRole("status");
+
+    expect(status.textContent).toBe("");
+    rerender(<MainLayout {...args} maintenance><p>Existing document</p></MainLayout>);
+    expect(screen.getByRole("status")).toBe(status);
+    expect(screen.getByRole("main").contains(status)).toBe(true);
+    expect(status.textContent).toContain("Maintenance in progress");
+    expect(screen.getByRole("button", { name: "Upload documents" }).disabled).toBe(true);
+    expect(screen.getByText("Existing document")).toBeTruthy();
+    rerender(<MainLayout {...args}><p>Existing document</p></MainLayout>);
+    expect(status.textContent).toBe("");
+    expect(screen.getByRole("button", { name: "Upload documents" }).disabled).toBe(false);
+  });
+
   it("shows the paused live-updates banner only for a sustained outage, until the socket reconnects", () => {
     vi.useFakeTimers();
     const { rerender } = renderWith({ liveUpdatesPaused: true });
 
     // A brief reconnect stays silent.
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
     act(() => vi.advanceTimersByTime(4000));
     expect(screen.getByRole("status").textContent).toBe("Live updates paused, reconnecting…");
 
@@ -110,7 +133,7 @@ describe("MainLayout upload and connectivity", () => {
         <p>Page</p>
       </MainLayout>,
     );
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status").textContent).toBe("");
   });
 
   it("shows an offline banner from the browser's network events and clears it when back online", () => {
@@ -123,7 +146,7 @@ describe("MainLayout upload and connectivity", () => {
 
       Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => true });
       fireEvent(window, new Event("online"));
-      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByRole("status").textContent).toBe("");
     } finally {
       if (original) Object.defineProperty(window.navigator, "onLine", original);
       else delete window.navigator.onLine;

@@ -14,7 +14,7 @@ import {
   UploadIcon,
   WorkspaceIcon,
 } from "./Icons.jsx";
-import "./ConnectivityBanner.css";
+import { ConnectivityBanner } from "./ConnectivityBanner.jsx";
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "studio.sidebarCollapsed";
 
@@ -59,6 +59,7 @@ export function MainLayout({
   isUploadDisabled,
   isModelSetupRequired = false,
   liveUpdatesPaused = false,
+  maintenance = false,
   onNavigate,
   navigationHref,
   onUploadDocument,
@@ -80,11 +81,13 @@ export function MainLayout({
   const liveUpdatesOutage = useSustained(liveUpdatesPaused, LIVE_UPDATE_BANNER_DELAY_MS);
   const contextDrawer = useContextDrawer(Boolean(contextSidebar));
 
-  const connectivityMessage = !isOnline
-    ? "You're offline"
-    : liveUpdatesOutage
-      ? "Live updates paused, reconnecting…"
-      : "";
+  const connectivityMessage = maintenance
+    ? "Maintenance in progress. You can view existing documents. Changes will resume when maintenance ends."
+    : !isOnline
+      ? "You're offline"
+      : liveUpdatesOutage
+        ? "Live updates paused, reconnecting…"
+        : "";
 
   const uploadButton = (
     <button
@@ -93,7 +96,7 @@ export function MainLayout({
       data-tour="upload-open"
       aria-disabled={isModelSetupRequired ? "true" : undefined}
       title={isSidebarCollapsed ? undefined : isModelSetupRequired ? MODEL_SETUP_MESSAGE : undefined}
-      disabled={isUploadDisabled}
+      disabled={maintenance || isUploadDisabled}
       onClick={isModelSetupRequired ? () => onNavigate("workspace") : onUploadDocument}
     >
       <span className="sidebar-upload-icon" aria-hidden="true">
@@ -211,11 +214,7 @@ export function MainLayout({
         ) : null}
 
         <main ref={mainRef} className={`main-content ${contentClassName}`}>
-          {connectivityMessage ? (
-            <div role="status" className="connectivity-banner">
-              {connectivityMessage}
-            </div>
-          ) : null}
+          <ConnectivityBanner message={connectivityMessage} />
           {impersonationSlot}
           {children}
         </main>

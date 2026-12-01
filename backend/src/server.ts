@@ -565,6 +565,7 @@ const application = createLocalApplication({
   evaluations: localEvaluations,
   modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
+  installationStatus: machineRegistry.installationStatus,
   diagnostics: async () => {
     const snapshot = {
       goProcessor: await goProcessor.diagnostics().catch(() => ({})),

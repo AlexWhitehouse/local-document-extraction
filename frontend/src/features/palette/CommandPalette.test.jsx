@@ -1,3 +1,4 @@
+import { MaintenanceContext } from "../../lib/maintenance";
 import React, { useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -930,6 +931,17 @@ describe("CommandPalette review regressions", () => {
     expect(context.navigate).toHaveBeenCalledWith("/workspaces/w1/documents");
     await paletteClosed();
   });
+});
+
+it("keeps document search available and disables write commands during maintenance", () => {
+  render(
+    <MaintenanceContext.Provider value>
+      <CommandPalette context={createContext()} />
+    </MaintenanceContext.Provider>,
+  );
+
+  expect(screen.getByRole("option", { name: /Upload documents/ }).getAttribute("aria-disabled")).toBe("true");
+  expect(screen.getByRole("option", { name: /Find documents/ }).getAttribute("aria-disabled")).not.toBe("true");
 });
 
 describe("CommandPalette in the app", () => {

@@ -61,6 +61,7 @@ const NO_SOURCE_STORAGE: LocalSourceStorageConfiguration = {
 export function createLocalApplication({
   auth,
   diagnostics,
+  installationStatus,
   evaluationDocuments,
   evaluations,
   jobPageSize = DEFAULT_JOB_PAGE_SIZE,
@@ -92,6 +93,7 @@ export function createLocalApplication({
   evaluationDocuments?: { handle(request: Request): Promise<Response> };
   auth?: LocalAuth;
   diagnostics?: () => JsonObject | Promise<JsonObject>;
+  installationStatus?: () => Promise<JsonObject>;
   jobPageSize?: number;
   maxSourceFileBytes?: number;
   maxJsonRequestBytes?: number;
@@ -218,6 +220,23 @@ export function createLocalApplication({
       if (diagnostics) health.diagnostics = await diagnostics();
 
       return Response.json(health);
+    }
+
+    if (request.method === "GET" && pathname === "/v1/admin/installation" && auth && installationStatus) {
+      const headers = { "cache-control": "no-store" };
+
+      try {
+        const session = await auth.getSession(request);
+
+        if (!session) return errorResponse(401, "unauthorized", "Authentication required", headers);
+
+        if (session.role !== "admin" || session.impersonatedBy)
+          return errorResponse(403, "forbidden", "Application admin access is required", headers);
+
+        return Response.json(await installationStatus(), { headers });
+      } catch {
+        return errorResponse(503, "machine_unavailable", "Installation status is temporarily unavailable", headers);
+      }
     }
 
     const costsMatch = pathname.match(/^\/v1\/workspaces\/([^/]+)\/costs\/(overview|documents|export)(?:\/([^/]+))?$/);

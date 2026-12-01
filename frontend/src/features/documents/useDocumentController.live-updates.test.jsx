@@ -1,5 +1,5 @@
 import React from "react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useDocumentController } from "./useDocumentController";
 import { useWorkspaceLiveUpdates } from "../workspaces/useWorkspaceLiveUpdates.js";
@@ -14,6 +14,8 @@ async function answerDialog(name) {
 }
 
 describe("Workspace live updates with Document reconciliation", () => {
+  beforeEach(() => vi.spyOn(Math, "random").mockReturnValue(0));
+
   it("shows workspace status totals when only the first 50 documents are loaded", async () => {
     installWebSocketStub();
     const jobs = Array.from({ length: 50 }, (_, i) => ({ job_id: `job_${i}`, status: "completed" }));
@@ -586,56 +588,34 @@ describe("Workspace live updates with Document reconciliation", () => {
     expect(onWorkspaceCapacityRefresh).not.toHaveBeenCalled();
   });
 
-  it("blocks useful live update effects until Workspace access revalidation succeeds", async () => {
-    const WebSocketStub = installWebSocketStub();
-    let resolveAccessRevalidation;
-
-    const accessRevalidation = new Promise((resolve) => {
-      resolveAccessRevalidation = resolve;
-    });
-
-    const onWorkspaceCapacityRefresh = vi.fn(() => accessRevalidation);
+  it("refreshes the list for jobs that arrive while workspace access is being checked", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const access = Promise.withResolvers();
+    const onWorkspaceAccessRevalidation = vi.fn(() => access.promise);
     const job = processingJob();
+    const completed = completedUpdate("2026-05-06T12:04:00.000Z");
+    const request = vi.fn(async () => jobList([job]));
+    const { controller } = renderController({ request, onWorkspaceAccessRevalidation, initialWorkspace: seeded(job) });
 
-    const { controller } = renderController({
-      request: vi.fn(async () => jobList([job])),
-      onWorkspaceCapacityRefresh,
-      initialWorkspace: { jobHistory: [job] },
-    });
+    await act(async () => sockets[0].onopen());
+    request.mockClear();
+    act(() => sockets[0].onmessage(liveMessage(
+      invalidation("workspace_access"),
+      lifecycle(completed),
+    )));
+    act(() => sockets[0].onmessage(liveMessage(lifecycle(completed))));
+    expect(onWorkspaceAccessRevalidation).toHaveBeenCalledOnce();
+    expect(findDocument(controller(), job.job_id)).toMatchObject({ status: "processing" });
+    expect(request).not.toHaveBeenCalled();
 
-    await waitFor(() => {
-      expect(WebSocketStub.instances).toHaveLength(1);
-      expect(findDocument(controller(), "job_processing_1")).toMatchObject({ status: "processing" });
-    });
-
-    await act(async () => {
-      WebSocketStub.instances[0].onmessage(liveMessage(invalidation("workspace_access")));
-      await Promise.resolve();
-    });
-    expect(onWorkspaceCapacityRefresh).toHaveBeenCalledOnce();
-
-    act(() => {
-      WebSocketStub.instances[0].onmessage(liveMessage(lifecycle(completedUpdate("2026-05-06T12:03:00.000Z"))));
-    });
-
-    expect(findDocument(controller(), "job_processing_1")).toMatchObject({ status: "processing" });
-
-    await act(async () => {
-      resolveAccessRevalidation();
-      await accessRevalidation;
-      await Promise.resolve();
-    });
-
-    act(() => {
-      WebSocketStub.instances[0].onmessage(liveMessage(lifecycle(completedUpdate("2026-05-06T12:04:00.000Z"))));
-    });
-
-    await waitFor(() => {
-      expect(findDocument(controller(), "job_processing_1")).toMatchObject({
-        status: "completed",
-        completed_at: "2026-05-06T12:04:00.000Z",
-      });
-    });
+    request.mockImplementation(async () => jobList([completed]));
+    await act(async () => access.resolve());
+    await act(() => vi.advanceTimersByTimeAsync(149));
+    expect(request).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(request.mock.calls.filter(([path]) => path === "/jobs")).toHaveLength(1);
+    expect(findDocument(controller(), job.job_id)).toMatchObject({ status: "completed" });
   });
 
   it("ignores malformed and unknown live update events while applying valid job events", async () => {
@@ -832,7 +812,8 @@ describe("Workspace live updates with Document reconciliation", () => {
     expect(documentIds()).toEqual(["job_newer_1", "job_processing_1", "job_older_1"]);
   });
 
-  it.each([{ code: 1012, delay: 0 }, { code: 1006, delay: 1000 }])("revalidates over HTTP after reconnecting from close code $code", async ({ code, delay }) => {
+  it.each([1012, 1006])("jitters reconnects and refreshes after close code %s", async (code) => {
+    vi.mocked(Math.random).mockReturnValue(0.5);
     vi.useFakeTimers();
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
@@ -848,13 +829,16 @@ describe("Workspace live updates with Document reconciliation", () => {
       act(() => {
         WebSocketStub.instances[0].onclose({ code });
       });
-      await act(() => vi.advanceTimersByTimeAsync(delay));
+      await act(() => vi.advanceTimersByTimeAsync(1124));
+      expect(WebSocketStub.instances).toHaveLength(1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
 
       expect(WebSocketStub.instances).toHaveLength(2);
       expect(request).not.toHaveBeenCalled();
       act(() => {
         WebSocketStub.instances[1].onopen();
       });
+      await act(() => vi.advanceTimersByTimeAsync(150));
       expect(request).toHaveBeenCalledWith("/jobs", { method: "GET" });
       expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(1);
       act(() => {
@@ -878,36 +862,75 @@ describe("Workspace live updates with Document reconciliation", () => {
     }
   });
 
-  it("revalidates access over HTTP when a reconnect cannot open", async () => {
+  it("backs off failed handshakes up to 30 seconds and resets after an open", async () => {
     vi.useFakeTimers();
     const { instances: sockets } = installWebSocketStub();
 
-    const revalidate = vi.fn()
-      .mockRejectedValueOnce(new Error("Offline"))
-      .mockResolvedValue(undefined);
+    renderController();
+    await act(async () => sockets[0].onopen());
 
-    renderController({ onWorkspaceAccessRevalidation: revalidate });
-    act(() => sockets[0].onopen());
-    act(() => sockets[0].onclose({ code: 1006 }));
-    await act(() => vi.advanceTimersByTimeAsync(1000));
-
-    expect(sockets).toHaveLength(2);
-    expect(revalidate).not.toHaveBeenCalled();
-    await act(async () => {
-      sockets[1].onerror();
-      sockets[1].onclose({ code: 1006 });
-    });
-    expect(revalidate).toHaveBeenCalledOnce();
-
-    for (const index of [2, 3, 4]) {
-      await act(() => vi.advanceTimersByTimeAsync(1000));
+    for (const [index, delay] of [1000, 2000, 4000, 8000, 16_000, 30_000, 30_000].entries()) {
       act(() => sockets[index].onclose({ code: 1006 }));
+      await act(() => vi.advanceTimersByTimeAsync(delay - 1));
+      expect(sockets).toHaveLength(index + 1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(sockets).toHaveLength(index + 2);
     }
 
-    expect(revalidate).toHaveBeenCalledTimes(2);
+    await act(async () => sockets[7].onopen());
+    act(() => sockets[7].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(sockets).toHaveLength(9);
   });
 
-  it("revalidates over HTTP when the server restores its PostgreSQL listener", async () => {
+  it("backs off access checks independently from reconnect attempts", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const revalidate = vi.fn(async () => { throw new Error("Offline"); });
+
+    renderController({ onWorkspaceAccessRevalidation: revalidate });
+    await act(async () => sockets[0].onopen());
+    act(() => sockets[0].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(revalidate).not.toHaveBeenCalled();
+    await act(async () => sockets[1].onerror());
+    expect(revalidate).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(sockets).toHaveLength(3);
+    expect(revalidate).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    act(() => sockets[2].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(5999));
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(revalidate).toHaveBeenCalledTimes(3);
+  });
+
+  it("polls an idle document list when the socket cannot open and stops polling when it opens", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+    const request = vi.fn(async () => jobList([]));
+
+    renderController({ request });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    request.mockClear();
+
+    act(() => sockets[0].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    await act(() => vi.advanceTimersByTimeAsync(29_149));
+    expect(request).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(request.mock.calls.filter(([path]) => path === "/jobs")).toHaveLength(1);
+    await act(async () => sockets[1].onopen());
+    await act(() => vi.advanceTimersByTimeAsync(150));
+    request.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("debounces a burst of both live revalidate event types for 150 milliseconds", async () => {
+    vi.useFakeTimers();
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
     const onModelConfigurationInvalidation = vi.fn();
@@ -919,9 +942,13 @@ describe("Workspace live updates with Document reconciliation", () => {
 
     await act(async () => {
       WebSocketStub.instances[0].onmessage(liveMessage({ type: "workspace_live_revalidate" }));
+      WebSocketStub.instances[0].onmessage(liveMessage({ type: "extraction_jobs_revalidate" }));
+      WebSocketStub.instances[0].onmessage(liveMessage({ type: "extraction_jobs_revalidate" }));
     });
-
-    expect(request).toHaveBeenCalledWith("/jobs", { method: "GET" });
+    await act(() => vi.advanceTimersByTimeAsync(149));
+    expect(request).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(request.mock.calls.filter(([path]) => path === "/jobs")).toHaveLength(1);
     expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(1);
     expect(WebSocketStub.instances).toHaveLength(1);
   });

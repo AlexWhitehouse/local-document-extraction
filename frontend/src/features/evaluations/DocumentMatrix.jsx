@@ -113,6 +113,7 @@ function CandidateHead({
           title={run.title}
           icon={PlayIcon}
           disabled={run.disabled}
+          requiresWrite
           onClick={run.onClick}
         />
       </div>

@@ -7,6 +7,8 @@ export function parseAppRoute(pathname) {
 
   if (pathname === "/admin") return { page: "admin" };
 
+  if (pathname === "/admin/installation") return { page: "admin", adminView: "installation" };
+
   if (pathname === "/connected-apps") return { page: "connected-apps" };
 
   if (pathname === "/mcp/connect") return { page: "mcp-connect", delegated: true };
@@ -85,8 +87,9 @@ export function appPath({
   packetId,
   invitationId,
   costTab,
+  adminView,
 } = {}) {
-  if (page === "admin") return "/admin";
+  if (page === "admin") return adminView === "installation" ? "/admin/installation" : "/admin";
 
   if (page === "connected-apps") return "/connected-apps";
 

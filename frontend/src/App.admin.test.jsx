@@ -108,6 +108,72 @@ describe("Application admin page gate", () => {
     expect(authClientMock.listUsers).not.toHaveBeenCalled();
   });
 
+  it("opens the read-only Installation view and retries load errors", async () => {
+    currentSession = sessionForRole("admin");
+
+    const installation = vi.fn()
+      .mockImplementationOnce(() => Response.json({ error: { code: "unexpected_error" } }, { status: 500 }))
+      .mockImplementationOnce(() => Response.json({
+        maintenance: true,
+        move_state: "moving",
+        machines: [{
+          id: "machine-id", name: "Processing A", release: "3.0.0",
+          last_seen_at: "2026-12-01T10:00:00.000Z", draining: true, update_required: false,
+        }],
+        scheduled_export: { last_run_failed: true, last_success_at: "2026-11-30T18:00:00.000Z" },
+      }));
+
+    globalThis.fetch = vi.fn((url) => url === "/v1/admin/installation" ? installation() : mockWorkspaceFetch(url));
+    window.history.replaceState(null, "", "/admin");
+    const user = userEvent.setup();
+
+    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    await user.click(screen.getByRole("tab", { name: "Installation" }));
+    expect(window.location.pathname).toBe("/admin/installation");
+    expect(screen.getByRole("heading", { name: "Installation" })).toBeTruthy();
+    expect(await screen.findByText("Couldn't load installation status.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Move in progress")).toBeTruthy();
+    expect(screen.getByText("In progress")).toBeTruthy();
+    expect(screen.getByText("Last run reported an error")).toBeTruthy();
+    const row = within(screen.getByRole("row", { name: /Processing A/ }));
+
+    expect(row.getByText("Draining")).toBeTruthy();
+    expect(row.getByText("3.0.0")).toBeTruthy();
+    expect(row.getByText((_, node) => node?.dateTime === "2026-12-01T10:00:00.000Z")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Account list" })).toBeNull();
+    expect(globalThis.fetch.mock.calls.filter(([url]) => url === "/v1/admin/installation").map(([, options]) => options.method)).toEqual(["GET", "GET"]);
+  });
+
+  it("does not request installation state when a regular user opens a direct link", async () => {
+    window.history.replaceState(null, "", "/admin/installation");
+    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    expect(await screen.findByRole("heading", { name: "Page unavailable" })).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "Installation" })).toBeNull();
+    expect(globalThis.fetch).not.toHaveBeenCalledWith("/v1/admin/installation", expect.anything());
+  });
+
+  it("pauses signed-in writes immediately after a maintenance response and keeps navigation usable", async () => {
+    const request = vi.fn((url, options) => options?.method === "PATCH"
+      ? Promise.resolve(Response.json({ error: { code: "maintenance" } }, { status: 503 }))
+      : mockWorkspaceFetch(url));
+
+    globalThis.fetch = request;
+    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    const user = userEvent.setup();
+    const name = await screen.findByRole("textbox", { name: "Workspace name" });
+
+    await user.type(name, " renamed");
+    await user.click(screen.getByRole("button", { name: "Save name" }));
+    expect(await screen.findByText(/Maintenance in progress/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save name" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Create workspace" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Upload documents" }).disabled).toBe(true);
+    expect(request.mock.calls.filter(([, options]) => options?.method === "PATCH")).toHaveLength(1);
+    await user.click(screen.getByRole("link", { name: /Documents/ }));
+    expect(window.location.pathname.endsWith("/documents")).toBe(true);
+  });
+
   it("shows Application admins an Admin sidebar item with no count badge", async () => {
     currentSession = sessionForRole("admin");
 

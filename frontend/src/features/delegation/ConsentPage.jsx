@@ -297,12 +297,14 @@ function ConsentForm({
             pending={isDenying}
             pendingLabel="Denying…"
             disabled={busy || isImpersonating}
+            requiresWrite
             onClick={() => void runDeny()}
           >
             Deny
           </Button>
           <Button
             type="submit"
+            requiresWrite
             pending={isAllowing}
             pendingLabel="Connecting…"
             disabled={busy || isImpersonating || !workspaces.length || !callback}

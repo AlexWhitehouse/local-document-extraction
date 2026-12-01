@@ -1,4 +1,6 @@
 import React from "react";
+import { useMaintenance } from "../../lib/maintenance";
+import { ConnectivityBanner } from "../layout/ConnectivityBanner.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import "./delegation.css";
@@ -6,6 +8,8 @@ import "./delegation.css";
 // The focused card for pages an MCP client links to: consent, approvals and uploads.
 // It keeps the sign-in screen's frame, without the Studio sidebar or Workspace context.
 export function DelegatedCard({ eyebrow, title, description, status, children }) {
+  const maintenance = useMaintenance();
+
   return (
     <div className="auth-shell">
       <section className="auth-card delegated-card" aria-label={title}>
@@ -17,6 +21,7 @@ export function DelegatedCard({ eyebrow, title, description, status, children })
           </div>
           {description ? <p>{description}</p> : null}
         </div>
+        <ConnectivityBanner message={maintenance ? "Changes are paused during maintenance." : ""} />
         {children}
         <p className="delegated-footer">
           <a href="/">Open Studio</a>
@@ -33,7 +38,7 @@ export function DelegatedSignedInAs({ account, disabled, onSignOut }) {
       <span>
         Signed in as <b>{account}</b>
       </span>
-      <Button variant="text" disabled={disabled} onClick={onSignOut}>
+      <Button variant="text" disabled={disabled} requiresWrite onClick={onSignOut}>
         Use another account
       </Button>
     </p>

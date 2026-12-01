@@ -142,7 +142,7 @@ function ConnectionRow({ connection, descriptors, onDisconnect }) {
       <td>{formatDateTime(connection.created_at)}</td>
       <td>{formatDateTime(connection.last_used_at)}</td>
       <td className="connected-app-actions">
-        <Button variant="danger-text" size="sm" aria-label={`Disconnect ${name}`} onClick={onDisconnect}>
+        <Button variant="danger-text" size="sm" aria-label={`Disconnect ${name}`} requiresWrite onClick={onDisconnect}>
           Disconnect
         </Button>
       </td>

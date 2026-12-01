@@ -1,6 +1,7 @@
 import { unmetAccountPasswordRequirements } from "../../../../shared/accountPasswordPolicy.ts";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isString } from "../../../../shared/json.ts";
+import { describeError } from "../../lib/describeError";
 import { createNotifier, defaultToast } from "../../lib/notify";
 import { useAsyncAction } from "../ui/useAsyncAction";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
@@ -297,10 +298,10 @@ export function useAuthProfileController({
       });
 
       if (result?.error) {
-        throw new Error(result.error.message || "Google sign in failed");
+        throw authFailure(result.error, "Google sign in failed");
       }
-    } catch {
-      notify("auth.googleSignIn", "failure", { retry: () => void signInWithGoogle() });
+    } catch (error) {
+      notify("auth.googleSignIn", "failure", error.code === "maintenance" ? { error } : { error, retry: () => void signInWithGoogle() });
       setIsStartingGoogleSignIn(false);
     }
   }
@@ -324,7 +325,7 @@ export function useAuthProfileController({
       });
 
       if (result?.error) {
-        throw new Error(result.error.message || "Account password reset request failed");
+        throw authFailure(result.error, "Account password reset request failed");
       }
 
       notify("auth.requestPasswordReset", "success", {
@@ -332,8 +333,10 @@ export function useAuthProfileController({
         ...MUST_ACT_TOAST,
       });
       switchAuthMode("signin");
-    } catch {
-      notify("auth.requestPasswordReset", "failure", { retry: () => void runRequestAccountPasswordReset() });
+    } catch (error) {
+      notify("auth.requestPasswordReset", "failure", error.code === "maintenance" ? { error } : {
+        error, retry: () => void runRequestAccountPasswordReset(),
+      });
     }
   }
 
@@ -564,10 +567,16 @@ function getResetLinkSentMessage(email, mailDelivery) {
 
 // Keeps Better Auth's error code, so invite-only refusals map on the code rather than the wording.
 function authFailure(error, fallback) {
-  return Object.assign(new Error(error.message || fallback), { code: isString(error.code) ? error.code : "" });
+  const code = error.error?.code || error.code;
+
+  return Object.assign(new Error(error.error?.message || error.message || fallback), {
+    code: isString(code) ? code : "",
+    status: error.status,
+  });
 }
 
 function getSignInFailure(error, mailDelivery) {
+  if (error.status === 503 || error.code === "maintenance") return { message: describeError(error) };
   const accessMessage = getAccessMessage(error.code);
 
   if (accessMessage) return { message: accessMessage, ...MUST_ACT_TOAST };
@@ -588,6 +597,7 @@ function getSignInFailure(error, mailDelivery) {
 }
 
 function getSignUpFailure(error) {
+  if (error.status === 503 || error.code === "maintenance") return { message: describeError(error) };
   const accessMessage = getAccessMessage(error.code);
 
   if (accessMessage) return { message: accessMessage, ...MUST_ACT_TOAST };

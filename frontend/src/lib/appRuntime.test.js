@@ -1,6 +1,6 @@
 import { createDocumentRequestAdapter } from "../features/documents/documentRequestAdapter.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createAppRuntimeCore, createWorkspaceRequestLayer } from "./appRuntime.js";
+import { createAppRuntimeCore, createAuthTransport, createWorkspaceRequestLayer } from "./appRuntime.js";
 
 describe("app runtime requests", () => {
   beforeEach(() => {
@@ -139,7 +139,7 @@ describe("app runtime requests", () => {
       .mockResolvedValueOnce(
         new Response("<html>Proxy error</html>", {
           status: 502,
-          headers: { "x-error-code": "proxy_error" },
+          headers: { "x-error-code": "proxy_error", "content-type": "text/html" },
         }),
       );
 
@@ -156,5 +156,72 @@ describe("app runtime requests", () => {
       code: null,
       details: null,
     });
+  });
+
+  it.each(["2", "Tue, 01 Dec 2026 20:00:02 GMT"])("retries a GET once after Retry-After %s", async (retryAfter) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T20:00:00.000Z"));
+
+    const unavailable = () => Response.json({ error: { code: "export_capacity_unavailable" } }, {
+      status: 503, headers: { "Retry-After": retryAfter },
+    });
+
+    globalThis.fetch = vi.fn().mockImplementation(async () => unavailable());
+    const { request } = createAppRuntimeCore({ apiBase: "/v1" });
+    const result = expect(request("/jobs")).rejects.toMatchObject({ code: "export_capacity_unavailable" });
+
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("signals maintenance before retrying a GET and pauses writes while preserving read actions", async () => {
+    vi.useFakeTimers();
+    let active = false;
+
+    const onMaintenance = vi.fn(() => { active = true; });
+    const { request } = createAppRuntimeCore({ apiBase: "/v1", onMaintenance, isMaintenanceActive: () => active });
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ error: { code: "maintenance" } }, {
+        status: 503, headers: { "Retry-After": "15" },
+      }))
+      .mockImplementation(async () => Response.json({ jobs: [] }));
+
+    const controller = new AbortController();
+    const result = expect(request("/jobs", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onMaintenance).toHaveBeenCalledOnce();
+    await expect(request("/templates", { method: "POST" })).rejects.toMatchObject({ code: "maintenance" });
+    await expect(request("/mcp/sources/test")).rejects.toMatchObject({ code: "maintenance" });
+    expect(fetch).toHaveBeenCalledOnce();
+    await expect(request("/jobs/search", { method: "POST" })).resolves.toEqual({ jobs: [] });
+    await expect(request("/jobs/export", { method: "POST" })).resolves.toEqual({ jobs: [] });
+    controller.abort();
+    await result;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry a POST and observes maintenance from Better Auth", async () => {
+    let active = false;
+
+    globalThis.fetch = vi.fn(async () => Response.json({ error: { code: "maintenance" } }, { status: 503 }));
+
+    const authFetch = createAuthTransport({
+      onMaintenance: () => { active = true; },
+      isMaintenanceActive: () => active,
+    });
+
+    const first = await authFetch("/api/auth/sign-in/email", { method: "POST" });
+
+    expect(first.status).toBe(503);
+    expect(active).toBe(true);
+    const second = await authFetch("/api/auth/sign-in/email", { method: "POST" });
+
+    expect(second.status).toBe(503);
+    expect(fetch).toHaveBeenCalledOnce();
   });
 });
