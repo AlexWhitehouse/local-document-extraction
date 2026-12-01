@@ -112,6 +112,35 @@ async function packetStatus(path: TestProductLocation) {
   return await database.get<{ status: string; error_code: string | null }>("SELECT status, error_code FROM document_packets WHERE id = 'packet'");
 }
 
+test("bulk retry updates the batch in one statement and preserves request order", async () => {
+  const { store, stateDirectory } = await harness();
+  const { admin } = testProductDatabase(stateDirectory);
+  const jobIds = Array.from({ length: 12 }, (_, index) => `batch-${index}`);
+
+  for (const jobId of jobIds) await failedJob(store, jobId);
+  await admin.run(`
+    CREATE TABLE retry_statements (marker boolean);
+    CREATE FUNCTION count_retry_statements() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+    BEGIN
+      INSERT INTO retry_statements VALUES (true);
+      RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER count_retry_statements AFTER UPDATE ON jobs
+      FOR EACH STATEMENT EXECUTE FUNCTION count_retry_statements()
+  `);
+
+  const result = await store.retryFailedExtractionJobs({ jobIds: [jobIds[0]!, "missing", ...jobIds], retriedAt: at(3) });
+
+  expect(result.retried.map(({ job_id }) => job_id)).toEqual(jobIds);
+  expect(result.skipped).toEqual([
+    { job_id: "missing", reason: "not_found" },
+    { job_id: jobIds[0], reason: "not_failed" },
+  ]);
+  expect(await admin.get("SELECT count(*)::integer AS statements FROM retry_statements")).toEqual({ statements: 1 });
+});
+
 test("bulk retry replays the whole database transaction after deadlock and serialization failures", async () => {
   const { store, stateDirectory } = await harness();
   const { admin } = testProductDatabase(stateDirectory);
