@@ -182,6 +182,8 @@ Supply these environment variables to the migration job and every machine. Use t
 
 `document-extraction migrate` initializes PostgreSQL and applies pending migrations under an advisory lock. Run it for the release you intend to deploy, then start app machines with `document-extraction run`. Installation settings are loaded from PostgreSQL. The migration job seeds those settings when it creates a fresh installation, and `document-extraction config set` changes them on an installed machine.
 
+PostgreSQL allows five minutes per migration statement and five seconds per lock acquisition. A timed-out migration rolls back. Retry after the blocking transaction ends. Runtime statements have a nine-second PostgreSQL deadline and a ten-second client deadline.
+
 The app listens on port 8787 by default. Remote machines detect the network interface to advertise and listen on all interfaces by default. Use `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` for a specific load balancer-facing bind and `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` for the private address published in `status`. Both take a hostname or IP address without a port. Use `PORT` to override 8787.
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.

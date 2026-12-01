@@ -47,10 +47,12 @@ export function createPostgresPool(
     onIdleError = () => console.warn("An idle PostgreSQL connection was lost."),
     ca,
     idleTransactionTimeoutMillis,
+    lockTimeoutMillis = idleTransactionTimeoutMillis === undefined ? undefined : 3_000,
     expectedRole,
   }: {
     max?: number; connectionTimeoutMillis?: number; queryTimeoutMillis?: number;
-    onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number; expectedRole?: string;
+    onIdleError?: (error: Error) => void; ca?: string; idleTransactionTimeoutMillis?: number;
+    lockTimeoutMillis?: number; expectedRole?: string;
   } = {},
 ) {
   // Explicit URL options take precedence over ambient PGOPTIONS.
@@ -59,8 +61,13 @@ export function createPostgresPool(
 
   // Release locks from a frozen client even when its socket is still open, and
   // bound the caller's wait when PostgreSQL is still executing the holder's query.
-  const timeouts = idleTransactionTimeoutMillis === undefined ? ""
-    : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis} -c lock_timeout=3000`;
+  const statementTimeoutMillis = queryTimeoutMillis - Math.min(1_000, Math.floor(queryTimeoutMillis / 2));
+
+  const timeouts = [
+    ` -c statement_timeout=${statementTimeoutMillis}`,
+    lockTimeoutMillis === undefined ? "" : ` -c lock_timeout=${lockTimeoutMillis}`,
+    idleTransactionTimeoutMillis === undefined ? "" : ` -c idle_in_transaction_session_timeout=${idleTransactionTimeoutMillis}`,
+  ].join("");
 
   connection.searchParams.set("options", options + timeouts);
   let ssl;
@@ -826,7 +833,8 @@ export async function runPostgresMigrations(
   target?: InstallationReleaseTarget,
   afterMigrate?: (db: PostgresDatabase) => Promise<void>,
 ) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
+  // Allow five minutes for each DDL statement, but only five seconds for each lock.
+  const pool = createPostgresPool(ownerUrl, { max: 1, queryTimeoutMillis: 301_000, lockTimeoutMillis: 5_000 });
 
   try {
     await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
