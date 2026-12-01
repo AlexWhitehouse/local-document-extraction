@@ -1,4 +1,6 @@
-import { createHash, createHmac, pbkdf2Sync, randomBytes } from "node:crypto";
+import { createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID } from "node:crypto";
+import { symmetricEncrypt } from "better-auth/crypto";
+import { generateExportedKeyPair } from "better-auth/plugins/jwt";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
@@ -577,7 +579,7 @@ export async function openPostgresListener(
   }
 }
 
-export async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
   return transact(pool, "BEGIN", operation);
 }
 
@@ -995,7 +997,7 @@ export async function runPostgresMigrations(
   installationSecret: string,
   migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
   target?: InstallationReleaseTarget,
-  afterMigrate?: (db: PostgresDatabase) => Promise<void>,
+  afterMigrate?: (db: PostgresDatabase, fresh: boolean) => Promise<void>,
   restoreArchive?: string,
 ) {
   // Allow five minutes for each DDL statement, but only five seconds for each lock.
@@ -1117,6 +1119,22 @@ export async function runPostgresMigrations(
 
       const pending = migrations.filter(({ version }) => !versions.has(version));
 
+      const exclusiveRuntime = pending.some((migration) =>
+        "kind" in migration && migration.kind === "expand" && migration.requiresExclusiveRuntime,
+      );
+
+      if (exclusiveRuntime && target && hasRuntime) {
+        const incompatible = await client.query(
+          "SELECT 1 FROM machines WHERE release <> $1 LIMIT 1", [target.release],
+        );
+
+        if (incompatible.rowCount) {
+          throw new Error("Stop and remove machines from older releases before migrating installation provider credentials.");
+        }
+
+        previousRelease = undefined;
+      }
+
       for (const migration of pending) {
         if (!("kind" in migration)) {
           if (migration.version >= firstRollingMigrationVersion) {
@@ -1182,8 +1200,24 @@ export async function runPostgresMigrations(
         );
       }
 
-      await afterMigrate?.(postgresDatabase(client));
+      await afterMigrate?.(postgresDatabase(client), !versions.has(1));
     });
+  } finally {
+    await pool.end();
+  }
+}
+
+export function restrictPostgresInstallationSettings(db: PostgresDatabase, ownerUrl: URL, secret: string) {
+  const role = escapeIdentifier(scopedConnection(ownerUrl, secret).username);
+
+  return db.run(`REVOKE UPDATE ON installation_settings FROM ${role}`);
+}
+
+export async function withPostgresInstallationSettingsWrite<T>(ownerUrl: URL, work: (db: PostgresDatabase) => Promise<T>) {
+  const pool = createPostgresPool(ownerUrl, { max: 1 });
+
+  try {
+    return await transaction(pool, (client) => work(postgresDatabase(client)));
   } finally {
     await pool.end();
   }
@@ -1334,10 +1368,37 @@ export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: st
       `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
       await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
       await client.query(`
+        DELETE FROM "oauthConsent";
+        DELETE FROM "oauthAccessToken";
+        DELETE FROM "oauthRefreshToken";
+        DELETE FROM jwks;
+        DELETE FROM verification;
         DELETE FROM "session";
+        UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ${postgresUtcTimestamp("statement_timestamp()")});
         UPDATE workspace_model_configuration SET credential_reentry_required = true;
         UPDATE source_storage_destinations SET credential_reentry_required = true;
       `);
+
+      // Match Better Auth's encrypted JWK representation before publishing the new credentials.
+      const keys = await generateExportedKeyPair(undefined);
+      const privateKey = await symmetricEncrypt({ key: secret, data: JSON.stringify(keys.privateWebKey) });
+
+      await db.run(`INSERT INTO jwks (id, "publicKey", "privateKey", "createdAt", alg, crv)
+        VALUES ($1, $2, $3, clock_timestamp(), $4, $5)`, randomUUID(), JSON.stringify(keys.publicWebKey),
+      JSON.stringify(privateKey), keys.alg, keys.publicWebKey.crv ?? null);
+
+      if (await db.get(`SELECT 1 FROM pg_attribute WHERE attrelid = 'installation_settings'::regclass
+        AND attname = 'provider_secrets_ciphertext' AND NOT attisdropped`)) {
+        await db.run(`UPDATE installation_settings SET
+          settings = CASE WHEN provider_secrets_ciphertext ? 'GOOGLE_CLIENT_SECRET' AND NOT settings ? 'GOOGLE_CLIENT_SECRET'
+              THEN (settings - 'GOOGLE_CLIENT_ID') || '{"AUTH_GOOGLE_ENABLED":"false","AUTH_EMAIL_PASSWORD_ENABLED":"true"}'::jsonb
+              ELSE settings END
+            || CASE WHEN provider_secrets_ciphertext ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN'
+              THEN '{"EMAIL_PROVIDER":"local"}'::jsonb ELSE '{}'::jsonb END,
+          provider_secrets_ciphertext = '{}'::jsonb WHERE id = 1`);
+        await db.run(`UPDATE installation_settings SET settings = settings - 'CLOUDFLARE_ACCOUNT_ID'
+          WHERE id = 1 AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND settings->>'EMAIL_PROVIDER' = 'local'`);
+      }
     });
   } finally {
     await pool.end();

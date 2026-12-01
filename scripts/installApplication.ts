@@ -7,7 +7,7 @@ import { checkS3Bucket } from "../backend/src/s3Client";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { collectDataConfiguration, createSetupTerminal, generateInstallationSecrets, setupQuestions, shouldPromptForConfiguration } from "./installerConfiguration";
 import { prepareInstallationRestore, restoreInstallationData, withPreparedInstallationExport, type PreparedInstallationExport } from "./installationExport";
-import { askArchivePassphrase, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
+import { askArchivePassphrase, installRecoveryKitTrust, readInstallationRecoveryKit, writeInstallationRecoveryKit } from "./installationRecovery";
 import { installationDataBinaries, prepareScheduledExportTools } from "./installationDataBinaries";
 import { configureExportSchedule } from "./scheduledExportSetup";
 import { postgresMajorToUpgrade, upgradeManagedPostgres } from "./installationPostgresUpgrade";
@@ -140,7 +140,7 @@ async function install() {
 
 async function installPrepared(
   { values, required }: ReturnType<typeof argumentsMap>,
-  importData?: { archive?: PreparedInstallationExport; kit?: Record<string, string>; replaceSecrets?: boolean },
+  importData?: { archive?: PreparedInstallationExport; kit?: Awaited<ReturnType<typeof readInstallationRecoveryKit>>; replaceSecrets?: boolean },
   terminal?: ReturnType<typeof createSetupTerminal>,
 ) {
   const source = resolve(required("--source"));
@@ -325,7 +325,9 @@ async function installPrepared(
         const { archive, kit, replaceSecrets } = importData;
         const environment = machineConfigurationEnvironment();
 
-        const data = kit ?? await collectDataConfiguration({
+        const recovered = kit && await installRecoveryKitTrust(kit, state);
+
+        const data = recovered ?? await collectDataConfiguration({
           state, environment, prompt: terminal, prefix: archive?.metadata.prefix, remoteOnly: replaceSecrets,
         });
 
@@ -333,7 +335,7 @@ async function installPrepared(
           BETTER_AUTH_SECRET: archive.metadata.authSecret,
           MODEL_CREDENTIAL_KEY: archive.metadata.modelCredentialKey,
           DOCUMENT_EXTRACTION_S3_PREFIX: archive.metadata.prefix,
-        } : kit ?? generateInstallationSecrets({});
+        } : recovered ?? generateInstallationSecrets({});
 
         const settings = { ...data, ...secrets };
 

@@ -234,5 +234,11 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
           SELECT 1 FROM mcp_grants g WHERE g.user_id = $1 AND g.id = t."referenceId"
         )`,
     },
+  }, {
+    version: 46,
+    kind: "expand",
+    // Older runtimes require the plaintext fields this migration removes.
+    requiresExclusiveRuntime: true,
+    statements: ["ALTER TABLE installation_settings ADD COLUMN provider_secrets_ciphertext jsonb NOT NULL DEFAULT '{}'"],
   }];
 }

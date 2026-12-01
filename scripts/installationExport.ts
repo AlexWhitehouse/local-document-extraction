@@ -1,3 +1,4 @@
+import { migrateInstallationProviderSettings } from "../backend/src/localInstallationSettings";
 import { createReadStream, createWriteStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -358,6 +359,7 @@ export async function restoreInstallationData(
   verifyInstallationTableCounts(archive.metadata.tables, restoredTables);
   await db.transaction(async (tx) => {
     await tx.run("UPDATE source_storage_installation SET destination = $1 WHERE singleton = 1", identity);
+    await migrateInstallationProviderSettings(tx, { MODEL_CREDENTIAL_KEY: configuration.modelCredentialKey?.toString("hex") }, false);
 
     for (const { version, applied_at: appliedAt } of migrations) {
       await tx.run("INSERT INTO installation_schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",

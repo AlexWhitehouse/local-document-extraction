@@ -19,6 +19,7 @@ export type RollingPostgresMigration = {
 } & ({
   kind: "expand";
   addOperation?: WorkspaceOperation;
+  requiresExclusiveRuntime?: true;
   replaceOperation?: WorkspaceOperation;
   replaceIndex?: IndexReplacement;
 } | { kind: "contract"; retirement: string; contractIn: string });

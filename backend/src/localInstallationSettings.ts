@@ -1,8 +1,19 @@
 import { postgresEventPublisher } from "./installationEvents";
 import type { Pool } from "pg";
-import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
-import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
-import { createApplicationPostgresPool, postgresDatabase, transaction, type PostgresMigration } from "./postgresConnection";
+import { isJsonObject, isString, parseJson } from "../../shared/json";
+import { machineConfigurationEnvironment, readLocalConfiguration, readModelCredentialKey, readPostgresConfiguration } from "./localConfiguration";
+import { createApplicationPostgresPool, postgresDatabase, withPostgresInstallationSettingsWrite, type PostgresDatabase, type PostgresMigration } from "./postgresConnection";
+import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
+
+const providerSecretNames = ["GOOGLE_CLIENT_SECRET", "CLOUDFLARE_EMAIL_API_TOKEN"];
+
+function installationSettingsVault(environment: NodeJS.ProcessEnv) {
+  return createWorkspaceCredentialVault({
+    key: readModelCredentialKey(environment) ?? null,
+    purpose: "installation-provider-secret",
+    unavailable: () => new Error("Installation provider credentials are unavailable. Check MODEL_CREDENTIAL_KEY."),
+  });
+}
 
 const liveSettings = new Set([
   "FAILED_SOURCE_RETENTION_MS",
@@ -41,6 +52,7 @@ function settingsFromEnvironment(environment: NodeJS.ProcessEnv) {
   const settings: Record<string, string> = {};
 
   for (const name of names) {
+    if (providerSecretNames.includes(name)) continue;
     const value = environment[name];
 
     if (value !== undefined) settings[name] = value;
@@ -82,20 +94,21 @@ export function installationPublicUrlMigration(environment: NodeJS.ProcessEnv): 
   };
 }
 
-async function readSettings(database: Pick<Pool, "query">, lock = false) {
-  const result = await database.query<{ settings: string }>(
-    `SELECT settings::text FROM installation_settings WHERE id = 1${lock ? " FOR UPDATE" : ""}`,
+async function readSettings(database: PostgresDatabase, lock = false) {
+  const row = await database.get<{ settings: string; ciphertext: string }>(
+    `SELECT settings::text, provider_secrets_ciphertext::text AS ciphertext
+     FROM installation_settings WHERE id = 1${lock ? " FOR UPDATE" : ""}`,
   );
 
-  const row = result.rows[0];
   const stored = row && parseJson(row.settings);
+  const ciphertext = row && parseJson(row.ciphertext);
 
-  if (!isJsonObject(stored)) throw new Error("Installation settings are missing. Run the migrations before starting the app.");
+  if (!isJsonObject(stored) || !isJsonObject(ciphertext)) throw new Error("Installation settings are missing. Run the migrations before starting the app.");
 
-  return stored;
+  return { stored, ciphertext };
 }
 
-function knownSettings(stored: JsonObject) {
+function knownSettings({ stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>, environment: NodeJS.ProcessEnv) {
   const settings: Record<string, string> = {};
 
   for (const [name, value] of Object.entries(stored)) {
@@ -105,7 +118,61 @@ function knownSettings(stored: JsonObject) {
     settings[name] = value;
   }
 
+  const vault = installationSettingsVault(environment);
+
+  for (const name of providerSecretNames) {
+    const encrypted = ciphertext[name];
+
+    // Accept plaintext settings from installations created before provider encryption.
+    if (settings[name] !== undefined || encrypted === undefined) continue;
+
+    if (!isString(encrypted)) throw new Error("Installation settings contain an invalid value.");
+    settings[name] = vault.decrypt(name, encrypted);
+  }
+
   return settings;
+}
+
+function sealProviderSettings(
+  { stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>,
+  environment: NodeJS.ProcessEnv,
+) {
+  const vault = installationSettingsVault(environment);
+
+  for (const name of providerSecretNames) {
+    const credential = stored[name];
+
+    if (credential === undefined) continue;
+
+    if (!isString(credential)) throw new Error("Installation settings contain an invalid value.");
+
+    if (credential.trim()) ciphertext[name] = vault.encrypt(name, credential);
+    else delete ciphertext[name];
+
+    delete stored[name];
+  }
+}
+
+function updateSettings(database: PostgresDatabase, { stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>) {
+  return database.run(`UPDATE installation_settings SET settings = $1, provider_secrets_ciphertext = $2
+    WHERE id = 1 AND (settings, provider_secrets_ciphertext) IS DISTINCT FROM ($1::jsonb, $2::jsonb)`,
+  JSON.stringify(stored), JSON.stringify(ciphertext));
+}
+
+export async function migrateInstallationProviderSettings(database: PostgresDatabase, environment: NodeJS.ProcessEnv, fresh: boolean) {
+  const settings = await readSettings(database, true);
+
+  if (fresh) {
+    for (const name of providerSecretNames) {
+      const credential = environment[name];
+
+      if (credential !== undefined) settings.stored[name] = credential;
+    }
+  }
+
+  sealProviderSettings(settings, environment);
+  await updateSettings(database, settings);
+
 }
 
 function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings: Record<string, string>) {
@@ -119,7 +186,9 @@ function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings
 }
 
 export async function loadInstallationConfiguration(database: Pool, machineEnvironment = machineConfigurationEnvironment()) {
-  return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(await readSettings(database))) });
+  const settings = await readSettings(postgresDatabase(database));
+
+  return readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(settings, machineEnvironment)) });
 }
 
 export async function readInstallationConfiguration(machineEnvironment = machineConfigurationEnvironment()) {
@@ -151,18 +220,14 @@ export async function setInstallationSettings(assignments: readonly string[], ma
   const { postgresUrl, authSecret } = readPostgresConfiguration(machineEnvironment);
 
   if (!postgresUrl || !authSecret) throw new Error("Set the PostgreSQL URL and installation secret first.");
-  const database = createApplicationPostgresPool(postgresUrl, authSecret, 1);
-
-  try {
-    await transaction(database, async (client) => {
-      const settings = { ...await readSettings(client, true), ...changes };
-      readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(settings)) });
-      await client.query("UPDATE installation_settings SET settings = $1 WHERE id = 1", [JSON.stringify(settings)]);
-      await postgresEventPublisher(postgresDatabase(client))({ kind: "settings", installationId: "1" });
-    });
-  } finally {
-    await database.end();
-  }
+  await withPostgresInstallationSettingsWrite(postgresUrl, async (db) => {
+    const settings = await readSettings(db, true);
+    Object.assign(settings.stored, changes);
+    readLocalConfiguration({ environment: installationEnvironment(machineEnvironment, knownSettings(settings, machineEnvironment)) });
+    sealProviderSettings(settings, machineEnvironment);
+    await updateSettings(db, settings);
+    await postgresEventPublisher(db)({ kind: "settings", installationId: "1" });
+  });
 
   return { restartRequired: Object.keys(changes).some((name) => !liveSettings.has(name)) };
 }
