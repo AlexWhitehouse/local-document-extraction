@@ -89,6 +89,40 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
          FROM machines m CROSS JOIN installation_runtime r ORDER BY m.started_at, m.id`,
       );
     },
+    installationStatus() {
+      return db.transaction(async (tx) => {
+        await tx.run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+
+        const runtime = await tx.get<{ maintenance: boolean; move_state: string }>(`
+          SELECT maintenance, CASE
+            WHEN EXISTS (SELECT 1 FROM installation_relocations WHERE published)
+              OR EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
+              THEN 'moving'
+            WHEN EXISTS (SELECT 1 FROM installation_relocations) THEN 'preparing'
+            ELSE 'idle'
+          END AS move_state
+          FROM installation_runtime WHERE singleton
+        `);
+
+        if (!runtime) throw new Error("Installation runtime is unavailable");
+        const machines = await createPostgresMachineRegistry(tx).list();
+
+        const exportSchedule = await tx.get<{ last_success_at: Date | null; last_run_failed: boolean }>(
+          "SELECT last_success_at, last_run_failed FROM installation_export_schedule",
+        );
+
+        return {
+          ...runtime,
+          machines: machines.map(({ id, operator_name, release, last_seen_at, draining, update_required }) => ({
+            id, name: operator_name, release, last_seen_at: last_seen_at.toISOString(), draining, update_required,
+          })),
+          scheduled_export: exportSchedule ? {
+            last_success_at: exportSchedule.last_success_at?.toISOString() ?? null,
+            last_run_failed: exportSchedule.last_run_failed,
+          } : null,
+        };
+      });
+    },
     async readiness(id: string, runtimeRelease: string) {
       return db.get<{ maintenance: boolean; registered: boolean; draining: boolean; release_supported: boolean }>(
         `SELECT r.maintenance, m.id IS NOT NULL AS registered, COALESCE(m.draining, false) AS draining,

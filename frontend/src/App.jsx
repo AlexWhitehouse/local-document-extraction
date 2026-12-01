@@ -12,6 +12,8 @@ import { ConnectivityBanner } from "./features/layout/ConnectivityBanner.jsx";
 import { AuthScreen } from "./features/auth/AuthScreen.jsx";
 import { unmetAccountPasswordRequirements } from "../../shared/accountPasswordPolicy.ts";
 import { useAuthProfileController } from "./features/auth/useAuthProfileController.js";
+import { InstallationAdminPage } from "./features/admin/InstallationAdminPage.jsx";
+import { Tabs } from "./features/ui/Tabs.jsx";
 import { ApplicationAdminPage } from "./features/admin/ApplicationAdminPage.jsx";
 import { AdminContextFooter, AdminContextList } from "./features/admin/AdminContextList.jsx";
 import { useApplicationAdminController } from "./features/admin/useApplicationAdminController.js";
@@ -93,6 +95,11 @@ const CONTEXT_SIDEBAR_TITLES = {
   admin: "Accounts",
   workspace: "Workspaces",
 };
+
+const ADMIN_VIEWS = [
+  { value: "accounts", label: "Accounts" },
+  { value: "installation", label: "Installation" },
+];
 
 export function App({
   configuration = DEFAULT_RUNTIME_CONFIGURATION,
@@ -195,7 +202,9 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     hasSession && invitationLink?.email && invitationLink.email.toLowerCase() !== sessionUserEmail.toLowerCase(),
   );
 
-  const isApplicationAdmin = String(session?.user?.role || "").trim() === "admin";
+  const isApplicationAdmin = !isImpersonating && String(session?.user?.role || "").trim() === "admin";
+  const adminView = route.adminView || "accounts";
+  const showingInstallation = activePage === "admin" && isApplicationAdmin && adminView === "installation";
   const visiblePage = activePage === "admin" && !isApplicationAdmin ? "workspace" : activePage;
   const maxSourceFileBytes = configuration.limits.maxSourceFileBytes;
   const sourceStorageConfigured = configuration.sourceStorage?.configured === true;
@@ -605,7 +614,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
 
   const adminController = useApplicationAdminController({
     authClient,
-    isActive: visiblePage === "admin",
+    isActive: visiblePage === "admin" && !showingInstallation,
     sessionUserId,
     showActionToast,
     onImpersonationStarted: handleImpersonationStarted,
@@ -845,7 +854,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
 
   const headerBreadcrumbs =
     visiblePage === "admin"
-      ? [sectionCrumb("admin"), { label: "Accounts" }]
+      ? [sectionCrumb("admin"), { label: showingInstallation ? "Installation" : "Accounts" }]
       : visiblePage === "templates"
         ? templateName || !requestedTemplate
           ? withWorkspace(sectionCrumb("templates"), { label: pageTitle })
@@ -859,7 +868,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     ? { page: routeState.title }
     : {
         item: visiblePage === "workspace" ? workspaceName : pageItem,
-        page: PAGE_TITLES[visiblePage],
+        page: showingInstallation ? "Installation" : PAGE_TITLES[visiblePage],
         workspace: visiblePage === "workspace" || ACCOUNT_PAGES.has(visiblePage) ? "" : workspaceName,
       };
 
@@ -946,7 +955,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
         }
         contextListLabel={CONTEXT_SIDEBAR_TITLES[visiblePage === "costs" ? "workspace" : visiblePage] || ""}
         contextSidebar={
-          visiblePage === "evaluations" || visiblePage === "connected-apps" ? null : visiblePage === "documents" &&
+          visiblePage === "evaluations" || visiblePage === "connected-apps" || showingInstallation ? null : visiblePage === "documents" &&
             hasApiAccess ? (
             // The Documents list renders its own sidebar so a selection or search can take the heading's place.
             <DocumentContextList
@@ -1064,7 +1073,17 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
         ) : null}
         {routeLoading ? <PageSkeleton /> : null}
         {showPage && visiblePage === "admin" ? (
-          <ApplicationAdminPage admin={adminController} breadcrumbs={headerBreadcrumbs} />
+          <Tabs
+            label="Application admin"
+            items={ADMIN_VIEWS}
+            value={adminView}
+            onChange={(view) => navigate(appPath({ page: "admin", adminView: view }))}
+            renderPanel={(view) => view === "installation" ? (
+              <InstallationAdminPage key={sessionId} request={coreRequest} breadcrumbs={headerBreadcrumbs} />
+            ) : (
+              <ApplicationAdminPage admin={adminController} breadcrumbs={headerBreadcrumbs} />
+            )}
+          />
         ) : null}
 
         {showPage && visiblePage === "connected-apps" ? (
