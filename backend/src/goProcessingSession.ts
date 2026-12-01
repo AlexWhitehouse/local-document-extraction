@@ -2,7 +2,7 @@ import type { LocalProcessingCapacity } from "./localExtractionQueue";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { join, basename } from "node:path";
-import { stat } from "node:fs/promises";
+import { link, stat } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
 import { nowIso, newId } from "./lib/ids";
@@ -25,6 +25,7 @@ import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialV
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./sourceFileStore";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
@@ -165,25 +166,44 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       return path;
     }
 
-    if (source.retained_object_key && options.sourceObjects) {
-      const remote = await options.sourceObjects.store.open(source.retained_object_key, workspaceId);
+    const key = source.retained_object_key;
+    const objects = options.sourceObjects;
 
-      if (remote.size > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
+    if (key && objects) {
       const restored = join(directory, "restored-source");
-      let received = 0;
+      const maxBytes = 32 * 1024 * 1024;
+      const release = await objects.acquireRead(key, workspaceId);
 
-      const bounded = remote.stream().pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          received += chunk.byteLength;
+      if (!release) throw new SourceObjectUnavailableError("No retained Source read capacity");
 
-          if (received > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
-          controller.enqueue(chunk);
-        },
-      }), { signal });
+      const load = async (path: string) => {
+        const remote = await objects.store.open(key, workspaceId);
 
-      await Bun.write(restored, new Response(bounded));
+        if (remote.size > maxBytes) throw new Error("Source exceeds processing limit");
+        const received = await writeBoundedSourceStream(remote.stream(), path, remote.size, signal);
+
+        if (received !== remote.size) throw new SourceObjectUnavailableError("Retained Source size changed while downloading");
+      };
+
+      try {
+        if (options.sourceFiles.cachedFile) {
+          const cached = await options.sourceFiles.cachedFile({ workspaceId, identity: key, load });
+
+          try {
+            if (cached.file.size > maxBytes) throw new Error("Source exceeds processing limit");
+            await link(cached.path, restored);
+          } finally {
+            cached.release();
+          }
+        } else {
+          await load(restored);
+        }
+      } finally {
+        release();
+      }
+
       signal.throwIfAborted();
-      sourceView = { path: restored, identity: source.retained_object_key };
+      sourceView = { path: restored, identity: key };
 
       return restored;
     }
