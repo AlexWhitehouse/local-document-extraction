@@ -225,7 +225,8 @@ jobs:
           - ubuntu-24.04-arm
           - macos-15
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The installer suite takes 8–10 minutes since the multi-machine and PostgreSQL major-upgrade cases were added.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
