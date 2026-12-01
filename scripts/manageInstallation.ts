@@ -419,12 +419,14 @@ async function manage() {
   const root = resolve(rootArgument);
   const installation = parseInstallation(await readFile(join(root, "installation.json"), "utf8"));
 
-  if (["start", "doctor", "update"].includes(command) && await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists()) {
-    throw new Error(`A PostgreSQL upgrade was interrupted. See ${join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)} for the pre-upgrade export to restore.`);
+  const postgresUpgradePending = await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists();
+
+  if (["start", "run", "doctor", "migrate"].includes(command) && postgresUpgradePending) {
+    throw new Error("A PostgreSQL upgrade was interrupted. Rerun the installer for the same release and directories.");
   }
 
   if (
-    (command === "start" || command === "run" || command === "doctor") &&
+    (command === "start" || command === "run" || command === "doctor" || command === "migrate") &&
     (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
   ) {
     throw new Error(
@@ -459,7 +461,7 @@ async function manage() {
 
     const managed = await installationManagedServices(installation);
 
-    if (await runningInstallation(root) || managed.services.some((service) => managedServiceProcess(managed.state, service)))
+    if (await runningInstallation(root) || (!postgresUpgradePending && managed.services.some((service) => managedServiceProcess(managed.state, service))))
       throw new Error("Stop the application before updating: document-extraction stop");
 
     const result = spawnSync(

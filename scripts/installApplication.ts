@@ -190,11 +190,7 @@ async function installPrepared(
 
     if (existingConfig && importData && !restoreState) throw new Error("Use a new config directory for restore or recovery.");
 
-    const interruptedPostgresUpgrade = join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE);
-
-    if (await exists(interruptedPostgresUpgrade)) {
-      throw new Error(`A PostgreSQL upgrade was interrupted. See ${interruptedPostgresUpgrade} for the pre-upgrade export to restore.`);
-    }
+    const interruptedPostgresUpgrade = await exists(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE));
 
     if (joining && (await exists(join(root, "installation.json")) || (await exists(state) && (await readdir(state)).length)))
       throw new Error("Joining requires fresh installation, config and state directories.");
@@ -208,7 +204,7 @@ async function installPrepared(
       (service) => oldServices.includes(service) && managedServiceProcess(oldServiceState, service),
     );
 
-    if ((await runningInstallation(root) && restoreState?.phase !== "verified") || (!importData && servicesRunning))
+    if ((await runningInstallation(root) && restoreState?.phase !== "verified") || (!importData && servicesRunning && !interruptedPostgresUpgrade))
       throw new Error(`Stop the installed application before upgrading: ${join(root, "document-extraction")} stop`);
     const metadataPath = join(root, "installation.json");
 
@@ -403,7 +399,7 @@ DOCUMENT_EXTRACTION_MACHINE_ID=${id}
         const previousMajor = await postgresMajorToUpgrade(installation, dataConfiguration, releaseMetadataPath);
 
         if (previousMajor !== undefined) {
-          if (await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
+          if (!interruptedPostgresUpgrade && await exists(upgradeMarker)) throw new Error("Resolve the incomplete installation update before upgrading PostgreSQL.");
           await upgradeManagedPostgres({ installation, configuration: dataConfiguration, previousMajor, assetsDirectory, releaseUrl });
           migrationStarted = true;
           serviceConfiguration = dataConfiguration;
