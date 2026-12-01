@@ -1,4 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseEnv } from "node:util";
+import { testServiceConfigurationFile } from "../src/testing/testServicesConfigPath";
 
 export interface CoverageBaseline {
   functions: number;
@@ -90,6 +93,14 @@ export function assertCoverageBaseline(summary: LcovSummary, baseline: CoverageB
   if (regressions.length > 0) throw new Error(regressions.join("; "));
 }
 
+export function junitSkippedTests(junit: string) {
+  const summary = /<testsuites\b[^>]*\bskipped="(\d+)"/.exec(junit);
+
+  const testCases = junit.match(/<skipped(?=[\s/>])/g);
+
+  return Math.max(Number(summary?.[1] ?? 0), testCases?.length ?? 0);
+}
+
 export function sanitizeArtifact(text: string, sensitiveValues: string[]) {
   let sanitized = text;
 
@@ -111,11 +122,11 @@ export function sanitizedTestEnvironment(overrides: Record<string, string> = {})
   Object.assign(environment, {
     NODE_ENV: "test",
     DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: resolve(import.meta.dir, "../..", serviceState),
+    BACKEND_TEST_SERVICES_CONFIG_FILE: testServiceConfigurationFile(),
     ...overrides,
   });
 
   for (const name of [
-    "BACKEND_TEST_SERVICES_CONFIG_FILE",
     "CI",
     "COMSPEC",
     "GITHUB_ACTIONS",
@@ -142,10 +153,17 @@ export function sanitizedTestEnvironment(overrides: Record<string, string> = {})
 }
 
 export function discoverSensitiveValues() {
+  const file = testServiceConfigurationFile();
+  const services = existsSync(file) ? parseEnv(readFileSync(file, "utf8")) : {};
+  const postgres = services.DOCUMENT_EXTRACTION_POSTGRES_URL;
+  const password = postgres && URL.parse(postgres)?.password;
+
   return [
     "litellm-secret",
     "synthetic-test-key",
-    ...Object.entries(process.env).flatMap(([name, value]) =>
+    ...(postgres ? [postgres] : []),
+    ...(password ? [decodeURIComponent(password)] : []),
+    ...[...Object.entries(process.env), ...Object.entries(services)].flatMap(([name, value]) =>
       /(AUTH|COOKIE|CREDENTIAL|KEY|PASSWORD|SECRET|TOKEN)/i.test(name) && value ? [value] : [],
     ),
   ];

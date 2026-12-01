@@ -24,14 +24,16 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
 import { createPostgresQueuedExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
-import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, erasePostgresWorkspaceRows, parsePostgresUrl, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
-const configuration = readLocalConfiguration();
+import { requireTestServices } from "./testing/installationObjectStorage";
+
+const configuration = requireTestServices();
 
 const root = resolve(import.meta.dir, "../..");
 
@@ -52,8 +54,6 @@ const template = "tpl_leases";
 const leaseMs = 1_400;
 
 const taskIntervalMs = 240;
-
-const integration = test.skipIf(!configuration.postgresUrl || !configuration.objectStorage || !configuration.auth.secret);
 
 test.each(["%75ser", "password", "connectionString", "passfile", "service", "servicefile"])(
   "rejects the PostgreSQL credential parameter %s before creating an application pool", (name) => {
@@ -108,6 +108,20 @@ async function openLive(url: string, cookie: string) {
     closed: closed.promise,
     waitFor: (matches: (event: LiveEvent) => boolean, description: string) =>
       until(async () => events.find(matches) ?? null, description),
+  };
+}
+
+function storageEnvironment(storage: typeof configuration.objectStorage) {
+  return {
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: storage.endpoint,
+    DOCUMENT_EXTRACTION_S3_REGION: storage.region,
+    DOCUMENT_EXTRACTION_S3_BUCKET: storage.bucket,
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: storage.accessKeyId,
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: storage.secretAccessKey,
+    DOCUMENT_EXTRACTION_S3_SESSION_TOKEN: storage.sessionToken,
+    DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE: String(storage.forcePathStyle),
+    DOCUMENT_EXTRACTION_S3_PREFIX: storage.prefix,
+    DOCUMENT_EXTRACTION_SERVICE_CA_FILE: storage.caFile,
   };
 }
 
@@ -192,6 +206,8 @@ async function fixture({
     NODE_ENV: "test",
     PORT: "0",
     HOST: "127.0.0.1",
+    ...storageEnvironment(storage),
+    DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
     DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
     DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX: "6",
     DOCUMENT_EXTRACTION_RELEASE: release,
@@ -474,7 +490,7 @@ async function fixture({
   }
 }
 
-integration("the rolling migration seeds the shared Source policy from the upgrading machine once", async () => {
+test("the rolling migration seeds the shared Source policy from the upgrading machine once", async () => {
   const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
   const secret = configuration.auth.secret!;
 
@@ -502,7 +518,7 @@ integration("the rolling migration seeds the shared Source policy from the upgra
   }
 });
 
-integration("new and running machines use shared original retention and Workspace bucket settings", async () => {
+test("new and running machines use shared original retention and Workspace bucket settings", async () => {
   const f = await fixture();
   const config = z.object({ sourceStorage: z.object({ retainsOriginals: z.boolean() }) });
   const bucket = z.object({ overrides_enabled: z.boolean() });
@@ -552,7 +568,7 @@ integration("new and running machines use shared original retention and Workspac
   }
 }, 30_000);
 
-integration("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
+test("env-only foreground startup leaves migration to the deploy command and registers automatically", async () => {
   const pg = await createPostgresSchemaFixture(configuration.postgresUrl!);
   const scratch = await mkdtemp(join(tmpdir(), "document-extraction-provision-"));
   const storage = configuration.objectStorage!;
@@ -562,14 +578,7 @@ integration("env-only foreground startup leaves migration to the deploy command 
     PATH: process.env.PATH,
     PORT: "0",
     DOCUMENT_EXTRACTION_POSTGRES_URL: pg.url.href,
-    DOCUMENT_EXTRACTION_S3_ENDPOINT: storage.endpoint,
-    DOCUMENT_EXTRACTION_S3_REGION: storage.region,
-    DOCUMENT_EXTRACTION_S3_BUCKET: storage.bucket,
-    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: storage.accessKeyId,
-    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: storage.secretAccessKey,
-    DOCUMENT_EXTRACTION_S3_SESSION_TOKEN: storage.sessionToken,
-    DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE: String(storage.forcePathStyle),
-    DOCUMENT_EXTRACTION_S3_PREFIX: storage.prefix,
+    ...storageEnvironment(storage),
     BETTER_AUTH_SECRET: configuration.auth.secret!,
     MODEL_CREDENTIAL_KEY: configuration.modelCredentialKey!.toString("hex"),
     BETTER_AUTH_URL: "https://documents.example.test",
@@ -647,7 +656,7 @@ integration("env-only foreground startup leaves migration to the deploy command 
   }
 }, 25_000);
 
-integration("a foreground worker processes jobs and its jobs commit once after a peer takes over", async () => {
+test("a foreground worker processes jobs and its jobs commit once after a peer takes over", async () => {
   const f = await fixture();
 
   try {
@@ -689,7 +698,7 @@ integration("a foreground worker processes jobs and its jobs commit once after a
   }
 }, 25_000);
 
-integration("the Go bridge rejects an expired lease even before any peer replaces the token", async () => {
+test("the Go bridge rejects an expired lease even before any peer replaces the token", async () => {
   const f = await fixture();
 
   try {
@@ -714,7 +723,7 @@ integration("the Go bridge rejects an expired lease even before any peer replace
   }
 }, 25_000);
 
-integration("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
+test("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
   const f = await fixture({ shutdownMs: 5_000 });
 
   try {
@@ -738,17 +747,17 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
     await until(async () => (await f.machines.list()).find(({ id }) => id === a.id)?.draining ?? false, "the machine drain record");
     const recurring = () => f.db.all("SELECT name, due FROM test_task_claims WHERE machine = $1 ORDER BY name, due", a.id);
     const before = await recurring();
+    await f.db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp()");
 
     running.resolve("finished while draining");
     await live.waitFor((event) => event.job?.job_id === id && event.job.status === "completed", "the final event before restart");
-    await Bun.sleep(taskIntervalMs * 2);
-    expect(await recurring()).toEqual(before);
     expect(a.exitCode()).toBeNull();
 
     upload.finish();
     expect(await upload.response).toBe(202);
     expect((await live.closed).code).toBe(1012);
     expect(await stopped).toBe(0);
+    expect(await recurring()).toEqual(before);
     expect(f.callCount()).toBe(1);
     expect(await f.machines.list()).toEqual([]);
   } finally {
@@ -756,7 +765,7 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
   }
 }, 25_000);
 
-integration("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
+test("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
   const shutdownMs = 1_250;
   const f = await fixture({ sequential: true, shutdownMs, streamGateway: true });
   const receiptLocked = Promise.withResolvers<void>();
@@ -827,7 +836,7 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
   }
 }, 25_000);
 
-integration("a second SIGTERM exits immediately, leaving the job for lease expiry", async () => {
+test("a second SIGTERM exits immediately, leaving the job for lease expiry", async () => {
   const f = await fixture({ shutdownMs: 30_000 });
 
   try {
@@ -851,7 +860,7 @@ integration("a second SIGTERM exits immediately, leaving the job for lease expir
   }
 }, 25_000);
 
-integration("sequential calls are shared across machines and leave hands off an interrupted attempt", async () => {
+test("sequential calls are shared across machines and leave hands off an interrupted attempt", async () => {
   const f = await fixture({ sequential: true, shutdownMs: 2_000 });
 
   try {
@@ -860,7 +869,7 @@ integration("sequential calls are shared across machines and leave hands off an 
     const held = await f.waitForCall(0);
     const b = await f.start("b");
     const queued = await f.submit(b.url);
-    await Bun.sleep(leaseMs);
+    expect(await createPostgresProcessingLeases(f.db, b.id, leaseMs).claim("job", 1)).toEqual([]);
     expect(f.callCount()).toBe(1);
     expect(await f.job(queued)).toMatchObject({ status: "queued", claimed_by: null });
 
@@ -881,7 +890,7 @@ integration("sequential calls are shared across machines and leave hands off an 
   }
 }, 25_000);
 
-integration("private metrics expose the same runnable queue across two machines and omit sequentially blocked work", async () => {
+test("private metrics expose the same runnable queue across two machines and omit sequentially blocked work", async () => {
   const f = await fixture({ sequential: true });
   const token = crypto.randomUUID();
   const enabled = { DOCUMENT_EXTRACTION_METRICS_PORT: "0" };
@@ -951,7 +960,7 @@ integration("private metrics expose the same runnable queue across two machines 
   }
 }, 25_000);
 
-integration("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
+test("serial queue age belongs to the due-ordered job that claims the open slot", async () => {
   const f = await fixture({ sequential: true });
   const machine = crypto.randomUUID();
 
@@ -984,7 +993,7 @@ integration("serial queue age belongs to the due-ordered job that claims the ope
   }
 });
 
-integration("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
+test("a due retry starts even when the machine wall clock is behind PostgreSQL", async () => {
   const f = await fixture();
   const machine = crypto.randomUUID();
   const job = "due-retry";
@@ -1010,7 +1019,7 @@ integration("a due retry starts even when the machine wall clock is behind Postg
   }
 });
 
-integration("consecutive releases claim jobs, deliver live updates and erase Documents on a shared expanded schema", async () => {
+test("consecutive releases claim jobs, deliver live updates and erase Documents on a shared expanded schema", async () => {
   const older = "v4.9.0 (older)";
   const next = "v4.10.0 (next)";
   const newest = "v4.10.1 (newest)";
@@ -1109,7 +1118,7 @@ integration("consecutive releases claim jobs, deliver live updates and erase Doc
   }
 }, 25_000);
 
-integration("migrations never admit a skipped release or a different revision of the predecessor", async () => {
+test("migrations never admit a skipped release or a different revision of the predecessor", async () => {
   const f = await fixture({ release: "v4.8.0 (installed)" });
 
   try {
@@ -1124,12 +1133,32 @@ integration("migrations never admit a skipped release or a different revision of
   }
 });
 
-integration("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
+async function recordScheduledTaskPolls(db: PostgresDatabase) {
+  await db.run(`
+    CREATE TABLE test_task_polls (machine text NOT NULL);
+    CREATE FUNCTION test_task_poll() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      -- The scheduler's claim UPDATE fires this trigger even if no task was claimed.
+      IF current_query() LIKE 'UPDATE scheduled_tasks t SET claimed_by%' THEN
+        INSERT INTO test_task_polls VALUES (current_setting('application_name'));
+      END IF;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER test_task_polled AFTER UPDATE ON scheduled_tasks FOR EACH STATEMENT EXECUTE FUNCTION test_task_poll();
+  `);
+
+  return async (machineId: string) => (await db.get<{ polls: number }>(
+    "SELECT count(*)::int AS polls FROM test_task_polls WHERE machine = $1", `de-machine:${machineId}`,
+  ))?.polls ?? 0;
+}
+
+test("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
   const f = await fixture();
   const names = ["deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {
+    const polls = await recordScheduledTaskPolls(f.db);
     await f.db.run("INSERT INTO request_rate_limits VALUES ('auth', 'expired', 3, clock_timestamp() - interval '1 second')");
     const a = await f.start("a");
     await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
@@ -1177,9 +1206,10 @@ integration("recurring tasks survive peer loss and respect maintenance and relea
 
     expect(search.status).toBe(200);
     expect(await (await fetch(b.url + "/v1/config")).json()).toMatchObject({ maintenance: true });
-    await Bun.sleep(taskIntervalMs * 2);
+    await f.db.run("UPDATE scheduled_tasks SET next_run_at = clock_timestamp()");
     const during = await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims");
-    await Bun.sleep(taskIntervalMs * 2);
+    const polled = await polls(b.id);
+    await until(async () => await polls(b.id) > polled, "the machine to poll due tasks during maintenance");
     expect(await f.db.get("SELECT COUNT(*) AS runs FROM test_task_claims")).toEqual(during);
   } finally {
     await f.close();
@@ -1187,7 +1217,7 @@ integration("recurring tasks survive peer loss and respect maintenance and relea
 }, 25_000);
 
 for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
-  integration(`a running machine rejects submissions and drains after ${loss}`, async () => {
+  test(`a running machine rejects submissions and drains after ${loss}`, async () => {
     const f = await fixture();
 
     try {
@@ -1211,7 +1241,7 @@ for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
   }, 25_000);
 }
 
-integration("an idle machine drains when its heartbeat discovers its registration was removed", async () => {
+test("an idle machine drains when its heartbeat discovers its registration was removed", async () => {
   const f = await fixture();
 
   try {
@@ -1223,7 +1253,7 @@ integration("an idle machine drains when its heartbeat discovers its registratio
   }
 }, 25_000);
 
-integration("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
+test("deletion rechecks a processing lease renewed before the deletion intent was visible", async () => {
   const f = await fixture();
   const machine = crypto.randomUUID();
   const job = "renewing";
@@ -1268,7 +1298,7 @@ integration("deletion rechecks a processing lease renewed before the deletion in
   }
 });
 
-integration("sequential claim release and renewal take the processing row before the slot", async () => {
+test("sequential claim release and renewal take the processing row before the slot", async () => {
   const f = await fixture({ sequential: true });
   const machine = crypto.randomUUID();
   const reader = await f.pg.pool.connect();
@@ -1322,7 +1352,7 @@ integration("sequential claim release and renewal take the processing row before
   }
 });
 
-integration("failed processing renewals cancel the Go model request before takeover", async () => {
+test("failed processing renewals cancel the Go model request before takeover", async () => {
   const f = await fixture({ sequential: true });
 
   try {
@@ -1354,7 +1384,7 @@ integration("failed processing renewals cancel the Go model request before takeo
   }
 }, 15_000);
 
-integration("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
+test("Workspace deletion cannot transfer ownership during a destructive database batch", async () => {
   const f = await fixture();
   const blocker = await f.pg.pool.connect();
   const first = crypto.randomUUID();
@@ -1404,7 +1434,7 @@ integration("Workspace deletion cannot transfer ownership during a destructive d
   }
 });
 
-integration("Workspace vacuum resumes across machines after deleting all rows and skips completed and unaffected tables", async () => {
+test("Workspace vacuum resumes across machines after deleting all rows and skips completed and unaffected tables", async () => {
   const f = await fixture();
   const blocker = await f.pg.pool.connect();
   const first = crypto.randomUUID();
@@ -1470,7 +1500,7 @@ integration("Workspace vacuum resumes across machines after deleting all rows an
   }
 }, 25_000);
 
-integration("a leased Workspace deletion resumes on a different machine after interruption", async () => {
+test("a leased Workspace deletion resumes on a different machine after interruption", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
 
@@ -1515,7 +1545,7 @@ integration("a leased Workspace deletion resumes on a different machine after in
   }
 }, 25_000);
 
-integration("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
+test("Document deletion waits for a live lease and resumes after the holder is killed", async () => {
   const f = await fixture({ sequential: true });
   const lock = await f.pg.pool.connect();
 
@@ -1567,7 +1597,7 @@ integration("Document deletion waits for a live lease and resumes after the hold
   }
 }, 25_000);
 
-integration("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
+test("Document deletion returns a retryable response while a PostgreSQL row stays locked", async () => {
   const f = await fixture();
   const lock = await f.pg.pool.connect();
 
@@ -1601,7 +1631,7 @@ integration("Document deletion returns a retryable response while a PostgreSQL r
   }
 }, 25_000);
 
-integration("Workspace deletion clears another machine's Source cache and startup clears entries left offline", async () => {
+test("Workspace deletion clears another machine's Source cache and startup clears entries left offline", async () => {
   const f = await fixture();
 
   try {
@@ -1641,7 +1671,7 @@ integration("Workspace deletion clears another machine's Source cache and startu
   }
 }, 35_000);
 
-integration("Document deletion clears the Source cache of a different machine", async () => {
+test("Document deletion clears the Source cache of a different machine", async () => {
   const f = await fixture();
 
   try {
@@ -1663,7 +1693,7 @@ integration("Document deletion clears the Source cache of a different machine", 
   }
 }, 25_000);
 
-integration("a job submitted through A and completed on B updates A's Workspace socket", async () => {
+test("a job submitted through A and completed on B updates A's Workspace socket", async () => {
   const f = await fixture();
 
   try {
@@ -1684,7 +1714,7 @@ integration("a job submitted through A and completed on B updates A's Workspace 
   }
 }, 25_000);
 
-integration("revoking Workspace membership on A closes the member's sockets on A and B", async () => {
+test("revoking Workspace membership on A closes the member's sockets on A and B", async () => {
   const f = await fixture();
 
   try {
@@ -1709,7 +1739,7 @@ integration("revoking Workspace membership on A closes the member's sockets on A
   }
 }, 25_000);
 
-integration("deleting a Workspace on A cancels B's running job before its next lease renewal", async () => {
+test("deleting a Workspace on A cancels B's running job before its next lease renewal", async () => {
   const f = await fixture();
 
   try {
@@ -1733,7 +1763,7 @@ integration("deleting a Workspace on A cancels B's running job before its next l
   }
 }, 25_000);
 
-integration("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
+test("LISTEN loss and reconnection tell an open socket to recover a missed final job state over HTTP", async () => {
   const state = await mkdtemp(join(tmpdir(), "document-extraction-listener-"));
 
   try {
@@ -1832,7 +1862,7 @@ async function mcpToken(url: string, cookie: string, scope = "workspace:read") {
   return z.object({ access_token: z.string() }).parse(await issued.json()).access_token;
 }
 
-integration("maintenance blocks mutating GETs and serves sessions and Workspaces without writing", async () => {
+test("maintenance blocks mutating GETs and serves sessions and Workspaces without writing", async () => {
   const f = await fixture({ mcp: true, signupEnabled: false });
 
   try {
@@ -1899,7 +1929,7 @@ integration("maintenance blocks mutating GETs and serves sessions and Workspaces
   }
 }, 25_000);
 
-integration("auth and MCP attempts consume shared rate limits on A and B", async () => {
+test("auth and MCP attempts consume shared rate limits on A and B", async () => {
   const f = await fixture({ mcp: true });
 
   try {
@@ -1943,7 +1973,7 @@ integration("auth and MCP attempts consume shared rate limits on A and B", async
   }
 }, 25_000);
 
-integration("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
+test("a new MCP machine preserves another machine's live operation and recovers expired ones", async () => {
   const f = await fixture({ mcp: true });
   const lock = await f.pg.pool.connect();
 
@@ -2003,7 +2033,7 @@ integration("a new MCP machine preserves another machine's live operation and re
 }, 25_000);
 
 
-integration("delayed analytics and mail cannot survive a Workspace deletion", async () => {
+test("delayed analytics and mail cannot survive a Workspace deletion", async () => {
   const f = await fixture();
 
   try {
@@ -2050,7 +2080,7 @@ integration("delayed analytics and mail cannot survive a Workspace deletion", as
 }, 25_000);
 
 
-integration("Evaluation submissions and candidates are deduplicated across machines", async () => {
+test("Evaluation submissions and candidates are deduplicated across machines", async () => {
   const f = await fixture();
 
   try {
@@ -2080,7 +2110,7 @@ integration("Evaluation submissions and candidates are deduplicated across machi
   }
 }, 25_000);
 
-integration("Evaluation actions can run and be released across machines with the same browser session", async () => {
+test("Evaluation actions can run and be released across machines with the same browser session", async () => {
   const f = await fixture();
 
   try {
@@ -2133,7 +2163,7 @@ integration("Evaluation actions can run and be released across machines with the
   }
 }, 25_000);
 
-integration("sequential Document and Evaluation calls share one processing slot across machines", async () => {
+test("sequential Document and Evaluation calls share one processing slot across machines", async () => {
   const f = await fixture({ sequential: true });
 
   try {
@@ -2178,7 +2208,7 @@ integration("sequential Document and Evaluation calls share one processing slot 
   }
 }, 25_000);
 
-integration("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
+test("a crashed Evaluation holder stops blocking sequential Documents when its slot expires", async () => {
   const f = await fixture({ sequential: true });
 
   try {

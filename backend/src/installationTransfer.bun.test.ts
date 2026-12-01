@@ -35,7 +35,9 @@ import type { Installation } from "../../scripts/manageInstallation";
 import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 import { saveExportSchedule } from "../../scripts/scheduledInstallationExport";
 
-const development = readLocalConfiguration();
+import { requireTestServices } from "./testing/installationObjectStorage";
+
+const development = requireTestServices();
 
 const binaries = join(development.serviceStateDirectory, "services/bin");
 
@@ -57,9 +59,7 @@ async function waitFor(predicate: () => Promise<boolean>) {
   throw new Error("Timed out waiting for the export snapshot.");
 }
 
-const integration = test.skipIf(!development.postgresUrl || !development.objectStorage);
-
-integration("online export releases the database snapshot before downloading protected Sources and restores it", async () => {
+test("online export releases the database snapshot before downloading protected Sources and restores it", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-transfer-"));
   const sourceState = join(directory, "source");
   const targetState = join(directory, "target");
@@ -354,7 +354,7 @@ integration("online export releases the database snapshot before downloading pro
   }
 }, 60_000);
 
-integration("the application pool rejects elevated privileges in a private PostgreSQL cluster", async () => {
+test("the application pool rejects elevated privileges in a private PostgreSQL cluster", async () => {
   const state = await mkdtemp(join(tmpdir(), "installation-role-"));
   const secrets = generateInstallationSecrets({});
   const configuration = servicesConfiguration(state, { ...await managedServiceSettings(state, ["postgres"]), ...secrets });
@@ -417,7 +417,7 @@ integration("the application pool rejects elevated privileges in a private Postg
   }
 }, 60_000);
 
-integration("failed and cancelled online exports clear their object cleanup hold", async () => {
+test("failed and cancelled online exports clear their object cleanup hold", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-export-cancel-"));
   const state = join(directory, "state");
   const secrets = generateInstallationSecrets({});
@@ -509,7 +509,7 @@ async function startTransferMachine(file: string, state: string, environment: Re
   };
 }
 
-integration("scheduled exports share a lease, fail over, retain archives and write to RustFS", async () => {
+test("scheduled exports share a lease, fail over, retain archives and write to RustFS", async () => {
   const directory = await mkdtemp(join(tmpdir(), "scheduled-installation-export-"));
   const settings = await managedServiceSettings(directory, ["postgres", "objects"]);
   const secrets = generateInstallationSecrets({});
@@ -552,6 +552,17 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
   try {
     await startManagedServices(configuration, binaries);
     await migratePostgresInstallation(postgresUrl, secrets.BETTER_AUTH_SECRET, {});
+    await db.run(`
+      CREATE TABLE test_export_attempts (completed_at timestamptz NOT NULL DEFAULT clock_timestamp());
+      CREATE FUNCTION test_export_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO test_export_attempts DEFAULT VALUES;
+        RETURN NULL;
+      END $$;
+      CREATE TRIGGER test_export_attempted AFTER UPDATE ON scheduled_tasks FOR EACH ROW
+      WHEN (OLD.name = 'installation-export' AND OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL)
+      EXECUTE FUNCTION test_export_attempt();
+    `);
     await startWorker("first", binaries);
     await startWorker("no-tools", join(directory, "no-binaries"));
     await startWorker("second", binaries);
@@ -575,8 +586,11 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
     const firstWorker = workers.shift();
     await firstWorker?.stop();
     await withPostgresDataOperation(postgresUrl, async () => {
+      const attempt = await db.get<{ count: number }>("SELECT count(*)::int AS count FROM test_export_attempts");
       await due();
-      await Bun.sleep(350);
+      await waitFor(async () => Boolean(await db.get(
+        "SELECT 1 FROM test_export_attempts HAVING count(*) > $1", attempt?.count ?? 0,
+      )));
       expect(await archives()).toEqual(initialArchives);
     });
     const second = await waitForSuccess(first);
@@ -622,7 +636,7 @@ integration("scheduled exports share a lease, fail over, retain archives and wri
   }
 }, 120_000);
 
-integration("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
+test("two machines move to managed TLS, rotate trust in place, and retain retired data until finish", async () => {
   const directory = await mkdtemp(join(tmpdir(), "installation-move-"));
   const oldState = join(directory, "old");
   const remoteState = join(directory, "remote");
@@ -904,8 +918,10 @@ integration("two machines move to managed TLS, rotate trust in place, and retain
     const rotationDb = createPostgresMaintenanceDatabase(current.postgresUrl!);
 
     try {
-      await waitFor(async () => Boolean(await rotationDb.db.get("SELECT 1 FROM service_ca_rotation WHERE phase = 'trust'")));
-      await Bun.sleep(1200);
+      await waitFor(async () => Boolean(await rotationDb.db.get(`
+        SELECT 1 FROM service_ca_confirmations c JOIN service_ca_rotation r ON r.id = c.rotation_id
+        WHERE c.machine_id = $1 AND c.phase = 'trust'
+      `, grant.issuer)));
       expect(await rotationDb.db.get("SELECT phase FROM service_ca_rotation")).toEqual({ phase: "trust" });
       machines[1] = await startTransferMachine(peer, join(directory, "peer"));
     } finally {
