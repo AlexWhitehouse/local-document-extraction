@@ -19,7 +19,6 @@ import { sweepPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
-import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
 import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -377,7 +376,6 @@ const localResourceController = createLocalResourceController({
   adaptive: extractionAdaptiveConcurrency,
   cpuLimitRatio: localCpuLimitRatio,
   diskReserveBytes: localDiskReserveBytes,
-  evictIdleStores: localProductStoreRegistry.evictIdleStores,
   getQueueSnapshot: localExtractionQueue.snapshot,
   hasDurableBacklog: () => localExtractionRunner.mayHaveBacklog(),
   initialPermits: extractionMaxConcurrency,
@@ -590,8 +588,6 @@ const localEvaluations = createLocalEvaluations({
 
 const application = createLocalApplication({
   mcpOperationLeases: { machineId, leaseMs: coordination.leaseMs, renewalMs: coordination.renewalMs },
-  readSharedProcessingSettings: (workspaceId) =>
-    createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(applicationPostgres, workspaceId)).getDocumentProcessingSettings(),
   submissionAdmission: localSubmissionAdmission,
   evaluationDocuments: localEvaluationDocuments,
   evaluations: localEvaluations,
@@ -834,8 +830,6 @@ const installationEvents = startInstallationEvents(postgresUrl, configuration.au
       case "job": {
         if (!localLiveUpdateHub.observes(event.workspaceId)) return;
         const lease = localProductStoreRegistry.acquire({ workspaceId: event.workspaceId });
-
-        if (!lease) return;
 
         try {
           const job = await lease.store.getExtractionJobSummary(event.jobId);

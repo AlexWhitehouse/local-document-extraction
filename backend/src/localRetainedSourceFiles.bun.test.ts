@@ -65,7 +65,7 @@ async function apiKeyHarness({
 
   for (const workspace of workspaces.values()) {
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-    const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const lease = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       await lease.store.createTemplate({
@@ -218,7 +218,7 @@ test("retrieval distinguishes missing and unavailable originals and never crosse
   expect(await unavailable.json()).toMatchObject({ error: { code: "source_unavailable" } });
 
   failOpen = false;
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   const key = (await lease.store.getRetainedSourceFile(jobId))!.source_file_key;
   lease.release();
   await harness.sourceFiles.delete(key, "workspace_a");
@@ -245,7 +245,7 @@ test("processing completion and the terminal sweep keep retained originals; Docu
     template_version: 1,
     enqueued_at: new Date().toISOString(),
   });
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   const key = (await lease.store.getRetainedSourceFile(retainedJob))!.source_file_key;
   expect(await lease.store.getExtractionJob(retainedJob)).toMatchObject({ status: "completed", source_retained: true });
   lease.release();

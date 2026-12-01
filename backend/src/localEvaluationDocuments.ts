@@ -206,7 +206,7 @@ export function createLocalEvaluationDocuments({
     const destination = storage.provider === "s3" ? (await sourceObjects?.destinationFor(workspace.id) ?? null) : null;
     const workspaceId = workspace.id;
 
-    return access.run({ workspaceId, mode: "create" }, async ({ store, signal: workspaceSignal }) => {
+    return access.run({ workspaceId }, async ({ store, signal: workspaceSignal }) => {
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
       let temporaryPath: string | null = null;
 
@@ -399,8 +399,7 @@ export function createLocalEvaluationDocuments({
       return failure(400, "invalid_evaluation_document", "The update could not be read.");
     }
 
-    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      if (!store) return notFound();
+    return access.run({ workspaceId }, async ({ store }) => {
 
       const result = await store.updateEvaluationDocument({
         documentId,
@@ -434,8 +433,7 @@ export function createLocalEvaluationDocuments({
   };
 
   const remove = (workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      if (!store) return notFound();
+    access.run({ workspaceId }, async ({ store }) => {
       const intent = await store.deleteEvaluationDocument({ documentId, deletedAt: nowIso() });
 
       if (!intent) return notFound();
@@ -452,8 +450,8 @@ export function createLocalEvaluationDocuments({
     });
 
   const download = (request: Request, workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const source = await store?.getEvaluationDocumentSource(documentId);
+    access.run({ workspaceId }, async ({ store }) => {
+      const source = await store.getEvaluationDocumentSource(documentId);
 
       if (!source) return notFound();
       const read = await openRetainedSource(source, { sourceObjects, sourceFileStore }, { workspaceId });
@@ -495,8 +493,8 @@ export function createLocalEvaluationDocuments({
     if (cursor === false)
       return failure(400, "invalid_cursor", "The library cursor is invalid or does not match this search.");
 
-    return access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const candidates = (await store?.listEvaluationDocuments({ cursor, search, limit: limit + 1 })) ?? [];
+    return access.run({ workspaceId }, async ({ store }) => {
+      const candidates = await store.listEvaluationDocuments({ cursor, search, limit: limit + 1 });
       const documents = candidates.slice(0, limit);
       const last = documents.at(-1);
 
@@ -508,8 +506,8 @@ export function createLocalEvaluationDocuments({
   };
 
   const read = (workspaceId: string, documentId: string) =>
-    access.run({ workspaceId, mode: "existing" }, async ({ store }) => {
-      const document = await store?.getEvaluationDocument(documentId);
+    access.run({ workspaceId }, async ({ store }) => {
+      const document = await store.getEvaluationDocument(documentId);
 
       return document
         ? respond({ document: summary(document), reference: JSON.parse(document.reference_json) })
@@ -689,15 +687,6 @@ export function createLocalEvaluationDocuments({
           if (error.code === "workspace_deleting" || error.code === "workspace_invalidated")
             return failure(409, "workspace_deleting", "Workspace deletion is in progress");
 
-          if (error.code === "capacity_exhausted" || error.code === "store_unavailable") {
-            return failure(
-              503,
-              "local_product_store_unavailable",
-              "Local Workspace product storage is temporarily unavailable.",
-              undefined,
-              { "retry-after": "1" },
-            );
-          }
         }
 
         console.error("Evaluation library request failed", error);

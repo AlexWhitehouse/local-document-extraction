@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { LocalWorkspaceProductStoreRegistryError } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 
-test("the product registry reuses scoped handles and evicts only idle handles", async () => {
+test("the product registry reuses scoped handles and refreshes idle handles and drains active ones", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-store-registry-"));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const active = registry.acquire({ workspaceId: "workspace_active" })!;
@@ -18,13 +18,12 @@ test("the product registry reuses scoped handles and evicts only idle handles", 
   expect(active.store).toBe(concurrent.store);
   idle.release();
   concurrent.release();
-  expect(registry.evictIdleStores()).toBe(1);
+  await registry.refresh();
   expect(idleClose).toHaveBeenCalledTimes(1);
   expect(activeClose).toHaveBeenCalledTimes(0);
   expect(registry.diagnostics()).toEqual({ activeLeases: 1, openStores: 1 });
 
   active.release();
-  expect(registry.evictIdleStores()).toBe(1);
   expect(activeClose).toHaveBeenCalledTimes(1);
   expect(registry.diagnostics()).toEqual({ activeLeases: 0, openStores: 0 });
 });

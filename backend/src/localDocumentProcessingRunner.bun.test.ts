@@ -697,7 +697,6 @@ test.each(["available", "unavailable"])("a lost packet-child commit reply preser
       acquire: (input) => {
         const lease = registry.acquire(input);
 
-        if (!lease) return null;
         const { store } = lease;
 
         return { ...lease, store: {

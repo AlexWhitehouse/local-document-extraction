@@ -63,20 +63,20 @@ async function expectDeletionDrained(
   await deletion;
 }
 
-test("access returns callback results and releases storage capacity and admitted work", async () => {
+test("access returns callback results and releases the store lease and admitted work", async () => {
   const { access, operations } = await fixture();
   const result = { accepted: true };
   expect(
-    await access.run({ workspaceId: "first", mode: "create" }, async ({ store, signal }) => {
+    await access.run({ workspaceId: "first" }, async ({ store, signal }) => {
       expect(signal.aborted).toBe(false);
       await store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-04T12:00:00Z" });
 
       return result;
     }),
   ).toBe(result);
-  expect(await access.run({ workspaceId: "second", mode: "create" }, async ({ store }) => await store.listTemplates())).toEqual([]);
+  expect(await access.run({ workspaceId: "second" }, async ({ store }) => await store.listTemplates())).toEqual([]);
   expect(
-    await access.run({ workspaceId: "first", mode: "existing" }, async ({ store }) => (await store?.listTemplates())?.length),
+    await access.run({ workspaceId: "first" }, async ({ store }) => (await store.listTemplates()).length),
   ).toBe(1);
   await expectDeletionDrained(operations, "first");
   await expectDeletionDrained(operations, "second");
@@ -87,9 +87,9 @@ test("an empty Workspace still participates in deletion", async () => {
   const finish = deferred();
   let signal!: AbortSignal;
 
-  const running = access.run({ workspaceId: "absent", mode: "existing" }, async (context) => {
+  const running = access.run({ workspaceId: "absent" }, async (context) => {
     signal = context.signal;
-    expect(await context.store?.listTemplates()).toEqual([]);
+    expect(await context.store.listTemplates()).toEqual([]);
     await finish.promise;
 
     return "unconfigured";
@@ -116,16 +116,16 @@ test.each(["throw", "reject"])("callback %s preserves the original error and rel
   const { access, operations } = await fixture();
   // Even an error with an acquisition-related type must not be reclassified
   // when it originates in the callback.
-  const failure = new LocalWorkspaceProductStoreRegistryError("capacity_exhausted", "Callback failure");
+  const failure = new LocalWorkspaceProductStoreRegistryError("workspace_invalidated", "Callback failure");
   await expect(
-    access.run({ workspaceId: "failed", mode: "create" }, () => {
+    access.run({ workspaceId: "failed" }, () => {
       if (kind === "throw") throw failure;
 
       return Promise.reject(failure);
     }),
   ).rejects.toBe(failure);
   await expect(
-    access.run({ workspaceId: "next", mode: "create" }, async ({ store }) => await store.listTemplates()),
+    access.run({ workspaceId: "next" }, async ({ store }) => await store.listTemplates()),
   ).resolves.toEqual([]);
   await expectDeletionDrained(operations, "failed");
 });
@@ -135,7 +135,7 @@ test.each(["Workspace", "Document"])(
   async (kind) => {
     const { access, operations } = await fixture();
     const finish = deferred();
-    const scope = { workspaceId: "deleting", jobId: "job", mode: "create" as const };
+    const scope = { workspaceId: "deleting", jobId: "job" };
     let signal!: AbortSignal;
 
     const running = access.run(scope, async (context) => {
@@ -168,7 +168,7 @@ test.each(["Workspace", "Document"])(
         code: kind === "Workspace" ? "workspace_deleting" : "job_deleting",
       });
       expect(entered).toBe(false);
-      expect(await access.run({ workspaceId: "other", mode: "create" }, ({ store }) => store.listTemplates())).toEqual([]);
+      expect(await access.run({ workspaceId: "other" }, ({ store }) => store.listTemplates())).toEqual([]);
     } finally {
       finish.resolve();
       expect(await running).toEqual([]);
@@ -176,18 +176,18 @@ test.each(["Workspace", "Document"])(
     }
 
     await expect(
-      access.run({ workspaceId: "other", mode: "create" }, async ({ store }) => await store.listTemplates()),
+      access.run({ workspaceId: "other" }, async ({ store }) => await store.listTemplates()),
     ).resolves.toEqual([]);
   },
 );
 
 test("invalidated storage stays closed and a rejected access does not strand deletion", async () => {
   const { access, operations, registry } = await fixture();
-  await access.run({ workspaceId: "erased", mode: "create" }, () => {});
+  await access.run({ workspaceId: "erased" }, () => {});
   await registry.invalidate({ workspaceId: "erased" });
   let entered = false;
   await expect(
-    access.run({ workspaceId: "erased", mode: "create" }, () => {
+    access.run({ workspaceId: "erased" }, () => {
       entered = true;
     }),
   ).rejects.toMatchObject({ code: "workspace_invalidated" });
@@ -211,7 +211,7 @@ test("unexpected acquisition failures retain their cause and unwind admission", 
 
   let entered = false;
   await expect(
-    access.run({ workspaceId: "failed", mode: "create" }, () => {
+    access.run({ workspaceId: "failed" }, () => {
       entered = true;
     }),
   ).rejects.toEqual(
@@ -219,19 +219,6 @@ test("unexpected acquisition failures retain their cause and unwind admission", 
   );
   expect(entered).toBe(false);
   await expectDeletionDrained(operations, "failed");
-});
-
-test("creation-enabled access never supplies a missing store to the callback", async () => {
-  const { operations, registry } = await fixture();
-  const access = createLocalWorkspaceProductDataAccess({ operations, registry: { ...registry, acquire: () => null } });
-  let entered = false;
-  await expect(
-    access.run({ workspaceId: "missing", mode: "create" }, () => {
-      entered = true;
-    }),
-  ).rejects.toMatchObject({ code: "store_unavailable" });
-  expect(entered).toBe(false);
-  await expectDeletionDrained(operations, "missing");
 });
 
 test.each([false, true])(
@@ -260,7 +247,7 @@ test.each([false, true])(
 
     const callbackFailure = new Error("Product work failed");
     await expect(
-      access.run({ workspaceId: "release", mode: "create" }, () => {
+      access.run({ workspaceId: "release" }, () => {
         if (callbackFails) throw callbackFailure;
       }),
     ).rejects.toBe(callbackFails ? callbackFailure : failure);

@@ -84,7 +84,6 @@ export function createLocalApplication({
   workspaceDeletion,
   documentDeletion,
   workspaceProductOperations,
-  readSharedProcessingSettings,
   submissionAdmission,
   mcpOperationLeases,
 }: {
@@ -117,7 +116,6 @@ export function createLocalApplication({
   workspaceDeletion?: LocalWorkspaceDeletion;
   documentDeletion?: ProductServices["documentDeletion"];
   workspaceProductOperations?: LocalWorkspaceProductOperations;
-  readSharedProcessingSettings?: Parameters<typeof handleWorkspaceDocumentProcessingSettings>[0]["readSharedSettings"];
   mcpOperationLeases?: McpOperationLeases;
   submissionAdmission?: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 } = {}): FetchApplication & { maintainMcp(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void> } {
@@ -266,7 +264,6 @@ export function createLocalApplication({
         auth: product.auth,
         workspaceControl: product.workspaceControl,
         access: product.access,
-        readSharedSettings: readSharedProcessingSettings,
       });
     }
 

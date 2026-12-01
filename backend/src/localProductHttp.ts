@@ -878,7 +878,7 @@ export async function handleLocalJobExport(product: ProductServices, request: Re
   activeJobExports += 1;
 
   return product.access
-    .run({ workspaceId: workspace.id, mode: "create" }, async ({ store: productStore, signal }) => {
+    .run({ workspaceId: workspace.id }, async ({ store: productStore, signal }) => {
       try {
         const payload = parseJsonBody(await request.text());
         const jobIds = validateJobExportPayload(payload);

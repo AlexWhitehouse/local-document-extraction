@@ -152,8 +152,8 @@ export function createLocalExtractionRunner({
     entry.execution = (async () => {
       try {
         if (controller.signal.aborted || performance.now() >= entry.deadline) return;
-        await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
-          if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
+        await access.run({ workspaceId: job.workspace_id, jobId: job.job_id }, async ({ store, signal }) => {
+          await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
         });
       } catch (error) {
         if (!(error instanceof LocalWorkspaceProductDataAccessError)) throw error;

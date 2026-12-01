@@ -149,7 +149,7 @@ test("a backlog in one unreachable bucket never crowds other buckets out of a cl
 
   await createLocalSourceObjectCleanup({
     manifest,
-    productStoreRegistry: { acquire: () => null },
+    productStoreRegistry: { acquire: () => ({ store: { getRetainedSourceFile: () => null }, release() {} }) },
     workspaceControl: { workspaceExists: async () => false },
     storeFor: async (destinationId) => ({
       delete: async (key) => {
@@ -198,7 +198,7 @@ test("cleanup sweeps a few buckets at a time and gives every due bucket a turn",
 
   const cleanup = createLocalSourceObjectCleanup({
     manifest,
-    productStoreRegistry: { acquire: () => null },
+    productStoreRegistry: { acquire: () => ({ store: { getRetainedSourceFile: () => null }, release() {} }) },
     workspaceControl: { workspaceExists: async () => false },
     storeFor: async (destinationId) => ({
       delete: async (key) => {

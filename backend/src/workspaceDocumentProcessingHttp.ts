@@ -7,7 +7,6 @@ import type { LocalWorkspaceProductDataAccess } from "./localWorkspaceProductDat
 import {
   DEFAULT_DOCUMENT_PROCESSING_SETTINGS,
   validateDocumentProcessingSettings,
-  type WorkspaceDocumentProcessingSettings,
 } from "./workspaceDocumentProcessing";
 
 const noStore = { "cache-control": "no-store" };
@@ -20,7 +19,6 @@ export async function handleWorkspaceDocumentProcessingSettings(input: {
   auth: LocalAuth;
   workspaceControl: LocalWorkspaceControl;
   access: LocalWorkspaceProductDataAccess;
-  readSharedSettings?: (workspaceId: string) => Promise<WorkspaceDocumentProcessingSettings>;
 }): Promise<Response> {
   const { request, workspaceId } = input;
 
@@ -52,12 +50,12 @@ export async function handleWorkspaceDocumentProcessingSettings(input: {
           )
         : null;
 
-    return await input.access.run({ workspaceId, mode: settings ? "create" : "existing" }, async ({ store }) => {
+    return await input.access.run({ workspaceId }, async ({ store }) => {
       await assertAuthorized();
 
       const result = settings
-        ? await store!.putDocumentProcessingSettings(settings)
-        : ((await (store?.getDocumentProcessingSettings() ?? input.readSharedSettings?.(workspaceId))) ?? DEFAULT_DOCUMENT_PROCESSING_SETTINGS);
+        ? await store.putDocumentProcessingSettings(settings)
+        : (await store.getDocumentProcessingSettings()) ?? DEFAULT_DOCUMENT_PROCESSING_SETTINGS;
 
       return Response.json(result, { headers: noStore });
     });

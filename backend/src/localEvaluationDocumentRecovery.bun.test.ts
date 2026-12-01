@@ -86,7 +86,7 @@ async function harness({
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     await lease.store.createTemplate({
@@ -210,7 +210,7 @@ async function harness({
   };
 
   const product = <T>(read: (store: NonNullable<ReturnType<typeof registry.acquire>>["store"]) => T) => {
-    const current = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
     try {
       return read(current.store);

@@ -11,9 +11,7 @@ import {
 type AccessFailure =
   | "workspace_deleting"
   | "job_deleting"
-  | "capacity_exhausted"
   | "workspace_invalidated"
-  | "store_unavailable"
   | "unexpected";
 
 /** Only failures to acquire access are translated; callback errors pass through. */
@@ -28,7 +26,7 @@ export class LocalWorkspaceProductDataAccessError extends Error {
   }
 }
 
-type AccessScope = { workspaceId: string; jobId?: string; mode: "create" | "existing" };
+type AccessScope = { workspaceId: string; jobId?: string };
 
 type AccessContext<Store> = { store: Store; signal: AbortSignal };
 
@@ -36,30 +34,25 @@ type StoreLease<Store> = { store: Store; release(): void };
 
 export type LocalWorkspaceProductDataAccess<Store = LocalWorkspaceProductStoreHandle> = {
   run<T>(
-    scope: AccessScope & { mode: "create" },
-    work: (context: AccessContext<Store>) => T | Promise<T>,
-  ): Promise<T>;
-  run<T>(
     scope: AccessScope,
-    work: (context: AccessContext<Store | null>) => T | Promise<T>,
+    work: (context: AccessContext<Store>) => T | Promise<T>,
   ): Promise<T>;
 };
 
 /**
  * The store and signal belong to the callback's lifetime. Await all work using
  * them before returning; cancellation does not release a still-running callback.
- * Existing-only access admits the callback even when no product store exists.
  */
 export function createLocalWorkspaceProductDataAccess<Store>({
   operations,
   registry,
 }: {
   operations: LocalWorkspaceProductOperations;
-  registry: { acquire(input: { workspaceId: string; mode: "create" | "existing" }): StoreLease<Store> | null };
+  registry: { acquire(input: { workspaceId: string }): StoreLease<Store> };
 }): LocalWorkspaceProductDataAccess<Store> {
   async function run<T>(
     scope: AccessScope,
-    work: (context: AccessContext<Store | null>) => T | Promise<T>,
+    work: (context: AccessContext<Store>) => T | Promise<T>,
   ): Promise<T> {
     let operation: LocalWorkspaceProductOperation | undefined;
     let lease: StoreLease<Store> | null = null;
@@ -68,7 +61,7 @@ export function createLocalWorkspaceProductDataAccess<Store>({
     try {
       try {
         operation = operations.acquire({ workspaceId: scope.workspaceId, jobId: scope.jobId });
-        lease = registry.acquire({ workspaceId: scope.workspaceId, mode: scope.mode });
+        lease = registry.acquire({ workspaceId: scope.workspaceId });
       } catch (cause) {
         if (cause instanceof LocalWorkspaceOperationError || cause instanceof LocalWorkspaceProductStoreRegistryError) {
           throw new LocalWorkspaceProductDataAccessError(cause.code, cause.message, { cause });
@@ -77,14 +70,7 @@ export function createLocalWorkspaceProductDataAccess<Store>({
         throw new LocalWorkspaceProductDataAccessError("unexpected", "Workspace product data access failed", { cause });
       }
 
-      if (!lease && scope.mode === "create") {
-        throw new LocalWorkspaceProductDataAccessError(
-          "store_unavailable",
-          "Local Workspace product storage is unavailable.",
-        );
-      }
-
-      return await work({ store: lease?.store ?? null, signal: operation.signal });
+      return await work({ store: lease.store, signal: operation.signal });
     } catch (error) {
       failed = true;
       throw error;
@@ -93,8 +79,7 @@ export function createLocalWorkspaceProductDataAccess<Store>({
     }
   }
 
-  // SAFETY: create mode rejects a missing lease before invoking work; the overload may therefore expose a non-null store, while existing mode retains its nullable store contract.
-  return { run } as LocalWorkspaceProductDataAccess<Store>;
+  return { run };
 }
 
 function releaseAccess(

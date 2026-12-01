@@ -47,7 +47,6 @@ it.each([
   [503, "source_storage_unavailable", /original file/],
   [503, "workspace_product_store_busy", /workspace is busy/],
   [503, "local_product_store_unavailable", /workspace is temporarily unavailable/],
-  [503, "local_product_store_capacity_unavailable", /busy opening workspaces/],
   [503, "local_runtime_shutting_down", /shutting down/],
   [503, "export_capacity_unavailable", /exports are running/],
   [503, "packet_preview_busy", /preview is busy/],

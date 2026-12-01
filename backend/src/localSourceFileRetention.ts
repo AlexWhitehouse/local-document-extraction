@@ -70,14 +70,12 @@ export function createLocalSourceFileRetention({
       let lease;
 
       try {
-        lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+        lease = productStoreRegistry.acquire({ workspaceId });
       } catch (error) {
         snapshot.failures += 1;
         console.warn("Local Source retention could not acquire Workspace storage", error);
         continue;
       }
-
-      if (!lease) continue;
 
       try {
         while (visited < MAX_FILES_PER_RUN) {

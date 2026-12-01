@@ -68,7 +68,7 @@ async function harness({
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     await lease.store.createTemplate({
@@ -226,7 +226,7 @@ async function harness({
     );
 
   const retainedKey = async (jobId: string) => {
-    const current = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
     try {
       return (await current.store.getRetainedSourceFile(jobId))!.retained_object_key!;

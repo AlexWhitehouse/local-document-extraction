@@ -15,13 +15,13 @@ export function createLocalRetainedOriginals({
   productStoreRegistry: Pick<LocalWorkspaceProductStoreRegistry, "acquire">;
   evaluationStoreFor: EvaluationDocumentStoreFor;
 }) {
-  async function documents<T>(workspaceId: string, read: (store: LocalWorkspaceProductStoreHandle) => T | Promise<T>): Promise<T | null> {
-    const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+  async function documents<T>(workspaceId: string, read: (store: LocalWorkspaceProductStoreHandle) => T | Promise<T>): Promise<T> {
+    const lease = productStoreRegistry.acquire({ workspaceId });
 
     try {
-      return lease ? await read(lease.store) : null;
+      return await read(lease.store);
     } finally {
-      lease?.release();
+      lease.release();
     }
   }
 
@@ -36,7 +36,7 @@ export function createLocalRetainedOriginals({
         return evaluationStoreFor(workspaceId).replaceRetainedOriginal(move.ownerId, move.from, move.objectKey);
       }
 
-      return await documents(workspaceId, (store) => store.replaceRetainedOriginal({ ownerKind, ...move })) ?? false;
+      return await documents(workspaceId, (store) => store.replaceRetainedOriginal({ ownerKind, ...move }));
     },
     async list(workspaceId: string, { after, limit }: Page) {
       // Evaluation documents precede jobs and packets in the move cursor's kind order.
@@ -47,12 +47,12 @@ export function createLocalRetainedOriginals({
       if (evaluation.length === limit) return evaluation;
       const remaining = await documents(workspaceId, (store) => store.listRetainedOriginals({ after, limit: limit - evaluation.length }));
 
-      return evaluation.concat(remaining ?? []);
+      return evaluation.concat(remaining);
     },
     async countLocal(workspaceId: string) {
       const count = await evaluationStoreFor(workspaceId).countLocalRetainedOriginals();
 
-      return count + (await documents(workspaceId, (store) => store.countLocalRetainedOriginals()) ?? 0);
+      return count + await documents(workspaceId, (store) => store.countLocalRetainedOriginals());
     },
   };
 }

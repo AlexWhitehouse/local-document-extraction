@@ -58,7 +58,7 @@ async function fixture({
   });
 
   const { application, registry, workspace } = shared;
-  const store = registry.acquire({ workspaceId: workspace.id, mode: "create" });
+  const store = registry.acquire({ workspaceId: workspace.id });
 
   if (!store) throw new Error("Could not acquire the test Workspace store");
   shared.cleanup.defer(store.release);
@@ -611,7 +611,7 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
 
 test("a job in another authorized Workspace cannot be used or enumerated by guessed ID", async () => {
   const f = await fixture();
-  const other = f.registry.acquire({ workspaceId: "workspace_b", mode: "create" })!;
+  const other = f.registry.acquire({ workspaceId: "workspace_b" })!;
 
   try {
     await f.seedJob("private_b", 99, false, true, other.store);

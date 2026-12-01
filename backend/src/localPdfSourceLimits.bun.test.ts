@@ -35,7 +35,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
     const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
     cleanups.push(registry.closeAll);
-    const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const lease = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       await lease.store.createTemplate({
@@ -112,7 +112,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     expect(scheduled).toEqual([]);
     expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
     expect(await readdir(join(stateDirectory, "source-files", "workspaces", workspace.id)).catch(() => [])).toEqual([]);
-    const afterRejection = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const afterRejection = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       expect(await afterRejection.store.listExtractionJobs({ limit: 10 })).toEqual([]);

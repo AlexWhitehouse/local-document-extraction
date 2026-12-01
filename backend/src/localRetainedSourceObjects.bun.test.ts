@@ -50,7 +50,7 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: workspace.id })!;
 
   try {
     await lease.store.createTemplate({
@@ -145,7 +145,7 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
     });
 
   const retained = async (jobId: string) => {
-    const current = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
+    const current = registry.acquire({ workspaceId: workspace.id })!;
 
     try {
       return await current.store.getRetainedSourceFile(jobId);
@@ -270,7 +270,7 @@ test("an S3-retained original is saved with a single PUT before acceptance and s
 test("failed extraction releases its S3 working copy through the sweep while keeping the original", async () => {
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   await lease.store.failQueuedExtractionJob({
     jobId,
     failedAt: new Date().toISOString(),
@@ -294,7 +294,7 @@ test("a storage outage rejects the upload without accepting a job and leaves onl
   expect(response.status).toBe(503);
   expect(response.headers.get("retry-after")).toBe("5");
   expect(await response.json()).toMatchObject({ error: { code: "source_storage_unavailable" } });
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
+  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
   expect(await lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
   lease.release();
   expect(await harness.workingFiles()).toEqual([]);

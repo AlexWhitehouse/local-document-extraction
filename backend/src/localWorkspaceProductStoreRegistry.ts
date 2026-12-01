@@ -12,16 +12,15 @@ export type LocalWorkspaceProductStoreLease<Store = LocalWorkspaceProductStoreHa
 };
 
 export type LocalWorkspaceProductStoreRegistry<Store = LocalWorkspaceProductStoreHandle> = {
-  acquire(input: { workspaceId: string; mode?: "create" | "existing" }): LocalWorkspaceProductStoreLease<Store> | null;
+  acquire(input: { workspaceId: string }): LocalWorkspaceProductStoreLease<Store>;
   closeAll(): void | Promise<void>;
-  evictIdleStores(): number;
   diagnostics(): { activeLeases: number; openStores: number };
   invalidate(input: { workspaceId: string }): Promise<void>;
 };
 
 export class LocalWorkspaceProductStoreRegistryError extends Error {
   constructor(
-    public readonly code: "capacity_exhausted" | "workspace_invalidated",
+    public readonly code: "workspace_invalidated",
     message: string,
   ) {
     super(message);
@@ -106,17 +105,6 @@ export function createLocalWorkspaceProductStoreRegistry({ postgres }: { postgre
     },
     async closeAll() {
       await Promise.all([...entries].map(([id, entry]) => closeEntry(id, entry)));
-    },
-    evictIdleStores() {
-      let evicted = 0;
-
-      for (const [id, entry] of entries) {
-        if (entry.active || invalidated.has(id)) continue;
-        void closeEntry(id, entry);
-        evicted += 1;
-      }
-
-      return evicted;
     },
     diagnostics: () => ({
       activeLeases: [...entries.values()].reduce((total, entry) => total + entry.active, 0),

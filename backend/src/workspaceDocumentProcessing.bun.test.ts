@@ -94,8 +94,6 @@ test("workspace members can read lazy default policy; only owners and admins can
     workspaceControl,
     productStoreRegistry: registry,
     sourceFileStore: createLocalSourceFileStore({ stateDirectory }),
-    readSharedProcessingSettings: (workspaceId) =>
-      createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId)).getDocumentProcessingSettings(),
   });
 
   const request = (method: string, role: string, settings?: JsonValue) => {

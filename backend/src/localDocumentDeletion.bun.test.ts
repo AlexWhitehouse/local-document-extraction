@@ -209,7 +209,7 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
     registry.closeAll();
     expect(await files.read(keys.failed)).not.toBeNull();
     restarted = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-    const lease = restarted.acquire({ workspaceId: workspace.workspace_id, mode: "existing" })!;
+    const lease = restarted.acquire({ workspaceId: workspace.workspace_id })!;
 
     try {
       expect(await lease.store.getExtractionJob("job_failed")).toBeNull();

@@ -42,7 +42,7 @@ export async function handleWorkspaceCosts(input: {
     )
       throw new RangeError("Invalid cost filters.");
 
-    return await input.access.run({ workspaceId: input.workspaceId, mode: "create" }, async ({ store }) => {
+    return await input.access.run({ workspaceId: input.workspaceId }, async ({ store }) => {
       await assertAuthorized();
 
       // Reads use already materialized summaries. The background worker owns bounded catch-up.

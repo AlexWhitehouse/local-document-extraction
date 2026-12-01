@@ -180,7 +180,7 @@ test("interrupted working Source publications are reconciled by exact key after 
   const workspaceId = "workspace_publication";
   const jobId = "job_retry";
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = registry.acquire({ workspaceId, mode: "create" })!;
+  const lease = registry.acquire({ workspaceId })!;
   const { store } = lease;
   const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
   const objects = new Set(["committed"]);

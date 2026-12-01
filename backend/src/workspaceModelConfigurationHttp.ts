@@ -57,13 +57,13 @@ export async function handleWorkspaceModelConfiguration(input: {
       return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: allowed.join(", ") });
 
     return await input.access.run(
-      { workspaceId, mode: request.method === "PUT" ? "create" : "existing" },
+      { workspaceId },
       async ({ store }) => {
         await assertAuthorized();
 
-        if (store) await input.delegation?.assertCurrent?.(store);
-        const configuration = store?.postgresModelConfiguration;
-        const read = () => configuration?.get() ?? null;
+        await input.delegation?.assertCurrent?.(store);
+        const configuration = store.postgresModelConfiguration;
+        const read = () => configuration.get();
 
         const vault = createWorkspaceCredentialVault();
 
@@ -85,9 +85,9 @@ export async function handleWorkspaceModelConfiguration(input: {
 
           if (!current || ifNoneMatch || ifMatch !== modelConfigurationETag(current.revision)) throw failedCondition();
 
-          if (store) await input.delegation?.assertCurrent?.(store);
+          await input.delegation?.assertCurrent?.(store);
 
-          const cleared = await configuration?.clear(current.revision, input.delegation?.receipt);
+          const cleared = await configuration.clear(current.revision, input.delegation?.receipt);
 
           if (!cleared) throw failedCondition();
           input.onModelConfigurationChanged?.(workspaceId);
@@ -115,7 +115,7 @@ export async function handleWorkspaceModelConfiguration(input: {
         const draft = validateWorkspaceModelDraft(body);
         await assertAuthorized();
 
-        if (store) await input.delegation?.assertCurrent?.(store);
+        await input.delegation?.assertCurrent?.(store);
 
         if (input.test && draft.credential !== undefined) {
           return await testWorkspaceModelConnection(draft, draft.credential, request.signal);
@@ -161,9 +161,9 @@ export async function handleWorkspaceModelConfiguration(input: {
           updatedAt: new Date().toISOString(),
         };
 
-        if (store) await input.delegation?.assertCurrent?.(store);
+        await input.delegation?.assertCurrent?.(store);
 
-        const saved = await configuration?.put(update, input.delegation?.receipt);
+        const saved = await configuration.put(update, input.delegation?.receipt);
 
         if (!saved) throw failedCondition();
         input.onModelConfigurationChanged?.(workspaceId);

@@ -292,7 +292,7 @@ function withStore<T>(
   registry: ReturnType<typeof createLocalWorkspaceProductStoreRegistry>,
   work: (store: NonNullable<ReturnType<typeof registry.acquire>>["store"]) => T,
 ): T {
-  const lease = registry.acquire({ workspaceId: WORKSPACE_ID, mode: "existing" })!;
+  const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
   try {
     return work(lease.store);
