@@ -192,6 +192,8 @@ The app listens on port 8787 by default. Remote machines detect the network inte
 
 Set `DOCUMENT_EXTRACTION_MACHINE_ID` to an identifier unique among running machines, such as an EC2 instance ID or a Pod name. The runtime generates a UUID if the variable is absent. `status` lists active registrations. A recurring task clears machines whose last heartbeat is older than `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS`, which defaults to `600000` milliseconds. Use the same threshold on all machines.
 
+Recurring maintenance uses at-least-once execution for each due interval while an eligible machine is available. If a machine loses its lease before it records completion, another machine can repeat that occurrence. After downtime, the scheduler resumes due work from the stored schedule. Maintenance sweeps use repeatable changes, and scheduled exports use a stable archive name for each occurrence.
+
 ### Rolling deploys
 
 Upgrade one stable release at a time. The first release with rolling upgrade support establishes the compatibility baseline. Schedule a maintenance window when upgrading from a release that requires all machines to match the schema release.
