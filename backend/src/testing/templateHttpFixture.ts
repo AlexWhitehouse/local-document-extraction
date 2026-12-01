@@ -8,7 +8,7 @@ import type { LocalRetainedSourceObjects } from "../localRetainedSourceObjectRou
 import type { LocalSourceFileStore } from "../sourceFileStore";
 import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./productDatabaseFixture";
 import type { WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 import { workspaceControlFixture, workspaceFixture } from "./workspaceControlFixture";
 import { configureTestWorkspace } from "./workspaceModelFixture";
@@ -36,6 +36,7 @@ export async function createTemplateHttpFixture(options: {
   const operations = createLocalWorkspaceProductOperations();
   const workspace = workspaceFixture({ max_source_file_bytes: 100 });
   const acceptedWorkspaceIds = [workspace.id, ...(options.additionalWorkspaceIds ?? [])];
+  await testProductDatabase(stateDirectory).seedWorkspaces(...acceptedWorkspaceIds);
 
   const workspaceControl = workspaceControlFixture({
     getAcceptedWorkspaceContext: async ({ workspaceId, userId }) =>

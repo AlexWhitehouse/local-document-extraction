@@ -1,6 +1,5 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, readJobAdmission } from "./testing/responseFixture";
 
 import type { JsonValue } from "../../shared/json";
@@ -247,8 +246,7 @@ test("processing completion and the terminal sweep keep retained originals; Docu
 test("Workspace owners and admins control source retention through the session-only settings route", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-settings-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = await createTestControlDatabase();
-  cleanups.push(async () => await database.close());
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({

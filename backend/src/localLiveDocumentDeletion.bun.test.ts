@@ -1,6 +1,5 @@
-import { createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
@@ -18,7 +17,7 @@ import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOp
 
 test("live Document deletion aborts and drains only its target job before erasure", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-live-document-delete-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -141,7 +140,6 @@ test("live Document deletion aborts and drains only its target job before erasur
       "completed",
     ]);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

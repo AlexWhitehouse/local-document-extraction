@@ -12,6 +12,7 @@ import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./
 
 test("PostgreSQL projects Workspace Costs and retains deleted upload history", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
@@ -71,6 +72,7 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
 
 test("PostgreSQL MCP receipts and product mutations commit together", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
 
@@ -100,6 +102,7 @@ test("PostgreSQL MCP receipts and product mutations commit together", async () =
 
 test("Cost projection preserves a refresh requested after the dirty row was selected", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const writerWorkspace = bindPostgresWorkspace(database.pool, "first");
   const writer = createPostgresExtractionQueueStore(writerWorkspace);

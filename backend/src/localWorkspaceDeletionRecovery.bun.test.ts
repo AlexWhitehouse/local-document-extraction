@@ -1,7 +1,6 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { rm, stat } from "node:fs/promises";
@@ -15,7 +14,7 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("failed Workspace erasure retains durable cleanup intent that reconciliation completes idempotently", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-recovery-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -114,14 +113,13 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
       code: "ENOENT",
     });
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("reconciliation revokes a Workspace whose deletion intent was recorded before a crash", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-revoke-recovery-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
@@ -190,14 +188,13 @@ test("reconciliation revokes a Workspace whose deletion intent was recorded befo
       code: "ENOENT",
     });
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("reconciliation erases only explicitly recorded Workspace deletion intents", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-reconcile-scope-"));
-  const database = await createTestControlDatabase();
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-reconcile-scope-"), ["workspace_orphan", "workspace_active"]);
+  const database = testProductDatabase(stateDirectory);
   const workspaceControl = createLocalWorkspaceControl(database);
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const orphanWorkspaceId = "workspace_orphan";
@@ -234,7 +231,6 @@ test("reconciliation erases only explicitly recorded Workspace deletion intents"
     expect(await testProductQueries({ stateDirectory, workspaceId: activeWorkspaceId }).all("SELECT id FROM templates")).not.toEqual([]);
     await expect(stat(join(stateDirectory, "source-files", "workspaces", activeWorkspaceId))).resolves.toBeDefined();
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

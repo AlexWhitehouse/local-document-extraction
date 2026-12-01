@@ -20,7 +20,7 @@ afterEach(async () => {
 const at = (second: number) => `2026-10-02T12:00:${String(second).padStart(2, "0")}.000Z`;
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-listing-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-listing-"), ["workspace"]);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = registry.acquire({ workspaceId: "workspace" })!;
   const store = lease.store;

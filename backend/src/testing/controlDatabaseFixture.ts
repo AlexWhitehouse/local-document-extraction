@@ -47,5 +47,19 @@ export async function createTestControlDatabase(environment: NodeJS.ProcessEnv =
     }
   }
 
-  return { ...postgresDatabase(pool), admin: postgresDatabase(fixture.pool), pool, url: fixture.url, secret, close, [Symbol.asyncDispose]: close };
+  const admin = postgresDatabase(fixture.pool);
+
+  async function seedWorkspaces(...ids: string[]) {
+    await admin.transaction(async (tx) => {
+      const owner = "fixture-product-owner";
+      await tx.run(`INSERT INTO "user" (id, name, email, "emailVerified")
+        SELECT $1, 'Fixture owner', 'product-fixture@example.test', false
+        WHERE EXISTS (SELECT unnest($2::text[]) EXCEPT SELECT id FROM workspaces)
+        ON CONFLICT (id) DO NOTHING`, owner, ids);
+      await tx.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id)
+        SELECT id, id, '', $1 FROM unnest($2::text[]) AS id ON CONFLICT (id) DO NOTHING`, owner, ids);
+    });
+  }
+
+  return { ...postgresDatabase(pool), admin, pool, url: fixture.url, secret, seedWorkspaces, close, [Symbol.asyncDispose]: close };
 }

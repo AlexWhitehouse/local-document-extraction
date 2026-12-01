@@ -23,7 +23,7 @@ const earlier = "2026-09-01T12:00:00.000Z";
 const fields = [{ id: "total", name: "Total", description: "Amount due", data_type: "number" as const }];
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-store-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-store-"), ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   cleanup.push(async () => {
     store.close();

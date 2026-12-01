@@ -40,7 +40,7 @@ async function fixture(
       createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
     } = {},
 ) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"), ["workspace_go"]);
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createSourceFiles(stateDirectory);

@@ -13,6 +13,7 @@ afterEach(async () => {
 
 async function database() {
   const db = await createTestControlDatabase();
+  await db.seedWorkspaces("w");
   databases.push(db);
 
   return db;

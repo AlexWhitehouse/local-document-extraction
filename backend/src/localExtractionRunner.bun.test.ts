@@ -14,7 +14,7 @@ import {
 } from "./testing/workspaceModelFixture";
 
 test("the local extraction runner completes a queued job with normalized results and Source file cleanup", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
@@ -175,7 +175,7 @@ test("the local extraction runner resolves current model settings for each extra
 });
 
 test("the local extraction runner records durable failures for missing Source files and model errors", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-failures-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-failures-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
@@ -288,7 +288,7 @@ test("the local extraction runner records durable failures for missing Source fi
 });
 
 test("a Source file cleanup failure leaves completed results intact", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-cleanup-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-runner-cleanup-"), ["workspace_research"]);
   const workspaceId = "workspace_research";
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });

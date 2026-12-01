@@ -101,6 +101,7 @@ async function harness({
   }
 
   const controlDatabase = await createTestControlDatabase();
+  await controlDatabase.seedWorkspaces(WORKSPACE_ID);
   cleanups.push(async () => await controlDatabase.close());
   const realManifest = createLocalSourceObjectManifest(controlDatabase);
   const manifest = { ...realManifest, ...manifestOverride };
@@ -595,6 +596,7 @@ test("a remote release that fails at deletion is marked for cleanup by the next 
 
 test("manifest deletion is scoped to the owner kind", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("w");
   const manifest = createLocalSourceObjectManifest(database);
 
   for (const [jobId, phase] of [["job_a", "linked"], ["job_b", "preparing"], ["job_c", "deleting"]] as const) {

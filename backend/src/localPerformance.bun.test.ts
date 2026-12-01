@@ -11,7 +11,7 @@ import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("indexed search preserves literal substring semantics, lifecycle updates and deletion", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"), ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl_test", name: "Test", description: null,
@@ -151,7 +151,7 @@ test("admission samples free disk without scanning Source history", async () => 
 });
 
 test("recovery preserves actively owned attempts while recovering abandoned work", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"));
+  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"), ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl", name: "Test", description: null,

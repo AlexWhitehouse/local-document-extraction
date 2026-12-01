@@ -13,6 +13,7 @@ import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./
 
 test("PostgreSQL packet materialization retains accepted children and settles when the last child finishes", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
   const workspace = bindPostgresWorkspace(database.pool, "first");
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);

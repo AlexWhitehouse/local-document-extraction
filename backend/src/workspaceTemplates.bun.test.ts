@@ -5,6 +5,7 @@ import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS, TemplateT
 
 test("PostgreSQL Templates preserve versions, tag vocabulary, and Workspace isolation under concurrent edits", async () => {
   await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first", "second");
   const first = createPostgresWorkspaceTemplateStore(bindPostgresWorkspace(database.pool, "first"));
   const second = createPostgresWorkspaceTemplateStore(bindPostgresWorkspace(database.pool, "second"));
   const createdAt = "2026-01-01T00:00:00.000Z";

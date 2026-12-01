@@ -16,6 +16,7 @@ afterEach(async () => {
 
 async function fixture() {
   const database = await createTestControlDatabase();
+  await database.seedWorkspaces("test");
   cleanup.push(database.close);
   const workspace = bindPostgresWorkspace(database.pool, "test");
   const store = createPostgresWorkspaceProductStore(workspace);

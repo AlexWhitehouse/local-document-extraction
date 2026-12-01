@@ -17,7 +17,7 @@ afterEach(async () => {
 const at = (minute: number) => `2026-10-02T12:${String(minute).padStart(2, "0")}:00.000Z`;
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"), ["workspace"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
 
   cleanup.push(async () => {

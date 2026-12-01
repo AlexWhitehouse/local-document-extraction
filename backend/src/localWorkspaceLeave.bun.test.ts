@@ -1,6 +1,5 @@
-import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonObject } from "./testing/jsonFixture";
 import { jsonTextFields } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
@@ -19,7 +18,7 @@ import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestC
 
 test("a member can leave a non-final Workspace through the session-only adapter without erasing its resources", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-leave-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -189,14 +188,13 @@ test("a member can leave a non-final Workspace through the session-only adapter 
 
     expect(apiKeyResponse.status).toBe(401);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("leaving a final Workspace creates one bootstrapped replacement without erasing the departed Workspace", async () => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-leave-replacement-"));
-  const database = await createTestControlDatabase();
+  const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
@@ -347,7 +345,6 @@ test("leaving a final Workspace creates one bootstrapped replacement without era
     });
     expect(await workspaceControl.listAcceptedWorkspaces({ userId: member.session.id })).toHaveLength(1);
   } finally {
-    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

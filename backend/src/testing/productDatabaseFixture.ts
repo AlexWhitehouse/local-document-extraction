@@ -22,13 +22,15 @@ export function registerTestProductDatabase(stateDirectory: string, database: Te
   };
 }
 
-export async function createTestProductDirectory(prefix: string) {
+export async function createTestProductDirectory(prefix: string, workspaceIds: readonly string[] = []) {
   const cleanup = new AsyncDisposableStack();
   onTestFinished(() => cleanup.disposeAsync());
   const stateDirectory = await mkdtemp(prefix);
   cleanup.defer(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = cleanup.use(await createTestControlDatabase());
   cleanup.defer(registerTestProductDatabase(stateDirectory, database));
+
+  if (workspaceIds.length) await database.seedWorkspaces(...workspaceIds);
 
   return stateDirectory;
 }
