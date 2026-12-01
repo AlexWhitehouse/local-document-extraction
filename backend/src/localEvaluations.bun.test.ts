@@ -301,10 +301,22 @@ test("session-only setup hides secrets and rejects keys, foreign origins and Wor
 test("queue overflow rejects individual candidates and retry readmission settles without durable deferrals", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 1 });
   queue.setMaxConcurrent(0);
+  const schedule = queue.scheduleTransient;
+  let rejected = false;
+
+  // Candidates take their processing lease before the queue, so wait for the overflow itself.
+  queue.scheduleTransient = (task) => {
+    const admission = schedule(task);
+
+    if (admission === "full") rejected = true;
+
+    return admission;
+  };
+
   const f = await fixture({ queue });
   const response = await f.submit();
   const result = events(response);
-  await until(() => queue.snapshot().pending === 1);
+  await until(() => queue.snapshot().pending === 1 && rejected);
   expect(queue.snapshot()).toMatchObject({ durableDeferrals: 0 });
   queue.setMaxConcurrent(1);
   const updates = await result;
