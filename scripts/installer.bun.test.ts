@@ -1656,6 +1656,10 @@ test("installed machines join with managed TLS on a separate interface, admit on
     expect(repeated.output).toContain("An interrupted machine join was recorded");
     expect(repeated.output).toContain("Request a fresh join code or bundle");
     await expect(fetchJoinBundle(interruptedCode)).rejects.toThrow();
+    const interruptedGrant = parseJson(Buffer.from(interruptedCode, "base64url").toString("utf8"));
+
+    if (!isJsonObject(interruptedGrant) || !isString(interruptedGrant.id)) throw new Error("Expected the abandoned join grant ID.");
+    passed(await command([first.launcher, "remove-machine", interruptedGrant.id]));
 
     const forwarded = await joinTerminal([second.launcher, "add-machine"], [
       ["Load balancer address [", "127.0.0.1\n"],
