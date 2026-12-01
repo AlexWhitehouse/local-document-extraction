@@ -13,7 +13,6 @@ import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from 
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresSourceRecordStore } from "./postgresSourceRecords";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
-import { scheduleWorkspaceCostUpdates } from "./workspaceCosts";
 import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
@@ -110,6 +109,6 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
 
       return work();
     }, { retry: true }),
-    close: scheduleWorkspaceCostUpdates(workspaceCosts.processCostUpdates),
+    close: async () => {},
   };
 }

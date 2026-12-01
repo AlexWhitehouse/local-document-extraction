@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import type { ModelCallUsage } from "./consumer/modelUsage";
 import { createPostgresModelCostStore } from "./localModelCosts";
 import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
-import { retainDeletedPostgresCostPacket } from "./postgresCostProjection";
+import { retainDeletedPostgresCostPacket, sweepPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresDocumentPacketStore, deletePostgresDocumentPacket } from "./postgresDocumentPackets";
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresExtractionQueueStore } from "./postgresExtractionQueue";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
 import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
@@ -96,6 +97,35 @@ test("PostgreSQL packet materialization retains accepted children and settles wh
   expect(await packets.listDocumentPackets()).toMatchObject([{ packet_id: packetId, status: "completed" }]);
   expect(await packets.listDocumentPackets({ cursor: { createdAt: submittedAt, packetId } })).toEqual([]);
   expect(await reads.listDocumentEntries({ model: "model", limit: 10 })).toMatchObject([{ id: packetId, kind: "packet" }]);
+
+  const { admin } = database;
+  const generation = () => admin.get("SELECT generation FROM cost_dirty WHERE workspace_id = 'first' AND id = $1", packetId);
+  const beforeRenewal = await generation();
+  expect(beforeRenewal).not.toBeNull();
+  await admin.run("UPDATE document_packets SET lease_expires_at = clock_timestamp() WHERE id = $1", packetId);
+  expect(await generation()).toEqual(beforeRenewal);
+  await admin.run("UPDATE document_packets SET source_name = source_name WHERE id = $1", packetId);
+  expect(await generation()).toEqual(beforeRenewal);
+  await admin.run("UPDATE document_packets SET source_name = $2 WHERE id = $1", packetId, "renamed.pdf");
+  expect(await generation()).not.toEqual(beforeRenewal);
+
+  await admin.run(`
+    CREATE TABLE document_projection_statements (marker boolean);
+    CREATE FUNCTION count_document_projection() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path FROM CURRENT AS $$
+    BEGIN
+      INSERT INTO document_projection_statements VALUES (true);
+      RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER count_document_projection AFTER INSERT ON cost_documents
+      FOR EACH STATEMENT EXECUTE FUNCTION count_document_projection()
+  `);
+
+  await sweepPostgresCostUpdates(admin, (id) => bindPostgresWorkspace(database.pool, id), runUnclaimedScheduledItem, new AbortController().signal);
+  expect(await admin.get("SELECT count(*)::integer AS statements FROM document_projection_statements")).toEqual({ statements: 1 });
+  expect(await admin.get("SELECT count(*)::integer AS documents FROM cost_documents WHERE upload_id = $1", packetId)).toEqual({ documents: 2 });
+  expect(await generation()).toBeNull();
 
   const deleted = await workspace.transaction((client) =>
     deletePostgresDocumentPacket(postgresDatabase(client), packetId, retainDeletedPostgresCostPacket),

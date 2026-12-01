@@ -1177,7 +1177,7 @@ integration("migrations never admit a skipped release or a different revision of
 
 integration("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
   const f = await fixture();
-  const names = ["deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
+  const names = ["cost-projection", "deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {
@@ -1185,6 +1185,14 @@ integration("recurring tasks survive peer loss and respect maintenance and relea
     const a = await f.start("a");
     await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
     await until(async () => !await f.db.get("SELECT 1 FROM request_rate_limits WHERE bucket_key = 'expired'"), "rate-limit row expiry");
+    const completedAt = new Date().toISOString();
+    await f.db.run(`INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at)
+      VALUES ('workspace_spare', 'dormant/source.pdf', 'dormant', 'application/pdf', $1)`, completedAt);
+    await f.db.run(`INSERT INTO jobs (workspace_id, id, status, source_file_key, source_mime_type, created_at, updated_at)
+      VALUES ('workspace_spare', 'dormant', 'completed', 'dormant/source.pdf', 'application/pdf', $1, $1)`, completedAt);
+    await until(() => f.db.get("SELECT 1 FROM cost_uploads WHERE workspace_id = 'workspace_spare' AND id = 'dormant'"),
+      "cost projection of a Workspace with no store requests");
+    expect(await f.db.get("SELECT 1 FROM cost_dirty WHERE workspace_id = 'workspace_spare'")).toBeNull();
     const b = await f.start("b");
     await a.stop("SIGKILL");
 

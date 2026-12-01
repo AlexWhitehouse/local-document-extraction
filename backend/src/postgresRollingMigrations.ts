@@ -268,5 +268,18 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
         `CREATE TRIGGER notify_processing_slot_release AFTER DELETE ON ${table}
            FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.work}')`),
     ],
+  }, {
+    version: 49,
+    kind: "expand",
+    statements: [
+      `CREATE OR REPLACE TRIGGER packets_cost_dirty AFTER INSERT ON document_packets
+         FOR EACH ROW EXECUTE FUNCTION mark_workspace_cost_dirty()`,
+      `CREATE TRIGGER packets_cost_changed AFTER UPDATE OF status, selected_pages, exclusions_json, template_id, source_name, created_at ON document_packets
+         FOR EACH ROW WHEN (
+           (OLD.status, OLD.selected_pages, OLD.exclusions_json, OLD.template_id, OLD.source_name, OLD.created_at)
+           IS DISTINCT FROM
+           (NEW.status, NEW.selected_pages, NEW.exclusions_json, NEW.template_id, NEW.source_name, NEW.created_at)
+         ) EXECUTE FUNCTION mark_workspace_cost_dirty()`,
+    ],
   }];
 }

@@ -15,6 +15,7 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
+import { sweepPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
@@ -645,6 +646,8 @@ const managedNetworkAddress = configuration.machineAddress;
 const managesNetworkPostgres = managedNetworkAddress && configuration.managedServices.includes("postgres");
 
 const recurringTasks = [
+  { name: "cost-projection", intervalMs: 3_000, run: (runItem: RunScheduledItem, signal: AbortSignal) =>
+    sweepPostgresCostUpdates(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
   ...(managesNetworkPostgres ? [{
     name: "managed-postgres-access",
     intervalMs: 1_000,
