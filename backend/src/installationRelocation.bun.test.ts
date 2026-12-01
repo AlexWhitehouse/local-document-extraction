@@ -87,6 +87,8 @@ test("relocation authenticates the machine and key, stages the new configuration
     await destination.admin.run("INSERT INTO installation_relocation_receipts (machine_id, relocation_id) VALUES ($1, $3), ($2, $3)",
       machineId, otherMachine, id);
 
+    // The runtime confirms only after registering at the destination.
+    await destination.admin.run("INSERT INTO machines (id, address, release) VALUES ($1, 'http://127.0.0.1:1', 'test')", machineId);
     const confirmation = { db: destination.admin, machineId, configFile, key, postgresUrl: destination.url };
     await confirmMachineRelocation({ ...confirmation, postgresUrl: source.url });
     expect(await destination.admin.get("SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NOT NULL")).toBeNull();

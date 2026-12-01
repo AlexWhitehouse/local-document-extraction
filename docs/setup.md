@@ -155,7 +155,9 @@ PostgreSQL allows one source IP per joined machine. Make sure the joining machin
 
 The installation renews managed PostgreSQL and RustFS server certificates automatically within 30 days of expiry. `document-extraction status` and `document-extraction doctor` warn within one year of the private CA's expiry. Rotate the CA before it expires or when you suspect its key has been compromised.
 
-Run `document-extraction rotate-ca` on the services host while the installation is running. Each registered machine installs a bundle containing both CAs. Once all machines confirm, the services reload certificates signed by the new CA. After every machine verifies fresh connections, the installation removes the old CA and deletes its private key on the services host.
+Run `document-extraction rotate-ca` on the services host while the installation is running. Each enrolled peer installs a bundle containing both CAs. Once all peers confirm, the services reload certificates signed by the new CA. After each peer verifies fresh connections, the installation removes the old CA and deletes its private key on the services host.
+
+The command lists stopped peers by machine ID. Start them to continue the rotation. If a peer is lost, run `document-extraction remove-machine <id>` from another administrator shell on the installation, then resume the rotation. A removed peer needs a fresh join to return.
 
 If interrupted, rerun `document-extraction rotate-ca` on the services host to resume. Use `document-extraction rotate-ca --abort` to restore the original trust bundle before server certificate reissue begins. After reissue begins, resume the rotation through completion.
 
@@ -419,6 +421,8 @@ bash install.sh --restore backup.dxa
 
 Enter the archive passphrase and choose on-machine or hosted services. The installer checks PostgreSQL row counts and installation bucket objects before starting. Keep the existing public URL if browsers should continue to send their saved session cookies.
 
+If a restore is interrupted, rerun `install.sh --restore` with the same archive, passphrase, and installation, configuration and state directories. Keep the saved service configuration. The installer verifies objects already uploaded and resumes the restore. Startup and ordinary migration are blocked until verification finishes.
+
 ### Schedule automatic exports
 
 Run `document-extraction export schedule` to choose an interval, start time and destination. The defaults are daily at 02:00 in the setup machine's time zone and seven retained archives. Other intervals repeat after the chosen number of hours. Interactive setup also offers daily exports to a local folder when you choose **On this machine**.
@@ -444,17 +448,21 @@ bash install.sh --recover recovery.dxa
 
 A kit contains service connection details and both installation secrets. It can reconnect a machine to the surviving PostgreSQL and object storage and preserve sessions and saved credentials. For on-machine services, recover on the host that can reach the saved socket and bucket. Keep the recovery kit and passphrase somewhere available after a machine loss. Use an export when you also need a copy of the data.
 
-If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. Everyone signs in again. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
+If every machine is gone and no kit is available, use `bash install.sh --recover` and enter the existing service connection details. The installer checks that the bucket matches the destination recorded in PostgreSQL and that no machines are live before resetting credentials. Everyone signs in again. Workspace owners and admins re-enter saved model and bucket credentials in Workspace settings. Queued work that needs those credentials waits for the replacement.
 
 ## Moving to hosted services
 
-Run the move on a registered machine while every registered machine is available. Choose a fresh PostgreSQL database and a bucket that the installation has yet to use. For a move back to managed services, run the same command and choose **On this machine**.
+Run the move on a registered machine with service settings saved in `config.env` while every registered machine is available. Choose a fresh PostgreSQL database and a bucket that the installation has yet to use. For a move back to managed services, run the same command and choose **On this machine**.
 
 ```bash
 document-extraction move-data
 ```
 
-The command checks the destination and shows its estimate before asking to proceed. The first copy runs online. During maintenance the app pauses writes and new work, waits for active work, copies PostgreSQL, and transfers object changes since the first pass. It verifies counts, sizes and checksums. Each machine saves the new connection settings and reconnects. Maintenance ends after every registered machine confirms. The command then offers to write a recovery kit for the new services.
+The command checks the destination and shows its estimate before asking to proceed. The first copy runs online. During maintenance the app pauses writes and new work, waits for active work, copies PostgreSQL, and transfers object changes since the first pass. It verifies counts, sizes and checksums. Machines with an installer config file save the new connection settings and reconnect. Once the switch is published, redeploy machines provisioned through environment variables with the new service settings and the same `DOCUMENT_EXTRACTION_MACHINE_ID`. Keep their destination CA configuration if the move uses managed TLS. Startup on the destination confirms their receipts.
+
+The command prints the IDs still waiting to reconnect and gives up waiting after ten minutes. The published switch stays in effect. To retire a lost machine, first fence its access to both sets of services. This may require isolating the host or revoking its credentials or network access through your providers. On the destination, run `document-extraction remove-machine <id> --confirm-access-revoked`. For managed PostgreSQL, run this on its services host. If the move command still holds the launcher lock, interrupt its wait first. Maintenance ends when every receipt is confirmed or retired. Create a recovery kit for the destination once it is running.
+
+If a move is interrupted before publication, run `document-extraction move-data --cleanup` from the source to remove its destination object copies. A new move also attempts this cleanup. Workspace erasure stays pending until the copies are reconciled. Keep the destination reachable with its saved credentials until cleanup finishes.
 
 For on-machine services shared across hosts, run the move on the machine that will host the services. Use the machine-to-machine interface selected during `add-machine`. Allow PostgreSQL TCP port 5432 and the assigned RustFS TCP port from registered peers on that interface. The move installs the service CA on each peer and verifies its PostgreSQL and RustFS connections before entering maintenance.
 
@@ -464,7 +472,7 @@ The previous services retain their data until you confirm deletion. Run this fro
 document-extraction move-data --finish
 ```
 
-This deletes the installation data on the previous service sets and stops retired managed services. Workspace-owned buckets remain available at their existing locations. Before deleting data, the command checks that each retired PostgreSQL database still matches the inventory recorded during the move. It refuses if the database identity changed, relations were added or replaced, or the move predates inventory recording. Retired external databases keep a receipt so the command can resume object cleanup after an interruption.
+This deletes the installation data on the previous service sets and removes the whole data directory of each retired managed service. Workspace-owned buckets remain available at their existing locations. Before deleting data, the command checks the PostgreSQL inventory and verifies that the retirement marker is visible in the old bucket and absent from the current bucket. It discards records that the source database proves were never published. Moves made before marker recording require manual retirement of the old services. Retired external databases keep a receipt so the command can resume object cleanup after an interruption.
 
 ## Updating
 
@@ -478,11 +486,11 @@ This deletes the installation data on the previous service sets and stops retire
 
 Updates refuse to run while the app is running. They preserve settings and data. For updates that keep the PostgreSQL major version, the installer backs up state under `backups/before-*` in the app folder before migration. Before removing the app, copy required backups elsewhere. Old app files alone do not permit a downgrade.
 
-When the release pins a newer managed PostgreSQL major, run the update from a terminal on the managed services host. The installer prompts for a passphrase, writes an encrypted export to the state folder, and prints the path. It puts the installation in maintenance, waits for other machines to drain, and uses `pg_upgrade` to copy the database. Allow disk space for the export and both database clusters. The installer records the new application release in PostgreSQL before allowing network connections to the new cluster. Update the other machines to the same release after the services host finishes.
+When the release pins a newer managed PostgreSQL major, run the update from a terminal on the managed services host. The installer prompts for a passphrase, puts the installation in maintenance, and waits for other machines to drain. It writes the encrypted export to the state folder after the write barrier, prints its path, and uses `pg_upgrade` to copy the database. Allow disk space for the export and both database clusters. The installer records the new application release in PostgreSQL before allowing network connections to the new cluster. Update the other machines to the same release after the services host finishes.
 
 If `pg_upgrade` fails, the previous application release and PostgreSQL cluster are available through `document-extraction start`. You can also restore the encrypted export into fresh installation directories with `install.sh --restore FILE`. After a successful upgrade, verify the app and run `document-extraction update --finish-postgres-upgrade` to delete the previous PostgreSQL cluster and binaries. The command asks for confirmation and keeps the export. For PostgreSQL you manage separately, follow your provider's upgrade procedure. The application requires PostgreSQL 16 or later.
 
-**If an update fails partway**, the installer leaves `upgrade-incomplete.json`. It blocks `start` and `doctor` for the old version until recovery. If `postgres-upgrade-incomplete.json` is present, restore the encrypted export named in that file into fresh installation directories. For other interrupted updates, correct the problem and rerun the update, or restore your encrypted export. Keep the marker files during recovery because the database might already be upgraded.
+**If an update fails partway**, keep the marker files. If `postgres-upgrade-incomplete.json` is present, rerun the installer for the same release and directories. It uses the journal to finish a committed switch or restore the retained cluster and retry the upgrade. If the retained cluster is unavailable, use the completed encrypted export named in the journal to restore into fresh directories. For other interrupted updates, correct the problem and rerun the update, or restore your encrypted export.
 
 ### Source checkout
 

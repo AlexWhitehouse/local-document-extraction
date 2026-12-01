@@ -1,4 +1,4 @@
-import { lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
+import { assertInstallationRestoreReady, lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
 
 type Machine = {
   id: string;
@@ -13,9 +13,12 @@ type Machine = {
 
 export function createPostgresMachineRegistry(db: PostgresDatabase) {
   return {
-    async register(machine: { id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean }) {
+    async register(machine: {
+      id: string; address: string; release: string; name?: string; machineAddress?: string; hostsManagedServices?: boolean; usesServicesCa?: boolean;
+    }) {
       await db.transaction(async (tx) => {
         await lockPostgresMachineRegistration(tx);
+        await assertInstallationRestoreReady(tx);
 
         const runtime = await tx.get<{ maintenance_id: string | null }>(
           "SELECT maintenance_id FROM installation_runtime WHERE singleton FOR SHARE",
@@ -31,7 +34,12 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
           FROM machine_joins WHERE id = $1 FOR UPDATE
         `, machine.id);
 
-        if ((join && !join.valid) || await tx.get("SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1 AND revoked_at IS NOT NULL", machine.id)) {
+        const membership = await tx.get<{ retired_at: Date | null }>(
+          "SELECT retired_at FROM installation_machine_membership WHERE machine_id = $1 FOR UPDATE", machine.id,
+        );
+
+        if ((join && !join.valid) || membership?.retired_at ||
+          await tx.get("SELECT 1 FROM relocated_postgres_peers WHERE machine_id = $1 AND revoked_at IS NOT NULL", machine.id)) {
           throw new Error("This machine's join has expired or was revoked. Join again using fresh installation directories.");
         }
 
@@ -45,6 +53,12 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
         `, machine.id, machine.address, machine.release, machine.machineAddress ?? null, machine.name ?? null, machine.hostsManagedServices ?? false);
 
         if (join) await tx.run("UPDATE machine_joins SET registered_at = COALESCE(registered_at, clock_timestamp()) WHERE id = $1", machine.id);
+
+        const enrolled = await tx.run(`INSERT INTO installation_machine_membership (machine_id, services_ca) VALUES ($1, $2)
+          ON CONFLICT (machine_id) DO UPDATE SET services_ca = EXCLUDED.services_ca
+          WHERE installation_machine_membership.retired_at IS NULL`, machine.id, machine.usesServicesCa ?? false);
+
+        if (!enrolled) throw new Error("This machine was retired. Join again with a new machine ID.");
       });
     },
     heartbeat(id: string) {
@@ -74,7 +88,7 @@ export function createPostgresMachineRegistry(db: PostgresDatabase) {
             AND hosts_managed_services IS FALSE AND managed_postgres_peer IS NULL
             AND NOT EXISTS (SELECT 1 FROM relocated_postgres_peers WHERE machine_id = machines.id AND revoked_at IS NULL)
             AND NOT EXISTS (SELECT 1 FROM installation_relocations)
-            AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE confirmed_at IS NULL AND retired_at IS NULL)
         `, staleAfterMs);
       });
     },

@@ -815,8 +815,21 @@ export type PostgresMigration = {
 
 const installationMigrationLock = 114758413;
 
+export function lockInstallationMigration(db: PostgresDatabase) {
+  return db.run("SELECT pg_advisory_xact_lock($1, 1)", installationMigrationLock);
+}
+
 export async function lockPostgresMachineRegistration(db: PostgresDatabase) {
   await db.run("SELECT pg_advisory_xact_lock_shared($1, 1)", installationMigrationLock);
+}
+
+export async function assertInstallationRestoreReady(db: PostgresDatabase, archive?: string) {
+  if (!await db.get("SELECT 1 WHERE to_regclass('document_extraction_restore.pending') IS NOT NULL")) return;
+  const record = await db.get<{ archive: string }>("SELECT archive FROM document_extraction_restore.pending");
+
+  if (!archive || record?.archive !== archive) {
+    throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
+  }
 }
 
 export async function runPostgresMigrations(
@@ -825,12 +838,16 @@ export async function runPostgresMigrations(
   migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
   target?: InstallationReleaseTarget,
   afterMigrate?: (db: PostgresDatabase) => Promise<void>,
+  restoreArchive?: string,
 ) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
 
   try {
     await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock($1, 1)", [installationMigrationLock]);
+      const db = postgresDatabase(client);
+
+      await lockInstallationMigration(db);
+      await assertInstallationRestoreReady(db, restoreArchive);
       await client.query(`
         CREATE TABLE IF NOT EXISTS installation_schema_migrations (
           version integer PRIMARY KEY,
@@ -1090,12 +1107,34 @@ export function postgresIdentifier(name: string) {
   return escapeIdentifier(name);
 }
 
-export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: string) {
+export async function verifyKitlessRecovery(db: PostgresDatabase, destination: string) {
+  await assertInstallationRestoreReady(db);
+
+  const identity = await db.get<{ destination: string | null }>(`
+    SELECT s.destination FROM source_storage_installation s CROSS JOIN installation_runtime r
+    WHERE s.singleton = 1 AND r.singleton AND NOT r.maintenance AND r.retired_at IS NULL FOR SHARE OF r
+  `);
+
+  if (identity?.destination !== destination) {
+    throw new Error("The database and bucket do not match the recorded installation destination.");
+  }
+
+  if (await db.get("SELECT 1 FROM machines WHERE last_seen_at >= clock_timestamp() - interval '45 seconds' LIMIT 1")) {
+    throw new Error("Stop all machines before recovering an installation without a recovery kit.");
+  }
+}
+
+export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: string, destination: string) {
   const pool = createPostgresPool(ownerUrl, { max: 1 });
   const app = scopedConnection(ownerUrl, secret);
 
   try {
     await transact(pool, "BEGIN", async (client) => {
+      const db = postgresDatabase(client);
+
+      await lockInstallationMigration(db);
+      await verifyKitlessRecovery(db, destination);
+
       const role = escapeIdentifier(app.username);
       const verifier = escapeLiteral(scramVerifier(app.password));
 

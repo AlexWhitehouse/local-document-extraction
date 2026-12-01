@@ -2,6 +2,7 @@ import { localMachineAddress } from "./machineAddresses";
 import { reconcileManagedPostgresAccess } from "./managedPostgresAccess";
 import { renewServiceCertificates } from "./managedServiceCertificates";
 import { createServicesTrustSync, registerWithServicesTrust } from "./managedServiceCaRotation";
+import { readInstallationRestoreState } from "./installationRestoreState";
 import { reloadManagedPostgres } from "./localManagedServiceResources";
 import {
   confirmMachineRelocation, installationMachineId, prepareMachineRelocation, restartRelocatedMachine,
@@ -50,7 +51,7 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresProductWorkspaces, postgresDatabase, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -95,6 +96,21 @@ const {
   sourceRetentionSweepIntervalMs,
   drainTimeoutMs,
 } = configuration;
+
+if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
+
+if ((await readInstallationRestoreState(stateDirectory))?.phase === "pending") {
+  throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
+}
+
+const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
+
+try {
+  await assertInstallationRestoreReady(maintenancePostgres.db);
+} catch (error) {
+  await maintenancePostgres.close();
+  throw error;
+}
 
 const serviceResourceSampler = createManagedServiceResourceSampler(
   configuration.serviceStateDirectory, configuration.managedServices, configuration.serviceReserve,
@@ -246,8 +262,6 @@ const listeningPort = server.port!;
 
 const serverOrigin = localBrowserOrigin(configuration.host, listeningPort);
 
-if (!postgresUrl) throw new Error("PostgreSQL must be configured before starting the application.");
-
 const postgresPoolMax = await readPostgresApplicationConnectionLimit(postgresUrl, configuration.postgresPoolMax);
 
 const applicationPostgres = createApplicationPostgresPool(postgresUrl, configuration.auth.secret, postgresPoolMax);
@@ -288,8 +302,6 @@ const localExtractionQueue = createLocalExtractionQueue({
 let wakeExtraction = () => {};
 
 const scheduleExtraction = (_job: LocalQueuedExtractionJob) => localExtractionRunner.notify();
-
-const maintenancePostgres = createPostgresMaintenanceDatabase(postgresUrl, { runtime: true });
 
 const configFile = configuration.installationConfigFile;
 
@@ -675,7 +687,7 @@ const scheduledTasks = await startLocalScheduledTasks({
 let reconciling: Promise<void> | undefined;
 
 function reconcileRelocation() {
-  if (!runtimeReady || !configFile || shutdownObserved || relocating || reconciling) return;
+  if (!runtimeReady || shutdownObserved || relocating || reconciling) return;
   const key = configuration.modelCredentialKey;
 
   if (!key || !postgresUrl) return;
@@ -842,6 +854,7 @@ await registerWithServicesTrust(maintenancePostgres.db, trustPath, () =>
     release: coordination.release,
     machineAddress,
     hostsManagedServices: configuration.managedServices.length > 0,
+    usesServicesCa,
   }),
 );
 

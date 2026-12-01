@@ -403,12 +403,14 @@ async function manage() {
     throw new Error(`Machine join did not complete. See ${pendingMachineJoinDirectory(installation.state)} and rerun the installer for recovery instructions.`);
   }
 
-  if (["start", "doctor", "update"].includes(command) && await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists()) {
-    throw new Error(`A PostgreSQL upgrade was interrupted. See ${join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)} for the pre-upgrade export to restore.`);
+  const postgresUpgradePending = await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists();
+
+  if (["start", "run", "doctor", "migrate"].includes(command) && postgresUpgradePending) {
+    throw new Error("A PostgreSQL upgrade was interrupted. Rerun the installer for the same release and directories.");
   }
 
   if (
-    (command === "start" || command === "run" || command === "doctor") &&
+    (command === "start" || command === "run" || command === "doctor" || command === "migrate") &&
     (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
   ) {
     throw new Error(
@@ -443,7 +445,7 @@ async function manage() {
 
     const managed = await installationManagedServices(installation);
 
-    if (await runningInstallation(root) || managed.services.some((service) => managedServiceProcess(managed.state, service)))
+    if (await runningInstallation(root) || (!postgresUpgradePending && managed.services.some((service) => managedServiceProcess(managed.state, service))))
       throw new Error("Stop the application before updating: document-extraction stop");
 
     const result = spawnSync(
@@ -596,7 +598,7 @@ async function manage() {
         runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish]");
+        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id> [--confirm-access-revoked], rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish | --cleanup]");
     }
   });
 }

@@ -17,16 +17,17 @@ export function migratePostgresInstallation(
   url: URL,
   installationSecret: string,
   environment: NodeJS.ProcessEnv,
-  { target = installationReleaseTarget(environment), extraMigrations = [], afterMigrate }: {
+  { target = installationReleaseTarget(environment), extraMigrations = [], afterMigrate, restoreArchive }: {
     target?: InstallationReleaseTarget;
     extraMigrations?: readonly RollingPostgresMigration[];
     afterMigrate?: (db: PostgresDatabase) => Promise<void>;
+    restoreArchive?: string;
   } = {},
 ) {
   return runPostgresMigrations(url, installationSecret, [
     ...installationPostgresMigrations(environment),
     ...extraMigrations,
-  ], target, afterMigrate);
+  ], target, afterMigrate, restoreArchive);
 }
 
 export function installationPostgresMigrations(environment: NodeJS.ProcessEnv): readonly (PostgresMigration | RollingPostgresMigration)[] {

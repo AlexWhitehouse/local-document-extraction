@@ -16,8 +16,13 @@ import {
 import { installManagedBinaries, MANAGED_POSTGRES_MAJOR, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { stopManagedServices } from "./managedServiceProcesses";
 import { initializeManagedPostgresCluster, startManagedServices } from "./managedServices";
+import { rollBackPostgresUpgradeSwitch, switchPostgresUpgrade } from "./postgresUpgradeSwitch";
 
 const retainedFile = "postgres-upgrade-retained.json";
+
+type UpgradeJournal = {
+  state: string; output: string; previousMajor: number; id: string; releaseSha: string; phase: "preparing" | "switching" | "committed"; renamed: number;
+};
 
 function upgradePaths(root: string, state: string) {
   const directory = join(state, "services/postgres");
@@ -85,13 +90,36 @@ export async function postgresMajorToUpgrade(installation: Installation, configu
     return undefined;
   }
 
-  const current = await clusterMajor(upgradePaths(installation.root, configuration.serviceStateDirectory).data);
+  const paths = upgradePaths(installation.root, configuration.serviceStateDirectory);
+  const pending = await readUpgradeJournal(paths.inProgress, installation, configuration.serviceStateDirectory);
+
+  if (pending) return pending.previousMajor;
+  const current = await clusterMajor(paths.data);
 
   if (current !== undefined && current > MANAGED_POSTGRES_MAJOR) {
     throw new Error(`Managed PostgreSQL ${current} is newer than the release's PostgreSQL ${MANAGED_POSTGRES_MAJOR}. Downgrades require a compatible export and restore.`);
   }
 
   return current === MANAGED_POSTGRES_MAJOR ? undefined : current;
+}
+
+async function readUpgradeJournal(path: string, installation: Installation, state: string): Promise<UpgradeJournal | undefined> {
+  if (!await entry(path)) return undefined;
+  const value = parseJson(await readFile(path, "utf8"));
+
+  if (!isJsonObject(value) || value.state !== state || !isString(value.output) ||
+    !isNumber(value.previousMajor) || value.previousMajor >= MANAGED_POSTGRES_MAJOR ||
+    !isString(value.id) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.id) ||
+    !isNumber(value.renamed) || (value.phase !== "preparing" && value.phase !== "switching" && value.phase !== "committed")) {
+    throw new Error(`The PostgreSQL upgrade recovery record is invalid or from an older installer. See ${path} for the fallback export.`);
+  }
+
+  if (value.releaseSha !== installation.sha256) throw new Error("Rerun the installer for the same release to resume the PostgreSQL upgrade.");
+
+  return {
+    state, output: value.output, previousMajor: value.previousMajor, id: value.id,
+    releaseSha: installation.sha256, phase: value.phase, renamed: value.renamed,
+  };
 }
 
 async function preUpgradeExportPassphrase() {
@@ -114,6 +142,9 @@ async function enterMaintenance(db: PostgresDatabase, id: string) {
     `, id);
 
     if (!changed) throw new Error("The installation is already in maintenance or has retired services.");
+    // A receipt with the operation ID in both fields keeps old releases from
+    // automatically clearing the write barrier if the installer exits.
+    await tx.run("INSERT INTO installation_relocation_receipts (machine_id, relocation_id, confirmed_at) VALUES ($1, $1, clock_timestamp())", id);
     const machines = await tx.all<{ id: string }>("SELECT id FROM machines WHERE NOT draining");
 
     for (const { id: machineId } of machines) await postgresEventPublisher(tx)({ kind: "relocation", machineId });
@@ -142,10 +173,10 @@ async function enterMaintenance(db: PostgresDatabase, id: string) {
 }
 
 async function endMaintenance(postgresUrl: URL, id: string) {
-  await withPostgresDataOperation(postgresUrl, (db) => db.run(
-    "UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1 AND retired_at IS NULL",
-    id,
-  ));
+  await withPostgresDataOperation(postgresUrl, (db) => db.transaction(async (tx) => {
+    await tx.run("UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL WHERE maintenance_id = $1 AND retired_at IS NULL", id);
+    await tx.run("DELETE FROM installation_relocation_receipts WHERE machine_id = $1 AND relocation_id = $1", id);
+  }));
 }
 
 async function copyCluster(inputs: {
@@ -181,6 +212,42 @@ async function copyCluster(inputs: {
   for (const file of ["pg_hba.conf", "pg_ident.conf"]) await copyFile(join(oldData, file), join(newData, file));
 }
 
+function upgradeStage(paths: ReturnType<typeof upgradePaths>, id: string) {
+  return { stage: join(paths.directory, `upgrade-${id}`), binaryStage: join(paths.binaries, `.postgres-upgrade-${id}`) };
+}
+
+async function clearUpgradeStage(paths: ReturnType<typeof upgradePaths>, id: string) {
+  for (const directory of Object.values(upgradeStage(paths, id))) await rm(directory, { recursive: true, force: true });
+}
+
+async function recoverUpgrade(
+  installation: Installation, configuration: LocalConfiguration, paths: ReturnType<typeof upgradePaths>, journal: UpgradeJournal, postgresUrl: URL,
+) {
+  await stopManagedServices(journal.state, configuration.managedServices);
+
+  if (journal.phase !== "committed") await rollBackPostgresUpgradeSwitch(paths);
+  const expected = journal.phase === "committed" ? MANAGED_POSTGRES_MAJOR : journal.previousMajor;
+
+  if (await clusterMajor(paths.data) !== expected) {
+    throw new Error(`The retained PostgreSQL cluster is incomplete. The recovery record names the export at ${journal.output}.`);
+  }
+
+  const localOnly = { ...configuration, machineAddress: undefined, managedServices: ["postgres" as const] };
+
+  await startManagedServices(localOnly, paths.binaries);
+  await endMaintenance(postgresUrl, journal.id);
+  await stopManagedServices(journal.state, configuration.managedServices);
+  await clearUpgradeStage(paths, journal.id);
+
+  if (journal.phase === "committed") {
+    await rename(paths.inProgress, paths.retained);
+  } else {
+    await rm(paths.inProgress, { force: true });
+    await rm(join(installation.root, UPGRADE_INCOMPLETE_FILE), { force: true });
+    console.error("The previous PostgreSQL cluster, binaries and application release are ready to start.");
+  }
+}
+
 export async function upgradeManagedPostgres({
   installation, configuration, previousMajor, assetsDirectory, releaseUrl,
 }: {
@@ -190,6 +257,13 @@ export async function upgradeManagedPostgres({
 
   if (!postgresUrl) throw new Error("Managed PostgreSQL requires a connection URL.");
   const paths = upgradePaths(installation.root, state);
+  const interrupted = await readUpgradeJournal(paths.inProgress, installation, state);
+
+  if (interrupted) {
+    await recoverUpgrade(installation, configuration, paths, interrupted, postgresUrl);
+
+    if (interrupted.phase === "committed") return;
+  }
 
   for (const path of [paths.oldData, paths.oldPostgres, paths.retained]) {
     if (await entry(path)) throw new Error("Run document-extraction update --finish-postgres-upgrade before another major upgrade.");
@@ -201,18 +275,18 @@ export async function upgradeManagedPostgres({
   const output = join(installation.state, `before-postgres-${previousMajor}-to-${MANAGED_POSTGRES_MAJOR}-${id}.dxa`);
   const localOnly = { ...configuration, machineAddress: undefined, managedServices: ["postgres" as const] };
   const upgradeMarker = join(installation.root, UPGRADE_INCOMPLETE_FILE);
-  let stage: string | undefined;
-  let binaryStage: string | undefined;
-  let upgradeRecorded = false;
+  const { stage, binaryStage } = upgradeStage(paths, id);
+  const journal: UpgradeJournal = { state, output, previousMajor, id, releaseSha: installation.sha256, phase: "preparing", renamed: 0 };
+  const saveJournal = () => writePrivateFile(paths.inProgress, `${JSON.stringify(journal)}\n`);
 
   try {
+    await saveJournal();
+    // The previous release's launcher also checks the general update marker.
+    await writePrivateFile(upgradeMarker, `${JSON.stringify({ release: installation.release, backup: output, state })}\n`);
     await startManagedServices(configuration, paths.binaries);
 
     const checksums = await withPostgresDataOperation(postgresUrl, async (db) => {
-      await exportInstallationDataUnderLock(db, configuration, join(paths.binaries, "postgres/bin"), output, passphrase);
-      console.log(`Pre-upgrade export: ${output}`);
-
-      binaryStage = await mkdtemp(join(paths.binaries, ".postgres-upgrade-"));
+      await mkdir(binaryStage, { mode: 0o700 });
       await installManagedBinaries(["postgres"], binaryStage, {
         manifest: join(installation.release, SERVICE_ASSET_MANIFEST), assetsDirectory, releaseUrl,
       });
@@ -223,18 +297,15 @@ export async function upgradeManagedPostgres({
         throw new Error("Could not read PostgreSQL's data checksum setting.");
       }
 
-      await writePrivateFile(paths.inProgress, `${JSON.stringify({ state, output, previousMajor, id })}\n`);
-      upgradeRecorded = true;
-      // The previous release's launcher also checks the general update marker.
-      await writePrivateFile(upgradeMarker, `${JSON.stringify({ release: installation.release, backup: output, state })}\n`);
       console.log("Waiting for machines to drain for the PostgreSQL upgrade.");
       await enterMaintenance(db, id);
+      await exportInstallationDataUnderLock(db, configuration, join(paths.binaries, "postgres/bin"), output, passphrase);
+      console.log(`Pre-upgrade export: ${output}`);
 
       return settings.data_checksums === "on";
     }, () => stopManagedServices(state, ["postgres"]));
 
-    if (!binaryStage) throw new Error("PostgreSQL upgrade binaries were not staged.");
-    stage = await mkdtemp(join(paths.directory, "upgrade-"));
+    await mkdir(stage, { mode: 0o700 });
     const newData = join(stage, "data");
     await mkdir(newData, { mode: 0o700 });
     const newPostgres = join(binaryStage, "postgres");
@@ -243,44 +314,33 @@ export async function upgradeManagedPostgres({
       workspace: stage, oldData: paths.data, newData, oldBin: join(paths.postgres, "bin"), newBin: join(newPostgres, "bin"), checksums,
     });
 
-    await rename(paths.data, paths.oldData);
-    await rename(newData, paths.data);
-    await rename(paths.postgres, paths.oldPostgres);
-    await rename(newPostgres, paths.postgres);
+    journal.phase = "switching";
+    await saveJournal();
+    await switchPostgresUpgrade(paths, newData, newPostgres, async (renamed) => {
+      journal.renamed = renamed;
+      await saveJournal();
+    });
     // Keep the new cluster private until the new schema release and maintenance state are both committed.
     await startManagedServices(localOnly, paths.binaries);
     runApplicationCommand(installation, "backend/src/migrate.ts");
+    journal.phase = "committed";
+    await saveJournal();
     await endMaintenance(postgresUrl, id);
     await stopManagedServices(state, configuration.managedServices);
+    await clearUpgradeStage(paths, id);
     await rename(paths.inProgress, paths.retained);
   } catch (error) {
-    if (upgradeRecorded) {
+    if (await entry(paths.inProgress)) {
       try {
-        await stopManagedServices(state, ["postgres"]);
+        const persisted = await readUpgradeJournal(paths.inProgress, installation, state);
 
-        if (await entry(paths.oldData)) {
-          await rm(paths.data, { recursive: true, force: true });
-          await rename(paths.oldData, paths.data);
-        }
-
-        if (await entry(paths.oldPostgres)) {
-          await rm(paths.postgres, { recursive: true, force: true });
-          await rename(paths.oldPostgres, paths.postgres);
-        }
-
-        await startManagedServices(localOnly, paths.binaries);
-        await endMaintenance(postgresUrl, id);
-        await stopManagedServices(state, configuration.managedServices);
-        await rm(paths.inProgress, { force: true });
-        await rm(upgradeMarker, { force: true });
+        if (persisted) await recoverUpgrade(installation, configuration, paths, persisted, postgresUrl);
       } catch (rollbackError) {
         throw new AggregateError(
-          [error, rollbackError], `PostgreSQL upgrade and rollback failed. Restore the pre-upgrade export at ${output}. ${String(rollbackError)}`,
+          [error, rollbackError], `PostgreSQL upgrade recovery could not finish. Rerun the same update. See ${paths.inProgress} for the fallback export. ${String(rollbackError)}`,
           { cause: rollbackError },
         );
       }
-
-      console.error("The previous PostgreSQL cluster, binaries and application release are ready to start.");
     }
 
     throw error;
@@ -288,12 +348,6 @@ export async function upgradeManagedPostgres({
     await stopManagedServices(state, configuration.managedServices).catch((error) => {
       console.error("Could not stop managed services after the PostgreSQL upgrade.", error);
     });
-
-    for (const directory of [stage, binaryStage]) {
-      if (directory) await rm(directory, { recursive: true, force: true }).catch((error) => {
-        console.error(`Could not remove the PostgreSQL upgrade staging directory ${directory}.`, error);
-      });
-    }
   }
 
   console.log(`Previous PostgreSQL cluster retained at ${paths.oldData}. Run document-extraction update --finish-postgres-upgrade to delete it.`);

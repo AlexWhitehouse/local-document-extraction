@@ -16,6 +16,8 @@ import { fetchJoinBundle, openJoinListener } from "./machineJoinTransport";
 import { managedPostgresNetworkUrl, readJoinFile } from "./machineJoinBundle";
 import { generateInstallationSecrets } from "./installerConfiguration";
 import { installationObjectStore } from "./installationObjects";
+import { withPreparedInstallationExport } from "./installationExport";
+import { rollBackPostgresUpgradeSwitch, switchPostgresUpgrade } from "./postgresUpgradeSwitch";
 
 import { requireSupportedPlatform } from "./pdfium";
 import { installManagedBinaries, packageManagedServices, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
@@ -1430,6 +1432,35 @@ async function verifyPostgresUpgradeData(machine: ReturnType<typeof joinPaths>, 
   }
 }
 
+test("each interrupted PostgreSQL rename can roll back to the retained cluster and binaries", async () => {
+  for (const interruption of [1, 2, 3, 4]) {
+    const fixture = join(temporary, `interrupted switch ${interruption}`);
+
+    const paths = {
+      data: join(fixture, "data"), postgres: join(fixture, "postgres"),
+      oldData: join(fixture, "retained-data"), oldPostgres: join(fixture, "retained-postgres"),
+    };
+
+    const newData = join(fixture, "new-data");
+    const newPostgres = join(fixture, "new-postgres");
+
+    for (const [directory, version] of [[paths.data, "18"], [paths.postgres, "18"], [newData, "19"], [newPostgres, "19"]] as const) {
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "version"), version);
+    }
+
+    await expect(switchPostgresUpgrade(paths, newData, newPostgres, async (step) => {
+      if (step === interruption) throw new Error("Interrupted before the next journal write.");
+    })).rejects.toThrow("Interrupted before the next journal write.");
+    await rollBackPostgresUpgradeSwitch(paths);
+    await rollBackPostgresUpgradeSwitch(paths);
+    expect(await readFile(join(paths.data, "version"), "utf8")).toBe("18");
+    expect(await readFile(join(paths.postgres, "version"), "utf8")).toBe("18");
+    expect(await stat(paths.oldData).catch(() => null)).toBeNull();
+    expect(await stat(paths.oldPostgres).catch(() => null)).toBeNull();
+  }
+});
+
 test("a managed PostgreSQL major update rolls back on failure, restores from export, and retains data until confirmed", async () => {
   const fixture = join(temporary, "major upgrade");
   const machine = joinPaths(fixture, "old");
@@ -1473,6 +1504,19 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
     expect((await stat(restoredFrom)).mode & 0o777).toBe(0o600);
     expect(await readFile(metadata, "utf8")).toBe(original);
     expect(await stat(previousData).catch(() => null)).toBeNull();
+    await withPreparedInstallationExport(restoredFrom, passphrase.trim(), async ({ dump }) => {
+      const result = await command([
+        join(machine.root, "service-binaries/postgres/bin/pg_restore"), "--data-only", "--table=installation_runtime", "--file=-", dump,
+      ]);
+
+      passed(result);
+      const snapshot = /^COPY public\.installation_runtime \(([^)]+)\) FROM stdin;\n([^\n]+)/m.exec(result.output);
+      const columns = snapshot?.[1]?.split(", ") ?? [];
+      const row = snapshot?.[2]?.split("\t") ?? [];
+
+      expect(row[columns.indexOf("maintenance")]).toBe("t");
+      expect(row[columns.indexOf("maintenance_id")]).toMatch(/^[0-9a-f-]{36}$/);
+    });
     passed(await command([machine.launcher, "start"]));
     expect(await verifyPostgresUpgradeData(machine, 18)).toBe(oldRelease);
     passed(await command([machine.launcher, "stop"]));
@@ -1510,6 +1554,16 @@ test("a managed PostgreSQL major update rolls back on failure, restores from exp
     const peerReadiness = new URL("/v1/ready", peerRuntime.origin);
     expect((await fetch(peerReadiness)).status).toBe(200);
     passed(await command([machine.launcher, "stop"]));
+
+    const state = await realpath(machine.state);
+    const upgradeJournal = join(machine.root, "postgres-upgrade-incomplete.json");
+
+    await writeFile(upgradeJournal, JSON.stringify({
+      state, output: restoredFrom, previousMajor: 18, id: crypto.randomUUID(), releaseSha: checksum, phase: "switching", renamed: 0,
+    }));
+    await rename(join(state, "services/postgres/data"), previousData);
+    expect((await command([machine.launcher, "start"])).output).toContain("A PostgreSQL upgrade was interrupted");
+    expect((await command([machine.launcher, "migrate"])).output).toContain("A PostgreSQL upgrade was interrupted");
 
     const upgraded = await joinTerminal(upgrade, exportQuestions, transport);
 
