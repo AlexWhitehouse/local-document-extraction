@@ -2155,8 +2155,33 @@ test("with external services, a joined peer can back up and issue a join after i
       }
 
       expect(await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_success_at IS NOT NULL")).not.toBeNull();
-      const backup = await installationObjectStore(bucket).list("document-extraction-exports/").next();
+      const backupStore = installationObjectStore(bucket);
+      const backup = await backupStore.list("document-extraction-exports/").next();
       expect(backup.done).toBe(false);
+
+      if (backup.done) throw new Error("The scheduled export did not publish an archive.");
+
+      const completed = await connection.db.get<{ destination_id: string; last_success_at: Date }>(
+        "SELECT destination_id, last_success_at FROM installation_export_schedule",
+      );
+
+      if (!completed) throw new Error("The scheduled export was not recorded.");
+      const due = new Date(Date.now() - 1_000);
+      const id = completed.destination_id;
+      const damaged = `document-extraction-exports/${id}/document-extraction-${id}-${due.toISOString().replaceAll(":", "-")}.dxa`;
+      const bytes = await backupStore.bytes(backup.value.key);
+      await backupStore.put({ key: damaged, file: new Blob([bytes.slice(0, -1)]), mimeType: "application/octet-stream" });
+      await connection.db.run("UPDATE scheduled_tasks SET next_run_at = $1 WHERE name = 'installation-export'", due);
+      const failureDeadline = Date.now() + 20_000;
+
+      while (Date.now() < failureDeadline && !await connection.db.get("SELECT 1 FROM installation_export_schedule WHERE last_run_failed")) {
+        await Bun.sleep(100);
+      }
+
+      expect(await connection.db.get("SELECT last_success_at, last_run_failed FROM installation_export_schedule")).toEqual({
+        last_success_at: completed.last_success_at, last_run_failed: true,
+      });
+      expect(await backupStore.bytes(backup.value.key)).toEqual(bytes);
       const client = join(peerBinaries, `postgres-${major}`);
       await rename(client, `${client}-offline`);
 

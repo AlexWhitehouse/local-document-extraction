@@ -192,12 +192,13 @@ export function applicationEnvironment(installation: Installation): NodeJS.Proce
 
 export function runApplicationCommand(
   installation: Installation, script: string, args: string[] = [], environment = applicationEnvironment(installation),
+  cwd = installation.release,
 ) {
   const result = spawnSync(
     installation.bun,
     ["--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script), ...args],
     {
-      cwd: installation.release,
+      cwd,
       env: environment,
       stdio: "inherit",
     },
@@ -599,7 +600,9 @@ async function manage() {
         break;
       case "export":
       case "recovery-kit":
-        runApplicationCommand(installation, "scripts/runInstallationDataCommand.ts", [join(root, "installation.json"), command, "", ...args]);
+        if (command === "export" && args[0] === "--output" && args[1]) args[1] = resolve(args[1]);
+        runApplicationCommand(installation, "scripts/runInstallationDataCommand.ts", [join(root, "installation.json"), command, "", ...args],
+          applicationEnvironment(installation), process.cwd());
         break;
       case "mail":
         runApplicationCommand(installation, "backend/src/showCapturedMail.ts");

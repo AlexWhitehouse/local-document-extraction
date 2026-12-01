@@ -407,7 +407,7 @@ Run an export while the installation is online.
 document-extraction export --output backup.dxa
 ```
 
-The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
+The command asks for a passphrase and writes an encrypted PostgreSQL snapshot with the referenced installation bucket objects, installation settings and both installation secrets. Relative output paths resolve from the directory where you ran the launcher. Keep the file and passphrase somewhere you can reach if every machine is lost. Workspace-owned bucket objects stay in their buckets. Back them up through their storage providers and keep their original locations available for a restore.
 
 Use the same release to restore, then update normally if needed. Pick fresh installation directories and an empty destination PostgreSQL database. The installer authenticates the complete archive before configuring the destination.
 
@@ -421,18 +421,19 @@ Enter the archive passphrase and choose on-machine or hosted services. The insta
 
 Run `document-extraction export schedule` to choose an interval, start time and destination. The defaults are daily at 02:00 in the setup machine's time zone and seven retained archives. Other intervals repeat after the chosen number of hours. Interactive setup also offers daily exports to a local folder when you choose **On this machine**.
 
-- **Local folder.** To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
+- **Local folder.** Relative folder paths resolve from the directory where you ran `document-extraction export schedule`. To let another machine take over, mount the same writable folder at the same absolute path on every export worker. Workers skip a missing mount. Keep the hidden marker file the setup command creates in the folder. A folder on a single machine can only receive exports while that machine can access it and is running the app.
 - **S3-compatible bucket.** Create a backup bucket with a different name from the installation bucket. The backup credentials need to list, write, read and delete objects under the backup prefix. Each export worker needs access to the endpoint.
 
 The command verifies the destination before saving it. Keep the passphrase somewhere outside the installation, such as a password manager. The schedule stores it encrypted with the installation's `MODEL_CREDENTIAL_KEY`. Restore a scheduled `.dxa` file with `install.sh --restore` and its passphrase. Set up automatic exports again after a restore.
 
 One eligible machine runs each export while the app is online. The installer prepares matching PostgreSQL client tools on joined peers. The container includes clients for PostgreSQL 16 through 19. Other native installations can fetch the matching client when an export becomes due, including after a PostgreSQL major-version change. If a machine lacks a client for the server's major version, `document-extraction status` and `document-extraction doctor` report that it cannot run scheduled exports.
 
-After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. It keeps the archive it just saved. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
+After a successful export, the app removes the oldest scheduled archives for that destination past the retention count. If an archive already has the due name, the app authenticates it through the end of the file before counting it as a success. If verification fails, it reports the run as failed and leaves older archives in place. Run `document-extraction status` or `document-extraction doctor` to see the last success and warnings for failed or overdue exports. Check `server.log` on the machine that ran a failed export.
 
 ### Recover an installation from its existing services
 
 Interactive setup writes a recovery kit using a passphrase you choose. Make another kit after changing service credentials or after unattended setup.
+Relative paths you enter in `document-extraction recovery-kit` resolve from the directory where you ran the launcher.
 
 ```bash
 document-extraction recovery-kit
