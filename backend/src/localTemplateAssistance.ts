@@ -693,7 +693,8 @@ export async function handleTemplateAssistance({
         );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
-        await releaseStagedObject?.().catch(() => {});
+        await releaseStagedObject?.().catch((error) =>
+          console.warn("Could not release staged Template assistance upload", { workspaceId: workspace.id, error }));
         jobOperation?.release();
       }
     },
