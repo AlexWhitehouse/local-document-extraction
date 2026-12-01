@@ -8,6 +8,8 @@ export type LocalEvaluationDocumentDirectory = {
 
 export type EraseWorkspaceSource = (erase: () => Promise<void>) => Promise<void>;
 
+export type ScratchSourceFile = { path: string; file: Bun.BunFile; release(): void };
+
 export type LocalSourceFileStore = {
   workingObjectKey?(sourceFileKey: string): string;
   newJobKey?(input: { workspaceId: string; jobId: string; extension: string }): string;
@@ -32,6 +34,12 @@ export type LocalSourceFileStore = {
   }): Promise<LocalEvaluationDocumentDirectory[]>;
   deleteEvaluationDocumentDirectory?(input: { workspaceId: string; documentId: string }): Promise<void>;
   open?(sourceFileKey: string, workspaceId: string): Promise<Blob | null>;
+  openForRead?(sourceFileKey: string, workspaceId: string): Promise<ScratchSourceFile | null>;
+  cachedFile?(input: {
+    workspaceId: string;
+    identity: string;
+    load(path: string): Promise<void>;
+  }): Promise<ScratchSourceFile>;
   promoteTemporary?(input: {
     workspaceId: string;
     jobId: string;

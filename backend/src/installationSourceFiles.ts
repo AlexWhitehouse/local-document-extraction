@@ -7,7 +7,7 @@ import { materializePdfPages, validatePdfPageSelection } from "./lib/pdfPageOper
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
 import { createS3SourceObjectStore, SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { createSourceScratchCache, SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
-import type { EraseWorkspaceSource, LocalSourceFileStore, SourceStaging } from "./sourceFileStore";
+import type { EraseWorkspaceSource, LocalSourceFileStore, ScratchSourceFile, SourceStaging } from "./sourceFileStore";
 
 const ID = /^[a-zA-Z0-9_-]+$/;
 
@@ -155,6 +155,27 @@ export function createInstallationSourceFiles({
     return value && readView(value);
   };
 
+  async function pinForRead(load: (directory: string) => Promise<string | null>): Promise<ScratchSourceFile | null> {
+    await mkdir(active, { recursive: true, mode: 0o700 });
+    const directory = await mkdtemp(join(active, "read-"));
+
+    const release = () => {
+      void rm(directory, { recursive: true, force: true }).catch((error) => console.warn("Could not release a scratch Source read", error));
+    };
+
+    try {
+      const path = await load(directory);
+
+      if (path) return { path, file: Bun.file(path), release };
+      release();
+
+      return null;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
   const open = async (key: string, workspaceId: string): Promise<Blob | null> => {
     assertWorkspaceKey(key, workspaceId);
 
@@ -225,6 +246,43 @@ export function createInstallationSourceFiles({
       }
     },
     resolveProcessingSource,
+    openForRead(key, workspaceId) {
+      return pinForRead(async (directory) => {
+        const source = await resolveProcessingSource(key, directory, workspaceId);
+        const file = Bun.file(source.path);
+
+        if (!await file.exists()) return null;
+
+        if (source.pages) {
+          const path = join(directory, "view.pdf");
+
+          await writeFile(path, await materializePdfPages(source.path, source.pages), { mode: 0o600 });
+
+          return path;
+        }
+
+        return source.path;
+      });
+    },
+    async cachedFile({ workspaceId, identity, load }) {
+      const entry = { key: identity, scope: prefix + workspaceScope(workspaceId) };
+      const revision = cache.revision;
+
+      const read = await pinForRead(async (directory) => {
+        const path = join(directory, "file");
+
+        if (!await cache.pin(entry, path)) {
+          await load(path);
+          await cache.remember(entry, path, Bun.file(path).size, revision).catch(() => {});
+        }
+
+        return path;
+      });
+
+      if (!read) throw new Error("Scratch loader did not create a file");
+
+      return read;
+    },
     delete: remove,
     deferDelete: (key, workspaceId) => remove(key, workspaceId, true),
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {

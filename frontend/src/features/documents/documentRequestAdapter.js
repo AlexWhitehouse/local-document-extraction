@@ -199,7 +199,6 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
 
       const result = await documentRequest(`/jobs/${encodeURIComponent(normalizedId)}/source`, {
         method: "GET",
-        cache: "no-store",
         responseType: "blob",
         signal,
       });
@@ -284,7 +283,6 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
       const result = await documentRequest(`/packets/${encodeURIComponent(normalizedDocumentId(packetId))}/source`, {
         method: "GET",
         responseType: "blob",
-        cache: "no-store",
         signal,
       });
 
@@ -298,7 +296,6 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
         {
           method: "GET",
           responseType: "blob",
-          cache: "no-store",
           signal,
         },
       );

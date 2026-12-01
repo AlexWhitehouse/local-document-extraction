@@ -123,7 +123,21 @@ async function pdfBytes(): Promise<Uint8Array> {
 }
 
 test("a retained original is streamed back byte-for-byte with safe download headers", async () => {
-  const harness = await apiKeyHarness({ sourceStorage: LOCAL_RETENTION });
+  let reads = 0;
+
+  const harness = await apiKeyHarness({
+    sourceStorage: LOCAL_RETENTION,
+    sourceFileStore: (stateDirectory) => {
+      const store = createLocalSourceFileStore({ stateDirectory });
+
+      return { ...store, open: async (key, workspaceId) => {
+        reads += 1;
+
+        return store.open!(key, workspaceId);
+      } };
+    },
+  });
+
   const original = await pdfBytes();
   const jobId = await harness.submit(original);
 
@@ -134,12 +148,19 @@ test("a retained original is streamed back byte-for-byte with safe download head
   expect(response.status).toBe(200);
   expect(response.headers.get("content-type")).toBe("application/pdf");
   expect(response.headers.get("content-length")).toBe(String(original.byteLength));
-  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  expect(response.headers.get("cache-control")).toBe("private, max-age=0, must-revalidate");
+  expect(response.headers.get("vary")).toBe("Cookie, Authorization, X-Workspace-Id");
   expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("content-disposition")).toBe(
     `attachment; filename="Invoice M_rz.pdf"; filename*=UTF-8''${encodeURIComponent("Invoice März.pdf")}`,
   );
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array(original));
+  const tag = response.headers.get("etag")!;
+  const conditional = { headers: { "if-none-match": tag } };
+
+  expect((await harness.call(`/jobs/${jobId}/source`, conditional)).status).toBe(304);
+  expect((await harness.call(`/jobs/${jobId}/source`, { ...conditional, key: "key-b" })).status).toBe(404);
+  expect(reads).toBe(1);
 
   const head = await harness.call(`/jobs/${jobId}/source`, { method: "HEAD" });
   expect(head.status).toBe(200);

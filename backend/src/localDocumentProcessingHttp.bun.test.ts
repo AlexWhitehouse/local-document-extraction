@@ -331,9 +331,16 @@ test("smart splitting captures workspace policy, holds without children, preview
   await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
   await f.runner.run(f.scheduled[0]!);
   expect((await f.store.getDocumentPacket(packet.packet_id))?.status).toBe("awaiting_review");
-  expect((await f.request(`/packets/${packet.packet_id}/pages/1/preview`)).headers.get("content-type")).toBe(
-    "image/png",
-  );
+  const previewPath = `/packets/${packet.packet_id}/pages/1/preview`;
+  const preview = await f.request(previewPath);
+
+  expect(preview.headers.get("content-type")).toBe("image/png");
+
+  const unchanged = await f.send(previewPath, "GET", undefined, {
+    authorization: "Bearer secret", "if-none-match": preview.headers.get("etag")!,
+  });
+
+  expect(unchanged.status).toBe(304);
   expect((await f.request(`/packets/${packet.packet_id}/pages/2/preview`)).status).toBe(400);
   expect(
     (

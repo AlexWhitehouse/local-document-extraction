@@ -7,7 +7,7 @@ import { normalizeTemplateTagName } from "../../shared/templateTags";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { generateTemplate } from "./consumer/templateGeneration";
 import { buildTextJobExport, readJobExportFormat } from "./jobExportFormats";
-import { errorResponse, HttpError, httpErrorResponse, routeNotFound } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes, routeNotFound } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { materializePdfPages, PdfPageSelectionError, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import {
@@ -1062,14 +1062,6 @@ function extractionJobEntityTag(workspaceId: string, job: LocalWorkspaceExtracti
   const digest = createHash("sha256").update(visibleRepresentation).digest("hex");
 
   return `W/"job-v1-${digest}"`;
-}
-
-function ifNoneMatchIncludes(value: string | null, currentEntityTag: string): boolean {
-  if (!value) return false;
-  const candidates = value.match(/(?:W\/)?"[^"\r\n]*"|\*/g) ?? [];
-  const normalizedCurrent = currentEntityTag.replace(/^W\//, "");
-
-  return candidates.some((candidate) => candidate === "*" || candidate.replace(/^W\//, "") === normalizedCurrent);
 }
 
 function validateJobExportPayload(input: JsonValue | undefined): string[] {
