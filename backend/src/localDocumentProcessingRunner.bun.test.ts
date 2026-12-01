@@ -1,4 +1,4 @@
-import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
@@ -666,6 +666,80 @@ test("remote retained children get independent manifest ownership and the parent
     expect(await f.sourceFiles.read(retained.source_file_key)).toBeNull();
     expect((await f.store.getRetainedSourceFile(child.job_id))?.retained_object_key).toBe(`remote-${child.job_id}`);
   }
+});
+
+test.each(["available", "unavailable"])("a lost packet-child commit reply preserves both Sources with an %s verification read", async (verification) => {
+  const f = await fixture();
+  const packetId = "pkt_lost_ack";
+  await f.addPacket(packetId, { retained: true });
+  await testProductQueries(f).run("UPDATE source_files SET retained_key = 'parent-original' WHERE job_id = $1", packetId);
+
+  const manifest = createLocalSourceObjectManifest(testProductDatabase(f.stateDirectory));
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory: f.stateDirectory });
+  let committedChild: string | undefined;
+  let loseReply = false;
+  let verificationReads = 0;
+
+  const runner = f.runner({
+    sourceFileStore: {
+      ...f.sourceFiles,
+      newJobKey: ({ workspaceId, jobId, extension }) => `workspaces/${workspaceId}/jobs/${jobId}/source.${extension}`,
+    },
+    sourceObjects: singleBucketSourceObjects({
+      manifest,
+      put: async () => {},
+      open: async () => { throw new Error("Unexpected remote read"); },
+    }),
+    splitDocument: async () => plan([[1, 2], [3, 4]]),
+    productStoreRegistry: {
+      ...registry,
+      acquire: (input) => {
+        const lease = registry.acquire(input);
+
+        if (!lease) return null;
+        const { store } = lease;
+
+        return { ...lease, store: {
+          ...store,
+          materializePacketChild: async (publication) => {
+            const queued = await store.materializePacketChild(publication);
+
+            if (queued && !committedChild) {
+              committedChild = queued.job_id;
+              loseReply = true;
+            }
+
+            return queued;
+          },
+          transaction: async (work) => {
+            const result = await store.transaction(work);
+
+            if (loseReply) {
+              loseReply = false;
+              throw new Error("Lost commit acknowledgement");
+            }
+
+            return result;
+          },
+          hasCommittedPacketChildSource: async (publication) => {
+            verificationReads += 1;
+
+            if (verification === "unavailable") throw new Error("Verification connection unavailable");
+
+            return store.hasCommittedPacketChildSource(publication);
+          },
+        } };
+      },
+    },
+  });
+
+  await runner.run(f.queued(packetId, "packet"));
+  const child = (await f.store.getDocumentPacket(packetId))!.child_slots[0]!;
+  expect(verificationReads).toBe(1);
+  expect(child).toMatchObject({ job_id: committedChild, state: "materialized" });
+  expect(await f.store.getExtractionJobSummary(child.job_id)).toMatchObject({ status: "queued" });
+  expect(await f.sourceFiles.read(child.source_file_key!)).not.toBeNull();
+  expect(await manifest.entry(`remote-${child.job_id}`)).toMatchObject({ phase: "linked" });
 });
 
 test("recovery schedules packet analysis and ordinary unbound jobs without model work", async () => {

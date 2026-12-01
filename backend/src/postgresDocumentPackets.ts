@@ -346,6 +346,14 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
 
         return queued;
       }),
+    hasCommittedPacketChildSource: (input: { packetId: string; jobId: string; sourceFileKey: string }) =>
+      workspace.cleanupTransaction(async (client) => {
+        const db = postgresDatabase(client);
+        // A lost COMMIT reply can leave the publisher's transaction in flight on its connection.
+        await lockPacket(db, input.packetId);
+
+        return Boolean(await db.get("SELECT 1 FROM source_files WHERE job_id = $1 AND key = $2", input.jobId, input.sourceFileKey));
+      }),
     finishPacketMaterialization: (input: Parameters<DocumentProcessingStore["finishPacketMaterialization"]>[0]) =>
       transaction(async (db) => {
         if ((await lockPacket(db, input.packetId))?.status !== "materializing") return false;

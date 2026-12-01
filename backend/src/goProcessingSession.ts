@@ -568,10 +568,14 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
           } finally {
             if (!accepted) {
-              for (const { objectKey } of uploads) await objects?.manifest.markDeleting({ objectKey, workspaceId });
+              const committed = await store.hasCommittedPacketChildSource(reservation).catch((error) => {
+                console.warn("Could not verify the packet child's Source publication", error);
 
-              // Legacy stores can reuse the same path. Never unlink a queued child's bytes.
-              if (options.sourceFiles.newJobKey || !await store.getExtractionJobSummary(slot.job_id)) {
+                return null;
+              });
+
+              if (committed === false) {
+                for (const { objectKey } of uploads) await objects?.manifest.markDeleting({ objectKey, workspaceId, ifPreparing: true });
                 await options.sourceFiles.delete(sourceFileKey).catch(() => {});
               }
             }
