@@ -655,7 +655,8 @@ test("Workspace erasure releases library and job originals and removes local lib
     expect(h.s3.objects.size).toBe(0);
     expect((await h.manifest.counts()).deleting).toBe(0);
   }
-});
+  // Two full harnesses (S3, then local) can exceed the 5-second default on a loaded runner.
+}, 30_000);
 
 test("the S3 destination cannot change while library objects or their cleanup depend on it", async () => {
   const h = await harness();
