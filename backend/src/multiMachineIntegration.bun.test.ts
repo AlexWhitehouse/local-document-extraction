@@ -789,6 +789,9 @@ integration("SIGTERM fails readiness while the runtime finishes an upload and de
 integration("SIGTERM expires an interrupted attempt, preserves its cost, and lets a reconnecting client revalidate", async () => {
   const shutdownMs = 1_250;
   const f = await fixture({ sequential: true, shutdownMs, streamGateway: true });
+  const receiptLocked = Promise.withResolvers<void>();
+  const unlockReceipt = Promise.withResolvers<void>();
+  let receiptLock: Promise<void> | undefined;
 
   try {
     const a = await f.start("a", { TEST_WORK_LEASE_MS: "60000" });
@@ -802,10 +805,25 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(original!.lease_expires_at.getTime() - Date.now()).toBeGreaterThan(30_000);
     const b = await f.start("b");
     const live = await openLive(a.url, f.cookie);
+    receiptLock = f.db.transaction(async (tx) => {
+      await tx.get("SELECT id FROM model_call_costs WHERE owner_id = $1 FOR UPDATE", id);
+      receiptLocked.resolve();
+      await unlockReceipt.promise;
+    });
+    await Promise.race([receiptLocked.promise, receiptLock]);
 
     const startedAt = performance.now();
     const stopped = a.stop();
     await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "SIGTERM readiness failure");
+    await f.waitForCancellation(0);
+    expect(await f.db.get("SELECT claim_token FROM workspace_processing_slots WHERE workspace_id = $1", workspace)).toEqual({
+      claim_token: original?.claim_token,
+    });
+    expect(await createPostgresProcessingLeases(f.db, b.id, leaseMs).claim("job", 1)).toEqual([]);
+    expect(f.callCount()).toBe(1);
+    unlockReceipt.resolve();
+    await receiptLock;
+
     const retry = await f.waitForCall(1);
     const elapsed = performance.now() - startedAt;
     expect(elapsed).toBeGreaterThanOrEqual(shutdownMs - 50);
@@ -814,7 +832,6 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     expect(await f.db.all("SELECT owner_id, claim_token, attempt FROM processing_attempt_interruptions")).toEqual([
       { owner_id: id, claim_token: original?.claim_token, attempt: EXTRACTION_MAX_ATTEMPTS },
     ]);
-    await f.waitForCancellation(0);
     held.resolve("interrupted");
     expect((await live.closed).code).toBe(1012);
     expect(await stopped).toBe(0);
@@ -834,6 +851,8 @@ integration("SIGTERM expires an interrupted attempt, preserves its cost, and let
     await reconnected.waitFor((event) => event.job?.job_id === next && event.job.status === "completed", "the final event after reconnect");
     expect((await f.machines.list()).map(({ id }) => id)).toEqual([b.id]);
   } finally {
+    unlockReceipt.resolve();
+    await receiptLock;
     await f.close();
   }
 }, 25_000);
