@@ -2,6 +2,13 @@ import type { Pool } from "pg";
 import { withWorkspaceCleanupTransaction, withWorkspaceTransaction } from "./postgresConnection";
 import { SourceObjectExistsError, SourceObjectPutRejectedError } from "./s3SourceObjectStore";
 
+/**
+ * A reservation older than this cannot belong to a PUT that is still publishing: the write deadline is
+ * 60 seconds and a stopped process closes its connection. Erasure settles such reservations, and its
+ * prefix sweep then removes whatever the abandoned PUT wrote.
+ */
+export const ABANDONED_SOURCE_PUBLICATION_SECONDS = 15 * 60;
+
 /** Commit the reservation before starting I/O, even when the caller has a product transaction. */
 export async function protectInstallationSourcePublication(
   pool: Pool, workspaceId: string, objectKey: string, put: () => Promise<void>,

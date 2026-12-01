@@ -6,7 +6,7 @@ import { PDFDocument } from "pdf-lib";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
-import { protectInstallationSourcePublication } from "./postgresSourcePublications";
+import { ABANDONED_SOURCE_PUBLICATION_SECONDS, protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
@@ -82,6 +82,50 @@ test("a lost PUT acknowledgement leaves a durable publication", async () => {
   })).rejects.toThrow("Lost upload acknowledgement");
   expect(await database.admin.get("SELECT workspace_id, object_key FROM source_object_publications"))
     .toEqual({ workspace_id: "publisher", object_key: objectKey });
+});
+
+test("Workspace erasure settles publications abandoned past their deadline and waits for recent ones", async () => {
+  await using database = await createTestControlDatabase();
+  const f = await fixture();
+  const { workspaceId, sources } = f;
+  await database.seedWorkspaces(workspaceId);
+  const workspaceControl = createLocalWorkspaceControl(database);
+
+  const deletion = createLocalWorkspaceDeletion({
+    sourceFileStore: sources, workspaceControl, durable: { pool: database.pool, wake() {} },
+  });
+
+  const reserve = (key: string, ageSeconds: number) => database.admin.run(`INSERT INTO source_object_publications
+    (workspace_id, object_key, started_at) VALUES ($1, $2, clock_timestamp() - make_interval(secs => $3))`,
+  workspaceId, key, ageSeconds);
+
+  const reservations = () => database.admin.all<{ object_key: string }>(
+    "SELECT object_key FROM source_object_publications WHERE workspace_id = $1", workspaceId,
+  );
+
+  try {
+    await reserve("abandoned", ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
+    await reserve("recent", 30);
+    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId });
+    await workspaceControl.revokeWorkspaceForDeletion({ workspaceId });
+    const lease = { claimToken: crypto.randomUUID() };
+    await database.admin.run(`UPDATE workspace_deletion_intents
+      SET cleanup_phase = 'working_objects', claim_token = $2, lease_expires_at = clock_timestamp() + interval '30 seconds'
+      WHERE workspace_id = $1`, workspaceId, lease.claimToken);
+
+    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(false);
+    expect(await reservations()).toEqual([{ object_key: "recent" }]);
+
+    await database.admin.run(`UPDATE source_object_publications
+      SET started_at = clock_timestamp() - make_interval(secs => $2) WHERE workspace_id = $1`,
+    workspaceId, ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
+    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(true);
+    expect(await reservations()).toEqual([]);
+    expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
+      .toEqual({ cleanup_phase: "database" });
+  } finally {
+    await f.cleanup();
+  }
 });
 
 test("working and staged Sources require the caller's Workspace before reading or deleting", async () => {

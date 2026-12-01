@@ -10,6 +10,7 @@ import {
   type PostgresDatabase, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
 } from "./postgresConnection";
 import { nowIso } from "./lib/ids";
+import { ABANDONED_SOURCE_PUBLICATION_SECONDS } from "./postgresSourcePublications";
 
 export type LocalWorkspaceDeletion = {
   deleteWorkspace(input: { workspaceId: string; userId: string; assertAuthorized?: () => Promise<void>; commit?: (work: () => Promise<void>) => Promise<void> }): Promise<void>;
@@ -77,8 +78,14 @@ export function createLocalWorkspaceDeletion({
 
     const phase = await withLease(async (db, current) => {
       // A committed deletion intent excludes new reservations. Once this set is empty,
-      // the prefix sweep cannot be overtaken by a working or staging PUT.
-      if (current !== "database" && await db.get("SELECT 1 FROM source_object_publications LIMIT 1")) return null;
+      // the prefix sweep cannot be overtaken by a working or staging PUT. Reservations whose
+      // PUT never acknowledged are settled once they can no longer publish.
+      if (current !== "database") {
+        await db.run(`DELETE FROM source_object_publications
+          WHERE started_at < clock_timestamp() - make_interval(secs => $1)`, ABANDONED_SOURCE_PUBLICATION_SECONDS);
+
+        if (await db.get("SELECT 1 FROM source_object_publications LIMIT 1")) return null;
+      }
       let next = current;
 
       if (current === "prepare") {
