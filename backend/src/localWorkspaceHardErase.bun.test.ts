@@ -171,8 +171,8 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
       async authorizeApiKey(input) {
         const workspace = await workspaceControl.authorizeApiKey(input);
 
-        // Discovery and the access wrapper authorize first. The third check is the POST's own check before mutation.
-        if (++authorizations === 3) {
+        // Discovery authorizes first. The access wrapper's check is reused by the POST before mutation.
+        if (++authorizations === 2) {
           authorized.resolve();
           await resume.promise;
         }

@@ -57,7 +57,7 @@ test("provider encryption waits for old runtime registrations before ending roll
   await database.admin.run("ALTER TABLE installation_settings DROP COLUMN provider_secrets_ciphertext");
   await database.admin.run("DELETE FROM installation_schema_migrations WHERE version = 46");
   await runPostgresMigrations(database.url, database.secret,
-    installationPostgresMigrations(environment).filter(({ version }) => version < 46), { release: previousRelease });
+    installationPostgresMigrations(environment).filter(({ version }) => version !== 46), { release: previousRelease });
   const registry = createPostgresMachineRegistry(database.admin);
   await registry.register({ id: machine, address: "http://localhost:1", release: previousRelease });
 
