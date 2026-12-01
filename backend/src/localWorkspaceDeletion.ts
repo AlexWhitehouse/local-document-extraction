@@ -86,6 +86,7 @@ export function createLocalWorkspaceDeletion({
 
         if (await db.get("SELECT 1 FROM source_object_publications LIMIT 1")) return null;
       }
+
       let next = current;
 
       if (current === "prepare") {
