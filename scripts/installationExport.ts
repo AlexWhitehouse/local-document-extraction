@@ -1,5 +1,6 @@
 import { migrateInstallationProviderSettings } from "../backend/src/localInstallationSettings";
 import { createReadStream, createWriteStream } from "node:fs";
+import { isInstallationStagingKey } from "../backend/src/installationSourceKeys";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -217,9 +218,12 @@ export async function withPreparedInstallationExport<T>(
         return;
       }
 
-      const prefix = objectDirectory + metadata.prefix + metadata.namespace + "/workspaces/";
+      const prefix = objectDirectory + metadata.prefix + metadata.namespace + "/";
 
       if (!name.startsWith(prefix)) throw new Error("Unknown installation export entry.");
+      const key = name.slice(prefix.length);
+
+      if (!key.startsWith("workspaces/") && !isInstallationStagingKey(key)) throw new Error("Unknown installation export entry.");
 
       const objectPath = join(directory, String(objects.length));
       const result = await writeTransferObject(objectPath, content);

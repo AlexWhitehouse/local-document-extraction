@@ -18,6 +18,38 @@ const workspaceId = "lease-workspace";
 
 const submittedAt = "2026-01-01T00:00:00.000Z";
 
+test("idle claims leave the transaction unassigned and do not generate WAL", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      const lsn = () => tx.get<{ written: string; inserted: string }>(
+        "SELECT pg_current_wal_lsn()::text AS written, pg_current_wal_insert_lsn()::text AS inserted",
+      );
+
+      const before = await lsn();
+      const processing = createPostgresProcessingLeases(tx, primary, 30_000);
+      const deletions = createPostgresDeletionJobs(tx, primary, 30_000);
+
+      expect(await processing.claim("job", 1)).toEqual([]);
+      expect(await processing.claim("packet", 1)).toEqual([]);
+      expect(await deletions.claim("workspace")).toBeNull();
+      expect(await deletions.claim("document")).toBeNull();
+      const after = await lsn();
+      const xid = await tx.get<{ id: string | null }>("SELECT pg_current_xact_id_if_assigned()::text AS id");
+
+      // The LSN is cluster-wide. The transaction's XID distinguishes tuple
+      // locks here from unrelated writes by other suites.
+      const lsnAdvanced = before?.written !== after?.written || before?.inserted !== after?.inserted;
+      expect({ xid: xid?.id, lsnAdvanced: lsnAdvanced && xid?.id !== null })
+        .toEqual({ xid: null, lsnAdvanced: false });
+    });
+  } finally {
+    await store.close();
+  }
+});
+
 async function prepareWork(database: TestControlDatabase) {
   const { admin, pool } = database;
   const machines = createPostgresMachineRegistry(admin);

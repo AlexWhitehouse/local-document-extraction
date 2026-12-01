@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { errorResponse, HttpError } from "./lib/http";
+import { errorResponse, HttpError, ifNoneMatchIncludes } from "./lib/http";
 import {
   countPdfSourceFilePages,
   InvalidPdfSourceFileError,
@@ -7,6 +8,7 @@ import {
   PdfSourceFileLimitError,
 } from "./lib/sourceFilePageCount";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
+import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { openRetainedSource } from "./localRetainedSourceRead";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
@@ -27,16 +29,12 @@ export async function handleRetainedSourceFileRead({
 }): Promise<Response> {
   const noStore = { "cache-control": "private, no-store" };
 
-  return await withAuthorizedProductStore(product, request, async ({ store, workspace }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, workspace, signal }) => {
     const owner = packet ? await store.getDocumentPacket(jobId) : await store.getExtractionJobSummary(jobId);
 
     if (!owner) return errorResponse(404, "not_found", "Document not found", noStore);
 
-    const held = packet
-      ? ["queued", "processing", "awaiting_review", "materializing"].includes(owner.status)
-      : owner.status === "awaiting_template";
-
-    const retained = held ? await store.getProcessingSource(jobId) : await store.getRetainedSourceFile(jobId);
+    const retained = await getReadableOriginal(store, jobId, owner.status, packet);
 
     if (!retained) return errorResponse(404, "source_not_retained", "The original document was not retained", noStore);
 
@@ -49,13 +47,19 @@ export async function handleRetainedSourceFileRead({
       });
 
     const headers = new Headers({
-      ...noStore,
+      ...sourceResponseHeaders(retained, workspace.id, "original-v1"),
       "content-type": retained.source_mime_type,
       "content-disposition": attachmentDisposition(retained.source_name, retained.source_mime_type),
       "x-content-type-options": "nosniff",
     });
 
-    const read = await openRetainedSource(retained, product, { workspaceId: workspace.id });
+    if (ifNoneMatchIncludes(request.headers.get("if-none-match"), headers.get("etag")!)) {
+      return new Response(null, { status: 304, headers });
+    }
+
+    const read = await openRetainedSource(retained, product, {
+      workspaceId: workspace.id, scratchSignal: AbortSignal.any([request.signal, signal]),
+    });
 
     if (!read.ok) return read.reason === "missing" ? missing() : unavailable();
     headers.set("content-length", String(read.size));
@@ -79,6 +83,27 @@ export async function handleRetainedSourceFileRead({
       return unavailable();
     }
   });
+}
+
+export function getReadableOriginal(store: LocalWorkspaceProductStoreHandle, jobId: string, status: string, packet: boolean) {
+  const held = packet ? ["queued", "processing", "awaiting_review", "materializing"].includes(status) : status === "awaiting_template";
+
+  return held ? store.getProcessingSource(jobId) : store.getRetainedSourceFile(jobId);
+}
+
+export function sourceResponseHeaders(source: {
+  source_file_key: string; retained_object_key: string | null; source_mime_type: string; source_name: string | null;
+}, workspaceId: string, representation: string) {
+  const digest = createHash("sha256").update(JSON.stringify([
+    workspaceId, representation, source.retained_object_key ?? source.source_file_key, source.source_mime_type, source.source_name,
+  ])).digest("base64url");
+
+  return {
+    // Revalidate authorization even while the browser holds the response body.
+    "cache-control": "private, max-age=0, must-revalidate",
+    vary: "Cookie, Authorization, X-Workspace-Id",
+    etag: `W/"${digest}"`,
+  };
 }
 
 /** Releases a read permit when the stream ends, errors or the client disconnects. */

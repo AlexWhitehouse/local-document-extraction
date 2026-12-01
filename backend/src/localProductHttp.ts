@@ -7,7 +7,7 @@ import { normalizeTemplateTagName } from "../../shared/templateTags";
 import { ExtractionCancelledError, ModelGatewayRequestError, RetryableError } from "./consumer/modelGateway";
 import { generateTemplate } from "./consumer/templateGeneration";
 import { buildTextJobExport, readJobExportFormat } from "./jobExportFormats";
-import { errorResponse, HttpError, httpErrorResponse, routeNotFound } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes, routeNotFound } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { materializePdfPages, PdfPageSelectionError, validatePdfPageSelection } from "./lib/pdfPageOperations";
 import {
@@ -22,7 +22,7 @@ import { publicDocumentPacket } from "./localDocumentProcessingHttp";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { buildJobExportInWorker } from "./localJobExportWorker";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import {
   authorizeLocalProductRequest,
@@ -67,7 +67,6 @@ export async function handleTemplateGeneration({
 
   return await withAuthorizedProductStore(product, request, async ({ store, signal: workspaceSignal, workspace }) => {
     let temporaryPath: string | undefined;
-    let releaseStagedObject: (() => Promise<void>) | undefined;
     const signal = AbortSignal.any([request.signal, workspaceSignal]);
 
     try {
@@ -88,14 +87,11 @@ export async function handleTemplateGeneration({
         stateDirectory,
         maxSourceFileBytes: maximumBytes,
         purpose: "template-generation",
-        staging: product.sourceFileStore.staging && { store: product.sourceFileStore.staging, workspaceId: workspace.id },
       });
 
       temporaryPath = sample.source.temporaryPath;
-      releaseStagedObject = sample.source.releaseStagedObject;
 
       if (sample.source.mimeType === "application/pdf") {
-        await restoreStagedSource(sample.source, workspace.id, product.sourceFileStore.staging);
         await countLocalSourceFilePages(sample.source.mimeType, temporaryPath, signal);
       }
 
@@ -106,7 +102,7 @@ export async function handleTemplateGeneration({
           workspaceId: workspace.id,
           requestTimeoutMs: modelGatewayRequestTimeoutMs,
         },
-        await restoreStagedSource(sample.source, workspace.id, product.sourceFileStore.staging),
+        Bun.file(temporaryPath),
         sample.source.mimeType,
         sample.instructions || "",
         signal,
@@ -131,8 +127,6 @@ export async function handleTemplateGeneration({
       return errorResponse(500, "template_generation_failed", "Template generation failed. Please try again.");
     } finally {
       if (temporaryPath) await rm(temporaryPath, { force: true });
-      await releaseStagedObject?.().catch((error) =>
-        console.warn("Could not release staged Template generation upload", { workspaceId: workspace.id, error }));
     }
   });
 }
@@ -321,8 +315,6 @@ export async function handleLocalDocumentSubmission({
         let sourceByteSize: number;
         let sourceBytes: ArrayBuffer;
         let temporaryPath: string | null = null;
-        let stagedObjectKey: string | undefined;
-        let releaseStagedObject: (() => Promise<void>) | undefined;
         let templateId: string | null;
         let templateTags: string[] = [];
         let pages: number[] | null = null;
@@ -333,7 +325,6 @@ export async function handleLocalDocumentSubmission({
             maxSourceFileBytes: maximumBytes,
             request: new Request(request, { signal }),
             stateDirectory,
-            staging: sourceFileStore.staging && { store: sourceFileStore.staging, workspaceId },
           });
 
           templateId = streamed.templateId;
@@ -343,8 +334,6 @@ export async function handleLocalDocumentSubmission({
           sourceName = streamed.source.name.trim() || null;
           sourceByteSize = streamed.source.size;
           temporaryPath = streamed.source.temporaryPath;
-          stagedObjectKey = streamed.source.stagedObjectKey;
-          releaseStagedObject = streamed.source.releaseStagedObject;
         } else {
           const validated = await validateExtractRequest(request, maximumBytes);
           templateId = validated.templateId;
@@ -361,10 +350,6 @@ export async function handleLocalDocumentSubmission({
 
           if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
-          if (temporaryPath && stagedObjectKey) {
-            await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging);
-          }
-
           let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath ?? sourceBytes!, signal);
 
           if (pages) validatePdfPageSelection(pages, sourceFilePageCount!);
@@ -380,18 +365,13 @@ export async function handleLocalDocumentSubmission({
             : [];
 
           if (pages && !isPacket) {
-            const pdf = temporaryPath
-              ? await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging)
-              : sourceBytes!;
+            const pdf = temporaryPath ?? sourceBytes!;
 
             const selected = await materializePdfPages(pdf, pages, signal);
             sourceBytes = Uint8Array.from(selected).buffer;
             sourceFilePageCount = pages.length;
 
-            if (temporaryPath) {
-              await rm(temporaryPath, { force: true });
-              temporaryPath = null;
-            }
+            if (temporaryPath) await Bun.write(temporaryPath, sourceBytes);
           }
 
           signal.throwIfAborted();
@@ -411,15 +391,11 @@ export async function handleLocalDocumentSubmission({
           let sourceFileKey: string;
           let pendingPublication = false;
 
-          if (temporaryPath && stagedObjectKey) {
-            await restoreStagedSource({ temporaryPath, stagedObjectKey }, workspaceId, sourceFileStore.staging);
-          }
-
           signal.throwIfAborted();
 
           if (sourceRetained && destination?.id === INSTALLATION_DESTINATION_ID && sourceFileStore.referenceRetainedOriginal) {
             const file = temporaryPath ? Bun.file(temporaryPath) : new Blob([sourceBytes!]);
-            sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: sourceByteSize });
+            sourceFileKey = await sourceFileStore.referenceRetainedOriginal({ workspaceId, jobId, temporaryPath, size: file.size });
             retainedObjectKey = await persistOriginal(file).catch(async (error) => {
               await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
               throw error;
@@ -439,9 +415,14 @@ export async function handleLocalDocumentSubmission({
 
             if (destinationKey) source.destinationKey = destinationKey;
 
-            sourceFileKey = temporaryPath
-              ? await sourceFileStore.promoteTemporary!({ ...source, temporaryPath })
-              : await sourceFileStore.write({ ...source, bytes: sourceBytes! });
+            if (pages && !isPacket && temporaryPath) {
+              sourceFileKey = await sourceFileStore.write({ ...source, bytes: sourceBytes!, localPath: temporaryPath });
+              await rm(temporaryPath, { force: true });
+            } else {
+              sourceFileKey = temporaryPath
+                ? await sourceFileStore.promoteTemporary!({ ...source, temporaryPath })
+                : await sourceFileStore.write({ ...source, bytes: sourceBytes! });
+            }
 
             temporaryPath = null;
 
@@ -626,8 +607,6 @@ export async function handleLocalDocumentSubmission({
           });
         } finally {
           if (temporaryPath) await rm(temporaryPath, { force: true });
-          await releaseStagedObject?.().catch((error) =>
-            console.warn("Could not release staged Document submission", { workspaceId, error }));
         }
       } catch (error) {
         if (error instanceof SourceStorageUnavailableError || error instanceof SourceObjectUnavailableError) {
@@ -1064,14 +1043,6 @@ function extractionJobEntityTag(workspaceId: string, job: LocalWorkspaceExtracti
   const digest = createHash("sha256").update(visibleRepresentation).digest("hex");
 
   return `W/"job-v1-${digest}"`;
-}
-
-function ifNoneMatchIncludes(value: string | null, currentEntityTag: string): boolean {
-  if (!value) return false;
-  const candidates = value.match(/(?:W\/)?"[^"\r\n]*"|\*/g) ?? [];
-  const normalizedCurrent = currentEntityTag.replace(/^W\//, "");
-
-  return candidates.some((candidate) => candidate === "*" || candidate.replace(/^W\//, "") === normalizedCurrent);
 }
 
 function validateJobExportPayload(input: JsonValue | undefined): string[] {

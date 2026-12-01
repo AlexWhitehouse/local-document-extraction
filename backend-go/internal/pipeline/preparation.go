@@ -107,7 +107,7 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 	if err != nil {
 		return nil, err
 	}
-	if t.pages != nil && len(keys) > 0 {
+	if t.pages != nil && len(keys) > 0 && t.pages.contains(keys) {
 		var reused []string
 		var actual int64
 		// Reserve before linking cache artifacts. Waiting releases local capacity.

@@ -2,7 +2,7 @@ import type { LocalProcessingCapacity } from "./localExtractionQueue";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
 import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { join, basename } from "node:path";
-import { stat } from "node:fs/promises";
+import { link, stat } from "node:fs/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
 import { nowIso, newId } from "./lib/ids";
@@ -25,6 +25,7 @@ import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialV
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./sourceFileStore";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
@@ -96,6 +97,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   let packet: DocumentPacket | null = null;
   let claimed: LocalClaimedExtractionJob | null = null;
   let children: PacketChildSlot[] = [];
+  const childWorkingKeys = new Map<string, string>();
   let observer: ModelCallObserver | null = null;
   let model: { modelName: string; route: string } | null = null;
   const receipts = new Map<string, ModelCallObserver>();
@@ -164,25 +166,44 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       return path;
     }
 
-    if (source.retained_object_key && options.sourceObjects) {
-      const remote = await options.sourceObjects.store.open(source.retained_object_key, workspaceId);
+    const key = source.retained_object_key;
+    const objects = options.sourceObjects;
 
-      if (remote.size > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
+    if (key && objects) {
       const restored = join(directory, "restored-source");
-      let received = 0;
+      const maxBytes = 32 * 1024 * 1024;
+      const release = await objects.acquireRead(key, workspaceId);
 
-      const bounded = remote.stream().pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          received += chunk.byteLength;
+      if (!release) throw new SourceObjectUnavailableError("No retained Source read capacity");
 
-          if (received > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
-          controller.enqueue(chunk);
-        },
-      }), { signal });
+      const load = async (path: string) => {
+        const remote = await objects.store.open(key, workspaceId);
 
-      await Bun.write(restored, new Response(bounded));
+        if (remote.size > maxBytes) throw new Error("Source exceeds processing limit");
+        const received = await writeBoundedSourceStream(remote.stream(), path, remote.size, signal);
+
+        if (received !== remote.size) throw new SourceObjectUnavailableError("Retained Source size changed while downloading");
+      };
+
+      try {
+        if (options.sourceFiles.cachedFile) {
+          const cached = await options.sourceFiles.cachedFile({ workspaceId, identity: key, load });
+
+          try {
+            if (cached.file.size > maxBytes) throw new Error("Source exceeds processing limit");
+            await link(cached.path, restored);
+          } finally {
+            cached.release();
+          }
+        } else {
+          await load(restored);
+        }
+      } finally {
+        release();
+      }
+
       signal.throwIfAborted();
-      sourceView = { path: restored, identity: source.retained_object_key };
+      sourceView = { path: restored, identity: key };
 
       return restored;
     }
@@ -270,7 +291,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!source || (source.source_retained && !source.retained_object_key)) return;
 
     try {
-      await options.sourceFiles.delete(source.source_file_key, workspaceId);
+      await (options.sourceFiles.deferDelete ?? options.sourceFiles.delete)(source.source_file_key, workspaceId);
       // Only the local working copy goes; an intent naming a remote original stays for the sweep.
       await write(async () => await store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
     } catch {
@@ -470,11 +491,23 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "materialize/claim": {
         packet = await store.getDocumentPacket(ownerId);
         children = packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
-
+        childWorkingKeys.clear();
 
         if (!children.length) return { groups: [] };
+        const source = await sourcePath();
+        const packetSource = await store.getProcessingSource(ownerId);
+        const newJobKey = options.sourceFiles.newJobKey;
+        const handoff = [];
 
-        return { source: await sourcePath(), groups: children.map((slot) => slot.pages) };
+        if (newJobKey && !packetSource?.retained_object_key && !sourceView?.pages) {
+          for (const slot of children) {
+            const key = newJobKey({ workspaceId, jobId: slot.job_id, extension: "pdf" });
+            childWorkingKeys.set(slot.job_id, key);
+            handoff.push({ source_key: key, pages: slot.pages });
+          }
+        }
+
+        return { source, groups: children.map((slot) => slot.pages), handoff };
       }
 
       case "materialize/complete": {
@@ -507,7 +540,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           const sourceFileKey = reuseOriginal
             ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
-            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
+            : childWorkingKeys.get(slot.job_id) ?? options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ??
+              `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
 
           const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey?.(sourceFileKey) : undefined;
 

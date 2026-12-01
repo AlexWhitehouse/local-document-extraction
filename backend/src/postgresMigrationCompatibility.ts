@@ -31,7 +31,22 @@ function expandsSchema(sql: string) {
   // Expand statements use plain SQL, with one statement per entry.
   const statement = sql.trim().replace(/;$/, "").replace(/'(?:''|[^'])*'/g, "''");
 
-  if (/[;\\]|--|\/\*|\$/.test(statement) ||
+  if (/[;\\]|--|\/\*|\$/.test(statement)) return false;
+
+  if (/^CREATE TRIGGER \w+ AFTER (?:UPDATE OF \w+ |(?:INSERT |UPDATE |DELETE |OR )+)ON \w+\s+FOR EACH ROW\s+(?:WHEN \([^;]*\)\s+)?EXECUTE FUNCTION notify_installation_event\(''(?:, '')*\)$/i.test(statement)) {
+    return true;
+  }
+
+  // The projection's persisted schema and trigger function stay compatible.
+  if (/^CREATE OR REPLACE TRIGGER packets_cost_dirty AFTER INSERT ON document_packets\s+FOR EACH ROW EXECUTE FUNCTION mark_workspace_cost_dirty\(\)$/i.test(statement)) {
+    return true;
+  }
+
+  if (/^CREATE TRIGGER packets_cost_changed AFTER UPDATE OF [a-z_, ]+ ON document_packets\s+FOR EACH ROW WHEN \(\s+\([a-z.,_ ]+\)\s+IS DISTINCT FROM\s+\([a-z.,_ ]+\)\s+\) EXECUTE FUNCTION mark_workspace_cost_dirty\(\)$/i.test(statement)) {
+    return true;
+  }
+
+  if (
       /\b(DROP|RENAME|TRUNCATE|DELETE|REPLACE|REVOKE|CASCADE)\b/i.test(statement)) return false;
 
   if (/^(CREATE\s+(?:TABLE|INDEX)|UPDATE)\s/i.test(statement)) return true;

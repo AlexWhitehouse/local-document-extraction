@@ -1,13 +1,18 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { commitDelegatedProductMutation } from "./localActor";
 import { isJsonObject, isJsonArray, isNumber, parseJson, isString } from "../../shared/json";
 import type { DocumentPacket } from "./localDocumentProcessingStore";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
-import { handleRetainedSourceFileRead } from "./localSourceFileHttp";
+import { getReadableOriginal, handleRetainedSourceFileRead, releaseWhenDone, sourceResponseHeaders } from "./localSourceFileHttp";
+import { openRetainedSource } from "./localRetainedSourceRead";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { validateSplitPlan, DocumentAssessmentValidationError } from "./consumer/documentAssessmentContract";
 import { renderPdfPagePreview, verifyPdfBlankPages, PdfPageSelectionError } from "./lib/pdfPageOperations";
-import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
+import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes } from "./lib/http";
 import {
   PdfSourceFileCapacityError,
   PdfSourceFileLimitError,
@@ -153,21 +158,26 @@ export async function handleDocumentProcessingRequest({
           if (!packet.selected_pages.includes(page))
             throw new HttpError(400, "invalid_page", "Choose an original selected page");
 
-          return await withPacketSourceAdmission(async () => {
-            const sourceResponse = await handleRetainedSourceFileRead({
-              product,
-              request,
-              jobId: packetId,
-              packet: true,
-            });
+          const source = await getReadableOriginal(store, packetId, packet.status, true);
 
-            if (!sourceResponse.ok) return sourceResponse;
-            const bytes = await boundedSourceResponse(sourceResponse, signal);
-            const png = await renderPdfPagePreview(bytes, page, signal);
+          if (!source) return errorResponse(404, "source_not_retained", "The original document was not retained", noStore);
+          const cache = sourceResponseHeaders(source, workspace.id, `preview-v1-page-${page}`);
+          const headers = { ...cache, "content-type": "image/png", "x-content-type-options": "nosniff" };
 
-            return new Response(Uint8Array.from(png).buffer, {
-              headers: { ...noStore, "content-type": "image/png", "x-content-type-options": "nosniff" },
-            });
+          if (ifNoneMatchIncludes(request.headers.get("if-none-match"), cache.etag)) return new Response(null, { status: 304, headers });
+
+          const render = () => withPacketSourceAdmission(() => withPacketFile(product, source, workspace.id, signal,
+            (file) => renderPdfPagePreview(file, page, signal)));
+
+          if (!product.sourceFileStore.cachedFile) return new Response(Uint8Array.from(await render()).buffer, { headers });
+
+          const preview = await product.sourceFileStore.cachedFile({
+            workspaceId: workspace.id, identity: `preview:${cache.etag}`,
+            load: async (path) => { await Bun.write(path, Uint8Array.from(await render())); },
+          });
+
+          return new Response(releaseWhenDone(preview.file.stream(), preview.release), {
+            headers: { ...headers, "content-length": String(preview.file.size) },
           });
         }
 
@@ -201,20 +211,12 @@ export async function handleDocumentProcessingRequest({
             Array.isArray(exclusions) &&
             packet.processing_policy.exclude_blank_pages
           ) {
-            const verified = await withPacketSourceAdmission(async () => {
-              const sourceResponse = await handleRetainedSourceFileRead({
-                product,
-                request,
-                jobId: packetId,
-                packet: true,
-              });
+            const source = await getReadableOriginal(store, packetId, packet.status, true);
 
-              if (!sourceResponse.ok)
-                throw new HttpError(sourceResponse.status, "source_unavailable", "The packet source is unavailable");
-              const bytes = await boundedSourceResponse(sourceResponse, signal);
+            if (!source) throw new HttpError(404, "source_unavailable", "The packet source is unavailable");
 
-              return verifyPdfBlankPages(bytes, packet.selected_pages, signal);
-            });
+            const verified = await withPacketSourceAdmission(() => withPacketFile(product, source, workspace.id, signal,
+              (file) => verifyPdfBlankPages(file, packet.selected_pages, signal)));
 
             verifiedBlankPages = verified;
 
@@ -330,7 +332,7 @@ export async function handleDocumentProcessingRequest({
       } catch (error) {
         if (isPostgresLockUnavailable(error)) throw error;
 
-        if (error instanceof HttpError) return httpErrorResponse(error);
+        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
 
         if (
           error instanceof PdfPageSelectionError ||
@@ -363,46 +365,39 @@ export async function handleDocumentProcessingRequest({
   );
 }
 
-async function boundedSourceResponse(response: Response, signal: AbortSignal): Promise<Uint8Array> {
-  const limit = 32 * 1024 * 1024,
-    reader = response.body!.getReader(),
-    chunks: Uint8Array[] = [];
+async function withPacketFile<T>(
+  product: ProductServices, source: Parameters<typeof openRetainedSource>[0], workspaceId: string, signal: AbortSignal,
+  work: (file: string | Blob) => Promise<T>,
+) {
+  const read = await openRetainedSource(source, product, { workspaceId, scratchSignal: signal });
 
-  let length = 0;
-
-  const abort = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-
-  signal.addEventListener("abort", abort, { once: true });
+  if (!read.ok) {
+    throw read.reason === "missing"
+      ? new HttpError(404, "source_missing", "The packet source is missing from storage")
+      : new HttpError(503, "source_unavailable", "The packet source is temporarily unavailable");
+  }
 
   try {
-    while (true) {
-      signal.throwIfAborted();
-      const next = await reader.read();
+    const limit = 32 * 1024 * 1024;
 
-      if (next.done) break;
-      length += next.value.byteLength;
+    if (read.size > limit) throw new HttpError(413, "source_preview_limit", "This source exceeds the 32 MiB preview limit");
+    const file = read.path ?? read.file;
 
-      if (length > limit)
-        throw new HttpError(413, "source_preview_limit", "This source exceeds the 32 MiB preview limit");
-      chunks.push(next.value);
+    if (file) return await work(file);
+    const directory = await mkdtemp(join(tmpdir(), "packet-preview-"));
+
+    try {
+      const path = join(directory, "source");
+
+      await writeBoundedSourceStream(read.stream(), path, limit, signal);
+
+      return await work(path);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
     }
   } finally {
-    signal.removeEventListener("abort", abort);
-    await reader.cancel().catch(() => undefined);
+    read.release();
   }
-
-  signal.throwIfAborted();
-  const result = new Uint8Array(length);
-  let offset = 0;
-
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  return result;
 }
 
 async function withPacketSourceAdmission<T>(work: () => Promise<T>): Promise<T> {

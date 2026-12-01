@@ -10,6 +10,8 @@ export const eventChannels = {
   relocation: "de_relocation",
   settings: "de_installation_settings",
   servicesCa: "de_services_ca",
+  readiness: "de_installation_readiness",
+  work: "de_work_available",
 } as const;
 
 type EventIds = {
@@ -21,6 +23,8 @@ type EventIds = {
   relocation: { machineId: string };
   settings: { installationId: string };
   servicesCa: { rotationId: string };
+  readiness: { machineId?: string };
+  work: Record<never, never>;
 };
 
 type EventKind = keyof EventIds;
@@ -30,6 +34,7 @@ export type InstallationEvent = { [Kind in EventKind]: { kind: Kind } & EventIds
 export type InstallationEventPublisher = (event: InstallationEvent) => Promise<void>;
 
 export type InstallationEventSubscriber = {
+  wakeWorkers?(event: InstallationEvent): void;
   event(event: InstallationEvent): void | Promise<void>;
   subscribed(): void | Promise<void>;
   revalidate(workspaceId?: string): void | Promise<void>;
@@ -55,11 +60,21 @@ function parseEvent(channel: string, payload: string): InstallationEvent | undef
   if (!isJsonObject(ids)) return;
   const { workspaceId, jobId, documentId, machineId, installationId, rotationId } = ids;
 
+  if (channel === eventChannels.work) return { kind: "work" };
+
   if (channel === eventChannels.relocation && isString(machineId)) return { kind: "relocation", machineId };
 
   if (channel === eventChannels.settings && isString(installationId)) return { kind: "settings", installationId };
 
   if (channel === eventChannels.servicesCa && isString(rotationId)) return { kind: "servicesCa", rotationId };
+
+  if (channel === eventChannels.readiness) {
+    if (machineId === undefined) return { kind: "readiness" };
+
+    if (isString(machineId)) return { kind: "readiness", machineId };
+
+    return;
+  }
 
   if (!isString(workspaceId)) return;
 
@@ -134,6 +149,7 @@ export function startInstallationEvents(
           const event = parseEvent(channel, payload);
 
           if (!event) return;
+          subscriber.wakeWorkers?.(event);
           dispatch(() => subscriber.event(event), () => {
             if ("workspaceId" in event) markDirty(event.workspaceId);
           });

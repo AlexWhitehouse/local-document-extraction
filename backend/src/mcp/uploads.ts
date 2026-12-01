@@ -170,7 +170,6 @@ export async function handleMcpUpload(request: Request, session: LocalSession, u
     try {
       const parsed = await parseLocalMultipartSubmission({
         request, maxSourceFileBytes: maximumBytes, stateDirectory: context.product.stateDirectory, purpose: "mcp-upload",
-        staging: { store: uploads.staging, workspaceId: upload.workspace_id },
       });
 
       temporaryPath = parsed.source.temporaryPath;

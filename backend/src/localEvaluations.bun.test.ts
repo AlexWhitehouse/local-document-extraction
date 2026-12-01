@@ -658,22 +658,12 @@ test("candidate inputs cannot change the controlled comparison or send arbitrary
   expect(f.files()).toEqual([]);
 });
 
-test("a queued Evaluation rehydrates its staged original after scratch is removed", async () => {
+test("a queued Evaluation keeps its local original until all candidates finish", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
   queue.setMaxConcurrent(0);
-  const staged = new Map<string, Blob>();
 
   const f = await fixture({
     queue,
-    sourceStaging: {
-      async put({ file }) {
-        staged.set("sample", new Blob([await file.arrayBuffer()]));
-
-        return "sample";
-      },
-      async open(key) { return staged.get(key) ?? null; },
-      async delete(key) { staged.delete(key); },
-    },
     extract: async (_configuration, _fields, source) => {
       const bytes = source instanceof Blob ? await source.arrayBuffer() : source;
       expect(new Uint8Array(bytes)).toEqual(new Uint8Array([1, 2, 3]));
@@ -685,11 +675,12 @@ test("a queued Evaluation rehydrates its staged original after scratch is remove
   const response = await f.submit();
 
   expect(response.status).toBe(200);
-  expect(staged.size).toBe(1);
-  await rm(join(f.stateDirectory, "scratch"), { force: true, recursive: true });
+  expect(f.files()).toHaveLength(1);
+  await f.service.sweep();
+  expect(f.files()).toHaveLength(1);
   queue.setMaxConcurrent(1);
   const updates = await events(response);
 
   expect(updates.filter((event) => event.type === "success")).toHaveLength(2);
-  expect(staged.size).toBe(0);
+  expect(f.files()).toHaveLength(0);
 });

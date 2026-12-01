@@ -399,7 +399,7 @@ export function readLocalConfiguration({
       release: installationRelease(env),
       leaseMs: env.NODE_ENV === "test" ? integer("TEST_WORK_LEASE_MS", 120_000) : 120_000,
       renewalMs: env.NODE_ENV === "test" ? integer("TEST_WORK_RENEWAL_MS", 30_000) : 30_000,
-      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 250) : 250,
+      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 3_000) : 3_000,
       taskPollMs: env.NODE_ENV === "test" ? integer("TEST_TASK_POLL_MS", 3_000) : 3_000,
       taskIntervalMs: env.NODE_ENV === "test" && env.TEST_TASK_INTERVAL_MS ? integer("TEST_TASK_INTERVAL_MS", 1_000) : null,
     },

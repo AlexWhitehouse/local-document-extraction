@@ -106,12 +106,16 @@ test("online export releases the database snapshot before downloading protected 
   const libraryKey = "workspaces/ws_export/working/jobs/library/attempt/source.pdf";
   const packetKey = "workspaces/ws_export/working/packets/packet/attempt/source.pdf";
   const childKey = "workspaces/ws_export/working/jobs/child/attempt/source.pdf";
+  const stagingKey = "staging/ws_export/mcp-upload/current";
+  const legacyStagingKey = "workspaces/ws_export/staging/mcp-upload/legacy";
   const retainedChild = objectPrefix + "workspaces/ws_export/jobs/child/reserved.pdf";
 
   const objects = new Map([
     [objectPrefix + sourceKey, new Blob([Buffer.alloc(16 * 1024 * 1024, 29)])],
     [objectPrefix + libraryKey, new Blob(["evaluation-source"])],
     [objectPrefix + packetKey, new Blob(["packet-source"])],
+    [objectPrefix + stagingKey, new Blob(["staged upload"])],
+    [objectPrefix + legacyStagingKey, new Blob(["legacy upload"])],
     [objectPrefix + "workspaces/ws_export/staging/probe/orphan", new Blob(["orphan"])],
   ]);
 
@@ -154,6 +158,10 @@ test("online export releases the database snapshot before downloading protected 
     await src.db.run(`INSERT INTO mcp_grants (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)
       VALUES ('fixture-grant', $1, 'fixture-client', 'Export client', $2, '[]', 'fixture-query', $3, $4)`,
     user.id, workspace, now, new Date(Date.now() + 60_000).toISOString());
+    await src.db.run(`INSERT INTO mcp_uploads (id, grant_id, workspace_id, scope, status, expires_at, object_key)
+      VALUES ('current', 'fixture-grant', $1, 'documents:submit', 'uploaded', $2, $3),
+        ('legacy', 'fixture-grant', $1, 'documents:submit', 'uploaded', $2, $4)`,
+    workspace, new Date(Date.now() + 60_000).toISOString(), stagingKey, legacyStagingKey);
     await src.db.run(`INSERT INTO "oauthRefreshToken" (id, token, "clientId", "userId", "referenceId", "expiresAt", "createdAt", scopes)
       VALUES ('fixture-refresh', 'fixture-token', 'fixture-client', $1, 'fixture-grant', now() + interval '1 day', now(), '[]')`, user.id);
 
@@ -243,7 +251,9 @@ test("online export releases the database snapshot before downloading protected 
     const remoteTarget = servicesConfiguration(targetState, { ...targetSettings, ...secrets, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "" });
 
     await withPreparedInstallationExport(path, "archive fixture", async (archive) => {
-      expect(archive.objects.map(({ key }) => key).sort()).toEqual([objectPrefix + libraryKey, objectPrefix + packetKey, objectPrefix + sourceKey].sort());
+      expect(archive.objects.map(({ key }) => key).sort()).toEqual(
+        [libraryKey, packetKey, sourceKey, stagingKey, legacyStagingKey].map((key) => objectPrefix + key).sort(),
+      );
       const { postgresUrl } = target;
 
       if (!postgresUrl) throw new Error("The restore fixture has no PostgreSQL URL.");
@@ -288,6 +298,8 @@ test("online export releases the database snapshot before downloading protected 
     });
     const restoredStore = installationObjectStore(target.objectStorage);
     expect((await restoredStore.open(objectPrefix + packetKey)).size).toBe(13);
+    expect((await restoredStore.open(objectPrefix + stagingKey)).size).toBe(13);
+    expect((await restoredStore.open(objectPrefix + legacyStagingKey)).size).toBe(13);
     const retriedKey = childKey.replace("/attempt/", "/retry/");
     expect(await restoredPackets.reservePacketChildSource({
       ...reservation, expectedSourceFileKey: childKey, sourceFileKey: retriedKey, retainedObjectKey: null,

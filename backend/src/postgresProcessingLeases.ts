@@ -258,17 +258,21 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
       const table = packets ? "document_packets" : "jobs";
       const attempt = packets ? "1" : "j.current_attempt + CASE WHEN j.status = 'processing' THEN 0 ELSE 1 END";
 
+      const eligible = `FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
+        LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
+        WHERE ${waitingForClaim(table)}
+          AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable("j.workspace_id")}))`;
+
       const startedAt = performance.now();
 
       const rows = await db.all<Omit<ClaimedJob, "lease_deadline_ms"> & LeaseTiming>(
-        `WITH candidates AS MATERIALIZED (
+        `WITH admission AS MATERIALIZED (
+           SELECT CASE WHEN EXISTS (SELECT 1 ${eligible})
+             THEN EXISTS (${machineCanClaim}) ELSE false END AS allowed
+         ), candidates AS MATERIALIZED (
            SELECT j.workspace_id, j.id, gen_random_uuid() AS token, ${sequentialCalls} AS serial,
              ${dueAt} AS due, clock_timestamp() + $2 * interval '1 millisecond' AS expires
-           FROM ${table} j JOIN workspaces w ON w.id = j.workspace_id
-           LEFT JOIN workspace_model_configuration m ON m.workspace_id = j.workspace_id
-           WHERE ${waitingForClaim(table)}
-             AND EXISTS (${machineCanClaim})
-             AND (NOT (${sequentialCalls}) OR (${sequentialSlotAvailable("j.workspace_id")}))
+           ${eligible} AND (SELECT allowed FROM admission)
            ORDER BY ${dueAt}, j.id
            LIMIT $3 FOR NO KEY UPDATE OF j SKIP LOCKED FOR KEY SHARE OF w SKIP LOCKED
          ), slots AS (

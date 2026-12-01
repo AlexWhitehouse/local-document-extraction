@@ -1,4 +1,5 @@
 import { readSourceStorageConfiguration } from "./localConfiguration";
+import { eventChannels } from "./installationEvents";
 import { postgresUtcTimestamp } from "./postgresConnection";
 import { firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
 
@@ -240,5 +241,52 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
     // Older runtimes require the plaintext fields this migration removes.
     requiresExclusiveRuntime: true,
     statements: ["ALTER TABLE installation_settings ADD COLUMN provider_secrets_ciphertext jsonb NOT NULL DEFAULT '{}'"],
+  }, {
+    version: 47,
+    kind: "expand",
+    statements: [
+      `CREATE TRIGGER installation_readiness_changed AFTER UPDATE ON installation_runtime
+         FOR EACH ROW WHEN (OLD.maintenance IS DISTINCT FROM NEW.maintenance
+           OR OLD.maintenance_id IS DISTINCT FROM NEW.maintenance_id
+           OR OLD.schema_release IS DISTINCT FROM NEW.schema_release
+           OR OLD.oldest_supported_release IS DISTINCT FROM NEW.oldest_supported_release)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}')`,
+      `CREATE TRIGGER machine_readiness_update AFTER UPDATE ON machines
+         FOR EACH ROW WHEN (OLD.draining IS DISTINCT FROM NEW.draining OR OLD.release IS DISTINCT FROM NEW.release)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}', 'machineId', 'id')`,
+      `CREATE TRIGGER machine_readiness_insert_delete AFTER INSERT OR DELETE ON machines
+         FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.readiness}', 'machineId', 'id')`,
+    ],
+  }, {
+    version: 48,
+    kind: "expand",
+    statements: [
+      ...["jobs", "document_packets"].map((table) => `CREATE TRIGGER notify_processing_release AFTER UPDATE OF claim_token ON ${table}
+         FOR EACH ROW WHEN (OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL)
+         EXECUTE FUNCTION notify_installation_event('${eventChannels.work}')`),
+      ...["workspace_processing_slots", "workspace_parallel_evaluation_leases"].map((table) =>
+        `CREATE TRIGGER notify_processing_slot_release AFTER DELETE ON ${table}
+           FOR EACH ROW EXECUTE FUNCTION notify_installation_event('${eventChannels.work}')`),
+    ],
+  }, {
+    version: 49,
+    kind: "expand",
+    statements: [
+      `CREATE OR REPLACE TRIGGER packets_cost_dirty AFTER INSERT ON document_packets
+         FOR EACH ROW EXECUTE FUNCTION mark_workspace_cost_dirty()`,
+      `CREATE TRIGGER packets_cost_changed AFTER UPDATE OF status, selected_pages, exclusions_json, template_id, source_name, created_at ON document_packets
+         FOR EACH ROW WHEN (
+           (OLD.status, OLD.selected_pages, OLD.exclusions_json, OLD.template_id, OLD.source_name, OLD.created_at)
+           IS DISTINCT FROM
+           (NEW.status, NEW.selected_pages, NEW.exclusions_json, NEW.template_id, NEW.source_name, NEW.created_at)
+         ) EXECUTE FUNCTION mark_workspace_cost_dirty()`,
+    ],
+  }, {
+    version: 50,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE installation_runtime ADD COLUMN legacy_staging_release text",
+      "UPDATE installation_runtime SET legacy_staging_release = schema_release",
+    ],
   }];
 }

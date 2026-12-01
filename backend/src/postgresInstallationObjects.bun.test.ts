@@ -1,11 +1,14 @@
 import { expect, test } from "bun:test";
 import {
   deleteDeferredInstallationObjects, holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete,
+  queueInstallationObjectDeletes,
 } from "./postgresInstallationObjects";
 import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectWriter } from "./s3Client";
 import { createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
+import { createS3SourceObjectStore } from "./s3SourceObjectStore";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { startFakeS3Server } from "./testing/fakeS3Server";
 import { testObjectStorage } from "./testing/installationObjectStorage";
 
 test("conditional object writes preserve the first contents and an export holds cleanup until release", async () => {
@@ -43,9 +46,11 @@ test("conditional object writes preserve the first contents and an export holds 
     await protectInstallationObjectDelete(admin, key, () => objects.delete(key));
     const removed: string[] = [];
 
-    const clean = () => deleteDeferredInstallationObjects(admin, async (objectKey) => {
-      await objects.delete(objectKey);
-      removed.push(objectKey);
+    const clean = () => deleteDeferredInstallationObjects(admin, async (keys, signal) => {
+      const deleted = await createS3SourceObjectStore(storage).deleteMany(keys, signal);
+      removed.push(...deleted);
+
+      return deleted;
     }, runUnclaimedScheduledItem);
 
     await clean();
@@ -78,7 +83,35 @@ test("an interrupted delete blocks export until deferred cleanup settles the res
   await expect(installationObjectCleanupIsBusy(admin)).rejects.toThrow("unfinished Source delete");
 
   const deleted: string[] = [];
-  await deleteDeferredInstallationObjects(admin, async (objectKey) => { deleted.push(objectKey); }, runUnclaimedScheduledItem);
+  await deleteDeferredInstallationObjects(admin, async (keys) => {
+    deleted.push(...keys);
+
+    return keys;
+  }, runUnclaimedScheduledItem);
   expect(deleted).toEqual([key]);
   expect(await installationObjectCleanupIsBusy(admin)).toBe(false);
+});
+
+test("working Source cleanup enqueues without S3 and batches deletes after completion", async () => {
+  await using database = await createTestControlDatabase();
+  const fake = startFakeS3Server();
+  const { caFile: _caFile, ...configuration } = testObjectStorage();
+  const objects = createS3SourceObjectStore({ ...configuration, endpoint: fake.endpoint, forcePathStyle: true });
+  const keys = ["source1", "source&2", "source<3"];
+
+  try {
+    for (const key of keys) {
+      await objects.put({ key, file: new Blob(["PDF"]), mimeType: "application/pdf" });
+    }
+
+    await queueInstallationObjectDeletes(database.admin, keys);
+    expect(fake.state.deleteRequests).toBe(0);
+    expect(fake.objects.size).toBe(3);
+    await deleteDeferredInstallationObjects(database.admin, objects.deleteMany, runUnclaimedScheduledItem);
+    expect(fake.state.deleteRequests).toBe(1);
+    expect(fake.objects.size).toBe(0);
+    expect(await database.admin.get("SELECT 1 FROM installation_object_deletions")).toBeNull();
+  } finally {
+    fake.stop();
+  }
 });

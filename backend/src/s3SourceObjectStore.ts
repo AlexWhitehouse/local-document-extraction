@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createManagedS3ObjectClient, createS3Client, createS3ObjectWriter } from "./s3Client";
+import { createManagedS3ObjectClient, createS3BatchDelete, createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -121,6 +121,15 @@ export function createS3SourceObjectStore(
     : createS3Client(configuration);
 
   const writeObject = writeOnce ? createS3ObjectWriter(configuration, moveIdentity) : null;
+  const deleteBatch = createS3BatchDelete(configuration, writeDeadlineMs);
+
+  async function remove(key: string) {
+    try {
+      await withDeadline("delete", client.delete(key), writeDeadlineMs);
+    } catch (error) {
+      if (!(error instanceof SourceObjectMissingError)) throw error;
+    }
+  }
 
   return {
     bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),
@@ -131,6 +140,16 @@ export function createS3SourceObjectStore(
         const page = await withDeadline("list", client.list({ prefix, continuationToken }), readDeadlineMs);
 
         yield* page.contents ?? [];
+        continuationToken = page.nextContinuationToken;
+      } while (continuationToken);
+    },
+    listPrefixes: async function* (prefix: string) {
+      let continuationToken: string | undefined;
+
+      do {
+        const page = await withDeadline("list", client.list({ prefix, continuationToken, delimiter: "/" }), readDeadlineMs);
+
+        for (const item of page.commonPrefixes ?? []) yield item.prefix;
         continuationToken = page.nextContinuationToken;
       } while (continuationToken);
     },
@@ -178,13 +197,8 @@ export function createS3SourceObjectStore(
         });
       } };
     },
-    delete: async (key: string) => {
-      try {
-        await withDeadline("delete", client.delete(key), writeDeadlineMs);
-      } catch (error) {
-        if (!(error instanceof SourceObjectMissingError)) throw error;
-      }
-    },
+    delete: remove,
+    deleteMany: deleteBatch,
   };
 }
 

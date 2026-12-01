@@ -21,7 +21,7 @@ import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
-import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { openRetainedSource } from "./localRetainedSourceRead";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
@@ -472,7 +472,6 @@ export async function handleTemplateAssistance({
     request,
     async ({ store, signal: workspaceSignal, workspace }) => {
       let temporaryPath: string | undefined;
-      let releaseStagedObject: (() => Promise<void>) | undefined;
       let jobOperation: LocalWorkspaceProductOperation | undefined;
       const timeoutMs = Math.max(1, Math.min(300_000, modelGatewayRequestTimeoutMs));
       let signal = AbortSignal.any([request.signal, workspaceSignal, AbortSignal.timeout(timeoutMs)]);
@@ -554,11 +553,9 @@ export async function handleTemplateAssistance({
           stateDirectory: product.stateDirectory,
           maxSourceFileBytes: maximumBytes,
           purpose: "template-assistance",
-          staging: product.sourceFileStore.staging && { store: product.sourceFileStore.staging, workspaceId: workspace.id },
         });
 
         temporaryPath = multipart.source?.temporaryPath;
-        releaseStagedObject = multipart.source?.releaseStagedObject;
         const input = validateAssistanceRequest(multipart.payload!);
 
         if (multipart.source && input.useRetainedSource)
@@ -577,7 +574,7 @@ export async function handleTemplateAssistance({
         const evidence = input.jobId ? await evidenceSnapshot(store, input.jobId) : null;
 
         let source: { blob: Blob; mimeType: string } | undefined = multipart.source
-          ? { blob: await restoreStagedSource(multipart.source, workspace.id, product.sourceFileStore.staging), mimeType: multipart.source.mimeType }
+          ? { blob: Bun.file(multipart.source.temporaryPath), mimeType: multipart.source.mimeType }
           : undefined;
 
         if (input.useRetainedSource) {
@@ -585,8 +582,11 @@ export async function handleTemplateAssistance({
           source = { blob: loaded.blob!, mimeType: loaded.mimeType };
         }
 
-        if (source?.mimeType === "application/pdf")
-          await countLocalSourceFilePages(source.mimeType, await source.blob.arrayBuffer(), signal);
+        if (source?.mimeType === "application/pdf") {
+          const pdf = multipart.source?.temporaryPath ?? await source.blob.arrayBuffer();
+
+          await countLocalSourceFilePages(source.mimeType, pdf, signal);
+        }
 
         const provenance = source
           ? input.useRetainedSource
@@ -617,7 +617,6 @@ export async function handleTemplateAssistance({
             : null,
         };
 
-        if (multipart.source && source) source.blob = await restoreStagedSource(multipart.source, workspace.id, product.sourceFileStore.staging);
 
         const output = await assistTemplate(
           {
@@ -693,8 +692,6 @@ export async function handleTemplateAssistance({
         );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
-        await releaseStagedObject?.().catch((error) =>
-          console.warn("Could not release staged Template assistance upload", { workspaceId: workspace.id, error }));
         jobOperation?.release();
       }
     },

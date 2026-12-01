@@ -723,6 +723,53 @@ test("the Go bridge rejects an expired lease even before any peer replaces the t
   }
 }, 25_000);
 
+test("readiness serves repeated requests without querying the installation runtime", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a");
+    await f.db.transaction(async (tx) => {
+      await tx.run("LOCK TABLE installation_runtime IN ACCESS EXCLUSIVE MODE");
+
+      const replies = await Promise.all(Array.from({ length: 12 }, () =>
+        fetch(a.url + "/v1/ready", { signal: AbortSignal.timeout(1_000) })));
+
+      expect(replies.map(({ status }) => status)).toEqual(Array.from({ length: 12 }, () => 200));
+    });
+
+    await f.machines.setMaintenance(true);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "maintenance notification");
+    await f.machines.setMaintenance(false);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 200, "maintenance cleared notification");
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
+test("a remote worker claims extraction and deletion before the fallback poll", async () => {
+  const f = await fixture();
+
+  try {
+    const a = await f.start("a", { TEST_WORK_POLL_MS: "5000" });
+    await f.machines.drain(a.id);
+    const b = await f.start("b", { TEST_WORK_POLL_MS: "5000" });
+    await until(() => f.listener(b.id), "remote worker listener");
+    await Bun.sleep(150);
+    const id = await f.submit(a.url);
+    const running = await until(async () => f.callCount() ? await f.waitForCall(0) : null, "extraction notification", 2_000);
+
+    expect(await f.job(id)).toMatchObject({ claimed_by: b.id });
+    running.resolve("claimed on notification");
+    await f.completed(id);
+    const response = await fetch(`${a.url}/v1/jobs/${id}`, { method: "DELETE", headers: f.api });
+
+    expect(response.status).toBe(200);
+    expect(await f.job(id)).toBeNull();
+  } finally {
+    await f.close();
+  }
+}, 25_000);
+
 test("SIGTERM fails readiness while the runtime finishes an upload and delivers live updates", async () => {
   const f = await fixture({ shutdownMs: 5_000 });
 
@@ -1107,7 +1154,11 @@ test("consecutive releases claim jobs, deliver live updates and erase Documents 
     expect(status).toContain("outside the supported release range fail readiness");
     expect(status).toContain("update this machine");
 
-    const stale = await fetch(a.url + "/v1/ready");
+    const stale = await until(async () => {
+      const response = await fetch(a.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "release compatibility notification");
 
     expect(stale.status).toBe(503);
     expect(await stale.json()).toMatchObject({ error: { code: "release_mismatch" } });
@@ -1154,7 +1205,7 @@ async function recordScheduledTaskPolls(db: PostgresDatabase) {
 
 test("recurring tasks survive peer loss and respect maintenance and release readiness", async () => {
   const f = await fixture();
-  const names = ["deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
+  const names = ["cost-projection", "deferred-object-deletes", "evaluation-library", "expired-rows", "original-moves", "rate-limit-expiry", "retained-objects", "source-retention", "source-staging", "stale-machines"];
   const claimedBy = (id: string) => f.db.all<{ name: string }>("SELECT DISTINCT name FROM test_task_claims WHERE machine = $1 ORDER BY name", id);
 
   try {
@@ -1163,6 +1214,14 @@ test("recurring tasks survive peer loss and respect maintenance and release read
     const a = await f.start("a");
     await until(async () => (await claimedBy(a.id)).length === names.length, "all recurring tasks to start");
     await until(async () => !await f.db.get("SELECT 1 FROM request_rate_limits WHERE bucket_key = 'expired'"), "rate-limit row expiry");
+    const completedAt = new Date().toISOString();
+    await f.db.run(`INSERT INTO source_files (workspace_id, key, job_id, mime_type, created_at)
+      VALUES ('workspace_spare', 'dormant/source.pdf', 'dormant', 'application/pdf', $1)`, completedAt);
+    await f.db.run(`INSERT INTO jobs (workspace_id, id, status, source_file_key, source_mime_type, created_at, updated_at)
+      VALUES ('workspace_spare', 'dormant', 'completed', 'dormant/source.pdf', 'application/pdf', $1, $1)`, completedAt);
+    await until(() => f.db.get("SELECT 1 FROM cost_uploads WHERE workspace_id = 'workspace_spare' AND id = 'dormant'"),
+      "cost projection of a Workspace with no store requests");
+    expect(await f.db.get("SELECT 1 FROM cost_dirty WHERE workspace_id = 'workspace_spare'")).toBeNull();
     const b = await f.start("b");
     await a.stop("SIGKILL");
 
@@ -1174,7 +1233,11 @@ test("recurring tasks survive peer loss and respect maintenance and release read
 
     expect(claimed.map(({ name }) => name)).toEqual(names);
 
-    const mismatch = await f.start("different-release", { DOCUMENT_EXTRACTION_RELEASE: "different" });
+    const mismatch = await f.start("different-release", {
+      DOCUMENT_EXTRACTION_RELEASE: "different",
+      DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "12000",
+    });
+
     expect((await f.machines.list()).find(({ id }) => id === mismatch.id)?.update_required).toBe(true);
     expect((await fetch(b.url + "/v1/ready")).status).toBe(200);
     const status = await b.manage("status");
@@ -1191,7 +1254,13 @@ test("recurring tasks survive peer loss and respect maintenance and release read
     expect((await f.machines.list()).some(({ id }) => id === a.id)).toBe(false);
 
     await f.machines.setMaintenance(true);
-    const ready = await fetch(b.url + "/v1/ready");
+
+    const ready = await until(async () => {
+      const response = await fetch(b.url + "/v1/ready");
+
+      return response.status === 503 ? response : null;
+    }, "maintenance notification");
+
     expect(ready.status).toBe(503);
     const write = await fetch(b.url + "/v1/extract", { method: "POST", headers: f.api });
     expect(write.status).toBe(503);
@@ -1228,6 +1297,7 @@ for (const loss of ["machine_unavailable", "release_mismatch"] as const) {
       if (loss === "machine_unavailable") await f.machines.remove(a.id);
       else await f.db.run("UPDATE installation_runtime SET schema_release = 'different'");
 
+      await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "readiness notification");
       const response = await f.submitRequest(a.url);
       expect(response.status).toBe(503);
       expect(response.headers.get("retry-after")).toBe("15");
@@ -1887,6 +1957,7 @@ test("maintenance blocks mutating GETs and serves sessions and Workspaces withou
     await f.db.run(`UPDATE "session" SET "expiresAt" = clock_timestamp() + interval '1 day' WHERE "userId" = $1`, invitee.id);
     const before = await sessions();
     await f.machines.setMaintenance(true);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 503, "maintenance readiness");
 
     const denied = [
       new Request(a.url + verificationPath),
@@ -1918,6 +1989,7 @@ test("maintenance blocks mutating GETs and serves sessions and Workspaces withou
     expect(await f.db.get("SELECT 1 FROM request_rate_limits WHERE budget = 'mcp'")).toBeNull();
 
     await f.machines.setMaintenance(false);
+    await until(async () => (await fetch(a.url + "/v1/ready")).status === 200, "resumed readiness");
     expect((await fetch(a.url + verificationPath, { redirect: "manual" })).status).toBe(200);
     expect(await verified()).toEqual({ emailVerified: true });
     expect(await (await fetch(a.url + "/v1/workspaces", { headers })).json()).toMatchObject({

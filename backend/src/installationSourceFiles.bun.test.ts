@@ -268,3 +268,137 @@ test("existing packed and legacy page views remain readable, and installation ke
     await f.cleanup();
   }
 }, 15_000);
+
+test("staging sweeps both prefixes without listing working objects", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "staging-prefix-"));
+  const prefix = "installation/";
+  const current = "staging/workspace/upload/current";
+  const legacy = "workspaces/workspace/staging/upload/legacy";
+  const fresh = "staging/workspace/upload/fresh";
+  const listRequests: string[] = [];
+  const deletes: string[] = [];
+
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      const key = url.pathname.slice("/bucket/".length);
+      const requestedPrefix = url.searchParams.get("prefix");
+
+      if (request.method === "DELETE") {
+        deletes.push(key);
+
+        return new Response(null, { status: 204 });
+      }
+
+      if (request.method === "PUT") return new Response(null, { headers: { etag: '"1"' } });
+
+      if (requestedPrefix === null) return new Response(null, { status: 404 });
+      const delimiter = url.searchParams.get("delimiter");
+      listRequests.push(requestedPrefix + (delimiter ? " (delimiter /)" : ""));
+
+      const entry = (relative: string, date: string) =>
+        `<Contents><Key>${prefix + relative}</Key><Size>1</Size><LastModified>${date}</LastModified></Contents>`;
+
+      const old = "2020-01-01T00:00:00Z";
+      let items = "";
+
+      if (requestedPrefix === prefix + "workspaces/") {
+        items = delimiter === "/" ? `<CommonPrefixes><Prefix>${prefix}workspaces/workspace/</Prefix></CommonPrefixes>`
+          : entry(legacy, old) + entry("workspaces/workspace/working/jobs/job/run/source.pdf", old);
+      } else if (requestedPrefix === prefix + "staging/") {
+        items = entry(current, old) + entry(fresh, new Date().toISOString());
+      } else if (requestedPrefix === prefix + "workspaces/workspace/staging/") items = entry(legacy, old);
+
+      return new Response(`<ListBucketResult>${items}</ListBucketResult>`, { headers: { "content-type": "application/xml" } });
+    },
+  });
+
+  let useLegacyStaging = true;
+
+  const sources = createInstallationSourceFiles({
+    configuration: {
+      endpoint: endpoint.url.origin, prefix: "", bucket: "bucket", region: "us-east-1",
+      accessKeyId: "test", secretAccessKey: "test", forcePathStyle: true,
+    },
+    stateDirectory: directory, namespace: "installation", useLegacyStaging: () => useLegacyStaging,
+  });
+
+  try {
+    const upload = { workspaceId: "workspace", purpose: "upload", file: new Blob(["x"]), mimeType: "image/png" };
+    expect(await sources.staging.put(upload)).toStartWith("workspaces/workspace/staging/upload/");
+    useLegacyStaging = false;
+    expect(await sources.staging.put(upload)).toStartWith("staging/workspace/upload/");
+    await sources.sweepStaging();
+    expect(listRequests).toEqual([
+      prefix + "staging/", prefix + "workspaces/ (delimiter /)", prefix + "workspaces/workspace/staging/",
+    ]);
+    expect(deletes).toEqual([prefix + current, prefix + legacy]);
+  } finally {
+    endpoint.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a cold working Source reaches scratch before S3 finishes sending it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "streamed-source-"));
+  const active = join(directory, "active");
+  const first = new Uint8Array(256 * 1024).fill(7);
+  const last = new Uint8Array([42]);
+  const sent = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+
+  const endpoint = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const headers = { "content-length": String(first.length + last.length) };
+
+      if (request.method === "HEAD") return new Response(null, { headers });
+
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(first);
+          sent.resolve();
+          await resume.promise;
+          controller.enqueue(last);
+          controller.close();
+        },
+      }), { headers });
+    },
+  });
+
+  const sources = createInstallationSourceFiles({
+    configuration: {
+      endpoint: endpoint.url.origin, prefix: "", bucket: "bucket", region: "us-east-1",
+      accessKeyId: "test", secretAccessKey: "test", forcePathStyle: true,
+    },
+    namespace: "installation", stateDirectory: directory,
+  });
+
+  const key = "workspaces/workspace/working/jobs/job/run/source.png";
+  const resolving = sources.resolveProcessingSource(key, active, "workspace");
+
+  try {
+    await Promise.race([sent.promise, resolving]);
+    const deadline = Date.now() + 2_000;
+    let written = 0;
+
+    while (written < first.length && Date.now() < deadline) {
+      const [name] = await readdir(active);
+
+      if (name) written = (await stat(join(active, name))).size;
+
+      if (written < first.length) await Bun.sleep(10);
+    }
+
+    expect(written).toBe(first.length);
+    resume.resolve();
+    const { path } = await resolving;
+    expect(await Bun.file(path).slice(first.length).bytes()).toEqual(last);
+  } finally {
+    resume.resolve();
+    await resolving.catch(() => {});
+    endpoint.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+});

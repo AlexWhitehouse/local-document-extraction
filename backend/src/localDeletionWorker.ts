@@ -23,6 +23,7 @@ export function startLocalDeletionWorker({
   let polling: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
+  let wakePending = false;
 
   async function run(claim: Claim, signal: AbortSignal) {
     if (claim.kind === "workspace") {
@@ -82,13 +83,16 @@ export function startLocalDeletionWorker({
     wakeup = setTimeout(() => {
       polling = poll().catch((error) => console.warn("Deletion claim failed", error)).finally(() => {
         polling = undefined;
-        arm(pollMs);
+        const delay = wakePending ? 0 : pollMs;
+        wakePending = false;
+        arm(delay);
       });
     }, delay);
   }
 
   function wake() {
-    if (!polling) arm(0);
+    if (polling) wakePending = true;
+    else arm(0);
   }
 
   const renewal = setInterval(() => {
