@@ -1,7 +1,10 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { testInstallationSecrets } from "./testing/installationSecrets";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { testServiceConfigurationFile } from "./testing/installationObjectStorage";
 
 const entrypoint = resolve(import.meta.dir, "server.ts");
 
@@ -10,13 +13,18 @@ for (const watch of [false, true]) {
     test(`${signal} exits the real server${watch ? " in watch mode" : ""} and releases its port`, async () => {
       const stateDirectory = await mkdtemp(join(tmpdir(), "local-runtime-signals-"));
 
-      const child = Bun.spawn([process.execPath, "--no-env-file", ...(watch ? ["--watch"] : []), entrypoint], {
+      await using database = await createTestControlDatabase();
+
+      const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), entrypoint], {
         cwd: stateDirectory,
         env: {
+          ...testInstallationSecrets,
+          DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href,
+          BETTER_AUTH_SECRET: database.secret,
           PATH: process.env.PATH,
           PORT: "0",
           DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-          LOCAL_SHUTDOWN_TIMEOUT_MS: "100",
+          DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "100",
         },
         stdout: "pipe",
         stderr: "pipe",

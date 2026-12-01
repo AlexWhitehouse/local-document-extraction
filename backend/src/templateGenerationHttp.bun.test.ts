@@ -9,11 +9,11 @@ const proposal = {
 
 const respondWithProposal = () => Response.json({ choices: [{ message: { content: JSON.stringify(proposal) } }] });
 
-function fixture(configured = true, assistantModel?: string) {
-  const shared = createTemplateHttpFixture({
+async function fixture(configured = true, assistantModel?: string) {
+  const shared = await createTemplateHttpFixture({
     configured,
     gatewayResponse: respondWithProposal,
-    workspaceControl: { hasPendingStarterTemplateBootstrap: () => false },
+    workspaceControl: { hasPendingStarterTemplateBootstrap: async () => false },
     ...(assistantModel && {
       assistantModel: {
         model_name: assistantModel,
@@ -49,7 +49,7 @@ function fixture(configured = true, assistantModel?: string) {
 }
 
 test("generates under workspace credentials with no saved template/job and deletes its sample", async () => {
-  const f = fixture();
+  const f = await fixture();
   const response = await f.submit();
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
@@ -61,21 +61,21 @@ test("generates under workspace credentials with no saved template/job and delet
   const lease = f.registry.acquire({ workspaceId: "workspace_a", mode: "existing" })!;
 
   try {
-    expect(lease.store.listTemplates()).toEqual([]);
-    expect(lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
+    expect(await lease.store.listTemplates()).toEqual([]);
+    expect(await lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
   } finally {
     lease.release();
   }
 });
 
 test("Auto generate uses the Template assistant model when one is configured", async () => {
-  const f = fixture(true, "assistant-model");
+  const f = await fixture(true, "assistant-model");
   expect((await f.submit()).status).toBe(200);
   expect(JSON.parse(f.gateway.requests[0].body).model).toBe("assistant-model");
 });
 
 test("checks workspace access and configuration before uploading a sample", async () => {
-  const f = fixture(false);
+  const f = await fixture(false);
   expect((await f.submit()).status).toBe(409);
   expect((await f.submit({ headers: { cookie: "outsider" } })).status).toBe(403);
   expect((await f.submit({ headers: { "x-workspace-id": "other" } })).status).toBe(403);
@@ -84,7 +84,7 @@ test("checks workspace access and configuration before uploading a sample", asyn
 });
 
 test("rejects oversized, empty, unsupported, and unreadable PDF samples with cleanup", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   for (const options of [{ size: 101 }, { size: 0 }, { mime: "text/plain" }, { mime: "application/pdf" }]) {
     expect((await f.submit(options)).status).toBe(400);
@@ -95,7 +95,7 @@ test("rejects oversized, empty, unsupported, and unreadable PDF samples with cle
 });
 
 test("four invalid responses produce a validation failure and remove the sample", async () => {
-  const f = fixture();
+  const f = await fixture();
   f.gateway.respondWith(() => Response.json({ choices: [{ message: { content: "null" } }] }));
   const response = await f.submit();
   expect(response.status).toBe(422);
@@ -104,7 +104,7 @@ test("four invalid responses produce a validation failure and remove the sample"
 });
 
 test("gateway failures do not leak upstream bodies and remove the sample", async () => {
-  const f = fixture();
+  const f = await fixture();
   f.gateway.respondWith(() => new Response("sensitive provider details", { status: 401 }));
   const response = await f.submit();
   expect(response.status).toBe(502);
@@ -114,7 +114,7 @@ test("gateway failures do not leak upstream bodies and remove the sample", async
 });
 
 test("aborting generation cancels the model request and removes the sample", async () => {
-  const f = fixture();
+  const f = await fixture();
   const controller = new AbortController();
   f.gateway.respondWith((request) => {
     const response = new Promise<Response>((resolve) => {
@@ -130,7 +130,7 @@ test("aborting generation cancels the model request and removes the sample", asy
 });
 
 test("workspace API keys authorize generation without a session", async () => {
-  const f = fixture();
+  const f = await fixture();
   expect(
     (await f.submit({ headers: { cookie: "", authorization: "Bearer inbound", "x-workspace-id": "" } })).status,
   ).toBe(200);
@@ -138,7 +138,7 @@ test("workspace API keys authorize generation without a session", async () => {
 });
 
 test("workspace deletion drains generation and its temporary sample", async () => {
-  const f = fixture();
+  const f = await fixture();
   let deletion: Promise<void> | undefined;
   f.gateway.respondWith(() => {
     deletion = f.operations.beginDeletion({ workspaceId: "workspace_a" });

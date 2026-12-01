@@ -8,7 +8,7 @@ import {
 } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
-import type { LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import type { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const noStore = { "cache-control": "no-store" };
@@ -35,7 +35,7 @@ type Location = {
 };
 
 export type WorkspaceSourceObjectMoveHttp = {
-  handle(input: { request: Request; workspaceId: string; userId: string }): Response;
+  handle(input: { request: Request; workspaceId: string; userId: string }): Promise<Response>;
 };
 
 /**
@@ -48,42 +48,25 @@ export function createWorkspaceSourceObjectMoveHttp({
   destinations,
   sourceObjects,
   installation,
-  productStoreRegistry,
+  originals,
   onStarted,
 }: {
   moves: LocalSourceObjectMoves;
   manifest: Pick<LocalSourceObjectManifest, "usageByDestination">;
   destinations: Pick<LocalSourceStorageDestinations, "get">;
   sourceObjects: {
-    destinationFor(workspaceId: string): HeldRetainedObjectDestination | null;
+    destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
     /** Throws when the destination's credentials can't be read. */
-    storeFor(destinationId: string): Pick<SourceObjectStore, "open">;
+    storeFor(destinationId: string, workspaceId: string): Promise<Pick<SourceObjectStore, "open">>;
   };
   /** The installation's own bucket, if it has one. */
   installation: S3SourceStorageLocation | undefined;
-  productStoreRegistry: {
-    acquire(input: { workspaceId: string; mode: "existing" }): {
-      store: Pick<LocalWorkspaceProductStore, "countLocalRetainedOriginals">;
-      release(): void;
-    } | null;
-  };
+  originals: Pick<ReturnType<typeof createLocalRetainedOriginals>, "countLocal">;
   /** Wakes the mover so a new move starts without waiting for the next sweep. */
   onStarted?: () => void;
 }): WorkspaceSourceObjectMoveHttp {
-  const localOriginals = (workspaceId: string) => {
-    const lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
-
-    if (!lease) return 0;
-
-    try {
-      return lease.store.countLocalRetainedOriginals();
-    } finally {
-      lease.release();
-    }
-  };
-
-  const describe = (workspaceId: string) => {
-    const target = sourceObjects.destinationFor(workspaceId);
+  const describe = async (workspaceId: string) => {
+    const target = await sourceObjects.destinationFor(workspaceId);
 
     // Only the target's ID is needed; nothing is written here, so the upload hold goes straight back.
     target?.release();
@@ -91,7 +74,7 @@ export function createWorkspaceSourceObjectMoveHttp({
 
     if (target) {
       try {
-        sourceObjects.storeFor(target.id);
+        await sourceObjects.storeFor(target.id, workspaceId);
       } catch {
         unavailableReason = "credentials_unavailable";
       }
@@ -99,8 +82,8 @@ export function createWorkspaceSourceObjectMoveHttp({
 
     const locations: Location[] = [];
 
-    for (const [id, usage] of manifest.usageByDestination(workspaceId)) {
-      const where = describeDestination(id);
+    for (const [id, usage] of await manifest.usageByDestination(workspaceId)) {
+      const where = await describeDestination(id, workspaceId);
 
       if (where)
         locations.push({
@@ -113,7 +96,7 @@ export function createWorkspaceSourceObjectMoveHttp({
         });
     }
 
-    const local = localOriginals(workspaceId);
+    const local = await originals.countLocal(workspaceId);
 
     if (local > 0)
       locations.push({
@@ -130,33 +113,33 @@ export function createWorkspaceSourceObjectMoveHttp({
       });
 
     if (target && !locations.some((location) => location.is_target)) {
-      const where = describeDestination(target.id);
+      const where = await describeDestination(target.id, workspaceId);
 
       if (where)
         locations.push({ id: target.id, ...where, is_target: true, originals: 0, bytes: 0, unknown_size: 0 });
     }
 
     locations.sort((a, b) => locationRank(a) - locationRank(b));
-    const latest = moves.latest(workspaceId);
+    const latest = await moves.latest(workspaceId);
 
     return {
       workspace_id: workspaceId,
-      target: target ? publicTarget(target.id) : null,
+      target: target ? await publicTarget(target.id, workspaceId) : null,
       unavailable_reason: unavailableReason,
       locations,
       movable: locations.reduce((sum, location) => sum + (location.is_target ? 0 : location.originals), 0),
-      move: latest ? publicMove(latest) : null,
+      move: latest ? await publicMove(latest) : null,
     };
   };
 
-  const describeDestination = (id: string) => {
+  const describeDestination = async (id: string, workspaceId: string) => {
     if (id === INSTALLATION_DESTINATION_ID) {
       if (!installation) return null;
 
       return { kind: "installation_bucket" as const, retired: false, ...publicLocation(installation) };
     }
 
-    const destination = destinations.get(id);
+    const destination = await destinations.get(id, workspaceId);
 
     return destination
       ? {
@@ -167,13 +150,13 @@ export function createWorkspaceSourceObjectMoveHttp({
       : null;
   };
 
-  const publicTarget = (id: string) => {
-    const where = describeDestination(id);
+  const publicTarget = async (id: string, workspaceId: string) => {
+    const where = await describeDestination(id, workspaceId);
 
     return where && { id, kind: where.kind, bucket: where.bucket, prefix: where.prefix, endpoint: where.endpoint };
   };
 
-  const publicMove = (move: SourceObjectMove) => ({
+  const publicMove = async (move: SourceObjectMove) => ({
     id: move.id,
     status: move.status,
     target_id: move.target_id,
@@ -186,7 +169,7 @@ export function createWorkspaceSourceObjectMoveHttp({
     waiting: move.waiting,
     next_attempt_at: move.status === "running" && move.attempts > 0 ? move.next_attempt_at : null,
     message: move.message,
-    failures: moves.failures(move.id, FAILURE_LIMIT).map((failure) => ({
+    failures: (await moves.failures(move.workspace_id, move.id, FAILURE_LIMIT)).map((failure) => ({
       kind: FAILURE_KINDS[failure.owner_kind],
       id: failure.owner_id,
       name: failure.name,
@@ -195,11 +178,11 @@ export function createWorkspaceSourceObjectMoveHttp({
   });
 
   return {
-    handle({ request, workspaceId, userId }) {
-      if (request.method === "GET") return Response.json(describe(workspaceId), { headers: noStore });
+    async handle({ request, workspaceId, userId }) {
+      if (request.method === "GET") return Response.json(await describe(workspaceId), { headers: noStore });
 
       if (request.method === "POST") {
-        const summary = describe(workspaceId);
+        const summary = await describe(workspaceId);
 
         if (summary.unavailable_reason)
           throw new HttpError(
@@ -220,7 +203,7 @@ export function createWorkspaceSourceObjectMoveHttp({
           );
 
         try {
-          moves.start({ workspaceId, targetId: summary.target!.id, total: summary.movable, userId });
+          await moves.start({ workspaceId, targetId: summary.target!.id, total: summary.movable, userId });
         } catch (error) {
           if (error instanceof SourceObjectMoveRunningError) throw moveRunning();
           throw error;
@@ -228,14 +211,14 @@ export function createWorkspaceSourceObjectMoveHttp({
 
         onStarted?.();
 
-        return Response.json(describe(workspaceId), { status: 202, headers: noStore });
+        return Response.json(await describe(workspaceId), { status: 202, headers: noStore });
       }
 
       if (request.method === "DELETE") {
-        if (!moves.cancel(workspaceId))
+        if (!await moves.cancel(workspaceId))
           throw new HttpError(409, "source_storage_move_not_running", "No move is running.");
 
-        return Response.json(describe(workspaceId), { headers: noStore });
+        return Response.json(await describe(workspaceId), { headers: noStore });
       }
 
       return errorResponse(405, "method_not_allowed", "Method not allowed", { ...noStore, allow: "GET, POST, DELETE" });

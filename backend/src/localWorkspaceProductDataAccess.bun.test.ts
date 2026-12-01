@@ -1,5 +1,6 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -8,10 +9,7 @@ import {
   LocalWorkspaceProductDataAccessError,
 } from "./localWorkspaceProductDataAccess";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import {
-  createLocalWorkspaceProductStoreRegistry,
-  LocalWorkspaceProductStoreRegistryError,
-} from "./localWorkspaceProductStoreRegistry";
+import { LocalWorkspaceProductStoreRegistryError } from "./localWorkspaceProductStoreRegistry";
 
 const fixtures: Array<{
   stateDirectory: string;
@@ -19,9 +17,9 @@ const fixtures: Array<{
 }> = [];
 
 async function fixture() {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "workspace-product-access-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-product-access-"));
   const operations = createLocalWorkspaceProductOperations();
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory, maxOpenStores: 1 });
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   fixtures.push({ stateDirectory, registry });
 
   return {
@@ -68,29 +66,29 @@ test("access returns callback results and releases storage capacity and admitted
   const { access, operations } = await fixture();
   const result = { accepted: true };
   expect(
-    await access.run({ workspaceId: "first", mode: "create" }, ({ store, signal }) => {
+    await access.run({ workspaceId: "first", mode: "create" }, async ({ store, signal }) => {
       expect(signal.aborted).toBe(false);
-      store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-04T12:00:00Z" });
+      await store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-04T12:00:00Z" });
 
       return result;
     }),
   ).toBe(result);
-  expect(await access.run({ workspaceId: "second", mode: "create" }, ({ store }) => store.listTemplates())).toEqual([]);
+  expect(await access.run({ workspaceId: "second", mode: "create" }, async ({ store }) => await store.listTemplates())).toEqual([]);
   expect(
-    await access.run({ workspaceId: "first", mode: "existing" }, ({ store }) => store?.listTemplates().length),
+    await access.run({ workspaceId: "first", mode: "existing" }, async ({ store }) => (await store?.listTemplates())?.length),
   ).toBe(1);
   await expectDeletionDrained(operations, "first");
   await expectDeletionDrained(operations, "second");
 });
 
-test("existing-only absence runs the callback without creating storage and still participates in deletion", async () => {
-  const { access, operations, stateDirectory } = await fixture();
+test("an empty Workspace still participates in deletion", async () => {
+  const { access, operations } = await fixture();
   const finish = deferred();
   let signal!: AbortSignal;
 
   const running = access.run({ workspaceId: "absent", mode: "existing" }, async (context) => {
-    expect(context.store).toBeNull();
     signal = context.signal;
+    expect(await context.store?.listTemplates()).toEqual([]);
     await finish.promise;
 
     return "unconfigured";
@@ -106,9 +104,6 @@ test("existing-only absence runs the callback without creating storage and still
     expect(signal.aborted).toBe(true);
     await Promise.resolve();
     expect(drained).toBe(false);
-    await expect(stat(join(stateDirectory, "data", "workspaces", "absent.sqlite"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
   } finally {
     finish.resolve();
     expect(await running).toBe("unconfigured");
@@ -129,36 +124,9 @@ test.each(["throw", "reject"])("callback %s preserves the original error and rel
     }),
   ).rejects.toBe(failure);
   await expect(
-    access.run({ workspaceId: "next", mode: "create" }, ({ store }) => store.listTemplates()),
+    access.run({ workspaceId: "next", mode: "create" }, async ({ store }) => await store.listTemplates()),
   ).resolves.toEqual([]);
   await expectDeletionDrained(operations, "failed");
-});
-
-test("capacity rejection releases partial admission and never enters the callback", async () => {
-  const { access, operations } = await fixture();
-  const finish = deferred();
-
-  const holding = access.run({ workspaceId: "busy", mode: "create" }, async () => {
-    await finish.promise;
-  });
-
-  let entered = false;
-
-  try {
-    await expect(
-      access.run({ workspaceId: "blocked", mode: "create" }, () => {
-        entered = true;
-      }),
-    ).rejects.toMatchObject({
-      name: "LocalWorkspaceProductDataAccessError",
-      code: "capacity_exhausted",
-    });
-    expect(entered).toBe(false);
-    await expectDeletionDrained(operations, "blocked");
-  } finally {
-    finish.resolve();
-    await holding;
-  }
 });
 
 test.each(["Workspace", "Document"])(
@@ -174,7 +142,7 @@ test.each(["Workspace", "Document"])(
       await finish.promise;
 
       // An abort must not close storage while admitted work is still unwinding.
-      return context.store.listTemplates();
+      return await context.store.listTemplates();
     });
 
     let drained = false;
@@ -199,9 +167,7 @@ test.each(["Workspace", "Document"])(
         code: kind === "Workspace" ? "workspace_deleting" : "job_deleting",
       });
       expect(entered).toBe(false);
-      await expect(access.run({ workspaceId: "other", mode: "create" }, () => {})).rejects.toMatchObject({
-        code: "capacity_exhausted",
-      });
+      expect(await access.run({ workspaceId: "other", mode: "create" }, ({ store }) => store.listTemplates())).toEqual([]);
     } finally {
       finish.resolve();
       expect(await running).toEqual([]);
@@ -209,7 +175,7 @@ test.each(["Workspace", "Document"])(
     }
 
     await expect(
-      access.run({ workspaceId: "other", mode: "create" }, ({ store }) => store.listTemplates()),
+      access.run({ workspaceId: "other", mode: "create" }, async ({ store }) => await store.listTemplates()),
     ).resolves.toEqual([]);
   },
 );

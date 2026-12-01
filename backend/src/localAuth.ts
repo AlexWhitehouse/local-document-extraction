@@ -7,12 +7,12 @@ import { isJsonObject, parseJson, isString } from "../../shared/json";
 import { betterAuth } from "better-auth";
 import { createAuthMiddleware, APIError } from "better-auth/api";
 import { createLocalAccountAccess } from "./localAccountAccess";
-import { getMigrations } from "better-auth/db/migration";
 import { admin } from "better-auth/plugins/admin";
 import { jwt } from "better-auth/plugins/jwt";
 import { requireMcpAuth } from "@better-auth/mcp";
 import { defaultAc, userAc } from "better-auth/plugins/admin/access";
-import type { Database } from "bun:sqlite";
+import type { Pool } from "pg";
+import { postgresDatabase } from "./postgresConnection";
 
 import { renderAccountEmailVerificationEmail, renderAccountPasswordResetEmail } from "./lib/email/accountEmails";
 import type { LocalMailSink } from "./localMailSink";
@@ -28,7 +28,7 @@ type LocalAuthLogger = {
 export type LocalAuth = {
   mcp?: McpAuthorization;
   getSession(request: Request): Promise<LocalSession | null>;
-  handler(request: Request): Promise<Response>;
+  handler(request: Request, readOnly?: boolean): Promise<Response>;
   isTrustedOrigin?(origin: string): boolean;
 };
 
@@ -42,7 +42,7 @@ export type LocalSession = {
   role?: string;
   impersonatedBy?: string;
   /** Revalidate the persisted session immediately before delivering live data. */
-  isActive?: () => boolean;
+  isActive?: () => Promise<boolean>;
 };
 
 export type LocalAuthSettings = {
@@ -56,10 +56,23 @@ export type LocalAuthSettings = {
   emailFrom?: { name: string; email: string };
 };
 
+function authPlugins(baseURL: string, mcpPlugin: ReturnType<typeof createMcpProviderPolicy>["plugin"]) {
+  return [
+    jwt({ jwt: { issuer: `${new URL(baseURL).origin}/api/auth` } }),
+    mcpPlugin,
+    admin({
+      roles: {
+        admin: defaultAc.newRole({ user: ["list", "set-role", "ban", "impersonate"], session: [] }),
+        user: userAc,
+      },
+    }),
+  ];
+}
+
 export async function createLocalAuth({
   adminEmails = [],
   baseURL,
-  database,
+  pool,
   googleClientId,
   googleClientSecret,
   emailPasswordEnabled = true,
@@ -76,13 +89,14 @@ export async function createLocalAuth({
 }: LocalAuthSettings & {
   adminEmails?: string[];
   baseURL: string;
-  database: Database;
+  pool: Pool;
   googleClientId?: string;
   googleClientSecret?: string;
   logger?: LocalAuthLogger;
   mailSink: LocalMailSink;
   secret: string;
 }): Promise<LocalAuth> {
+  const database = postgresDatabase(pool);
   const allowedOrigins = localTrustedOrigins(baseURL, trustedOrigins);
   const access = createLocalAccountAccess(database, { signupEnabled, adminEmails });
 
@@ -112,8 +126,6 @@ export async function createLocalAuth({
 
   const auth = betterAuth({
     advanced: {
-      // Migrations run below; the background check would race them and log false mismatches.
-      database: { validateSchema: false },
       ipAddress: {
         ipAddressHeaders: [LOCAL_AUTH_CLIENT_ADDRESS_HEADER],
         ipv6Subnet: 64,
@@ -121,10 +133,11 @@ export async function createLocalAuth({
     },
     appName: "Document Extraction",
     baseURL,
-    database,
+    database: pool,
     secret,
+    session: { deferSessionRefresh: true },
     disabledPaths: ["/token"],
-    rateLimit: { enabled: true, customStorage: createLocalAuthRateLimitStorage() },
+    rateLimit: { enabled: true, customStorage: createLocalAuthRateLimitStorage(database) },
     trustedOrigins: allowedOrigins,
     emailAndPassword: {
       enabled: emailPasswordEnabled,
@@ -134,7 +147,7 @@ export async function createLocalAuth({
       requireEmailVerification,
       resetPasswordTokenExpiresIn: 60 * 60,
       revokeSessionsOnPasswordReset: true,
-      onPasswordReset: async ({ user }) => { mcpPolicy?.grants.revokeUser(user.id); },
+      onPasswordReset: async ({ user }) => { await mcpPolicy.grants.revokeUser(user.id); },
       sendResetPassword: async ({ user, url }) => {
         await captureMail(mailSink, logger, {
           ...renderAccountPasswordResetEmail({ resetUrl: url, from: emailFrom }),
@@ -165,15 +178,7 @@ export async function createLocalAuth({
       },
     },
     ...providerConfiguration,
-    plugins: [
-      ...(mcpPolicy ? [jwt({ jwt: { issuer: `${new URL(baseURL).origin}/api/auth` } }), mcpPolicy.plugin] as const : []),
-      admin({
-        roles: {
-          admin: defaultAc.newRole({ user: ["list", "set-role", "ban", "impersonate"], session: [] }),
-          user: userAc,
-        },
-      }),
-    ] as const,
+    plugins: authPlugins(baseURL, mcpPolicy.plugin),
     hooks: {
       before: createAuthMiddleware(async (context) => {
         const { path, body } = context;
@@ -199,7 +204,7 @@ export async function createLocalAuth({
 
         // With verification enabled, Better Auth deliberately masks 403s thrown
         // during user creation as generic success. Reject before that catch.
-        if (path === "/sign-up/email" && isString(body?.email) && !access.canRegister(body.email)) {
+        if (path === "/sign-up/email" && isString(body?.email) && !await access.canRegister(body.email)) {
           throw new APIError("FORBIDDEN", { code: "INVITATION_REQUIRED", message: "Sign-up is by invitation only. Ask a workspace admin to invite this email address." });
         }
       }),
@@ -207,8 +212,14 @@ export async function createLocalAuth({
     databaseHooks: {
       session: {
         create: {
-          before: async (session) => {
-            if (!session.impersonatedBy && !access.qualifies(session.userId)) {
+          before: async (session, request) => {
+            if (signupEnabled || session.impersonatedBy) return;
+
+            // Better Auth may create the first session before its user transaction commits.
+            const user = await request?.context.internalAdapter.findUserById(session.userId);
+            const role = user && "role" in user && isString(user.role) ? user.role : null;
+
+            if (!await access.qualifies(session.userId, user ? { email: user.email, role } : undefined)) {
               throw new APIError("FORBIDDEN", { code: "ACCESS_REQUIRED", message: "This account doesn't have access to any workspace. Ask a workspace admin to invite you." });
             }
           },
@@ -217,14 +228,13 @@ export async function createLocalAuth({
       user: {
         create: {
           before: async (user) => {
-            if (!access.canRegister(user.email)) {
+            if (!await access.canRegister(user.email)) {
               throw new APIError("FORBIDDEN", { code: "INVITATION_REQUIRED", message: "Sign-up is by invitation only. Ask a workspace admin to invite this email address." });
             }
-          },
-          after: async (user) => {
+
             // Only nonblank email addresses seed the persisted admin role.
             if (user.email.trim() && access.isConfiguredAdminEmail(user.email)) {
-              database.query("UPDATE user SET role = 'admin' WHERE id = ?").run(user.id);
+              return { data: { ...user, role: "admin" } };
             }
           },
         },
@@ -232,19 +242,23 @@ export async function createLocalAuth({
     },
   });
 
-  await (await getMigrations(auth.options)).runMigrations();
-  // OAuth initialization reads persisted provider state. Finish it before a
-  // migration-only caller can close the database.
   await auth.$context;
+
+  const readSession = (headers: Headers) => auth.api.getSession({
+    headers, query: { disableRefresh: true, disableCookieCache: true },
+  });
+
+  const sessionAllowed = async (session: NonNullable<Awaited<ReturnType<typeof readSession>>>) =>
+    Boolean("impersonatedBy" in session.session && session.session.impersonatedBy) || await access.qualifies(session.user.id);
 
   const localAuth: LocalAuth = {
     isTrustedOrigin: (origin) => allowedOrigins.includes(origin),
     getSession: async (request) => {
       // OAuth credentials never acquire browser authority, even with cookies.
       if (request.headers.has("authorization")) return null;
-      const session = await auth.api.getSession({ headers: localAuthRequestHeaders(request, trustedIpHeaders) });
+      const session = await readSession(localAuthRequestHeaders(request, trustedIpHeaders));
 
-      if (!session?.user?.id || (!("impersonatedBy" in session.session && session.session.impersonatedBy) && !access.qualifies(session.user.id))) {
+      if (!session?.user?.id || !await sessionAllowed(session)) {
         return null;
       }
 
@@ -254,15 +268,11 @@ export async function createLocalAuth({
         createdAt: session.session.createdAt.getTime(),
         email: session.user.email,
         name: session.user.name,
-        isActive: () =>
-          (Boolean("impersonatedBy" in session.session && session.session.impersonatedBy) || access.qualifies(session.user.id)) && Boolean(
-            database
-              .query(
-                `SELECT 1 FROM session s JOIN user u ON u.id = s.userId
-          WHERE s.id = ? AND s.userId = ? AND s.expiresAt > ?
-          AND (u.banned IS NOT 1 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?))`,
-              )
-              .get(session.session.id, session.user.id, new Date().toISOString(), new Date().toISOString()),
+        isActive: async () =>
+          (Boolean("impersonatedBy" in session.session && session.session.impersonatedBy) || await access.qualifies(session.user.id)) && Boolean(
+            await database.get(`SELECT 1 FROM "session" s JOIN "user" u ON u.id = s."userId"
+          WHERE s.id = $1 AND s."userId" = $2 AND s."expiresAt" > $3
+          AND (u.banned IS NOT TRUE OR (u."banExpires" IS NOT NULL AND u."banExpires" <= $4))`, session.session.id, session.user.id, new Date().toISOString(), new Date().toISOString()),
           ),
       };
 
@@ -272,14 +282,20 @@ export async function createLocalAuth({
 
       return localSession;
     },
-    handler: async (request) => {
+    handler: async (request, readOnly) => {
+      if (readOnly) {
+        const session = await readSession(localAuthRequestHeaders(request, trustedIpHeaders));
+
+        return Response.json(session && await sessionAllowed(session) ? session : null, { headers: { "cache-control": "no-store" } });
+      }
+
       request = new Request(request, { headers: localAuthRequestHeaders(request, trustedIpHeaders) });
       const mcpRejection = await mcpPolicy?.guardAuthRequest(request);
 
       if (mcpRejection) return mcpRejection;
-      const session = await auth.api.getSession({ headers: request.headers });
+      const session = await readSession(request.headers);
 
-      if (session && !("impersonatedBy" in session.session && session.session.impersonatedBy) && !access.qualifies(session.user.id)) {
+      if (session && !await sessionAllowed(session)) {
         const path = new URL(request.url).pathname;
 
         if (path === "/api/auth/get-session") return Response.json(null);
@@ -348,7 +364,7 @@ export async function createLocalAuth({
       },
       protect: (request, handler) => requireMcpAuth(auth, async (verifiedRequest, claims) => {
         try {
-          return await handler(verifiedRequest, mcpPolicy.actor(claims));
+          return await handler(verifiedRequest, await mcpPolicy.actor(claims));
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
 

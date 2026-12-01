@@ -6,7 +6,7 @@ Tests must fail when behavior required by a user or operator breaks. They must s
 
 Select the broadest level that clearly verifies the behavior:
 
-1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, SQLite, and filesystem together. Only the model gateway uses a fake.
+1. **Browser journeys** (`e2e/`) verify workflows in the app. They run the built frontend, Bun server, Better Auth, PostgreSQL, and filesystem together. Only the model gateway uses a fake.
 2. **HTTP integration tests** (`backend/src/*.bun.test.ts`) verify API behavior, permissions, and errors. They also cover cases that are difficult to reach in a browser.
 3. **Focused tests** verify complex state changes, parsing, security rules, concurrency, and recovery. Use them when a smaller test makes the rule clearer. Frontend component and hook tests use `*.test.js(x)` files beside the code.
 
@@ -51,7 +51,7 @@ Negative checks remain useful for security and validation rules. For example, in
 
 The [backend README](../backend/README.md#tests) lists backend commands for quiet output, changed-file tests, and repeated tests that detect intermittent failures.
 
-CI runs quality checks, browser journeys, Go race checks, and release packaging concurrently. Installer checks run on Linux x64, Linux arm64, and macOS using the same packaged archive. They run independently of quality checks after packaging finishes.
+CI runs quality checks, browser journeys, Go race checks, and release packaging concurrently. Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
 
 The backend coverage run includes the complete suite and real-process smoke test. Frontend coverage also executes the complete frontend suite. Neither needs an additional ordinary test run in CI. GitHub Actions runs tooling tests, typecheck, lint, build, and both coverage suites as separate steps: once dependencies are installed, each runs even if an earlier check failed, unless the job is cancelled. Every failed check still fails the job. Artifact uploads run after successful or failed evidence generation and skip suites that never started. The local `ci:quality` command stops at the first failure.
 

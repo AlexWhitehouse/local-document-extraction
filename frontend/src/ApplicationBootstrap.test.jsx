@@ -1,6 +1,6 @@
 import React from "react";
 import { expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApplicationBootstrap } from "./ApplicationBootstrap";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
@@ -30,4 +30,26 @@ it("keeps auth unavailable on invalid configuration and lets users retry", async
   expect(screen.queryByText(/Upload limit:/)).toBeNull();
   await userEvent.setup().click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("Upload limit: 10485760")).toBeTruthy();
+});
+
+
+it("announces maintenance and clears the notice when writes can resume", async () => {
+  vi.useFakeTimers();
+
+  try {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...DEFAULT_RUNTIME_CONFIGURATION, maintenance: true }))
+      .mockResolvedValueOnce(Response.json(DEFAULT_RUNTIME_CONFIGURATION));
+
+    vi.stubGlobal("fetch", fetch);
+
+    await act(async () => { render(<ApplicationBootstrap Application={ConfigurationDisplay} />); });
+    expect(screen.getByRole("status").textContent).toContain("Maintenance in progress");
+    expect(screen.getByText(/Upload limit:/)).toBeTruthy();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(screen.queryByRole("status")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });

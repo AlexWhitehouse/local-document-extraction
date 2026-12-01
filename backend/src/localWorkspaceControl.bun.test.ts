@@ -1,20 +1,20 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonPath } from "./testing/jsonFixture";
 import { readObjectResponse, readTextFieldsResponse, readUserResponse } from "./testing/responseFixture";
 
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl, LocalWorkspaceControlError } from "./localWorkspaceControl";
 
 test("local Workspace control repairs a user's zero-accepted-Workspace invariant", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -31,7 +31,7 @@ test("local Workspace control repairs a user's zero-accepted-Workspace invariant
   const control = createLocalWorkspaceControl(database);
 
   try {
-    const workspaces = control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name });
+    const workspaces = await control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name });
     const reopenedControl = createLocalWorkspaceControl(database);
 
     expect(workspaces).toEqual([
@@ -41,20 +41,20 @@ test("local Workspace control repairs a user's zero-accepted-Workspace invariant
         role: "owner",
       }),
     ]);
-    expect(reopenedControl.listAcceptedWorkspaces({ userId: user.user.id })).toEqual(workspaces);
+    expect(await reopenedControl.listAcceptedWorkspaces({ userId: user.user.id })).toEqual(workspaces);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("the Bun API creates and resolves accepted Workspace context for a signed-in user", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const url = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -123,17 +123,17 @@ test("the Bun API creates and resolves accepted Workspace context for a signed-i
       workspace: { id: createdBody.workspace_id, name: "Research", role: "owner" },
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Workspace rename and deletion retain the accepted-Workspace policy", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -150,36 +150,36 @@ test("Workspace rename and deletion retain the accepted-Workspace policy", async
   const control = createLocalWorkspaceControl(database);
 
   try {
-    const personalWorkspace = control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-    const researchWorkspace = control.createWorkspace({ userId: user.user.id, name: "Research" });
+    const personalWorkspace = (await control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+    const researchWorkspace = await control.createWorkspace({ userId: user.user.id, name: "Research" });
 
     expect(
-      control.renameWorkspace({
+      await control.renameWorkspace({
         workspaceId: researchWorkspace.workspace_id,
         userId: user.user.id,
         name: "Research Archive",
       }),
     ).toEqual({ workspace_id: researchWorkspace.workspace_id, name: "Research Archive" });
 
-    control.deleteWorkspace({ workspaceId: personalWorkspace.id, userId: user.user.id });
-    expect(control.listAcceptedWorkspaces({ userId: user.user.id })).toEqual([
+    await control.deleteWorkspace({ workspaceId: personalWorkspace.id, userId: user.user.id });
+    expect(await control.listAcceptedWorkspaces({ userId: user.user.id })).toEqual([
       expect.objectContaining({ id: researchWorkspace.workspace_id, name: "Research Archive" }),
     ]);
-    expect(() =>
-      control.deleteWorkspace({ workspaceId: researchWorkspace.workspace_id, userId: user.user.id }),
+    expect(async () =>
+      await control.deleteWorkspace({ workspaceId: researchWorkspace.workspace_id, userId: user.user.id }),
     ).toThrow(new LocalWorkspaceControlError("last_workspace", "You cannot delete your only workspace"));
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Workspace API key rotation stores only the current hash and invalidates the prior key", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -196,14 +196,14 @@ test("Workspace API key rotation stores only the current hash and invalidates th
   const control = createLocalWorkspaceControl(database);
 
   try {
-    const workspace = control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-    const first = control.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id });
-    const second = control.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id });
+    const workspace = (await control.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+    const first = await control.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id });
+    const second = await control.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id });
 
     expect(first.api_key).not.toBe(second.api_key);
-    expect(control.authorizeApiKey({ apiKey: first.api_key })).toBeNull();
-    expect(control.authorizeApiKey({ apiKey: second.api_key })).toMatchObject({ id: workspace.id, has_api_key: true });
+    expect(await control.authorizeApiKey({ apiKey: first.api_key })).toBeNull();
+    expect(await control.authorizeApiKey({ apiKey: second.api_key })).toMatchObject({ id: workspace.id, has_api_key: true });
   } finally {
-    database.close();
+    await database.close();
   }
 });

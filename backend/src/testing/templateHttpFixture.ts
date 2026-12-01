@@ -1,14 +1,14 @@
 import { onTestFinished } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLocalApplication } from "../localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./localApplicationFixture";
 import type { LocalAuth } from "../localAuth";
 import type { LocalRetainedSourceObjects } from "../localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "../localSourceFileStore";
+import type { LocalSourceFileStore } from "../sourceFileStore";
 import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
-import { createLocalWorkspaceProductStoreRegistry } from "../localWorkspaceProductStoreRegistry";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./productDatabaseFixture";
 import type { WorkspaceAssistantModel } from "../workspaceModelConfiguration";
 import { workspaceControlFixture, workspaceFixture } from "./workspaceControlFixture";
 import { configureTestWorkspace } from "./workspaceModelFixture";
@@ -17,7 +17,7 @@ type GatewayRequest = { body: string; headers: Headers; signal: AbortSignal };
 
 type GatewayResponder = (request: GatewayRequest) => Response | Promise<Response>;
 
-export function createTemplateHttpFixture(options: {
+export async function createTemplateHttpFixture(options: {
   gatewayResponse: GatewayResponder;
   configured?: boolean;
   assistantModel?: WorkspaceAssistantModel;
@@ -30,8 +30,7 @@ export function createTemplateHttpFixture(options: {
   const cleanup = new AsyncDisposableStack();
   onTestFinished(() => cleanup.disposeAsync());
 
-  const stateDirectory = mkdtempSync(join(tmpdir(), "template-http-"));
-  cleanup.defer(() => rmSync(stateDirectory, { force: true, recursive: true }));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-http-"));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.defer(registry.closeAll);
   const operations = createLocalWorkspaceProductOperations();
@@ -39,11 +38,11 @@ export function createTemplateHttpFixture(options: {
   const acceptedWorkspaceIds = [workspace.id, ...(options.additionalWorkspaceIds ?? [])];
 
   const workspaceControl = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }) =>
       acceptedWorkspaceIds.includes(workspaceId) && userId === "member"
         ? { ...workspace, id: workspaceId, role: "member" }
         : null,
-    authorizeApiKey: ({ apiKey }) => (apiKey === "inbound" ? workspace : null),
+    authorizeApiKey: async ({ apiKey }) => (apiKey === "inbound" ? workspace : null),
     ...options.workspaceControl,
   });
 
@@ -65,7 +64,7 @@ export function createTemplateHttpFixture(options: {
   cleanup.defer(() => server.stop(true));
 
   if (options.configured !== false)
-    configureTestWorkspace({
+    await configureTestWorkspace({
       stateDirectory,
       workspaceId: workspace.id,
       modelName: "workspace-model",
@@ -82,7 +81,7 @@ export function createTemplateHttpFixture(options: {
     },
   };
 
-  const application = createLocalApplication({
+  const application = await createLocalApplication({
     stateDirectory,
     auth,
     workspaceControl,
@@ -95,7 +94,7 @@ export function createTemplateHttpFixture(options: {
 
   const files = () => {
     try {
-      return readdirSync(join(stateDirectory, "temporary", "submissions"));
+      return readdirSync(join(stateDirectory, "scratch", "active", "submissions"));
     } catch {
       return [];
     }

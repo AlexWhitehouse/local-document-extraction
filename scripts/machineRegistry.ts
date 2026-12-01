@@ -1,0 +1,105 @@
+import { parseMachineIdentity, readLocalConfiguration } from "../backend/src/localConfiguration";
+import { createPostgresMaintenanceDatabase } from "../backend/src/postgresConnection";
+import { lockMachineJoins, machineJoinAdmitted, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
+import { createPostgresMachineRegistry } from "../backend/src/postgresMachineRegistry";
+import { waitForMachineAdmission } from "./machineJoinTransport";
+import { reportExportSchedule } from "./scheduledInstallationExport";
+
+const { postgresUrl, machineId, managedServices, serviceBinaryDirectory } = readLocalConfiguration();
+
+if (!postgresUrl) throw new Error("PostgreSQL must be configured to manage machines.");
+
+const connection = createPostgresMaintenanceDatabase(postgresUrl);
+
+const [command, argument, ...rest] = process.argv.slice(2);
+
+async function removeMachine(id: string) {
+  const removed = await connection.db.transaction(async (tx) => {
+    const revoked = await revokeMachineJoin(tx, id);
+    const deregistered = await createPostgresMachineRegistry(tx).remove(id);
+
+    return revoked || deregistered;
+  });
+
+  const grant = await machineJoinAdmitted(connection.db, id);
+
+  if (grant?.admitted) await waitForMachineAdmission(connection.db, id, false);
+
+  return removed;
+}
+
+try {
+  if (command === "status") {
+    const { compatibility, machines } = await connection.db.transaction(async (tx) => {
+      await tx.run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const snapshot = createPostgresMachineRegistry(tx);
+
+      return { compatibility: await snapshot.compatibility(), machines: await snapshot.list() };
+    });
+
+    if (compatibility) {
+      console.log(`Schema release ${compatibility.schema_release}`);
+
+      if (compatibility.oldest_supported_release) console.log(`Also supports ${compatibility.oldest_supported_release}`);
+    }
+
+    const byRelease = new Map<string, typeof machines>();
+
+    for (const machine of machines) {
+      const members = byRelease.get(machine.release);
+
+      if (members) members.push(machine);
+      else byRelease.set(machine.release, [machine]);
+    }
+
+    for (const [release, members] of byRelease) {
+      console.log(`${release} (${members.length} ${members.length === 1 ? "machine" : "machines"})`);
+
+      for (const machine of members) {
+        const state = machine.update_required ? "update this machine" : machine.draining ? "draining" : "registered";
+        console.log(`  ${machine.operator_name ?? machine.id}  ${machine.address}  ${state}  last seen ${machine.last_seen_at.toISOString()}`);
+      }
+    }
+
+    if (machines.some(({ update_required }) => update_required)) {
+      console.log("Warning — machines outside the supported release range fail readiness. Update or remove them.");
+    }
+
+    await reportExportSchedule(connection.db, serviceBinaryDirectory);
+  } else if (command === "export-health") {
+    await reportExportSchedule(connection.db, serviceBinaryDirectory);
+  } else if (command === "remove" && argument && !rest.length) {
+    if (!await removeMachine(parseMachineIdentity(argument).id)) throw new Error("No machine has that ID.");
+    console.log(`Removed machine ${argument}.`);
+  } else if (command === "check-leave" && rest.length <= 1 && (!rest.length || rest[0] === "--confirm-recovery-kit")) {
+    await connection.db.transaction(async (tx) => {
+      await lockMachineJoins(tx);
+      const machineRegistry = createPostgresMachineRegistry(tx);
+      const machines = await machineRegistry.list();
+      const current = machineId ?? machines.find(({ address }) => address === argument)?.id;
+      const others = machines.filter(({ id }) => id !== current);
+
+      const pending = managedServices.length ? await tx.get(`
+        SELECT id FROM machine_joins WHERE revoked_at IS NULL AND expires_at > clock_timestamp()
+          AND registered_at IS NULL LIMIT 1
+      `) : null;
+
+      if (managedServices.length && (others.length || pending))
+        throw new Error("This machine holds installation data that other machines use. Run move-data first.");
+
+      if (!others.some(({ draining }) => !draining) && rest[0] !== "--confirm-recovery-kit")
+        throw new Error("This is the last machine. Once you have a current recovery kit, run leave --confirm-recovery-kit.");
+
+      if (current) await machineRegistry.drain(current);
+    });
+  } else if (command === "leave") {
+    if (machineId) await removeMachine(machineId);
+  } else {
+    throw new Error("Usage: document-extraction leave [--confirm-recovery-kit] or remove-machine <id>");
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : "Could not update the machine registry.");
+  process.exitCode = 1;
+} finally {
+  await connection.close();
+}

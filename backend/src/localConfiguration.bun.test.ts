@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { homedir, tmpdir } from "node:os";
 import { createByteBudget } from "./lib/byteBudget";
 import { publicLocalConfiguration, readLocalConfiguration, readLocalMemoryLimits } from "./localConfiguration";
+import { detectedMachineAddress } from "./machineAddresses";
 
 const read = (environment: Record<string, string | undefined> = {}) =>
   readLocalConfiguration({
@@ -14,6 +15,53 @@ test("the installation owns the model request timeout and validates the operator
   expect(read().modelGatewayRequestTimeoutMs).toBe(300_000);
   expect(read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "120000" }).modelGatewayRequestTimeoutMs).toBe(120_000);
   expect(() => read({ MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "bad" })).toThrow("MODEL_GATEWAY_REQUEST_TIMEOUT_MS");
+});
+
+test("remote machines discover network addresses and accept provisioner IDs", () => {
+  const environment = {
+    BETTER_AUTH_URL: "https://documents.example.test",
+    DOCUMENT_EXTRACTION_POSTGRES_URL: "postgres://owner:example@postgres.example.test/documents",
+    DOCUMENT_EXTRACTION_S3_BUCKET: "documents",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "example",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example",
+    DOCUMENT_EXTRACTION_MACHINE_ID: "documents-75bb685968-fpw5r",
+  };
+
+  const automatic = read(environment);
+  expect(automatic.remoteServices).toBe(true);
+  expect(["0.0.0.0", "::"]).toContain(automatic.host);
+  expect(automatic.advertisedAddress).toBe(detectedMachineAddress());
+  expect(automatic.machineName).toBe(environment.DOCUMENT_EXTRACTION_MACHINE_ID);
+  expect(automatic.machineId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  expect(automatic.machineStaleAfterMs).toBe(600_000);
+
+  const explicit = read({
+    ...environment,
+    HOST: "127.0.0.1",
+    DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "::",
+    DOCUMENT_EXTRACTION_MACHINE_ADDRESS: "node.internal",
+    DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS: "120000",
+  });
+
+  expect(explicit.host).toBe("::");
+  expect(explicit.advertisedAddress).toBe("node.internal");
+  expect(explicit.machineId).toBe(automatic.machineId);
+  expect(explicit.machineStaleAfterMs).toBe(120_000);
+  expect(() => read({ DOCUMENT_EXTRACTION_MACHINE_ID: "invalid/name" })).toThrow("Machine IDs");
+  expect(() => read({ DOCUMENT_EXTRACTION_LISTEN_ADDRESS: "0.0.0.0:8787" })).toThrow("DOCUMENT_EXTRACTION_LISTEN_ADDRESS");
+});
+
+test("metrics is opt-in and a non-loopback listener requires a bearer token", () => {
+  const enabled = { DOCUMENT_EXTRACTION_METRICS_PORT: "9091" };
+  const remote = { ...enabled, DOCUMENT_EXTRACTION_METRICS_HOST: "10.0.0.4" };
+
+  expect(read().metrics).toBeUndefined();
+  expect(read(enabled).metrics).toEqual({ host: "127.0.0.1", port: 9091, token: undefined });
+  expect(read({ ...enabled, DOCUMENT_EXTRACTION_METRICS_HOST: "::1" }).metrics?.host).toBe("::1");
+  expect(() => read(remote)).toThrow("DOCUMENT_EXTRACTION_METRICS_TOKEN is required");
+  expect(() => read({ ...remote, DOCUMENT_EXTRACTION_METRICS_TOKEN: "not a bearer token" })).toThrow("valid bearer token");
+  expect(read({ ...remote, DOCUMENT_EXTRACTION_METRICS_TOKEN: "scrape-token" }).metrics?.token).toBe("scrape-token");
 });
 
 test("a clean local install has usable private defaults and a secret-free public configuration", () => {
@@ -39,12 +87,12 @@ test("a clean local install has usable private defaults and a secret-free public
   });
   // No installation store; Workspace buckets keep originals under their own switch.
   expect(config.sourceStorage).toEqual({
-    provider: "none",
+    provider: "s3",
     originalRetentionEnabled: false,
     workspaceOverridesEnabled: true,
   });
   expect(read({ SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED: "false" }).sourceStorage).toEqual({
-    provider: "none",
+    provider: "s3",
     originalRetentionEnabled: false,
     workspaceOverridesEnabled: false,
   });
@@ -57,62 +105,33 @@ test("MCP needs no callback allowlist and still requires HTTPS outside loopback"
   expect(() => read({ MCP_ENABLED: "true", BETTER_AUTH_URL: "http://documents.example.com" })).toThrow("MCP_ENABLED requires an HTTPS BETTER_AUTH_URL");
 });
 
-test("selecting local Source storage retains originals by default and can be turned off for new uploads", () => {
-  expect(read({ SOURCE_STORAGE_PROVIDER: "local" }).sourceStorage).toEqual({
-    provider: "local",
-    originalRetentionEnabled: true,
-    workspaceOverridesEnabled: true,
-  });
-  expect(read({ SOURCE_STORAGE_PROVIDER: "local", SOURCE_ORIGINAL_RETENTION_ENABLED: "false" }).sourceStorage).toEqual({
-    provider: "local",
-    originalRetentionEnabled: false,
-    workspaceOverridesEnabled: true,
-  });
-  expect(publicLocalConfiguration(read({ SOURCE_STORAGE_PROVIDER: "local" })).sourceStorage).toEqual({
-    configured: true,
-    retainsOriginals: true,
-  });
-});
-
-test("Source storage settings reject retention without a store and unsupported providers", () => {
-  expect(() => read({ SOURCE_ORIGINAL_RETENTION_ENABLED: "true" })).toThrow("requires SOURCE_STORAGE_PROVIDER");
-  expect(() => read({ SOURCE_STORAGE_PROVIDER: "s3" })).toThrow("requires SOURCE_STORAGE_S3_BUCKET");
-  expect(() => read({ SOURCE_STORAGE_PROVIDER: "ftp" })).toThrow("must be none, local or s3");
-});
-
-test("S3 Source storage reads a private destination and keeps credentials out of the public configuration", () => {
+test("installation storage is configured separately from retention and keeps credentials private", () => {
   const s3 = {
-    SOURCE_STORAGE_PROVIDER: "s3",
-    SOURCE_STORAGE_S3_BUCKET: "document-extraction-qual",
-    SOURCE_STORAGE_S3_REGION: "us-east-1",
-    SOURCE_STORAGE_S3_ENDPOINT: "http://vps-hetzner:9000/",
-    SOURCE_STORAGE_S3_ACCESS_KEY_ID: "private-access",
-    SOURCE_STORAGE_S3_SECRET_ACCESS_KEY: "private-secret",
+    DOCUMENT_EXTRACTION_S3_BUCKET: "document-extraction-qual",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: "http://rustfs.internal:9000/",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "private-access",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "private-secret",
   };
 
   const config = read(s3);
-  expect(config.sourceStorage).toEqual({
-    provider: "s3",
-    originalRetentionEnabled: true,
-    workspaceOverridesEnabled: true,
-    s3: {
-      bucket: "document-extraction-qual",
-      region: "us-east-1",
-      endpoint: "http://vps-hetzner:9000",
-      prefix: "document-extraction/",
-      forcePathStyle: true,
-      accessKeyId: "private-access",
-      secretAccessKey: "private-secret",
-      sessionToken: undefined,
-    },
+
+  expect(config.objectStorage).toMatchObject({
+    bucket: "document-extraction-qual",
+    endpoint: "http://rustfs.internal:9000",
+    prefix: "document-extraction/",
+    forcePathStyle: true,
   });
-  expect(JSON.stringify(publicLocalConfiguration(config))).not.toMatch(/private-|hetzner|qual/);
-  expect(read({ ...s3, SOURCE_STORAGE_S3_ENDPOINT: undefined }).sourceStorage.s3?.forcePathStyle).toBe(false);
-  expect(() => read({ ...s3, SOURCE_STORAGE_S3_ENDPOINT: "http://user:pass@host:9000" })).toThrow(
-    "SOURCE_STORAGE_S3_ENDPOINT",
+  expect(JSON.stringify(publicLocalConfiguration(config))).not.toMatch(/private-|rustfs|qual/);
+  expect(publicLocalConfiguration(config).sourceStorage).toEqual({ configured: true, retainsOriginals: false });
+  expect(publicLocalConfiguration(read({ ...s3, SOURCE_ORIGINAL_RETENTION_ENABLED: "yes" })).sourceStorage)
+    .toEqual({ configured: true, retainsOriginals: true });
+  expect(read({ ...s3, DOCUMENT_EXTRACTION_S3_ENDPOINT: undefined }).objectStorage?.forcePathStyle).toBe(false);
+  expect(() => read({ ...s3, DOCUMENT_EXTRACTION_S3_ENDPOINT: "http://user:pass@host:9000" })).toThrow(
+    "DOCUMENT_EXTRACTION_S3_ENDPOINT",
   );
-  expect(() => read({ ...s3, SOURCE_STORAGE_S3_PREFIX: "../escape/" })).toThrow("SOURCE_STORAGE_S3_PREFIX");
-  expect(() => read({ ...s3, SOURCE_STORAGE_S3_BUCKET: "Bad_Bucket" })).toThrow("valid S3 bucket name");
+  expect(() => read({ ...s3, DOCUMENT_EXTRACTION_S3_PREFIX: "../escape/" })).toThrow("DOCUMENT_EXTRACTION_S3_PREFIX");
+  expect(() => read({ ...s3, DOCUMENT_EXTRACTION_S3_BUCKET: "Bad_Bucket" })).toThrow("valid S3 bucket name");
 });
 
 test("configured deployment and secret values remain outside the public response", () => {

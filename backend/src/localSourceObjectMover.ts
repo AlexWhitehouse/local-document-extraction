@@ -1,11 +1,13 @@
+import { runUnclaimedScheduledItem, type RunScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
 import { createHash } from "node:crypto";
 
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceObjectMoves, SourceObjectMove, SourceObjectMoveItem } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
-import type { LocalRetainedOriginal, LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+import type { LocalRetainedOriginal } from "./localWorkspaceProductStore";
+import type { createLocalRetainedOriginals } from "./localRetainedOriginals";
 import { SourceObjectMissingError, type SourceObjectStore } from "./s3SourceObjectStore";
 
 /** The upload limit: every original fits one PUT, as when it was first stored. */
@@ -33,13 +35,8 @@ const PER_DESTINATION_LIMIT = 2;
 
 const GLOBAL_LIMIT = 4;
 
-type ProductLease = {
-  store: Pick<LocalWorkspaceProductStore, "listRetainedOriginals" | "getRetainedOriginal" | "replaceRetainedOriginal">;
-  release(): void;
-};
-
 export type LocalSourceObjectMover = {
-  run(): Promise<void>;
+  run(runItem?: RunScheduledItem): Promise<void>;
 };
 
 class TargetUnavailable extends Error {}
@@ -48,7 +45,7 @@ class SourceUnavailable extends Error {}
 
 class OriginalFailed extends Error {}
 
-type Outcome = { kind: "moved"; bytes: number } | { kind: "skipped" } | { kind: "waiting" };
+type Outcome = { kind: "recorded" } | { kind: "skipped" } | { kind: "waiting" };
 
 /**
  * Copies a Workspace's retained originals into its current location, one at a time per move.
@@ -64,18 +61,18 @@ export function createLocalSourceObjectMover({
   moves,
   sourceObjects,
   sourceFileStore,
-  productStoreRegistry,
+  originals,
   workspaceControl,
   now = Date.now,
 }: {
   manifest: Pick<LocalSourceObjectManifest, "entry">;
   moves: LocalSourceObjectMoves;
   sourceObjects: {
-    destinationFor(workspaceId: string): HeldRetainedObjectDestination | null;
-    storeFor(destinationId: string): Pick<SourceObjectStore, "open" | "put">;
+    destinationFor(workspaceId: string): Promise<HeldRetainedObjectDestination | null>;
+    storeFor(destinationId: string): Promise<Pick<SourceObjectStore, "open" | "put">>;
   };
   sourceFileStore: Pick<LocalSourceFileStore, "open" | "delete">;
-  productStoreRegistry: { acquire(input: { workspaceId: string; mode: "existing" }): ProductLease | null };
+  originals: Pick<ReturnType<typeof createLocalRetainedOriginals>, "get" | "replace" | "list">;
   workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists">;
   now?: () => number;
 }): LocalSourceObjectMover {
@@ -103,28 +100,15 @@ export function createLocalSourceObjectMover({
   const backoff = (attempts: number) => Math.min(MAX_RETRY_MS, MIN_RETRY_MS * 2 ** Math.min(attempts, 16));
 
   /** Reads one owner's current reference; undefined when product data can't be read right now. */
-  const readOwner = (workspaceId: string, item: Pick<SourceObjectMoveItem, "owner_kind" | "owner_id">) => {
-    if (!workspaceControl.workspaceExists({ workspaceId })) return null;
-    let lease: ProductLease | null;
+  const readOwner = async (workspaceId: string, item: Pick<SourceObjectMoveItem, "owner_kind" | "owner_id">) => {
+    if (!await workspaceControl.workspaceExists({ workspaceId })) return null;
 
     try {
-      lease = productStoreRegistry.acquire({ workspaceId, mode: "existing" });
+      return await originals.get(workspaceId, { ownerKind: item.owner_kind, ownerId: item.owner_id });
     } catch (error) {
       console.warn("Original move could not read Workspace product data", error);
 
       return undefined;
-    }
-
-    if (!lease) return null;
-
-    try {
-      return lease.store.getRetainedOriginal({ ownerKind: item.owner_kind, ownerId: item.owner_id });
-    } catch (error) {
-      console.warn("Original move could not read Workspace product data", error);
-
-      return undefined;
-    } finally {
-      lease.release();
     }
   };
 
@@ -132,8 +116,8 @@ export function createLocalSourceObjectMover({
    * Resolves an in-flight item from what its owner references. The new copy survives only when the owner
    * points at it; a copy nobody references, old or new, goes to cleanup. Returns false to retry later.
    */
-  const settleItem = async (item: SourceObjectMoveItem): Promise<boolean> => {
-    const owner = readOwner(item.workspace_id, item);
+  const settleItem = async (item: SourceObjectMoveItem, claim?: ScheduledItemClaim): Promise<boolean> => {
+    const owner = await readOwner(item.workspace_id, item);
 
     if (owner === undefined) return false;
 
@@ -146,22 +130,17 @@ export function createLocalSourceObjectMover({
     if (owner?.retained_object_key === item.new_key) {
       if (localLeftBehind) {
         // Reads that opened the local file before the swap get the same grace as remote old copies.
-        if (Date.parse(item.created_at) + READ_GRACE_MS > now()) {
-          moves.linkItem(item.new_key);
-
-          return true;
-        }
+        if (Date.parse(item.created_at) + READ_GRACE_MS > now())
+          return moves.endItem({ item, link: true, keep: true }, claim);
 
         if (!(await deleteLocal(localLeftBehind))) return false;
       }
 
-      moves.endItem({
-        newKey: item.new_key,
-        link: item.new_key,
+      return moves.endItem({
+        item,
+        link: true,
         release: item.old_key ? [{ objectKey: item.old_key, notBefore: iso(READ_GRACE_MS) }] : [],
-      });
-
-      return true;
+      }, claim);
     }
 
     const release = [{ objectKey: item.new_key }];
@@ -170,9 +149,8 @@ export function createLocalSourceObjectMover({
     if (item.old_key && owner?.retained_object_key !== item.old_key) release.push({ objectKey: item.old_key });
 
     if (localLeftBehind && !(await deleteLocal(localLeftBehind))) return false;
-    moves.endItem({ newKey: item.new_key, release });
 
-    return true;
+    return moves.endItem({ item, release }, claim);
   };
 
   const deleteLocal = async (sourceFileKey: string) => {
@@ -207,7 +185,7 @@ export function createLocalSourceObjectMover({
     let object;
 
     try {
-      object = await sourceObjects.storeFor(sourceDestination).open(original.retained_object_key!);
+      object = await (await sourceObjects.storeFor(sourceDestination)).open(original.retained_object_key!);
     } catch (error) {
       if (error instanceof SourceObjectMissingError)
         throw new OriginalFailed("The original is missing from its bucket.");
@@ -227,11 +205,12 @@ export function createLocalSourceObjectMover({
     move: SourceObjectMove,
     target: RetainedObjectDestination,
     original: LocalRetainedOriginal,
+    claim?: ScheduledItemClaim,
   ): Promise<Outcome> => {
     let sourceDestination: string | null = null;
 
     if (original.retained_object_key) {
-      const entry = manifest.entry(original.retained_object_key);
+      const entry = await manifest.entry(original.retained_object_key);
 
       if (!entry) throw new OriginalFailed("This original has no storage record, so it can't be moved safely.");
 
@@ -292,10 +271,13 @@ export function createLocalSourceObjectMover({
         created_at: iso(),
       };
 
-      moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength });
-      const store = sourceObjects.storeFor(target.id);
+      const store = await sourceObjects.storeFor(target.id);
+
+      if (!await moves.beginItem({ ...item, destinationId: target.id, byteSize: bytes.byteLength }, claim))
+        return { kind: "waiting" };
 
       try {
+        claim?.signal.throwIfAborted();
         await store.put({
           key: newKey,
           file: new Blob([Uint8Array.from(bytes)], { type: original.mime_type }),
@@ -308,45 +290,39 @@ export function createLocalSourceObjectMover({
 
         if (sha256(await readBody(copy.stream(), { expectedSize: copy.size })) !== digest) throw mismatch;
       } catch (error) {
-        moves.endItem({ newKey, release: [{ objectKey: newKey }] });
+        await moves.endItem({ item, release: [{ objectKey: newKey }] }, claim);
 
         if (error instanceof OriginalFailed) throw error;
         throw new TargetUnavailable("The new location could not be reached", { cause: error });
       }
 
-      let replaced: boolean;
-      const lease = productStoreRegistry.acquire({ workspaceId: move.workspace_id, mode: "existing" });
-
-      try {
-        replaced =
-          lease?.store.replaceRetainedOriginal({
-            ownerKind: original.owner_kind,
-            ownerId: original.owner_id,
-            from: { objectKey: original.retained_object_key, sourceFileKey: original.source_file_key },
-            objectKey: newKey,
-          }) ?? false;
-      } finally {
-        lease?.release();
-      }
+      const replaced = await moves.promoteItem(item, () => originals.replace(move.workspace_id, {
+        ownerKind: original.owner_kind,
+        ownerId: original.owner_id,
+        from: { objectKey: original.retained_object_key, sourceFileKey: original.source_file_key },
+        objectKey: newKey,
+      }), { move, bytes: bytes.byteLength }, claim);
 
       // Settling re-reads the owner, so a crash here and a restart take the same path.
-      if (!(await settleItem(item))) return { kind: "waiting" };
+      const settled = await settleItem(item, claim);
 
-      if (replaced) return { kind: "moved", bytes: bytes.byteLength };
+      if (replaced) return { kind: "recorded" };
+
+      if (!settled) return { kind: "waiting" };
 
       // A deleted owner has nothing left to move; one that changed or is processing again gets a later pass.
-      return readOwner(move.workspace_id, item) === null ? { kind: "skipped" } : { kind: "waiting" };
+      return await readOwner(move.workspace_id, item) === null ? { kind: "skipped" } : { kind: "waiting" };
     });
   };
 
-  const stopReason = (move: SourceObjectMove, target: RetainedObjectDestination | null): string | null => {
-    if (!workspaceControl.workspaceExists({ workspaceId: move.workspace_id })) return "The Workspace was deleted.";
+  const stopReason = async (move: SourceObjectMove, target: RetainedObjectDestination | null): Promise<string | null> => {
+    if (!await workspaceControl.workspaceExists({ workspaceId: move.workspace_id })) return "The Workspace was deleted.";
 
     if (target?.id !== move.target_id)
       return "The Workspace's storage location changed during the move. Originals already moved stay readable where they are. Start a new move to continue.";
 
     try {
-      sourceObjects.storeFor(target.id);
+      await sourceObjects.storeFor(target.id);
     } catch {
       return "The saved access keys for the new location can't be read. Enter them again, then start a new move.";
     }
@@ -354,22 +330,25 @@ export function createLocalSourceObjectMover({
     return null;
   };
 
-  const runMove = async (move: SourceObjectMove) => {
+  const runMove = async (id: string, claim?: ScheduledItemClaim) => {
+    const move = await moves.get(id);
+
+    if (move?.status !== "running" || move.next_attempt_at > iso() || claim?.signal.aborted) return;
     // Held for the whole batch, so cleanup can't forget the target before a copy there is recorded.
-    const target = sourceObjects.destinationFor(move.workspace_id);
+    const target = await sourceObjects.destinationFor(move.workspace_id);
 
     try {
-      await runBatch(move, target);
+      await runBatch(move, target, claim);
     } finally {
       target?.release();
     }
   };
 
-  const runBatch = async (move: SourceObjectMove, target: RetainedObjectDestination | null) => {
-    const reason = stopReason(move, target);
+  const runBatch = async (move: SourceObjectMove, target: RetainedObjectDestination | null, claim?: ScheduledItemClaim) => {
+    const reason = await stopReason(move, target);
 
     if (reason || !target) {
-      moves.finish({ moveId: move.id, status: "stopped", message: reason });
+      await moves.finish({ move, status: "stopped", message: reason }, claim);
 
       return;
     }
@@ -377,93 +356,95 @@ export function createLocalSourceObjectMover({
     let batch: LocalRetainedOriginal[];
 
     try {
-      const lease = productStoreRegistry.acquire({ workspaceId: move.workspace_id, mode: "existing" });
-
-      if (!lease) {
-        moves.finish({ moveId: move.id, status: "stopped", message: "The Workspace was deleted." });
-
-        return;
-      }
-
-      try {
-        batch = lease.store.listRetainedOriginals({
-          after: move.cursor_kind && move.cursor_id ? { kind: move.cursor_kind, id: move.cursor_id } : null,
-          limit: BATCH_SIZE,
-        });
-      } finally {
-        lease.release();
-      }
+      batch = await originals.list(move.workspace_id, {
+        after: move.cursor_kind && move.cursor_id ? { kind: move.cursor_kind, id: move.cursor_id } : null,
+        limit: BATCH_SIZE,
+      });
     } catch (error) {
       console.warn("Original move could not read Workspace product data", error);
-      moves.pause({
-        moveId: move.id,
+      await moves.pause({
+        move,
         nextAttemptAt: iso(backoff(move.attempts)),
         message: "The Workspace's documents couldn't be read. The move will try again shortly.",
-      });
+      }, claim);
 
       return;
     }
 
     for (const original of batch) {
-      const current = moves.get(move.id);
+      if (claim?.signal.aborted) return;
+      const current = await moves.get(move.id);
 
-      if (current?.status !== "running") return;
+      if (current?.status !== "running" || current.pass !== move.pass) return;
       const cursor = { kind: original.owner_kind, id: original.owner_id };
-      const owner = { moveId: move.id, cursor, ownerKind: original.owner_kind, ownerId: original.owner_id };
 
-      if (moves.hasFailed({ moveId: move.id, ownerKind: original.owner_kind, ownerId: original.owner_id })) {
-        moves.advance({ ...owner, outcome: { kind: "skipped" } });
+      if (await moves.hasFailed({ moveId: move.id, ownerKind: original.owner_kind, ownerId: original.owner_id })) {
+        if (!await moves.advance({ move: current, cursor, outcome: { kind: "skipped" } }, claim)) return;
         continue;
       }
 
       try {
-        const outcome = await moveOriginal(current, target, original);
+        const outcome = await moveOriginal(current, target, original, claim);
 
-        moves.advance({ ...owner, outcome });
+        if (outcome.kind !== "recorded" && !await moves.advance({ move: current, cursor, outcome }, claim)) return;
       } catch (error) {
         if (error instanceof OriginalFailed) {
-          moves.advance({ ...owner, outcome: { kind: "failed", failure: { name: original.name, message: error.message } } });
+          const outcome = { kind: "failed" as const, failure: { name: original.name, message: error.message } };
+
+          if (!await moves.advance({ move: current, cursor, outcome }, claim)) return;
           continue;
         }
 
         console.warn("Original move paused", error);
         const at = iso(backoff(current.attempts));
 
-        moves.pause({
-          moveId: move.id,
+        await moves.pause({
+          move: current,
           nextAttemptAt: at,
           message:
             error instanceof TargetUnavailable
               ? "The new location couldn't be reached. The move will try again automatically."
               : "The move hit an unexpected problem. It will try again automatically.",
-        });
+        }, claim);
 
         return;
       }
     }
 
     if (batch.length === BATCH_SIZE) return;
-    const finished = moves.get(move.id);
+    const finished = await moves.get(move.id);
 
     if (finished?.status !== "running") return;
 
     if (finished.waiting > 0 && finished.pass < MAX_PASSES) {
-      moves.repeat({ moveId: move.id, nextAttemptAt: iso(backoff(finished.pass - 1)) });
+      await moves.repeat({ move: finished, nextAttemptAt: iso(backoff(finished.pass - 1)) }, claim);
 
       return;
     }
 
-    moves.finish({ moveId: move.id, status: "completed" });
+    await moves.finish({ move: finished, status: "completed" }, claim);
   };
 
-  const sweep = async () => {
-    // Every item left at the start of a sweep was interrupted: items only exist while a sweep runs.
-    for (const item of moves.listItems(100)) await settleItem(item);
+  const sweep = async (runItem: RunScheduledItem) => {
+    // Leftover items belong to an interrupted batch or a copy still within its read grace period.
+    const interrupted = new Map<string, SourceObjectMoveItem[]>();
+
+    for (const item of await moves.listItems(100)) {
+      const items = interrupted.get(item.move_id) ?? [];
+      items.push(item);
+      interrupted.set(item.move_id, items);
+    }
+
+    for (const [id, items] of interrupted) {
+      await runItem(id, async (claim) => {
+        for (const item of items) await settleItem(item, claim);
+      });
+    }
 
     await Promise.all(
-      moves.listDue({ now: iso(), limit: 16 }).map(async (move) => {
+      (await moves.listDue({ now: iso(), limit: 16 })).map(async (move) => {
         try {
-          await runMove(move);
+          await runItem(move.id, (claim) => runMove(move.id, claim));
         } catch (error) {
           console.warn("Original move failed", error);
         }
@@ -472,12 +453,12 @@ export function createLocalSourceObjectMover({
   };
 
   return {
-    run: () => {
-      activeRun ??= sweep().finally(() => {
+    run: (runItem = runUnclaimedScheduledItem) => {
+      activeRun ??= sweep(runItem).finally(async () => {
         activeRun = null;
 
         for (const moveId of sourceFailures.keys()) {
-          if (moves.get(moveId)?.status !== "running") sourceFailures.delete(moveId);
+          if ((await moves.get(moveId))?.status !== "running") sourceFailures.delete(moveId);
         }
       });
 

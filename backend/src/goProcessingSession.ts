@@ -1,11 +1,13 @@
 import type { LocalProcessingCapacity } from "./localExtractionQueue";
 import type { LocalProductAnalytics } from "./localProductAnalytics";
-import { commitProductWrite } from "./localProductWriteBatch";
+import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { join, basename } from "node:path";
 import { stat } from "node:fs/promises";
+import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
 import { nowIso, newId } from "./lib/ids";
 import { HttpError } from "./lib/http";
+import { SourceObjectMissingError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import {
   buildExtractionRequest, buildChatCompletionsUrl, getModelGatewayRouteLabel, buildModelResponseFormat, parseExtractionContent,
@@ -22,11 +24,11 @@ import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } 
 import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
-import type { PacketChildSlot, DocumentPacket } from "./localDocumentProcessingStore";
+import type { PacketChildSlot, DocumentPacket, DocumentProcessingStore, ProcessingSource } from "./localDocumentProcessingStore";
 
 export type GoProcessingContext = {
   capacity?: LocalProcessingCapacity;
@@ -54,6 +56,16 @@ export type GoProcessingOptions = {
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
 
+export function processingSourceError(error: Error): HttpError | null {
+  if (error instanceof SourceObjectUnavailableError)
+    return new HttpError(503, "source_storage_unavailable", "Source storage is temporarily unavailable");
+
+  if (error instanceof SourceObjectMissingError)
+    return new HttpError(404, "missing_source_file", "Source file is missing from storage");
+
+  return null;
+}
+
 function decodeReceiptUsage(receipt: JsonObject): ModelCallUsage {
   const headers = new Headers();
 
@@ -75,11 +87,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   const ownerId = job.job_id;
   const workspaceId = job.workspace_id;
   const attempt = job.attempt ?? 1;
-  const vault = createWorkspaceCredentialVault(options.stateDirectory);
+  const vault = createWorkspaceCredentialVault();
   let sourceByteSize = 0;
   let modelCallStarted = false;
-  let sourceView: { pages?: number[]; identity: string } | null = null;
-  let virtualChildren = false;
+  let sourceMetadata: ProcessingSource | null = null;
+  let sourceView: { path: string; pages?: number[]; identity: string } | null = null;
   let routing: DocumentRouting | null = null;
   let packet: DocumentPacket | null = null;
   let claimed: LocalClaimedExtractionJob | null = null;
@@ -91,14 +103,22 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   // The stage most recently claimed through "next", for failures reported without one.
   let currentStage = "";
 
-  const write = async <T>(operation: () => T): Promise<T> => {
+  const write = async <T>(operation: () => T | Promise<T>): Promise<T> => {
     const usage = pendingUsage;
 
-    const result = await commitProductWrite(store, signal, () => {
-      if (usage) usage.observer.finished(usage.id, usage.usage);
+    const apply = async () => {
+      signal.throwIfAborted();
+
+      if (job.claim_token && !await store.lockProcessingLease({ jobId: ownerId, packet: job.kind === "packet", token: job.claim_token })) {
+        throw new HttpError(409, "processing_lease_lost", "Processing lease expired or was transferred");
+      }
+
+      if (usage) await usage.observer.finished(usage.id, usage.usage);
 
       return operation();
-    });
+    };
+
+    const result = await store.transaction(apply);
 
     if (usage && pendingUsage === usage) {
       receipts.delete(usage.id);
@@ -108,9 +128,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     return result;
   };
 
-  const notify = (id = ownerId) => {
+  const notify = async (id = ownerId) => {
     if (options.observes?.(workspaceId) === false) return;
-    const summary = store.getExtractionJobSummary(id);
+    const summary = await store.getExtractionJobSummary(id);
 
     if (summary) {
       try { options.notify(workspaceId, summary); }
@@ -123,22 +143,27 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     catch { /* Diagnostics cannot change processing outcomes. */ }
   };
 
-  const sourcePath = async () => {
-    const source = store.getProcessingSource(ownerId);
+  const loadSourcePath = async () => {
+    if (sourceView && await Bun.file(sourceView.path).exists()) return sourceView.path;
+    const source = sourceMetadata ?? await store.getProcessingSource(ownerId);
 
-    if (!source) throw new Error("Document source unavailable");
+    if (!source) throw new SourceObjectMissingError();
+    signal.throwIfAborted();
 
     const resolved = options.sourceFiles.resolveProcessingSource
-      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key)
-      : { path: join(options.stateDirectory, "source-files", source.source_file_key), identity: source.source_file_key };
+      ? await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory)
+      : { path: join(directory, "source-missing"), identity: source.source_file_key };
 
-    sourceView = resolved;
     const path = resolved.path;
 
-    if (await Bun.file(path).exists()) return path;
+    if (await Bun.file(path).exists()) {
+      sourceView = resolved;
+
+      return path;
+    }
 
     if (source.retained_object_key && options.sourceObjects) {
-      const remote = await options.sourceObjects.store.open(source.retained_object_key);
+      const remote = await options.sourceObjects.store.open(source.retained_object_key, workspaceId);
 
       if (remote.size > 32 * 1024 * 1024) throw new Error("Source exceeds processing limit");
       const restored = join(directory, "restored-source");
@@ -155,15 +180,29 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
       await Bun.write(restored, new Response(bounded));
       signal.throwIfAborted();
+      sourceView = { path: restored, identity: source.retained_object_key };
 
       return restored;
     }
 
-    throw new HttpError(404, "missing_source_file", "Source file is missing from local storage");
+    throw new SourceObjectMissingError();
   };
 
-  const resolveModel = (stage: "extraction" | "auto_template" | "split") => {
-    const config = store.getModelConfiguration();
+  const sourcePath = async () => {
+    for (let retry = 0; ; retry++) {
+      signal.throwIfAborted();
+
+      try {
+        return await loadSourcePath();
+      } catch (error) {
+        if (!(error instanceof SourceObjectUnavailableError) || retry >= 2) throw error;
+        await wait(250 * 2 ** retry, undefined, { signal });
+      }
+    }
+  };
+
+  const resolveModel = async (stage: "extraction" | "auto_template" | "split") => {
+    const config = await store.readModelConfiguration();
 
     if (!config) throw configurationMissing();
     const credential = vault.decrypt(workspaceId, config.credential_ciphertext);
@@ -186,7 +225,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     const source = await sourcePath();
     sourceByteSize = (await stat(source)).size;
     const render = mime === "application/pdf" && !gateway.supports_pdf_input;
-    const pageCount = store.getProcessingSource(ownerId)?.source_file_page_count ?? undefined;
+    const pageCount = (await store.getProcessingSource(ownerId))?.source_file_page_count ?? undefined;
     let selected = sourceView?.pages ? (pages ? pages.map((page) => sourceView!.pages![page - 1]!) : sourceView.pages) : pages;
 
     // Every page in order is the original file, so a PDF-input model needs no subset
@@ -224,14 +263,14 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const cleanup = async () => {
-    const source = store.getProcessingSource(ownerId);
+    const source = await store.getProcessingSource(ownerId);
 
     if (!source || (source.source_retained && !source.retained_object_key)) return;
 
     try {
       await options.sourceFiles.delete(source.source_file_key);
       // Only the local working copy goes; an intent naming a remote original stays for the sweep.
-      await write(() => store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
+      await write(async () => await store.markSourceFileCleaned({ jobId: ownerId, sourceFileKey: source.source_file_key, cleanedAt: now(), retainedObjectKey: null }));
     } catch {
       // The durable retention sweep retries interrupted cleanup.
     }
@@ -246,7 +285,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const execute = async (operation: string, body: JsonValue): Promise<JsonObject> => {
-    signal.throwIfAborted();
+    if (operation !== "call/finish") signal.throwIfAborted();
     const payload = isJsonObject(body) ? body : {};
     const updatedAt = now();
 
@@ -264,14 +303,17 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         let stage: "split" | "route" | "extract" | "materialize";
 
         if (job.kind === "packet") {
-          const current = store.getDocumentPacket(ownerId);
+          const current = await store.getDocumentPacket(ownerId);
 
           if (current?.status === "completed" && current.outcome === "no_documents") await cleanup();
 
           if (!current || ["awaiting_review", "failed", "processing_children", "completed"].includes(current.status)) return { stage: "done" };
           stage = current.plan_accepted ? "materialize" : "split";
+        } else if (job.template_id) {
+          // The attempt-gated extraction claim already rejects settled or stale queue entries.
+          stage = "extract";
         } else {
-          const current = store.getExtractionJobSummary(ownerId);
+          const current = await store.getExtractionJobSummary(ownerId);
 
           if (!current || ["awaiting_template", "failed", "completed"].includes(current.status)) return { stage: "done" };
           stage = current.template_id == null ? "route" : "extract";
@@ -283,34 +325,43 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       }
 
       case "route/claim": {
-        const current = store.getDocumentRouting(ownerId);
+        await sourcePath();
 
-        if (!current) return { done: true };
-        const candidates = store.getRoutingCandidates(current.template_tags);
+        const gateway = await write(async () => {
+          const current = await store.getDocumentRouting(ownerId);
 
-        if (current.routing_rounds >= 3 || !candidates.length || candidates.length > 100) {
-          const reason = current.routing_rounds >= 3
-            ? current.selection_reason || "Automatic template selection remains unresolved after reassessment."
-            : !candidates.length ? "No eligible templates match the supplied tags. Select a template to continue." : "Too many templates match the supplied tags. Select a template to continue.";
+          if (!current) return null;
+          const candidates = await store.getRoutingCandidates(current.template_tags);
 
-          store.holdDocumentRouting({ jobId: ownerId, reason, evidence: current.evidence, updatedAt });
-          notify();
+          const exhausted = current.routing_rounds >= 3 && (!job.claim_token || !await store.processingRoundPending(ownerId, false));
 
-          return { done: true };
-        }
+          if (exhausted || !candidates.length || candidates.length > 100) {
+            const reason = exhausted
+              ? current.selection_reason || "Automatic template selection remains unresolved after reassessment."
+              : !candidates.length ? "No eligible templates match the supplied tags. Select a template to continue." : "Too many templates match the supplied tags. Select a template to continue.";
 
-        const { gateway, snapshot } = resolveModel("auto_template");
-        routing = await write(() => store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: snapshot }));
+            await store.holdDocumentRouting({ jobId: ownerId, reason, evidence: current.evidence, updatedAt });
 
-        if (!routing) return { done: true };
-        notify();
+            return null;
+          }
+
+          const resolved = await resolveModel("auto_template");
+          routing = await store.claimRoutingRound({ jobId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot, resume: Boolean(job.claim_token) });
+          sourceMetadata = routing ? await store.getProcessingSource(ownerId) : null;
+
+          return resolved.gateway;
+        });
+
+        await notify();
+
+        if (!routing || !gateway || !sourceMetadata) return { done: true };
         const projected = candidateMetadata(routing.candidates.map((c) => ({ id: c.id, name: c.name, description: c.description ?? "" })));
         const previous = routing.selection_reason ? feedback({ reason: routing.selection_reason, evidence: routing.evidence }) : undefined;
         const input: JsonObject = { candidates: projected, task: previous ? "Resolve the prior uncertainty using the attached source evidence" : "Choose the best fitting candidate for this document" };
 
         if (previous) input.previous = { ...previous };
 
-        return assessment(gateway, CLASSIFICATION_RULES, input, classificationSchema(projected.map((c) => c.id)), "document_classification", store.getProcessingSource(ownerId)!.source_mime_type);
+        return assessment(gateway, CLASSIFICATION_RULES, input, classificationSchema(projected.map((c) => c.id)), "document_classification", sourceMetadata.source_mime_type);
       }
 
       case "route/complete": {
@@ -326,34 +377,41 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         }
 
         const round = routing.routing_rounds;
-        await write(() => {
-          if (!store.recordRoutingAssessment({ jobId: ownerId, round, reason: result.reason, evidence: result.evidence, updatedAt })) return;
+        await write(async () => {
+          if (!await store.recordRoutingAssessment({ jobId: ownerId, round, reason: result.reason, evidence: result.evidence, updatedAt })) return;
 
           if (result.status === "selected" && result.template_id) {
-            if (!store.bindDocumentTemplate({ jobId: ownerId, templateId: result.template_id, expectedRound: round, updatedAt }))
-              store.recordRoutingAssessment({ jobId: ownerId, round, reason: "The selected template changed or no longer matches the supplied tags. Reassess the current candidates.", evidence: [], updatedAt });
-          } else if (result.status === "no_match") store.holdDocumentRouting({ jobId: ownerId, reason: result.reason, evidence: result.evidence, updatedAt });
+            if (!await store.bindDocumentTemplate({ jobId: ownerId, templateId: result.template_id, expectedRound: round, updatedAt }))
+              await store.recordRoutingAssessment({ jobId: ownerId, round, reason: "The selected template changed or no longer matches the supplied tags. Reassess the current candidates.", evidence: [], updatedAt });
+          } else if (result.status === "no_match") await store.holdDocumentRouting({ jobId: ownerId, reason: result.reason, evidence: result.evidence, updatedAt });
         });
-        notify();
+        await notify();
 
         return {};
       }
 
       case "split/claim": {
-        const current = store.getDocumentPacket(ownerId);
+        await sourcePath();
 
-        if (!current) return { done: true };
+        const gateway = await write(async () => {
+          const current = await store.getDocumentPacket(ownerId);
 
-        if (current.assessment_rounds >= 3) {
-          store.holdDocumentPacket({ packetId: ownerId, reason: current.reason || "Document boundaries remain uncertain after reassessment.", updatedAt });
+          if (!current) return null;
 
-          return { done: true };
-        }
+          if (current.assessment_rounds >= 3 && (!job.claim_token || !await store.processingRoundPending(ownerId, true))) {
+            await store.holdDocumentPacket({ packetId: ownerId, reason: current.reason || "Document boundaries remain uncertain after reassessment.", updatedAt });
 
-        const { gateway, snapshot } = resolveModel("split");
-        packet = await write(() => store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: snapshot }));
+            return null;
+          }
 
-        if (!packet) return { done: true };
+          const resolved = await resolveModel("split");
+          packet = await store.claimPacketRound({ packetId: ownerId, updatedAt, configurationSnapshot: resolved.snapshot, resume: Boolean(job.claim_token) });
+          sourceMetadata = packet ? await store.getProcessingSource(ownerId) : null;
+
+          return resolved.gateway;
+        });
+
+        if (!packet || !gateway) return { done: true };
 
         if (packet.selected_pages.length > 128) throw new Error("PDF selection exceeds automatic assessment limit");
         const previous = packet.reason ? feedback({ reason: packet.reason, evidence: packet.evidence }) : undefined;
@@ -395,11 +453,11 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         const round = packet.assessment_rounds;
 
-        const accepted = await write(() => {
-          if (!store.recordPacketAssessment({ packetId: ownerId, round, ...result, updatedAt }) || result.status !== "resolved") return null;
-          const current = store.getDocumentPacket(ownerId);
+        const accepted = await write(async () => {
+          if (!await store.recordPacketAssessment({ packetId: ownerId, round, ...result, updatedAt }) || result.status !== "resolved") return null;
+          const current = await store.getDocumentPacket(ownerId);
 
-          return current ? store.acceptDocumentPacketPlan({ packetId: ownerId, revision: current.plan_revision, expectedRound: round, groups: result.groups, exclusions: result.exclusions, updatedAt }) : null;
+          return current ? await store.acceptDocumentPacketPlan({ packetId: ownerId, revision: current.plan_revision, expectedRound: round, groups: result.groups, exclusions: result.exclusions, updatedAt }) : null;
         });
 
         if (accepted && !accepted.child_slots.length) await cleanup();
@@ -408,85 +466,119 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       }
 
       case "materialize/claim": {
-        packet = store.getDocumentPacket(ownerId);
+        packet = await store.getDocumentPacket(ownerId);
         children = packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
 
-        virtualChildren = Boolean(options.sourceFiles.createPdfView && !store.getProcessingSource(ownerId)?.retained_object_key);
 
-        return { source: await sourcePath(), groups: children.map((slot) => slot.pages), virtual: virtualChildren };
+        if (!children.length) return { groups: [] };
+
+        return { source: await sourcePath(), groups: children.map((slot) => slot.pages) };
       }
 
       case "materialize/complete": {
         const artifacts = payload.artifacts;
 
-        if (!virtualChildren && (!isJsonArray(artifacts) || artifacts.length !== children.length)) throw new Error("Invalid materialized children");
+        if (!isJsonArray(artifacts) || artifacts.length !== children.length) throw new Error("Invalid materialized children");
 
         for (let index = 0; index < children.length; index++) {
           signal.throwIfAborted();
           const slot = children[index]!;
-          let temporaryPath = "";
+          const artifact = artifacts[index];
 
-          if (!virtualChildren) {
-            const artifact = isJsonArray(artifacts) ? artifacts[index] : null;
+          if (!isString(artifact) || basename(artifact) !== artifact || !/^artifact-[a-zA-Z0-9]+$/.test(artifact)) throw new Error("Invalid child artifact");
+          const temporaryPath = join(directory, artifact);
+          const info = await stat(temporaryPath);
 
-            if (!isString(artifact) || basename(artifact) !== artifact || !/^artifact-[a-zA-Z0-9]+$/.test(artifact)) throw new Error("Invalid child artifact");
-            temporaryPath = join(directory, artifact);
-            const info = await stat(temporaryPath);
+          if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
 
-            if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
+          const packetSource = await store.getProcessingSource(ownerId);
+          const objects = options.sourceObjects;
+
+          // Child originals stay beside the packet's, so they never depend on a later settings change.
+          const destination = packetSource?.source_retained && packetSource.retained_object_key
+            ? await objects?.destinationOf(packetSource.retained_object_key, workspaceId)
+            : null;
+
+          const reuseOriginal = destination && destination.id === INSTALLATION_DESTINATION_ID && options.sourceFiles.referenceRetainedOriginal;
+          const artifactFile = Bun.file(temporaryPath);
+          signal.throwIfAborted();
+
+          const sourceFileKey = reuseOriginal
+            ? await reuseOriginal({ workspaceId, jobId: slot.job_id, temporaryPath, size: artifactFile.size })
+            : options.sourceFiles.newJobKey?.({ workspaceId, jobId: slot.job_id, extension: "pdf" }) ?? `workspaces/${workspaceId}/jobs/${slot.job_id}/source.pdf`;
+
+          const workingObjectKey = !reuseOriginal && objects ? options.sourceFiles.workingObjectKey?.(sourceFileKey) : undefined;
+
+          if (packetSource?.source_retained && packetSource.retained_object_key && !destination) {
+            throw new Error("Retained document storage unavailable");
           }
 
-          const sourceFileKey = `workspaces/${workspaceId}/jobs/${slot.job_id}/source.${virtualChildren ? "view" : "pdf"}`;
+          const retainedObjectKey = destination?.keyFor({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf" }) ?? null;
+          const uploads: NonNullable<Parameters<DocumentProcessingStore["reservePacketChildSource"]>[0]["uploads"]> = [];
 
-          if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey }))) continue;
-          let retainedObjectKey: string | null = null;
+          if (workingObjectKey) uploads.push({ objectKey: workingObjectKey, destinationId: INSTALLATION_DESTINATION_ID, byteSize: info.size });
+
+          if (destination && retainedObjectKey) uploads.push({ objectKey: retainedObjectKey, destinationId: destination.id, byteSize: info.size });
+
+          // Start each bounded PUT while its manifest still has ample late-write grace.
+          const uploadDeadline = performance.now() + 5 * 60_000;
+
+          const assertUploadWindow = () => {
+            signal.throwIfAborted();
+
+            if (performance.now() >= uploadDeadline) throw new Error("Packet child Source upload window expired");
+          };
+
+          const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey };
+
+          if (!await write(() => store.reservePacketChildSource({
+            ...reservation, expectedSourceFileKey: slot.source_file_key, updatedAt: now(), uploads,
+          }))) continue;
           let accepted = false;
 
           try {
-            if (virtualChildren) await options.sourceFiles.createPdfView!({ workspaceId, jobId: slot.job_id, sourceFileKey: store.getProcessingSource(ownerId)!.source_file_key, pages: slot.pages });
-            else if (options.sourceFiles.promoteTemporary) await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath });
-            else await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes: await Bun.file(temporaryPath).arrayBuffer() });
-            signal.throwIfAborted();
+            if (!reuseOriginal) {
+              if (options.sourceFiles.promoteTemporary) {
+                assertUploadWindow();
+                await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
+              } else {
+                const bytes = await artifactFile.arrayBuffer();
+                assertUploadWindow();
+                await options.sourceFiles.write({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", bytes, destinationKey: sourceFileKey });
+              }
+            }
 
-            if (store.getDocumentPacketChild(ownerId, slot.job_id)?.state !== "reserved") continue;
-            const packetSource = store.getProcessingSource(ownerId);
+            if (destination && retainedObjectKey) {
+              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open?.(sourceFileKey);
 
-            if (packetSource?.source_retained && packetSource.retained_object_key) {
-              const objects = options.sourceObjects;
-              // Child originals stay beside the packet's, so they never depend on a later settings change.
-              const destination = objects?.destinationOf(packetSource.retained_object_key);
-
-              if (!objects || !destination) throw new Error("Retained document storage unavailable");
-              retainedObjectKey = destination.keyFor({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf" });
-              const file = Bun.file(join(options.stateDirectory, "source-files", sourceFileKey));
-              objects.manifest.prepare({ objectKey: retainedObjectKey, destinationId: destination.id, workspaceId, ownerKind: "job", ownerId: slot.job_id, byteSize: file.size });
-
-              if (!await write(() => store.reservePacketChildSource({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey }))) continue;
+              if (!file) throw new Error("Working document Source is missing");
+              assertUploadWindow();
               await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
             }
 
-            signal.throwIfAborted();
-            const queued = await write(() => store.materializePacketChild({ packetId: ownerId, jobId: slot.job_id, sourceFileKey, sourceFilePageCount: slot.pages.length, retainedObjectKey, updatedAt: now() }));
-            accepted = Boolean(queued || store.getExtractionJobSummary(slot.job_id));
+            assertUploadWindow();
+            const publication = { ...reservation, sourceFilePageCount: slot.pages.length, updatedAt: now() };
+            const queued = await write(() => store.materializePacketChild(workingObjectKey ? { ...publication, workingObjectKey } : publication));
+            accepted = Boolean(queued);
 
             if (!accepted) continue;
 
-            if (retainedObjectKey) {
-              try { options.sourceObjects!.manifest.link({ objectKey: retainedObjectKey }); } catch { /* Reconciliation links accepted originals. */ }
-            }
-
-            notify(slot.job_id);
+            await notify(slot.job_id);
 
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
           } finally {
             if (!accepted) {
-              if (retainedObjectKey) options.sourceObjects?.manifest.markDeleting({ objectKey: retainedObjectKey });
-              await options.sourceFiles.delete(sourceFileKey).catch(() => {});
+              for (const { objectKey } of uploads) await objects?.manifest.markDeleting({ objectKey, workspaceId });
+
+              // Legacy stores can reuse the same path. Never unlink a queued child's bytes.
+              if (options.sourceFiles.newJobKey || !await store.getExtractionJobSummary(slot.job_id)) {
+                await options.sourceFiles.delete(sourceFileKey).catch(() => {});
+              }
             }
           }
         }
 
-        if (await write(() => store.finishPacketMaterialization({ packetId: ownerId, updatedAt: now() }))) await cleanup();
+        if (await write(async () => await store.finishPacketMaterialization({ packetId: ownerId, updatedAt: now() }))) await cleanup();
 
         return {};
       }
@@ -494,26 +586,37 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "extract/claim": {
         // Resolve the configuration first so the claim and model record share one
         // commit; a configuration failure still surfaces after the claim, as before.
-        let resolved: ReturnType<typeof resolveModel> | null = null;
+        const claim = await write(async () => {
+          let resolved: Awaited<ReturnType<typeof resolveModel>> | null = null;
 
-        try { resolved = resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
+          try { resolved = await resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
 
-        let recorded = false;
+          const claimInput: Parameters<typeof store.claimExtractionJobForProcessing>[0] = { jobId: ownerId, attempt, claimedAt: updatedAt };
 
-        claimed = await write(() => {
-          const current = store.claimExtractionJobForProcessing({ jobId: ownerId, attempt, claimedAt: updatedAt });
+          if (job.claim_token) claimInput.claimToken = job.claim_token;
 
-          if (current && resolved)
-            recorded = store.recordExtractionJobModel({ jobId: ownerId, attempt, configurationRevision: resolved.snapshot.revision, modelName: resolved.gateway.model_name, route: getModelGatewayRouteLabel(resolved.gateway) });
+          if (resolved) {
+            claimInput.model = {
+              configurationRevision: resolved.snapshot.revision,
+              modelName: resolved.gateway.model_name,
+              route: getModelGatewayRouteLabel(resolved.gateway),
+            };
+          }
 
-          return current;
+          const current = await store.claimExtractionJobForProcessing(claimInput);
+
+          if (!current) return null;
+          sourceMetadata = await store.getProcessingSource(ownerId);
+
+          return { current, resolved };
         });
 
-        if (!claimed) return { done: true };
-        notify();
-        const { gateway } = resolved ?? resolveModel("extraction");
+        if (!claim) return { done: true };
+        claimed = claim.current;
+        await notify();
+        const { gateway } = claim.resolved ?? await resolveModel("extraction");
 
-        if (!recorded) return { done: true };
+        if (!claim.resolved) return { done: true };
         const marker = newId("source");
 
         return { ...await descriptor(gateway, buildExtractionRequest(gateway, claimed.fields, claimed.source_mime_type, [{ type: "text", text: marker }]), claimed.source_mime_type, marker) };
@@ -524,8 +627,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         const results = normalizeModelResults(claimed.fields, parseExtractionContent(readRunResultContent(body)));
         outcome("success");
 
-        if (await write(() => store.completeExtractionJob({ jobId: ownerId, attempt, completedAt: updatedAt, modelName: model!.modelName, route: model!.route, results }))) {
-          notify();
+        if (await write(async () => await store.completeExtractionJob({ jobId: ownerId, attempt, completedAt: updatedAt, modelName: model!.modelName, route: model!.route, results }))) {
+          await notify();
 
           try { options.completed?.(workspaceId); }
           catch { /* Diagnostics cannot change processing outcomes. */ }
@@ -558,7 +661,9 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         if (!receiptObserver) throw new Error("Unknown accounting receipt");
         const usage = decodeReceiptUsage(payload);
 
-        await write(() => receiptObserver.finished(id, usage));
+        // A paid call can settle after its processing lease expired. Only
+        // document mutations need the lease, and the receipt update is idempotent.
+        await receiptObserver.finished(id, usage);
         receipts.delete(id);
 
         return {};
@@ -568,37 +673,75 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         const failure = isJsonObject(payload.failure) ? payload.failure : {};
         const message = isString(failure.message) ? failure.message : "Document processing failed";
 
-        if (modelCallStarted) outcome(failure.status === 429 ? "throttled" : /timed out|timeout/i.test(message) ? "timeout" : "failed");
-
         const stage = isString(payload.stage) && payload.stage ? payload.stage : currentStage;
 
         // Nothing was claimed: interrupt the run so durable recovery retries it.
         if (!stage) throw new Error("Document processing interrupted before a stage was claimed");
 
-        if (stage === "route") store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
-        else if (job.kind === "packet") {
-          const current = store.getDocumentPacket(ownerId);
+        if (failure.code === "source_storage_unavailable") {
+          // The queue's normal recovery schedules the deferred stage. Retrying a child PUT
+          // starts a fresh reservation, and a read outage doesn't spend a model attempt.
+          await write(() => store.deferSourceStorageRetry({
+            ownerId, packet: job.kind === "packet", attempt, claimed: Boolean(claimed), retryDelayMs: 30_000,
+          }));
 
-          if (current?.plan_accepted) store.failDocumentPacket({ packetId: ownerId, reason: message, updatedAt });
-          else store.holdDocumentPacket({ packetId: ownerId, reason: message, updatedAt });
-        } else if (claimed) {
-          if (failure.retryable === true && attempt < (options.maxAttempts ?? EXTRACTION_MAX_ATTEMPTS)) {
-            const delay = extractionRetryDelay(attempt, options.retryDelayMs, isNumber(failure.retry_after_ms) ? failure.retry_after_ms : 0, options.maxRetryDelayMs ?? Math.max(options.retryDelayMs, 60000), options.random);
-            const nextRetryAt = new Date(Date.parse(updatedAt) + delay).toISOString();
-
-            if (store.requeueExtractionJob({ jobId: ownerId, attempt, requeuedAt: updatedAt, errorCode: "model_gateway_retry", errorMessage: message, ...model, nextRetryAt }))
-              await options.schedule({ ...job, attempt: attempt + 1, not_before: nextRetryAt, enqueued_at: updatedAt });
-          } else {
-            const errorCode = isString(failure.code) ? failure.code : failure.retryable === true ? "retry_exhausted" : "processing_error";
-            const failed = store.failExtractionJob({ jobId: ownerId, attempt, failedAt: updatedAt, errorCode, errorMessage: message, ...model });
-
-            if (failed) {
-              options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: claimed.source_mime_type, errorCode, fieldCount: claimed.fields.length });
-            }
-          }
+          return {};
         }
 
-        notify();
+        if (modelCallStarted) outcome(failure.status === 429 ? "throttled" : /timed out|timeout/i.test(message) ? "timeout" : "failed");
+
+        const failureOutcome = await write(async () => {
+          if (stage === "route") {
+            if (failure.code === "missing_source_file") {
+              await store.failQueuedExtractionJob({ jobId: ownerId, errorCode: failure.code, errorMessage: message, failedAt: updatedAt });
+            } else {
+              await store.holdDocumentRouting({ jobId: ownerId, reason: message, updatedAt });
+            }
+
+            return null;
+          }
+
+          if (job.kind === "packet") {
+            const current = await store.getDocumentPacket(ownerId);
+
+            if (!current || !["queued", "processing", "materializing"].includes(current.status)) return null;
+            const errorCode = failure.code === "missing_source_file" ? failure.code : "packet_processing_failed";
+
+            if (errorCode === "missing_source_file" || current.plan_accepted) {
+              await store.failDocumentPacket({ packetId: ownerId, reason: message, errorCode, expectedStatus: current.status, updatedAt });
+            } else {
+              await store.holdDocumentPacket({ packetId: ownerId, reason: message, updatedAt });
+            }
+
+            return null;
+          }
+
+          if (!claimed) return null;
+
+          if (failure.retryable === true && attempt < (options.maxAttempts ?? EXTRACTION_MAX_ATTEMPTS)) {
+            const delay = extractionRetryDelay(attempt, options.retryDelayMs, isNumber(failure.retry_after_ms) ? failure.retry_after_ms : 0, options.maxRetryDelayMs ?? Math.max(options.retryDelayMs, 60000), options.random);
+
+            const nextRetryAt = await store.requeueExtractionJob({
+              jobId: ownerId, attempt, requeuedAt: updatedAt, errorCode: "model_gateway_retry", errorMessage: message, ...model, retryDelayMs: delay,
+            });
+
+            return nextRetryAt ? { nextRetryAt } : null;
+          }
+
+          const errorCode = isString(failure.code) ? failure.code : failure.retryable === true ? "retry_exhausted" : "processing_error";
+          const failed = await store.failExtractionJob({ jobId: ownerId, attempt, failedAt: updatedAt, errorCode, errorMessage: message, ...model });
+
+          return failed ? { errorCode, job: claimed } : null;
+        });
+
+        if (failureOutcome?.nextRetryAt) {
+          await options.schedule({ ...job, attempt: attempt + 1, not_before: failureOutcome.nextRetryAt, enqueued_at: updatedAt });
+        } else if (failureOutcome?.job) {
+          const { job: failed, errorCode } = failureOutcome;
+          options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: failed.template_id, templateVersion: failed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: failed.source_mime_type, errorCode, fieldCount: failed.fields.length });
+        }
+
+        await notify();
 
         return {};
       }
@@ -622,7 +765,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       // Usage and valid results share one commit. Invalid results still account
       // for the paid attempt; accounting failure must never trigger a new call.
       if (pendingUsage) {
-        try { await write(() => {}); }
+        try {
+          await receiptObserver.finished(id, pendingUsage.usage);
+          receipts.delete(id);
+        }
         catch { /* The durable receipt remains explicitly unknown. */ }
 
         pendingUsage = null;

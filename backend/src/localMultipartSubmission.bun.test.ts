@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { HttpError } from "./lib/http";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("multipart submission streams the document to a promotable temporary file", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-multipart-"));
@@ -72,7 +72,7 @@ test("multipart submission rejects duplicate fields and oversized files without 
 
       if (!(failure instanceof HttpError)) throw new Error("Expected an HTTP submission error");
       expect(failure.code).toBe(scenario === "duplicate" ? "invalid_multipart" : "source_file_too_large");
-      const temporaryFiles = await readdir(join(stateDirectory, "temporary", "submissions")).catch(() => []);
+      const temporaryFiles = await readdir(join(stateDirectory, "scratch", "active", "submissions")).catch(() => []);
       expect(temporaryFiles).toEqual([]);
     } finally {
       await rm(stateDirectory, { recursive: true, force: true });
@@ -109,7 +109,7 @@ test("multipart Source size accepts the exact boundary and rejects boundary plus
         ).rejects.toMatchObject({ status: 400, code: "source_file_too_large" });
       }
 
-      const temporaryFiles = await readdir(join(stateDirectory, "temporary", "submissions")).catch(() => []);
+      const temporaryFiles = await readdir(join(stateDirectory, "scratch", "active", "submissions")).catch(() => []);
       expect(temporaryFiles).toEqual([]);
     } finally {
       await rm(stateDirectory, { recursive: true, force: true });
@@ -181,7 +181,7 @@ test.each(["before parsing", "during directory initialization", "after a partial
       controller.abort();
       expect((await withinDeadline(outcome)).error).toMatchObject({ status: 400, code: "submission_aborted" });
       expect(bodyCancelled).toBe(true);
-      const temporaryFiles = await readdir(join(stateDirectory, "temporary", "submissions")).catch(() => []);
+      const temporaryFiles = await readdir(join(stateDirectory, "scratch", "active", "submissions")).catch(() => []);
       expect(temporaryFiles).toEqual([]);
     } finally {
       // A lost abort must fail the assertion without leaving the test process hung.
@@ -197,7 +197,7 @@ test.each(["before parsing", "during directory initialization", "after a partial
 );
 
 async function waitForPartialSourceFile(stateDirectory: string): Promise<void> {
-  const directory = join(stateDirectory, "temporary", "submissions");
+  const directory = join(stateDirectory, "scratch", "active", "submissions");
   const deadline = Date.now() + 1500;
 
   while (Date.now() < deadline) {

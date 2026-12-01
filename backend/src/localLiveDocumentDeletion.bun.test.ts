@@ -1,28 +1,29 @@
+import { createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
 import { createLocalAuth } from "./localAuth";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
-import { openLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
 test("live Document deletion aborts and drains only its target job before erasure", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-live-document-delete-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-live-document-delete-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -51,13 +52,13 @@ test("live Document deletion aborts and drains only its target job before erasur
 
     const user = await readUserResponse(signUp);
 
-    const workspace = workspaceControl.listAcceptedWorkspaces({
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: user.user.id,
       userName: user.user.name,
-    })[0]!;
+    }))[0]!;
 
     const sourceFileKeys = await createJobs({ sourceFiles, stateDirectory, workspaceId: workspace.id });
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
 
     const application = createLocalApplication({
       auth,
@@ -128,9 +129,9 @@ test("live Document deletion aborts and drains only its target job before erasur
     const store = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
 
     try {
-      expect(store.getExtractionJob("job_processing")).toBeNull();
-      expect(store.getExtractionJob("job_queued")).toBeNull();
-      expect(store.getExtractionJob("job_unrelated")).toEqual(expect.objectContaining({ status: "completed" }));
+      expect(await store.getExtractionJob("job_processing")).toBeNull();
+      expect(await store.getExtractionJob("job_queued")).toBeNull();
+      expect(await store.getExtractionJob("job_unrelated")).toEqual(expect.objectContaining({ status: "completed" }));
     } finally {
       store.close();
     }
@@ -140,7 +141,7 @@ test("live Document deletion aborts and drains only its target job before erasur
       "completed",
     ]);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
@@ -160,10 +161,10 @@ async function createJobs({
     unrelated: await writeSource(sourceFiles, workspaceId, "job_unrelated", 3),
   };
 
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -176,7 +177,7 @@ async function createJobs({
       ["job_queued", sourceFileKeys.queued],
       ["job_unrelated", sourceFileKeys.unrelated],
     ]) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "tpl_invoice",
         templateVersion: 1,

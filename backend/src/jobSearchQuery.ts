@@ -1,6 +1,7 @@
 import { COST_STAGE_IDS, type ProcessingCostStage } from "../../shared/processingCosts";
 import type { JobStatus } from "../../shared/documentStatuses";
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { readPostgresSearchCatalog, readPostgresSearchFields } from "./jobFieldValueIndex";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 import {
   conditionLeaves,
@@ -67,7 +68,7 @@ export type JobSearchHit = {
 
 export type JobSearchResult = { jobs: JobSearchHit[]; total: number; total_capped: boolean; has_more: boolean };
 
-type Clause = { sql: string; parameters: SQLQueryBindings[] };
+type Clause = { sql: string; parameters: Array<string | number | boolean | null> };
 
 type ResolvedCondition = FieldCondition & { data_type: string; field_name: string; type: SearchValueType };
 
@@ -80,11 +81,6 @@ function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
 
-function ftsPhrase(value: string): string {
-  return `"${value.replaceAll('"', '""')}"`;
-}
-
-/** Trigram matching needs three characters; shorter terms use the literal check alone. */
 function usesTrigrams(term: string): boolean {
   return [...term].length >= 3;
 }
@@ -198,19 +194,17 @@ function conditionClause(condition: ResolvedCondition): Clause {
  * Plain words match the document name, the job ID or any extracted text value, literally. Terms of
  * one or two characters match only the name and ID: the trigram index can't narrow them, and a
  * literal scan of every stored value would grow with the whole Workspace.
- * Name matching folds ASCII case only (SQLite `LOWER`), as `GET /v1/jobs` does.
+ * Name matching folds ASCII case only, as `GET /v1/jobs` does.
  */
-function textClause(term: string): Clause {
+function postgresTextClause(term: string): Clause {
   const pattern = `%${escapeLike(term)}%`;
-  const literal = "(LOWER(COALESCE(j.source_name, '')) LIKE ? ESCAPE '\\' OR LOWER(j.id) LIKE ? ESCAPE '\\')";
+  const literal = `(LOWER(j.source_name COLLATE "C") LIKE ? ESCAPE '\\' OR LOWER(j.id COLLATE "C") LIKE ? ESCAPE '\\')`;
 
   if (!usesTrigrams(term)) return { sql: literal, parameters: [pattern, pattern] };
 
   return {
-    sql: `((j.rowid IN (SELECT rowid FROM job_search WHERE job_search MATCH ?) AND ${literal})
-      OR j.id IN (SELECT v.job_id FROM job_field_values v WHERE v.rowid IN
-        (SELECT rowid FROM job_field_value_search WHERE job_field_value_search MATCH ?) AND v.text_norm LIKE ? ESCAPE '\\'))`,
-    parameters: [ftsPhrase(term), pattern, pattern, ftsPhrase(term), pattern],
+    sql: `(${literal} OR j.id IN (SELECT v.job_id FROM job_field_values v WHERE v.text_norm LIKE ? ESCAPE '\\'))`,
+    parameters: [pattern, pattern, pattern],
   };
 }
 
@@ -218,8 +212,8 @@ function textClause(term: string): Clause {
  * A share of the packet's split, by the rule in `documentCosts` (localModelCosts.ts) and `allocateCost`:
  * split × (document pages / packet pages), unrounded. Only a document with a packet lineage has one.
  */
-const SPLIT_SHARE = `(SELECT COALESCE((SELECT SUM(c.amount) FROM model_call_costs c WHERE c.owner_id = p.id AND c.stage = 'split'), 0)
-    * (CAST(json_array_length(r.source_pages) AS REAL) / json_array_length(p.selected_pages))
+const splitShare = (pageRatio: string) => `(SELECT COALESCE((SELECT SUM(c.amount) FROM model_call_costs c WHERE c.owner_id = p.id AND c.stage = 'split'), 0)
+    * (${pageRatio})
   FROM document_routing r JOIN document_packets p ON p.id = r.parent_packet_id WHERE r.job_id = j.id)`;
 
 const HAS_LINEAGE = `EXISTS (SELECT 1 FROM document_routing r JOIN document_packets p ON p.id = r.parent_packet_id
@@ -234,36 +228,35 @@ const ownedStage = (stage: ProcessingCostStage) =>
  * the document came from a packet, then added in stage order. It is rounded to 10 decimal places so
  * floating-point noise from summing (0.01 + 0.02) can't decide a comparison with a typed amount.
  */
-const stageCosts = COST_STAGE_IDS.map((stage) =>
-  stage === "split" ? `CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${SPLIT_SHARE}, 0) ELSE ${ownedStage(stage)} END` : ownedStage(stage),
-);
+const stageCosts = (pageRatio: string) => COST_STAGE_IDS.map((stage) =>
+  stage === "split" ? `CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${splitShare(pageRatio)}, 0) ELSE ${ownedStage(stage)} END` : ownedStage(stage),
+).join(" + ");
 
-const DOCUMENT_COST = `ROUND(0.0 + ${stageCosts.join(" + ")}, 10)`;
 
-function costClause(cost: CostCondition): Clause {
+function costClause(cost: CostCondition, amount: string): Clause {
   switch (cost.op) {
     case "eq":
-      return { sql: `${DOCUMENT_COST} = ?`, parameters: [cost.value] };
+      return { sql: `${amount} = ?`, parameters: [cost.value] };
     case "gt":
-      return { sql: `${DOCUMENT_COST} > ?`, parameters: [cost.value] };
+      return { sql: `${amount} > ?`, parameters: [cost.value] };
     case "gte":
-      return { sql: `${DOCUMENT_COST} >= ?`, parameters: [cost.value] };
+      return { sql: `${amount} >= ?`, parameters: [cost.value] };
     case "lt":
-      return { sql: `${DOCUMENT_COST} < ?`, parameters: [cost.value] };
+      return { sql: `${amount} < ?`, parameters: [cost.value] };
     case "lte":
-      return { sql: `${DOCUMENT_COST} <= ?`, parameters: [cost.value] };
+      return { sql: `${amount} <= ?`, parameters: [cost.value] };
     case "between":
-      return { sql: `${DOCUMENT_COST} BETWEEN ? AND ?`, parameters: [cost.value, cost.value2 ?? cost.value] };
+      return { sql: `${amount} BETWEEN ? AND ?`, parameters: [cost.value, cost.value2 ?? cost.value] };
   }
 }
 
 /** One member of the filter's conditions; groups become a bracketed AND or OR of their members. */
-function searchConditionClause(condition: SearchCondition, catalog: JobSearchInput["catalog"]): Clause {
-  if (isCostTerm(condition)) return costClause(condition.cost);
+function searchConditionClause(condition: SearchCondition, catalog: JobSearchInput["catalog"], amount: string): Clause {
+  if (isCostTerm(condition)) return costClause(condition.cost, amount);
 
   if (!isConditionGroup(condition)) return conditionClause(resolveCondition(condition, catalog));
   const { any, members } = groupMembers(condition);
-  const clauses = members.map((member) => searchConditionClause(member, catalog));
+  const clauses = members.map((member) => searchConditionClause(member, catalog, amount));
 
   return {
     sql: clauses.map((clause) => `(${clause.sql})`).join(any ? " OR " : " AND "),
@@ -276,19 +269,25 @@ function computesCost(condition: SearchCondition): boolean {
   return conditionLeaves([condition]).some(isCostTerm);
 }
 
+const POSTGRES_DOCUMENT_COST = `ROUND((0.0 + ${stageCosts(
+  "jsonb_array_length(r.source_pages::jsonb)::double precision / jsonb_array_length(p.selected_pages::jsonb)",
+)})::numeric, 10)::double precision`;
+
 function filterClauses(filter: DocumentSearchFilter, catalog: JobSearchInput["catalog"]): Clause[] {
   const clauses: Clause[] = [];
+  const list = "SELECT jsonb_array_elements_text(?::jsonb)";
+  const amount = POSTGRES_DOCUMENT_COST;
 
-  if (filter.text) clauses.push(textClause(normalizeSearchText(filter.text)));
+  if (filter.text) {
+    const term = normalizeSearchText(filter.text);
+    clauses.push(postgresTextClause(term));
+  }
 
   if (filter.statuses?.length)
-    clauses.push({ sql: "j.status IN (SELECT value FROM json_each(?))", parameters: [JSON.stringify(filter.statuses)] });
+    clauses.push({ sql: `j.status IN (${list})`, parameters: [JSON.stringify(filter.statuses)] });
 
   if (filter.template_ids?.length)
-    clauses.push({
-      sql: "j.template_id IN (SELECT value FROM json_each(?))",
-      parameters: [JSON.stringify(filter.template_ids)],
-    });
+    clauses.push({ sql: `j.template_id IN (${list})`, parameters: [JSON.stringify(filter.template_ids)] });
 
   if (filter.uploaded_from)
     clauses.push({ sql: "j.created_at >= ?", parameters: [`${filter.uploaded_from}T00:00:00.000Z`] });
@@ -301,9 +300,9 @@ function filterClauses(filter: DocumentSearchFilter, catalog: JobSearchInput["ca
   const conditions = filter.conditions ?? [];
 
   for (const condition of conditions.filter((member) => !computesCost(member)))
-    clauses.push(searchConditionClause(condition, catalog));
+    clauses.push(searchConditionClause(condition, catalog, amount));
 
-  for (const condition of conditions.filter(computesCost)) clauses.push(searchConditionClause(condition, catalog));
+  for (const condition of conditions.filter(computesCost)) clauses.push(searchConditionClause(condition, catalog, amount));
 
   return clauses;
 }
@@ -345,13 +344,12 @@ function display(row: StoredMatchRow): string | null {
 const MATCH_COLUMNS = `v.job_id, v.template_id, v.field_id, v.field_name, v.data_type, v.value_state,
   v.text_value, v.num_value, v.date_value, v.bool_value`;
 
-function readMatches(
-  database: Database,
+function formatMatches(
   page: PageRow[],
   conditions: ResolvedCondition[],
-  term: string | null,
-): Map<string, FieldSearchMatch[]> {
-  const jobIds = JSON.stringify(page.map((job) => job.job_id));
+  fieldRows: StoredMatchRow[],
+  textRows: StoredMatchRow[],
+) {
   const matches = new Map<string, FieldSearchMatch[]>(page.map((job) => [job.job_id, []]));
   const fields = new Map<string, ResolvedCondition>();
 
@@ -360,14 +358,7 @@ function readMatches(
   if (fields.size) {
     const stored = new Map<string, StoredMatchRow>();
 
-    const rows = database
-      .query<StoredMatchRow, SQLQueryBindings[]>(
-        `SELECT ${MATCH_COLUMNS} FROM job_field_values v
-         WHERE v.job_id IN (SELECT value FROM json_each(?)) AND v.field_id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(jobIds, JSON.stringify([...new Set(conditions.map((condition) => condition.field_id))]));
-
-    for (const row of rows) stored.set(`${row.job_id}\u0000${row.field_id}`, row);
+    for (const row of fieldRows) stored.set(`${row.job_id}\u0000${row.field_id}`, row);
 
     for (const job of page) {
       for (const field of fields.values()) {
@@ -387,20 +378,11 @@ function readMatches(
     }
   }
 
-  if (term) {
-    const rows = database
-      .query<StoredMatchRow, SQLQueryBindings[]>(
-        `SELECT ${MATCH_COLUMNS} FROM job_field_values v
-         LEFT JOIN template_fields f ON f.template_id = v.template_id AND f.version = v.template_version AND f.field_id = v.field_id
-         WHERE v.job_id IN (SELECT value FROM json_each(?)) AND v.text_norm LIKE ? ESCAPE '\\'
-         ORDER BY v.job_id, f.position, v.field_id`,
-      )
-      .all(jobIds, `%${escapeLike(term)}%`);
-
+  if (textRows.length) {
     const matched = new Set<string>();
 
     // Rows arrive in field order, so the first row per job is its first matching text field.
-    for (const row of rows) {
+    for (const row of textRows) {
       if (matched.has(row.job_id)) continue;
       matched.add(row.job_id);
       const list = matches.get(row.job_id)!;
@@ -424,19 +406,43 @@ function readMatches(
  * One page of jobs matching every member of the filter, newest first, with a capped total.
  * Conditions and plain words are answered from the field value index; result payloads are never read.
  */
-export function searchJobs(database: Database, input: JobSearchInput): JobSearchResult {
-  const conditions = conditionLeaves(input.filter.conditions)
-    .filter(isFieldCondition)
-    .map((condition) => resolveCondition(condition, input.catalog));
+function numberParameters(sql: string) {
+  let position = 0;
 
-  const clauses = filterClauses(input.filter, input.catalog);
+  return sql.replaceAll("?", () => `$${++position}`);
+}
+
+async function readPostgresMatches(db: PostgresDatabase, page: PageRow[], conditions: ResolvedCondition[], term: string | null) {
+  const jobIds = page.map((row) => row.job_id);
+
+  const fieldRows = conditions.length
+    ? await db.all<StoredMatchRow>(
+        `SELECT ${MATCH_COLUMNS} FROM job_field_values v WHERE v.job_id = ANY($1) AND v.field_id = ANY($2)`,
+        jobIds, [...new Set(conditions.map((condition) => condition.field_id))],
+      )
+    : [];
+
+  const textRows = term
+    ? await db.all<StoredMatchRow>(
+        `SELECT ${MATCH_COLUMNS} FROM job_field_values v LEFT JOIN template_fields f
+         ON (f.workspace_id, f.template_id, f.version, f.field_id) = (v.workspace_id, v.template_id, v.template_version, v.field_id)
+         WHERE v.job_id = ANY($1) AND v.text_norm LIKE $2 ESCAPE '\\'
+         ORDER BY v.job_id, f.position NULLS FIRST, v.field_id`,
+        jobIds, `%${escapeLike(term)}%`,
+      )
+    : [];
+
+  return formatMatches(page, conditions, fieldRows, textRows);
+}
+
+async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): Promise<JobSearchResult> {
+  const clauses = [{ sql: "NOT j.deletion_requested", parameters: [] }, ...filterClauses(input.filter, input.catalog)];
   const filtered = combine(clauses);
 
-  const { count } = database
-    .query<{ count: number }, SQLQueryBindings[]>(
-      `SELECT COUNT(*) AS count FROM (SELECT 1 FROM jobs j${filtered.sql} LIMIT ?)`,
-    )
-    .get(...filtered.parameters, input.countCap + 1)!;
+  const totals = await db.get<{ count: number }>(
+    numberParameters(`SELECT COUNT(*)::integer AS count FROM (SELECT 1 FROM jobs j${filtered.sql} LIMIT ?) matches`),
+    ...filtered.parameters, input.countCap + 1,
+  );
 
   const paged = combine([
     ...clauses,
@@ -445,39 +451,47 @@ export function searchJobs(database: Database, input: JobSearchInput): JobSearch
       : []),
   ]);
 
-  const rows = database
-    .query<PageRow, SQLQueryBindings[]>(
-      `SELECT j.id AS job_id, j.status, j.created_at, j.template_id FROM jobs j${paged.sql}
-       ORDER BY j.created_at DESC, j.id DESC LIMIT ?`,
-    )
-    .all(...paged.parameters, input.limit + 1);
+  const rows = await db.all<PageRow>(
+    numberParameters(`SELECT j.id AS job_id, j.status, j.created_at, j.template_id FROM jobs j${paged.sql}
+     ORDER BY j.created_at DESC, j.id DESC LIMIT ?`),
+    ...paged.parameters, input.limit + 1,
+  );
 
   const page = rows.slice(0, input.limit);
-  const text = input.filter.text ? normalizeSearchText(input.filter.text) : null;
-  // Short terms never match values, so there is no matching field to report.
-  const term = text && usesTrigrams(text) ? text : null;
-  const matches = input.withMatches ? readMatches(database, page, conditions, term) : new Map<string, FieldSearchMatch[]>();
+  const count = totals?.count ?? 0;
   const names = new Map<string, string>();
+  let matches = new Map<string, FieldSearchMatch[]>();
 
-  if (input.withMatches) {
-    const templateIds = [...new Set(page.flatMap((job) => (job.template_id ? [job.template_id] : [])))];
+  if (input.withMatches && page.length) {
+    const conditions = conditionLeaves(input.filter.conditions)
+      .filter(isFieldCondition)
+      .map((condition) => resolveCondition(condition, input.catalog));
 
-    for (const template of database
-      .query<{ id: string; name: string }, SQLQueryBindings[]>(
-        "SELECT id, name FROM templates WHERE id IN (SELECT value FROM json_each(?))",
-      )
-      .all(JSON.stringify(templateIds)))
+    const text = input.filter.text ? normalizeSearchText(input.filter.text) : null;
+    matches = await readPostgresMatches(db, page, conditions, text && usesTrigrams(text) ? text : null);
+
+    const ids = [...new Set(page.flatMap((job) => job.template_id ? [job.template_id] : []))];
+
+    for (const template of await db.all<{ id: string; name: string }>("SELECT id, name FROM templates WHERE id = ANY($1)", ids)) {
       names.set(template.id, template.name);
+    }
   }
 
   return {
     jobs: page.map((job) => ({
-      ...job,
-      template_name: job.template_id ? (names.get(job.template_id) ?? null) : null,
-      matches: matches.get(job.job_id) ?? [],
+      ...job, template_name: job.template_id ? (names.get(job.template_id) ?? null) : null, matches: matches.get(job.job_id) ?? [],
     })),
     total: Math.min(count, input.countCap),
     total_capped: count > input.countCap,
     has_more: rows.length > input.limit,
+  };
+}
+
+export function createPostgresJobSearchStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  return {
+    getSearchFields: () => workspace.transaction(async (client) => ({ templates: await readPostgresSearchFields(postgresDatabase(client)) })),
+    getSearchCatalog: () => workspace.transaction((client) => readPostgresSearchCatalog(postgresDatabase(client))),
+    searchExtractionJobs: (input: JobSearchInput) =>
+      workspace.transaction((client) => searchPostgresJobs(postgresDatabase(client), input)),
   };
 }

@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { PostgresDatabase } from "./postgresConnection";
 
 export type SubmittedSourceFile = {
   sourceFileKey: string;
@@ -18,18 +18,22 @@ export type SubmittedSourceFile = {
 export const RETAINED_SOURCE_AVAILABLE_SQL = "s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL)";
 
 /** Called inside the transaction that accepts the owning Document or packet. */
-export function insertSubmittedSourceFile(database: Database, ownerId: string, source: SubmittedSourceFile): void {
-  database.query(
-    `INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, deleted_at, retained, retained_key)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-  ).run(
-    source.sourceFileKey,
-    ownerId,
-    source.sourceMimeType,
-    source.sourceName,
-    source.sourceFilePageCount,
-    source.submittedAt,
-    Number(Boolean(source.sourceRetained || source.retainedObjectKey)),
-    source.retainedObjectKey ?? null,
+export function insertPostgresSubmittedSourceFile(db: PostgresDatabase, ownerId: string, source: SubmittedSourceFile) {
+  return db.run(
+    `INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, retained, retained_key)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    source.sourceFileKey, ownerId, source.sourceMimeType, source.sourceName, source.sourceFilePageCount,
+    source.submittedAt, Number(Boolean(source.sourceRetained || source.retainedObjectKey)), source.retainedObjectKey ?? null,
+  );
+}
+
+export function upsertPostgresSourceDeletionIntent(
+  db: PostgresDatabase,
+  { job_id, source_file_key, retained_object_key }: { job_id: string; source_file_key: string; retained_object_key: string | null },
+) {
+  return db.run(
+    `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key) VALUES ($1, $2, $3)
+     ON CONFLICT (workspace_id, job_id, source_file_key) DO UPDATE SET retained_key = excluded.retained_key`,
+    job_id, source_file_key, retained_object_key,
   );
 }

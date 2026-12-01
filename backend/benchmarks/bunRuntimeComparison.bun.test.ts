@@ -27,8 +27,6 @@ function run(overrides: Partial<BunRuntimeRun> = {}): BunRuntimeRun {
     queuePeak: 12,
     repetition: 1,
     runnerPeak: 4,
-    sqliteBusyOutcomes: 0,
-    sqliteBusyRetries: 0,
     ...overrides,
   };
 }
@@ -63,8 +61,6 @@ describe("Bun runtime comparison evidence", () => {
                 normalizedCpuFraction: 0.2,
                 peakRssBytes: 2_000,
                 queue: { peakActive: 4, peakPending: 8 },
-                sqliteBusyOutcomes: 0,
-                sqliteBusyRetries: 0,
                 timing: { lifecycleLatencyMs: [100, 200], measurementElapsedMs: 1_000, throughputJobsPerSecond: 20 },
               },
             },

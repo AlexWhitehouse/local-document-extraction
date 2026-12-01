@@ -7,19 +7,21 @@ export type LocalWorkspaceConcurrencyLimits = {
 };
 
 /**
- * The queue consults the limit on every scheduler pass, so it must not open SQLite there.
- * A failed or unavailable read is not cached: the conservative limit applies until a later
- * pass reads the configuration successfully.
+ * The queue consults the limit on every scheduler pass. While a read is pending or unavailable,
+ * the conservative limit applies. Successful reads wake the scheduler.
  */
 export function createLocalWorkspaceConcurrencyLimits({
   read,
   unavailableLimit = 1,
+  onUpdated,
 }: {
   /** The limit from Workspace product data, or null when the Workspace has no product data. */
-  read(workspaceId: string): number | null;
+  read(workspaceId: string): number | null | Promise<number | null>;
   unavailableLimit?: number;
+  onUpdated?: () => void;
 }): LocalWorkspaceConcurrencyLimits {
   const limits = new Map<string, number>();
+  const pending = new Map<string, Promise<number | null>>();
 
   return {
     get: (workspaceId) => {
@@ -27,11 +29,28 @@ export function createLocalWorkspaceConcurrencyLimits({
 
       if (cached !== undefined) return cached;
 
-      let limit: number | null;
+      if (pending.has(workspaceId)) return unavailableLimit;
+      let limit: ReturnType<typeof read>;
 
       try {
         limit = read(workspaceId);
       } catch {
+        return unavailableLimit;
+      }
+
+      if (limit instanceof Promise) {
+        pending.set(workspaceId, limit);
+        void limit.then((value) => {
+          if (pending.get(workspaceId) !== limit) return;
+          pending.delete(workspaceId);
+
+          if (value === null) return;
+          limits.set(workspaceId, value);
+          onUpdated?.();
+        }, () => {
+          if (pending.get(workspaceId) === limit) pending.delete(workspaceId);
+        });
+
         return unavailableLimit;
       }
 
@@ -42,7 +61,11 @@ export function createLocalWorkspaceConcurrencyLimits({
     },
     invalidate: (workspaceId) => {
       limits.delete(workspaceId);
+      pending.delete(workspaceId);
     },
-    clear: () => limits.clear(),
+    clear: () => {
+      limits.clear();
+      pending.clear();
+    },
   };
 }

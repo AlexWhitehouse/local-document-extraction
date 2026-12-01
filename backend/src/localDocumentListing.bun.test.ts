@@ -1,15 +1,15 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error The frontend adapter is JavaScript.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
-import { createLocalApplication } from "./localApplication";
-import type { LocalAuth } from "./localAuth";
 
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import type { LocalAuth } from "./localAuth";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -20,7 +20,7 @@ afterEach(async () => {
 const at = (second: number) => `2026-10-02T12:00:${String(second).padStart(2, "0")}.000Z`;
 
 async function fixture() {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-listing-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-listing-"));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = registry.acquire({ workspaceId: "workspace" })!;
   const store = lease.store;
@@ -29,7 +29,7 @@ async function fixture() {
     await registry.closeAll();
     await rm(stateDirectory, { recursive: true, force: true });
   });
-  store.createTemplate({
+  await store.createTemplate({
     templateId: "invoice",
     name: "Invoice",
     description: null,
@@ -39,7 +39,7 @@ async function fixture() {
 
   for (let index = 0; index < 50; index++) {
     const jobId = `job_${String(index).padStart(2, "0")}`;
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId,
       templateId: "invoice",
       templateVersion: 1,
@@ -49,8 +49,8 @@ async function fixture() {
       sourceFilePageCount: 1,
       submittedAt: at(index),
     });
-    store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: at(55) });
-    store.completeExtractionJob({
+    await store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: at(55) });
+    await store.completeExtractionJob({
       jobId,
       attempt: 1,
       completedAt: at(56),
@@ -63,7 +63,7 @@ async function fixture() {
   for (const [index, count] of [0, 1, 50, 2, 0].entries()) {
     const packetId = `packet_${index}`;
     const pages = Array.from({ length: count || 2 }, (_, n) => n + 1);
-    store.createDocumentPacket({
+    await store.createDocumentPacket({
       packetId,
       templateId: "invoice",
       templateVersion: 1,
@@ -78,28 +78,28 @@ async function fixture() {
     });
 
     if (!count) continue;
-    store.claimPacketRound({ packetId, updatedAt: at(55), configurationSnapshot: { ...testModelSnapshot, model_name: "private/snapshot" } });
+    await store.claimPacketRound({ packetId, updatedAt: at(55), configurationSnapshot: { ...testModelSnapshot, model_name: "private/snapshot" } });
 
-    const packet = store.acceptDocumentPacketPlan({
+    const packet = (await store.acceptDocumentPacketPlan({
       packetId,
       revision: 1,
       expectedRound: 1,
       groups: pages.map((page) => [page]),
       exclusions: [],
       updatedAt: at(55),
-    })!;
+    }))!;
 
     for (const child of packet.child_slots) {
       const jobId = child.job_id;
-      store.materializePacketChild({
+      await store.materializePacketChild({
         packetId,
         jobId,
         sourceFileKey: `${jobId}/source.pdf`,
         sourceFilePageCount: 1,
         updatedAt: at(55),
       });
-      store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: at(55) });
-      store.completeExtractionJob({
+      await store.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: at(55) });
+      await store.completeExtractionJob({
         jobId,
         attempt: 1,
         completedAt: at(56),
@@ -109,14 +109,14 @@ async function fixture() {
       });
     }
 
-    store.finishPacketMaterialization({ packetId, updatedAt: at(56) });
+    await store.finishPacketMaterialization({ packetId, updatedAt: at(56) });
   }
 
   const auth: LocalAuth = { getSession: async () => null, handler: async () => new Response(null) };
 
   const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: () => workspaceFixture({ id: "workspace", name: "Workspace", role: "owner" }),
-    hasPendingStarterTemplateBootstrap: () => false,
+    authorizeApiKey: async () => workspaceFixture({ id: "workspace", name: "Workspace", role: "owner" }),
+    hasPendingStarterTemplateBootstrap: async () => false,
   });
 
   const application = createLocalApplication({
@@ -188,7 +188,7 @@ test("50 visible entries include whole packets, with document totals independent
 
 test("packet and child queries match a single entry before pagination, including literal search characters", async () => {
   const { adapter, store } = await fixture();
-  const child = store.getDocumentPacket("packet_2")!.children[0]!;
+  const child = (await store.getDocumentPacket("packet_2"))!.children[0]!;
   const byChild = await adapter.listDocumentEntries({ search: child.job_id });
   expect(byChild.jobs).toEqual([]);
   expect(byChild.packets.map((packet: { packet_id: string }) => packet.packet_id)).toEqual(["packet_2"]);
@@ -209,7 +209,7 @@ test("packet and child queries match a single entry before pagination, including
 
 test("combined cursors traverse equal timestamps and survive deletion of the boundary entry", async () => {
   const { store } = await fixture();
-  store.createDocumentPacket({
+  await store.createDocumentPacket({
     packetId: "same_date",
     templateId: "invoice",
     templateVersion: 1,
@@ -226,14 +226,14 @@ test("combined cursors traverse equal timestamps and survive deletion of the bou
   let cursor;
 
   for (;;) {
-    const page = store.listDocumentEntries({ cursor, limit: 2 });
+    const page = await store.listDocumentEntries({ cursor, limit: 2 });
 
     if (!page.length) break;
     seen.push(...page.map((entry) => entry.entry_id));
     const last = page.at(-1)!;
     cursor = { createdAt: last.created_at, jobId: last.entry_id };
 
-    if (last.kind === "document") store.deleteExtractionJob({ jobId: last.id });
+    if (last.kind === "document") await store.deleteExtractionJob({ jobId: last.id });
   }
 
   expect(seen).toHaveLength(56);
@@ -243,8 +243,8 @@ test("combined cursors traverse equal timestamps and survive deletion of the bou
 
 type FixtureStore = Awaited<ReturnType<typeof fixture>>["store"];
 
-function addPacket(store: FixtureStore, packetId: string, sourceName: string, submittedAt: string, templateId = "invoice") {
-  store.createDocumentPacket({
+async function addPacket(store: FixtureStore, packetId: string, sourceName: string, submittedAt: string, templateId = "invoice") {
+  await store.createDocumentPacket({
     packetId,
     templateId,
     templateVersion: 1,
@@ -259,8 +259,8 @@ function addPacket(store: FixtureStore, packetId: string, sourceName: string, su
   });
 }
 
-function addDocument(store: FixtureStore, jobId: string, sourceName: string, submittedAt: string) {
-  store.createQueuedExtractionJob({
+async function addDocument(store: FixtureStore, jobId: string, sourceName: string, submittedAt: string) {
+  await store.createQueuedExtractionJob({
     jobId,
     templateId: "invoice",
     templateVersion: 1,
@@ -274,56 +274,56 @@ function addDocument(store: FixtureStore, jobId: string, sourceName: string, sub
 
 test("grouped search narrows Documents and packets through indexed metadata with literal semantics", async () => {
   const { adapter, store } = await fixture();
-  store.createTemplate({
+  await store.createTemplate({
     templateId: "northwind_tpl",
     name: "Northwind",
     description: null,
     fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
     createdAt: at(0),
   });
-  addDocument(store, "northwind_doc", "Northwind receipt.pdf", at(57));
-  addPacket(store, "northwind_packet", "Northwind bundle.pdf", at(58));
-  addPacket(store, "contoso", "Contoso.pdf", at(59), "northwind_tpl");
-  store.claimPacketRound({ packetId: "contoso", updatedAt: at(59), configurationSnapshot: testModelSnapshot });
+  await addDocument(store, "northwind_doc", "Northwind receipt.pdf", at(57));
+  await addPacket(store, "northwind_packet", "Northwind bundle.pdf", at(58));
+  await addPacket(store, "contoso", "Contoso.pdf", at(59), "northwind_tpl");
+  await store.claimPacketRound({ packetId: "contoso", updatedAt: at(59), configurationSnapshot: testModelSnapshot });
 
-  const [child] = store.acceptDocumentPacketPlan({
+  const [child] = (await store.acceptDocumentPacketPlan({
     packetId: "contoso",
     revision: 1,
     expectedRound: 1,
     groups: [[1]],
     exclusions: [],
     updatedAt: at(59),
-  })!.child_slots;
+  }))!.child_slots;
 
-  store.materializePacketChild({
+  await store.materializePacketChild({
     packetId: "contoso",
     jobId: child!.job_id,
     sourceFileKey: `${child!.job_id}/source.pdf`,
     sourceFilePageCount: 1,
     updatedAt: at(59),
   });
-  addPacket(store, "held", "Held.pdf", at(40));
-  store.claimPacketRound({ packetId: "held", updatedAt: at(40), configurationSnapshot: testModelSnapshot });
-  store.holdDocumentPacket({ packetId: "held", reason: "Uncertain", updatedAt: at(40) });
+  await addPacket(store, "held", "Held.pdf", at(40));
+  await store.claimPacketRound({ packetId: "held", updatedAt: at(40), configurationSnapshot: testModelSnapshot });
+  await store.holdDocumentPacket({ packetId: "held", reason: "Uncertain", updatedAt: at(40) });
 
-  const entries = (search: string) => store.listDocumentEntries({ search, limit: 100 }).map((entry) => entry.entry_id);
+  const entries = async (search: string) => (await store.listDocumentEntries({ search, limit: 100 })).map((entry) => entry.entry_id);
 
   // One packet matches by its own name, the other through its child's Template.
-  expect(entries("northwind")).toEqual(["packet:contoso", "packet:northwind_packet", "document:northwind_doc"]);
-  expect(entries("NORTHWIND")).toEqual(entries("northwind"));
-  expect(entries("contoso")).toEqual(["packet:contoso"]);
-  expect(entries("ind bun")).toEqual(["packet:northwind_packet"]);
+  expect(await entries("northwind")).toEqual(["packet:contoso", "packet:northwind_packet", "document:northwind_doc"]);
+  expect(await entries("NORTHWIND")).toEqual(await entries("northwind"));
+  expect(await entries("contoso")).toEqual(["packet:contoso"]);
+  expect(await entries("ind bun")).toEqual(["packet:northwind_packet"]);
   // `_` and `%` are literal characters on both the indexed and the literal path.
-  expect(entries("wind_b")).toEqual([]);
-  expect(entries("wind_p")).toEqual(["packet:northwind_packet"]);
-  expect(entries("%")).toEqual([]);
+  expect(await entries("wind_b")).toEqual([]);
+  expect(await entries("wind_p")).toEqual(["packet:northwind_packet"]);
+  expect(await entries("%")).toEqual([]);
   // Lifecycle terms are matched literally, including packet-only statuses.
-  expect(entries("review")).toEqual(["packet:held"]);
-  expect(entries("awaiting_rev")).toEqual(["packet:held"]);
+  expect(await entries("review")).toEqual(["packet:held"]);
+  expect(await entries("awaiting_rev")).toEqual(["packet:held"]);
   // With a model filter a packet matches only through a child, never by its own name.
-  expect(store.listDocumentEntries({ search: "northwind bundle", model: "split-model", limit: 100 })).toEqual([]);
+  expect(await store.listDocumentEntries({ search: "northwind bundle", model: "split-model", limit: 100 })).toEqual([]);
   expect(
-    store.listDocumentEntries({ search: "bundle_2", model: "split-model", limit: 100 }).map((entry) => entry.id),
+    (await store.listDocumentEntries({ search: "bundle_2", model: "split-model", limit: 100 })).map((entry) => entry.id),
   ).toEqual(["packet_2"]);
 
   const page = await adapter.listDocumentEntries({ search: "  Northwind " });
@@ -338,12 +338,12 @@ test("grouped search narrows Documents and packets through indexed metadata with
 test("grouped cursors traverse Documents and packets that share a created_at exactly once, in order", async () => {
   const { store } = await fixture();
 
-  for (const id of ["tie_a", "tie_b", "tie_c", "tie_d"]) addDocument(store, id, `${id}.pdf`, at(30));
+  for (const id of ["tie_a", "tie_b", "tie_c", "tie_d"]) await addDocument(store, id, `${id}.pdf`, at(30));
 
-  for (const id of ["tie_p1", "tie_p2", "tie_p3"]) addPacket(store, id, `${id}.pdf`, at(30));
+  for (const id of ["tie_p1", "tie_p2", "tie_p3"]) await addPacket(store, id, `${id}.pdf`, at(30));
 
   for (const query of [{}, { search: "tie_" }, { dateFrom: "2026-10-02" }]) {
-    const all = store.listDocumentEntries({ ...query, limit: 1000 });
+    const all = await store.listDocumentEntries({ ...query, limit: 1000 });
     const tied = all.flatMap((entry) => (entry.created_at === at(30) ? [entry.entry_id] : []));
 
     // Equal timestamps order by kind-qualified identity, descending.
@@ -357,7 +357,7 @@ test("grouped cursors traverse Documents and packets that share a created_at exa
       let cursor: { createdAt: string; jobId: string } | undefined;
 
       for (;;) {
-        const page = store.listDocumentEntries({ ...query, cursor, limit });
+        const page = await store.listDocumentEntries({ ...query, cursor, limit });
 
         if (!page.length) break;
         seen.push(...page.map((entry) => entry.entry_id));

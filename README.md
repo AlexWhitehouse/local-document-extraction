@@ -10,7 +10,7 @@ The app runs on your computer. You connect the AI model that reads your document
 
 ## Install
 
-For **macOS or Linux** (glibc), on Intel/AMD or ARM. You’ll need Bash, `curl`, `tar`, and `unzip`; the installer handles the app and its runtime.
+For **macOS arm64** and **glibc Linux x64 or arm64**. Intel macOS is unsupported. You’ll need Bash, `curl`, `tar`, and `unzip`; the installer handles the app and its runtime.
 
 Paste this into your terminal:
 

@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: document-extraction
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: document-extraction
+  template:
+    metadata:
+      labels:
+        app: document-extraction
+    spec:
+      terminationGracePeriodSeconds: 160
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: document-extraction
+          image: ghcr.io/alexwhitehouse/local-document-extraction@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          args: ["run"]
+          envFrom:
+            - secretRef:
+                name: document-extraction
+          env:
+            - name: DOCUMENT_EXTRACTION_MACHINE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DOCUMENT_EXTRACTION_MACHINE_ADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: http
+              containerPort: 8787
+          readinessProbe:
+            httpGet:
+              path: /v1/ready
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: document-extraction
+spec:
+  selector:
+    app: document-extraction
+  ports:
+    - name: http
+      port: 8787
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: document-extraction
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: document-extraction

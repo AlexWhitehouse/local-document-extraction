@@ -1,24 +1,26 @@
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
-import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion emits a privacy-safe Workspace access invalidation after revocation", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-delete-invalidation-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-invalidation-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -38,12 +40,12 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
 
     const user = await readUserResponse(signUp);
 
-    const deletedWorkspace = workspaceControl.listAcceptedWorkspaces({
+    const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: user.user.id,
       userName: user.user.name,
-    })[0]!;
+    }))[0]!;
 
-    workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
+    await workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
     liveUpdateHub.subscribe({
       workspaceId: deletedWorkspace.id,
       socket: { send: (message) => messages.push(message) },
@@ -70,7 +72,7 @@ test("Workspace deletion emits a privacy-safe Workspace access invalidation afte
     expect(messages[0]).not.toContain("ada@example.com");
     expect(messages[0]).not.toContain("source");
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

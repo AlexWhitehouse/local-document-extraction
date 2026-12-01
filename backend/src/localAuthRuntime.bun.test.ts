@@ -1,54 +1,19 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { testInstallationSecrets } from "./testing/installationSecrets";
 import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalAuthRuntime } from "./localAuthRuntime";
 
-test("migration waits for OAuth initialization and can immediately close and reopen state", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-mcp-migration-"));
-
-  try {
-    for (let run = 0; run < 2; run++) {
-      const migration = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "migrate.ts")], {
-        env: { DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory, MCP_ENABLED: "true" },
-        stdout: "pipe", stderr: "pipe",
-      });
-
-      const [code, stdout, stderr] = await Promise.all([
-        migration.exited, new Response(migration.stdout).text(), new Response(migration.stderr).text(),
-      ]);
-
-      expect(code, stderr).toBe(0);
-      expect(stdout).toContain("Local state is initialized");
-
-      // A repeated migration keeps control data and leaves Workspace databases to first use.
-      const control = new Database(join(stateDirectory, "data", "control.sqlite"));
-
-      try {
-        if (run === 0)
-          control
-            .query("INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('kept', 'Kept', 'kept@example.com', 0, 0, 0)")
-            .run();
-        else expect(control.query("SELECT id FROM user WHERE id = 'kept'").get()).toEqual({ id: "kept" });
-      } finally {
-        control.close();
-      }
-
-      const workspaceFiles = await readdir(join(stateDirectory, "data", "workspaces")).catch(() => []);
-      expect(workspaceFiles.filter((name) => name.endsWith(".sqlite"))).toEqual([]);
-    }
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
-});
-
-test("the local auth runtime persists auth data and captured mail under the local state directory", async () => {
+test("the auth runtime stores accounts in PostgreSQL and captures verification mail", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-auth-"));
 
-  const runtime = await createLocalAuthRuntime({
+  await using database = await createTestControlDatabase();
+
+  const runtime = await createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET,
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
     logger: {
@@ -68,9 +33,8 @@ test("the local auth runtime persists auth data and captured mail under the loca
     );
 
     expect(response.status).toBe(200);
-    expect((await stat(join(stateDirectory, "data", "control.sqlite"))).isFile()).toBe(true);
-    expect((await stat(join(stateDirectory, "data", "control.sqlite"))).mode & 0o777).toBe(0o600);
-    expect((await readFile(join(stateDirectory, "data", "better-auth-secret"), "utf8")).trim()).not.toBe("");
+    expect(await database.get('SELECT email FROM "user" WHERE email = $1', "ada@example.com")).toEqual({ email: "ada@example.com" });
+    expect(await Bun.file(join(stateDirectory, "data", "better-auth-secret")).exists()).toBe(false);
 
     const mailFile = join(stateDirectory, "mail", `${new Date().toISOString().slice(0, 10)}.jsonl`);
     await waitForFile(mailFile);
@@ -82,7 +46,6 @@ test("the local auth runtime persists auth data and captured mail under the loca
       action_url: expect.stringContaining("/api/auth/verify-email?"),
     });
   } finally {
-    runtime.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
@@ -101,10 +64,10 @@ test("Cloudflare mode sends through the selected transport without local mail ca
 
     return Response.json({ success: true, result: { delivered: [body.to], queued: [], permanent_bounces: [] } });
   });
-  let runtime: Awaited<ReturnType<typeof createLocalAuthRuntime>> | undefined;
+  await using database = await createTestControlDatabase();
 
   try {
-    runtime = await createLocalAuthRuntime({
+    const runtime = await createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET,
       requireEmailVerification: true,
       baseURL: "http://127.0.0.1:8787",
       stateDirectory,
@@ -138,7 +101,6 @@ test("Cloudflare mode sends through the selected transport without local mail ca
     expect(await readdir(join(stateDirectory, "mail"))).toEqual([]);
     expect(logs).toEqual([]);
   } finally {
-    runtime?.close();
     globalThis.fetch = originalFetch;
     await rm(stateDirectory, { recursive: true, force: true });
   }
@@ -156,40 +118,13 @@ test("auth state refuses linked data and mail directories without changing their
       await chmod(outside, 0o755);
       await writeFile(join(outside, "sentinel"), "unchanged");
       await symlink(outside, join(stateDirectory, child));
-      await expect(createLocalAuthRuntime({ baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
+      await using database = await createTestControlDatabase();
+      await expect(createLocalAuthRuntime({ pool: database.pool, secret: testInstallationSecrets.BETTER_AUTH_SECRET, baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
         "real directories",
       );
       expect((await stat(outside)).mode & 0o777).toBe(0o755);
       expect(await readdir(outside)).toEqual(["sentinel"]);
       expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
-    } finally {
-      await rm(fixture, { recursive: true, force: true });
-    }
-  }
-});
-
-test("auth state refuses linked database, secret and sidecar files without reading, writing or chmodding targets", async () => {
-  for (const name of [
-    "control.sqlite",
-    "better-auth-secret",
-    "control.sqlite-journal",
-    "control.sqlite-wal",
-    "control.sqlite-shm",
-  ]) {
-    const fixture = await mkdtemp(join(tmpdir(), "document-extraction-auth-linked-file-"));
-    const stateDirectory = join(fixture, "state");
-    const outside = join(fixture, "outside-file");
-
-    try {
-      await mkdir(join(stateDirectory, "data"), { recursive: true });
-      await writeFile(outside, "unchanged external file");
-      await chmod(outside, 0o644);
-      await symlink(outside, join(stateDirectory, "data", name));
-      await expect(createLocalAuthRuntime({ baseURL: "http://127.0.0.1:8787", stateDirectory })).rejects.toThrow(
-        "regular files",
-      );
-      expect((await stat(outside)).mode & 0o777).toBe(0o644);
-      expect(await readFile(outside, "utf8")).toBe("unchanged external file");
     } finally {
       await rm(fixture, { recursive: true, force: true });
     }

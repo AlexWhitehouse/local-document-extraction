@@ -1,15 +1,20 @@
+import { dotenvValue, hasControlCharacters } from "../backend/src/localConfigurationFile";
+
+export { renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
+
+import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { readLocalConfiguration } from "../backend/src/localConfiguration";
+import { readLocalConfiguration, requireInstallationSecrets, type ManagedService } from "../backend/src/localConfiguration";
+import { checkPostgres, parsePostgresUrl } from "../backend/src/postgresConnection";
+import { checkS3BucketPolicy } from "../backend/src/s3Client";
+import { probeS3SourceStorage } from "../backend/src/s3SourceObjectStore";
+import { managedServiceSettings } from "./managedServices";
 
 export type SetupPrompt = {
   ask(question: string, secret?: boolean): Promise<string>;
   say(message: string): void;
 };
-
-function hasControlCharacters(value: string) {
-  return Array.from(value).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
-}
 
 export function shouldPromptForConfiguration(
   mode = "auto",
@@ -91,7 +96,6 @@ export async function collectInstallerConfiguration(prompt: SetupPrompt, localOr
 
   const { yesNo, value } = setupQuestions(prompt);
   const identity = (answer: string) => answer;
-  prompt.say("\nFirst-time setup. Press Enter to use the defaults. Ctrl+C cancels without saving answers.");
   const behindProxy = await yesNo("Will this app run behind a reverse proxy?");
 
   if (behindProxy) {
@@ -164,39 +168,6 @@ export async function collectInstallerConfiguration(prompt: SetupPrompt, localOr
   return settings;
 }
 
-/** Serialize for Bun's dotenv loader, not a shell: values must never expand $VAR. */
-export function dotenvValue(value: string) {
-  // Bun preserves backslashes (except dollar escapes) in single/backtick quotes.
-  // JSON escaping would silently change credentials containing quotes or slashes.
-  const quote = ["'", "`", '"'].find(
-    (candidate) => !value.includes(candidate) && !(candidate === '"' && /\\[nr]/.test(value)),
-  );
-
-  const escaped = value.replace(/\$/g, "\\$");
-  const trailingSlashes = value.match(/\\+$/)?.[0].length ?? 0;
-
-  if (quote && trailingSlashes % 2 === 0) return `${quote}${escaped}${quote}`;
-
-  if (value && !/^["'`]|#/.test(value) && value === value.trim()) return escaped;
-  throw new Error(
-    "This combination of quotes, backslashes and # cannot be saved safely in config.env. Use a value without that combination.",
-  );
-}
-
-export function renderInstallerConfiguration(example: string, settings: Record<string, string>) {
-  let contents = example;
-
-  for (const [key, value] of Object.entries(settings)) {
-    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || hasControlCharacters(value))
-      throw new Error("Invalid installer configuration value.");
-    const line = `${key}=${dotenvValue(value)}`;
-    const pattern = new RegExp(`^${key}=.*$`, "m");
-    contents = pattern.test(contents) ? contents.replace(pattern, () => line) : `${contents.trimEnd()}\n${line}\n`;
-  }
-
-  return contents;
-}
-
 /** Readline keeps terminal echo disabled; the output filter also hides secrets. */
 export function createSetupTerminal(): SetupPrompt & { close(): void } {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Setup requires a terminal.");
@@ -243,4 +214,99 @@ export function createSetupTerminal(): SetupPrompt & { close(): void } {
       }),
     close: () => terminal.close(),
   };
+}
+
+const S3_SETTING_SUFFIXES = ["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "SESSION_TOKEN", "FORCE_PATH_STYLE", "PREFIX"];
+
+export function generateInstallationSecrets(environment: NodeJS.ProcessEnv) {
+  const secrets = {
+    BETTER_AUTH_SECRET: environment.BETTER_AUTH_SECRET || randomBytes(32).toString("base64url"),
+    MODEL_CREDENTIAL_KEY: environment.MODEL_CREDENTIAL_KEY || randomBytes(32).toString("hex"),
+  };
+
+  requireInstallationSecrets(readLocalConfiguration({ environment: secrets }));
+
+  return secrets;
+}
+
+export async function collectDataConfiguration({
+  state, environment, prompt, prefix, remoteOnly = false, postgresProbe = checkPostgres, bucketPolicy = checkS3BucketPolicy, bucketProbe = probeS3SourceStorage,
+}: {
+  state: string;
+  environment: NodeJS.ProcessEnv;
+  prompt?: SetupPrompt;
+  prefix?: string;
+  remoteOnly?: boolean;
+  postgresProbe?: typeof checkPostgres;
+  bucketPolicy?: typeof checkS3BucketPolicy;
+  bucketProbe?: typeof probeS3SourceStorage;
+}) {
+  const postgres = environment.DOCUMENT_EXTRACTION_POSTGRES_URL?.trim();
+  const objectSettings: Record<string, string> = {};
+
+  for (const suffix of S3_SETTING_SUFFIXES) {
+    const key = `DOCUMENT_EXTRACTION_S3_${suffix}`;
+    const value = environment[key]?.trim();
+
+    if (value) objectSettings[key] = value;
+  }
+
+  let remotePostgres = remoteOnly || Boolean(postgres);
+  let remoteObjects = remoteOnly || Boolean(Object.keys(objectSettings).length);
+
+  if (prompt && !remotePostgres && !remoteObjects) {
+    prompt.say("Where should this installation keep its data?");
+    prompt.say("  1) On this machine (recommended)");
+    prompt.say("  2) Services I already run");
+
+    const answer = await setupQuestions(prompt).value("Choose 1 or 2", (value) => {
+      if (value !== "1" && value !== "2") throw new Error("Enter 1 or 2.");
+
+      return value;
+    }, false, "1");
+
+    remotePostgres = remoteObjects = answer === "2";
+  }
+
+  const managed: ManagedService[] = [];
+
+  if (!remotePostgres) managed.push("postgres");
+
+  if (!remoteObjects) managed.push("objects");
+  const settings = await managedServiceSettings(state, managed);
+
+  if (remotePostgres) {
+    settings.DOCUMENT_EXTRACTION_POSTGRES_URL = postgres ?? await setupQuestions(prompt!).value(
+      "PostgreSQL URL (hidden)", (value) => parsePostgresUrl(value).href, true,
+    );
+  }
+
+  if (remoteObjects) {
+    Object.assign(settings, objectSettings);
+
+    if (!Object.keys(objectSettings).length && prompt) {
+      const { value } = setupQuestions(prompt);
+      settings.DOCUMENT_EXTRACTION_S3_ENDPOINT = (await prompt.ask("S3 endpoint URL (Enter for AWS S3)")).trim();
+      settings.DOCUMENT_EXTRACTION_S3_REGION = await value("S3 region", (answer) => answer, false, "us-east-1");
+      settings.DOCUMENT_EXTRACTION_S3_BUCKET = await value("S3 bucket", (answer) => answer);
+      settings.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID = await value("S3 access key ID (hidden)", (answer) => answer, true);
+      settings.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY = await value("S3 secret access key (hidden)", (answer) => answer, true);
+    }
+  }
+
+  if (prefix) settings.DOCUMENT_EXTRACTION_S3_PREFIX = prefix;
+  const configuration = readLocalConfiguration({ environment: settings });
+
+  if (remotePostgres && configuration.postgresUrl) {
+    prompt?.say("Checking PostgreSQL…");
+    await postgresProbe(configuration.postgresUrl);
+  }
+
+  if (remoteObjects && configuration.objectStorage) {
+    prompt?.say("Checking the S3 bucket and testing a temporary object…");
+    await bucketPolicy(configuration.objectStorage);
+    await bucketProbe(configuration.objectStorage, { writeOnce: true });
+  }
+
+  return settings;
 }

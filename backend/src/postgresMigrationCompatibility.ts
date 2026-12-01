@@ -1,0 +1,64 @@
+import { compareInstallationReleases } from "./installationRelease";
+
+export const firstRollingMigrationVersion = 25;
+
+export type RollingPostgresMigration = {
+  version: number;
+  statements: readonly string[];
+} & ({ kind: "expand"; workspaceTables?: readonly string[]; replaceOperation?: { signature: string; returns: string; sql: string } } | { kind: "contract"; retirement: string; contractIn: string });
+
+// Append a shape here in the release that stops reading and writing it.
+const retiredContracts: ReadonlyMap<string, string> = new Map();
+
+function expandsSchema(sql: string) {
+  // Expand statements use plain SQL, with one statement per entry.
+  const statement = sql.trim().replace(/;$/, "").replace(/'(?:''|[^'])*'/g, "''");
+
+  if (/[;\\]|--|\/\*|\$/.test(statement) ||
+      /\b(DROP|RENAME|TRUNCATE|DELETE|REPLACE|REVOKE|CASCADE)\b/i.test(statement)) return false;
+
+  if (/^(CREATE\s+(?:TABLE|INDEX)|UPDATE)\s/i.test(statement)) return true;
+
+  if (!/^ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\s/i.test(statement)) return false;
+
+  if (/,|\b(ALTER|GENERATED|REFERENCES|CHECK|UNIQUE|PRIMARY|EXCLUDE)\b/i.test(statement.replace(/^ALTER/i, ""))) return false;
+
+  return !/\bNOT\s+NULL\b/i.test(statement) || /\bDEFAULT\s+(?!NULL\b)\S+/i.test(statement);
+}
+
+export function checkRollingMigration(
+  migration: RollingPostgresMigration,
+  { release, previousRelease, retirements = retiredContracts }: {
+    release?: string;
+    previousRelease?: string;
+    retirements?: ReadonlyMap<string, string>;
+  } = {},
+) {
+  if (migration.kind === "expand") {
+    const invalidWorkspaceTable = migration.workspaceTables?.some((table) =>
+      !/^[a-z_][a-z_0-9]*$/.test(table) ||
+      !migration.statements.some((sql) => sql.trimStart().toLowerCase().startsWith(`create table ${table} (`)),
+    );
+
+    if (!migration.statements.every(expandsSchema) || invalidWorkspaceTable ||
+        (migration.replaceOperation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(migration.replaceOperation.signature))) {
+      throw new Error(`Migration ${migration.version} contains a statement outside the expand policy.`);
+    }
+
+    return;
+  }
+
+  const retiredIn = retirements.get(migration.retirement);
+  const order = retiredIn ? compareInstallationReleases(migration.contractIn, retiredIn) : null;
+
+  if (!retiredIn || order !== 1) {
+    throw new Error(`Migration ${migration.version} must contract a shape retired in an earlier release.`);
+  }
+
+  const releaseOrder = release === undefined ? null : compareInstallationReleases(release, migration.contractIn);
+  const previousOrder = previousRelease === undefined ? null : compareInstallationReleases(previousRelease, retiredIn);
+
+  if (releaseOrder === -1 || (previousRelease !== undefined && (previousOrder === null || previousOrder < 0))) {
+    throw new Error(`Migration ${migration.version} cannot contract ${migration.retirement} in this compatibility range.`);
+  }
+}

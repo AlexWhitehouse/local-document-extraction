@@ -1,20 +1,20 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readTextFieldsResponse, readUserResponse } from "./testing/responseFixture";
 
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("owners create in-app Workspace invitations that invitees can list without mail delivery", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const mailMessages: Array<{ to: string; text: string }> = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         mailMessages.push({ to: message.to, text: message.text });
@@ -29,7 +29,7 @@ test("owners create in-app Workspace invitations that invitees can list without 
   try {
     const owner = await createVerifiedSession(auth, mailMessages, "Ada", "ada@example.com");
     const invitee = await createVerifiedSession(auth, mailMessages, "Grace", "grace@example.com");
-    const ownerWorkspace = control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const ownerWorkspace = (await control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
     const messagesBeforeInvite = mailMessages.length;
 
     const created = await application(
@@ -67,18 +67,18 @@ test("owners create in-app Workspace invitations that invitees can list without 
     });
     expect(mailMessages).toHaveLength(messagesBeforeInvite);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("accepting an in-app invitation grants Workspace membership and clears the pending entry", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: Array<{ to: string; text: string }> = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push({ to: message.to, text: message.text });
@@ -93,7 +93,7 @@ test("accepting an in-app invitation grants Workspace membership and clears the 
   try {
     const owner = await createVerifiedSession(auth, messages, "Ada", "ada@example.com");
     const invitee = await createVerifiedSession(auth, messages, "Grace", "grace@example.com");
-    const workspace = control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const workspace = (await control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
 
     const invitation = await application(
       new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/invitations`, {
@@ -131,18 +131,18 @@ test("accepting an in-app invitation grants Workspace membership and clears the 
 
     await expect(pending.json()).resolves.toEqual({ invitations: [] });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("declining an in-app invitation removes it from the invitee Workspace list", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: Array<{ to: string; text: string }> = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push({ to: message.to, text: message.text });
@@ -157,7 +157,7 @@ test("declining an in-app invitation removes it from the invitee Workspace list"
   try {
     const owner = await createVerifiedSession(auth, messages, "Ada", "ada@example.com");
     const invitee = await createVerifiedSession(auth, messages, "Grace", "grace@example.com");
-    const workspace = control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const workspace = (await control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
 
     const created = await application(
       new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/invitations`, {
@@ -183,20 +183,20 @@ test("declining an in-app invitation removes it from the invitee Workspace list"
     );
 
     await expect(pending.json()).resolves.toEqual({ invitations: [] });
-    expect(control.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: invitee.id })).toBeNull();
+    expect(await control.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: invitee.id })).toBeNull();
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("owners cancel pending Workspace invitations", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: Array<{ to: string; text: string }> = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push({ to: message.to, text: message.text });
@@ -211,7 +211,7 @@ test("owners cancel pending Workspace invitations", async () => {
   try {
     const owner = await createVerifiedSession(auth, messages, "Ada", "ada@example.com");
     const invitee = await createVerifiedSession(auth, messages, "Grace", "grace@example.com");
-    const workspace = control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const workspace = (await control.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
 
     const created = await application(
       new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/invitations`, {
@@ -246,7 +246,7 @@ test("owners cancel pending Workspace invitations", async () => {
 
     await expect(pending.json()).resolves.toEqual({ invitations: [] });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 

@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { S3Client } from "bun";
+import { createManagedS3ObjectClient, createS3Client, createS3ObjectWriter } from "./s3Client";
 
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
@@ -19,6 +19,8 @@ export class SourceObjectUnavailableError extends Error {
     super(message);
   }
 }
+
+export class SourceObjectExistsError extends Error {}
 
 export type SourceObjectStore = {
   /** Uploads a validated local file as one object (never multipart). */
@@ -107,20 +109,39 @@ const PROBE_READ_DEADLINE_MS = 15_000;
  */
 export function createS3SourceObjectStore(
   configuration: S3SourceStorageConfiguration,
-  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS } = {},
-): SourceObjectStore {
-  const client = new S3Client({
-    bucket: configuration.bucket,
-    region: configuration.region,
-    endpoint: configuration.endpoint,
-    virtualHostedStyle: !configuration.forcePathStyle,
-    accessKeyId: configuration.accessKeyId,
-    secretAccessKey: configuration.secretAccessKey,
-    sessionToken: configuration.sessionToken,
-  });
+  { writeDeadlineMs = DEFAULT_WRITE_DEADLINE_MS, readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false, moveIdentity }: {
+    writeDeadlineMs?: number; readDeadlineMs?: number; writeOnce?: boolean; moveIdentity?: string;
+  } = {},
+) {
+  const client = configuration.caFile
+    ? createManagedS3ObjectClient(configuration, readDeadlineMs, writeDeadlineMs)
+    : createS3Client(configuration);
+
+  const writeObject = writeOnce ? createS3ObjectWriter(configuration, moveIdentity) : null;
 
   return {
-    put: async ({ key, file, mimeType }) => {
+    bytes: (key: string) => withDeadline("download", client.file(key).arrayBuffer(), readDeadlineMs),
+    list: async function* (prefix: string) {
+      let continuationToken: string | undefined;
+
+      do {
+        const page = await withDeadline("list", client.list({ prefix, continuationToken }), readDeadlineMs);
+
+        yield* page.contents ?? [];
+        continuationToken = page.nextContinuationToken;
+      } while (continuationToken);
+    },
+    put: async ({ key, file, mimeType }: Parameters<SourceObjectStore["put"]>[0]) => {
+      if (writeObject) {
+        const status = await withDeadline("upload", writeObject({ key, file, mimeType, deadlineMs: writeDeadlineMs }), writeDeadlineMs);
+
+        if (status === 412 || status === 409) throw new SourceObjectExistsError("The Source key has already been used");
+
+        if (status !== 200) throw new SourceObjectUnavailableError(`S3 upload returned HTTP ${status}`);
+
+        return;
+      }
+
       // A part size above the file size keeps the upload to a single PUT, with no multipart state to recover.
       await withDeadline(
         "upload",
@@ -128,12 +149,29 @@ export function createS3SourceObjectStore(
         writeDeadlineMs,
       );
     },
-    open: async (key) => {
+    open: async (key: string) => {
       const stat = await withDeadline("stat", client.stat(key), readDeadlineMs);
 
-      return { size: stat.size, stream: () => client.file(key).stream() };
+      return { size: stat.size, mimeType: stat.type, stream: () => {
+        const reader = client.file(key).stream().getReader();
+
+        return new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const chunk = await withDeadline("download", reader.read(), readDeadlineMs);
+
+              if (chunk.done) controller.close();
+              else controller.enqueue(chunk.value);
+            } catch (error) {
+              void reader.cancel().catch(() => {});
+              throw error;
+            }
+          },
+          cancel: (reason) => reader.cancel(reason),
+        });
+      } };
     },
-    delete: async (key) => {
+    delete: async (key: string) => {
       try {
         await withDeadline("delete", client.delete(key), writeDeadlineMs);
       } catch (error) {
@@ -167,7 +205,7 @@ function classifyS3Error(operation: string, cause: unknown): Error {
   if (cause instanceof SourceObjectMissingError || cause instanceof SourceObjectUnavailableError) return cause;
 
   // Only a positive "no such key" is absence; access denied can hide a missing key and is not.
-  if (cause instanceof Error && "code" in cause && cause.code === "NoSuchKey") return new SourceObjectMissingError();
+  if (cause instanceof Error && "code" in cause && (cause.code === "NoSuchKey" || cause.code === "NotFound")) return new SourceObjectMissingError();
 
   return new SourceObjectUnavailableError(`S3 ${operation} failed`, cause);
 }
@@ -190,9 +228,10 @@ export async function probeS3SourceStorage(
   {
     createStore = createS3SourceObjectStore,
     readDeadlineMs = PROBE_READ_DEADLINE_MS,
-  }: { createStore?: typeof createS3SourceObjectStore; readDeadlineMs?: number } = {},
+    writeOnce = false,
+  }: { createStore?: typeof createS3SourceObjectStore; readDeadlineMs?: number; writeOnce?: boolean } = {},
 ): Promise<void> {
-  const store = createStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000 });
+  const store = createStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000, writeOnce });
   const key = `${configuration.prefix}.setup-probe/${crypto.randomUUID()}.txt`;
   const body = `document-extraction storage check ${new Date().toISOString()}`;
 
@@ -222,6 +261,19 @@ export async function probeS3SourceStorage(
   }
 
   try {
+    if (writeOnce) {
+      await run("write", "verify that the bucket rejects duplicate writes", async () => {
+        try {
+          await store.put({ key, file: new Blob(["replacement"], { type: "text/plain" }), mimeType: "text/plain" });
+        } catch (error) {
+          if (error instanceof SourceObjectExistsError) return;
+          throw error;
+        }
+
+        throw new SourceStorageProbeError("write", "the S3 bucket accepted an overwrite despite the conditional PUT");
+      });
+    }
+
     const object = await run("read", "read the test object back", () => store.open(key));
 
     const text = await run("read", "read the test object back", () =>

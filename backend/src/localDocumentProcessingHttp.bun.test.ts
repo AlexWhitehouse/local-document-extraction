@@ -1,3 +1,6 @@
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { createPostgresWorkspaceProcessingSettingsStore } from "./workspaceDocumentProcessing";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { jsonText } from "./testing/jsonFixture";
 import { readTextFieldsResponse, readObjectResponse, readJobAdmission } from "./testing/responseFixture";
 
@@ -10,9 +13,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 import { createLocalApplication } from "./localApplication";
-import { createConfiguredTestProductStore } from "./testing/workspaceModelFixture";
+import { testWorkspaceModelConfiguration } from "./testing/workspaceModelFixture";
+import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 
@@ -31,9 +35,22 @@ async function fixture() {
     workspaceId = "workspace_a";
 
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const store = createConfiguredTestProductStore({ stateDirectory, workspaceId });
-  cleanups.push(() => store.close());
-  store.createTemplate({
+  const database = await createTestControlDatabase();
+  cleanups.push(database.close);
+  const workspaceDatabase = bindPostgresWorkspace(database.pool, workspaceId);
+  const processingSettings = createPostgresWorkspaceProcessingSettingsStore(workspaceDatabase);
+  const model = createPostgresWorkspaceModelConfigurationStore(workspaceDatabase);
+  await model.put({
+    expectedRevision: null,
+    configuration: testWorkspaceModelConfiguration({ workspaceId }),
+    updatedAt: time,
+  });
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
+  cleanups.push(registry.closeAll);
+  const lease = registry.acquire({ workspaceId })!;
+  cleanups.push(lease.release);
+  const { store } = lease;
+  await store.createTemplate({
     templateId: "tpl_invoice",
     name: "Invoice",
     description: "Invoices",
@@ -41,8 +58,7 @@ async function fixture() {
     tags: ["invoice"],
     createdAt: time,
   });
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
+
 
   const sourceFileStore = createLocalSourceFileStore({ stateDirectory }),
     scheduled: LocalQueuedExtractionJob[] = [];
@@ -56,21 +72,21 @@ async function fixture() {
   });
 
   const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) =>
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) =>
       apiKey === "secret"
         ? workspace
         : apiKey === "other"
           ? workspaceFixture({ ...workspace, id: "workspace_b" })
           : null,
-    getAcceptedWorkspaceContext: ({
+    getAcceptedWorkspaceContext: async ({
       workspaceId: selectedWorkspaceId,
       userId,
     }: {
       workspaceId: string;
       userId: string;
     }) => (selectedWorkspaceId === workspaceId && isWorkspaceRole(userId) ? { ...workspace, role: userId } : null),
-    hasPendingStarterTemplateBootstrap: () => false,
-    workspaceExists: () => true,
+    hasPendingStarterTemplateBootstrap: async () => false,
+    workspaceExists: async () => true,
   });
 
   const auth: LocalAuth = {
@@ -140,7 +156,7 @@ async function fixture() {
     extract: async () => [],
   });
 
-  return { store, request, sessionRequest, send, submit, scheduled, sourceFileStore, runner };
+  return { store, processingSettings, request, sessionRequest, send, submit, scheduled, sourceFileStore, runner };
 }
 
 test("admission requires ID or tags, normalizes scope, rejects overrides and never falls back from an explicit invalid ID", async () => {
@@ -157,7 +173,7 @@ test("admission requires ID or tags, normalizes scope, rejects overrides and nev
     expect((await f.submit(fields)).status).toBe(400);
   expect((await f.submit({ template_id: "missing", template_tags: '["invoice"]' })).status).toBe(404);
   expect(f.scheduled).toHaveLength(0);
-  expect(f.store.getExtractionJobCounts().total).toBe(0);
+  expect((await f.store.getExtractionJobCounts()).total).toBe(0);
   const response = await f.submit();
   expect(response.status).toBe(202);
 
@@ -205,7 +221,7 @@ test("manual routing holds preserve preview source and resolve the same job with
 
 test("page selection validates before acceptance and creates the real subset with splitting disabled", async () => {
   const f = await fixture();
-  f.store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
+  await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
 
   for (const pages of ["[]", "[1,1]", "[0]", "[4]", "[1.5]"])
     expect((await f.submit({ template_id: "tpl_invoice", pages }, true)).status).toBe(400);
@@ -215,33 +231,33 @@ test("page selection validates before acceptance and creates the real subset wit
 
   const { job_id } = await readJobAdmission(admitted);
 
-  const job = f.store.getExtractionJobSummary(job_id)!;
+  const job = (await f.store.getExtractionJobSummary(job_id))!;
   expect(job).toMatchObject({ source_file_page_count: 2, source_pages: [1, 3], template_id: "tpl_invoice" });
-  const bytes = await f.sourceFileStore.read(f.store.getProcessingSource(job_id)!.source_file_key);
+  const bytes = await f.sourceFileStore.read((await f.store.getProcessingSource(job_id))!.source_file_key);
   const pdf = await PDFDocument.load(bytes!);
   expect(pdf.getPages().map((page) => page.getWidth())).toEqual([101, 103]);
-  expect(f.store.listDocumentPackets()).toEqual([]);
+  expect(await f.store.listDocumentPackets()).toEqual([]);
 });
 
 test.each([false, true])(
   "one-page PDF uploads extract directly with smart splitting enabled and blank exclusion %s",
   async (excludeBlankPages) => {
     const f = await fixture();
-    f.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: excludeBlankPages });
+    await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: excludeBlankPages });
     // The fixture contains a blank page, which must still be submitted for extraction.
     const admitted = await f.submit({ template_id: "tpl_invoice" }, true, 1);
     expect(admitted.status).toBe(202);
     const { job_id } = await readJobAdmission(admitted);
     expect(admitted.headers.get("location")).toBe(`/v1/jobs/${job_id}`);
-    expect(f.store.getExtractionJobSummary(job_id)).toMatchObject({
+    expect(await f.store.getExtractionJobSummary(job_id)).toMatchObject({
       status: "queued",
       source_file_page_count: 1,
       template_id: "tpl_invoice",
       template_version: 1,
     });
-    expect(f.store.listDocumentPackets()).toEqual([]);
+    expect(await f.store.listDocumentPackets()).toEqual([]);
     await f.runner.run(f.scheduled[0]!);
-    expect(f.store.getExtractionJobSummary(job_id)?.status).toBe("completed");
+    expect((await f.store.getExtractionJobSummary(job_id))?.status).toBe("completed");
   },
 );
 
@@ -249,20 +265,20 @@ test.each([false, true])(
   "one-page PDF uploads preserve automatic template selection with blank exclusion %s",
   async (excludeBlankPages) => {
     const f = await fixture();
-    f.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: excludeBlankPages });
+    await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: excludeBlankPages });
     const admitted = await f.submit({ template_tags: '["invoice"]', pages: "[1]" }, true, 1);
     expect(admitted.status).toBe(202);
     const { job_id } = await readJobAdmission(admitted);
-    expect(f.store.getExtractionJobSummary(job_id)).toMatchObject({
+    expect(await f.store.getExtractionJobSummary(job_id)).toMatchObject({
       source_file_page_count: 1,
       source_pages: [1],
       template_id: null,
       template_tags: ["invoice"],
       selection_mode: "automatic",
     });
-    expect(f.store.listDocumentPackets()).toEqual([]);
+    expect(await f.store.listDocumentPackets()).toEqual([]);
     await f.runner.run(f.scheduled[0]!);
-    expect(f.store.getExtractionJobSummary(job_id)).toMatchObject({
+    expect(await f.store.getExtractionJobSummary(job_id)).toMatchObject({
       status: "awaiting_template",
       selection_reason: "No invoice present",
     });
@@ -272,7 +288,7 @@ test.each([false, true])(
 
 test("multi-page PDF uploads retain split assessment and blank exclusion when only one page is selected", async () => {
   const f = await fixture();
-  f.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
+  await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
   const admitted = await f.submit({ template_id: "tpl_invoice", pages: "[2]" }, true);
   expect(admitted.status).toBe(202);
   const packet = await readTextFieldsResponse(admitted, "packet_id");
@@ -284,7 +300,7 @@ test("multi-page PDF uploads retain split assessment and blank exclusion when on
     children: [],
   });
   await f.runner.run(f.scheduled[0]!);
-  expect(f.store.getDocumentPacket(packet.packet_id)?.status).toBe("awaiting_review");
+  expect((await f.store.getDocumentPacket(packet.packet_id))?.status).toBe("awaiting_review");
 
   const response = await f.sessionRequest(`/packets/${packet.packet_id}/plan`, "POST", {
     revision: 1,
@@ -294,12 +310,12 @@ test("multi-page PDF uploads retain split assessment and blank exclusion when on
 
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ status: "completed", outcome: "no_documents", children: [] });
-  expect(f.store.getExtractionJobCounts().total).toBe(0);
+  expect((await f.store.getExtractionJobCounts()).total).toBe(0);
 });
 
 test("smart splitting captures workspace policy, holds without children, previews, and commits one revision", async () => {
   const f = await fixture();
-  f.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: false });
+  await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: false });
   const admitted = await f.submit({ template_tags: '["invoice"]', pages: "[1,3]" }, true);
   expect(admitted.status).toBe(202);
   const packet = await readTextFieldsResponse(admitted, "packet_id");
@@ -310,10 +326,10 @@ test("smart splitting captures workspace policy, holds without children, preview
     children: [],
   });
   expect(packet).not.toHaveProperty("source_file_key");
-  expect(f.store.getExtractionJobCounts().total).toBe(0);
-  f.store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
+  expect((await f.store.getExtractionJobCounts()).total).toBe(0);
+  await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: true });
   await f.runner.run(f.scheduled[0]!);
-  expect(f.store.getDocumentPacket(packet.packet_id)?.status).toBe("awaiting_review");
+  expect((await f.store.getDocumentPacket(packet.packet_id))?.status).toBe("awaiting_review");
   expect((await f.request(`/packets/${packet.packet_id}/pages/1/preview`)).headers.get("content-type")).toBe(
     "image/png",
   );
@@ -345,11 +361,11 @@ test("smart splitting captures workspace policy, holds without children, preview
     ).status,
   ).toBe(409);
   await f.runner.run(f.scheduled.at(-1)!);
-  expect(f.store.getDocumentPacket(packet.packet_id)?.children).toHaveLength(2);
-  const slots = f.store.getDocumentPacket(packet.packet_id)!.child_slots;
-  expect(f.store.getExtractionJobCounts().total).toBe(2);
+  expect((await f.store.getDocumentPacket(packet.packet_id))?.children).toHaveLength(2);
+  const slots = (await f.store.getDocumentPacket(packet.packet_id))!.child_slots;
+  expect((await f.store.getExtractionJobCounts()).total).toBe(2);
   expect((await f.request(`/packets/${packet.packet_id}`, "DELETE")).status).toBe(200);
-  expect(f.store.getExtractionJobCounts().total).toBe(0);
+  expect((await f.store.getExtractionJobCounts()).total).toBe(0);
 
   for (const slot of slots) expect(await f.sourceFileStore.read(slot.source_file_key!)).toBeNull();
   expect((await f.request(`/packets/${packet.packet_id}`)).status).toBe(404);
@@ -357,7 +373,7 @@ test("smart splitting captures workspace policy, holds without children, preview
 
 test("manual zero-child completion independently verifies every page and excludes parents from job totals", async () => {
   const f = await fixture();
-  f.store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
+  await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
   const packet = await readTextFieldsResponse(await f.submit({ template_id: "tpl_invoice" }, true), "packet_id");
   await f.runner.run(f.scheduled[0]!);
 
@@ -369,7 +385,7 @@ test("manual zero-child completion independently verifies every page and exclude
 
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ status: "completed", outcome: "no_documents", children: [] });
-  expect(f.store.getExtractionJobCounts().total).toBe(0);
+  expect((await f.store.getExtractionJobCounts()).total).toBe(0);
   expect((await f.request("/packets")).status).toBe(200);
 });
 
@@ -377,7 +393,7 @@ test.each(["job", "packet"] as const)(
   "manual %s resolution requires a workspace session and never mutates holds for API keys",
   async (kind) => {
     const f = await fixture();
-    f.store.putDocumentProcessingSettings({ enable_smart_splitting: kind === "packet", exclude_blank_pages: false });
+    await f.processingSettings.putDocumentProcessingSettings({ enable_smart_splitting: kind === "packet", exclude_blank_pages: false });
     // Uploads and polling remain available to API clients, including when processing is held.
     const admitted = await f.submit({ template_tags: '["invoice"]' }, kind === "packet");
     expect(admitted.status).toBe(202);
@@ -392,12 +408,12 @@ test.each(["job", "packet"] as const)(
         ? { revision: 1, groups: [{ pages: [1, 2, 3] }], exclusions: [] }
         : { template_id: "tpl_invoice" };
 
-    const heldState = () => (kind === "packet" ? f.store.getDocumentPacket(id) : f.store.getExtractionJob(id));
-    const before = heldState();
+    const heldState = async () => (kind === "packet" ? await f.store.getDocumentPacket(id) : f.store.getExtractionJob(id));
+    const before = await heldState();
     const scheduledBefore = f.scheduled.length;
 
-    const assertUnchanged = () => {
-      expect(heldState()).toEqual(before);
+    const assertUnchanged = async () => {
+      expect(await heldState()).toEqual(before);
       expect(f.scheduled).toHaveLength(scheduledBefore);
     };
 
@@ -419,7 +435,7 @@ test.each(["job", "packet"] as const)(
 
         expect(response.status).toBe(403);
         expect(await response.json()).toMatchObject({ error: { code: "session_required" } });
-        assertUnchanged();
+        await assertUnchanged();
       }
     }
 
@@ -430,7 +446,7 @@ test.each(["job", "packet"] as const)(
       [{ cookie: "owner" }, 403],
     ] satisfies Array<[Record<string, string>, number]>) {
       expect((await f.send(path, "POST", body, headers)).status).toBe(status);
-      assertUnchanged();
+      await assertUnchanged();
     }
 
     const resolved = await f.send(path, "POST", body, { cookie: "member", "x-workspace-id": "workspace_a" });

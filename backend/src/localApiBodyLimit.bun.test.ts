@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 
 test("API body limits reject oversized declared and chunked auth bodies before middleware", async () => {
   let calls = 0;

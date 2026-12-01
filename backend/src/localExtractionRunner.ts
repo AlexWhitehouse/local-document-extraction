@@ -1,245 +1,220 @@
-import type { LocalProcessingCapacity, LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { GoProcessingContext } from "./goProcessingSession";
-import { EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
-import { nowIso } from "./lib/ids";
-import type { LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import {
-  createEphemeralLocalWorkspaceProductStoreRegistry,
-  createLocalWorkspaceProductStoreRegistry,
-  LocalWorkspaceProductStoreRegistryError,
-  type LocalWorkspaceProductStoreRegistry,
-} from "./localWorkspaceProductStoreRegistry";
-import type { LocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
+import type { LocalExtractionQueue } from "./localExtractionQueue";
+import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { createLocalWorkspaceProductDataAccess, LocalWorkspaceProductDataAccessError } from "./localWorkspaceProductDataAccess";
-import { discoverWorkspaceProductDatabaseIds } from "./localWorkspaceProductDatabaseFiles";
+import type { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 
-export type LocalExtractionRunner = {
-  /**
-   * Re-admit durable work. With a Workspace ID, recover that Workspace. Without one, the first
-   * call in a process and then an infrequent safety-net pass sweep every Workspace; other passes
-   * visit only Workspaces that may have pending work.
-   */
-  recover(workspaceId?: string): Promise<void>;
-  run(job: LocalQueuedExtractionJob, capacity?: LocalProcessingCapacity): Promise<void>;
-};
-
-// Later than any stored timestamp, so every unowned processing row counts as stale.
-const STARTUP_STALE_PROCESSING_BEFORE = "9999-12-31T23:59:59.999Z";
-
-/** Owns Workspace leases and recovery. The Go processor owns stage execution. */
+/** Claims only enough work to feed the local resource controller. PostgreSQL owns the backlog. */
 export function createLocalExtractionRunner({
-  execute,
-  fullReconcileIntervalMs = 15 * 60 * 1000,
-  maxAttempts = EXTRACTION_MAX_ATTEMPTS,
-  now = nowIso,
-  pendingWorkspaceIds = new Set<string>(),
-  productStoreOpener,
-  productStoreRegistry,
-  recoveryBatchSize = 1000,
-  scheduleJob = async () => {},
-  staleProcessingAfterMs = 5 * 60 * 1000,
-  stateDirectory,
-  workspaceControl,
-  workspaceProductOperations,
+  execute, queue, leases, productStoreRegistry, operations, maxWaiting, pollMs, renewalMs,
 }: {
   execute: (context: GoProcessingContext) => Promise<void>;
-  /** How often an untargeted recovery sweeps every Workspace instead of only pending ones. */
-  fullReconcileIntervalMs?: number;
-  maxAttempts?: number;
-  now?: () => string;
-  /**
-   * Workspaces that may have queued, retrying or processing work. Whoever admits work to the
-   * queue adds its Workspace; recovery removes a Workspace once it has none. A restart loses
-   * nothing because the first recovery in a process sweeps every Workspace.
-   */
-  pendingWorkspaceIds?: Set<string>;
-  productStoreOpener?: (input: { stateDirectory: string; workspaceId: string }) => LocalWorkspaceProductStore | null;
-  productStoreRegistry?: LocalWorkspaceProductStoreRegistry;
-  recoveryBatchSize?: number;
-  scheduleJob?: (job: LocalQueuedExtractionJob) => void | Promise<void>;
-  /** Periodic passes re-queue processing rows unchanged for this long. Startup re-queues them all. */
-  staleProcessingAfterMs?: number;
-  stateDirectory: string;
-  workspaceControl?: Pick<LocalWorkspaceControl, "workspaceExists">;
-  workspaceProductOperations?: LocalWorkspaceProductOperations;
-}): LocalExtractionRunner {
-  const localProductStoreRegistry =
-    productStoreRegistry ??
-    (productStoreOpener
-      ? createEphemeralLocalWorkspaceProductStoreRegistry({
-          stateDirectory,
-          createStore: (input) => {
-            const store = productStoreOpener(input);
+  queue: LocalExtractionQueue;
+  leases: ReturnType<typeof createPostgresProcessingLeases>;
+  productStoreRegistry: LocalWorkspaceProductStoreRegistry;
+  operations: LocalWorkspaceProductOperations;
+  maxWaiting: number;
+  pollMs: number;
+  renewalMs: number;
+}) {
+  const access = createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations });
 
-            if (!store) throw new Error("Workspace product store does not exist");
+  type Claim = Awaited<ReturnType<typeof leases.claim>>[number];
 
-            return store;
-          },
-          openStore: productStoreOpener,
-        })
-      : createLocalWorkspaceProductStoreRegistry({ stateDirectory, retainIdleStores: false }));
+  type ActiveClaim = {
+    job: Claim;
+    controller: AbortController;
+    running: boolean;
+    deadline: number;
+    timeout?: ReturnType<typeof setTimeout>;
+    release?: Promise<void>;
+  };
 
-  const productDataAccess = createLocalWorkspaceProductDataAccess({
-    registry: localProductStoreRegistry,
-    operations: workspaceProductOperations ?? createLocalWorkspaceProductOperations(),
-  });
+  const active = new Map<string, ActiveClaim>();
+  let claiming: Promise<void> | undefined;
+  let renewing: Promise<void> | undefined;
+  let wakeup: ReturnType<typeof setTimeout> | undefined;
+  let accepting = true;
+  let hasWork = false;
+  let filledCapacity = false;
+  let revision = 0;
+  let first: "job" | "packet" = "job";
 
-  const normalizedRecoveryBatchSize =
-    Number.isSafeInteger(recoveryBatchSize) && recoveryBatchSize > 0 ? recoveryBatchSize : 1000;
+  function release(entry: ActiveClaim, interrupted = false) {
+    const token = entry.job.claim_token;
 
-  const recoveries = new Map<string, Promise<void>>();
-  const activeJobs = new Map<string, Set<string>>();
+    if (active.get(token) !== entry || entry.release) return entry.release;
 
-  let startupRecoveryPending = true;
-  let lastFullReconcileAt = Number.NEGATIVE_INFINITY;
+    if (!interrupted) clearTimeout(entry.timeout);
+    entry.release = leases.release(entry.job, interrupted).catch((error) => {
+      if (interrupted) entry.controller.abort(error);
+      throw error;
+    }).finally(() => {
+      clearTimeout(entry.timeout);
+      active.delete(token);
+    });
 
-  const recover = async (targetWorkspaceId?: string) => {
-    const recoveredAt = now();
-    const recoveredAtMs = Date.parse(recoveredAt);
-    // Nothing can be in flight before this process's first full pass has scheduled anything.
-    const startup = !targetWorkspaceId && startupRecoveryPending;
+    return entry.release;
+  }
 
-    const full =
-      !targetWorkspaceId && (startup || !(recoveredAtMs - lastFullReconcileAt < Math.max(0, fullReconcileIntervalMs)));
+  function loseLease(entry: ActiveClaim) {
+    entry.controller.abort(new Error("Processing lease expired or was transferred"));
 
-    if (!targetWorkspaceId) startupRecoveryPending = false;
+    if (!entry.running) void release(entry)?.catch((error) => console.warn("Extraction lease release failed", error));
+  }
 
-    if (full) lastFullReconcileAt = recoveredAtMs;
+  function armDeadline(entry: ActiveClaim, deadline: number) {
+    clearTimeout(entry.timeout);
+    const remaining = deadline - performance.now();
+    entry.deadline = deadline;
 
-    const workspaceIds = targetWorkspaceId
-      ? [targetWorkspaceId]
-      : full
-        ? await discoverWorkspaceProductDatabaseIds(stateDirectory)
-        : [...pendingWorkspaceIds];
+    if (remaining <= 0) loseLease(entry);
+    else entry.timeout = setTimeout(() => loseLease(entry), Math.floor(remaining));
+  }
 
-    const staleProcessingBefore = startup
-      ? STARTUP_STALE_PROCESSING_BEFORE
-      : new Date(recoveredAtMs - Math.max(0, staleProcessingAfterMs)).toISOString();
+  const claim = async () => {
+    const snapshot = queue.snapshot();
 
-    for (const workspaceId of workspaceIds) {
-      if (!workspaceExists(workspaceControl, workspaceId)) {
-        pendingWorkspaceIds.delete(workspaceId);
-        continue;
-      }
+    const available = Math.min(
+      snapshot.maxConcurrent - snapshot.active - snapshot.pending,
+      snapshot.maxBuffered - snapshot.pending - snapshot.deferred,
+      maxWaiting - (snapshot.waiting ?? 0),
+    );
 
-      let productStoreLease;
+    if (!accepting || !snapshot.accepting || available <= 0) return;
+    const started = revision;
+    const second = first === "job" ? "packet" : "job";
+    const jobs = await leases.claim(first, available);
 
+    if (jobs.length < available && accepting) {
       try {
-        productStoreLease = localProductStoreRegistry.acquire({ workspaceId, mode: "existing" });
+        jobs.push(...await leases.claim(second, available - jobs.length));
       } catch (error) {
-        // Keep the Workspace pending so a later pass retries it.
-        if (error instanceof LocalWorkspaceProductStoreRegistryError) continue;
-        throw error;
-      }
-
-      if (!productStoreLease) {
-        pendingWorkspaceIds.delete(workspaceId);
-        continue;
-      }
-
-      let recovered;
-      let packets;
-
-      try {
-        recovered = productStoreLease.store.recoverExtractionJobs({
-          limit: normalizedRecoveryBatchSize,
-          maxAttempts,
-          recoveredAt,
-          staleProcessingBefore,
-          isJobActive: (jobId) => activeJobs.get(workspaceId)?.has(jobId) ?? false,
-        });
-        packets = productStoreLease.store.recoverDocumentPackets({
-          limit: normalizedRecoveryBatchSize,
-          staleProcessingBefore,
-          isJobActive: (packetId) => activeJobs.get(workspaceId)?.has(packetId) ?? false,
-        });
-
-        // Checked and updated synchronously: admission adds the Workspace after its row commits,
-        // so this cannot drop a Workspace whose new work it did not see.
-        if (productStoreLease.store.hasPendingExtractionWork()) pendingWorkspaceIds.add(workspaceId);
-        else if (!activeJobs.has(workspaceId)) pendingWorkspaceIds.delete(workspaceId);
-      } finally {
-        productStoreLease.release();
-      }
-
-      for (const job of [...recovered, ...packets]) {
-        if (!workspaceExists(workspaceControl, workspaceId)) break;
-
-        const scheduled: LocalQueuedExtractionJob = {
-          job_id: job.job_id,
-          workspace_id: workspaceId,
-          template_id: job.template_id,
-          template_version: job.template_version,
-          enqueued_at: recoveredAt,
-          attempt: job.attempt,
-        };
-
-        if ("not_before" in job) scheduled.not_before = job.not_before;
-
-        if ("kind" in job) scheduled.kind = job.kind;
-        await scheduleJob(scheduled);
+        if (!jobs.length) throw error;
+        console.warn("Extraction claim failed", error);
       }
     }
+
+    filledCapacity = jobs.length === available;
+
+    if (filledCapacity) first = second;
+    hasWork = jobs.length > 0 || revision !== started;
+
+    await Promise.all(jobs.map(async (job) => {
+      if (active.has(job.claim_token)) return;
+      const entry = { job, controller: new AbortController(), running: false, deadline: job.lease_deadline_ms };
+      active.set(job.claim_token, entry);
+      const discard = async () => { await release(entry); };
+
+      armDeadline(entry, job.lease_deadline_ms);
+
+      if (!accepting || entry.controller.signal.aborted || await queue.schedule(job, discard) !== "accepted") await discard();
+    }));
   };
+
+  function wake() {
+    if (!accepting || !hasWork || wakeup || claiming) return;
+    wakeup = setTimeout(() => {
+      wakeup = undefined;
+      claiming = claim().catch((error) => console.warn("Extraction claim failed", error)).finally(() => { claiming = undefined; });
+    }, 5);
+  }
+
+  function notify() {
+    hasWork = true;
+    revision += 1;
+    wake();
+  }
+
+  const unsubscribe = queue.subscribe(async (job, capacity) => {
+    if (!job.claim_token) throw new Error("Extraction requires a processing lease");
+    const entry = active.get(job.claim_token);
+
+    if (!entry || entry.release) return;
+    const { controller } = entry;
+    entry.running = true;
+
+    try {
+      if (controller.signal.aborted || performance.now() >= entry.deadline) return;
+      await access.run({ workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" }, async ({ store, signal }) => {
+        if (store) await execute({ job, store, signal: AbortSignal.any([signal, controller.signal]), capacity });
+      });
+    } catch (error) {
+      if (!(error instanceof LocalWorkspaceProductDataAccessError)) throw error;
+
+      if (error.code === "unexpected" && !controller.signal.aborted) throw error.cause;
+    } finally {
+      await release(entry);
+    }
+  });
+
+  const polling = setInterval(notify, pollMs);
+
+  function renewActiveClaims() {
+    if (renewing || !active.size) return;
+    const tokens: string[] = [];
+
+    for (const [token, entry] of active) if (!entry.release && !entry.controller.signal.aborted) tokens.push(token);
+
+    if (!tokens.length) return;
+
+    renewing = leases.renew(tokens).then((renewed) => {
+      for (const token of tokens) {
+        const entry = active.get(token);
+
+        if (!entry || entry.release || entry.controller.signal.aborted) continue;
+        const deadline = renewed.get(token);
+
+        if (deadline === undefined || performance.now() >= entry.deadline) loseLease(entry);
+        else armDeadline(entry, deadline);
+      }
+    }).catch((error) => console.warn("Extraction lease renewal failed", error)).finally(() => { renewing = undefined; });
+  }
+
+  const renewal = setInterval(renewActiveClaims, renewalMs);
+
+  notify();
 
   return {
-    recover: (workspaceId) => {
-      const key = workspaceId ?? "*";
-      const existing = recoveries.get(key);
+    notify,
+    wake,
+    renewActiveClaims,
+    async abort({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) {
+      const releases: Array<Promise<void> | undefined> = [];
 
-      if (existing) return existing;
+      for (const entry of active.values()) {
+        const { job, controller, running } = entry;
 
-      const recovery = recover(workspaceId).finally(() => {
-        recoveries.delete(key);
-      });
+        if (job.workspace_id !== workspaceId || (documentId && documentId !== job.job_id)) continue;
+        controller.abort();
 
-      recoveries.set(key, recovery);
+        // Running work releases its lease when it stops. Work still in the queue can release now.
+        if (!running) releases.push(release(entry));
+      }
 
-      return recovery;
+      await Promise.all(releases);
     },
-    run: async (job, capacity) => {
-      if (!workspaceExists(workspaceControl, job.workspace_id)) return;
-      const owned = activeJobs.get(job.workspace_id) ?? new Set<string>();
+    mayHaveBacklog: () => filledCapacity,
+    async stopClaiming() {
+      accepting = false;
+      clearInterval(polling);
+      clearTimeout(wakeup);
+      await claiming;
+    },
+    async interrupt() {
+      // Expiry fences product writes. Keep running processor sessions connected
+      // until the processor shuts down so it can settle their model receipts.
+      const results = await Promise.allSettled(Array.from(active.values(), (entry) => release(entry, entry.running)));
+      const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
 
-      if (owned.has(job.job_id)) return;
-      owned.add(job.job_id);
-      activeJobs.set(job.workspace_id, owned);
-
-      return productDataAccess
-        .run(
-          { workspaceId: job.workspace_id, jobId: job.job_id, mode: "existing" },
-          async ({ store: productStore, signal }) => {
-            if (!productStore) return;
-
-            const context: GoProcessingContext = { job, store: productStore, signal };
-
-            if (capacity) context.capacity = capacity;
-
-            await execute(context);
-          },
-        )
-        .catch((error) => {
-          if (error instanceof LocalWorkspaceProductDataAccessError) {
-            if (error.code === "unexpected") throw error.cause;
-
-            return;
-          }
-
-          throw error;
-        })
-        .finally(() => {
-          owned.delete(job.job_id);
-
-          if (owned.size === 0) activeJobs.delete(job.workspace_id);
-        });
+      if (failures.length) throw new AggregateError(failures, "Could not expire interrupted processing leases");
+    },
+    async close() {
+      clearInterval(renewal);
+      await Promise.all([claiming, renewing]);
+      unsubscribe();
+      await Promise.all(Array.from(active.values(), (entry) => release(entry)));
     },
   };
-}
-
-function workspaceExists(
-  workspaceControl: Pick<LocalWorkspaceControl, "workspaceExists"> | undefined,
-  workspaceId: string,
-): boolean {
-  return workspaceControl?.workspaceExists({ workspaceId }) ?? true;
 }

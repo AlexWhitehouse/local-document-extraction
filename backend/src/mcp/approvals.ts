@@ -8,7 +8,7 @@ import { handleDocumentDeletion } from "../localProductHttp";
 import type { ProductServices } from "../localProductHttpAccess";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { handleWorkspaceModelConfiguration } from "../workspaceModelConfigurationHttp";
-import { validateDocumentProcessingSettings } from "../workspaceDocumentProcessing";
+import type { WorkspaceDocumentProcessingSettings } from "../workspaceDocumentProcessing";
 import { modelConfigurationETag, validateWorkspaceModelDraft } from "../workspaceModelConfiguration";
 import type { LocalWorkspaceProductStoreHandle } from "../localWorkspaceProductStoreRegistry";
 import type { LocalSession } from "../localAuth";
@@ -62,8 +62,8 @@ const policies: Record<Action["action"], { scope: McpScope; title: string; descr
   "gateway.test": { scope: "workspace:model-gateway", title: "Test Model gateway", description: "A test request will be sent to the current gateway and may incur a model charge." },
 };
 
-export function assertMcpApprovalAccess(context: McpToolContext, request: JsonObject): void {
-  assertAction(context, actionSchema.parse(request));
+export async function assertMcpApprovalAccess(context: McpToolContext, request: JsonObject): Promise<void> {
+  await assertAction(context, actionSchema.parse(request));
 }
 
 export function mcpActionScope(request: JsonObject): McpScope | null {
@@ -72,9 +72,9 @@ export function mcpActionScope(request: JsonObject): McpScope | null {
   return parsed.success ? policies[parsed.data.action].scope : null;
 }
 
-function assertAction(context: McpToolContext, action: Action, phase: ApprovalPhase = "existing"): void {
+async function assertAction(context: McpToolContext, action: Action, phase: ApprovalPhase = "existing"): Promise<void> {
   if (!context.authorization.configuration.sensitiveActions) throw new HttpError(403, "mcp_sensitive_actions_disabled", "This installation has not enabled delegated actions that require approval.");
-  const workspace = context.authorization.grants.authorize(context.actor, context.product.workspaceControl, policies[action.action].scope);
+  const workspace = await context.authorization.grants.authorize(context.actor, context.product.workspaceControl, policies[action.action].scope);
 
   // A new member request gets the control policy's error. Existing approvals keep their access and replay semantics.
   if (phase === "preflight" && "user_id" in action) return;
@@ -89,13 +89,13 @@ function assertAction(context: McpToolContext, action: Action, phase: ApprovalPh
 }
 
 async function snapshot(context: McpToolContext, action: Action, phase: ApprovalPhase = "existing"): Promise<{ revision: string; targets: Array<{ id: string; label: string }> }> {
-  return context.withStore(policies[action.action].scope, (store) => snapshotInStore(context, action, store, phase));
+  return await context.withStore(policies[action.action].scope, async (store) => await snapshotInStore(context, action, store, phase));
 }
 
-function snapshotInStore(context: McpToolContext, action: Action, store?: LocalWorkspaceProductStoreHandle, phase: ApprovalPhase = "existing") {
-  assertAction(context, action, phase);
+async function snapshotInStore(context: McpToolContext, action: Action, store?: LocalWorkspaceProductStoreHandle, phase: ApprovalPhase = "existing", processingSettings?: WorkspaceDocumentProcessingSettings) {
+  await assertAction(context, action, phase);
   const { actor, product } = context;
-  const workspace = product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: actor.workspaceId, userId: actor.userId });
+  const workspace = await product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: actor.workspaceId, userId: actor.userId });
 
   if (!workspace) throw new HttpError(403, "mcp_workspace_unavailable", "The workspace is no longer accessible.");
 
@@ -103,15 +103,15 @@ function snapshotInStore(context: McpToolContext, action: Action, store?: LocalW
   let state: JsonObject = { workspace: toolResult(workspace) };
 
   if (action.action === "template.delete") {
-    const template = store!.getTemplate(action.template_id);
+    const template = await store!.getTemplate(action.template_id);
 
     if (!template) throw new HttpError(404, "not_found", "Template not found.");
 
     if (template.current_version !== action.expected_version) throw new HttpError(409, "mcp_approval_stale", "The template changed. Request approval again.");
     targets.push({ id: template.id, label: template.name });
-    state = { template_id: template.id, version: template.current_version, updated_at: template.updated_at };
+    state = toolResult(template);
   } else if (action.action === "tag.delete") {
-    const tag = store!.listTemplateTags().find((tag) => tag.id === action.tag_id);
+    const tag = (await store!.listTemplateTags()).find((tag) => tag.id === action.tag_id);
 
     if (!tag) throw new HttpError(404, "not_found", "Tag not found.");
 
@@ -119,19 +119,19 @@ function snapshotInStore(context: McpToolContext, action: Action, store?: LocalW
     targets.push({ id: tag.id, label: tag.name });
     state = toolResult(tag);
   } else if (action.action === "document.delete") {
-    const document = store!.getExtractionJobSummary(action.document_id);
+    const document = await store!.getExtractionJobSummary(action.document_id);
 
     if (!document) throw new HttpError(404, "not_found", "Document not found.");
     targets.push({ id: action.document_id, label: document.source_name ?? action.document_id });
     state = toolResult(document);
   } else if (action.action === "packet.delete") {
-    const packet = store!.getDocumentPacket(action.packet_id);
+    const packet = await store!.getDocumentPacket(action.packet_id);
 
     if (!packet) throw new HttpError(404, "not_found", "Document packet not found.");
     targets.push({ id: action.packet_id, label: packet.source_name ?? action.packet_id });
     state = { packet_id: packet.packet_id, revision: packet.plan_revision, status: packet.status, child_ids: packet.child_slots.map((child) => child.job_id) };
   } else if (action.action.startsWith("gateway.")) {
-    const configuration = store!.getModelConfiguration();
+    const configuration = await store!.readModelConfiguration();
     const expected = "expected_revision" in action ? action.expected_revision : null;
 
     if ((configuration?.revision ?? null) !== expected) throw new HttpError(409, "mcp_approval_stale", "The Model gateway changed. Request approval again.");
@@ -143,9 +143,9 @@ function snapshotInStore(context: McpToolContext, action: Action, store?: LocalW
 
     state = { revision: configuration?.revision ?? null };
   } else if (action.action === "workspace.processing") {
-    state = toolResult(store!.getDocumentProcessingSettings());
+    state = toolResult(processingSettings ?? await store!.getDocumentProcessingSettings());
   } else {
-    const members = product.workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: actor.userId });
+    const members = await product.workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: actor.userId });
 
     if ("user_id" in action) {
       const member = members.find((member) => member.user_id === action.user_id);
@@ -168,31 +168,31 @@ function snapshotInStore(context: McpToolContext, action: Action, store?: LocalW
     state.members = toolResult({ members });
 
     if (action.action === "workspace.cancel_invitation") {
-      const invitation = product.workspaceControl.listWorkspaceInvitations({ workspaceId: workspace.id, userId: actor.userId }).find((invitation) => invitation.id === action.invitation_id);
+      const invitation = (await product.workspaceControl.listWorkspaceInvitations({ workspaceId: workspace.id, userId: actor.userId })).find((invitation) => invitation.id === action.invitation_id);
 
       if (!invitation) throw new HttpError(404, "not_found", "Invitation not found.");
       targets.push({ id: invitation.id, label: invitation.email });
       state.invitation = toolResult(invitation);
     }
 
-    if (action.action === "workspace.delete") product.workspaceControl.assertWorkspaceDeletion({ workspaceId: workspace.id, userId: actor.userId });
+    if (action.action === "workspace.delete") await product.workspaceControl.assertWorkspaceDeletion({ workspaceId: workspace.id, userId: actor.userId });
   }
 
   return { revision: mcpInputHash(state), targets };
 }
 
-export function registerMcpApprovalTools(server: McpServer, context: McpToolContext) {
+export async function registerMcpApprovalTools(server: McpServer, context: McpToolContext) {
   if (!context.authorization.configuration.sensitiveActions) return;
 
-  registerMcpTool(server, context, "request_action_approval", "workspace:read",
+  await registerMcpTool(server, context, "request_action_approval", "workspace:read",
     "Request exact-action approval in the application. The user must open approval_url and approve; a client confirmation never executes an action. Required capabilities depend on the action. Secrets must be entered in the application. Reuse operation_id for retries.",
     z.object({ operation_id: z.string().min(8).max(200), request: actionSchema }).strict(), async ({ operation_id, request }) => {
       const scope = policies[request.action].scope;
-      context.assert(scope);
-      const previous = context.operations.find(context.actor, request.action, operation_id);
+      await context.assert(scope);
+      const previous = await context.operations.find(context.actor, request.action, operation_id);
 
       if (previous) {
-        assertAction(context, request);
+        await assertAction(context, request);
 
         if (mcpInputHash({ request }) !== mcpInputHash({ request: previous.input.request })) {
           throw new HttpError(409, "mcp_idempotency_conflict", "This operation key was already used with different inputs.");
@@ -203,9 +203,9 @@ export function registerMcpApprovalTools(server: McpServer, context: McpToolCont
       }
 
       const current = await snapshot(context, request, "preflight");
-      context.assert(scope);
+      await context.assert(scope);
 
-      const operation = context.operations.prepare(context.actor, request.action, operation_id,
+      const operation = await context.operations.prepare(context.actor, request.action, operation_id,
         { request, revision: current.revision, targets: current.targets }, true);
 
       return { status: operation.status, request_id: operation.id, approval_required: operation.status === "pending",
@@ -238,12 +238,12 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
   const workspaceId = actor.workspaceId;
   const userId = actor.userId;
 
-  const assertCommit = (store?: LocalWorkspaceProductStoreHandle) => {
-    assertMcpBrowserSession(session);
+  const assertCommit = async (store?: LocalWorkspaceProductStoreHandle, processingSettings?: WorkspaceDocumentProcessingSettings) => {
+    await assertMcpBrowserSession(session);
 
     if (operation.expires_at <= nowIso()) throw new HttpError(410, "mcp_approval_expired", "This approval expired. Request approval again.");
 
-    if (snapshotInStore(context, action, store).revision !== operation.input.revision) {
+    if ((await snapshotInStore(context, action, store, "existing", processingSettings)).revision !== operation.input.revision) {
       throw new HttpError(409, "mcp_approval_stale", "The target changed. Request approval again.");
     }
   };
@@ -260,27 +260,27 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
     target.delegation.receipt = { id: operation.id, inputHash: operation.input_hash, result: receiptResult };
   }
 
-  const controlMutation = (work: () => JsonObject) => operations.transaction(() => {
-    assertCommit();
-    const result = work();
-    operations.complete(operation.id, result);
-    context.authorization.grants.audit({ actor, action: action.action, requestId: operation.id, approvalId: operation.id, outcome: "committed" });
+  const controlMutation = (work: () => Promise<JsonObject>) => operations.transaction(async () => {
+    await assertCommit();
+    const result = await work();
+    await operations.complete(operation.id, result);
+    await context.authorization.grants.audit({ actor, action: action.action, requestId: operation.id, approvalId: operation.id, outcome: "committed" });
 
     return { result };
   });
 
   switch (action.action) {
-    case "workspace.rename": return controlMutation(() => toolResult(product.workspaceControl.renameWorkspace({ workspaceId, userId, name: action.name })));
-    case "workspace.retention": return controlMutation(() => toolResult(product.workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled: action.disabled })));
+    case "workspace.rename": return await controlMutation(async () => toolResult(await product.workspaceControl.renameWorkspace({ workspaceId, userId, name: action.name })));
+    case "workspace.retention": return await controlMutation(async () => toolResult(await product.workspaceControl.setWorkspaceSourceRetention({ workspaceId, userId, disabled: action.disabled })));
     case "workspace.invite": {
       const value = { workspaceId, inviterUserId: userId, email: action.email, role: action.role };
 
-      if (!product.invitationEmails) return controlMutation(() => toolResult(product.workspaceControl.createInvitation(value)));
+      if (!product.invitationEmails) return await controlMutation(async () => toolResult(await product.workspaceControl.createInvitation(value)));
 
-      const invitation = await product.invitationEmails.create(value, () => {
-        let created: ReturnType<typeof product.workspaceControl.createInvitation> | undefined;
-        controlMutation(() => {
-          created = product.workspaceControl.createInvitation(value);
+      const invitation = await product.invitationEmails.create(value, async () => {
+        let created: Awaited<ReturnType<typeof product.workspaceControl.createInvitation>> | undefined;
+        await controlMutation(async () => {
+          created = await product.workspaceControl.createInvitation(value);
 
           return toolResult({ ...created, email_delivery: { status: "failed" } });
         });
@@ -291,19 +291,19 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
       });
 
       const result = toolResult(invitation);
-      operations.settleInvitationEmail(operation.id, result);
+      await operations.settleInvitationEmail(operation.id, result);
 
       return { result };
     }
 
-    case "workspace.cancel_invitation": return controlMutation(() => toolResult(product.workspaceControl.cancelInvitation({ workspaceId, userId, invitationId: action.invitation_id })));
-    case "workspace.member": return controlMutation(() => toolResult(product.workspaceControl.applyWorkspaceMemberAction({ workspaceId, actorUserId: userId, targetUserId: action.user_id, action: action.change })));
-    case "workspace.transfer_ownership": return controlMutation(() => toolResult(product.workspaceControl.applyWorkspaceMemberAction({ workspaceId, actorUserId: userId, targetUserId: action.user_id, action: "make_owner" })));
+    case "workspace.cancel_invitation": return await controlMutation(async () => toolResult(await product.workspaceControl.cancelInvitation({ workspaceId, userId, invitationId: action.invitation_id })));
+    case "workspace.member": return await controlMutation(async () => toolResult(await product.workspaceControl.applyWorkspaceMemberAction({ workspaceId, actorUserId: userId, targetUserId: action.user_id, action: action.change })));
+    case "workspace.transfer_ownership": return await controlMutation(async () => toolResult(await product.workspaceControl.applyWorkspaceMemberAction({ workspaceId, actorUserId: userId, targetUserId: action.user_id, action: "make_owner" })));
     case "workspace.rotate_api_key": {
       let secret: string | undefined;
 
-      const completed = controlMutation(() => {
-        const rotated = product.workspaceControl.rotateApiKey({ workspaceId, userId });
+      const completed = await controlMutation(async () => {
+        const rotated = await product.workspaceControl.rotateApiKey({ workspaceId, userId });
         secret = rotated.api_key;
 
         return { workspace_id: workspaceId, rotated: true };
@@ -312,38 +312,51 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
       return { ...completed, secret };
     }
 
-    case "template.delete":
-    case "tag.delete":
     case "workspace.processing": {
-      const result = await context.withStore(scope, (store) => store.runMcpProductOperation(operation.id, operation.input_hash, () => {
-        assertCommit(store);
+      const result = await context.withStore(scope, async (store) => {
+        const expected = await store.getDocumentProcessingSettings();
+        await assertCommit(store, expected);
 
-        if (action.action === "workspace.processing") return toolResult(store.putDocumentProcessingSettings(validateDocumentProcessingSettings({ enable_smart_splitting: action.enable_smart_splitting, exclude_blank_pages: action.exclude_blank_pages })));
+        return await store.putDocumentProcessingSettings({
+          enable_smart_splitting: action.enable_smart_splitting,
+          exclude_blank_pages: action.exclude_blank_pages,
+        }, { id: operation.id, inputHash: operation.input_hash, expected });
+      });
 
-        if (action.action === "tag.delete") {
-          if (!store.deleteTemplateTag({ tagId: action.tag_id, updatedAt: nowIso() })) throw new HttpError(404, "not_found", "Tag not found.");
+      return { result: toolResult(result) };
+    }
 
-          return { deleted: true, tag_id: action.tag_id };
-        }
+    case "template.delete":
+    case "tag.delete": {
+      const result = await context.withStore(scope, (store) =>
+        store.runMcpProductOperation(operation.id, operation.input_hash, async () => {
+          const assertCurrent = () => assertCommit(store);
 
-        const current = store.getTemplate(action.template_id);
+          if (action.action === "tag.delete") {
+            if (!await store.deleteTemplateTag({ tagId: action.tag_id, updatedAt: nowIso() }, assertCurrent)) throw new HttpError(404, "not_found", "Tag not found.");
 
-        if (current?.current_version !== action.expected_version) throw new HttpError(409, "mcp_approval_stale", "The template changed. Request approval again.");
+            return { deleted: true, tag_id: action.tag_id };
+          }
 
-        if (!store.deleteTemplate({ templateId: action.template_id, deletedAt: nowIso() })) throw new HttpError(404, "not_found", "Template not found.");
+          if (!await store.deleteTemplate({ templateId: action.template_id, deletedAt: nowIso() }, assertCurrent)) throw new HttpError(404, "not_found", "Template not found.");
 
-        return { deleted: true, template_id: action.template_id };
-      }));
+          return { deleted: true, template_id: action.template_id };
+        }),
+      );
 
       return { result };
     }
 
     case "workspace.delete": {
       if (!context.runtime.workspaceDeletion) throw new HttpError(503, "mcp_operation_unavailable", "Workspace deletion is unavailable.");
-      await context.runtime.workspaceDeletion.deleteWorkspace({ workspaceId, userId, assertAuthorized: () => assertCommit(),
-        commit: (work) => { controlMutation(() => { work();
+      await context.runtime.workspaceDeletion.deleteWorkspace({ workspaceId, userId, assertAuthorized: async () => await assertCommit(),
+        commit: async (work) => {
+          await controlMutation(async () => {
+            await work();
 
- return { deleted: true, workspace_id: workspaceId }; }); },
+            return { deleted: true, workspace_id: workspaceId };
+          });
+        },
       });
 
       return { result: { deleted: true, workspace_id: workspaceId } };
@@ -365,7 +378,7 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
     case "gateway.clear":
     case "gateway.save":
     case "gateway.test": {
-      const current = await context.withStore(scope, (store) => store.getModelConfiguration());
+      const current = await context.withStore(scope, (store) => store.readModelConfiguration());
       const headers = new Headers({ "content-type": "application/json" });
       headers.set(action.expected_revision === null ? "if-none-match" : "if-match", action.expected_revision === null ? "*" : modelConfigurationETag(action.expected_revision));
       let body: JsonObject | undefined;
@@ -403,25 +416,25 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
   }
 }
 
-export async function handleMcpApproval(request: Request, session: LocalSession, contextFor: (grantId: string) => McpToolContext): Promise<Response | null> {
+export async function handleMcpApproval(request: Request, session: LocalSession, contextFor: (grantId: string) => Promise<McpToolContext>): Promise<Response | null> {
   const match = /^\/v1\/mcp\/approvals\/([^/]+)$/.exec(new URL(request.url).pathname);
 
   if (!match) return null;
   // A context lookup with the approval ID first is supplied by the runtime;
   // it never accepts a user/client/grant from browser input.
-  const context = contextFor(decodeURIComponent(match[1]!));
-  const operation = context.operations.get(decodeURIComponent(match[1]!));
+  const context = await contextFor(decodeURIComponent(match[1]!));
+  const operation = await context.operations.get(decodeURIComponent(match[1]!));
 
   if (!operation || !operation.approval || context.actor.userId !== session.id) throw new HttpError(404, "mcp_approval_not_found", "Approval request not found.");
   const action = actionSchema.parse(operation.input.request);
   const policy = policies[action.action];
 
-  const represent = (secret?: string) => {
-    const latest = context.operations.get(operation.id) ?? operation;
-    const grant = context.authorization.grants.get(operation.grant_id);
+  const represent = async (secret?: string) => {
+    const latest = await context.operations.get(operation.id) ?? operation;
+    const grant = await context.authorization.grants.get(operation.grant_id, operation.workspace_id);
 
     if (!grant) throw new HttpError(404, "mcp_approval_not_found", "Approval request not found.");
-    const workspace = context.product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: operation.workspace_id, userId: session.id });
+    const workspace = await context.product.workspaceControl.getAcceptedWorkspaceContext({ workspaceId: operation.workspace_id, userId: session.id });
 
     const response: JsonObject = { id: operation.id, client: mcpClient(grant), workspace: { id: operation.workspace_id, name: workspace?.name ?? "Unavailable workspace" },
       action: action.action, title: policy.title, description: policy.description, targets: operation.input.targets,
@@ -433,59 +446,76 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
     return Response.json(response);
   };
 
-  assertMcpBrowserSession(session);
+  await assertMcpBrowserSession(session);
 
   if (request.method === "GET") {
-    assertAction(context, action);
+    await assertAction(context, action);
 
-    return represent();
+    return await represent();
   }
 
   if (request.method !== "POST") throw new HttpError(405, "method_not_allowed", "Use GET or POST.");
   const body = z.object({ decision: z.enum(["approve", "deny"]), secret: z.string().max(8192).optional() }).strict().parse(await (await boundLocalApiBody(request, 16384)).json());
-  assertMcpBrowserSession(session);
-  assertAction(context, action);
+  await assertMcpBrowserSession(session);
+  await assertAction(context, action);
 
   if (operation.status === "executing" || operation.status === "failed") {
-    assertAction(context, action);
+    await assertAction(context, action);
     const recovered = await context.withStore(policy.scope, (store) => store.getMcpOperationReceipt(operation.id));
 
-    if (recovered) context.operations.recover(context.actor, operation.id, recovered);
+    if (recovered) await context.operations.recover(context.actor, operation.id, recovered);
   }
 
-  if (operation.status !== "pending") return represent();
+  if (operation.status !== "pending") return await represent();
 
   if (body.decision === "deny") {
-    context.operations.deny(operation.id);
+    await context.operations.deny(operation.id);
 
-    return represent();
+    return await represent();
   }
 
-  const current = await snapshot(context, action);
+  try {
+    const current = await snapshot(context, action);
 
-  if (current.revision !== operation.input.revision) throw new HttpError(409, "mcp_approval_stale", "The target changed. Ask the app to request approval again.");
-  assertMcpBrowserSession(session);
-  assertAction(context, action);
+    if (current.revision !== operation.input.revision) throw new HttpError(409, "mcp_approval_stale", "The target changed. Ask the app to request approval again.");
+  } catch (error) {
+    // Another decision may have claimed this approval and changed or removed the target.
+    if (!(error instanceof HttpError) || !["mcp_approval_stale", "not_found"].includes(error.code)) throw error;
+    const latest = await context.operations.get(operation.id);
+
+    if (!latest || latest.status === "pending") throw error;
+    await assertMcpBrowserSession(session);
+    await assertAction(context, action);
+
+    return await represent();
+  }
+
+  await assertMcpBrowserSession(session);
+  await assertAction(context, action);
 
   if (action.action === "gateway.save" && action.replace_api_key && !body.secret) {
     throw new HttpError(400, "mcp_secret_required", "Enter an API key to approve this action.");
   }
 
-  if (!context.operations.claim(operation.id)) return represent();
+  const stopRenewal = await context.operations.claim(operation.id);
+
+  if (!stopRenewal) return await represent();
 
   try {
     const completed = await execute(context, operation, action, session, body.secret);
-    context.operations.transaction(() => {
-      context.operations.complete(operation.id, completed.result);
-      context.authorization.grants.audit({ actor: context.actor, action: action.action, requestId: operation.id, approvalId: operation.id, outcome: "completed" });
+    await context.operations.transaction(async () => {
+      await context.operations.complete(operation.id, completed.result);
+      await context.authorization.grants.audit({ actor: context.actor, action: action.action, requestId: operation.id, approvalId: operation.id, outcome: "completed" });
     });
     context.runtime.liveUpdateHub?.broadcastWorkspaceContextInvalidation({ workspaceId: context.actor.workspaceId, reason: "workspace_access", occurredAt: nowIso() });
 
-    assertMcpBrowserSession(session);
+    await assertMcpBrowserSession(session);
 
-    return represent(completed.secret);
+    return await represent(completed.secret);
   } catch (error) {
-    context.operations.fail(operation.id, error instanceof HttpError ? error.code : "mcp_operation_failed");
+    await context.operations.fail(operation.id, error instanceof HttpError ? error.code : "mcp_operation_failed");
     throw error;
+  } finally {
+    stopRenewal();
   }
 }

@@ -5,21 +5,24 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import type { LocalAuth } from "./localAuth";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
-import { configureTestWorkspace } from "./testing/workspaceModelFixture";
+import { testWorkspaceModelConfiguration } from "./testing/workspaceModelFixture";
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { catalogueForPrompt, INTERPRETATION_LIMITS } from "./consumer/searchInterpretation";
 import { parseCostRange } from "../../shared/workspaceCosts";
 import { costAmount } from "../../shared/processingCosts";
 import type { SearchCatalogTemplate } from "../../shared/documentSearch";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
-const cleanups: (() => void)[] = [];
+const cleanups: (() => void | Promise<void>)[] = [];
 
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
 const interpretation = {
@@ -49,34 +52,43 @@ const body = {
 
 type Reply = { content: string; cost?: number; header?: string } | { status: number };
 
-function fixture(options: { configured?: boolean; assistantModel?: string; timeout?: number } = {}) {
+async function fixture(options: { configured?: boolean; assistantModel?: string; timeout?: number } = {}) {
   const stateDirectory = mkdtempSync(join(tmpdir(), "search-interpretation-"));
   cleanups.push(() => rmSync(stateDirectory, { force: true, recursive: true }));
 
-  if (options.configured !== false)
-    for (const workspaceId of ["workspace_a", "workspace_b"])
-      configureTestWorkspace({
-        stateDirectory,
-        workspaceId,
-        modelName: "extraction-model",
-        assistantModel: options.assistantModel
-          ? { model_name: options.assistantModel, supports_pdf_input: false, supports_structured_output: false }
-          : undefined,
-      });
+  const database = await createTestControlDatabase();
+  cleanups.push(database.close);
 
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  if (options.configured !== false) {
+    for (const workspaceId of ["workspace_a", "workspace_b"]) {
+      const model = createPostgresWorkspaceModelConfigurationStore(bindPostgresWorkspace(database.pool, workspaceId));
+      await model.put({
+        expectedRevision: null,
+        configuration: testWorkspaceModelConfiguration({
+          workspaceId,
+          modelName: "extraction-model",
+          assistantModel: options.assistantModel
+            ? { model_name: options.assistantModel, supports_pdf_input: false, supports_structured_output: false }
+            : undefined,
+        }),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   cleanups.push(registry.closeAll);
   const workspace = workspaceFixture({ id: "workspace_a", name: "A" });
 
   const workspaceControl = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       (userId === "member" && ["workspace_a", "workspace_b"].includes(workspaceId)) ||
       (userId === "a_only" && workspaceId === "workspace_a")
         ? workspaceFixture({ ...workspace, id: workspaceId, role: "member" })
         : userId === "owner" && workspaceId === "workspace_a"
           ? workspaceFixture({ ...workspace, id: workspaceId, role: "owner" })
           : null,
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "inbound" ? workspace : null),
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "inbound" ? workspace : null),
   });
 
   const auth: LocalAuth = {
@@ -106,7 +118,7 @@ function fixture(options: { configured?: boolean; assistantModel?: string; timeo
 
   const storeA = lease("workspace_a");
   const storeB = lease("workspace_b");
-  storeA.createTemplate({
+  await storeA.createTemplate({
     templateId: "tpl_invoice",
     name: "Invoice",
     description: "",
@@ -117,7 +129,7 @@ function fixture(options: { configured?: boolean; assistantModel?: string; timeo
     ],
     createdAt: "2026-01-01T00:00:00.000Z",
   });
-  storeB.createTemplate({
+  await storeB.createTemplate({
     templateId: "tpl_order",
     name: "Purchase order",
     description: "",
@@ -191,7 +203,7 @@ const aroundToday = () => {
 };
 
 test("returns a validated interpretation from one text-only call to the assistant model", async () => {
-  const f = fixture({ assistantModel: "assistant-model" });
+  const f = await fixture({ assistantModel: "assistant-model" });
   const gateway = f.mockGateway(reply(interpretation, { cost: 0.002 }));
 
   const response = await f.interpret();
@@ -240,7 +252,7 @@ test("returns a validated interpretation from one text-only call to the assistan
 });
 
 test("only owners and admins get cost in the catalogue, and the model's cost filter is checked against it", async () => {
-  const f = fixture();
+  const f = await fixture();
   const costly = { ...interpretation, filter: { cost: { op: "gt", value: 0.03 } } };
   const gateway = f.mockGateway(reply(costly));
 
@@ -265,7 +277,7 @@ test("only owners and admins get cost in the catalogue, and the model's cost fil
 });
 
 test("API keys may interpret, structured output is requested when supported, and cookie requests need a trusted origin", async () => {
-  const f = fixture();
+  const f = await fixture();
   const gateway = f.mockGateway(reply(interpretation));
 
   const keyed = await f.interpret(JSON.stringify(body), { cookie: "", authorization: "Bearer inbound" });
@@ -279,7 +291,7 @@ test("API keys may interpret, structured output is requested when supported, and
 });
 
 test("an invalid first response gets one correction attempt", async () => {
-  const f = fixture();
+  const f = await fixture();
   const gateway = f.mockGateway({ content: "```json\nnot json```" }, reply(interpretation));
 
   const response = await f.interpret();
@@ -293,7 +305,7 @@ test("an invalid first response gets one correction attempt", async () => {
 });
 
 test("Templates and fields the catalogue doesn't contain are rejected, and a second failure is 422", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   const unknownField = {
     ...interpretation,
@@ -312,7 +324,7 @@ test("Templates and fields the catalogue doesn't contain are rejected, and a sec
 });
 
 test("a missing model configuration is 409 and makes no call", async () => {
-  const f = fixture({ configured: false });
+  const f = await fixture({ configured: false });
   const gateway = f.mockGateway(reply(interpretation));
 
   const response = await f.interpret();
@@ -322,7 +334,7 @@ test("a missing model configuration is 409 and makes no call", async () => {
 });
 
 test.each([500, 401])("a gateway HTTP %d is 502 without upstream detail", async (status) => {
-  const f = fixture();
+  const f = await fixture();
   f.mockGateway({ status });
 
   const response = await f.interpret();
@@ -333,7 +345,7 @@ test.each([500, 401])("a gateway HTTP %d is 502 without upstream detail", async 
 });
 
 test("a cancelled request is 499", async () => {
-  const f = fixture();
+  const f = await fixture();
   const controller = new AbortController();
 
   const mock = spyOn(globalThis, "fetch").mockImplementation(
@@ -355,7 +367,7 @@ test("a cancelled request is 499", async () => {
 });
 
 test("a model that misses the deadline is a 502 failure, not a cancellation", async () => {
-  const f = fixture({ timeout: 50 });
+  const f = await fixture({ timeout: 50 });
 
   // The gateway ignores its abort signal and answers after the 100 ms overall deadline.
   const mock = spyOn(globalThis, "fetch").mockImplementation(
@@ -390,7 +402,7 @@ test.each<[string, JsonValue]>([
   ["a missing time zone", { text: body.text, segments: [], today: body.today }],
   ["a long time zone", { ...body, time_zone: "A".repeat(65) }],
 ])("rejects %s with 400 before calling the model", async (_label, payload) => {
-  const f = fixture();
+  const f = await fixture();
   const gateway = f.mockGateway(reply(interpretation));
 
   const response = await f.interpret(JSON.stringify(payload));
@@ -400,7 +412,7 @@ test.each<[string, JsonValue]>([
 });
 
 test("a body that isn't JSON is 400", async () => {
-  const f = fixture();
+  const f = await fixture();
   const gateway = f.mockGateway(reply(interpretation));
 
   const response = await f.interpret("{");
@@ -409,7 +421,7 @@ test("a body that isn't JSON is 400", async () => {
 });
 
 test("each call, including the correction attempt and failures, is recorded and summed in the cost overview", async () => {
-  const f = fixture({ assistantModel: "assistant-model" });
+  const f = await fixture({ assistantModel: "assistant-model" });
   f.mockGateway(reply({ action: "teleport" }, { cost: 0.001 }), reply(interpretation, { header: "0.0025" }));
   expect((await f.interpret()).status).toBe(200);
 
@@ -417,18 +429,18 @@ test("each call, including the correction attempt and failures, is recorded and 
   expect((await f.interpret()).status).toBe(502);
 
   const { current, later } = aroundToday();
-  const overview = f.storeA.getCostOverview(current);
+  const overview = await f.storeA.getCostOverview(current);
   expect(overview.searches.calls).toBe(3);
   expect(overview.searches.costs).toMatchObject({ complete: false, reported_calls: 2, unreported_calls: 1 });
   expect(overview.searches.costs.amount).toBeCloseTo(0.0035, 12);
   // Search spend is the Workspace's, not a Document's.
   expect(overview.totals.costs.total).toEqual(costAmount());
-  expect(f.storeA.getCostOverview(later).searches).toEqual({ calls: 0, costs: costAmount() });
-  expect(f.storeB.getCostOverview(current).searches).toEqual({ calls: 0, costs: costAmount() });
+  expect((await f.storeA.getCostOverview(later)).searches).toEqual({ calls: 0, costs: costAmount() });
+  expect((await f.storeB.getCostOverview(current)).searches).toEqual({ calls: 0, costs: costAmount() });
 });
 
 test("a caller only interprets against its own Workspace's catalogue", async () => {
-  const f = fixture();
+  const f = await fixture();
   const gateway = f.mockGateway(reply(interpretation));
 
   const outsider = await f.interpret(JSON.stringify(body), { cookie: "a_only", "x-workspace-id": "workspace_b" });
@@ -448,7 +460,7 @@ test("a caller only interprets against its own Workspace's catalogue", async () 
     );
 
   expect(gateway.requests().map(catalogue)).toEqual([["tpl_invoice"], ["tpl_order"], ["tpl_order"]]);
-  expect(f.storeB.getCostOverview(aroundToday().current).searches.calls).toBe(2);
+  expect((await f.storeB.getCostOverview(aroundToday().current)).searches.calls).toBe(2);
 });
 
 test("the catalogue offered to the model is bounded and keeps Templates the request names", () => {

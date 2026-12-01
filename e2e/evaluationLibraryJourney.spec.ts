@@ -34,7 +34,7 @@ test("a user saves a verified document to the library and reuses it in a Batch E
   let harness: RuntimeHarness | undefined;
 
   try {
-    harness = await startRuntimeHarness({ sourceStorage: "local" });
+    harness = await startRuntimeHarness({ keepOriginals: true });
     await submitSignUp(page, harness, ACCOUNT);
     await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await saveModelGateway(page, harness, "browser/model");

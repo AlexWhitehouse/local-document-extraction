@@ -1,10 +1,11 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLocalApplication } from "./localApplication";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import type { LocalAuth } from "./localAuth";
 
 const cleanup: Array<() => void> = [];
@@ -15,8 +16,8 @@ afterEach(() => {
 
 const dates = "start=2026-01-01&end=2027-01-01&unit=day";
 
-function fixture() {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "costs-http-"));
+async function fixture() {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "costs-http-"));
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.push(() => {
     registry.closeAll();
@@ -34,11 +35,11 @@ function fixture() {
   };
 
   const control = workspaceControlFixture({
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       !revoked && workspaceId === "allowed" && isWorkspaceRole(userId)
         ? workspaceFixture({ id: workspaceId, role: userId })
         : null,
-    hasPendingStarterTemplateBootstrap: () => false,
+    hasPendingStarterTemplateBootstrap: async () => false,
   });
 
   const app = createLocalApplication({
@@ -66,7 +67,7 @@ function fixture() {
 }
 
 test("all cost resources require an owner/admin session, including deleted detail; authorization precedes opening a store", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   for (const resource of [`overview?${dates}`, `documents?${dates}`, `export?${dates}`, "documents/deleted"]) {
     expect((await f.request(resource, {})).status).toBe(401);
@@ -92,7 +93,7 @@ test("all cost resources require an owner/admin session, including deleted detai
 });
 
 test("cost API rejects unbounded ranges and malformed filters/cursors and supports empty or missing details", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   for (const path of [
     "overview",

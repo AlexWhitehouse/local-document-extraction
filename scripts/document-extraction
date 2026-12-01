@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+app=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    run) exec bun --no-env-file "$app/backend/src/server.ts" ;;
+    migrate) exec bun --no-env-file "$app/backend/src/migrate.ts" ;;
+    status) exec bun --no-env-file "$app/scripts/machineRegistry.ts" status ;;
+  esac
+fi
+printf '%s\n' 'Usage: document-extraction {run|migrate|status}' >&2
+exit 2

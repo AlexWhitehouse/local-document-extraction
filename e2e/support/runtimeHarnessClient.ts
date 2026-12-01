@@ -18,7 +18,7 @@ export async function startRuntimeHarness({
   timeoutMs = 20_000,
   requireEmailVerification = false,
   signupEnabled = true,
-  sourceStorage,
+  keepOriginals,
   mcp,
 }: {
   timeoutMs?: number;
@@ -26,28 +26,26 @@ export async function startRuntimeHarness({
   requireEmailVerification?: boolean;
   /** `false` makes sign-up invite-only. */
   signupEnabled?: boolean;
-  sourceStorage?: "local";
+  keepOriginals?: boolean;
   mcp?: { sensitiveActions?: boolean };
 } = {}) {
   const rootDirectory = resolve(process.cwd());
 
   const environment = {
-    ...process.env,
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    BACKEND_TEST_SERVICES_CONFIG_FILE: process.env.BACKEND_TEST_SERVICES_CONFIG_FILE,
+    DOCUMENT_EXTRACTION_STATE_DIR: process.env.DOCUMENT_EXTRACTION_STATE_DIR,
     AUTH_REQUIRE_EMAIL_VERIFICATION: String(requireEmailVerification),
     AUTH_SIGNUP_ENABLED: String(signupEnabled),
+    SOURCE_ORIGINAL_RETENTION_ENABLED: String(keepOriginals === true),
+    MCP_ENABLED: String(Boolean(mcp)),
+    MCP_SENSITIVE_ACTIONS_ENABLED: String(mcp?.sensitiveActions === true),
     [runtimeHarnessProtocol.parentPidVariable]: String(process.pid),
   };
 
-  if (sourceStorage) Object.assign(environment, { SOURCE_STORAGE_PROVIDER: sourceStorage });
-
-  if (mcp) {
-    Object.assign(environment, {
-      MCP_ENABLED: "true",
-      MCP_SENSITIVE_ACTIONS_ENABLED: String(mcp.sensitiveActions === true),
-    });
-  }
-
-  const child = spawn(process.env.E2E_BUN_EXECUTABLE || "bun", ["e2e/support/runtimeHarness.ts"], {
+  const child = spawn(process.env.E2E_BUN_EXECUTABLE || "bun", ["--no-env-file", "e2e/support/runtimeHarness.ts"], {
     cwd: rootDirectory,
     env: environment,
     stdio: ["pipe", "pipe", "pipe"],
@@ -146,6 +144,7 @@ export async function startRuntimeHarness({
       waitForTransactionalMail({
         email,
         expectedPath: "/api/auth/verify-email",
+        controlOrigin: payload.controlOrigin,
         origin: payload.origin,
         stateDirectory: payload.stateDirectory,
         type: "account_email_verification",
@@ -154,6 +153,7 @@ export async function startRuntimeHarness({
       waitForTransactionalMail({
         email,
         expectedPath: "/api/auth/reset-password/",
+        controlOrigin: payload.controlOrigin,
         pathMatch: "prefix",
         origin: payload.origin,
         stateDirectory: payload.stateDirectory,
@@ -163,6 +163,7 @@ export async function startRuntimeHarness({
       waitForTransactionalMail({
         email,
         expectedPath: "/invitations/",
+        controlOrigin: payload.controlOrigin,
         pathMatch: "prefix",
         origin: payload.origin,
         stateDirectory: payload.stateDirectory,
@@ -175,6 +176,13 @@ export async function startRuntimeHarness({
 
       if (!response.ok) throw new Error(`Couldn't end the invitation email cooldown (${response.status})`);
     },
+    async expireUpload(uploadId: string): Promise<void> {
+      const url = new URL(runtimeHarnessProtocol.expireUploadPath, payload.controlOrigin);
+      url.searchParams.set("id", uploadId);
+      const response = await fetch(url, { method: "POST" });
+
+      if (!response.ok) throw new Error(`Couldn't expire the upload (${response.status})`);
+    },
     stop(): Promise<void> {
       stopPromise ??= stopHarness(child, exited, payload.controlOrigin, () => ({ stderr, stdout }));
 
@@ -184,6 +192,7 @@ export async function startRuntimeHarness({
 }
 
 async function waitForTransactionalMail({
+  controlOrigin,
   email,
   expectedPath,
   origin,
@@ -191,6 +200,7 @@ async function waitForTransactionalMail({
   stateDirectory,
   type,
 }: {
+  controlOrigin: string;
   email: string;
   expectedPath: string;
   origin: string;
@@ -200,34 +210,45 @@ async function waitForTransactionalMail({
 }): Promise<{ actionUrl: string }> {
   const mailDirectory = join(stateDirectory, "mail");
   const deadline = Date.now() + 10_000;
+  const mailUrl = new URL(runtimeHarnessProtocol.mailPath, controlOrigin);
+  mailUrl.searchParams.set("recipient", email);
+  mailUrl.searchParams.set("type", type);
 
   while (Date.now() < deadline) {
-    const fileNames = await readdir(mailDirectory).catch(() => []);
+    const response = await fetch(mailUrl);
+    const records = response.status === 501 ? await readMailFiles(mailDirectory) : parseJson(await response.text());
 
-    for (const fileName of fileNames.filter((value) => value.endsWith(".jsonl")).sort()) {
-      const content = await readFile(join(mailDirectory, fileName), "utf8");
+    if (!Array.isArray(records)) throw new Error(`Couldn't read captured mail (${response.status})`);
 
-      for (const line of content.trim().split("\n").filter(Boolean)) {
-        const record = parseJson(line);
+    for (const record of records) {
+      if (!isJsonObject(record) || record.type !== type || (record.to ?? record.recipient) !== email) continue;
+      const actionUrl = new URL(String(record.action_url || ""));
+      const pathMatches = pathMatch === "prefix" ? actionUrl.pathname.startsWith(expectedPath) : actionUrl.pathname === expectedPath;
 
-        if (!isJsonObject(record) || record.type !== type || record.to !== email) continue;
-        const actionUrl = new URL(String(record.action_url || ""));
-
-        const pathMatches =
-          pathMatch === "prefix" ? actionUrl.pathname.startsWith(expectedPath) : actionUrl.pathname === expectedPath;
-
-        if (actionUrl.origin !== origin || !pathMatches) {
-          throw new Error(`Local ${type} mail contained an unexpected action origin or path`);
-        }
-
-        return { actionUrl: actionUrl.toString() };
+      if (actionUrl.origin !== origin || !pathMatches) {
+        throw new Error(`Local ${type} mail contained an unexpected action origin or path`);
       }
+
+      return { actionUrl: actionUrl.toString() };
     }
 
     await delay(25);
   }
 
   throw new Error(`Timed out waiting for isolated ${type} mail`);
+}
+
+async function readMailFiles(directory: string) {
+  const files = await readdir(directory).catch(() => []);
+  const records: JsonValue[] = [];
+
+  for (const file of files.filter((value) => value.endsWith(".jsonl")).sort()) {
+    const content = await readFile(join(directory, file), "utf8");
+
+    for (const line of content.trim().split("\n").filter(Boolean)) records.push(parseJson(line));
+  }
+
+  return records;
 }
 
 function validateReadyPayload(candidate: JsonValue): RuntimeHarnessReady {

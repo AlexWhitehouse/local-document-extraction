@@ -360,6 +360,35 @@ export function useWorkspaceSourceStorage({
     }
   }
 
+  async function repairCredentials(destination, credentials) {
+    if (!scope || current.current.scope !== scope) return false;
+
+    try {
+      const response = await coreRequest(`${path}?repair=${encodeURIComponent(destination.id)}`, {
+        method: "PUT",
+        cache: "no-store",
+        headers: { "content-type": "application/json", "if-match": `"source-storage-${destination.revision}"` },
+        body: JSON.stringify(credentials),
+      });
+
+      if (activeScope.current !== scope) return false;
+      apply(response);
+      notify.current?.("workspace.sourceStorage.save", "success");
+      changed.current?.();
+      void reloadMove.current();
+
+      return true;
+    } catch (error) {
+      if (activeScope.current === scope) {
+        notify.current?.("workspace.sourceStorage.save", "failure", { message: sourceStorageSaveFailure(error) });
+
+        if (reloadsAfter(error)) void load();
+      }
+
+      return false;
+    }
+  }
+
   // Runs inside a confirmation dialog, so failures throw for the dialog to show.
   async function remove() {
     const snapshot = current.current;
@@ -434,6 +463,7 @@ export function useWorkspaceSourceStorage({
     update,
     discard,
     save,
+    repairCredentials,
     remove,
     testConnection,
     reload: load,

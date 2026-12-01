@@ -1,6 +1,8 @@
+import { createLocalWorkspaceProductStore, registerTestProductDatabase, type LocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,12 +18,12 @@ import {
 } from "../../shared/documentSearch";
 import { readModelCallUsage } from "./consumer/modelUsage";
 import type { FieldDefinition } from "./lib/types";
-import { createLocalApplication } from "./localApplication";
+
 import { createLocalAuth } from "./localAuth";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { createSignedInUser } from "./testing/localAuthTestClient";
 import { jsonArray, jsonObject, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
@@ -60,8 +62,8 @@ type SeedJob = {
   fail?: true;
 };
 
-function seed(store: LocalWorkspaceProductStore, job: SeedJob) {
-  store.createQueuedExtractionJob({
+async function seed(store: LocalWorkspaceProductStore, job: SeedJob) {
+  await store.createQueuedExtractionJob({
     jobId: job.jobId,
     templateId: job.templateId,
     templateVersion: job.version,
@@ -73,13 +75,13 @@ function seed(store: LocalWorkspaceProductStore, job: SeedJob) {
   });
 
   if (job.fail) {
-    store.failQueuedExtractionJob({ jobId: job.jobId, failedAt: job.createdAt, errorCode: "test_failure", errorMessage: "Failed" });
+    await store.failQueuedExtractionJob({ jobId: job.jobId, failedAt: job.createdAt, errorCode: "test_failure", errorMessage: "Failed" });
 
     return;
   }
 
-  store.claimExtractionJobForProcessing({ jobId: job.jobId, attempt: 1, claimedAt: job.createdAt });
-  store.completeExtractionJob({
+  await store.claimExtractionJobForProcessing({ jobId: job.jobId, attempt: 1, claimedAt: job.createdAt });
+  await store.completeExtractionJob({
     jobId: job.jobId,
     attempt: 1,
     completedAt: job.createdAt,
@@ -96,11 +98,11 @@ function seed(store: LocalWorkspaceProductStore, job: SeedJob) {
   });
 }
 
-function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
-  store.createTemplate({ templateId: "tpl_inv", name: "Invoice", description: null, fields: INVOICE_V1, createdAt: "2026-03-01T00:00:00.000Z" });
-  store.createTemplate({ templateId: "tpl_rec", name: "Receipt", description: null, fields: RECEIPT, createdAt: "2026-03-01T00:00:00.000Z" });
-  store.createTemplate({ templateId: "tpl_gone", name: "Gone", description: null, fields: RECEIPT, createdAt: "2026-03-01T00:00:00.000Z" });
-  seed(store, {
+async function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
+  await store.createTemplate({ templateId: "tpl_inv", name: "Invoice", description: null, fields: INVOICE_V1, createdAt: "2026-03-01T00:00:00.000Z" });
+  await store.createTemplate({ templateId: "tpl_rec", name: "Receipt", description: null, fields: RECEIPT, createdAt: "2026-03-01T00:00:00.000Z" });
+  await store.createTemplate({ templateId: "tpl_gone", name: "Gone", description: null, fields: RECEIPT, createdAt: "2026-03-01T00:00:00.000Z" });
+  await seed(store, {
     jobId: "job_a",
     templateId: "tpl_inv",
     version: 1,
@@ -110,8 +112,8 @@ function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
       ["total", "ok", "500", "500"],
     ],
   });
-  store.updateTemplate({ templateId: "tpl_inv", fields: INVOICE_V2, updatedAt: "2026-03-01T10:00:00.000Z" });
-  seed(store, {
+  await store.updateTemplate({ templateId: "tpl_inv", fields: INVOICE_V2, updatedAt: "2026-03-01T10:00:00.000Z" });
+  await seed(store, {
     jobId: "job_b",
     templateId: "tpl_inv",
     version: 2,
@@ -127,7 +129,7 @@ function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
       ["po_number", "ok", "PO-1", "PO-1"],
     ],
   });
-  seed(store, {
+  await seed(store, {
     jobId: "job_c",
     templateId: "tpl_inv",
     version: 2,
@@ -140,7 +142,7 @@ function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
       ["notes", "ok", "", ""],
     ],
   });
-  seed(store, {
+  await seed(store, {
     jobId: "job_d",
     templateId: "tpl_inv",
     version: 2,
@@ -152,7 +154,7 @@ function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
       ["po_number", "not_found", null, null],
     ],
   });
-  seed(store, {
+  await seed(store, {
     jobId: "job_e",
     templateId: "tpl_rec",
     version: 1,
@@ -163,14 +165,14 @@ function seedPrimaryWorkspace(store: LocalWorkspaceProductStore) {
       ["vendor", "ok", "=HYPERLINK(\"http://x\")", "=HYPERLINK(\"http://x\")"],
     ],
   });
-  seed(store, { jobId: "job_f", templateId: "tpl_inv", version: 2, createdAt: "2026-03-06T09:00:00.000Z", fail: true });
-  seed(store, { jobId: "job_g", templateId: "tpl_gone", version: 1, createdAt: "2026-03-07T09:00:00.000Z", fail: true });
-  store.deleteTemplate({ templateId: "tpl_gone", deletedAt: "2026-03-08T00:00:00.000Z" });
+  await seed(store, { jobId: "job_f", templateId: "tpl_inv", version: 2, createdAt: "2026-03-06T09:00:00.000Z", fail: true });
+  await seed(store, { jobId: "job_g", templateId: "tpl_gone", version: 1, createdAt: "2026-03-07T09:00:00.000Z", fail: true });
+  await store.deleteTemplate({ templateId: "tpl_gone", deletedAt: "2026-03-08T00:00:00.000Z" });
 }
 
-function seedOtherWorkspace(store: LocalWorkspaceProductStore) {
-  store.createTemplate({ templateId: "tpl_inv", name: "Invoice", description: null, fields: INVOICE_V1, createdAt: "2026-03-01T00:00:00.000Z" });
-  seed(store, {
+async function seedOtherWorkspace(store: LocalWorkspaceProductStore) {
+  await store.createTemplate({ templateId: "tpl_inv", name: "Invoice", description: null, fields: INVOICE_V1, createdAt: "2026-03-01T00:00:00.000Z" });
+  await seed(store, {
     jobId: "job_z",
     templateId: "tpl_inv",
     version: 1,
@@ -187,7 +189,7 @@ const COST_FIELDS: FieldDefinition[] = [
 type Stage = "split" | "auto_template" | "extraction";
 
 /** Records one finished model call, as the gateway observer does. A null amount is an unreported cost. */
-function charge(store: LocalWorkspaceProductStore, ownerId: string, amount: number | null, stage: Stage = "extraction") {
+async function charge(store: LocalWorkspaceProductStore, ownerId: string, amount: number | null, stage: Stage = "extraction") {
   const call = store.modelCallObserver({
     ownerId,
     stage,
@@ -196,18 +198,18 @@ function charge(store: LocalWorkspaceProductStore, ownerId: string, amount: numb
     now: () => "2026-04-08T00:00:00.000Z",
   });
 
-  call.finished(call.started(), readModelCallUsage({ usage: { cost: amount } }));
+  await call.finished(await call.started(), readModelCallUsage({ usage: { cost: amount } }));
 }
 
 /**
  * Totals, newest first: child_two 0.02 (packet share), child_one 0.061 (0.06 share + 0.001), c_failed 0.1,
  * c_unknown 0 (unreported only), c_partial 0.04 (+ an unreported call), c_mid 0.05, c_low 0.005 + 0.025, c_none 0.
  */
-function seedCostWorkspace(store: LocalWorkspaceProductStore): string[] {
-  store.createTemplate({ templateId: "tpl_cost", name: "Invoice", description: null, fields: COST_FIELDS, createdAt: "2026-04-01T00:00:00.000Z" });
+async function seedCostWorkspace(store: LocalWorkspaceProductStore): Promise<string[]> {
+  await store.createTemplate({ templateId: "tpl_cost", name: "Invoice", description: null, fields: COST_FIELDS, createdAt: "2026-04-01T00:00:00.000Z" });
 
-  const completed = (jobId: string, day: string, total: number, vendor: string) =>
-    seed(store, {
+  const completed = async (jobId: string, day: string, total: number, vendor: string) =>
+    await seed(store, {
       jobId,
       templateId: "tpl_cost",
       version: 1,
@@ -218,22 +220,22 @@ function seedCostWorkspace(store: LocalWorkspaceProductStore): string[] {
       ],
     });
 
-  completed("c_none", "01", 10, "Acme");
-  completed("c_low", "02", 100, "Acme");
+  await completed("c_none", "01", 10, "Acme");
+  await completed("c_low", "02", 100, "Acme");
   // Added in stage order, 0.005 + 0.025 is 0.030000000000000002.
-  charge(store, "c_low", 0.005, "auto_template");
-  charge(store, "c_low", 0.025);
-  completed("c_mid", "03", 200, "Beta");
-  charge(store, "c_mid", 0.05);
-  completed("c_partial", "04", 300, "Acme");
-  charge(store, "c_partial", 0.04);
-  charge(store, "c_partial", null);
-  completed("c_unknown", "05", 400, "Beta");
-  charge(store, "c_unknown", null);
-  seed(store, { jobId: "c_failed", templateId: "tpl_cost", version: 1, createdAt: "2026-04-06T09:00:00.000Z", fail: true });
-  charge(store, "c_failed", 0.1);
+  await charge(store, "c_low", 0.005, "auto_template");
+  await charge(store, "c_low", 0.025);
+  await completed("c_mid", "03", 200, "Beta");
+  await charge(store, "c_mid", 0.05);
+  await completed("c_partial", "04", 300, "Acme");
+  await charge(store, "c_partial", 0.04);
+  await charge(store, "c_partial", null);
+  await completed("c_unknown", "05", 400, "Beta");
+  await charge(store, "c_unknown", null);
+  await seed(store, { jobId: "c_failed", templateId: "tpl_cost", version: 1, createdAt: "2026-04-06T09:00:00.000Z", fail: true });
+  await charge(store, "c_failed", 0.1);
 
-  store.createDocumentPacket({
+  await store.createDocumentPacket({
     packetId: "packet",
     templateId: "tpl_cost",
     templateVersion: 1,
@@ -246,20 +248,20 @@ function seedCostWorkspace(store: LocalWorkspaceProductStore): string[] {
     sourceFilePageCount: 4,
     submittedAt: "2026-04-07T08:00:00.000Z",
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: "2026-04-07T08:00:00.000Z", configurationSnapshot: testModelSnapshot });
-  charge(store, "packet", 0.08, "split");
+  await store.claimPacketRound({ packetId: "packet", updatedAt: "2026-04-07T08:00:00.000Z", configurationSnapshot: testModelSnapshot });
+  await charge(store, "packet", 0.08, "split");
 
-  const planned = store.acceptDocumentPacketPlan({
+  const planned = (await store.acceptDocumentPacketPlan({
     packetId: "packet",
     revision: 1,
     expectedRound: 1,
     groups: [[1, 2, 3], [4]],
     exclusions: [],
     updatedAt: "2026-04-07T08:00:00.000Z",
-  })!;
+  }))!;
 
-  const children = planned.child_slots.map((slot, index) => {
-    store.materializePacketChild({
+  const children = await Promise.all(planned.child_slots.map(async (slot, index) => {
+    await store.materializePacketChild({
       packetId: "packet",
       jobId: slot.job_id,
       sourceFileKey: `${slot.job_id}/source.pdf`,
@@ -268,9 +270,9 @@ function seedCostWorkspace(store: LocalWorkspaceProductStore): string[] {
     });
 
     return slot.job_id;
-  });
+  }));
 
-  charge(store, children[0]!, 0.001);
+  await charge(store, children[0]!, 0.001);
 
   return children;
 }
@@ -284,7 +286,7 @@ type PrimaryWorkspaceCopy = {
 
 type Fixture = {
   stateDirectory: string;
-  database: Database;
+  database: TestControlDatabase;
   application: (request: Request) => Response | Promise<Response>;
   apiKey: string;
   ownerCookie: string;
@@ -300,12 +302,12 @@ type Fixture = {
   /** Jobs scheduled by the current test. Emptied before each test. */
   scheduled: LocalQueuedExtractionJob[];
   /** Tests that retry or delete documents use their own copy, so the shared primary Workspace never changes. */
-  copyPrimaryWorkspace: () => PrimaryWorkspaceCopy;
+  copyPrimaryWorkspace: () => Promise<PrimaryWorkspaceCopy>;
 };
 
 const fixture: Fixture = {
   stateDirectory: "",
-  database: new Database(":memory:"),
+  database: await createTestControlDatabase(),
   application: () => new Response(null, { status: 503 }),
   apiKey: "",
   ownerCookie: "",
@@ -318,19 +320,22 @@ const fixture: Fixture = {
   costApiKey: "",
   packetChildren: [],
   scheduled: [],
-  copyPrimaryWorkspace: () => {
+  copyPrimaryWorkspace: async () => {
     throw new Error("The fixture is not ready.");
   },
 };
 
+let releaseProductDatabase: () => Promise<void>;
+
 beforeAll(async () => {
   fixture.stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-job-search-http-"));
+  releaseProductDatabase = registerTestProductDatabase(fixture.stateDirectory, fixture.database);
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: BASE,
-    database: fixture.database,
+    pool: fixture.database.pool,
     mailSink: {
       capture: async (message) => {
         const link = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -359,23 +364,23 @@ beforeAll(async () => {
   const stranger = await createSignedInUser({ application, auth, email: "grace@example.com", name: "Grace", verificationLinks });
   fixture.ownerCookie = owner.cookie;
   fixture.strangerCookie = stranger.cookie;
-  fixture.workspaceId = workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id, userName: owner.session.name })[0]!.id;
-  fixture.otherWorkspaceId = workspaceControl.createWorkspace({ userId: owner.session.id, name: "Other" }).workspace_id;
-  fixture.apiKey = workspaceControl.rotateApiKey({ workspaceId: fixture.workspaceId, userId: owner.session.id }).api_key;
+  fixture.workspaceId = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.session.id, userName: owner.session.name }))[0]!.id;
+  fixture.otherWorkspaceId = (await workspaceControl.createWorkspace({ userId: owner.session.id, name: "Other" })).workspace_id;
+  fixture.apiKey = (await workspaceControl.rotateApiKey({ workspaceId: fixture.workspaceId, userId: owner.session.id })).api_key;
 
   // A workspace with recorded costs, where Ada is the owner, Lin an admin and Grace a member.
   // Grace stays a stranger to the primary workspace. Sign-ins are rate limited, so no more users are added.
-  fixture.costWorkspaceId = workspaceControl.createWorkspace({ userId: owner.session.id, name: "Costs" }).workspace_id;
-  fixture.costApiKey = workspaceControl.rotateApiKey({ workspaceId: fixture.costWorkspaceId, userId: owner.session.id }).api_key;
+  fixture.costWorkspaceId = (await workspaceControl.createWorkspace({ userId: owner.session.id, name: "Costs" })).workspace_id;
+  fixture.costApiKey = (await workspaceControl.rotateApiKey({ workspaceId: fixture.costWorkspaceId, userId: owner.session.id })).api_key;
   const admin = await createSignedInUser({ application, auth, email: "lin@example.com", name: "Lin", verificationLinks });
 
   for (const [user, email, role] of [
     [admin, "lin@example.com", "admin"],
     [stranger, "grace@example.com", "member"],
   ] as const) {
-    const invitation = workspaceControl.createInvitation({ workspaceId: fixture.costWorkspaceId, inviterUserId: owner.session.id, email, role });
+    const invitation = await workspaceControl.createInvitation({ workspaceId: fixture.costWorkspaceId, inviterUserId: owner.session.id, email, role });
 
-    workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: user.session.id, userEmail: email });
+    await workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: user.session.id, userEmail: email });
   }
 
   fixture.adminCookie = admin.cookie;
@@ -384,33 +389,33 @@ beforeAll(async () => {
   const costStore = createLocalWorkspaceProductStore({ stateDirectory: fixture.stateDirectory, workspaceId: fixture.costWorkspaceId });
 
   try {
-    fixture.packetChildren = seedCostWorkspace(costStore);
+    fixture.packetChildren = await seedCostWorkspace(costStore);
   } finally {
     costStore.close();
   }
 
-  const populate = (workspaceId: string, seedWorkspace: (store: LocalWorkspaceProductStore) => void) => {
+  const populate = async (workspaceId: string, seedWorkspace: (store: LocalWorkspaceProductStore) => Promise<void>) => {
     const store = createLocalWorkspaceProductStore({ stateDirectory: fixture.stateDirectory, workspaceId });
 
     try {
-      seedWorkspace(store);
+      await seedWorkspace(store);
     } finally {
       store.close();
     }
   };
 
-  populate(fixture.workspaceId, seedPrimaryWorkspace);
-  populate(fixture.otherWorkspaceId, seedOtherWorkspace);
+  await populate(fixture.workspaceId, seedPrimaryWorkspace);
+  await populate(fixture.otherWorkspaceId, seedOtherWorkspace);
 
-  fixture.copyPrimaryWorkspace = () => {
-    const workspaceId = workspaceControl.createWorkspace({ userId: owner.session.id, name: "Primary copy" }).workspace_id;
+  fixture.copyPrimaryWorkspace = async () => {
+    const workspaceId = (await workspaceControl.createWorkspace({ userId: owner.session.id, name: "Primary copy" })).workspace_id;
     const liveMessages: string[] = [];
 
-    populate(workspaceId, seedPrimaryWorkspace);
+    await populate(workspaceId, seedPrimaryWorkspace);
     liveUpdateHub.subscribe({
       workspaceId,
       socket: {
-        data: { workspaceId, isAuthorized: () => true },
+        data: { workspaceId, isAuthorized: async () => true },
         send: (message) => {
           liveMessages.push(message);
 
@@ -419,7 +424,7 @@ beforeAll(async () => {
       },
     });
 
-    return { workspaceId, apiKey: workspaceControl.rotateApiKey({ workspaceId, userId: owner.session.id }).api_key, liveMessages };
+    return { workspaceId, apiKey: (await workspaceControl.rotateApiKey({ workspaceId, userId: owner.session.id })).api_key, liveMessages };
   };
 });
 
@@ -428,7 +433,8 @@ beforeEach(() => {
 });
 
 afterAll(async () => {
-  fixture.database.close();
+  await releaseProductDatabase?.();
+  await fixture.database.close();
   await rm(fixture.stateDirectory, { recursive: true, force: true });
 });
 
@@ -989,7 +995,7 @@ describe("POST /v1/jobs/export formats", () => {
 
 describe("POST /v1/jobs/retry", () => {
   test("requires a trusted origin for session requests", async () => {
-    const { workspaceId } = fixture.copyPrimaryWorkspace();
+    const { workspaceId } = await fixture.copyPrimaryWorkspace();
     const response = await call("/jobs/retry", { job_ids: ["job_f"] }, { cookie: fixture.ownerCookie, workspaceId, origin: "https://evil.example" });
 
     expect(response.status).toBe(403);
@@ -997,7 +1003,7 @@ describe("POST /v1/jobs/retry", () => {
   });
 
   test("requeues failed jobs on the current version, schedules and publishes them, and skips the rest", async () => {
-    const { workspaceId, apiKey, liveMessages } = fixture.copyPrimaryWorkspace();
+    const { workspaceId, apiKey, liveMessages } = await fixture.copyPrimaryWorkspace();
 
     const response = await call(
       "/jobs/retry",
@@ -1025,7 +1031,7 @@ describe("POST /v1/jobs/retry", () => {
   });
 
   test("deleting a document removes it from field searches", async () => {
-    const { apiKey } = fixture.copyPrimaryWorkspace();
+    const { apiKey } = await fixture.copyPrimaryWorkspace();
 
     expect(await found({ conditions: [condition("invoice_number", "is", "hnh_200")] }, { apiKey })).toEqual(["job_b"]);
 

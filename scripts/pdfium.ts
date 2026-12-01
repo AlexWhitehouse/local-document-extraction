@@ -23,17 +23,20 @@ export const pdfiumTargets = [
   },
   {
     platform: "darwin",
-    architecture: "x64",
-    asset: "pdfium-mac-x64.tgz",
-    sha256: "933a85a138f6027243c56bff8676375c33ceeb767401389415ffc44d689ca85d",
-  },
-  {
-    platform: "darwin",
     architecture: "arm64",
     asset: "pdfium-mac-arm64.tgz",
     sha256: "e98679e052c07edbb5a627980902abb823d4b3f35744d877bd21668bd9fc13ab",
   },
 ] as const;
+
+export function requireSupportedPlatform(platform: string, architecture: string) {
+  const target = pdfiumTargets.find((candidate) => candidate.platform === platform && candidate.architecture === architecture);
+
+  if (!target)
+    throw new Error(`Unsupported platform ${platform}-${architecture}. Supported platforms are macOS arm64 and glibc Linux x64 or arm64.`);
+
+  return target;
+}
 
 export function pdfiumLibraryName(platform: string) {
   return platform === "darwin" ? "libpdfium.dylib" : "libpdfium.so";
@@ -41,9 +44,7 @@ export function pdfiumLibraryName(platform: string) {
 
 /** Places the library and its third-party licenses in destination. Downloads are cached and verified. */
 export async function installPdfium(platform: string, architecture: string, destination: string, cacheDirectory: string) {
-  const archive = pdfiumTargets.find((target) => target.platform === platform && target.architecture === architecture);
-
-  if (!archive) throw new Error(`PDFium is not packaged for ${platform}-${architecture}`);
+  const archive = requireSupportedPlatform(platform, architecture);
   const library = pdfiumLibraryName(archive.platform);
   const licenseDirectory = join(destination, PDFIUM_LICENSES_DIRECTORY);
   await mkdir(cacheDirectory, { recursive: true });
@@ -51,10 +52,7 @@ export async function installPdfium(platform: string, architecture: string, dest
 
   if (!(await Bun.file(cached).exists()) || (await digest(cached)) !== archive.sha256) {
     const url = `https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_RELEASE}/${archive.asset}`;
-    const response = await fetch(url);
-
-    if (!response.ok) throw new Error(`PDFium download failed (${response.status}): ${url}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await downloadWithRetries(url);
 
     if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== archive.sha256)
       throw new Error(`PDFium archive checksum mismatch: ${url}`);
@@ -74,6 +72,21 @@ export async function installPdfium(platform: string, architecture: string, dest
     await copyFile(join(staging, "LICENSE"), join(licenseDirectory, "pdfium-binaries.txt"));
   } finally {
     await rm(staging, { recursive: true, force: true });
+  }
+}
+
+/** GitHub's release downloads occasionally fail with transient errors, including non-standard status codes. */
+async function downloadWithRetries(url: string, attempts = 4) {
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url).catch(() => undefined);
+
+    if (response?.ok) return new Uint8Array(await response.arrayBuffer());
+    const reason = response ? `status ${response.status}` : "network error";
+    const transient = !response || response.status >= 500 || response.status === 429;
+
+    if (!transient || attempt >= attempts) throw new Error(`PDFium download failed (${reason}): ${url}`);
+    console.warn(`PDFium download attempt ${attempt} failed (${reason}); retrying`);
+    await Bun.sleep(2 ** attempt * 1000);
   }
 }
 

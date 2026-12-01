@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readLocalConfiguration } from "../backend/src/localConfiguration";
 import { inTerminal } from "./installerTestSupport";
+import { checkServiceConnections } from "./managedServices";
 import {
+  collectDataConfiguration,
   collectInstallerConfiguration,
   renderInstallerConfiguration,
   shouldPromptForConfiguration,
@@ -33,6 +36,99 @@ function answers(responses: string[]) {
 }
 
 describe("first-install configuration", () => {
+  test("rejects either invalid installation secret before creating config.env and allows a retry", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "installer-secret-validation-"));
+
+    try {
+      const configFile = join(directory, "config.env");
+
+      const setup = (secrets: Record<string, string>) => Bun.spawnSync([
+        process.execPath, "--no-env-file", join(import.meta.dir, "installSetup.ts"), configFile, directory, "non-interactive",
+      ], { env: { HOME: process.env.HOME!, PATH: process.env.PATH!, ...secrets }, stderr: "pipe" });
+
+      const valid = { BETTER_AUTH_SECRET: "a".repeat(32), MODEL_CREDENTIAL_KEY: "c".repeat(64) };
+
+      for (const name of ["BETTER_AUTH_SECRET", "MODEL_CREDENTIAL_KEY"]) {
+        const result = setup({ ...valid, [name]: "fixture-invalid-secret" });
+        expect(result.exitCode).toBe(1);
+        const output = Buffer.from(result.stderr).toString();
+        expect(output).toContain(name);
+        expect(output).not.toContain("fixture-invalid-secret");
+        expect(await Bun.file(configFile).exists()).toBe(false);
+      }
+
+      expect(setup(valid).exitCode).toBe(0);
+      expect(await Bun.file(configFile).exists()).toBe(true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("setup and doctor accept remote S3 credentials without bucket listing permission", async () => {
+    const objects = new Map<string, string>();
+    const bucketRequests: string[] = [];
+
+    const endpoint = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(request) {
+        const { pathname, searchParams } = new URL(request.url);
+
+        if (pathname === "/fixture-bucket") {
+          bucketRequests.push(request.method);
+
+          if (searchParams.has("versioning")) return new Response("<VersioningConfiguration/>");
+
+          if (searchParams.has("object-lock"))
+            return new Response("<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>", { status: 404 });
+
+          return new Response(null, { status: 403 });
+        }
+
+        if (request.method === "PUT") {
+          if (request.headers.get("if-none-match") === "*" && objects.has(pathname)) return new Response(null, { status: 412 });
+
+          objects.set(pathname, await request.text());
+
+          return new Response(null);
+        }
+
+        if (request.method === "DELETE") {
+          objects.delete(pathname);
+
+          return new Response(null, { status: 204 });
+        }
+
+        const body = objects.get(pathname);
+
+        if (!body) return new Response(null, { status: 404 });
+
+        return new Response(request.method === "HEAD" ? null : body, {
+          headers: { "Content-Length": String(Buffer.byteLength(body)), "Content-Type": "text/plain" },
+        });
+      },
+    });
+
+    try {
+      const settings = await collectDataConfiguration({ state: tmpdir(), environment: {
+        DOCUMENT_EXTRACTION_S3_ENDPOINT: endpoint.url.origin,
+        DOCUMENT_EXTRACTION_S3_BUCKET: "fixture-bucket",
+        DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+        DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "fixture-access-id",
+        DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "fixture-access-key",
+      } });
+
+      const configuration = readLocalConfiguration({ environment: {
+        ...settings, DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", DOCUMENT_EXTRACTION_POSTGRES_URL: "",
+      } });
+
+      await checkServiceConnections(configuration);
+      expect(bucketRequests).toEqual(["GET", "GET", "GET", "GET"]);
+      expect(objects.size).toBe(0);
+    } finally {
+      await endpoint.stop(true);
+    }
+  });
+
   test("local defaults ask only three questions and keep email login usable", async () => {
     const fixture = answers(["", "", ""]);
     expect(await collectInstallerConfiguration(fixture.prompt)).toMatchObject({
@@ -246,5 +342,74 @@ describe("first-install configuration", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("installation data setup", () => {
+  const state = join(tmpdir(), "installer-data-settings");
+  const postgres = "postgresql://operator:example@localhost/extraction";
+
+  const remoteObjects = {
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: "https://objects.example.test",
+    DOCUMENT_EXTRACTION_S3_REGION: "us-east-1",
+    DOCUMENT_EXTRACTION_S3_BUCKET: "example-bucket",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: "example-access",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: "example-secret",
+  };
+
+  test("Enter and non-interactive both configure the two local services with generated credentials", async () => {
+    const fixture = answers([""]);
+    const prompted = await collectDataConfiguration({ state, environment: {}, prompt: fixture.prompt });
+    const unattended = await collectDataConfiguration({ state, environment: {} });
+
+    for (const settings of [prompted, unattended]) {
+      expect(settings.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("postgres,objects");
+      expect(new URL(settings.DOCUMENT_EXTRACTION_POSTGRES_URL!).searchParams.get("host")).toContain("socket");
+      expect(new URL(settings.DOCUMENT_EXTRACTION_S3_ENDPOINT!).hostname).toBe("127.0.0.1");
+    }
+
+    expect(prompted.DOCUMENT_EXTRACTION_POSTGRES_URL).not.toBe(unattended.DOCUMENT_EXTRACTION_POSTGRES_URL);
+    expect(prompted.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY).not.toBe(unattended.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY);
+    expect(fixture.questions).toEqual([{ question: "Choose 1 or 2 [1]", secret: false }]);
+  });
+
+  test("remote setup hides credentials and validates PostgreSQL, bucket policy and object access", async () => {
+    const fixture = answers(["2", postgres, remoteObjects.DOCUMENT_EXTRACTION_S3_ENDPOINT, "", "example-bucket", "example-access", "example-secret"]);
+    const checks: string[] = [];
+
+    const settings = await collectDataConfiguration({
+      state, environment: {}, prompt: fixture.prompt,
+      postgresProbe: async (url) => { expect(url.href).toBe(postgres); checks.push("postgres"); },
+      bucketPolicy: async (configuration) => { expect(configuration.bucket).toBe("example-bucket"); checks.push("policy"); },
+      bucketProbe: async (_, options) => { expect(options?.writeOnce).toBe(true); checks.push("object"); },
+    });
+
+    expect(settings).toMatchObject({ DOCUMENT_EXTRACTION_MANAGED_SERVICES: "", ...remoteObjects });
+    expect(checks).toEqual(["postgres", "policy", "object"]);
+    expect(fixture.questions.filter(({ secret }) => secret).map(({ question }) => question)).toEqual([
+      "PostgreSQL URL (hidden)", "S3 access key ID (hidden)", "S3 secret access key (hidden)",
+    ]);
+  });
+
+  test("non-interactive settings allow one remote service, and failed checks reject the setup", async () => {
+    const mixed = await collectDataConfiguration({
+      state, environment: { DOCUMENT_EXTRACTION_POSTGRES_URL: postgres }, postgresProbe: async () => {},
+    });
+
+    expect(mixed.DOCUMENT_EXTRACTION_MANAGED_SERVICES).toBe("objects");
+    const environment = { ...remoteObjects, DOCUMENT_EXTRACTION_POSTGRES_URL: postgres };
+
+    await expect(collectDataConfiguration({
+      state, environment,
+      postgresProbe: async () => { throw new Error("PostgreSQL 16 or later is required."); },
+      bucketPolicy: async () => { throw new Error("Unexpected bucket check"); },
+    })).rejects.toThrow("PostgreSQL 16 or later");
+
+    await expect(collectDataConfiguration({
+      state, environment,
+      postgresProbe: async () => {},
+      bucketPolicy: async () => {},
+      bucketProbe: async () => { throw new Error("Could not delete the test object."); },
+    })).rejects.toThrow("Could not delete");
   });
 });

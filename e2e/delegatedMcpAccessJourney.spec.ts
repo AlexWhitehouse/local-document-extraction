@@ -1,9 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { createHash, randomBytes } from "node:crypto";
-import { execFile } from "node:child_process";
 import { access } from "node:fs/promises";
-import { join } from "node:path";
-import { promisify } from "node:util";
 
 import { isJsonObject, isString, parseJson, type JsonObject, type JsonValue } from "../shared/json";
 import { confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
@@ -241,7 +238,7 @@ test("an MCP client gets a document uploaded in the app, submits it and reads th
     // so the link's expiry is moved into the past in the installation's database.
     const expiring = toolOutput(await callTool(origin, token, "request_document_upload", {}));
     const expiredRef = String(expiring.source_ref);
-    await expireUpload(harness.stateDirectory, expiredRef);
+    await harness.expireUpload(expiredRef);
     await page.goto(String(expiring.upload_url));
     await expect(page.getByRole("heading", { name: "Upload link expired" })).toBeVisible();
     await expect(page.getByText("This upload link has expired. Ask the app for a new one.")).toBeVisible();
@@ -442,19 +439,4 @@ async function uploadThroughApi(page: Page, origin: string, uploadId: string) {
   const error = isJsonObject(body) && isJsonObject(body.error) ? body.error.code : null;
 
   return { status: response.status(), code: error };
-}
-
-async function expireUpload(stateDirectory: string, uploadId: string) {
-  const script = `
-    import { Database } from "bun:sqlite";
-    const [path, id] = process.argv.slice(-2);
-    const database = new Database(path, { readwrite: true, create: false });
-    database.exec("PRAGMA busy_timeout = 5000");
-    const changes = database.query("UPDATE mcp_uploads SET expires_at = ? WHERE id = ?")
-      .run(new Date(Date.now() - 60_000).toISOString(), id).changes;
-    database.close();
-    if (changes !== 1) throw new Error("upload not found");
-  `;
-
-  await promisify(execFile)(process.env.E2E_BUN_EXECUTABLE || "bun", ["-e", script, join(stateDirectory, "data", "control.sqlite"), uploadId]);
 }

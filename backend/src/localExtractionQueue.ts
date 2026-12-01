@@ -5,6 +5,7 @@ export type LocalQueuedExtractionJob = {
   template_version: number | null;
   kind?: "packet";
   enqueued_at: string;
+  claim_token?: string;
   attempt?: number;
   not_before?: string;
 };
@@ -23,7 +24,9 @@ type LocalTransientExtractionTask = {
 
 type ScheduledWork = LocalQueuedExtractionJob | LocalTransientExtractionTask;
 
-type TransientAdmission = "accepted" | "duplicate" | "full" | "closed";
+type Admission = "accepted" | "duplicate" | "full" | "closed";
+
+type Discard = () => void | Promise<void>;
 
 const isTransient = (job: ScheduledWork): job is LocalTransientExtractionTask =>
   "kind" in job && job.kind === "evaluation";
@@ -49,10 +52,11 @@ export type LocalExtractionQueueSnapshot = {
 
 export type LocalExtractionQueue = {
   close(): Promise<void>;
-  schedule(job: LocalQueuedExtractionJob): Promise<void>;
-  scheduleTransient(task: LocalTransientExtractionTask): TransientAdmission;
+  schedule(job: LocalQueuedExtractionJob, discard?: Discard): Promise<Admission>;
+  scheduleTransient(task: LocalTransientExtractionTask): Admission;
   discardTransient(owner: string): void;
   setMaxConcurrent(maxConcurrent: number): void;
+  recheckWorkspaceLimits(): void;
   snapshot(): LocalExtractionQueueSnapshot;
   subscribe(handler: (job: LocalQueuedExtractionJob, capacity: LocalProcessingCapacity) => void | Promise<void>): () => void;
   waitForIdle(): Promise<void>;
@@ -158,6 +162,7 @@ export function createLocalExtractionQueue({
   onWorkspaceIdle,
   onCapacityAvailable,
   trackTransientWork,
+  onProcessingCapacity,
 }: {
   maxBuffered?: number;
   maxConcurrent?: number;
@@ -169,8 +174,9 @@ export function createLocalExtractionQueue({
   getWorkspaceMaxConcurrent?: (workspaceId: string) => number;
   onWorkspaceIdle?: (workspaceId: string) => void | Promise<void>;
   onCapacityAvailable?: () => void | Promise<void>;
+  onProcessingCapacity?: () => void;
   trackTransientWork?: (work: Promise<void>) => Promise<void>;
-} = {}): LocalExtractionQueue {
+} = {}): LocalExtractionQueue & { processingCounts(): { active: number; inFlight: number; available: number } } {
   let currentMaxConcurrent = Number.isSafeInteger(maxConcurrent) && maxConcurrent > 0 ? maxConcurrent : 16;
 
   const normalizedMaxBuffered = Number.isSafeInteger(maxBuffered) && maxBuffered > 0 ? maxBuffered : 10_000;
@@ -179,13 +185,14 @@ export function createLocalExtractionQueue({
   const workspaceQueues = new Map<string, WorkspaceQueue>();
   const readyWorkspaces = createFifo<string>();
   const readyWorkspaceSet = new Set<string>();
-  const knownJobs = new Set<string>();
+  const knownJobs = new Map<string, Discard | undefined>();
   // Kept sorted by due time (stable for equal times) by binary insertion.
   const deferredJobs: DeferredJob[] = [];
   let sequence = 0;
   const closeWaiters: Array<() => void> = [];
   const idleWaiters: Array<() => void> = [];
   let accepting = true;
+  let discarding: Promise<void> | undefined;
   let active = 0;
   let waiting = 0;
   let inFlight = 0;
@@ -243,8 +250,8 @@ export function createLocalExtractionQueue({
     deferredJobs.splice(low, 0, entry);
   };
 
-  const admit = (job: ScheduledWork) => {
-    knownJobs.add(jobKey(job));
+  const admit = (job: ScheduledWork, discard?: Discard) => {
+    knownJobs.set(jobKey(job), discard);
     const dueAt = job.not_before ? Date.parse(job.not_before) : Number.NaN;
 
     if (Number.isFinite(dueAt) && dueAt > now()) {
@@ -327,6 +334,7 @@ export function createLocalExtractionQueue({
           waiting += 1;
           // Avoid recursively starting handlers which immediately suspend.
           queueMicrotask(pump);
+          onProcessingCapacity?.();
         },
         resume: () => {
           if (!suspended || finished) return Promise.resolve();
@@ -387,6 +395,7 @@ export function createLocalExtractionQueue({
           pump();
           settleIdle();
           settleClose();
+          onProcessingCapacity?.();
 
           if (!activeByWorkspace.has(workspaceId) && !workspaceQueues.has(workspaceId))
             lastWasPacket.delete(workspaceId);
@@ -455,10 +464,26 @@ export function createLocalExtractionQueue({
         deferredTimer = null;
         deferredTimerDueAt = null;
 
-        for (const { job } of deferredJobs) if (isTransient(job)) job.discard();
+        const releases: Promise<void>[] = [];
 
-        for (const queue of workspaceQueues.values())
-          for (const { job } of queue.documents.values()) if (isTransient(job)) job.discard();
+        const discard = (job: ScheduledWork) => {
+          if (isTransient(job)) job.discard();
+          else {
+            const release = knownJobs.get(jobKey(job));
+
+            if (release) releases.push(Promise.resolve().then(release).catch((error) => onHandlerError(error, job)));
+          }
+        };
+
+        for (const { job } of deferredJobs) discard(job);
+
+        for (const queue of workspaceQueues.values()) {
+          for (const { job } of queue.packets.values()) discard(job);
+
+          for (const { job } of queue.documents.values()) discard(job);
+        }
+
+        discarding = Promise.all(releases).then(() => {});
         deferredJobs.splice(0);
         workspaceQueues.clear();
         lastWasPacket.clear();
@@ -469,26 +494,28 @@ export function createLocalExtractionQueue({
         settleIdle();
       }
 
-      if (inFlight === 0) return;
-      await new Promise<void>((resolve) => closeWaiters.push(resolve));
+      const draining = inFlight === 0 ? undefined : new Promise<void>((resolve) => closeWaiters.push(resolve));
+      await Promise.all([discarding, draining]);
     },
-    schedule: async (job) => {
+    schedule: async (job, discard) => {
       if (!accepting) {
         durableDeferrals += 1;
 
-        return;
+        return "closed";
       }
 
-      if (knownJobs.has(jobKey(job))) return;
+      if (knownJobs.has(jobKey(job))) return "duplicate";
 
       if (pending + deferredJobs.length >= normalizedMaxBuffered) {
         durableDeferrals += 1;
         overflowed = true;
 
-        return;
+        return "full";
       }
 
-      admit(job);
+      admit(job, discard);
+
+      return "accepted";
     },
     scheduleTransient: (task) => {
       if (!accepting) return "closed";
@@ -530,6 +557,7 @@ export function createLocalExtractionQueue({
       pump();
       settleIdle();
     },
+    recheckWorkspaceLimits: pump,
     setMaxConcurrent: (value) => {
       if (!Number.isSafeInteger(value) || value < 0) {
         throw new Error("Extraction concurrency must be a non-negative integer");
@@ -537,7 +565,9 @@ export function createLocalExtractionQueue({
 
       currentMaxConcurrent = accepting ? value : 0;
       pump();
+      onProcessingCapacity?.();
     },
+    processingCounts: () => ({ active, inFlight, available: Math.max(0, currentMaxConcurrent - active) }),
     snapshot: () => ({
       accepting,
       active,
@@ -567,6 +597,8 @@ export function createLocalExtractionQueue({
 }
 
 function jobKey(job: ScheduledWork): string {
+  if (!isTransient(job) && job.claim_token) return `claim:${job.claim_token}`;
+
   return (
     (isTransient(job) ? "evaluation:" : "document:") + `${job.workspace_id}\u0000${job.job_id}\u0000${job.attempt ?? 1}`
   );

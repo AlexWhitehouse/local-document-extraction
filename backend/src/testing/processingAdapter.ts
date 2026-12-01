@@ -1,11 +1,11 @@
+import { processingSourceError } from "../goProcessingSession";
+import { withTestProductDatabase } from "./productDatabaseFixture";
 import { workspaceModelForRole } from "../workspaceModelConfiguration";
-import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { createLocalExtractionRunner as createRunner } from "../localExtractionRunner";
+import { createLocalExtractionRunner as createRunner, type TestRunnerOptions } from "./productRuntimeFixture";
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "../localSourceFileStore";
-import { workspaceProductDatabasePath } from "../localWorkspaceProductDatabaseFiles";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
 import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
 import { runExtraction, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
@@ -20,7 +20,7 @@ type Failure = { message: string; retryable: boolean; code?: string; retry_after
 
 /** Drives the authoritative adapter with controlled model/PDF responses. Actual
  * Go execution and transport are covered by goProcessor.bun.test.ts and Go tests. */
-export function createLocalExtractionRunner(input: Omit<Parameters<typeof createRunner>[0], "execute"> & {
+export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "execute"> & {
   extract?: (input: { fields: FieldDefinition[]; signal: AbortSignal; sourceBytes: ArrayBuffer; sourceMimeType: string }) => Promise<ModelFieldResult[]>;
   classify?: typeof classifyDocument;
   splitDocument?: typeof assessDocumentSplit;
@@ -38,12 +38,10 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
   const sourceFiles = input.sourceFileStore ?? createLocalSourceFileStore({ stateDirectory: input.stateDirectory });
 
   return createRunner({ ...input, execute: async (context) => {
-    const root = join(input.stateDirectory, "temporary", "submissions");
+    const root = join(input.stateDirectory, "scratch", "active", "submissions");
     await mkdir(root, { recursive: true });
     const directory = await mkdtemp(join(root, "adapter-test-"));
     const files = { ...sourceFiles };
-
-    if (input.materializePages) delete files.createPdfView;
 
     // Tests with in-memory Source stores still supply a real private file to the adapter.
     if (!files.resolveProcessingSource) files.resolveProcessingSource = async (key) => {
@@ -69,7 +67,7 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
     try {
       for (let round = 0; round < 10; round++) {
         // The claim selects its model before Source resolution can yield to a settings change.
-        const configuration = context.store.getModelConfiguration();
+        const configuration = await context.store.readModelConfiguration();
         const next = await session("next", null);
 
         if (next.stage === "done" || !isString(next.stage) || !isJsonObject(next.task)) return;
@@ -79,19 +77,17 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
         if (task.done) return;
 
         if (stage === "materialize") {
-          const packet = context.store.getDocumentPacket(context.job.job_id)!;
+          const packet = (await context.store.getDocumentPacket(context.job.job_id))!;
           const groups = packet.child_slots.filter((slot) => slot.state === "reserved").map((slot) => slot.pages);
           const artifacts: string[] = [];
 
-          if (!task.virtual) {
-            if (!isString(task.source)) throw new Error("Missing source path");
-            const pages = await (input.materializePages ?? materializePdfPageGroups)(Bun.file(task.source), groups, context.signal);
+          if (!isString(task.source)) throw new Error("Missing source path");
+          const pages = await (input.materializePages ?? materializePdfPageGroups)(Bun.file(task.source), groups, context.signal);
 
-            for (const [index, bytes] of pages.entries()) {
-              const name = `artifact-${index}`;
-              await Bun.write(join(directory, name), bytes);
-              artifacts.push(name);
-            }
+          for (const [index, bytes] of pages.entries()) {
+            const name = `artifact-${index}`;
+            await Bun.write(join(directory, name), bytes);
+            artifacts.push(name);
           }
 
           await session("materialize/complete", { artifacts });
@@ -116,36 +112,35 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
           modelCallObserver: context.store.modelCallObserver({ ownerId: context.job.job_id, stage: stage === "extract" ? "extraction" : stage === "route" ? "auto_template" : "split", model: request.model, configurationRevision: configuration.revision, now: input.now ?? (() => new Date().toISOString()) }),
         };
 
-        const metadata = context.store.getProcessingSource(context.job.job_id)!;
+        const metadata = (await context.store.getProcessingSource(context.job.job_id))!;
         const source = await sourceFiles.open?.(metadata.source_file_key) ?? Bun.file(task.source);
         let result: Completion;
 
         for (let retry = 0; ; retry++) {
           try {
             if (stage === "extract") {
-              const job = context.store.getExtractionJob(context.job.job_id)!;
+              const job = (await context.store.getExtractionJob(context.job.job_id))!;
 
-              const path = workspaceProductDatabasePath({
-                stateDirectory: input.stateDirectory,
-                workspaceId: context.job.workspace_id,
-              });
+              const template = await context.store.getTemplate(job.template_id!, job.template_version!);
 
-              const database = new Database(path, { readonly: true });
-              let fields: FieldDefinition[];
-
-              try { fields = database.query<FieldDefinition, [string, number]>("SELECT field_id AS id, name, description, data_type FROM template_fields WHERE template_id = ? AND version = ? ORDER BY position").all(job.template_id!, job.template_version!); }
-              finally { database.close(); }
+              const fields = template?.fields ?? await withTestProductDatabase(
+                { stateDirectory: input.stateDirectory, workspaceId: context.job.workspace_id },
+                (db) => db.all<FieldDefinition>(
+                  "SELECT field_id AS id, name, description, data_type FROM template_fields WHERE template_id = $1 AND version = $2 ORDER BY position",
+                  job.template_id!, job.template_version!,
+                ),
+              );
 
               const sourceBytes = await source.arrayBuffer();
               result = { results: input.extract ? await input.extract({ fields, signal: context.signal, sourceBytes, sourceMimeType: task.mime }) : await runExtraction(environment, fields, sourceBytes, task.mime, context.signal) };
             } else if (stage === "route") {
-              const routing = context.store.getDocumentRouting(context.job.job_id)!;
+              const routing = (await context.store.getDocumentRouting(context.job.job_id))!;
               result = await (input.classify ?? classifyDocument)(environment, {
                 source, mimeType: task.mime, candidates: routing.candidates.map(({ id, name, description }) => ({ id, name, description: description ?? "" })),
                 previous: routing.selection_reason ? { reason: routing.selection_reason, evidence: routing.evidence } : undefined,
               }, context.signal);
             } else {
-              const packet = context.store.getDocumentPacket(context.job.job_id)!;
+              const packet = (await context.store.getDocumentPacket(context.job.job_id))!;
               result = await (input.splitDocument ?? assessDocumentSplit)(environment, {
                 source, selectedPages: packet.selected_pages, excludeBlankPages: packet.processing_policy.exclude_blank_pages,
                 previous: packet.reason ? { reason: packet.reason, evidence: packet.evidence } : undefined,
@@ -164,8 +159,9 @@ export function createLocalExtractionRunner(input: Omit<Parameters<typeof create
       }
 
       throw new Error("Adapter fixture exceeded decision rounds");
-    } catch (error) {
+    } catch (cause) {
       if (context.signal.aborted) return;
+      const error = cause instanceof Error ? processingSourceError(cause) ?? cause : cause;
       const failure: Failure = { message: error instanceof Error ? error.message : "Processing failed", retryable: error instanceof RetryableError };
 
       if (error instanceof HttpError) failure.code = error.code;

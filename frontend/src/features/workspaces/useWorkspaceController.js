@@ -419,10 +419,11 @@ export function useWorkspaceController({
         hasSessionRef.current;
 
       try {
-        const [workspaceData, invitationData] = await Promise.all([
-          requestRef.current("/workspaces", { method: "GET" }, true, false),
-          requestRef.current("/invitations", { method: "GET" }, true, false),
-        ]);
+        // The Workspace request can accept invitations on first sign-in for an invite-only account.
+        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, true, false);
+
+        if (!isCurrent()) return null;
+        const invitationData = await requestRef.current("/invitations", { method: "GET" }, true, false);
 
         if (!isCurrent()) return null;
         const workspaces = Array.isArray(workspaceData?.workspaces) ? workspaceData.workspaces : [];
@@ -497,7 +498,8 @@ export function useWorkspaceController({
         return resolvedWorkspace;
       } catch (error) {
         if (!isCurrent()) return null;
-        setWorkspaceResolutionStatus("error");
+
+        if (!options.background) setWorkspaceResolutionStatus("error");
         throw error;
       }
     },
@@ -558,7 +560,7 @@ export function useWorkspaceController({
     }
   }
 
-  async function recoverForbiddenWorkspaceAccess() {
+  async function recoverForbiddenWorkspaceAccess({ background = false } = {}) {
     if (isRecoveringForbiddenWorkspaceRef.current) {
       return;
     }
@@ -566,15 +568,15 @@ export function useWorkspaceController({
     isRecoveringForbiddenWorkspaceRef.current = true;
 
     try {
-      const nextWorkspace = await listWorkspaces();
+      const nextWorkspace = await listWorkspaces({ background });
 
-      if (nextWorkspace?.id) {
+      if (!background && nextWorkspace?.id) {
         showActionToast("workspace.access.changed", "success", {
           targetName: nextWorkspace.name || nextWorkspace.id,
         });
       }
     } catch {
-      // listWorkspaces already records the retryable resolution failure.
+      // Live reconnects retry in the background. Foreground failures use the resolution error state.
     } finally {
       isRecoveringForbiddenWorkspaceRef.current = false;
     }

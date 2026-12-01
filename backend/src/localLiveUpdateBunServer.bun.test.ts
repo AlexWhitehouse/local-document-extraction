@@ -13,15 +13,15 @@ test("the Bun server keeps a bounded receive-only Workspace socket and delivers 
   };
 
   const workspaceControl = {
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       workspaceId === "workspace_research" && userId === "user_ada" ? workspaceFixture({ id: workspaceId }) : null,
   };
 
   const server = Bun.serve<{ workspaceId: string }>({
     hostname: "127.0.0.1",
     port: 0,
-    fetch: (request, bunServer) =>
-      upgradeLocalLiveUpdate({
+    fetch: async (request, bunServer) =>
+      await upgradeLocalLiveUpdate({
         auth,
         request,
         server: bunServer,

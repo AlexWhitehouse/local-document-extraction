@@ -1,23 +1,30 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { createLocalApplication, createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
+import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
+import { createLocalRetainedOriginals } from "./localRetainedOriginals";
+import { bindPostgresWorkspace } from "./postgresConnection";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
-import { createLocalApplication } from "./localApplication";
+
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileRetention } from "./localSourceFileRetention";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
 import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceObjectMover, readBody } from "./localSourceObjectMover";
 import { createLocalSourceObjectMoves } from "./localSourceObjectMoves";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspace } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import type { RunScheduledItem } from "./scheduledTaskItem";
+
 import { createS3SourceObjectStore, SourceObjectUnavailableError, type SourceObjectStore } from "./s3SourceObjectStore";
 import { startFakeS3Server } from "./testing/fakeS3Server";
 import { readJobAdmission } from "./testing/responseFixture";
@@ -49,16 +56,16 @@ async function harness({
   role = "owner",
 }: { installationProvider?: "s3" | "local"; role?: LocalWorkspace["role"] } = {}) {
   const installationS3 = fakeBucket();
-  const stateDirectory = await mkdtemp(join(tmpdir(), "workspace-source-move-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-move-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const workspace = workspaceFixture({ id: WORKSPACE_ID, max_source_file_bytes: 1024 * 1024, role });
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanups.push(registry.closeAll);
-  configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
+  await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
 
-  withStore(registry, (store) =>
-    store.createTemplate({
+  await withStore(registry, async (store) =>
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: null,
@@ -67,14 +74,15 @@ async function harness({
     }),
   );
 
-  const controlDatabase = new Database(":memory:");
-  cleanups.push(() => controlDatabase.close());
+  const controlDatabase = testProductDatabase(stateDirectory);
+  const evaluationStoreFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(controlDatabase.pool, workspaceId));
+  const originals = createLocalRetainedOriginals({ productStoreRegistry: registry, evaluationStoreFor });
   const manifest = createLocalSourceObjectManifest(controlDatabase);
   const moves = createLocalSourceObjectMoves({ database: controlDatabase, manifest });
 
   const destinations = createLocalSourceStorageDestinations({
     database: controlDatabase,
-    vault: createWorkspaceCredentialVault(stateDirectory, {
+    vault: createWorkspaceCredentialVault({
       purpose: "source-storage-credential",
       unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
     }),
@@ -104,7 +112,7 @@ async function harness({
     manifest,
     destinations,
     installation: installationBucket,
-    namespace: manifest.namespace(),
+    namespace: await manifest.namespace(),
     createStore: (configuration) =>
       createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 }),
   });
@@ -112,10 +120,10 @@ async function harness({
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
 
   const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
-    getAcceptedWorkspaceContext: ({ workspaceId }) => (workspaceExists && workspaceId === WORKSPACE_ID ? workspace : null),
-    hasPendingStarterTemplateBootstrap: () => false,
-    workspaceExists: () => workspaceExists,
+    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
+    getAcceptedWorkspaceContext: async ({ workspaceId }) => (workspaceExists && workspaceId === WORKSPACE_ID ? workspace : null),
+    hasPendingStarterTemplateBootstrap: async () => false,
+    workspaceExists: async () => workspaceExists,
   });
 
   const application = createLocalApplication({
@@ -134,7 +142,7 @@ async function harness({
       destinations,
       manifest,
       installationProvider: sourceStorage.provider,
-      overridesEnabled: true,
+      overridesEnabled: () => true,
       resolveAddresses: async () => ["10.0.0.5"],
       moves: createWorkspaceSourceObjectMoveHttp({
         moves,
@@ -142,7 +150,7 @@ async function harness({
         destinations,
         sourceObjects,
         installation: installationBucket,
-        productStoreRegistry: registry,
+        originals,
       }),
     }),
     sourceObjects,
@@ -195,14 +203,14 @@ async function harness({
     expect(response.status).toBe(202);
     const jobId = (await readJobAdmission(response)).job_id;
 
-    if (settle) fail(jobId);
+    if (settle) await fail(jobId);
 
     return jobId;
   };
 
   const fail = (jobId: string) =>
-    withStore(registry, (store) =>
-      store.failQueuedExtractionJob({
+    withStore(registry, async (store) =>
+      await store.failQueuedExtractionJob({
         jobId,
         failedAt: new Date().toISOString(),
         errorCode: "test",
@@ -210,8 +218,8 @@ async function harness({
       }),
     );
 
-  const original = (ownerKind: "job" | "packet" | "evaluation_document", ownerId: string) =>
-    withStore(registry, (store) => store.getRetainedOriginal({ ownerKind, ownerId }));
+  const original = (ownerKind: "job" | "packet", ownerId: string) =>
+    withStore(registry, async (store) => await store.getRetainedOriginal({ ownerKind, ownerId }));
 
   const mover = (options: { now?: () => number; sourceObjects?: typeof sourceObjects } = {}) =>
     createLocalSourceObjectMover({
@@ -219,7 +227,7 @@ async function harness({
       moves,
       sourceObjects: options.sourceObjects ?? sourceObjects,
       sourceFileStore: sourceFiles,
-      productStoreRegistry: registry,
+      originals,
       workspaceControl,
       now: options.now,
     });
@@ -232,7 +240,7 @@ async function harness({
     for (let round = 0; round < 40; round++) {
       await instance.run();
 
-      if (moves.latest(WORKSPACE_ID)?.status !== "running") break;
+      if ((await moves.latest(WORKSPACE_ID))?.status !== "running") break;
       at += 2 * HOUR;
     }
 
@@ -247,6 +255,7 @@ async function harness({
       storeFor: sourceObjects.storeFor,
       destinations,
       productStoreRegistry: registry,
+      evaluationStoreFor,
       workspaceControl,
       now: () => at,
       random: () => 0.5,
@@ -262,6 +271,7 @@ async function harness({
     mover,
     moves,
     original,
+    evaluationStore: evaluationStoreFor(WORKSPACE_ID),
     registry,
     runMove,
     sourceFiles,
@@ -318,8 +328,7 @@ const start = (h: Awaited<ReturnType<typeof harness>>) =>
   h.storage("/move", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
 function productDatabase(stateDirectory: string) {
-  const database = new Database(join(stateDirectory, "data", "workspaces", `${WORKSPACE_ID}.sqlite`));
-  cleanups.push(() => database.close());
+  const database = testProductQueries({ stateDirectory, workspaceId: WORKSPACE_ID });
 
   return database;
 }
@@ -333,7 +342,7 @@ test("owners see where originals are and move them all into the Workspace's curr
   await h.useBucket(first);
   const firstJob = await h.submit();
   await h.useBucket(second, "current/");
-  const oldKeys = [installationJob, firstJob].map((jobId) => h.original("job", jobId)!.retained_object_key!);
+  const oldKeys = await Promise.all([installationJob, firstJob].map(async (jobId) => (await h.original("job", jobId))!.retained_object_key!));
 
   const before = await h.summary();
   expect(before).toMatchObject({ target: { kind: "workspace_bucket", prefix: "current/" }, unavailable_reason: null, movable: 2, move: null });
@@ -356,8 +365,8 @@ test("owners see where originals are and move them all into the Workspace's curr
   expect(h.sourceObjects.heldDestinations().size).toBe(0);
 
   for (const jobId of [installationJob, firstJob]) {
-    const key = h.original("job", jobId)!.retained_object_key!;
-    expect(key).toStartWith(`current/${h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/jobs/${jobId}/`);
+    const key = (await h.original("job", jobId))!.retained_object_key!;
+    expect(key).toStartWith(`current/${await h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/jobs/${jobId}/`);
     expect(second.objects.has(key)).toBe(true);
     const download = await h.api(`/jobs/${jobId}/source`);
     expect(download.status).toBe(200);
@@ -370,12 +379,12 @@ test("owners see where originals are and move them all into the Workspace's curr
   await h.cleanupAt(Date.now() + HOUR).run();
   expect(h.installationS3.objects.has(oldKeys[0]!)).toBe(false);
   expect(first.objects.has(oldKeys[1]!)).toBe(false);
-  expect(h.manifest.countsByDestination().get(INSTALLATION_DESTINATION_ID)).toBeUndefined();
+  expect((await h.manifest.countsByDestination()).get(INSTALLATION_DESTINATION_ID)).toBeUndefined();
   expect(await body(await h.storage())).toMatchObject({ previous_locations_pending: 0 });
   expect((await h.summary()).locations).toMatchObject([{ is_target: true, originals: 2 }]);
 
   // Nothing depends on the installation bucket any more, so the operator may change it.
-  expect(() => h.manifest.assertDestination(null)).not.toThrow();
+  expect(async () => await h.manifest.assertDestination(null)).not.toThrow();
   expect(await errorCode(await start(h))).toBe("source_storage_move_nothing_to_move");
 });
 
@@ -399,54 +408,52 @@ test("local originals move into the Workspace bucket; retention cleanup then rem
   const h = await harness({ installationProvider: "local" });
   const bucket = fakeBucket();
   const jobId = await h.submit();
-  const localKey = h.original("job", jobId)!.source_file_key!;
+  const localKey = (await h.original("job", jobId))!.source_file_key!;
 
   // A library entry kept in the data folder.
   const documentKey = `workspaces/${WORKSPACE_ID}/evaluation-documents/edoc_local/source.pdf`;
   const documentPath = join(h.stateDirectory, "source-files", documentKey);
   await mkdir(dirname(documentPath), { recursive: true });
   await writeFile(documentPath, "%PDF-1.4 library original");
-  withStore(h.registry, (store) =>
-    store.insertEvaluationDocument({
-      document: {
-        id: "edoc_local",
-        name: "Library invoice",
-        source_name: "library.pdf",
-        source_mime_type: "application/pdf",
-        source_byte_size: 25,
-        source_page_count: 1,
-        source_file_key: documentKey,
-        retained_object_key: null,
-        reference_json: "{}",
-        reference_fields_json: "[]",
-        created_at: new Date().toISOString(),
-      },
-      author: { userId: "user_a", name: "Ada" },
-      operationId: "op_local",
-      digest: "digest",
-    }),
-  );
+  await h.evaluationStore.insertEvaluationDocument({
+    document: {
+      id: "edoc_local",
+      name: "Library invoice",
+      source_name: "library.pdf",
+      source_mime_type: "application/pdf",
+      source_byte_size: 25,
+      source_page_count: 1,
+      source_file_key: documentKey,
+      retained_object_key: null,
+      reference_json: "{}",
+      reference_fields_json: "[]",
+      created_at: new Date().toISOString(),
+    },
+    author: { userId: "user_a", name: "Ada" },
+    operationId: "op_local",
+    digest: "digest",
+  });
 
   await h.useBucket(bucket);
   expect(await h.summary()).toMatchObject({ movable: 2, locations: [{ is_target: true }, { kind: "local", originals: 2 }] });
   expect((await start(h)).status).toBe(202);
   expect((await h.runMove()).move).toMatchObject({ status: "completed", moved: 2 });
 
-  const job = h.original("job", jobId)!;
+  const job = (await h.original("job", jobId))!;
   expect(bucket.objects.has(job.retained_object_key!)).toBe(true);
-  const entry = h.original("evaluation_document", "edoc_local")!;
+  const entry = (await h.evaluationStore.getRetainedOriginal("edoc_local"))!;
   expect(entry.source_file_key).toBeNull();
-  expect(withStore(h.registry, (store) => store.getEvaluationDocumentSource("edoc_local"))).toMatchObject({
+  expect(await h.evaluationStore.getEvaluationDocumentSource("edoc_local")).toMatchObject({
     source_file_key: null,
     retained_object_key: entry.retained_object_key,
   });
   expect(new TextDecoder().decode(bucket.objects.get(entry.retained_object_key!)!.bytes)).toBe("%PDF-1.4 library original");
   // The library's local file stays for reads that opened it before the swap, then goes.
   expect(await Bun.file(documentPath).exists()).toBe(true);
-  expect(h.manifest.entry(entry.retained_object_key!)?.phase).toBe("linked");
+  expect((await h.manifest.entry(entry.retained_object_key!))?.phase).toBe("linked");
   await h.mover({ now: () => Date.now() + HOUR }).run();
   expect(await Bun.file(documentPath).exists()).toBe(false);
-  expect(h.moves.listItems(10)).toEqual([]);
+  expect(await h.moves.listItems(10)).toEqual([]);
 
   await createLocalSourceFileRetention({
     productStoreRegistry: h.registry,
@@ -468,14 +475,14 @@ test("Documents still processing wait for a later pass instead of moving under t
   const mover = h.mover({ now: () => at });
   await mover.run();
   expect((await h.summary()).move).toMatchObject({ status: "running", moved: 0 });
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ pass: 2, waiting: 0 });
-  expect(h.original("job", busy)!.retained_object_key).not.toStartWith("tenant/");
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ pass: 2, waiting: 0 });
+  expect((await h.original("job", busy))!.retained_object_key).not.toStartWith("tenant/");
 
-  h.fail(busy);
+  await h.fail(busy);
   at += HOUR;
   await mover.run();
   expect((await h.summary()).move).toMatchObject({ status: "completed", moved: 1 });
-  expect(h.original("job", busy)!.retained_object_key).toStartWith("tenant/");
+  expect((await h.original("job", busy))!.retained_object_key).toStartWith("tenant/");
 });
 
 test("a restart settles each interrupted original from what its owner references", async () => {
@@ -485,13 +492,13 @@ test("a restart settles each interrupted original from what its owner references
   const unswapped = await h.submit();
   await h.useBucket(bucket);
   expect((await start(h)).status).toBe(202);
-  const move = h.moves.latest(WORKSPACE_ID)!;
-  const target = h.sourceObjects.destinationFor(WORKSPACE_ID)!;
+  const move = (await h.moves.latest(WORKSPACE_ID))!;
+  const target = (await h.sourceObjects.destinationFor(WORKSPACE_ID))!;
 
   const interrupt = async (jobId: string, swap: boolean) => {
-    const old = h.original("job", jobId)!;
+    const old = (await h.original("job", jobId))!;
     const newKey = target.keyFor({ workspaceId: WORKSPACE_ID, jobId, mimeType: "application/pdf" });
-    h.moves.beginItem({
+    await h.moves.beginItem({
       new_key: newKey,
       move_id: move.id,
       workspace_id: WORKSPACE_ID,
@@ -506,8 +513,8 @@ test("a restart settles each interrupted original from what its owner references
     await target.store.put({ key: newKey, file: new Blob(["copy"]), mimeType: "application/pdf" });
 
     if (swap)
-      withStore(h.registry, (store) =>
-        store.replaceRetainedOriginal({
+      withStore(h.registry, async (store) =>
+        await store.replaceRetainedOriginal({
           ownerKind: "job",
           ownerId: jobId,
           from: { objectKey: old.retained_object_key, sourceFileKey: old.source_file_key },
@@ -523,17 +530,17 @@ test("a restart settles each interrupted original from what its owner references
 
   // Stale-upload recovery leaves copies an unfinished move owns alone, even hours later.
   await h.cleanupAt(Date.now() + 2 * HOUR).run();
-  expect(h.manifest.entry(afterSwap.newKey)?.phase).toBe("preparing");
-  expect(h.manifest.entry(beforeSwap.newKey)?.phase).toBe("preparing");
+  expect((await h.manifest.entry(afterSwap.newKey))?.phase).toBe("preparing");
+  expect((await h.manifest.entry(beforeSwap.newKey))?.phase).toBe("preparing");
 
-  h.moves.cancel(WORKSPACE_ID);
+  await h.moves.cancel(WORKSPACE_ID);
   await h.mover().run();
 
-  expect(h.moves.listItems(10)).toEqual([]);
-  expect(h.manifest.entry(afterSwap.newKey)?.phase).toBe("linked");
-  expect(h.manifest.entry(afterSwap.oldKey)?.phase).toBe("deleting");
-  expect(h.manifest.entry(beforeSwap.newKey)?.phase).toBe("deleting");
-  expect(h.manifest.entry(beforeSwap.oldKey)?.phase).toBe("linked");
+  expect(await h.moves.listItems(10)).toEqual([]);
+  expect((await h.manifest.entry(afterSwap.newKey))?.phase).toBe("linked");
+  expect((await h.manifest.entry(afterSwap.oldKey))?.phase).toBe("deleting");
+  expect((await h.manifest.entry(beforeSwap.newKey))?.phase).toBe("deleting");
+  expect((await h.manifest.entry(beforeSwap.oldKey))?.phase).toBe("linked");
 
   await h.cleanupAt(Date.now() + 2 * HOUR).run();
   expect(bucket.objects.has(afterSwap.newKey)).toBe(true);
@@ -542,50 +549,140 @@ test("a restart settles each interrupted original from what its owner references
   expect(h.installationS3.objects.has(beforeSwap.oldKey)).toBe(true);
 });
 
+test("a mover cannot link a destination copy already queued for deletion", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobId = await h.submit();
+  const original = await h.original("job", jobId);
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const targetId = (await h.moves.latest(WORKSPACE_ID))!.target_id;
+
+  const sourceObjects = {
+    ...h.sourceObjects,
+    async storeFor(id: string): Promise<SourceObjectStore> {
+      const store = await h.sourceObjects.storeFor(id);
+
+      if (id !== targetId) return store;
+
+      return {
+        ...store,
+        async put(input) {
+          await store.put(input);
+          await h.manifest.markDeleting({ objectKey: input.key });
+        },
+      };
+    },
+  };
+
+  await h.mover({ sourceObjects }).run();
+  expect(await h.original("job", jobId)).toEqual(original);
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ moved: 0 });
+});
+
+test("an original-move runner cannot change cursor or counters after another machine takes over", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobIds = [await h.submit(), await h.submit()].sort();
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const move = (await h.moves.latest(WORKSPACE_ID))!;
+  const db = testProductDatabase(h.stateDirectory).admin;
+  const firstToken = crypto.randomUUID();
+  const nextToken = crypto.randomUUID();
+
+  const runner = (token: string): RunScheduledItem => async (_id, work) => {
+    await work({ taskName: "original-moves", token, signal: new AbortController().signal });
+
+    return true;
+  };
+
+  await db.run("INSERT INTO scheduled_tasks (name, claim_token, claim_expires_at) VALUES ('original-moves', $1, clock_timestamp() + interval '1 hour')", firstToken);
+  await db.run("INSERT INTO scheduled_task_items (task_name, item_id, claim_token, claim_expires_at) VALUES ('original-moves', $1, $2, clock_timestamp() + interval '1 hour')", move.id, firstToken);
+
+  const sourceObjects = {
+    ...h.sourceObjects,
+    async storeFor(id: string): Promise<SourceObjectStore> {
+      const store = await h.sourceObjects.storeFor(id);
+
+      if (id !== move.target_id) return store;
+
+      return {
+        ...store,
+        async put(input) {
+          await store.put(input);
+          await db.transaction(async (tx) => {
+            await tx.run("UPDATE scheduled_tasks SET claim_token = $1 WHERE name = 'original-moves'", nextToken);
+            await tx.run("UPDATE scheduled_task_items SET claim_token = $1 WHERE task_name = 'original-moves' AND item_id = $2", nextToken, move.id);
+          });
+          await h.mover().run(runner(nextToken));
+          expect(await h.manifest.entry(input.key)).toMatchObject({ phase: "deleting" });
+        },
+      };
+    },
+  };
+
+  await h.mover({ sourceObjects }).run(runner(firstToken));
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({
+    status: "completed", moved: 2, waiting: 0, cursor_kind: "job", cursor_id: jobIds[1],
+  });
+});
+
+test("replaying an original outcome in the same pass leaves progress unchanged", async () => {
+  const h = await harness();
+  const bucket = fakeBucket();
+  const jobId = await h.submit();
+  await h.useBucket(bucket);
+  expect((await start(h)).status).toBe(202);
+  const move = (await h.moves.latest(WORKSPACE_ID))!;
+  const cursor = { kind: "job" as const, id: jobId };
+  const outcome = { kind: "waiting" as const };
+
+  expect(await h.moves.advance({ move, cursor, outcome })).toBe(true);
+  expect(await h.moves.advance({ move, cursor, outcome })).toBe(false);
+  const advanced = (await h.moves.latest(WORKSPACE_ID))!;
+  expect(await h.moves.advance({ move: advanced, cursor, outcome })).toBe(false);
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ waiting: 1, cursor_id: jobId });
+});
+
 test("deleting a Document, packet or library entry mid-move leaves no orphaned copy and no dangling reference", async () => {
   const h = await harness();
   const bucket = fakeBucket();
   const jobId = await h.submit();
   const child = await h.submit();
-  const jobKey = h.original("job", jobId)!.retained_object_key!;
-  const childKey = h.original("job", child)!.retained_object_key!;
+  const jobKey = (await h.original("job", jobId))!.retained_object_key!;
+  const childKey = (await h.original("job", child))!.retained_object_key!;
 
   // A completed packet whose original is in the installation bucket, with the Document above as its child.
-  const packetKey = `document-extraction/${h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/packets/pkt_a/original.pdf`;
-  h.manifest.prepare({ objectKey: packetKey, destinationId: INSTALLATION_DESTINATION_ID, workspaceId: WORKSPACE_ID, ownerKind: "packet", ownerId: "pkt_a" });
-  h.manifest.link({ objectKey: packetKey });
-  await h.sourceObjects.storeFor(INSTALLATION_DESTINATION_ID).put({ key: packetKey, file: new Blob(["packet"]), mimeType: "application/pdf" });
+  const packetKey = `document-extraction/${await h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/packets/pkt_a/original.pdf`;
+  await h.manifest.prepare({ objectKey: packetKey, destinationId: INSTALLATION_DESTINATION_ID, workspaceId: WORKSPACE_ID, ownerKind: "packet", ownerId: "pkt_a" });
+  await h.manifest.link({ objectKey: packetKey });
+  await (await h.sourceObjects.storeFor(INSTALLATION_DESTINATION_ID)).put({ key: packetKey, file: new Blob(["packet"]), mimeType: "application/pdf" });
   const product = productDatabase(h.stateDirectory);
   const at = new Date().toISOString();
-  product
-    .query(
+  await product.run(
+      "INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, deleted_at, retained, retained_key) VALUES ($1, 'pkt_a', 'application/pdf', 'packet.pdf', 2, $2, $3, 1, $4)",
+      `workspaces/${WORKSPACE_ID}/jobs/pkt_a/source.pdf`, at, at, packetKey);
+  await product.run(
       `INSERT INTO document_packets (id, status, source_file_key, source_mime_type, source_name, source_file_page_count, template_tags, selected_pages, processing_policy, created_at, updated_at)
-       VALUES ('pkt_a', 'completed', ?, 'application/pdf', 'packet.pdf', 2, '[]', '[]',
-         '{"enable_smart_splitting":true,"exclude_blank_pages":false}', ?, ?)`,
-    )
-    .run(`workspaces/${WORKSPACE_ID}/jobs/pkt_a/source.pdf`, at, at);
-  product
-    .query(
-      "INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, deleted_at, retained, retained_key) VALUES (?, 'pkt_a', 'application/pdf', 'packet.pdf', 2, ?, ?, 1, ?)",
-    )
-    .run(`workspaces/${WORKSPACE_ID}/jobs/pkt_a/source.pdf`, at, at, packetKey);
-  product
-    .query("INSERT INTO document_packet_children (packet_id, job_id, position, pages, state, source_file_key, retained_object_key) VALUES ('pkt_a', ?, 0, '[1]', 'materialized', 'x', ?)")
-    .run(child, childKey);
+       VALUES ('pkt_a', 'completed', $1, 'application/pdf', 'packet.pdf', 2, '[]', '[]',
+         '{"enable_smart_splitting":true,"exclude_blank_pages":false}', $2, $3)`,
+      `workspaces/${WORKSPACE_ID}/jobs/pkt_a/source.pdf`, at, at);
+  await product.run("INSERT INTO document_packet_children (packet_id, job_id, position, pages, state, source_file_key, retained_object_key) VALUES ('pkt_a', $1, 0, '[1]', 'materialized', 'x', $2)", child, childKey);
 
   await h.useBucket(bucket);
   expect(await h.summary()).toMatchObject({ movable: 3 });
   expect((await start(h)).status).toBe(202);
 
   // Delete the plain Document while its copy is being written; the swap then finds nothing to update.
-  const store = h.sourceObjects.storeFor(h.sourceObjects.destinationFor(WORKSPACE_ID)!.id);
+  const store = await h.sourceObjects.storeFor((await h.sourceObjects.destinationFor(WORKSPACE_ID))!.id);
 
   const racing = {
     ...h.sourceObjects,
-    storeFor: (id: string): SourceObjectStore => {
-      const real = h.sourceObjects.storeFor(id);
+    storeFor: async (id: string): Promise<SourceObjectStore> => {
+      const real = await h.sourceObjects.storeFor(id);
 
-      return id !== h.sourceObjects.destinationFor(WORKSPACE_ID)!.id
+      return id !== (await h.sourceObjects.destinationFor(WORKSPACE_ID))!.id
         ? real
         : {
             ...real,
@@ -602,13 +699,13 @@ test("deleting a Document, packet or library entry mid-move leaves no orphaned c
   const result = await h.runMove({ sourceObjects: racing });
   expect(result.move).toMatchObject({ status: "completed", moved: 2, failed: 0, waiting: 0 });
   // The deleted Document has nothing left to move, so it doesn't hold the move open for more passes.
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ pass: 1 });
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ pass: 1 });
 
   // The packet and its child each moved on their own; the child slot follows the child.
-  const newPacketKey = h.original("packet", "pkt_a")!.retained_object_key!;
-  const newChildKey = h.original("job", child)!.retained_object_key!;
-  expect(newPacketKey).toStartWith(`tenant/${h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/packets/pkt_a/`);
-  expect(product.query("SELECT retained_object_key FROM document_packet_children WHERE job_id = ?").get(child)).toEqual({
+  const newPacketKey = (await h.original("packet", "pkt_a"))!.retained_object_key!;
+  const newChildKey = (await h.original("job", child))!.retained_object_key!;
+  expect(newPacketKey).toStartWith(`tenant/${await h.manifest.namespace()}/workspaces/${WORKSPACE_ID}/packets/pkt_a/`);
+  expect(await product.get("SELECT retained_object_key FROM document_packet_children WHERE job_id = $1", child)).toEqual({
     retained_object_key: newChildKey,
   });
 
@@ -618,7 +715,7 @@ test("deleting a Document, packet or library entry mid-move leaves no orphaned c
 
   for (const key of [jobKey, childKey, packetKey]) expect(h.installationS3.objects.has(key)).toBe(false);
   expect(bucket.objects.size).toBe(0);
-  expect(h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
+  expect(await h.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 0 });
 });
 
 test("an unreachable source bucket only holds back its own originals; an unreachable target pauses the move", async () => {
@@ -635,9 +732,9 @@ test("an unreachable source bucket only holds back its own originals; an unreach
   let at = Date.now();
   const mover = h.mover({ now: () => at });
   await mover.run();
-  expect(h.original("job", installationJob)!.retained_object_key).toStartWith("current/");
-  expect(h.original("job", firstJob)!.retained_object_key).toStartWith("tenant/");
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "running", moved: 1, pass: 2 });
+  expect((await h.original("job", installationJob))!.retained_object_key).toStartWith("current/");
+  expect((await h.original("job", firstJob))!.retained_object_key).toStartWith("tenant/");
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "running", moved: 1, pass: 2 });
 
   // The next pass reads the source again but can't write the copy: the move pauses with a time to try again.
   first.state.down = false;
@@ -648,27 +745,27 @@ test("an unreachable source bucket only holds back its own originals; an unreach
   expect(paused.move).toMatchObject({ status: "running", moved: 1 });
   expect(objectAt(paused, "move").next_attempt_at).toBeString();
   expect(objectAt(paused, "move").message).toContain("couldn't be reached");
-  expect(h.moves.listItems(10)).toEqual([]);
+  expect(await h.moves.listItems(10)).toEqual([]);
 
   second.state.down = false;
   at += 2 * HOUR;
   await mover.run();
   expect((await h.summary()).move).toMatchObject({ status: "completed", moved: 2, next_attempt_at: null, message: null });
-  expect(h.original("job", firstJob)!.retained_object_key).toStartWith("current/");
+  expect((await h.original("job", firstJob))!.retained_object_key).toStartWith("current/");
 });
 
 test("one original that can't be read holds back only itself, then fails on the last pass", async () => {
   const h = await harness();
   const bucket = fakeBucket();
   const jobs = [await h.submit(), await h.submit(), await h.submit(), await h.submit()].sort();
-  const unreadable = h.original("job", jobs[0]!)!.retained_object_key!;
+  const unreadable = (await h.original("job", jobs[0]!))!.retained_object_key!;
   await h.useBucket(bucket);
   expect((await start(h)).status).toBe(202);
 
   const flaky = {
     ...h.sourceObjects,
-    storeFor: (id: string): SourceObjectStore => {
-      const real = h.sourceObjects.storeFor(id);
+    storeFor: async (id: string): Promise<SourceObjectStore> => {
+      const real = await h.sourceObjects.storeFor(id);
 
       return {
         ...real,
@@ -689,8 +786,8 @@ test("one original that can't be read holds back only itself, then fails on the 
     failures: [{ id: jobs[0], message: "The original couldn't be read where it's stored, so it stayed there." }],
   });
 
-  for (const jobId of jobs.slice(1)) expect(h.original("job", jobId)!.retained_object_key).toStartWith("tenant/");
-  expect(h.original("job", jobs[0]!)!.retained_object_key).toBe(unreadable);
+  for (const jobId of jobs.slice(1)) expect((await h.original("job", jobId))!.retained_object_key).toStartWith("tenant/");
+  expect((await h.original("job", jobs[0]!))!.retained_object_key).toBe(unreadable);
 });
 
 test("a missing original fails on its own; cancelling stops the move; a location change stops it", async () => {
@@ -698,7 +795,7 @@ test("a missing original fails on its own; cancelling stops the move; a location
   const bucket = fakeBucket();
   const missing = await h.submit();
   const kept = await h.submit();
-  h.installationS3.objects.delete(h.original("job", missing)!.retained_object_key!);
+  h.installationS3.objects.delete((await h.original("job", missing))!.retained_object_key!);
   await h.useBucket(bucket);
 
   expect((await start(h)).status).toBe(202);
@@ -709,7 +806,7 @@ test("a missing original fails on its own; cancelling stops the move; a location
     failed: 1,
     failures: [{ kind: "document", id: missing, name: "invoice.pdf", message: "The original is missing from its bucket." }],
   });
-  expect(h.original("job", kept)!.retained_object_key).toStartWith("tenant/");
+  expect((await h.original("job", kept))!.retained_object_key).toStartWith("tenant/");
 
   const another = await h.submit();
   const third = fakeBucket();
@@ -720,7 +817,7 @@ test("a missing original fails on its own; cancelling stops the move; a location
   expect((await body(cancelled)).move).toMatchObject({ status: "cancelled", moved: 0 });
   expect(await errorCode(await h.storage("/move", { method: "DELETE" }))).toBe("source_storage_move_not_running");
   await h.mover().run();
-  expect(h.original("job", another)!.retained_object_key).toStartWith("tenant/");
+  expect((await h.original("job", another))!.retained_object_key).toStartWith("tenant/");
 
   expect((await start(h)).status).toBe(202);
   await h.useBucket(fakeBucket(), "fourth/");
@@ -733,23 +830,23 @@ test("a cancelled move's read-failure entry is discarded even after its report i
   await h.submit();
   await h.useBucket(fakeBucket());
   expect((await start(h)).status).toBe(202);
-  const moveId = h.moves.latest(WORKSPACE_ID)!.id;
+  const moveId = (await h.moves.latest(WORKSPACE_ID))!.id;
   const mover = h.mover();
 
   h.installationS3.state.down = true;
   await mover.run();
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ id: moveId, status: "running", moved: 0, pass: 2 });
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ id: moveId, status: "running", moved: 0, pass: 2 });
 
   expect((await h.storage("/move", { method: "DELETE" })).status).toBe(200);
   expect((await start(h)).status).toBe(202);
-  expect(h.moves.get(moveId)).toBeNull();
+  expect(await h.moves.get(moveId)).toBeNull();
   h.installationS3.state.down = false;
 
   // An absent move can only be looked up by the sweep if its read-failure entry is still cached.
   const lookup = spyOn(h.moves, "get");
   await mover.run();
   expect(lookup).toHaveBeenCalledWith(moveId);
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "completed", moved: 1 });
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "completed", moved: 1 });
 
   lookup.mockClear();
   await mover.run();
@@ -763,9 +860,9 @@ test("Workspace deletion mid-move stops it and releases every copy", async () =>
   await h.useBucket(bucket);
   expect((await start(h)).status).toBe(202);
   h.setWorkspaceExists(false);
-  h.manifest.markWorkspaceDeleting({ workspaceId: WORKSPACE_ID });
+  await h.manifest.markWorkspaceDeleting({ workspaceId: WORKSPACE_ID });
   await h.mover().run();
-  expect(h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "stopped", message: "The Workspace was deleted." });
+  expect(await h.moves.latest(WORKSPACE_ID)).toMatchObject({ status: "stopped", message: "The Workspace was deleted." });
   await h.cleanupAt(Date.now() + 2 * HOUR).run();
   expect(h.installationS3.objects.size).toBe(0);
   expect(bucket.objects.size).toBe(0);

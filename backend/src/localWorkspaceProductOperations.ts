@@ -23,7 +23,6 @@ export type LocalWorkspaceProductOperations = {
 };
 
 type OperationState = {
-  activeOperations: number;
   deleting: boolean;
   idleWaiters: Array<() => void>;
   abortControllers: Set<AbortController>;
@@ -31,7 +30,7 @@ type OperationState = {
 
 type WorkspaceOperationState = OperationState & { jobs: Map<string, OperationState> };
 
-export function createLocalWorkspaceProductOperations(): LocalWorkspaceProductOperations {
+export function createLocalWorkspaceProductOperations({ waitForLocalDrain = true } = {}) {
   const states = new Map<string, WorkspaceOperationState>();
 
   const workspaceState = (workspaceId: string): WorkspaceOperationState => {
@@ -85,7 +84,6 @@ export function createLocalWorkspaceProductOperations(): LocalWorkspaceProductOp
       const abortController = new AbortController();
 
       for (const target of job ? [state, job] : [state]) {
-        target.activeOperations += 1;
         target.abortControllers.add(abortController);
       }
 
@@ -96,11 +94,9 @@ export function createLocalWorkspaceProductOperations(): LocalWorkspaceProductOp
         release: () => {
           if (released) return;
           released = true;
-          state.activeOperations -= 1;
           state.abortControllers.delete(abortController);
 
           if (job && jobId) {
-            job.activeOperations -= 1;
             job.abortControllers.delete(abortController);
 
             if (settle(job) && !job.deleting) state.jobs.delete(jobId);
@@ -110,15 +106,21 @@ export function createLocalWorkspaceProductOperations(): LocalWorkspaceProductOp
         },
       };
     },
+    abort: ({ workspaceId, documentId }: { workspaceId: string; documentId?: string }) => {
+      const workspace = states.get(workspaceId);
+      const target = documentId ? workspace?.jobs.get(documentId) : workspace;
+
+      for (const controller of target?.abortControllers ?? []) controller.abort();
+    },
     beginDocumentDeletion: async ({ workspaceId, jobId }) => {
-      const idle = markDeleting(jobState(workspaceState(workspaceId), jobId));
+      const idle = markDeleting(jobState(workspaceState(workspaceId), jobId), waitForLocalDrain);
 
       if (idle) await idle;
     },
     completeDocumentDeletion: finishDocumentDeletion,
     failDocumentDeletion: finishDocumentDeletion,
     beginDeletion: async ({ workspaceId }) => {
-      const idle = markDeleting(workspaceState(workspaceId));
+      const idle = markDeleting(workspaceState(workspaceId), waitForLocalDrain);
 
       if (idle) await idle;
     },
@@ -128,27 +130,29 @@ export function createLocalWorkspaceProductOperations(): LocalWorkspaceProductOp
     failDeletion: () => {
       // Keep the Workspace closed to new product work after a failed deletion.
     },
+  } satisfies LocalWorkspaceProductOperations & {
+    abort(input: { workspaceId: string; documentId?: string }): void;
   };
 }
 
 function newOperationState(): OperationState {
-  return { activeOperations: 0, abortControllers: new Set(), deleting: false, idleWaiters: [] };
+  return { abortControllers: new Set(), deleting: false, idleWaiters: [] };
 }
 
 /** Aborts in-flight work and returns a promise for it to drain, or null when already idle. */
-function markDeleting(state: OperationState): Promise<void> | null {
+function markDeleting(state: OperationState, waitForLocalDrain: boolean): Promise<void> | null {
   state.deleting = true;
 
   for (const abortController of state.abortControllers) abortController.abort();
 
-  if (state.activeOperations === 0) return null;
+  if (!waitForLocalDrain || !state.abortControllers.size) return null;
 
   return new Promise<void>((resolve) => state.idleWaiters.push(resolve));
 }
 
 /** Wakes deletion waiters once no operations remain; returns whether the state is idle. */
 function settle(state: OperationState): boolean {
-  if (state.activeOperations !== 0) return false;
+  if (state.abortControllers.size) return false;
 
   for (const resolve of state.idleWaiters.splice(0)) resolve();
 

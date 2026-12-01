@@ -1,15 +1,17 @@
+import { createPostgresMcpLimiter } from "../postgresRateLimits";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isJsonObject, parseJson } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import { boundLocalApiBody } from "../localApiBodyLimit";
 import type { ProductServices } from "../localProductHttpAccess";
+import type { SourceStaging } from "../sourceFileStore";
 import { publicDocumentPacket } from "../localDocumentProcessingHttp";
 import type { McpAuthorization } from "./authorization";
 import type { DelegatedActor } from "./grants";
 import { createMcpMaintenance } from "./maintenance";
 import { createMcpManagement } from "./management";
-import { createMcpOperationStore } from "./operations";
+import { createMcpOperationStore, type McpOperationLeases } from "./operations";
 import type { McpScope } from "./scopes";
 import { registerMcpTool, toolResult, type McpRuntimeServices, type McpToolContext } from "./tools";
 import { registerMcpProductTools } from "./productTools";
@@ -23,18 +25,18 @@ const paging = { cursor: z.string().max(2048).optional(), limit: z.number().int(
 
 const cursorSchema = z.object({ createdAt: z.string(), jobId: z.string() });
 
-export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; runtime: McpRuntimeServices }) {
-  const { product, authorization } = input;
+export function createMcpApplication(input: { product: ProductServices; authorization: McpAuthorization; staging: SourceStaging; runtime: McpRuntimeServices; leases: McpOperationLeases }) {
+  const { product, authorization, staging } = input;
   const operations = createMcpOperationStore(authorization.database);
-  const uploads = createMcpUploadStore(authorization.database, product.stateDirectory);
-  const maintain = createMcpMaintenance(authorization, uploads);
+  const uploads = createMcpUploadStore(authorization.database, staging);
+  const maintain = createMcpMaintenance(authorization, uploads, operations.recoverInterrupted);
 
   function contextFor(actor: DelegatedActor, signal: AbortSignal): McpToolContext {
     return {
-      actor, product, authorization, operations, signal, runtime: input.runtime, requiredScopes: new Map(),
-      assert: (scope) => { authorization.grants.authorize(actor, product.workspaceControl, scope); },
-      withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId, mode: "create" }, ({ store }) => {
-        authorization.grants.authorize(actor, product.workspaceControl, scope);
+      actor, product, authorization, operations: createMcpOperationStore(authorization.database.forWorkspace(actor.workspaceId), input.leases), signal, runtime: input.runtime, requiredScopes: new Map(),
+      assert: async (scope) => { await authorization.grants.authorize(actor, product.workspaceControl, scope); },
+      withStore: (scope, work) => product.access.run({ workspaceId: actor.workspaceId, mode: "create" }, async ({ store }) => {
+        await authorization.grants.authorize(actor, product.workspaceControl, scope);
 
         return work(store);
       }),
@@ -44,9 +46,13 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
 
   const management = createMcpManagement({ auth: product.auth, authorization, workspaceControl: product.workspaceControl,
     handleAction: async (request, session) => (await handleMcpUpload(request, session, uploads, authorization,
-      (actor) => contextFor(actor, request.signal))) ?? handleMcpApproval(request, session, (operationId) => {
-      const operation = operations.get(operationId);
-      const grant = operation && authorization.grants.get(operation.grant_id);
+      (actor) => contextFor(actor, request.signal))) ?? await handleMcpApproval(request, session, async (operationId) => {
+      const scope = await authorization.database.get<{ workspace_id: string | null }>(
+        "SELECT mcp_approval_workspace_for_user($1, $2) AS workspace_id", operationId, session.id,
+      );
+
+      const operation = scope?.workspace_id && await createMcpOperationStore(authorization.database.forWorkspace(scope.workspace_id)).get(operationId);
+      const grant = operation && await authorization.grants.get(operation.grant_id, operation.workspace_id);
 
       if (!grant || grant.user_id !== session.id) throw new HttpError(404, "mcp_approval_not_found", "Approval request not found.");
 
@@ -54,14 +60,23 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
     }),
   });
 
-  const active = new Map<string, { count: number; used: number; resetAt: number }>();
+  let recovery: Promise<void> | undefined;
+  const timeoutMs = 360_000;
+  const acquireSlot = createPostgresMcpLimiter(authorization.database, timeoutMs);
 
-  return async (request: Request): Promise<Response> => {
-    await maintain();
+  const handle = async (request: Request, readOnly = false): Promise<Response> => {
+    if (!readOnly) {
+      recovery ??= operations.recoverInterrupted().catch((error) => {
+        recovery = undefined;
+        throw error;
+      });
+      await recovery;
+    }
+
     const path = new URL(request.url).pathname;
 
     if (path.startsWith("/v1/mcp/") && !path.startsWith("/v1/mcp/sources/")) {
-      const response = await management(request);
+      const response = await management(request, readOnly);
       response.headers.set("cache-control", "private, no-store");
 
       return response;
@@ -80,30 +95,22 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
     if (!path.startsWith("/v1/mcp/sources/") && request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
 
     return authorization.protect(request, async (verifiedRequest, actor) => {
-      authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
+      await authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
 
-      const now = Date.now();
+      const slot = await acquireSlot([actor.userId, actor.clientId, actor.workspaceId]);
 
-      for (const [key, bucket] of active) if (bucket.resetAt <= now && bucket.count === 0) active.delete(key);
-      const key = `${actor.userId}:${actor.clientId}:${actor.workspaceId}`;
-      const bucket = active.get(key) ?? { count: 0, used: 0, resetAt: now + 60_000 };
-
-      if (bucket.count >= 4 || bucket.used >= 120 || (!active.has(key) && active.size >= 1000)) {
-        return Response.json({ error: "mcp_rate_limited" }, { status: 429, headers: { "retry-after": "5" } });
+      if ("retryAfter" in slot) {
+        return Response.json({ error: "mcp_rate_limited" }, { status: 429, headers: { "retry-after": String(slot.retryAfter) } });
       }
 
-      active.set(key, bucket);
-      bucket.count++;
-      bucket.used++;
-
       let streamed = false;
-      const signal = AbortSignal.any([verifiedRequest.signal, AbortSignal.timeout(360_000)]);
+      const signal = AbortSignal.any([verifiedRequest.signal, AbortSignal.timeout(timeoutMs)]);
       verifiedRequest = new Request(verifiedRequest, { signal });
 
       const finish = (response: Response) => {
         streamed = true;
 
-        return retainResponseSlot(response, signal, () => { bucket.count--; });
+        return retainResponseSlot(response, signal, slot.release);
       };
 
       try {
@@ -112,10 +119,10 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
         const context = contextFor(actor, verifiedRequest.signal);
 
         const server = new McpServer({ name: "document-extraction", version: "1.0.0" });
-        registerReadTools(server, context);
-        registerMcpProductTools(server, context);
-        registerMcpApprovalTools(server, context);
-        registerMcpUploadTools(server, context, uploads);
+        await registerReadTools(server, context);
+        await registerMcpProductTools(server, context);
+        await registerMcpApprovalTools(server, context);
+        await registerMcpUploadTools(server, context, uploads);
 
         const call = await bounded.clone().json().catch(() => null);
         const streamingMethod = z.object({ method: z.string(), id: z.union([z.string(), z.number()]).optional() }).safeParse(call);
@@ -148,7 +155,7 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
           }
         }
 
-        const grant = authorization.grants.active(actor.grantId);
+        const grant = await authorization.grants.active(actor.grantId, actor.workspaceId);
         const missing = needed.filter((scope) => !actor.scopes.includes(scope) || !grant.scopes.includes(scope));
 
         if (missing.length) {
@@ -166,10 +173,12 @@ export function createMcpApplication(input: { product: ProductServices; authoriz
           clientId: actor.clientId, scopes: [...actor.scopes], resource: new URL(authorization.resource),
         } }));
       } finally {
-        if (!streamed) bucket.count--;
+        if (!streamed) slot.release();
       }
     });
   };
+
+  return { handle, maintain };
 }
 
 /** A stateless legacy response may stream before the tool finishes. Keep its
@@ -213,20 +222,20 @@ function retainResponseSlot(response: Response, signal: AbortSignal, release: ()
   return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
 
-function registerReadTools(server: McpServer, context: McpToolContext) {
+async function registerReadTools(server: McpServer, context: McpToolContext) {
   const { actor, authorization, product, withStore, url } = context;
 
-  registerMcpTool(server, context, "workspace_context", "workspace:read", "Read the one consented workspace and current role and permissions. Does not list unrelated workspaces.", z.object({}).strict(), () => {
-    const workspace = authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
+  await registerMcpTool(server, context, "workspace_context", "workspace:read", "Read the one consented workspace and current role and permissions. Does not list unrelated workspaces.", z.object({}).strict(), async () => {
+    const workspace = await authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
 
     return { workspace: { id: workspace.id, name: workspace.name, role: workspace.role },
-      scopes: actor.scopes.filter((scope) => authorization.grants.active(actor.grantId).scopes.some((item) => item === scope)),
+      scopes: actor.scopes.filter(async (scope) => (await authorization.grants.active(actor.grantId, actor.workspaceId)).scopes.some((item) => item === scope)),
       url: url(`/workspaces/${workspace.id}`) };
   });
 
-  registerMcpTool(server, context, "list_documents", "documents:read", "List a bounded page of documents. Use next_cursor for the next page; poll queued work no more often than every two seconds.", z.object({ ...paging, search: z.string().max(200).optional() }).strict(), (args) => withStore("documents:read", (store) => {
+  await registerMcpTool(server, context, "list_documents", "documents:read", "List a bounded page of documents. Use next_cursor for the next page; poll queued work no more often than every two seconds.", z.object({ ...paging, search: z.string().max(200).optional() }).strict(), async (args) => await withStore("documents:read", async (store) => {
     const cursor = args.cursor ? cursorSchema.parse(parseJson(Buffer.from(args.cursor, "base64url").toString())) : null;
-    const rows = store.listExtractionJobs({ cursor, search: args.search, limit: args.limit + 1 });
+    const rows = await store.listExtractionJobs({ cursor, search: args.search, limit: args.limit + 1 });
     const more = rows.length > args.limit;
     const documents = rows.slice(0, args.limit);
     const last = documents.at(-1);
@@ -234,46 +243,46 @@ function registerReadTools(server: McpServer, context: McpToolContext) {
     return toolResult({ documents, next_cursor: more && last ? Buffer.from(JSON.stringify({ createdAt: last.created_at, jobId: last.job_id })).toString("base64url") : null });
   }));
 
-  registerMcpTool(server, context, "get_document", "documents:read", "Read one document's status and bounded extracted answers. Existing work continues after a client disconnects. Poll after at least two seconds.", z.object({ document_id: id }).strict(), ({ document_id }) => withStore("documents:read", (store) => {
-    const document = store.getExtractionJob(document_id);
+  await registerMcpTool(server, context, "get_document", "documents:read", "Read one document's status and bounded extracted answers. Existing work continues after a client disconnects. Poll after at least two seconds.", z.object({ document_id: id }).strict(), async ({ document_id }) => await withStore("documents:read", async (store) => {
+    const document = await store.getExtractionJob(document_id);
 
     if (!document) throw new HttpError(404, "not_found", "Document not found.");
 
     return toolResult({ document, poll_after_seconds: 2, url: url(`/workspaces/${actor.workspaceId}/documents/${document_id}`) });
   }));
 
-  registerMcpTool(server, context, "get_packet", "documents:read", "Read a document packet's status, assigned pages and split plan. Internal file identifiers and model credentials are excluded.", z.object({ packet_id: id }).strict(), ({ packet_id }) => withStore("documents:read", (store) => {
-    const packet = store.getDocumentPacket(packet_id);
+  await registerMcpTool(server, context, "get_packet", "documents:read", "Read a document packet's status, assigned pages and split plan. Internal file identifiers and model credentials are excluded.", z.object({ packet_id: id }).strict(), async ({ packet_id }) => await withStore("documents:read", async (store) => {
+    const packet = await store.getDocumentPacket(packet_id);
 
     if (!packet) throw new HttpError(404, "not_found", "Document packet not found.");
 
     return toolResult({ packet: publicDocumentPacket(packet), url: url(`/workspaces/${actor.workspaceId}/packets/${packet_id}`) });
   }));
 
-  registerMcpTool(server, context, "list_templates", "templates:read", "List templates in the consented workspace, up to 50 per page.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), ({ offset, limit }) => withStore("templates:read", (store) => {
-    const rows = store.listTemplates();
+  await registerMcpTool(server, context, "list_templates", "templates:read", "List templates in the consented workspace, up to 50 per page.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), async ({ offset, limit }) => await withStore("templates:read", async (store) => {
+    const rows = await store.listTemplates();
 
     return toolResult({ templates: rows.slice(offset, offset + limit), next_offset: rows.length > offset + limit ? offset + limit : null });
   }));
 
-  registerMcpTool(server, context, "get_template", "templates:read", "Read a template and its fields, optionally at a historical version.", z.object({ template_id: id, version: z.number().int().positive().optional() }).strict(), ({ template_id, version }) => withStore("templates:read", (store) => {
-    const template = store.getTemplate(template_id, version);
+  await registerMcpTool(server, context, "get_template", "templates:read", "Read a template and its fields, optionally at a historical version.", z.object({ template_id: id, version: z.number().int().positive().optional() }).strict(), async ({ template_id, version }) => await withStore("templates:read", async (store) => {
+    const template = await store.getTemplate(template_id, version);
 
     if (!template) throw new HttpError(404, "not_found", "Template not found.");
 
     return toolResult({ template, url: url(`/workspaces/${actor.workspaceId}/templates/${template_id}`) });
   }));
 
-  registerMcpTool(server, context, "list_template_tags", "templates:read", "Read a bounded page of workspace template tags.", z.object({ offset: z.number().int().min(0).default(0) }).strict(), ({ offset }) => withStore("templates:read", (store) => toolResult({ tags: store.listTemplateTags().slice(offset, offset + 50) })));
+  await registerMcpTool(server, context, "list_template_tags", "templates:read", "Read a bounded page of workspace template tags.", z.object({ offset: z.number().int().min(0).default(0) }).strict(), async ({ offset }) => await withStore("templates:read", async (store) => toolResult({ tags: (await store.listTemplateTags()).slice(offset, offset + 50) })));
 
-  registerMcpTool(server, context, "list_members", "workspace:members", "Read the members of a Workspace you belong to.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), ({ offset, limit }) => {
-    const members = product.workspaceControl.listWorkspaceUsers({ workspaceId: actor.workspaceId, userId: actor.userId });
+  await registerMcpTool(server, context, "list_members", "workspace:members", "Read the members of a Workspace you belong to.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), async ({ offset, limit }) => {
+    const members = await product.workspaceControl.listWorkspaceUsers({ workspaceId: actor.workspaceId, userId: actor.userId });
 
     return toolResult({ members: members.slice(offset, offset + limit), next_offset: members.length > offset + limit ? offset + limit : null });
   });
 
-  registerMcpTool(server, context, "list_invitations", "workspace:invitations", "Read pending workspace invitations when your current owner or admin role permits it.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), ({ offset, limit }) => {
-    const invitations = product.workspaceControl.listWorkspaceInvitations({ workspaceId: actor.workspaceId, userId: actor.userId });
+  await registerMcpTool(server, context, "list_invitations", "workspace:invitations", "Read pending workspace invitations when your current owner or admin role permits it.", z.object({ offset: z.number().int().min(0).default(0), limit: paging.limit }).strict(), async ({ offset, limit }) => {
+    const invitations = await product.workspaceControl.listWorkspaceInvitations({ workspaceId: actor.workspaceId, userId: actor.userId });
 
     return toolResult({ invitations: invitations.slice(offset, offset + limit), next_offset: invitations.length > offset + limit ? offset + limit : null });
   });

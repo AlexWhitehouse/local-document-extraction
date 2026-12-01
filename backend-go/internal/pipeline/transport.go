@@ -142,11 +142,7 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 			cache.receipt = receipt
 			return
 		}
-		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		// Failure accounting is best effort. If the callback fails, the durable
-		// pending receipt remains unknown and the original provider error is preserved.
-		_ = b.Call(finishCtx, "call/finish", receipt, nil)
+		b.finishCall(ctx, receipt)
 	}()
 	timeout := time.Duration(task.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
@@ -192,6 +188,11 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	releaseUpload()
 	if response != nil {
 		defer response.Body.Close()
+		for _, name := range usageHeaderNames {
+			if value := response.Header.Get(name); value != "" {
+				headers[name] = value
+			}
+		}
 	}
 	// Normalization reacquires local capacity on the completion call. The
 	// response byte budget and TCP backpressure keep a simultaneous burst of
@@ -201,11 +202,6 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	}
 	if err != nil {
 		return nil, &GatewayFailure{Message: "Model gateway request failed or timed out", Retryable: true}
-	}
-	for _, name := range usageHeaderNames {
-		if value := response.Header.Get(name); value != "" {
-			headers[name] = value
-		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, &GatewayFailure{Message: fmt.Sprintf("Model gateway request failed with HTTP %d", response.StatusCode), Retryable: response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500, RetryAfterMS: retryAfter(response.Header.Get("Retry-After")), Status: response.StatusCode}

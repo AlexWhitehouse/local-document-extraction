@@ -1,13 +1,14 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
-import { createLocalApplication } from "./localApplication";
 
-import { createLocalSourceFileStore } from "./localSourceFileStore";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { pdfWithPageTreeInObjectStream } from "./testing/pdfSourceFixtures";
 import { PDF_INSPECTION_LIMITS } from "./lib/pdfInspectionLimits";
@@ -21,7 +22,7 @@ afterEach(async () => {
 test.each(["/v1/extract", "/v1/templates/generate"])(
   "%s rejects compressed PDF expansion before durable or gateway side effects",
   async (path) => {
-    const stateDirectory = await mkdtemp(join(tmpdir(), "pdf-admission-limits-"));
+    const stateDirectory = await createTestProductDirectory(join(tmpdir(), "pdf-admission-limits-"));
     cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
 
     const workspace = workspaceFixture({
@@ -30,13 +31,13 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
       max_source_file_bytes: 1024 * 1024,
     });
 
-    configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+    await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
     const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
     cleanups.push(registry.closeAll);
     const lease = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
     try {
-      lease.store.createTemplate({
+      await lease.store.createTemplate({
         templateId: "tpl_invoice",
         name: "Invoice",
         description: null,
@@ -52,8 +53,8 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     const application = createLocalApplication({
       auth: { handler: async () => new Response(null), getSession: async () => null },
       workspaceControl: workspaceControlFixture({
-        authorizeApiKey: ({ apiKey }: { apiKey: string }) => (apiKey === "test-workspace-key" ? workspace : null),
-        hasPendingStarterTemplateBootstrap: () => false,
+        authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "test-workspace-key" ? workspace : null),
+        hasPendingStarterTemplateBootstrap: async () => false,
       }),
       stateDirectory,
       productStoreRegistry: registry,
@@ -108,12 +109,12 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     expect(await response.json()).toMatchObject({ error: { code: "pdf_source_file_limit_exceeded" } });
     expect(gateway).not.toHaveBeenCalled();
     expect(scheduled).toEqual([]);
-    expect(await readdir(join(stateDirectory, "temporary", "submissions"))).toEqual([]);
+    expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
     expect(await readdir(join(stateDirectory, "source-files", "workspaces", workspace.id)).catch(() => [])).toEqual([]);
     const afterRejection = registry.acquire({ workspaceId: workspace.id, mode: "existing" })!;
 
     try {
-      expect(afterRejection.store.listExtractionJobs({ limit: 10 })).toEqual([]);
+      expect(await afterRejection.store.listExtractionJobs({ limit: 10 })).toEqual([]);
     } finally {
       afterRejection.release();
     }
@@ -123,7 +124,7 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
     pdf.addPage();
     const valid = await submit(await pdf.save());
     expect(valid.status).toBe(path === "/v1/extract" ? 202 : 200);
-    expect(await readdir(join(stateDirectory, "temporary", "submissions"))).toEqual([]);
+    expect(await readdir(join(stateDirectory, "scratch", "active", "submissions"))).toEqual([]);
 
     if (path === "/v1/extract") {
       expect(scheduled).toHaveLength(1);

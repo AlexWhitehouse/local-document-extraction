@@ -18,7 +18,6 @@ type preparationCache struct {
 	receipt       map[string]any
 	sharedKeys    []string
 	published     map[int]string
-	handedOff     bool
 	responseBytes int64
 	paths         map[string][]string
 	bytes         int64
@@ -275,12 +274,10 @@ func (t *Transport) releaseSharedPages(cache *preparationCache) {
 	}
 	t.pages.remove(cache.sharedKeys)
 	cache.sharedKeys = nil
-	if !cache.handedOff {
-		keys := make([]string, 0, len(cache.published))
-		for _, key := range cache.published {
-			keys = append(keys, key)
-		}
-		t.pages.remove(keys)
-		cache.published = nil
+	keys := make([]string, 0, len(cache.published))
+	for _, key := range cache.published {
+		keys = append(keys, key)
 	}
+	t.pages.remove(keys)
+	cache.published = nil
 }

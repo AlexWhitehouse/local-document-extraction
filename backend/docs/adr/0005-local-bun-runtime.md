@@ -1,5 +1,7 @@
 # Local Bun Runtime
 
+The current database and Source manifest design is recorded in [Shared PostgreSQL and object storage for multi-machine installations](../../../docs/adr/0005-shared-postgresql-and-object-storage.md).
+
 The application runs locally on Bun. One server provides API routes, authentication routes, Workspace live updates, and built frontend assets.
 
 ## Consequences

@@ -1,10 +1,11 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readTextFieldsResponse } from "./testing/responseFixture";
 import type { JsonValue } from "../../shared/json";
 import { fetchFixture } from "./testing/fetchFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createLocalAuth, type LocalAuthSettings } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalMailMessage } from "./localMailSink";
 
@@ -18,13 +19,13 @@ const signup = () =>
   });
 
 async function fixture(settings: LocalAuthSettings = {}) {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     ...settings,
     baseURL: origin,
-    database,
+    pool: database.pool,
     googleClientId: "test-google-client",
     googleClientSecret: "test-google-secret",
     secret: "01234567890123456789012345678901",
@@ -70,7 +71,7 @@ test("default signup establishes a session and bootstraps a Workspace without ma
     expect(signIn.headers.getSetCookie().length).toBeGreaterThan(0);
     expect(messages).toHaveLength(0);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
@@ -81,10 +82,10 @@ test("invite-only registration and disabled password login block uninvited signu
     try {
       const response = await auth.handler(signup());
       expect(response.status).toBe(settings.signupEnabled === false ? 403 : 400);
-      expect(database.query("SELECT count(*) AS count FROM user").get()).toEqual({ count: 0 });
+      expect(await database.get("SELECT COUNT(*)::integer AS count FROM \"user\"")).toEqual({ count: 0 });
       expect(messages).toHaveLength(0);
     } finally {
-      database.close();
+      await database.close();
     }
   }
 });
@@ -107,7 +108,7 @@ test("Google login needs explicit enablement even when a complete credential pai
       if (googleEnabled)
         expect(new URL((await readTextFieldsResponse(response, "url")).url).hostname).toBe("accounts.google.com");
     } finally {
-      database.close();
+      await database.close();
     }
   }
 });
@@ -134,17 +135,18 @@ test("verification uses the configured sender and ignores untrusted forwarding h
         body: JSON.stringify({ email: "ada@example.org", password: "Strong1!" }),
       }),
     );
-    const sessions = database.query("SELECT ipAddress FROM session").all();
+    const sessions = await database.all("SELECT \"ipAddress\" FROM \"session\"");
     expect(JSON.stringify(sessions)).not.toContain("203.0.113");
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("invite-only Google registration admits admins and invitees and gates existing accounts", async () => {
   const originalFetch = globalThis.fetch;
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   let identity = "existing";
+  const clientAddresses = new Map([["existing", "192.0.2.1"], ["new", "192.0.2.2"], ["operator", "192.0.2.3"]]);
   globalThis.fetch = fetchFixture(async (input: string | URL | Request) => {
     const url = String(input instanceof Request ? input.url : input);
 
@@ -164,7 +166,7 @@ test("invite-only Google registration admits admins and invitees and gates exist
     const authFor = (signupEnabled: boolean) =>
       createLocalAuth({
         baseURL: origin,
-        database,
+        pool: database.pool,
         signupEnabled,
         adminEmails: ["operator@example.org"],
         googleEnabled: true,
@@ -177,13 +179,14 @@ test("invite-only Google registration admits admins and invitees and gates exist
     const completeGoogleLogin = async (signupEnabled: boolean) => {
       const auth = await authFor(signupEnabled);
 
-      const start = await auth.handler(
-        new Request(`${origin}/api/auth/sign-in/social`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider: "google", callbackURL: origin, errorCallbackURL: `${origin}/auth`, requestSignUp: true }),
-        }),
-      );
+      const request = new Request(`${origin}/api/auth/sign-in/social`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "google", callbackURL: origin, errorCallbackURL: `${origin}/auth`, requestSignUp: true }),
+      });
+
+      setLocalAuthRequestPeerAddress(request, clientAddresses.get(identity));
+      const start = await auth.handler(request);
 
       const state = new URL((await readTextFieldsResponse(start, "url")).url).searchParams.get("state")!;
 
@@ -201,8 +204,8 @@ test("invite-only Google registration admits admins and invitees and gates exist
 
     const created = await completeGoogleLogin(true);
     expect(created.headers.get("location")).toBe(origin);
-    expect(database.query("SELECT count(*) AS count FROM user").get()).toEqual({ count: 1 });
-    const existingId = database.query<{ id: string }, []>("SELECT id FROM user WHERE email = 'existing@example.org'").get()!.id;
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM \"user\"")).toEqual({ count: 1 });
+    const existingId = (await database.get<{ id: string }>("SELECT id FROM \"user\" WHERE email = 'existing@example.org'"))!.id;
     const control = createLocalWorkspaceControl(database, { signupEnabled: false, adminEmails: ["operator@example.org"] });
     const existing = await completeGoogleLogin(false);
     expect(new URL(existing.headers.get("location")!).pathname).toBe("/auth");
@@ -210,23 +213,23 @@ test("invite-only Google registration admits admins and invitees and gates exist
     identity = "new";
     const blocked = await completeGoogleLogin(false);
     expect(new URL(blocked.headers.get("location")!).searchParams.get("error")).toBe("INVITATION_REQUIRED");
-    expect(database.query("SELECT count(*) AS count FROM user").get()).toEqual({ count: 1 });
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM \"user\"")).toEqual({ count: 1 });
     identity = "operator";
     expect((await completeGoogleLogin(false)).headers.get("location")).toBe(origin);
-    const operatorId = database.query<{ id: string }, []>("SELECT id FROM user WHERE email = 'operator@example.org'").get()!.id;
-    const workspace = control.listAcceptedWorkspaces({ userId: operatorId })[0]!;
+    const operatorId = (await database.get<{ id: string }>("SELECT id FROM \"user\" WHERE email = 'operator@example.org'"))!.id;
+    const workspace = (await control.listAcceptedWorkspaces({ userId: operatorId }))[0]!;
 
     for (const email of ["existing@example.org", "new@example.org"]) {
-      control.createInvitation({ workspaceId: workspace.id, inviterUserId: operatorId, email });
+      await control.createInvitation({ workspaceId: workspace.id, inviterUserId: operatorId, email });
       identity = email.split("@")[0]!;
       expect((await completeGoogleLogin(false)).headers.get("location")).toBe(origin);
     }
 
-    expect(control.listAcceptedWorkspaces({ userId: existingId })).toHaveLength(1);
+    expect(await control.listAcceptedWorkspaces({ userId: existingId })).toHaveLength(1);
     expect((await completeGoogleLogin(false)).headers.get("location")).toBe(origin);
-    expect(database.query("SELECT count(*) AS count FROM user").get()).toEqual({ count: 3 });
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM \"user\"")).toEqual({ count: 3 });
   } finally {
     globalThis.fetch = originalFetch;
-    database.close();
+    await database.close();
   }
 });

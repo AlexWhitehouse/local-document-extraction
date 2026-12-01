@@ -19,7 +19,7 @@ test("local live updates require an accepted session Workspace and reject API ke
   };
 
   const workspaceControl = {
-    getAcceptedWorkspaceContext: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+    getAcceptedWorkspaceContext: async ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
       workspaceId === "workspace_research" && userId === "user_ada" ? workspaceFixture({ id: workspaceId }) : null,
   };
 

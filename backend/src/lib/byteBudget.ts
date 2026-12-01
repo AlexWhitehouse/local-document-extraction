@@ -1,6 +1,6 @@
 export function createByteBudget(maxBytes: number) {
   let used = 0;
-  const waiting: Array<{ bytes: number; start(): void }> = [];
+  const waiting: Array<{ bytes: number; start(): void; reject(error: Error): void }> = [];
 
   const pump = () => {
     while (waiting.length && used + waiting[0]!.bytes <= maxBytes) {
@@ -11,7 +11,22 @@ export function createByteBudget(maxBytes: number) {
   };
 
   return {
-    maxBytes,
+    get maxBytes() {
+      return maxBytes;
+    },
+    setMaxBytes(next: number) {
+      maxBytes = next;
+
+      for (let index = waiting.length - 1; index >= 0; index -= 1) {
+        const entry = waiting[index]!;
+
+        if (entry.bytes <= maxBytes) continue;
+        waiting.splice(index, 1);
+        entry.reject(new Error("Work exceeds the local byte budget"));
+      }
+
+      pump();
+    },
     snapshot: () => ({ maxBytes, reservedBytes: used, waiting: waiting.length }),
     async run<T>(
       bytes: number,
@@ -23,7 +38,7 @@ export function createByteBudget(maxBytes: number) {
       signal?.throwIfAborted();
       let abort: (() => void) | undefined;
       await new Promise<void>((resolve, reject) => {
-        const entry = { bytes, start: resolve };
+        const entry = { bytes, start: resolve, reject };
         abort = () => {
           const index = waiting.indexOf(entry);
 

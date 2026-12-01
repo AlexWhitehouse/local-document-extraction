@@ -22,7 +22,7 @@
     "test:bun:flake": "bun scripts/runBackendFlake.ts",
     "test:bun:parallel": "bun scripts/runBackendTests.ts exclude --parallel=2",
     "test:bun:smoke": "bun scripts/runBackendTests.ts only",
-    "test:evidence": "bun scripts/runBackendTestEvidence.ts",
+    "test:evidence": "BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun ../scripts/developmentConfiguration.ts)}\" bun scripts/runBackendTestEvidence.ts",
     "test:target": "bun scripts/runBackendTests.ts include --only-failures --bail=1",
     "typecheck": "bun check",
     "migrate": "bun src/migrate.ts"
@@ -31,6 +31,7 @@
     "@napi-rs/canvas": "^1.2.0",
     "@types/busboy": "1.5.5",
     "@types/node": "26.6.7",
+    "@types/pg": "^8.23.1",
     "bun-types": "1.4.5",
     "pdf-lib": "^1.17.1",
     "typescript": "^6.0.3"
@@ -39,9 +40,12 @@
     "@better-auth/mcp": "1.7.28",
     "@better-auth/oauth-provider": "1.7.28",
     "@modelcontextprotocol/server": "2.4.0",
+    "aws4fetch": "^1.0.20",
     "better-auth": "^1.7.28",
     "busboy": "1.6.0",
     "exceljs": "^4.4.0",
+    "pg": "^8.23.1",
+    "saxes": "^5.0.1",
     "zod": "4.6.7"
   }
 }

@@ -18,9 +18,6 @@ test("startup protects new and existing state without erasing user data", async 
     for (const relative of [
       "",
       "data",
-      "data/workspaces",
-      "source-files",
-      "source-files/workspaces",
       "mail",
       "analytics",
     ]) {

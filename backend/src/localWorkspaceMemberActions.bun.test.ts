@@ -1,9 +1,9 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readUserResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
 import { evaluateWorkspaceMemberAction, WORKSPACE_MEMBER_ACTIONS, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalAuth } from "./localAuth";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
@@ -55,13 +55,13 @@ test.each(memberRoleCases)("member policy for actor %j, target %j, self %j", (ac
 });
 
 test("the member transaction matches the shared decision across role, ownership and self-action cases", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   try {
     const auth = await createLocalAuth({
       requireEmailVerification: true,
       baseURL: origin,
-      database,
+      pool: database.pool,
       mailSink: { capture: async () => undefined },
       secret: "01234567890123456789012345678901",
     });
@@ -69,47 +69,47 @@ test("the member transaction matches the shared decision across role, ownership 
     const control = createLocalWorkspaceControl(database);
     const actor = await createUser(auth, "Ada Lovelace", "ada@example.com");
     const target = await createUser(auth, "Grace Hopper", "grace@example.com");
-    const workspaceId = control.createWorkspace({ userId: actor.id }).workspace_id;
+    const workspaceId = (await control.createWorkspace({ userId: actor.id })).workspace_id;
 
-    function setRole(userId: string, role: WorkspaceRole | null) {
+    async function setRole(userId: string, role: WorkspaceRole | null) {
       if (role === null) {
-        database.query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?").run(workspaceId, userId);
+        await database.admin.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", workspaceId, userId);
       } else {
-        database.query(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)
-          ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role`).run(workspaceId, userId, role, "2026-01-01");
+        await database.admin.run(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES ($1, $2, $3, $4)
+          ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role`, workspaceId, userId, role, "2026-01-01");
       }
     }
 
     for (const [actorRole, targetRole, isSelf] of memberRoleCases) {
       for (const action of [...WORKSPACE_MEMBER_ACTIONS, "unknown"]) {
-        setRole(actor.id, actorRole);
-        setRole(target.id, targetRole);
+        await setRole(actor.id, actorRole);
+        await setRole(target.id, targetRole);
 
         const targetUserId = isSelf ? actor.id : target.id;
         const decision = evaluateWorkspaceMemberAction({ action, actorRole, targetRole, isSelf });
-        const apply = () => control.applyWorkspaceMemberAction({ workspaceId, actorUserId: actor.id, targetUserId, action });
+        const apply = async () => await control.applyWorkspaceMemberAction({ workspaceId, actorUserId: actor.id, targetUserId, action });
 
         if (action === "unknown") expect(decision).toEqual(forbidden);
 
         if ("code" in decision) {
-          expect(apply).toThrow(expect.objectContaining(decision));
+          await expect(apply()).rejects.toThrow(expect.objectContaining(decision));
         } else {
-          expect(apply()).toEqual({ workspace_id: workspaceId, user_id: targetUserId, ...decision });
+          expect(await apply()).toEqual({ workspace_id: workspaceId, user_id: targetUserId, ...decision });
         }
       }
     }
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Workspace control atomically removes, promotes, and transfers ownership under member policy", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -120,21 +120,21 @@ test("Workspace control atomically removes, promotes, and transfers ownership un
     const owner = await createUser(auth, "Ada Lovelace", "ada@example.com");
     const admin = await createUser(auth, "Grace Hopper", "grace@example.com");
     const member = await createUser(auth, "Linus Torvalds", "linus@example.com");
-    const workspace = workspaceControl.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
 
     for (const invitee of [admin, member]) {
-      const invitation = workspaceControl.createInvitation({
+      const invitation = await workspaceControl.createInvitation({
         workspaceId: workspace.id,
         inviterUserId: owner.id,
         email: invitee.email,
         role: invitee.id === admin.id ? "admin" : "member",
       });
 
-      workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: invitee.id, userEmail: invitee.email });
+      await workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: invitee.id, userEmail: invitee.email });
     }
 
     expect(
-      workspaceControl.applyWorkspaceMemberAction({
+      await workspaceControl.applyWorkspaceMemberAction({
         workspaceId: workspace.id,
         actorUserId: owner.id,
         targetUserId: member.id,
@@ -142,14 +142,14 @@ test("Workspace control atomically removes, promotes, and transfers ownership un
       }),
     ).toEqual({ workspace_id: workspace.id, user_id: member.id, action: "make_admin", role: "admin" });
     expect(
-      workspaceControl.applyWorkspaceMemberAction({
+      await workspaceControl.applyWorkspaceMemberAction({
         workspaceId: workspace.id,
         actorUserId: owner.id,
         targetUserId: admin.id,
         action: "make_owner",
       }),
     ).toEqual({ workspace_id: workspace.id, user_id: admin.id, action: "make_owner", role: "owner" });
-    expect(workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: admin.id })).toEqual(
+    expect(await workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: admin.id })).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ user_id: admin.id, role: "owner" }),
         expect.objectContaining({ user_id: owner.id, role: "admin" }),
@@ -157,18 +157,18 @@ test("Workspace control atomically removes, promotes, and transfers ownership un
       ]),
     );
     expect(
-      workspaceControl.applyWorkspaceMemberAction({
+      await workspaceControl.applyWorkspaceMemberAction({
         workspaceId: workspace.id,
         actorUserId: admin.id,
         targetUserId: member.id,
         action: "remove_user",
       }),
     ).toEqual({ workspace_id: workspace.id, user_id: member.id, action: "remove_user", role: null });
-    expect(workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: admin.id })).not.toEqual(
+    expect(await workspaceControl.listWorkspaceUsers({ workspaceId: workspace.id, userId: admin.id })).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ user_id: member.id })]),
     );
-    expect(() =>
-      workspaceControl.applyWorkspaceMemberAction({
+    expect(async () =>
+      await workspaceControl.applyWorkspaceMemberAction({
         workspaceId: workspace.id,
         actorUserId: owner.id,
         targetUserId: admin.id,
@@ -176,17 +176,17 @@ test("Workspace control atomically removes, promotes, and transfers ownership un
       }),
     ).toThrow(new LocalWorkspaceControlError("forbidden", "Workspace member action is not permitted"));
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Only the owner demotes an admin to member, and owners change only through ownership transfer", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -198,77 +198,77 @@ test("Only the owner demotes an admin to member, and owners change only through 
     const owner = await createUser(auth, "Ada Lovelace", "ada@example.com");
     const admin = await createUser(auth, "Grace Hopper", "grace@example.com");
     const otherAdmin = await createUser(auth, "Katherine Johnson", "katherine@example.com");
-    const workspace = workspaceControl.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name })[0]!;
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: owner.id, userName: owner.name }))[0]!;
 
     for (const invitee of [admin, otherAdmin]) {
-      const invitation = workspaceControl.createInvitation({
+      const invitation = await workspaceControl.createInvitation({
         workspaceId: workspace.id,
         inviterUserId: owner.id,
         email: invitee.email,
         role: "admin",
       });
 
-      workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: invitee.id, userEmail: invitee.email });
+      await workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: invitee.id, userEmail: invitee.email });
     }
 
-    const act = (actorUserId: string, targetUserId: string) =>
-      workspaceControl.applyWorkspaceMemberAction({
+    const act = async (actorUserId: string, targetUserId: string) =>
+      await workspaceControl.applyWorkspaceMemberAction({
         workspaceId: workspace.id,
         actorUserId,
         targetUserId,
         action: "make_member",
       });
 
-    const roleOf = (userId: string) =>
-      workspaceControl
-        .listWorkspaceUsers({ workspaceId: workspace.id, userId: owner.id })
+    const roleOf = async (userId: string) =>
+      (await workspaceControl
+        .listWorkspaceUsers({ workspaceId: workspace.id, userId: owner.id }))
         .find((user) => user.user_id === userId)?.role;
 
     // Admins cannot demote each other or the owner, and nobody demotes themselves.
-    expect(() => act(otherAdmin.id, admin.id)).toThrow(forbidden);
-    expect(() => act(admin.id, owner.id)).toThrow(forbidden);
-    expect(() => act(owner.id, owner.id)).toThrow(forbidden);
-    expect(() => act(admin.id, admin.id)).toThrow(forbidden);
-    expect(() => act(owner.id, "missing-user")).toThrow(new LocalWorkspaceControlError("not_found", "Workspace member not found"));
-    expect(roleOf(admin.id)).toBe("admin");
+    expect(async () => await act(otherAdmin.id, admin.id)).toThrow(forbidden);
+    expect(async () => await act(admin.id, owner.id)).toThrow(forbidden);
+    expect(async () => await act(owner.id, owner.id)).toThrow(forbidden);
+    expect(async () => await act(admin.id, admin.id)).toThrow(forbidden);
+    expect(async () => await act(owner.id, "missing-user")).toThrow(new LocalWorkspaceControlError("not_found", "Workspace member not found"));
+    expect(await roleOf(admin.id)).toBe("admin");
 
-    expect(act(owner.id, admin.id)).toEqual({
+    expect(await act(owner.id, admin.id)).toEqual({
       workspace_id: workspace.id,
       user_id: admin.id,
       action: "make_member",
       role: "member",
     });
-    expect(roleOf(admin.id)).toBe("member");
+    expect(await roleOf(admin.id)).toBe("member");
     // Members cannot demote anyone, and a member cannot be demoted again.
-    expect(() => act(admin.id, otherAdmin.id)).toThrow(forbidden);
-    expect(() => act(owner.id, admin.id)).toThrow(forbidden);
-    expect(workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: admin.id })?.role).toBe(
+    expect(async () => await act(admin.id, otherAdmin.id)).toThrow(forbidden);
+    expect(async () => await act(owner.id, admin.id)).toThrow(forbidden);
+    expect((await workspaceControl.getAcceptedWorkspaceContext({ workspaceId: workspace.id, userId: admin.id }))?.role).toBe(
       "member",
     );
 
     // The previous owner becomes an admin on transfer, so the new owner can demote them.
-    workspaceControl.applyWorkspaceMemberAction({
+    await workspaceControl.applyWorkspaceMemberAction({
       workspaceId: workspace.id,
       actorUserId: owner.id,
       targetUserId: otherAdmin.id,
       action: "make_owner",
     });
-    expect(() => act(owner.id, otherAdmin.id)).toThrow(forbidden);
-    expect(act(otherAdmin.id, owner.id).role).toBe("member");
-    expect(roleOf(owner.id)).toBe("member");
-    expect(roleOf(otherAdmin.id)).toBe("owner");
+    expect(async () => await act(owner.id, otherAdmin.id)).toThrow(forbidden);
+    expect((await act(otherAdmin.id, owner.id)).role).toBe("member");
+    expect(await roleOf(owner.id)).toBe("member");
+    expect(await roleOf(otherAdmin.id)).toBe("owner");
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("A member action over HTTP returns the new role and invalidates open Workspace contexts", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: false,
     baseURL: origin,
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -281,16 +281,16 @@ test("A member action over HTTP returns the new role and invalidates open Worksp
   try {
     const owner = await signUp(application, "ada@example.com", "192.0.2.1");
     const admin = await signUp(application, "grace@example.com", "192.0.2.2");
-    const workspace = workspaceControl.createWorkspace({ userId: owner.id, name: "Shared" });
+    const workspace = await workspaceControl.createWorkspace({ userId: owner.id, name: "Shared" });
 
-    const invitation = workspaceControl.createInvitation({
+    const invitation = await workspaceControl.createInvitation({
       workspaceId: workspace.workspace_id,
       inviterUserId: owner.id,
       email: "grace@example.com",
       role: "admin",
     });
 
-    workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: admin.id, userEmail: "grace@example.com" });
+    await workspaceControl.acceptInvitation({ invitationId: invitation.id, userId: admin.id, userEmail: "grace@example.com" });
     liveUpdateHub.subscribe({ workspaceId: workspace.workspace_id, socket: { send: (message) => messages.push(message) } });
 
     const demote = (cookie: string, targetUserId: string) =>
@@ -331,7 +331,7 @@ test("A member action over HTTP returns the new role and invalidates open Worksp
     expect(messages[0]).not.toContain(admin.id);
   } finally {
     liveUpdateHub.closeAll();
-    database.close();
+    await database.close();
   }
 });
 

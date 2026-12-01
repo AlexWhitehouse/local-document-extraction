@@ -1,10 +1,10 @@
-import { Database } from "bun:sqlite";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
 import type { JsonValue, JsonObject } from "../../shared/json";
 import { getModelPreparationSnapshot } from "./consumer/modelPreparationBudget";
 import { REVIEW_REQUEST } from "./consumer/templateAssistance";
 import { createLocalRetainedSourceObjects, type LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import { createLocalSourceFileStore, type LocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore, type LocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 import { readObjectResponse } from "./testing/responseFixture";
@@ -25,7 +25,7 @@ const responder = (value: JsonValue) => () =>
 
 const respondWithOutput = responder(output);
 
-function fixture({
+async function fixture({
   configured = true,
   sequential = false,
   timeout,
@@ -40,7 +40,7 @@ function fixture({
   sourceFileStore?: (stateDirectory: string) => LocalSourceFileStore;
   sourceObjects?: LocalRetainedSourceObjects;
 } = {}) {
-  const shared = createTemplateHttpFixture({
+  const shared = await createTemplateHttpFixture({
     gatewayResponse: respondWithOutput,
     additionalWorkspaceIds: ["workspace_b"],
     configured,
@@ -63,8 +63,8 @@ function fixture({
   shared.cleanup.defer(store.release);
 
   if (sequential) {
-    const configuration = store.store.getModelConfiguration()!;
-    store.store.putModelConfiguration({
+    const configuration = (await store.store.getModelConfiguration())!;
+    await store.store.putModelConfiguration({
       expectedRevision: configuration.revision,
       configuration: { ...configuration, sequential_calls: true },
       updatedAt: new Date().toISOString(),
@@ -96,14 +96,14 @@ function fixture({
     );
   };
 
-  const get = (path: string, customHeaders = {}) =>
+  const get = async (path: string, customHeaders = {}) =>
     application(
       new Request(`http://localhost/v1/templates/assist/evidence${path}`, {
         headers: { ...headers, ...customHeaders },
       }),
     );
 
-  const seedJob = (
+  const seedJob = async (
     jobId = "job_a",
     answer: JsonValue = 12,
     retained = false,
@@ -111,15 +111,15 @@ function fixture({
     targetStore = store.store,
     retainedObjectKey?: string,
   ) => {
-    if (!targetStore.getTemplate("template_a"))
-      targetStore.createTemplate({
+    if (!await targetStore.getTemplate("template_a"))
+      await targetStore.createTemplate({
         templateId: "template_a",
         name: "Historical",
         description: "",
         fields: [{ id: "total", name: "Total", description: "Historical total guidance", data_type: "number" }],
         createdAt: "2026-01-01T00:00:00.000Z",
       });
-    targetStore.createQueuedExtractionJob({
+    await targetStore.createQueuedExtractionJob({
       jobId,
       templateId: "template_a",
       templateVersion: 1,
@@ -133,8 +133,8 @@ function fixture({
     });
 
     if (complete) {
-      targetStore.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: "2026-01-01T00:01:00.000Z" });
-      targetStore.completeExtractionJob({
+      await targetStore.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: "2026-01-01T00:01:00.000Z" });
+      await targetStore.completeExtractionJob({
         jobId,
         attempt: 1,
         completedAt: "2026-01-01T00:02:00.000Z",
@@ -167,7 +167,7 @@ function fixture({
 }
 
 test("text-only explanation accepts an invalid draft, echoes identity, reserves memory, and makes no product writes", async () => {
-  const f = fixture();
+  const f = await fixture();
   let memory = 0;
 
   f.gateway.respondWith(() => {
@@ -185,13 +185,13 @@ test("text-only explanation accepts an invalid draft, echoes identity, reserves 
   expect(body.groups).toEqual([]);
   expect(memory).toBeGreaterThan(0);
   expect(getModelPreparationSnapshot().reservedBytes).toBe(0);
-  expect(f.store.listTemplates()).toEqual([]);
-  expect(f.store.listExtractionJobs()).toEqual([]);
+  expect(await f.store.listTemplates()).toEqual([]);
+  expect(await f.store.listExtractionJobs()).toEqual([]);
   expect(JSON.parse(f.gateway.requests[0].body).model).toBe("workspace-model");
 });
 
 test("an empty edit request asks the model to review the draft", async () => {
-  const f = fixture();
+  const f = await fixture();
   const response = await f.submit({ action: "edit", instructions: "" });
   expect(response.status).toBe(200);
   const modelRequest = JSON.parse(f.gateway.requests[0].body);
@@ -201,7 +201,7 @@ test("an empty edit request asks the model to review the draft", async () => {
 });
 
 test("authorization and configuration are checked before reading samples and errors are no-store", async () => {
-  const f = fixture({ configured: false });
+  const f = await fixture({ configured: false });
 
   for (const [headers, status] of [
     [{}, 409],
@@ -223,8 +223,8 @@ test.each([
   ["GET", "/v1/templates/assist/evidence"],
   ["GET", "/v1/templates/assist/evidence/job_a"],
 ])("%s %s requires a Workspace member's browser session", async (method, path) => {
-  const f = fixture();
-  f.seedJob();
+  const f = await fixture();
+  await f.seedJob();
 
   for (const authorization of ["Bearer inbound", "Bearer invalid", "Basic ignored", ""]) {
     for (const cookie of [undefined, "member"]) {
@@ -256,11 +256,11 @@ test.each([
 
   expect(f.gateway.requests).toHaveLength(0);
   expect(f.files()).toEqual([]);
-  expect(f.store.getExtractionJobSummary("job_a")?.status).toBe("completed");
+  expect((await f.store.getExtractionJobSummary("job_a"))?.status).toBe("completed");
 });
 
 test("unsupported evidence and assistance request properties are rejected for frontend sessions", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   for (const payload of [
     { result: {} },
@@ -274,7 +274,7 @@ test("unsupported evidence and assistance request properties are rejected for fr
 });
 
 test("sample limits and strict malformed output leave no temporary files", async () => {
-  const f = fixture();
+  const f = await fixture();
   f.gateway.respondWith(responder({ ...output, unsupported: true }));
 
   for (const opts of [
@@ -294,16 +294,16 @@ test("sample limits and strict malformed output leave no temporary files", async
 });
 
 test("paginated picker is completed-only and returns historical fields after Template deletion", async () => {
-  const f = fixture();
-  f.seedJob("job_a");
-  f.seedJob("job_b");
-  f.seedJob("job_pending", null, false, false);
+  const f = await fixture();
+  await f.seedJob("job_a");
+  await f.seedJob("job_b");
+  await f.seedJob("job_pending", null, false, false);
   f.store.updateTemplate({
     templateId: "template_a",
     fields: [{ id: "new", name: "New", description: "Current", data_type: "string" }],
     updatedAt: "2026-02-01T00:00:00.000Z",
   });
-  f.store.deleteTemplate({ templateId: "template_a", deletedAt: "2026-03-01T00:00:00.000Z" });
+  await f.store.deleteTemplate({ templateId: "template_a", deletedAt: "2026-03-01T00:00:00.000Z" });
   const page = await (await f.get("?limit=1")).json();
   expect(page.jobs.map((job: { job_id: string }) => job.job_id)).toEqual(["job_b"]);
   const second = await (await f.get(`?limit=1&cursor=${page.next_cursor}`)).json();
@@ -319,7 +319,7 @@ test("paginated picker is completed-only and returns historical fields after Tem
 });
 
 test("malformed evidence cursors return the Template assistance request error", async () => {
-  const f = fixture();
+  const f = await fixture();
   const cursor = { createdAt: "2026-01-01T00:00:00.000Z", jobId: "job_a" };
 
   const invalidPayloads = [
@@ -343,8 +343,8 @@ test("malformed evidence cursors return the Template assistance request error", 
 });
 
 test("result-only evidence is labeled and historical, missing selected jobs and oversized results fail", async () => {
-  const f = fixture();
-  f.seedJob();
+  const f = await fixture();
+  await f.seedJob();
   const response = await f.submit({ jobId: "job_a" });
   expect(response.status).toBe(200);
   expect((await response.json()).evidence).toMatchObject({
@@ -355,14 +355,14 @@ test("result-only evidence is labeled and historical, missing selected jobs and 
     "Historical total guidance",
   );
   expect((await f.submit({ jobId: "missing" })).status).toBe(404);
-  f.seedJob("job_huge", "x".repeat(128 * 1024));
+  await f.seedJob("job_huge", "x".repeat(128 * 1024));
   expect((await f.submit({ jobId: "job_huge" })).status).toBe(413);
   expect(f.gateway.requests).toHaveLength(1);
 });
 
 test("chosen retained sources are explicit and unavailable sources never silently reduce evidence", async () => {
-  const f = fixture();
-  f.seedJob("job_a", 12, true);
+  const f = await fixture();
+  await f.seedJob("job_a", 12, true);
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true })).status).toBe(404);
   expect((await f.submit({ jobId: "job_a", useRetainedSource: true }, { size: 4 })).status).toBe(400);
   expect(f.gateway.requests).toHaveLength(0);
@@ -382,7 +382,7 @@ test("chosen retained sources are explicit and unavailable sources never silentl
 });
 
 test("a local store without an opener reports missing retained evidence", async () => {
-  const f = fixture({
+  const f = await fixture({
     sourceFileStore: (stateDirectory) => {
       const { open: _open, ...store } = createLocalSourceFileStore({ stateDirectory });
 
@@ -390,14 +390,14 @@ test("a local store without an opener reports missing retained evidence", async 
     },
   });
 
-  f.seedJob("job_a", 12, true);
+  await f.seedJob("job_a", 12, true);
   const response = await f.submit({ jobId: "job_a", useRetainedSource: true });
   expect(response.status).toBe(404);
   expect(await response.json()).toMatchObject({ error: { code: "source_missing" } });
 });
 
 test("remote evidence releases its read slot after a failed open, a probe and an aborted read", async () => {
-  using database = new Database(":memory:");
+  await using database = await createTestControlDatabase();
   const manifest = createLocalSourceObjectManifest(database);
   const key = "retained-job-a";
   let missing = true;
@@ -415,7 +415,7 @@ test("remote evidence releases its read slot after a failed open, a probe and an
       secretAccessKey: "test-secret",
     },
     manifest,
-    namespace: manifest.namespace(),
+    namespace: await manifest.namespace(),
     maxConcurrentReads: 1,
     createStore: () => ({
       put: async () => {},
@@ -442,8 +442,8 @@ test("remote evidence releases its read slot after a failed open, a probe and an
     }),
   });
 
-  const f = fixture({ sourceObjects });
-  f.seedJob("job_a", 12, true, true, f.store, key);
+  const f = await fixture({ sourceObjects });
+  await f.seedJob("job_a", 12, true, true, f.store, key);
   const input = { jobId: "job_a", useRetainedSource: true };
   expect((await f.submit(input)).status).toBe(404);
   missing = false;
@@ -461,7 +461,7 @@ test("remote evidence releases its read slot after a failed open, a probe and an
 });
 
 test("false model evidence references are rejected with bounded retries", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   f.gateway.respondWith(
     responder({ ...output, observations: [{ kind: "observation", text: "Seen", references: [{ scope: "sample" }] }] }),
@@ -472,7 +472,7 @@ test("false model evidence references are rejected with bounded retries", async 
 });
 
 test("gateway transport response bounds cancel the stream without exposing content", async () => {
-  const f = fixture();
+  const f = await fixture();
   const cancelled = Promise.withResolvers<boolean>();
 
   f.gateway.respondWith(
@@ -494,8 +494,8 @@ test("gateway transport response bounds cancel the stream without exposing conte
 });
 
 test("cancellation and job deletion cancel pending work and cleanup the sample", async () => {
-  const f = fixture();
-  f.seedJob();
+  const f = await fixture();
+  await f.seedJob();
   let deletion: Promise<void> | undefined;
   f.gateway.respondWith(() => {
     deletion = f.operations.beginDocumentDeletion({ workspaceId: "workspace_a", jobId: "job_a" });
@@ -509,7 +509,7 @@ test("cancellation and job deletion cancel pending work and cleanup the sample",
 });
 
 test("text-only requests obey Workspace sequential calls and cancelled waiters release admission", async () => {
-  const f = fixture({ sequential: true });
+  const f = await fixture({ sequential: true });
   let resolveFirst!: () => void;
   let entered!: () => void;
 
@@ -542,8 +542,8 @@ test("text-only requests obey Workspace sequential calls and cancelled waiters r
 });
 
 test("uploaded samples work alone or alongside result evidence with distinct provenance and validated references", async () => {
-  const f = fixture();
-  f.seedJob();
+  const f = await fixture();
+  await f.seedJob();
 
   f.gateway.respondWith(
     responder({
@@ -595,11 +595,11 @@ test("uploaded samples work alone or alongside result evidence with distinct pro
 });
 
 test("a job in another authorized Workspace cannot be used or enumerated by guessed ID", async () => {
-  const f = fixture();
+  const f = await fixture();
   const other = f.registry.acquire({ workspaceId: "workspace_b", mode: "create" })!;
 
   try {
-    f.seedJob("private_b", 99, false, true, other.store);
+    await f.seedJob("private_b", 99, false, true, other.store);
   } finally {
     other.release();
   }
@@ -613,7 +613,7 @@ test("a job in another authorized Workspace cannot be used or enumerated by gues
 
 test("the configured whole-request deadline aborts model IO and releases sample and admission", async () => {
   // Give the loopback request time to arrive before the deadline.
-  const f = fixture({ timeout: 200 });
+  const f = await fixture({ timeout: 200 });
   const aborted = Promise.withResolvers<boolean>();
 
   f.gateway.respondWith(async (request) => {
@@ -643,8 +643,8 @@ const suggestionOutput = {
 };
 
 test("suggestions use one text-only call with the draft, its diagnostics and job evidence, and never write", async () => {
-  const f = fixture();
-  f.seedJob("job_a", 12, true);
+  const f = await fixture();
+  await f.seedJob("job_a", 12, true);
   f.gateway.respondWith(responder(suggestionOutput));
 
   const response = await f.suggest({
@@ -669,12 +669,12 @@ test("suggestions use one text-only call with the draft, its diagnostics and job
   expect(context.untrustedContext.evidence.attachedSampleName).toBe("march.pdf");
   expect(JSON.stringify(sent.messages)).not.toContain("image_url");
   expect(getModelPreparationSnapshot().reservedBytes).toBe(0);
-  expect(f.store.listTemplates()).toHaveLength(1);
-  expect(f.store.listExtractionJobs()).toHaveLength(1);
+  expect(await f.store.listTemplates()).toHaveLength(1);
+  expect(await f.store.listExtractionJobs()).toHaveLength(1);
 });
 
 test("one set of suggestion rules mixes possible issues with additions and uses the attached evidence", async () => {
-  const f = fixture();
+  const f = await fixture();
   f.gateway.respondWith(responder({ suggestions: [] }));
 
   const currentDraft = {
@@ -726,7 +726,7 @@ test("one set of suggestion rules mixes possible issues with additions and uses 
 });
 
 test("suggestions reject malformed requests and unsupported output, and report a missing model configuration", async () => {
-  const f = fixture();
+  const f = await fixture();
   f.gateway.respondWith(responder({ suggestions: [{ ...suggestionOutput.suggestions[0], reason: "" }] }));
 
   for (const payload of [
@@ -745,7 +745,7 @@ test("suggestions reject malformed requests and unsupported output, and report a
   expect(invalidOutput.status).toBe(422);
   expect((await invalidOutput.json()).error.code).toBe("template_suggestions_invalid");
   expect(f.gateway.requests).toHaveLength(2);
-  const unconfigured = fixture({ configured: false });
+  const unconfigured = await fixture({ configured: false });
   const response = await unconfigured.suggest();
   expect(response.status).toBe(409);
   expect(response.headers.get("cache-control")).toBe("no-store");
@@ -754,7 +754,7 @@ test("suggestions reject malformed requests and unsupported output, and report a
 });
 
 test("assistance and suggestions call the Workspace's Template assistant model with its capabilities", async () => {
-  const f = fixture({ assistantModel: "assistant-model" });
+  const f = await fixture({ assistantModel: "assistant-model" });
   expect((await f.submit()).status).toBe(200);
   const assisted = JSON.parse(f.gateway.requests[0].body);
   expect(assisted.model).toBe("assistant-model");
@@ -799,8 +799,8 @@ const evaluationEvidence = (sampleDocument: string | null = null, verified = tru
 });
 
 test("evaluation evidence needs no job or file, reaches the model as ground truth, and is validated strictly", async () => {
-  const f = fixture();
-  f.seedJob();
+  const f = await fixture();
+  await f.seedJob();
 
   f.gateway.respondWith(
     responder({
@@ -848,7 +848,7 @@ test("evaluation evidence needs no job or file, reaches the model as ground trut
 });
 
 test("an evaluation document's original is labelled as the source of the failing results", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   f.gateway.respondWith(
     responder({

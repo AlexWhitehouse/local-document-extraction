@@ -8,9 +8,10 @@ function unexpectedControlCall(): never {
 export function workspaceControlFixture(overrides: Partial<LocalWorkspaceControl>): LocalWorkspaceControl {
   return {
     invitationEmailAttempts: unexpectedControlCall,
+    invitationEmailActorLimitAttempt: unexpectedControlCall,
     recordInvitationEmailAttempt: unexpectedControlCall,
     refreshInvitation: unexpectedControlCall,
-    canCreateWorkspaces: () => true,
+    canCreateWorkspaces: async () => true,
     acceptInvitation: unexpectedControlCall,
     applyWorkspaceMemberAction: unexpectedControlCall,
     assertWorkspaceDeletion: unexpectedControlCall,

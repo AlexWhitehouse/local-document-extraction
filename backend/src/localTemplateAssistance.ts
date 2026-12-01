@@ -21,7 +21,7 @@ import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 import { validateSourceFileMetadata } from "./lib/validation";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import { countLocalSourceFilePages } from "./localSourceFileHttp";
-import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
+import { parseLocalMultipartSubmission, restoreStagedSource } from "./localMultipartSubmission";
 import { openRetainedSource } from "./localRetainedSourceRead";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { LocalWorkspaceOperationError, type LocalWorkspaceProductOperation } from "./localWorkspaceProductOperations";
@@ -219,11 +219,11 @@ function validateAssistanceRequest(raw: string): AssistanceRequest {
   return assistance;
 }
 
-function evidenceSnapshot(store: LocalWorkspaceProductStoreHandle, jobId: string) {
+async function evidenceSnapshot(store: LocalWorkspaceProductStoreHandle, jobId: string) {
   let job;
 
   try {
-    job = store.getTemplateAssistantEvidence(jobId, ASSISTANCE_LIMITS.evidenceBytes);
+    job = await store.getTemplateAssistantEvidence(jobId, ASSISTANCE_LIMITS.evidenceBytes);
   } catch (error) {
     if (error instanceof RangeError) throw new HttpError(413, "template_assistance_evidence_too_large", error.message);
     throw error;
@@ -261,12 +261,13 @@ function evidenceSnapshot(store: LocalWorkspaceProductStoreHandle, jobId: string
 async function retainedSource(
   product: ProductServices,
   store: LocalWorkspaceProductStoreHandle,
+  workspaceId: string,
   jobId: string,
   maximumBytes: number,
   signal: AbortSignal,
   probe = false,
 ): Promise<{ blob?: Blob; mimeType: string }> {
-  const source = store.getRetainedSourceFile(jobId);
+  const source = await store.getRetainedSourceFile(jobId);
 
   if (!source)
     throw new HttpError(
@@ -276,7 +277,7 @@ async function retainedSource(
     );
 
   try {
-    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing" });
+    const read = await openRetainedSource(source, product, { missingLocalOpen: "missing", workspaceId });
 
     if (!read.ok) {
       if (read.reason === "missing") throw new SourceObjectMissingError();
@@ -374,7 +375,7 @@ export async function handleTemplateSuggestions({
         }
 
         const input = validateSuggestionRequest(body);
-        const configuration = store.getModelConfiguration();
+        const configuration = await store.readModelConfiguration();
 
         if (!configuration) throw configurationMissing();
 
@@ -383,9 +384,9 @@ export async function handleTemplateSuggestions({
           signal = AbortSignal.any([signal, jobOperation.signal]);
         }
 
-        const job = input.jobId ? evidenceSnapshot(store, input.jobId) : null;
+        const job = input.jobId ? await evidenceSnapshot(store, input.jobId) : null;
 
-        const credential = createWorkspaceCredentialVault(product.stateDirectory).decrypt(
+        const credential = createWorkspaceCredentialVault().decrypt(
           workspace.id,
           configuration.credential_ciphertext,
         );
@@ -471,6 +472,7 @@ export async function handleTemplateAssistance({
     request,
     async ({ store, signal: workspaceSignal, workspace }) => {
       let temporaryPath: string | undefined;
+      let releaseStagedObject: (() => Promise<void>) | undefined;
       let jobOperation: LocalWorkspaceProductOperation | undefined;
       const timeoutMs = Math.max(1, Math.min(300_000, modelGatewayRequestTimeoutMs));
       let signal = AbortSignal.any([request.signal, workspaceSignal, AbortSignal.timeout(timeoutMs)]);
@@ -482,11 +484,11 @@ export async function handleTemplateAssistance({
           if (evidenceJobId) {
             jobOperation = product.operations.acquire({ workspaceId: workspace.id, jobId: evidenceJobId });
             signal = AbortSignal.any([signal, jobOperation.signal]);
-            const evidence = evidenceSnapshot(store, evidenceJobId);
+            const evidence = await evidenceSnapshot(store, evidenceJobId);
             let source_limitation: string | undefined;
 
             try {
-              await retainedSource(product, store, evidenceJobId, maximumBytes, signal, true);
+              await retainedSource(product, store, workspace.id, evidenceJobId, maximumBytes, signal, true);
             } catch (error) {
               if (signal.aborted) throw error;
               evidence.source_available = false;
@@ -495,7 +497,7 @@ export async function handleTemplateAssistance({
 
             if (signal.aborted) throw new ExtractionCancelledError("Evidence loading cancelled");
 
-            if (!store.getExtractionJobSummary(evidenceJobId))
+            if (!await store.getExtractionJobSummary(evidenceJobId))
               throw new HttpError(
                 404,
                 "template_assistance_evidence_unavailable",
@@ -512,7 +514,7 @@ export async function handleTemplateAssistance({
             throw invalid("Evidence page limit must be between 1 and 50");
           const rawCursor = params.get("cursor");
           const cursor = rawCursor ? parseEvidenceCursor(rawCursor) : undefined;
-          const jobs = store.listExtractionJobs({ status: "completed", limit: limit + 1, cursor });
+          const jobs = await store.listExtractionJobs({ status: "completed", limit: limit + 1, cursor });
           const hasMore = jobs.length > limit;
           const page = jobs.slice(0, limit);
           const last = page.at(-1);
@@ -538,11 +540,11 @@ export async function handleTemplateAssistance({
           );
         }
 
-        const configuration = store.getModelConfiguration();
+        const configuration = await store.readModelConfiguration();
 
         if (!configuration) throw configurationMissing();
 
-        const credential = createWorkspaceCredentialVault(product.stateDirectory).decrypt(
+        const credential = createWorkspaceCredentialVault().decrypt(
           workspace.id,
           configuration.credential_ciphertext,
         );
@@ -552,9 +554,11 @@ export async function handleTemplateAssistance({
           stateDirectory: product.stateDirectory,
           maxSourceFileBytes: maximumBytes,
           purpose: "template-assistance",
+          staging: product.sourceFileStore.staging && { store: product.sourceFileStore.staging, workspaceId: workspace.id },
         });
 
         temporaryPath = multipart.source?.temporaryPath;
+        releaseStagedObject = multipart.source?.releaseStagedObject;
         const input = validateAssistanceRequest(multipart.payload!);
 
         if (multipart.source && input.useRetainedSource)
@@ -570,14 +574,14 @@ export async function handleTemplateAssistance({
           signal = AbortSignal.any([signal, jobOperation.signal]);
         }
 
-        const evidence = input.jobId ? evidenceSnapshot(store, input.jobId) : null;
+        const evidence = input.jobId ? await evidenceSnapshot(store, input.jobId) : null;
 
         let source: { blob: Blob; mimeType: string } | undefined = multipart.source
-          ? { blob: Bun.file(multipart.source.temporaryPath), mimeType: multipart.source.mimeType }
+          ? { blob: await restoreStagedSource(multipart.source, product.sourceFileStore.staging), mimeType: multipart.source.mimeType }
           : undefined;
 
         if (input.useRetainedSource) {
-          const loaded = await retainedSource(product, store, input.jobId!, maximumBytes, signal);
+          const loaded = await retainedSource(product, store, workspace.id, input.jobId!, maximumBytes, signal);
           source = { blob: loaded.blob!, mimeType: loaded.mimeType };
         }
 
@@ -613,6 +617,8 @@ export async function handleTemplateAssistance({
             : null,
         };
 
+        if (multipart.source && source) source.blob = await restoreStagedSource(multipart.source, product.sourceFileStore.staging);
+
         const output = await assistTemplate(
           {
             ...workspaceModelForRole(configuration, "assistant"),
@@ -641,7 +647,7 @@ export async function handleTemplateAssistance({
 
         if (signal.aborted) throw new ExtractionCancelledError("Template assistance cancelled");
 
-        if (input.jobId && !store.getExtractionJobSummary(input.jobId))
+        if (input.jobId && !await store.getExtractionJobSummary(input.jobId))
           throw new HttpError(
             404,
             "template_assistance_evidence_unavailable",
@@ -687,6 +693,7 @@ export async function handleTemplateAssistance({
         );
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
+        await releaseStagedObject?.().catch(() => {});
         jobOperation?.release();
       }
     },

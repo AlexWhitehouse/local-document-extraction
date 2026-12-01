@@ -1,12 +1,14 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations, type EvaluationDocumentSourceAccess } from "./localEvaluations";
+import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 import { RetryableError } from "./consumer/modelGateway";
@@ -81,7 +83,7 @@ function library(documents: Record<string, "ok" | "missing" | "too_large" | "una
   let hold: Promise<void> | null = null;
 
   const access: EvaluationDocumentSourceAccess = {
-    exists: ({ workspaceId, documentId }) => workspaceId === "workspace" && present.has(documentId),
+    exists: async ({ workspaceId, documentId }) => workspaceId === "workspace" && present.has(documentId),
     async copyToTemporary({ workspaceId, documentId, destinationPath, maxBytes }) {
       if (hold) await hold;
 
@@ -108,14 +110,17 @@ function library(documents: Record<string, "ok" | "missing" | "too_large" | "una
   };
 }
 
-function fixture(
-  options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {},
+async function fixture(
+  { actionIdleMs, ...options }: Partial<Parameters<typeof createLocalEvaluations>[0]> & { actionIdleMs?: number } = {},
   { sequentialQueue = false } = {},
 ) {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "evaluation-batch-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-batch-test-"));
+  const database = testProductDatabase(stateDirectory);
+  await database.admin.run(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('user', 'User', 'user@example.test', true)`);
+  await database.admin.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('workspace', 'Workspace', '', 'user')`);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
-  const vault = createWorkspaceCredentialVault(stateDirectory);
+  const vault = createWorkspaceCredentialVault();
 
   const configuration = {
     model_name: "model",
@@ -126,30 +131,33 @@ function fixture(
     credential_ciphertext: vault.encrypt("workspace", "private-credential"),
   };
 
-  lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
+  await lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
+
+  let sequential = configuration.sequential_calls;
 
   const queue =
     options.queue ||
     createLocalExtractionQueue({
       maxConcurrent: 2,
       getWorkspaceMaxConcurrent: () =>
-        sequentialQueue && lease.store.getModelConfiguration()?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER,
+        sequentialQueue && sequential ? 1 : Number.MAX_SAFE_INTEGER,
     });
 
   const docs = library();
 
   const service = createLocalEvaluations({
+    actions: createPostgresEvaluationActions(database, actionIdleMs),
     stateDirectory,
     productStoreRegistry,
     queue,
     maxSourceFileBytes: 10000,
     libraryDocuments: docs.access,
     auth: {
-      getSession: async () => ({ id: "user", email: "user@example.test", name: "User", isActive: () => true }),
+      getSession: async () => ({ id: "user", email: "user@example.test", name: "User", isActive: async () => true }),
       handler: async () => new Response(),
     },
     workspaceControl: workspaceControlFixture({
-      getAcceptedWorkspaceContext: ({ workspaceId }) =>
+      getAcceptedWorkspaceContext: async ({ workspaceId }) =>
         workspaceId === "workspace" ? workspaceFixture({ id: "workspace" }) : null,
     }),
     extract: async () => [{ field_id: "total", status: "ok", answer: 12 }],
@@ -222,12 +230,17 @@ function fixture(
       }),
     );
 
-  const changeConfiguration = (changes: JsonObject, expectedRevision = 1) =>
-    lease.store.putModelConfiguration({
+  const changeConfiguration = async (changes: JsonObject, expectedRevision = 1) => {
+    const saved = await lease.store.putModelConfiguration({
       configuration: { ...configuration, ...changes },
       expectedRevision,
       updatedAt: new Date().toISOString(),
     });
+
+    if (saved) sequential = saved.sequential_calls;
+
+    return saved;
+  };
 
   return {
     service,
@@ -240,14 +253,14 @@ function fixture(
     vault,
     queue,
     stateDirectory,
-    files: () => readdirSync(join(stateDirectory, "temporary", "evaluations")),
+    files: () => readdirSync(join(stateDirectory, "scratch", "active", "evaluations")),
   };
 }
 
 const pairs = (events: Event[], type: string) => events.filter((e) => e.type === type);
 
 test("setup exposes the shared queue's document concurrency as staging pace", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   const setup = async () =>
     (
@@ -265,7 +278,7 @@ test("a saved document runs from a private working copy that is removed when its
   const gate = deferred();
   const sources: number[][] = [];
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (_env, _fields, source) => {
       sources.push([...new Uint8Array(source instanceof Blob ? await source.arrayBuffer() : source)]);
       await gate.promise;
@@ -292,7 +305,7 @@ test("a saved document runs from a private working copy that is removed when its
 });
 
 test("fresh uploads without a document instance default to the single-document instance", async () => {
-  const f = fixture();
+  const f = await fixture();
   const events = await collect(await f.upload()).done;
   expect(pairs(events, "success")).toHaveLength(2);
   expect(events.every((e) => e.document_instance_id === "single")).toBe(true);
@@ -302,7 +315,7 @@ test("saved-document request errors are reported before streaming and leave no w
   let calls = 0;
   const docs = library({ evd_1: "ok", evd_missing: "missing", evd_down: "unavailable", evd_big: "too_large" });
 
-  const f = fixture({
+  const f = await fixture({
     libraryDocuments: docs.access,
     extract: async () => {
       calls++;
@@ -319,7 +332,7 @@ test("saved-document request errors are reported before streaming and leave no w
   expect(await failure(unavailable)).toEqual({ status: 503, code: "source_unavailable" });
   // An original over the Workspace limit can never succeed on retry.
   expect(await failure(await f.saved({}, "evd_big"))).toEqual({ status: 413, code: "document_too_large" });
-  const unconfigured = fixture({ libraryDocuments: undefined });
+  const unconfigured = await fixture({ libraryDocuments: undefined });
   expect(await failure(await unconfigured.saved())).toEqual({ status: 503, code: "source_unavailable" });
   expect((await f.saved({ document: { kind: "upload", id: "evd_1" } })).status).toBe(400);
   expect(calls).toBe(0);
@@ -330,7 +343,7 @@ test("saved-document request errors are reported before streaming and leave no w
 test("deletion while the working copy is prepared rejects the request and removes the copy", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
 
@@ -354,7 +367,7 @@ test("deletion while the working copy is prepared rejects the request and remove
 test("deletion while queued ends every pair as deleted without reaching the gateway", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
 
@@ -381,7 +394,7 @@ test("deletion while queued ends every pair as deleted without reaching the gate
 test("queued work re-checks deletion at dispatch even before the deletion poll notices", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     deletionPollMs: 60000,
     extract: async () => {
       calls++;
@@ -405,7 +418,7 @@ test("queued work re-checks deletion at dispatch even before the deletion poll n
 test("deletion during a retry delay stops further attempts", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     retryDelayMs: 60000,
     extract: async () => {
       calls++;
@@ -427,7 +440,7 @@ test("a call already dispatched when the entry is deleted still delivers its suc
   const gate = deferred();
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
       await gate.promise;
@@ -454,7 +467,7 @@ test("pair ownership separates document instances and survives edits and lost st
   const gate = deferred();
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
       await gate.promise;
@@ -485,7 +498,7 @@ test("pair ownership separates document instances and survives edits and lost st
 test("a run action keeps its captured configuration while newer submissions must reconfirm", async () => {
   const seen: Array<{ url?: string; key?: string }> = [];
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (env) => {
       seen.push({ url: env.gateway_url, key: env.credential });
 
@@ -496,7 +509,7 @@ test("a run action keeps its captured configuration while newer submissions must
   const created = await f.createAction(1);
   expect(created.status).toBe(201);
   const { action_id } = await created.json();
-  f.changeConfiguration({
+  await f.changeConfiguration({
     gateway_url: "http://localhost:9999",
     credential_ciphertext: f.vault.encrypt("workspace", "replacement-credential"),
   });
@@ -518,7 +531,7 @@ test("a run action keeps its captured configuration while newer submissions must
 });
 
 test("unknown, foreign-evaluation and released actions expire explicitly", async () => {
-  const f = fixture({ actionIdleMs: 30 });
+  const f = await fixture({ actionIdleMs: 30 });
 
   const expired = async (response: Response) =>
     response.status === 409 && (await response.json()).error.code === "action_expired";
@@ -544,7 +557,7 @@ test("unknown, foreign-evaluation and released actions expire explicitly", async
 test("an open operation keeps its action alive past the idle release", async () => {
   const gate = deferred();
 
-  const f = fixture({
+  const f = await fixture({
     actionIdleMs: 20,
     extract: async () => {
       await gate.promise;
@@ -565,7 +578,7 @@ test("an open operation keeps its action alive past the idle release", async () 
 test("many sequential document operations with eight candidates each have no selection cap", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
 
@@ -592,7 +605,7 @@ test("many sequential document operations with eight candidates each have no sel
 test("queue saturation rejects affected pairs explicitly while accepted pairs continue", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 3 });
   queue.setMaxConcurrent(0);
-  const f = fixture({ queue });
+  const f = await fixture({ queue });
   const first = collect(await f.saved({ document_instance_id: "doc-a" }));
   const second = collect(await f.saved({ document_instance_id: "doc-b" }));
   await until(() => second.events.filter((e) => e.candidateId).length >= 2);
@@ -611,7 +624,7 @@ test("the Workspace sequential-calls setting serializes pairs across document op
 
   const flags = new Set<boolean>();
 
-  const f = fixture(
+  const f = await fixture(
     {
       extract: async (env) => {
         flags.add(env.sequential_calls);
@@ -626,7 +639,7 @@ test("the Workspace sequential-calls setting serializes pairs across document op
     { sequentialQueue: true },
   );
 
-  f.changeConfiguration({ sequential_calls: true });
+  await f.changeConfiguration({ sequential_calls: true });
   const { action_id } = await (await f.createAction(2)).json();
 
   const runs = await Promise.all(

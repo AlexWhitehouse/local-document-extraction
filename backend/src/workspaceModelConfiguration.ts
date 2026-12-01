@@ -1,22 +1,6 @@
 import { isJsonObject, parseJson, type JsonObject, type JsonValue, isString, isBoolean } from "../../shared/json";
-import {
-  hasFilesystemErrorCode,
-  assertRealStateDirectorySync,
-  assertRegularStateFileSync,
-  ensurePrivateStateDirectorySync,
-} from "./localStatePaths";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  fchmodSync,
-  fstatSync,
-  ftruncateSync,
-  openSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
+import { readModelCredentialKey } from "./localConfiguration";
 
 import { HttpError } from "./lib/http";
 
@@ -173,85 +157,22 @@ export function modelConfigurationETag(revision: number): string {
   return `"workspace-model-${revision}"`;
 }
 
-/**
- * Dedicated machine secret; reads never create or repair it. Explicit credential replacement can repair it.
- * `purpose` binds each ciphertext to its use, so a model credential can never decrypt as another kind.
- */
-export function createWorkspaceCredentialVault(
-  stateDirectory: string,
-  {
-    purpose = "workspace-model-credential",
-    unavailable = configurationUnavailable,
-  }: { purpose?: string; unavailable?: () => Error } = {},
-) {
-  const directory = join(stateDirectory, "secrets");
-  const path = join(directory, "model-gateway.key");
-
-  const readKey = (protect = false) => {
-    assertRealStateDirectorySync(stateDirectory);
-    assertRealStateDirectorySync(directory);
-    assertRegularStateFileSync(path);
-    const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-
-    try {
-      const stat = fstatSync(file);
-
-      if (!stat.isFile() || stat.size !== 32) throw configurationUnavailable();
-      const key = readFileSync(file);
-
-      if (key.length !== 32) throw configurationUnavailable();
-
-      if (protect) fchmodSync(file, 0o600);
-
-      return key;
-    } finally {
-      closeSync(file);
-    }
-  };
-
-  const encryptionKey = () => {
-    ensurePrivateStateDirectorySync(stateDirectory, { recursive: true });
-    ensurePrivateStateDirectorySync(directory);
-
-    try {
-      return readKey(true);
-    } catch (error) {
-      const missing = hasFilesystemErrorCode(error, "ENOENT");
-
-      if (!missing && !(error instanceof HttpError)) throw configurationUnavailable();
-      const key = randomBytes(32);
-
-      try {
-        assertRegularStateFileSync(path);
-
-        const file = openSync(
-          path,
-          constants.O_WRONLY | constants.O_NOFOLLOW | (missing ? constants.O_CREAT | constants.O_EXCL : 0),
-          0o600,
-        );
-
-        try {
-          if (!fstatSync(file).isFile()) throw configurationUnavailable();
-          fchmodSync(file, 0o600);
-          ftruncateSync(file, 0);
-          writeFileSync(file, key);
-        } finally {
-          closeSync(file);
-        }
-
-        return key;
-      } catch (writeError) {
-        if (hasFilesystemErrorCode(writeError, "EEXIST")) return readKey();
-        throw configurationUnavailable();
-      }
-    }
-  };
+/** Binds each ciphertext to its use and Workspace under the installation credential key. */
+export function createWorkspaceCredentialVault({
+  key,
+  purpose = "workspace-model-credential",
+  unavailable = configurationUnavailable,
+}: { key?: Buffer | null; purpose?: string; unavailable?: () => Error } = {}) {
+  const credentialKey = () => key === undefined ? readModelCredentialKey() : key;
 
   return {
     encrypt(workspaceId: string, credential: string): string {
       try {
+        const secret = credentialKey();
+
+        if (!secret) throw unavailable();
         const nonce = randomBytes(12);
-        const cipher = createCipheriv("aes-256-gcm", encryptionKey(), nonce);
+        const cipher = createCipheriv("aes-256-gcm", secret, nonce);
         cipher.setAAD(Buffer.from(`${purpose}:1:${workspaceId}`));
         const encrypted = Buffer.concat([cipher.update(credential, "utf8"), cipher.final()]);
 
@@ -267,6 +188,9 @@ export function createWorkspaceCredentialVault(
     },
     decrypt(workspaceId: string, envelope: string): string {
       try {
+        const secret = credentialKey();
+
+        if (!secret) throw unavailable();
         const value = parseJson(envelope);
 
         if (
@@ -281,7 +205,7 @@ export function createWorkspaceCredentialVault(
         const tag = Buffer.from(value.tag, "base64");
 
         if (nonce.length !== 12 || tag.length !== 16) throw configurationUnavailable();
-        const decipher = createDecipheriv("aes-256-gcm", readKey(), nonce);
+        const decipher = createDecipheriv("aes-256-gcm", secret, nonce);
         decipher.setAAD(Buffer.from(`${purpose}:1:${workspaceId}`));
         decipher.setAuthTag(tag);
 

@@ -42,17 +42,17 @@ export async function handleWorkspaceCosts(input: {
     )
       throw new RangeError("Invalid cost filters.");
 
-    return await input.access.run({ workspaceId: input.workspaceId, mode: "create" }, ({ store }) => {
-      assertAuthorized();
+    return await input.access.run({ workspaceId: input.workspaceId, mode: "create" }, async ({ store }) => {
+      await assertAuthorized();
 
       // Reads use already materialized summaries. The background worker owns bounded catch-up.
       const data = input.documentId
-        ? store!.getCostUpload(input.documentId)
+        ? await store!.getCostUpload(input.documentId)
         : input.resource === "overview"
-          ? store!.getCostOverview(range!)
+          ? await store!.getCostOverview(range!)
           : input.resource === "export"
-            ? store!.listCostExport(range!)
-            : store!.listCostUploads({ ...range!, sort, kind, search, cursor: params.get("cursor") });
+            ? await store!.listCostExport(range!)
+            : await store!.listCostUploads({ ...range!, sort, kind, search, cursor: params.get("cursor") });
 
       if (!data) throw new HttpError(404, "not_found", "Cost history is unavailable for this document.");
 

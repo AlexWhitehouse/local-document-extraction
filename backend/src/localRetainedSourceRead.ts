@@ -1,5 +1,5 @@
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
 type RetainedSourceReference = { source_file_key: string | null; retained_object_key: string | null };
@@ -26,15 +26,15 @@ export async function openRetainedSource(
     sourceObjects?: Pick<LocalRetainedSourceObjects, "acquireRead" | "store">;
     sourceFileStore: Pick<LocalSourceFileStore, "open">;
   },
-  { missingLocalOpen = "unavailable" }: { missingLocalOpen?: "missing" | "unavailable" } = {},
+  { missingLocalOpen = "unavailable", workspaceId }: { missingLocalOpen?: "missing" | "unavailable"; workspaceId?: string } = {},
 ): Promise<RetainedSourceRead> {
   if (source.retained_object_key) {
-    const release = sourceObjects?.acquireRead(source.retained_object_key);
+    const release = await sourceObjects?.acquireRead(source.retained_object_key, workspaceId);
 
     if (!sourceObjects || !release) return { ok: false, reason: "unavailable" };
 
     try {
-      const object = await sourceObjects.store.open(source.retained_object_key);
+      const object = await sourceObjects.store.open(source.retained_object_key, workspaceId);
 
       return { ok: true, size: object.size, stream: () => object.stream(), release, file: null };
     } catch (error) {

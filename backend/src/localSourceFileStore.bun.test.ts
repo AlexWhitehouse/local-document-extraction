@@ -4,7 +4,7 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("local Source file storage writes, reads, and deletes binaries through its public interface", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-source-files-"));
@@ -60,7 +60,7 @@ test("library directory listings resume after a cursor so every saved original i
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
 
   try {
-    const temporary = join(stateDirectory, "temporary", "evaluation-documents");
+    const temporary = join(stateDirectory, "scratch", "active", "evaluation-documents");
 
     for (const [workspaceId, documentId] of [
       ["workspace_b", "evd_1"],
@@ -103,8 +103,8 @@ test("PDF Source views survive parent deletion and reopening, and isolate pages 
     const source = await files.write({ workspaceId: "a", jobId: "parent", mimeType: "application/pdf", bytes: await pdf.save() });
     const child = await files.createPdfView!({ workspaceId: "a", jobId: "child", sourceFileKey: source, pages: [1, 3] });
     const nested = await files.createPdfView!({ workspaceId: "a", jobId: "nested", sourceFileKey: child, pages: [2] });
-    const original = await files.resolveProcessingSource!(source);
-    const view = await files.resolveProcessingSource!(child);
+    const original = await files.resolveProcessingSource!(source, stateDirectory);
+    const view = await files.resolveProcessingSource!(child, stateDirectory);
     expect((await stat(view.path)).ino).toBe((await stat(original.path)).ino);
     expect(view.pages).toEqual([1, 3]);
     await expect(files.createPdfView!({ workspaceId: "b", jobId: "child", sourceFileKey: source, pages: [1] })).rejects.toThrow("Workspace");
@@ -119,7 +119,7 @@ test("PDF Source views survive parent deletion and reopening, and isolate pages 
     await files.delete(nested);
     expect(await files.open!(nested)).toBeNull();
     // A deleted view, such as a moved child's working copy, resolves to a missing path so processing can restore it remotely.
-    const removed = await files.resolveProcessingSource!(nested);
+    const removed = await files.resolveProcessingSource!(nested, stateDirectory);
     expect(await Bun.file(removed.path).exists()).toBe(false);
     expect(removed.pages).toBeUndefined();
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }

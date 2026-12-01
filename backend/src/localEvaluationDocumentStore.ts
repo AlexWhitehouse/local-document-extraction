@@ -1,4 +1,5 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { LocalRetainedOriginal } from "./localWorkspaceProductStore";
+import { postgresDatabase, type bindPostgresWorkspace } from "./postgresConnection";
 
 /** A Saved Evaluation document: Workspace-owned, independent of any Extraction job. */
 type LocalEvaluationDocument = {
@@ -46,205 +47,179 @@ export type LocalEvaluationDocumentDeletionIntent = {
 
 type EvaluationDocumentAuthor = { userId: string; name: string };
 
-export type EvaluationDocumentStore = {
-  /** Commits a complete save and its receipt together; an existing receipt wins and nothing is inserted. */
-  insertEvaluationDocument(input: {
-    document: Omit<
-      LocalEvaluationDocument,
-      "revision" | "updated_at" | "updated_by_user_id" | "updated_by_name" | "created_by_user_id" | "created_by_name"
-    >;
-    author: EvaluationDocumentAuthor;
-    operationId: string;
-    digest: string;
-  }):
-    | { inserted: true; document: LocalEvaluationDocument }
-    | { inserted: false; receipt: LocalEvaluationDocumentSaveReceipt };
-  /** Compare-and-swap on revision; a rename leaves the Expected answer set untouched. */
-  updateEvaluationDocument(input: {
-    documentId: string;
-    expectedRevision: number;
-    name?: string;
-    reference?: { json: string; fieldsJson: string };
-    author: EvaluationDocumentAuthor;
-    updatedAt: string;
-  }): { status: "updated" | "conflict"; document: LocalEvaluationDocument } | { status: "not_found" };
-  /** Logical deletion: removes the entry, records source cleanup intent and marks its receipts deleted. */
-  deleteEvaluationDocument(input: {
-    documentId: string;
-    deletedAt: string;
-  }): LocalEvaluationDocumentDeletionIntent | null;
-  getEvaluationDocument(documentId: string): LocalEvaluationDocument | null;
-  getEvaluationDocumentSource(documentId: string): LocalEvaluationDocumentSource | null;
-  getEvaluationDocumentSaveReceipt(operationId: string): LocalEvaluationDocumentSaveReceipt | null;
-  listEvaluationDocuments(input: {
-    cursor?: { updatedAt: string; documentId: string } | null;
-    search?: string;
-    limit: number;
-  }): LocalEvaluationDocumentSummary[];
-  listEvaluationDocumentDeletionIntents(input: { limit: number }): LocalEvaluationDocumentDeletionIntent[];
-  completeEvaluationDocumentDeletionIntent(documentId: string): void;
+type SaveDocument = {
+  document: Omit<
+    LocalEvaluationDocument,
+    "revision" | "updated_at" | "updated_by_user_id" | "updated_by_name" | "created_by_user_id" | "created_by_name"
+  >;
+  author: EvaluationDocumentAuthor;
+  operationId: string;
+  digest: string;
 };
 
-const EVALUATION_DOCUMENT_SUMMARY_SELECT = `SELECT id, name, source_name, source_mime_type, source_byte_size, source_page_count,
+type UpdateDocument = {
+  documentId: string;
+  expectedRevision: number;
+  name?: string;
+  reference?: { json: string; fieldsJson: string };
+  author: EvaluationDocumentAuthor;
+  updatedAt: string;
+};
+
+type ListDocuments = {
+  cursor?: { updatedAt: string; documentId: string } | null;
+  search?: string;
+  limit: number;
+};
+
+export type EvaluationDocumentStore = ReturnType<typeof createEvaluationDocumentStore>;
+
+export type EvaluationDocumentStoreFor = (workspaceId: string) => EvaluationDocumentStore;
+
+const SUMMARY_COLUMNS = `id, name, source_name, source_mime_type, source_byte_size::double precision AS source_byte_size, source_page_count,
     source_file_key, retained_object_key, reference_fields_json, revision, created_at, updated_at,
     created_by_user_id, created_by_name, updated_by_user_id, updated_by_name`;
 
-const EVALUATION_DOCUMENT_SELECT = `${EVALUATION_DOCUMENT_SUMMARY_SELECT}, reference_json FROM evaluation_documents`;
+const DOCUMENT_COLUMNS = `${SUMMARY_COLUMNS}, reference_json`;
 
-export function createEvaluationDocumentStore(database: Database): EvaluationDocumentStore {
-  const readEvaluationDocument = (documentId: string) =>
-    database
-      .query<LocalEvaluationDocument, SQLQueryBindings[]>(`${EVALUATION_DOCUMENT_SELECT} WHERE id = ?`)
-      .get(documentId);
+const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS owner_id, retained_object_key,
+    CASE WHEN retained_object_key IS NULL THEN source_file_key END AS source_file_key,
+    source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
-  const readSaveReceipt = (operationId: string) =>
-    database
-      .query<LocalEvaluationDocumentSaveReceipt, SQLQueryBindings[]>(
-        "SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts WHERE operation_id = ?",
-      )
-      .get(operationId);
+export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) =>
+    workspace.transaction((client) => work(postgresDatabase(client)), options);
 
   return {
-    insertEvaluationDocument: ({ document, author, operationId, digest }) =>
-      database
-        .transaction(() => {
-          // Concurrent retries of one operation race here; only the first commit creates an entry.
-          const receipt = readSaveReceipt(operationId);
+    /** A concurrent retry waits for the winning save's receipt, then returns it without inserting an entry. */
+    insertEvaluationDocument: ({ document, author, operationId, digest }: SaveDocument) =>
+      transaction(async (database) => {
+        const reserved = await database.run(
+          `INSERT INTO evaluation_document_save_receipts (operation_id, digest, document_id, outcome, created_at)
+           VALUES ($1, $2, $3, 'saved', $4) ON CONFLICT (workspace_id, operation_id) DO NOTHING`,
+          operationId, digest, document.id, document.created_at,
+        );
 
-          if (receipt) return { inserted: false as const, receipt };
-          database
-            .query(
-              `INSERT INTO evaluation_documents (id, name, source_name, source_mime_type, source_byte_size, source_page_count,
-           source_file_key, retained_object_key, reference_json, reference_fields_json, revision, created_at, updated_at,
-           created_by_user_id, created_by_name, updated_by_user_id, updated_by_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              document.id,
-              document.name,
-              document.source_name,
-              document.source_mime_type,
-              document.source_byte_size,
-              document.source_page_count,
-              document.source_file_key,
-              document.retained_object_key,
-              document.reference_json,
-              document.reference_fields_json,
-              document.created_at,
-              document.created_at,
-              author.userId,
-              author.name,
-              author.userId,
-              author.name,
-            );
-          database
-            .query(
-              "INSERT INTO evaluation_document_save_receipts (operation_id, digest, document_id, outcome, created_at) VALUES (?, ?, ?, 'saved', ?)",
-            )
-            .run(operationId, digest, document.id, document.created_at);
+        if (!reserved) {
+          const receipt = await database.get<LocalEvaluationDocumentSaveReceipt>(
+            `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
+             WHERE operation_id = $1`, operationId,
+          );
 
-          return { inserted: true as const, document: readEvaluationDocument(document.id)! };
-        })
-        .immediate(),
-    updateEvaluationDocument: (input) =>
-      database
-        .transaction(() => {
-          const assignments = [
-            "revision = revision + 1",
-            "updated_at = ?",
-            "updated_by_user_id = ?",
-            "updated_by_name = ?",
-          ];
+          if (!receipt) throw new Error("The Evaluation document save receipt is missing");
 
-          const parameters: Array<string | number> = [input.updatedAt, input.author.userId, input.author.name];
+          return { inserted: false as const, receipt };
+        }
 
-          if (input.name !== undefined) {
-            assignments.push("name = ?");
-            parameters.push(input.name);
-          }
+        const saved = await database.get<LocalEvaluationDocument>(
+          `INSERT INTO evaluation_documents (id, name, source_name, source_mime_type, source_byte_size, source_page_count,
+             source_file_key, retained_object_key, reference_json, reference_fields_json, revision, created_at, updated_at,
+             created_by_user_id, created_by_name, updated_by_user_id, updated_by_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11, $11, $12, $13, $12, $13)
+           RETURNING ${DOCUMENT_COLUMNS}`,
+          document.id, document.name, document.source_name, document.source_mime_type, document.source_byte_size,
+          document.source_page_count, document.source_file_key, document.retained_object_key, document.reference_json,
+          document.reference_fields_json, document.created_at, author.userId, author.name,
+        );
 
-          if (input.reference) {
-            assignments.push("reference_json = ?", "reference_fields_json = ?");
-            parameters.push(input.reference.json, input.reference.fieldsJson);
-          }
+        if (!saved) throw new Error("The Evaluation document insert returned no row");
 
-          const updated =
-            database
-              .query(`UPDATE evaluation_documents SET ${assignments.join(", ")} WHERE id = ? AND revision = ?`)
-              .run(...parameters, input.documentId, input.expectedRevision).changes > 0;
+        return { inserted: true as const, document: saved };
+      }),
+    updateEvaluationDocument: (input: UpdateDocument) =>
+      transaction(async (database) => {
+        const updated = await database.get<LocalEvaluationDocument>(
+          `UPDATE evaluation_documents
+           SET revision = revision + 1, updated_at = $3, updated_by_user_id = $4, updated_by_name = $5,
+               name = COALESCE($6, name), reference_json = COALESCE($7, reference_json),
+               reference_fields_json = COALESCE($8, reference_fields_json)
+           WHERE id = $1 AND revision = $2 RETURNING ${DOCUMENT_COLUMNS}`,
+          input.documentId, input.expectedRevision, input.updatedAt, input.author.userId, input.author.name,
+          input.name ?? null, input.reference?.json ?? null, input.reference?.fieldsJson ?? null,
+        );
 
-          const document = readEvaluationDocument(input.documentId);
+        if (updated) return { status: "updated" as const, document: updated };
 
-          if (!document) return { status: "not_found" as const };
+        const current = await database.get<LocalEvaluationDocument>(
+          `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`, input.documentId,
+        );
 
-          return { status: updated ? ("updated" as const) : ("conflict" as const), document };
-        })
-        .immediate(),
-    deleteEvaluationDocument: ({ documentId, deletedAt }) =>
-      database
-        .transaction(() => {
-          const source = database
-            .query<Omit<LocalEvaluationDocumentDeletionIntent, "document_id">, SQLQueryBindings[]>(
-              "SELECT source_file_key, retained_object_key FROM evaluation_documents WHERE id = ?",
-            )
-            .get(documentId);
+        return current ? { status: "conflict" as const, document: current } : { status: "not_found" as const };
+      }),
+    deleteEvaluationDocument: ({ documentId, deletedAt }: { documentId: string; deletedAt: string }) =>
+      transaction((database) => database.get<LocalEvaluationDocumentDeletionIntent>(
+        `WITH removed AS (
+           DELETE FROM evaluation_documents WHERE id = $1 RETURNING id, source_file_key, retained_object_key
+         ), deleted_receipts AS (
+           UPDATE evaluation_document_save_receipts SET outcome = 'deleted' WHERE document_id IN (SELECT id FROM removed)
+         )
+         INSERT INTO evaluation_document_deletion_intents (document_id, source_file_key, retained_object_key, created_at)
+         SELECT id, source_file_key, retained_object_key, $2 FROM removed
+         ON CONFLICT (workspace_id, document_id) DO UPDATE SET
+           source_file_key = excluded.source_file_key, retained_object_key = excluded.retained_object_key,
+           created_at = excluded.created_at
+         RETURNING document_id, source_file_key, retained_object_key`, documentId, deletedAt,
+      )),
+    getEvaluationDocument: (documentId: string) =>
+      transaction((database) => database.get<LocalEvaluationDocument>(
+        `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`, documentId,
+      )),
+    getEvaluationDocumentSource: (documentId: string) =>
+      transaction((database) => database.get<LocalEvaluationDocumentSource>(
+        `SELECT id, source_file_key, retained_object_key, source_mime_type, source_name,
+                source_byte_size::double precision AS source_byte_size
+         FROM evaluation_documents WHERE id = $1`, documentId,
+      )),
+    getEvaluationDocumentSaveReceipt: (operationId: string) =>
+      transaction((database) => database.get<LocalEvaluationDocumentSaveReceipt>(
+        `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
+         WHERE operation_id = $1`, operationId,
+      )),
+    listEvaluationDocuments: ({ cursor, search, limit }: ListDocuments) => {
+      const term = search?.trim().toLowerCase();
+      const pattern = term ? `%${term.replace(/[\\%_]/g, "\\$&")}%` : null;
 
-          if (!source) return null;
-          database
-            .query(
-              "INSERT OR REPLACE INTO evaluation_document_deletion_intents (document_id, source_file_key, retained_object_key, created_at) VALUES (?, ?, ?, ?)",
-            )
-            .run(documentId, source.source_file_key, source.retained_object_key, deletedAt);
-          // A replayed save of this entry must not recreate it.
-          database
-            .query("UPDATE evaluation_document_save_receipts SET outcome = 'deleted' WHERE document_id = ?")
-            .run(documentId);
-          database.query("DELETE FROM evaluation_documents WHERE id = ?").run(documentId);
-
-          return { document_id: documentId, ...source };
-        })
-        .immediate(),
-    getEvaluationDocument: readEvaluationDocument,
-    getEvaluationDocumentSource: (documentId) =>
-      database
-        .query<LocalEvaluationDocumentSource, SQLQueryBindings[]>(
-          `SELECT id, source_file_key, retained_object_key, source_mime_type, source_name, source_byte_size
-       FROM evaluation_documents WHERE id = ?`,
-        )
-        .get(documentId),
-    getEvaluationDocumentSaveReceipt: readSaveReceipt,
-    listEvaluationDocuments: ({ cursor, search, limit }) => {
-      const clauses: string[] = [];
-      const parameters: Array<string | number> = [];
-      const term = (search ?? "").trim().toLowerCase();
-
-      if (term) {
-        const pattern = `%${term.replace(/[\\%_]/g, "\\$&")}%`;
-        clauses.push("(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(source_name, '')) LIKE ? ESCAPE '\\')");
-        parameters.push(pattern, pattern);
-      }
-
-      if (cursor) {
-        clauses.push("(updated_at, id) < (?, ?)");
-        parameters.push(cursor.updatedAt, cursor.documentId);
-      }
-
-      const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
-
-      return database
-        .query<LocalEvaluationDocumentSummary, SQLQueryBindings[]>(
-          `${EVALUATION_DOCUMENT_SUMMARY_SELECT} FROM evaluation_documents${where} ORDER BY updated_at DESC, id DESC LIMIT ?`,
-        )
-        .all(...parameters, limit);
+      return transaction((database) => database.all<LocalEvaluationDocumentSummary>(
+        `SELECT ${SUMMARY_COLUMNS} FROM evaluation_documents
+         WHERE ($1::text IS NULL OR LOWER(name) LIKE $1 OR LOWER(COALESCE(source_name, '')) LIKE $1)
+           AND ($2::text IS NULL OR (updated_at, id) < ($2, $3))
+         ORDER BY updated_at DESC, id DESC LIMIT $4`,
+        pattern, cursor?.updatedAt ?? null, cursor?.documentId ?? null, limit,
+      ));
     },
-    listEvaluationDocumentDeletionIntents: ({ limit }) =>
-      database
-        .query<LocalEvaluationDocumentDeletionIntent, SQLQueryBindings[]>(
-          "SELECT document_id, source_file_key, retained_object_key FROM evaluation_document_deletion_intents ORDER BY created_at, document_id LIMIT ?",
-        )
-        .all(limit),
-    completeEvaluationDocumentDeletionIntent: (documentId) => {
-      database.query("DELETE FROM evaluation_document_deletion_intents WHERE document_id = ?").run(documentId);
+    listEvaluationDocumentDeletionIntents: ({ limit }: { limit: number }) =>
+      transaction((database) => database.all<LocalEvaluationDocumentDeletionIntent>(
+        `SELECT document_id, source_file_key, retained_object_key FROM evaluation_document_deletion_intents
+         ORDER BY created_at, document_id LIMIT $1`, limit,
+      )),
+    async completeEvaluationDocumentDeletionIntent(documentId: string) {
+      await transaction((database) => database.run(
+        "DELETE FROM evaluation_document_deletion_intents WHERE document_id = $1", documentId,
+      ));
+    },
+    listRetainedOriginals: (afterId: string | null, limit: number) =>
+      transaction((database) => database.all<LocalRetainedOriginal>(
+        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents
+         WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2`, afterId, limit,
+      )),
+    getRetainedOriginal: (id: string) =>
+      transaction((database) => database.get<LocalRetainedOriginal>(
+        `SELECT ${RETAINED_ORIGINAL_COLUMNS} FROM evaluation_documents WHERE id = $1`, id,
+      )),
+    async countLocalRetainedOriginals() {
+      const row = await transaction((database) => database.get<{ count: number }>(
+        "SELECT COUNT(*)::integer AS count FROM evaluation_documents WHERE retained_object_key IS NULL",
+      ));
+
+      return row?.count ?? 0;
+    },
+    async replaceRetainedOriginal(id: string, from: { objectKey: string | null; sourceFileKey: string | null }, objectKey: string) {
+      return await transaction((database) => database.run(
+        `UPDATE evaluation_documents SET retained_object_key = $1, source_file_key = NULL
+         WHERE id = $2 AND retained_object_key IS NOT DISTINCT FROM $3
+           AND (retained_object_key IS NOT NULL OR source_file_key IS NOT DISTINCT FROM $4)`,
+        objectKey, id, from.objectKey, from.sourceFileKey,
+      ), { joinWorkspaceTransaction: true }) === 1;
     },
   };
 }

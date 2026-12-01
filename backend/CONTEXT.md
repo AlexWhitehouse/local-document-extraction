@@ -510,8 +510,8 @@ _Avoid_: nested field limit, table array field limit, max table fields
 - Standard MIME types, generated files, and required platform API vocabulary may retain `image` where that word is part of the external standard or platform contract.
 - Use **Document** synonymously for supported source formats, including PNG, JPEG, WebP, and PDF, unless a standards-level MIME type must be named.
 - The background processor that processes submitted **Documents** should use **Document** or **Source file** terminology in application-owned code.
-- Local Source file storage should use non-legacy **Document** or **Source file** naming for physical paths and application configuration.
-- Local Source file storage is the authoritative binary store for local **Source files**. With local **Source file retention**, the processing file and original are the same file. Its retention flag controls whether processing cleanup can remove it.
+- Object keys use opaque installation, Workspace and owner IDs. User-facing names and filenames stay in metadata.
+- The installation bucket is authoritative for working **Source files**. A retained original in that bucket also serves processing. A Workspace bucket holds its own retained originals. Local scratch files can be regenerated from object storage.
 - Local runtime state is grouped under one local state directory so reset and backup behavior is explicit.
 - A **Source file page count** applies only to PDF **Source files** and is absent for non-PDF **Source files**.
 - PDF submissions require a **Source file page count**. An unknown count rejects the submission.
@@ -551,9 +551,9 @@ _Avoid_: nested field limit, table array field limit, max table fields
 - Model-configuration HTTP errors use the product envelope and exclude credentials. Invalid representations return `400 invalid_workspace_model_configuration`. Missing mutation preconditions return `428 precondition_required`. Failed or stale preconditions return `412 precondition_failed`.
 - Model-configuration responses use `Cache-Control: no-store`. Only a configured owner/admin representation supplies an ETag. This token controls mutation concurrency, not conditional-read caching.
 - **Document** admission returns `409 workspace_model_not_configured` for absent configuration. An unreadable **Model gateway credential** returns `503 workspace_model_configuration_unavailable`. Configuration-unavailable responses omit retry timing because repair requires an owner or admin.
-- Multipart **Document** admission streams a bounded `document` part to temporary local storage. It validates required metadata and PDF page count. It then atomically promotes the **Source file** before **Extraction job** acceptance.
+- Multipart **Document** admission streams a bounded `document` part to private scratch for inspection. It validates metadata and the PDF page count, then writes the **Source file** to the installation bucket before **Extraction job** acceptance.
 - Admission count, reserved bytes, process memory, and disk reserve are local capacity limits; shared pressure returns retry guidance without creating an **Extraction job**.
-- If local **Workspace product data** rejects a queued **Extraction job** after its **Source file** is written, the local Source file binary is deleted.
+- If local **Workspace product data** rejects a queued **Extraction job** after its **Source file** is written, the unaccepted working **Source file** is deleted.
 - If queuing an **Extraction processor** fails during Document submission, the **Extraction job** is marked `failed` and its **Source file** follows the failed-source retention window.
 - A processing failure marks the **Extraction job** `failed` with durable error details. A Source file that is not retained is kept for recovery or inspection for seven days by default.
 - Configuration-related terminal processing failures follow the same failed **Source file** retention policy as other processing failures.
@@ -563,7 +563,7 @@ _Avoid_: nested field limit, table array field limit, max table fields
 - Individual **Extraction job** retrieval uses entity validators and server-directed retry timing so unchanged polls do not hydrate or serialize **Extraction results**.
 - Each active **Workspace product data** database has one process owner that tracks leases. SQLite write transactions remain short. Use rollback journaling until the bundled SQLite passes the WAL safety gate.
 - **Workspace** deletion cleanup sweeps residual **Source files** that normal **Extraction job lifecycle** cleanup did not delete.
-- The server records **Source file retention** once when it starts accepting a Document upload. Retention requires configured storage, enabled installation retention, and no **Workspace source retention** opt-out. Later setting changes affect later uploads only.
+- The server records **Source file retention** once when it starts accepting a Document upload. Retention requires the installation retention switch or a Workspace bucket, subject to the **Workspace source retention** opt-out. Later setting changes affect later uploads only.
 - **Workspace control data** stores **Workspace source retention**. Only signed-in owners or admins can change it. **Workspace API keys** cannot change this setting.
 - Existing **Extraction jobs** migrate as not retained, whether or not their processing file still exists.
 - With S3-compatible storage, original storage must succeed before **Extraction job** acceptance. Failure returns a retryable upload error without creating a job. Processing uses a local copy, removed when processing ends.

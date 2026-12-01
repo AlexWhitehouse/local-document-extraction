@@ -1,3 +1,4 @@
+import type { startLocalDeletionWorker } from "./localDeletionWorker";
 import { bearerApiKey, errorResponse, HttpError, httpErrorResponse, toHttpError } from "./lib/http";
 import {
   actorCanReadCosts,
@@ -7,7 +8,7 @@ import {
 } from "./localActor";
 import type { LocalAuth } from "./localAuth";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { LocalSourceFileStore } from "./localSourceFileStore";
+import type { LocalSourceFileStore } from "./sourceFileStore";
 import type { WorkspaceSourceStorageResolver } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import {
@@ -16,10 +17,12 @@ import {
 } from "./localWorkspaceProductDataAccess";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
+import { isPostgresLockUnavailable } from "./postgresConnection";
 import type { WorkspaceInvitationEmails } from "./workspaceInvitationEmails";
 
 /** Everything a Workspace product route needs; present only when the app has local state and control. */
 export type ProductServices = {
+  documentDeletion?: Pick<ReturnType<typeof startLocalDeletionWorker>, "waitForDocument">;
   delegation?: DelegatedProductAccess;
   auth: LocalAuth;
   access: LocalWorkspaceProductDataAccess;
@@ -48,9 +51,9 @@ export async function withAuthorizedProductStore(
     store: LocalWorkspaceProductStoreHandle;
     signal: AbortSignal;
     workspace: AuthorizedWorkspace;
-    assertAuthorized(): void;
+    assertAuthorized(): Promise<void>;
     /** Whether the caller may read costs now, by the Costs page rule. */
-    canReadCosts(): boolean;
+    canReadCosts(): Promise<boolean>;
   }) => Response | Promise<Response>,
   { sessionOnly = false }: { sessionOnly?: boolean } = {},
 ): Promise<Response> {
@@ -67,16 +70,16 @@ export async function withAuthorizedProductStore(
   const { workspace, actor } = authorization;
 
   return product.access
-    .run({ workspaceId: workspace.id, mode: "create" }, (context) => {
-      const assertAuthorized = () => {
-        authorizeWorkspaceActor({ actor, workspaceId: workspace.id, workspaceControl: product.workspaceControl, delegation: product.delegation });
-        product.delegation?.assertCurrent?.(context.store);
+    .run({ workspaceId: workspace.id, mode: "create" }, async (context) => {
+      const assertAuthorized = async () => {
+        await authorizeWorkspaceActor({ actor, workspaceId: workspace.id, workspaceControl: product.workspaceControl, delegation: product.delegation });
+        await product.delegation?.assertCurrent?.(context.store);
       };
 
-      assertAuthorized();
+      await assertAuthorized();
 
-      const canReadCosts = () =>
-        actorCanReadCosts({
+      const canReadCosts = async () =>
+        await actorCanReadCosts({
           actor,
           workspaceId: workspace.id,
           workspaceControl: product.workspaceControl,
@@ -95,7 +98,7 @@ export async function authorizeLocalProductRequest(
   const { auth, workspaceControl, delegation } = product;
 
   if (delegation) {
-    const workspace = delegation.grants.authorize(delegation.actor, workspaceControl, delegation.scope);
+    const workspace = await delegation.grants.authorize(delegation.actor, workspaceControl, delegation.scope);
 
     return { workspace, actor: delegation.actor };
   }
@@ -105,9 +108,9 @@ export async function authorizeLocalProductRequest(
   const workspaceId = request.headers.get("x-workspace-id")?.trim() || "";
 
   const workspace = apiKey
-    ? workspaceControl.authorizeApiKey({ apiKey })
+    ? await workspaceControl.authorizeApiKey({ apiKey })
     : session && workspaceId
-      ? workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id })
+      ? await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session.id })
       : null;
 
   if (workspace && apiKey) return { workspace, actor: { kind: "api-key", apiKey } };
@@ -140,6 +143,12 @@ export function workspaceSettingsErrorResponse(cause: unknown): Response {
 
 export function workspaceProductDataAccessErrorResponse(cause: unknown): Response {
   if (cause instanceof HttpError) return httpErrorResponse(cause);
+
+  if (isPostgresLockUnavailable(cause)) {
+    return errorResponse(503, "workspace_product_store_busy", "Workspace product storage is busy. Please try again.", {
+      "cache-control": "no-store", "retry-after": "1",
+    });
+  }
 
   if (!(cause instanceof LocalWorkspaceProductDataAccessError)) throw cause;
 

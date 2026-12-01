@@ -1,62 +1,65 @@
-import type { Database } from "bun:sqlite";
-import { createCostProjection } from "./workspaceCostProjection";
-import { createCostQueries } from "./workspaceCostQueries";
-
-type Work = { run(): boolean; nextAt: number; lastErrorAt: number };
+type Work = {
+  run(): Promise<boolean>;
+  running?: Promise<void>;
+  nextAt: number;
+  lastErrorAt: number;
+};
 
 const workspaces = new Set<Work>();
 
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-/** One global time budget, even when many Workspace stores are open or backfilling. */
+let running = false;
+
+async function update(work: Work) {
+  try {
+    work.nextAt = Date.now() + (await work.run() ? 50 : 1000);
+  } catch (error) {
+    work.nextAt = Date.now() + 1000;
+
+    if (Date.now() - work.lastErrorAt > 60000) {
+      console.error("Workspace cost summaries could not be updated", error instanceof Error ? error.message : "Unknown error");
+      work.lastErrorAt = Date.now();
+    }
+  }
+}
+
+/** One global work budget, shared by all Workspace cost projections. */
 function schedule() {
-  if (timer || !workspaces.size) return;
-  timer = setTimeout(() => {
+  if (timer || running || !workspaces.size) return;
+  timer = setTimeout(async () => {
     timer = undefined;
+    running = true;
 
     for (const work of workspaces) {
       if (work.nextAt > Date.now()) continue;
       workspaces.delete(work);
       workspaces.add(work);
-
-      try {
-        work.nextAt = Date.now() + (work.run() ? 50 : 1000);
-      } catch (error) {
-        work.nextAt = Date.now() + 1000;
-
-        if (Date.now() - work.lastErrorAt > 60000) {
-          console.error(
-            "Workspace cost summaries could not be updated",
-            error instanceof Error ? error.message : "Unknown error",
-          );
-          work.lastErrorAt = Date.now();
-        }
-      }
-
+      work.running = update(work);
+      await work.running;
+      work.running = undefined;
       break;
     }
 
+    running = false;
     schedule();
   }, 50);
   timer.unref();
 }
 
-export function createWorkspaceCostStore(db: Database) {
-  const projection = createCostProjection(db);
-  const work: Work = { run: () => projection.processCostUpdates(), nextAt: 0, lastErrorAt: 0 };
+export function scheduleWorkspaceCostUpdates(run: Work["run"]) {
+  const work: Work = { run, nextAt: 0, lastErrorAt: 0 };
   workspaces.add(work);
   schedule();
 
-  return {
-    ...projection,
-    ...createCostQueries(db),
-    closeCostUpdates() {
-      workspaces.delete(work);
+  return async () => {
+    workspaces.delete(work);
 
-      if (!workspaces.size && timer) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-    },
+    if (!workspaces.size && timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+
+    await work.running;
   };
 }

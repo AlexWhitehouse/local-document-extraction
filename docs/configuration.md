@@ -9,22 +9,45 @@ The default settings provide a private app on your machine, with email and passw
 
 ## How settings work
 
-The app reads environment variables once during startup. **Restart the app after you change these settings.**
+The app loads machine configuration and installation settings at startup. Changes to `FAILED_SOURCE_RETENTION_MS` and [original document storage policy](#keep-original-documents) take effect on running machines. **Restart each app process after changing other settings.**
 
 | Setup | Settings file |
 | --- | --- |
-| Installer | `config.env` in the config folder (`~/.config/document-extraction/` by default). The installer's [setup questions](setup.md#first-time-setup-questions) write this file for you. |
-| Source checkout | `.env` in the repository root. Create it by copying `.env.example`. |
+| Installer | `config.env` holds machine settings, connection details and the installation secrets. The installer's [setup questions](setup.md#first-time-setup-questions) seed PostgreSQL with installation-wide settings. |
+| Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. The first `bun run migrate` seeds PostgreSQL with installation settings. |
+
+Use `document-extraction config set NAME=value` for sign-in providers, sign-up rules, email, upload limits, MCP, analytics and original document storage policy. You can supply several assignments in one command. From a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value`.
 
 Use these rules for all settings:
 
 - The file uses dotenv syntax. Do not `source` it as a shell script.
-- A shell environment variable overrides the settings file. If the app ignores a file value, look for an exported variable with the same name.
+- The installed launcher uses saved machine settings before falling back to shell environment variables. In a source checkout, shell environment variables override the machine settings file. PostgreSQL supplies installation-wide values after migration.
 - An empty optional value has the same effect as an unset value.
 - Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
 - Never put secrets in frontend files, source code, issue reports, or Git.
 
-To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+
+## Installation data and secrets
+
+The runtime uses a restricted PostgreSQL role and a shared pool sized to the maximum processing permits plus eight connections for HTTP and background work. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through `postgresConnection.ts`. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
+
+| Setting | Meaning |
+| --- | --- |
+| `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Put credentials in the URL authority, as in `postgres://user:password@host/database`. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For external servers, keep statement logging disabled on the migration connection or grant the owner permission to set the provisioning log parameters. Role creation sends a SCRAM verifier. For a TLS-enabled provider, use the connection URL and verification settings it specifies. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
+| `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Maximum application pool connections per machine, default 40. Each machine also needs one dedicated PostgreSQL listener connection. When machines share a database, budget for each machine's application pool, listener and maintenance connections, plus other clients. The runtime caps the local pool against PostgreSQL's usable slots after allowing for the listener and maintenance headroom. |
+| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTP(S) origin. Omit it for AWS S3. |
+| `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
+| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
+| `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style and object key prefix. Custom endpoints default to path-style. The default prefix is `document-extraction/`. |
+| `BETTER_AUTH_SECRET` | Session and verification signing secret with at least 32 characters. Generated during setup. |
+| `MODEL_CREDENTIAL_KEY` | 32-byte encryption key encoded as 64 hexadecimal characters. Generated during setup. |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES` | Memory reservation per on-machine service when resident memory cannot be measured. Each defaults to 256 MiB. |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES` | CPU reservation per on-machine service when sampling fails. Each defaults to 250, one quarter of a CPU core. |
+| `DOCUMENT_EXTRACTION_SERVICE_STATE_DIR` | Optional path to the state folder of services on the same host when app and service state folders differ. Defaults to the app state folder. |
+
+Keep the two installation secrets with the matching data backup. When starting the app outside the installer or development commands, provide both values in its environment or pass the relevant config file to Bun.
 
 ## Access from other machines
 
@@ -35,6 +58,30 @@ By default, the app accepts connections only from its own machine. To allow acce
 3. Set `BETTER_AUTH_URL` to the public HTTPS address, for example `https://documents.example.com`. Account emails and Google sign-in use this address.
 4. Keep `HOST` at `127.0.0.1` if the proxy runs on the same machine. Use `HOST=0.0.0.0` only with firewall rules that control network access.
 5. If the proxy supplies the visitor’s IP address, specify its header in `AUTH_TRUSTED_IP_HEADERS`. The proxy must always overwrite this header to prevent forged addresses. Without a trusted header, all visitors share the proxy’s sign-in rate limit. Use `cf-connecting-ip` only when traffic comes through Cloudflare.
+
+### Machine-to-machine settings
+
+| Setting | Purpose |
+| --- | --- |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. `HOST` is also accepted when no listen address is set. |
+| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Private address or hostname advertised in the machine registry. `add-machine` configures it and uses it for managed services and the join listener. |
+| `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port used while an online join is available. The default is 8788. |
+| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. Set a name or UUID when installing, joining, restoring or recovering to save it in `config.env`. The installer assigns an ID when this setting is omitted. A provisioned machine can leave it unset and supply a Pod name or instance ID at launch. |
+| `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Time since the last heartbeat after which a machine is eligible for cleanup. Defaults to 10 minutes (`600000`). |
+
+When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
+
+Start waits up to 60 seconds for configured local addresses, including overlay interfaces. `status` and `doctor` report missing addresses and managed service certificates within 30 days of expiry. The services host renews its one-year certificates at startup and through a daily scheduled task. The private CA is valid for ten years. Joined machines receive its public certificate to verify service connections.
+
+### Load balancing across machines
+
+- Forward WebSocket upgrades on `/v1/workspaces/*/live`. Any ready machine can serve a WebSocket or HTTP request, so session affinity is optional.
+- Set the idle timeout above `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` for `/mcp`, `/v1/templates/generate`, `/v1/templates/assist` and `/v1/evaluations/run`.
+- Set the request body limit to at least `MAX_SOURCE_FILE_BYTES` plus multipart overhead.
+- Configure the load balancer to overwrite a header such as `X-Real-IP` with a single client IP address on every request, and set `AUTH_TRUSTED_IP_HEADERS=x-real-ip` on each machine. Restrict direct access to the backend so clients cannot bypass the load balancer and supply that header themselves.
+- Set the shared `BETTER_AUTH_URL` to the load balancer's public HTTPS address. The installer stores it in PostgreSQL.
+- Use `GET /v1/ready` for readiness. Remove a machine from rotation before sending it SIGTERM.
+- Prefer least-connections routing to account for long-lived WebSockets and model requests.
 
 ## Connected apps (MCP)
 
@@ -132,50 +179,25 @@ If you use a reverse proxy, raise its upload limit too.
 
 ## Keep original documents
 
-By default, the app keeps extraction results and deletes successful working files. It keeps failed working files for seven days. Enable original retention to let users view documents beside their results and download them. Select a storage provider:
+The installation bucket stores working Sources and uploads. By default, the app keeps extraction results, deletes working files after successful processing, and keeps failed working files for seven days. Set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` to let users view and download originals after processing. The setting affects new uploads. Existing originals remain until their Document or Workspace is deleted.
 
-- `none` (default): originals are not kept.
-- `local`: originals stay in the private state directory, so backups of that directory include them.
-- `s3`: originals are stored in an S3-compatible bucket, such as AWS S3 or your RustFS server. The app also keeps a temporary local copy during processing.
+On an installed app, run `document-extraction storage configure` to change retention and whether to allow Workspace buckets. Both settings are shared in PostgreSQL and apply to new uploads on every machine without a restart. You can also change either setting with `config set`, including from a [source checkout](#how-settings-work).
 
-For an installed app, run these commands. The storage command asks for settings and tests S3 with a small file. It writes, reads, and deletes the test file. If a step fails, it saves no settings.
+On first install or when upgrading from machine-local storage policy, migration seeds any missing values from the configuration of the machine running it. Run that migration from the machine whose policy you want to keep. After migration, PostgreSQL supplies both values and machines ignore copies in `config.env`, `.env` or the shell environment.
 
-```sh
-document-extraction stop
-document-extraction storage configure
-document-extraction start
-```
+Setup provisions RustFS or accepts an existing S3-compatible installation bucket. Configure it with the [installation data settings](#installation-data-and-secrets). The bucket needs versioning and Object Lock disabled, and the runtime needs permissions to list the bucket and read, write and delete objects. Credentials can rotate. Keep the endpoint, bucket, prefix and addressing style fixed while using this installation.
 
-For a source install, set the same values in `.env`:
-
-```dotenv
-SOURCE_STORAGE_PROVIDER=s3
-SOURCE_STORAGE_S3_ENDPOINT=http://rustfs.internal:9000   # leave unset for AWS S3
-SOURCE_STORAGE_S3_REGION=us-east-1
-SOURCE_STORAGE_S3_BUCKET=document-extraction
-SOURCE_STORAGE_S3_PREFIX=document-extraction/
-SOURCE_STORAGE_S3_FORCE_PATH_STYLE=true
-SOURCE_STORAGE_S3_ACCESS_KEY_ID=...
-SOURCE_STORAGE_S3_SECRET_ACCESS_KEY=...
-```
-
-Apply these storage requirements:
-
-- **The bucket must not use object versioning or Object Lock.** The app does not verify these settings. It deletes objects by key. Earlier copies can remain in a versioned or locked bucket. Confirm the bucket settings during `storage configure`. For scripted setup, supply `--confirm-unversioned-bucket`.
-- Workspace owners and admins can disable **Retain original documents** on the Workspace page. This setting and the installation setting `SOURCE_ORIGINAL_RETENTION_ENABLED=false` affect new uploads only. Existing originals remain available until you delete their Document or Workspace.
-- If the bucket is unavailable, the app starts and existing results remain available. Uploads that require original retention fail with a message to try again.
-- Document or Workspace deletion removes access immediately. The app then deletes the original in the background. It retries until storage confirms deletion.
-- You can rotate S3 credentials at any time. Keep the endpoint, bucket, prefix, and addressing style unchanged while originals or pending deletions depend on them. The app refuses startup if these values change. To leave an installation bucket, give each Workspace stored there its own bucket and move its originals (see [Moving originals](#moving-originals)), then let background cleanup finish.
+Each machine keeps a 512 MiB reusable Source cache under `scratch/source-cache`. Workspace and Document deletions clear that Workspace's cache entries on connected machines. Each runtime clears its cache before serving and when its PostgreSQL event listener reconnects, so missed deletion notifications do not leave stale entries. Removing cached files causes any Sources still needed to be fetched from object storage. Working storage failures can prevent uploads and processing until the bucket returns. Existing results remain available.
 
 ### Workspace buckets
 
-Workspace owners and admins can store their Workspace's originals in its own S3-compatible bucket, under **Workspaces → Original document storage**. A Workspace bucket replaces installation storage for that Workspace's new uploads, document packets and Evaluation library saves. It works even when `SOURCE_STORAGE_PROVIDER` is `none`.
+Workspace owners and admins can store their Workspace's originals in its own S3-compatible bucket, under **Workspaces → Original document storage**. A Workspace bucket holds that Workspace's new retained uploads, packet originals and Evaluation library saves. Working Sources and staging remain in the installation bucket.
 
 - Before saving, the app writes, reads, and deletes a small test file in the bucket. If a step fails, it saves nothing. The admin must confirm that the bucket uses neither object versioning nor Object Lock.
 - A changed endpoint, bucket, prefix, or addressing style affects new uploads only. Originals already saved stay in their earlier location and remain available until they are moved or deleted. Changing only the access keys keeps the location.
 - **Use default storage** sends new uploads back to installation storage. Originals in the Workspace bucket stay there and remain available.
 - Deleting a Document or Workspace deletes its originals from whichever bucket holds them. The app keeps each bucket's settings until it has deleted everything it stored there, even after the Workspace is gone.
-- Access keys are encrypted with `secrets/model-gateway.key` and never shown again. Include this file in backups. Workspace buckets themselves are not part of application backups.
+- Access keys are encrypted with `MODEL_CREDENTIAL_KEY` and never shown again. Include the private settings file in backups. Workspace buckets themselves are not part of application backups.
 - Endpoints on link-local or cloud metadata addresses, such as `169.254.169.254`, are refused. Private network addresses are allowed, so give the owner and admin roles only to people you trust.
 - If one Workspace's bucket is slow or unavailable, other Workspaces' uploads, downloads, and cleanup carry on.
 
@@ -183,17 +205,17 @@ A Workspace bucket keeps new originals unless the Workspace turns off **Retain o
 
 To turn Workspace buckets off, set `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=false`. Saved Workspace buckets then take no new originals. New uploads use installation storage instead, and existing originals stay readable.
 
-To require Workspaces to bring their own bucket before they can keep originals, set `SOURCE_STORAGE_PROVIDER=none` and leave Workspace buckets enabled. These are the defaults.
+With the default `SOURCE_ORIGINAL_RETENTION_ENABLED=false`, Workspaces can retain new originals by configuring their own bucket.
 
 ### Moving originals
 
-The same page shows how many originals each location holds: the local data folder, the installation bucket, earlier Workspace buckets and the current one. Owners and admins can move them all into the current location, which is the Workspace bucket or, without one, the installation bucket. Moving into the local data folder isn't supported.
+The same page shows how many originals each bucket holds. Owners and admins can move originals to the current destination, either the Workspace bucket or the installation bucket.
 
 - The move runs in the background, survives restarts and can be cancelled. Uploads, downloads and deletion keep working.
 - It covers Document, packet, packet child and Evaluation library originals. Documents still processing wait and are retried, up to six passes.
 - Each original is copied through the server, read back and compared by size and SHA-256. The Document is then pointed at the new copy, and the old copy is deleted by background cleanup about 10 minutes later. Providers may charge egress for data leaving the old bucket.
 - An unreachable bucket only holds back the originals in it. If the new location is unreachable, the move pauses and retries.
-- Emptied earlier Workspace buckets are forgotten automatically, along with their keys. Once no original depends on the installation bucket, you can change or remove `SOURCE_STORAGE_S3_*`.
+- Emptied earlier Workspace buckets are forgotten automatically, along with their keys.
 - Moves share each bucket with uploads and downloads, so each takes at most two requests per bucket at once and four overall. They don't count against `SUBMISSION_MAX_CONCURRENCY`.
 - MCP clients can't start moves.
 
@@ -203,7 +225,7 @@ The same page shows how many originals each location holds: the local data folde
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | Address the app listens on. Keep the default for personal use. |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` or `HOST` | Loopback for personal use. All interfaces for remote provisioning with a public URL. | Address the app listens on. `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` takes precedence. |
 | `PORT` | `8787` | Port the app listens on. |
 | `BETTER_AUTH_URL` | The app's own local address | The address people open in their browser. Used in email links and Google sign-in. Must be just an origin: no path, query, or login details. |
 | `DOCUMENT_EXTRACTION_STATE_DIR` | `.local/` in a source checkout | Where data is stored. The installer manages this for you. Use an absolute path. |
@@ -237,7 +259,7 @@ Notes:
 - Without `AUTH_REQUIRE_EMAIL_VERIFICATION=true`, anyone who knows an admin or invited email address could register it first. Require email verification on shared installations.
 - The app has no built-in admin account or default password. Set `DOCUMENT_EXTRACTION_ADMIN_EMAILS` to allow those emails to register even in invite-only mode.
 - Passwords require at least eight characters, including an uppercase letter, a number, and a special character. Password reset links expire after one hour. A password change signs out the account’s other sessions.
-- The app generates its session signing key in `data/better-auth-secret`. Include this file in backups. The app does not use `BETTER_AUTH_SECRET`.
+- Setup generates `BETTER_AUTH_SECRET` and saves it in the private settings file. Include that file in backups.
 
 ### Email
 
@@ -266,7 +288,6 @@ Set both Cloudflare values or neither, even with local email.
 | `GO_MODEL_CONCURRENCY` | `96`, or explicit `EXTRACTION_MAX_CONCURRENCY` | Independent maximum simultaneous model requests, from 1 to 4096. An explicit value also limits jobs waiting on the provider. Startup fails when the value, or its fallback, is outside that range. An empty value counts as unset. |
 | `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Scale the number of simultaneous extractions up or down with the machine's load. |
 | `EXTRACTION_MAX_BUFFERED` | `10000` | How many queued jobs are held in memory. All jobs are also stored in the database. |
-| `EXTRACTION_RECONCILE_INTERVAL_MS` | 1 minute (`60000`) | How often the queue is checked against the database to pick up missed work. |
 
 The upload and model-call concurrency defaults match the measured throughput
 benchmark. The 288 MiB upload reservation accommodates 24 uploads at the default
@@ -274,8 +295,7 @@ benchmark. The 288 MiB upload reservation accommodates 24 uploads at the default
 without a Content-Length. Local processing and rendering still scale
 with CPU and RAM, and adaptive slowdown remains enabled. Lower
 `GO_MODEL_CONCURRENCY` when your provider supports fewer simultaneous requests.
-The 10,000-job memory buffer can overflow into durable SQLite-backed work; the
-benchmark's offered-load backlog is not a production queue limit.
+Jobs that exceed the 10,000-job memory buffer stay queued in PostgreSQL. The benchmark uses a separate offered-load backlog.
 
 Some limits are fixed in the code rather than configurable:
 
@@ -299,18 +319,22 @@ Some limits are fixed in the code rather than configurable:
 | `LOCAL_DISK_RESERVE_BYTES` | 1 GiB (`1073741824`) | Free disk space to keep; uploads are refused below it. `0` turns this off. |
 | `SOURCE_RETENTION_SWEEP_INTERVAL_MS` | 1 hour (`3600000`) | How often uploaded files that are not kept as originals are cleaned up. |
 | `FAILED_SOURCE_RETENTION_MS` | 7 days (`604800000`) | How long to keep the uploaded file of a failed job when originals are not kept. `0` removes it at the next cleanup. |
-| `SOURCE_STORAGE_PROVIDER` | `none` | Where to keep original documents: `none`, `local` or `s3`. See [Keep original documents](#keep-original-documents). |
-| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `true` when storage is set | Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
-| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
-| `SOURCE_STORAGE_S3_*` | — | S3 endpoint, region, bucket, prefix (default `document-extraction/`), path-style addressing, access key ID, secret access key and optional session token. |
-| `LOCAL_SHUTDOWN_TIMEOUT_MS` | `10000` | How long to wait for work to finish when stopping. |
-| `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to local files. Nothing is sent anywhere. |
+| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Installation-wide. Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
+| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Installation-wide. Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
+| `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` | 2 minutes (`120000`) | How long to let active requests, uploads and processing finish after `SIGTERM`. Set the platform's termination grace period above this value. [Drain on scale-in](setup.md#drain-on-scale-in) |
+| `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to the installation database. |
 
 Notes:
 
 - Ratios must be greater than 0 and no greater than 1. Other values must be positive whole numbers. The disk reserve and failed-file retention also permit 0.
-- Default document preparation can use up to 72% of machine RAM: 90% of the 80% memory allowance. This budget is an estimate, not a hard limit. Other programs, including a local model server, also need memory. Lower the limits on a shared machine. `/v1/health` shows current usage.
-- Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app does not automatically remove job records, results, accounts, saved emails, or analytics. Delete old `mail/` and `analytics/` files manually when necessary.
+- Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
+- Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app keeps installation mail and analytics until deleted. Deleted PostgreSQL records can remain in write-ahead logs and backups until their retention periods expire.
+
+#### Object storage capacity
+
+Managed RustFS uses strict durability on a single local data volume. On the tested macOS host, it sustained 50–64 durable PUTs/s and 24–26 DELETEs/s. The Linux ext4 host reached 110 PUTs/s and about 71 DELETEs/s for the 1 MiB PDF, with PUTs reaching about 180/s in a separate probe.
+
+With original retention disabled, an explicit-Template job uses one PUT and one DELETE. Those delete rates bound throughput at roughly 25 jobs/s on that Mac and 70 jobs/s on that Linux host. Mixed storage traffic can lower the rate. Hosted S3 configured with **Services I already run** scales independently of the app machine's disk. See [the storage benchmarks](performance.md#rustfs-write-and-cleanup-investigation).
 
 ## Model settings are per Workspace
 
@@ -322,7 +346,7 @@ After you save, the panel shows a summary. Select **Edit** to change the setting
 - **Document classification & splitting** selects tag-matching Templates and identifies PDF boundaries, including targeted reassessments. It inherits Extraction settings unless you select **Different model**. A different model has its own direct PDF and structured-output settings. It shares the Workspace gateway, credential, and sequential-call policy. Failure of a custom model does not cause a fallback to Extraction.
 - **Template assistant** supplies assistance, suggested requests, and Auto generate. It inherits the extraction model unless you select **Different model**. A different model shares the gateway, credential, and call behavior, with its own capabilities. **Test** tests each distinct model.
 
-The app encrypts model credentials with `secrets/model-gateway.key` in the data folder. Include this file in backups. Workspace admins can select any gateway address, including private network addresses. Give this role only to people you trust.
+The app encrypts model credentials with `MODEL_CREDENTIAL_KEY`. Include the private settings file in backups. Workspace admins can select any gateway address, including private network addresses. Give this role only to people you trust.
 
 Select model routes that support the required document input. Without Direct PDF input, each assessment sends selected pages as images in one request. Provider limits on image count, payload, context, or output can be lower than application limits. The app does not automatically batch requests to meet provider limits.
 

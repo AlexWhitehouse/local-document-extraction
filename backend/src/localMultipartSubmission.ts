@@ -1,10 +1,13 @@
 import { readableFromWeb } from "./localWebStream";
 import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import Busboy from "busboy";
+import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
+import type { SourceStaging } from "./sourceFileStore";
+import { SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
 
 import {
   LOCAL_MULTIPART_FIELD_BYTES,
@@ -36,6 +39,8 @@ const ALLOWED_FIELDS: Record<Purpose, string[]> = {
   "evaluation-document": ["metadata"],
 };
 
+type TemporarySource = { temporaryPath: string; stagedObjectKey?: string };
+
 type LocalStreamedExtractRequest = {
   templateId: string | null;
   templateTags?: string[];
@@ -48,11 +53,16 @@ type LocalStreamedExtractRequest = {
     mimeType: string;
     name: string;
     size: number;
-    temporaryPath: string;
-  };
+    releaseStagedObject?: () => Promise<void>;
+  } & TemporarySource;
 };
 
-type SubmissionOptions = { maxSourceFileBytes: number; request: Request; stateDirectory: string };
+type SubmissionOptions = {
+  maxSourceFileBytes: number;
+  request: Request;
+  stateDirectory: string;
+  staging?: { store: SourceStaging; workspaceId: string };
+};
 
 export function parseLocalMultipartSubmission(
   options: SubmissionOptions & { purpose: "template-assistance" },
@@ -64,13 +74,9 @@ export async function parseLocalMultipartSubmission({
   maxSourceFileBytes,
   request,
   stateDirectory,
+  staging,
   purpose = "extraction",
-}: {
-  maxSourceFileBytes: number;
-  request: Request;
-  stateDirectory: string;
-  purpose?: Purpose;
-}): Promise<Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] }> {
+}: SubmissionOptions & { purpose?: Purpose }): Promise<Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] }> {
   const contentType = request.headers.get("content-type") ?? "";
 
   if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -81,7 +87,7 @@ export async function parseLocalMultipartSubmission({
 
   const temporaryDirectory = purpose === "evaluation" || purpose === "evaluation-document"
     ? evaluationStagingDirectory(stateDirectory, purpose)
-    : resolve(stateDirectory, "temporary", TEMPORARY_DIRECTORIES[purpose]);
+    : resolve(stateDirectory, SOURCE_ACTIVE_DIRECTORY, TEMPORARY_DIRECTORIES[purpose]);
 
   const metadataBytes =
     purpose === "template-assistance"
@@ -92,7 +98,7 @@ export async function parseLocalMultipartSubmission({
           ? LOCAL_EVALUATION_DOCUMENT_METADATA_BYTES
           : 0;
 
-  await mkdir(temporaryDirectory, { recursive: true });
+  await mkdir(temporaryDirectory, { recursive: true, mode: 0o700 });
   const temporaryPath = newTemporaryUploadPath(temporaryDirectory);
   const fields = new Map<string, string>();
 
@@ -232,6 +238,16 @@ export async function parseLocalMultipartSubmission({
     if (state.failure) throw state.failure.cause;
     const parsedDocument = state.document;
 
+    const source = async (document: NonNullable<UploadState["document"]>, stage = true) => {
+      const result = { ...document, temporaryPath };
+
+      if (!staging || !stage) return result;
+      const { store, workspaceId } = staging;
+      const key = await store.put({ workspaceId, purpose, file: Bun.file(temporaryPath), mimeType: document.mimeType });
+
+      return { ...result, stagedObjectKey: key, releaseStagedObject: () => store.delete(key) };
+    };
+
     if (purpose === "template-assistance") {
       if (!fields.get("payload"))
         throw new HttpError(400, "invalid_template_assistance", "The payload JSON field is required");
@@ -247,7 +263,7 @@ export async function parseLocalMultipartSubmission({
         payload: fields.get("payload"),
       };
 
-      if (parsedDocument) parsed.source = { ...parsedDocument, temporaryPath };
+      if (parsedDocument) parsed.source = await source(parsedDocument);
 
       return parsed;
     }
@@ -261,7 +277,7 @@ export async function parseLocalMultipartSubmission({
 
       if (!parsedDocument.size) throw new HttpError(400, "invalid_document", "The file is empty");
 
-      return { templateId: null, source: { ...parsedDocument, temporaryPath } };
+      return { templateId: null, source: await source(parsedDocument, false) };
     }
 
     if (purpose === "evaluation") {
@@ -270,7 +286,7 @@ export async function parseLocalMultipartSubmission({
       if (!parsedDocument.size || !fields.get("evaluation"))
         throw new HttpError(400, "invalid_evaluation", "Document and Evaluation inputs are required");
 
-      return { templateId: "", evaluation: fields.get("evaluation"), source: { ...parsedDocument, temporaryPath } };
+      return { templateId: "", evaluation: fields.get("evaluation"), source: await source(parsedDocument) };
     }
 
     if (purpose === "evaluation-document") {
@@ -279,7 +295,7 @@ export async function parseLocalMultipartSubmission({
       if (!parsedDocument.size || !fields.get("metadata"))
         throw new HttpError(400, "invalid_evaluation_document", "Document and metadata inputs are required");
 
-      return { templateId: "", metadata: fields.get("metadata"), source: { ...parsedDocument, temporaryPath } };
+      return { templateId: "", metadata: fields.get("metadata"), source: await source(parsedDocument) };
     }
 
     if (purpose === "template-generation") {
@@ -290,7 +306,7 @@ export async function parseLocalMultipartSubmission({
       return {
         templateId: "",
         instructions: fields.get("instructions")?.trim() || "",
-        source: { ...parsedDocument, temporaryPath },
+        source: await source(parsedDocument),
       };
     }
 
@@ -305,13 +321,48 @@ export async function parseLocalMultipartSubmission({
       pagesRaw: fields.get("pages") ?? null,
     });
 
-    return { ...metadata, source: { ...parsedDocument, temporaryPath } };
+    // For a whole-file submission the first PUT is the working object itself.
+    return { ...metadata, source: await source(parsedDocument, Boolean(metadata.pages)) };
   } catch (error) {
     await rm(temporaryPath, { force: true });
 
     if (error instanceof HttpError) throw error;
+
+    if (error instanceof SourceObjectUnavailableError)
+      throw new HttpError(503, "source_storage_unavailable", "The document could not be staged. Please try again.");
     throw new HttpError(400, "invalid_multipart", error instanceof Error ? error.message : "Invalid multipart request");
   } finally {
     request.signal.removeEventListener("abort", aborted);
+  }
+}
+
+/** Working paths are disposable once the staging PUT has been acknowledged. */
+export async function restoreStagedSource({ temporaryPath, stagedObjectKey }: TemporarySource, staging?: SourceStaging) {
+  const file = Bun.file(temporaryPath);
+
+  if (!staging || !stagedObjectKey || await file.exists()) return file;
+  let durable: Blob | null;
+
+  try {
+    durable = await staging.open(stagedObjectKey);
+  } catch (error) {
+    if (!(error instanceof SourceObjectUnavailableError)) throw error;
+    throw new HttpError(503, "source_storage_unavailable", "The staged Source is temporarily unavailable.");
+  }
+
+  if (!durable) throw new HttpError(404, "source_missing", "The staged Source is missing.");
+  const directory = dirname(temporaryPath);
+  const restoring = resolve(directory, `restore-${crypto.randomUUID()}`);
+
+  try {
+    const bytes = new Uint8Array(await durable.arrayBuffer());
+
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(restoring, bytes, { mode: 0o600, flag: "wx" });
+    await rename(restoring, temporaryPath);
+
+    return Bun.file(temporaryPath);
+  } finally {
+    await rm(restoring, { force: true });
   }
 }

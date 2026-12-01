@@ -79,13 +79,14 @@ test("generate a template from a sample, review the draft, then explicitly save"
     expect(
       (await saved.json()).templates.some((template: { name: string }) => template.name === "Generated Receipt"),
     ).toBe(false);
-    const submissions = join(harness.stateDirectory, "temporary", "submissions");
-    const entries = await readdir(submissions);
+    const active = join(harness.stateDirectory, "scratch", "active");
+    const entries = await readdir(join(active, "go"));
 
     // The processor owns one idle cache directory; no sample or rendered bytes may remain.
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatch(/^go-processing-\d+-pages-[a-zA-Z0-9]+$/);
-    expect(await readdir(join(submissions, entries[0]!))).toEqual([]);
+    expect(await readdir(join(active, "go", entries[0]!))).toEqual([]);
+    expect(await readdir(join(active, "submissions"))).toEqual([]);
     await page.locator(".ui-page-header").scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("template-field-actions.png"), fullPage: true });
     await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();

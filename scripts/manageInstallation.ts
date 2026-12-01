@@ -1,7 +1,17 @@
+import { readLocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
+import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+
+export { writePrivateFile } from "../backend/src/localConfigurationFile";
+
 import { spawn, spawnSync } from "node:child_process";
-import { constants } from "node:fs";
-import { chmod, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { constants, existsSync, readFileSync } from "node:fs";
+import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
+import { chmod, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
+import { isNumber } from "../shared/json";
+import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 
 export type Installation = {
   root: string;
@@ -12,11 +22,16 @@ export type Installation = {
   repo: string;
   version: string;
   sha256: string;
+  provisioned?: boolean;
 };
 
-type Running = { pid: number; server: string; origin: string };
+type Running = { pid: number; server: string; origin: string; drainTimeoutMs?: number };
+
+type Readiness = Pick<Running, "origin" | "drainTimeoutMs">;
 
 export const UPGRADE_INCOMPLETE_FILE = "upgrade-incomplete.json";
+
+export const POSTGRES_UPGRADE_INCOMPLETE_FILE = "postgres-upgrade-incomplete.json";
 
 export function parseInstallation(contents: string): Installation {
   const value = JSON.parse(contents);
@@ -45,14 +60,14 @@ function isInstallation(value: unknown): value is Installation {
     "version" in value &&
     typeof value.version === "string" &&
     "sha256" in value &&
-    typeof value.sha256 === "string"
+    typeof value.sha256 === "string" &&
+    (!("provisioned" in value) || typeof value.provisioned === "boolean")
   );
 }
 
 function isRunning(value: unknown): value is Running {
   return (
-    value !== null &&
-    typeof value === "object" &&
+    isReadiness(value) &&
     "pid" in value &&
     typeof value.pid === "number" &&
     Number.isSafeInteger(value.pid) &&
@@ -60,14 +75,13 @@ function isRunning(value: unknown): value is Running {
     "server" in value &&
     typeof value.server === "string" &&
     value.server.length > 0 &&
-    "origin" in value &&
-    typeof value.origin === "string" &&
     value.origin.length > 0
   );
 }
 
-function hasOrigin(value: unknown): value is { origin: string } {
-  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string";
+function isReadiness(value: unknown): value is Readiness {
+  return value !== null && typeof value === "object" && "origin" in value && typeof value.origin === "string" &&
+    (!("drainTimeoutMs" in value) || (isNumber(value.drainTimeoutMs) && Number.isSafeInteger(value.drainTimeoutMs) && value.drainTimeoutMs > 0));
 }
 
 function isHealthyService(value: unknown): value is { ok: true; service: "document-extraction-api" } {
@@ -81,22 +95,6 @@ function isHealthyService(value: unknown): value is { ok: true; service: "docume
   );
 }
 
-function isCapturedMail(
-  value: unknown,
-): value is { occurred_at: string; to: string; subject: string; action_url?: string } {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "occurred_at" in value &&
-    typeof value.occurred_at === "string" &&
-    "to" in value &&
-    typeof value.to === "string" &&
-    "subject" in value &&
-    typeof value.subject === "string" &&
-    (!("action_url" in value) || typeof value.action_url === "string")
-  );
-}
-
 export function hasSystemErrorCode(cause: unknown, code: string): boolean {
   return cause instanceof Error && "code" in cause && cause.code === code;
 }
@@ -106,30 +104,6 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 export async function privateDirectory(path: string) {
   await mkdir(path, { recursive: true, mode: 0o700 });
   await chmod(path, 0o700);
-}
-
-export async function writePrivateFile(path: string, contents: string, mode = 0o600) {
-  const temporary = `${path}.${crypto.randomUUID()}.tmp`;
-
-  try {
-    const descriptor = await open(
-      temporary,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-      mode,
-    );
-
-    try {
-      await descriptor.writeFile(contents);
-      await descriptor.sync();
-    } finally {
-      await descriptor.close();
-    }
-
-    // Replacing a destination symlink changes the link itself, never its target.
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
 }
 
 export async function withManagementLock<T>(root: string, action: () => Promise<T>): Promise<T> {
@@ -197,26 +171,56 @@ export async function runningInstallation(root: string): Promise<Running | null>
   return running;
 }
 
-function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
+export function applicationEnvironment(installation: Installation): NodeJS.ProcessEnv {
+  const inherited = { ...process.env };
+  const saved = existsSync(installation.configFile) ? parseConfigurationValues(readFileSync(installation.configFile, "utf8")) : {};
+
+  if (saved.DOCUMENT_EXTRACTION_POSTGRES_URL || saved.DOCUMENT_EXTRACTION_S3_BUCKET) {
+    for (const key of Object.keys(dataConfigurationValues(inherited))) delete inherited[key];
+  }
+
+  for (const key of Object.keys(saved)) delete inherited[key];
+
   return {
-    ...process.env,
+    ...inherited,
     DOCUMENT_EXTRACTION_STATE_DIR: installation.state,
+    DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR: join(installation.root, "service-binaries"),
+    DOCUMENT_EXTRACTION_CONFIG_FILE: installation.configFile,
     DOCUMENT_EXTRACTION_ASSETS_DIR: join(installation.release, "frontend/dist"),
   };
 }
 
-export function runApplicationCommand(installation: Installation, script: string) {
+export function runApplicationCommand(
+  installation: Installation, script: string, args: string[] = [], environment = applicationEnvironment(installation),
+) {
   const result = spawnSync(
     installation.bun,
-    [`--env-file=${installation.configFile}`, join(installation.release, script)],
+    ["--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script), ...args],
     {
       cwd: installation.release,
-      env: applicationEnvironment(installation),
+      env: environment,
       stdio: "inherit",
     },
   );
 
   if (result.status !== 0) throw new Error(`Application check failed: ${script}`);
+}
+
+export function runServiceCommand(
+  installation: Installation,
+  command: "install" | "start" | "status" | "doctor",
+  args: string[] = [],
+) {
+  const result = spawnSync(installation.bun, [
+    "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/managedServices.ts"),
+    command, join(installation.root, "service-binaries"), ...args,
+  ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+  if (command === "status" && result.status === 3) return false;
+
+  if (result.status !== 0) throw new Error(`Managed services ${command} failed.`);
+
+  return true;
 }
 
 export function checkInstallationPrerequisites(installation: Installation) {
@@ -242,6 +246,23 @@ async function assertReady(origin: string) {
 
 export async function startInstallation(installation: Installation): Promise<Running> {
   const existing = await runningInstallation(installation.root);
+  runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
+
+  const managed = await installationManagedServices(installation);
+  const stoppedServices = managed.services.filter((service) => !managedServiceProcess(managed.state, service));
+
+  runServiceCommand(installation, "start");
+
+  try {
+    return await startApplication(installation);
+  } catch (error) {
+    if (!existing) await stopManagedServices(managed.state, stoppedServices);
+    throw error;
+  }
+}
+
+async function startApplication(installation: Installation): Promise<Running> {
+  const existing = await runningInstallation(installation.root);
 
   if (existing) {
     await assertReady(existing.origin);
@@ -249,7 +270,6 @@ export async function startInstallation(installation: Installation): Promise<Run
     return existing;
   }
 
-  runApplicationCommand(installation, "backend/src/checkConfiguration.ts");
   const server = join(installation.release, "backend/src/server.ts");
   const logPath = join(installation.root, "server.log");
 
@@ -262,7 +282,7 @@ export async function startInstallation(installation: Installation): Promise<Run
   let child: ReturnType<typeof spawn>;
 
   try {
-    child = spawn(installation.bun, [`--env-file=${installation.configFile}`, server], {
+    child = spawn(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server], {
       cwd: installation.release,
       env: applicationEnvironment(installation),
       detached: true,
@@ -292,10 +312,12 @@ export async function startInstallation(installation: Installation): Promise<Run
       if (match) {
         const readiness = JSON.parse(match[1]!);
 
-        if (!hasOrigin(readiness)) throw new Error("Server readiness message is invalid.");
+        if (!isReadiness(readiness)) throw new Error("Server readiness message is invalid.");
         const { origin } = readiness;
         await assertReady(origin);
         ready = { pid: child.pid!, server, origin };
+
+        if (readiness.drainTimeoutMs !== undefined) ready.drainTimeoutMs = readiness.drainTimeoutMs;
         await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(ready)}\n`);
         child.unref();
 
@@ -314,7 +336,13 @@ export async function startInstallation(installation: Installation): Promise<Run
   }
 }
 
-export async function stopInstallation(root: string) {
+export async function stopInstallation(root: string, state?: string, services?: readonly ManagedService[]) {
+  await stopApplication(root);
+
+  if (state) await stopManagedServices(state, services);
+}
+
+export async function stopApplication(root: string) {
   const running = await runningInstallation(root);
 
   if (!running) {
@@ -332,7 +360,9 @@ export async function stopInstallation(root: string) {
     return;
   }
 
-  for (let attempt = 0; attempt < 150; attempt += 1) {
+  const deadline = performance.now() + (running.drainTimeoutMs ?? 0) + 30_000;
+
+  while (performance.now() < deadline) {
     // Identity was verified before our only signal. Linux may clear argv while
     // exiting, so command text is no longer a reliable shutdown observation.
     if (processFinished(running.pid)) {
@@ -347,34 +377,38 @@ export async function stopInstallation(root: string) {
   throw new Error("Graceful shutdown is still pending; inspect the server log. No forced shutdown was performed.");
 }
 
-async function showMail(installation: Installation) {
-  const directory = join(installation.state, "mail");
+async function installationManagedServices(installation: Installation) {
+  const values = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
+  const chosen = (values.DOCUMENT_EXTRACTION_MANAGED_SERVICES ?? "").split(",");
 
-  const files = (await readdir(directory).catch(() => []))
-    .filter((file) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(file))
-    .sort();
+  return {
+    state: values.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR || installation.state,
+    services: (["postgres", "objects"] as const).filter((service) => chosen.includes(service)),
+  };
+}
 
-  const recent = files.slice(-2);
+async function runMoveDataCommand(installation: Installation, args: string[]) {
+  const script = "scripts/runInstallationDataCommand.ts";
+  const command = [join(installation.root, "installation.json"), "move-data"];
+  const environment = applicationEnvironment(installation);
+  const saved = parseConfigurationValues(await readFile(installation.configFile, "utf8"));
+  const configuration = readLocalConfiguration({ environment: { ...saved, ...environment } });
+  const id = crypto.randomUUID();
+  const servicesRoot = join(installation.state, "data-services");
+  const serviceState = join(servicesRoot, id);
 
-  const lines = (await Promise.all(recent.map((file) => readFile(join(directory, file), "utf8"))))
-    .join("\n")
-    .split("\n")
-    .filter(Boolean)
-    .slice(-10);
+  try {
+    const prepareDestination = !args.length && Boolean(configuration.machineAddress);
 
-  if (!lines.length) {
-    console.log("No captured local mail. Sign up first, or check your configured external mailbox.");
+    if (prepareDestination) {
+      await ensurePrivateStateDirectory(servicesRoot);
+      await ensurePrivateStateDirectory(serviceState);
+      await ensureServicesCa(serviceState);
+    }
 
-    return;
-  }
-
-  console.log("Recent local mail (private verification/reset links; do not share):");
-
-  for (const line of lines) {
-    const record = JSON.parse(line);
-
-    if (!isCapturedMail(record)) throw new Error("Captured mail record is invalid.");
-    console.log(`${record.occurred_at} | ${record.to} | ${record.subject}\n${record.action_url || "No action link"}`);
+    runApplicationCommand(installation, script, [...command, prepareDestination ? id : "", ...args], environment);
+  } finally {
+    if (!existsSync(join(serviceState, "services"))) await rm(serviceState, { force: true, recursive: true });
   }
 }
 
@@ -385,8 +419,12 @@ async function manage() {
   const root = resolve(rootArgument);
   const installation = parseInstallation(await readFile(join(root, "installation.json"), "utf8"));
 
+  if (["start", "doctor", "update"].includes(command) && await Bun.file(join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)).exists()) {
+    throw new Error(`A PostgreSQL upgrade was interrupted. See ${join(root, POSTGRES_UPGRADE_INCOMPLETE_FILE)} for the pre-upgrade export to restore.`);
+  }
+
   if (
-    (command === "start" || command === "doctor") &&
+    (command === "start" || command === "run" || command === "doctor") &&
     (await Bun.file(join(root, UPGRADE_INCOMPLETE_FILE)).exists())
   ) {
     throw new Error(
@@ -394,11 +432,34 @@ async function manage() {
     );
   }
 
-  if (command === "update") {
-    if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.-]+$/.test(args[0])))
-      throw new Error("Usage: document-extraction update [release-tag]");
+  if (command === "run" || command === "migrate") {
+    if (args.length) throw new Error(`Usage: document-extraction ${command}`);
 
-    if (await runningInstallation(root))
+    if (command === "run" && await runningInstallation(root))
+      throw new Error("The background application is already running. Stop it before running in the foreground.");
+
+    if (!process.execve) throw new Error("This Bun runtime cannot launch the application in the foreground.");
+    const script = command === "run" ? "backend/src/server.ts" : "backend/src/migrate.ts";
+    process.execve(installation.bun, [
+      installation.bun, "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script),
+    ], applicationEnvironment(installation));
+  }
+
+  if (command === "update") {
+    if (args.length === 1 && args[0] === "--finish-postgres-upgrade") {
+      await withManagementLock(root, async () => {
+        runApplicationCommand(installation, "scripts/installationPostgresUpgrade.ts", [join(root, "installation.json")]);
+      });
+
+      return;
+    }
+
+    if (args.length > 1 || (args[0] && !/^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/.test(args[0])))
+      throw new Error("Usage: document-extraction update [release-tag | --finish-postgres-upgrade]");
+
+    const managed = await installationManagedServices(installation);
+
+    if (await runningInstallation(root) || managed.services.some((service) => managedServiceProcess(managed.state, service)))
       throw new Error("Stop the application before updating: document-extraction stop");
 
     const result = spawnSync(
@@ -415,6 +476,7 @@ async function manage() {
         resolve(installation.configFile, ".."),
         "--state-dir",
         installation.state,
+        ...(installation.provisioned ? ["--non-interactive", "--no-start"] : []),
       ],
       { stdio: "inherit" },
     );
@@ -427,28 +489,32 @@ async function manage() {
   if (command === "storage") {
     const [action, ...flags] = args;
 
-    if (action !== "configure" || flags.some((flag) => flag !== "--confirm-unversioned-bucket")) {
-      throw new Error("Usage: document-extraction storage configure [--confirm-unversioned-bucket]");
+    if (action !== "configure" || flags.length) {
+      throw new Error("Usage: document-extraction storage configure");
     }
 
-    await withManagementLock(root, async () => {
-      // Checks run against a stopped application so dependencies cannot change before restart.
-      if (await runningInstallation(root))
-        throw new Error("Stop the application before configuring storage: document-extraction stop");
+    runApplicationCommand(installation, "scripts/sourceStorageSetup.ts");
 
-      // The launcher copy of this file stands alone; storage setup runs from the installed release.
-      const result = spawnSync(
-        installation.bun,
-        [join(installation.release, "scripts/sourceStorageSetup.ts"), root, ...flags],
-        {
-          cwd: installation.release,
-          env: applicationEnvironment(installation),
-          stdio: "inherit",
-        },
-      );
+    return;
+  }
 
-      process.exitCode = result.status ?? 1;
-    });
+  if (command === "rotate-ca") {
+    const child = spawn(installation.bun, [
+      "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/rotateServicesCa.ts"), ...args,
+    ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+    const interrupt = () => child.kill("SIGINT");
+    const terminate = () => child.kill("SIGTERM");
+    process.once("SIGINT", interrupt);
+    process.once("SIGTERM", terminate);
+
+    try {
+      const [status, signal] = await once(child, "exit");
+      process.exitCode = status ?? (signal === "SIGINT" ? 130 : 143);
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", terminate);
+    }
 
     return;
   }
@@ -458,12 +524,53 @@ async function manage() {
       case "start":
         console.log(`Application ready: ${(await startInstallation(installation)).origin}`);
         break;
-      case "stop":
-        await stopInstallation(root);
-        console.log("Application stopped.");
+      case "stop": {
+        const managed = await installationManagedServices(installation);
+
+        await stopInstallation(root, managed.state, managed.services);
+        console.log("Application and managed services stopped.");
+        break;
+      }
+
+      case "add-machine": {
+        if (args[0] === "--help") {
+          console.log("Usage: document-extraction add-machine [--file PATH]");
+          break;
+        }
+
+        if (args[0] === "--file" && args[1]) args[1] = resolve(args[1]);
+
+        const command = spawn(installation.bun, [
+          "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, "scripts/addMachine.ts"),
+          root, JSON.stringify(Object.keys(process.env)), ...args,
+        ], { cwd: installation.release, env: applicationEnvironment(installation), stdio: "inherit" });
+
+        const [status] = await once(command, "exit");
+
+        if (status !== 0) throw new Error("Could not add a machine.");
+        break;
+      }
+
+      case "leave":
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["check-leave", (await runningInstallation(root))?.origin ?? "", ...args]);
+        await stopApplication(root);
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["leave"]);
+        console.log("Application left the installation.");
+        break;
+      case "remove-machine":
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["remove", ...args]);
         break;
       case "status": {
+        if (installation.provisioned) {
+          runApplicationCommand(installation, "scripts/machineRegistry.ts", ["status"]);
+          break;
+        }
+
         const running = await runningInstallation(root);
+
+        if (runServiceCommand(installation, "status")) {
+          runApplicationCommand(installation, "scripts/machineRegistry.ts", ["status"]);
+        } else process.exitCode = 3;
 
         if (running) console.log(`Running: ${running.origin} (PID ${running.pid})`);
         else {
@@ -476,6 +583,8 @@ async function manage() {
 
       case "doctor": {
         checkInstallationPrerequisites(installation);
+        runServiceCommand(installation, "doctor");
+        runApplicationCommand(installation, "scripts/machineRegistry.ts", ["export-health"]);
         const running = await runningInstallation(root);
 
         if (running) await assertReady(running.origin);
@@ -485,11 +594,22 @@ async function manage() {
         break;
       }
 
+      case "move-data":
+        await runMoveDataCommand(installation, args);
+        break;
+      case "export":
+      case "recovery-kit":
+        runApplicationCommand(installation, "scripts/runInstallationDataCommand.ts", [join(root, "installation.json"), command, "", ...args]);
+        break;
       case "mail":
-        await showMail(installation);
+        runApplicationCommand(installation, "backend/src/showCapturedMail.ts");
+        break;
+      case "config":
+        if (args[0] !== "set") throw new Error("Usage: document-extraction config set NAME=value [NAME=value ...]");
+        runApplicationCommand(installation, "backend/src/setInstallationSettings.ts", args.slice(1));
         break;
       default:
-        throw new Error("Commands: start, stop, status, doctor, mail, update [release-tag], storage configure");
+        throw new Error("Commands: start, run, stop, status, migrate, add-machine, leave, remove-machine <id>, rotate-ca, doctor, mail, config set, update [release-tag | --finish-postgres-upgrade], storage configure, export --output FILE, export schedule, recovery-kit, move-data [--finish]");
     }
   });
 }

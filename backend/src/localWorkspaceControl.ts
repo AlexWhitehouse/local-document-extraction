@@ -1,4 +1,4 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceDeletionLease } from "./postgresConnection";
 import { createHash } from "node:crypto";
 
 import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";
@@ -91,219 +91,242 @@ export type InvitationEmailAttempt = {
 };
 
 export type LocalWorkspaceControl = {
-  invitationEmailAttempts(invitationId: string, workspaceId: string, actorUserId: string, recentCutoffMs: number): InvitationEmailAttempt[];
-  recordInvitationEmailAttempt(input: InvitationEmailAttempt): void;
-  refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): LocalWorkspaceInvitation;
-  canCreateWorkspaces(userId: string): boolean;
-  acceptInvitation(input: { invitationId: string; userId: string; userEmail: string }): {
+  invitationEmailAttempts(invitationId: string, workspaceId: string, recentCutoffMs: number): Promise<InvitationEmailAttempt[]>;
+  invitationEmailActorLimitAttempt(actorUserId: string, recentCutoffMs: number): Promise<string | null>;
+  recordInvitationEmailAttempt(input: InvitationEmailAttempt): Promise<void>;
+  refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<LocalWorkspaceInvitation>;
+  canCreateWorkspaces(userId: string): Promise<boolean>;
+  acceptInvitation(input: { invitationId: string; userId: string; userEmail: string }): Promise<{
     ok: true;
     workspace_id: string;
     role: "owner" | "admin" | "member";
-  };
+  }>;
   applyWorkspaceMemberAction(input: {
     workspaceId: string;
     actorUserId: string;
     targetUserId: string;
     action: string;
-  }): LocalWorkspaceMemberActionResult;
-  assertWorkspaceDeletion(input: { workspaceId: string; userId: string }): void;
-  authorizeApiKey(input: { apiKey: string }): LocalApiKeyWorkspace | null;
+  }): Promise<LocalWorkspaceMemberActionResult>;
+  assertWorkspaceDeletion(input: { workspaceId: string; userId: string }): Promise<void>;
+  authorizeApiKey(input: { apiKey: string }): Promise<LocalApiKeyWorkspace | null>;
   createInvitation(input: {
     workspaceId: string;
     inviterUserId: string;
     email: string;
     role?: string;
-  }): LocalWorkspaceInvitation;
-  cancelInvitation(input: { workspaceId: string; invitationId: string; userId: string }): {
+  }): Promise<LocalWorkspaceInvitation>;
+  cancelInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<{
     ok: true;
     invitation_id: string;
     status: "cancelled";
-  };
-  completeWorkspaceDeletionIntent(input: { workspaceId: string }): void;
-  declineInvitation(input: { invitationId: string; userEmail: string }): {
+  }>;
+  completeWorkspaceDeletionIntent(input: { workspaceId: string }): Promise<void>;
+  declineInvitation(input: { invitationId: string; userEmail: string }): Promise<{
     ok: true;
     invitation_id: string;
     status: "cancelled";
-  };
-  completeStarterTemplateBootstrap(input: { workspaceId: string }): void;
-  createWorkspace(input: { userId: string; name?: string }): CreatedLocalWorkspace;
-  deleteWorkspace(input: { workspaceId: string; userId: string }): void;
-  revokeWorkspaceForDeletion(input: { workspaceId: string }): boolean;
-  getAcceptedWorkspaceContext(input: { workspaceId: string; userId: string }): LocalWorkspace | null;
-  hasPendingStarterTemplateBootstrap(input: { workspaceId: string }): boolean;
-  listPendingInvitations(input: { email: string }): LocalWorkspaceInvitation[];
-  leaveWorkspace(input: { workspaceId: string; userId: string; userName?: string | null }): LocalWorkspaceLeaveResult;
-  listWorkspaceInvitations(input: { workspaceId: string; userId: string }): LocalWorkspaceInvitation[];
-  listWorkspaceUsers(input: { workspaceId: string; userId: string }): LocalWorkspaceMember[];
-  listWorkspaceDeletionIntents(): string[];
-  recordWorkspaceDeletionIntent(input: { workspaceId: string }): void;
-  listAcceptedWorkspaces(input: { userId: string; userName?: string | null }): LocalWorkspace[];
-  renameWorkspace(input: { workspaceId: string; userId: string; name: string }): { workspace_id: string; name: string };
-  setWorkspaceSourceRetention(input: { workspaceId: string; userId: string; disabled: boolean }): {
+  }>;
+  completeStarterTemplateBootstrap(input: { workspaceId: string }): Promise<void>;
+  createWorkspace(input: { userId: string; name?: string }): Promise<CreatedLocalWorkspace>;
+  deleteWorkspace(input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void>;
+  revokeWorkspaceForDeletion(input: { workspaceId: string; lease?: PostgresWorkspaceDeletionLease }): Promise<boolean>;
+  getAcceptedWorkspaceContext(input: { workspaceId: string; userId: string }): Promise<LocalWorkspace | null>;
+  hasPendingStarterTemplateBootstrap(input: { workspaceId: string }): Promise<boolean>;
+  listPendingInvitations(input: { email: string }): Promise<LocalWorkspaceInvitation[]>;
+  leaveWorkspace(input: { workspaceId: string; userId: string; userName?: string | null }): Promise<LocalWorkspaceLeaveResult>;
+  listWorkspaceInvitations(input: { workspaceId: string; userId: string }): Promise<LocalWorkspaceInvitation[]>;
+  listWorkspaceUsers(input: { workspaceId: string; userId: string }): Promise<LocalWorkspaceMember[]>;
+  listWorkspaceDeletionIntents(): Promise<string[]>;
+  recordWorkspaceDeletionIntent(input: { workspaceId: string }): Promise<void>;
+  listAcceptedWorkspaces(input: { userId: string; userName?: string | null; readOnly?: boolean }): Promise<LocalWorkspace[]>;
+  renameWorkspace(input: { workspaceId: string; userId: string; name: string }): Promise<{ workspace_id: string; name: string }>;
+  setWorkspaceSourceRetention(input: { workspaceId: string; userId: string; disabled: boolean }): Promise<{
     workspace_id: string;
     source_retention_disabled: boolean;
-  };
-  rotateApiKey(input: { workspaceId: string; userId: string }): {
+  }>;
+  rotateApiKey(input: { workspaceId: string; userId: string }): Promise<{
     workspace_id: string;
     api_key: string;
     has_api_key: true;
     rotated_at: string;
-  };
-  workspaceExists(input: { workspaceId: string }): boolean;
+  }>;
+  workspaceExists(input: { workspaceId: string }): Promise<boolean>;
 };
 
-export function createLocalWorkspaceControl(database: Database, settings: { signupEnabled?: boolean; adminEmails?: string[]; baseURL?: string } = {}): LocalWorkspaceControl {
-  const access = createLocalAccountAccess(database, settings);
-  database.exec("PRAGMA foreign_keys = ON;");
-  database.exec(CONTROL_SCHEMA);
-  ensureControlSchemaColumns(database);
+/** Serialize rare membership changes so an owner transfer, leave, and delete see consistent roles. */
+function changeWorkspaceControl<T>(database: PostgresDatabase, work: (database: PostgresDatabase) => Promise<T>): Promise<T> {
+  return database.transaction(async (connection) => {
+    await connection.get("SELECT pg_advisory_xact_lock(114758413, 2)");
 
-  const decorate = (invitation: WorkspaceInvitationRow) => invitationEmailFields(database, invitation, settings.baseURL ?? "http://127.0.0.1:8787");
+    return work(connection);
+  });
+}
+
+export function createLocalWorkspaceControl(database: PostgresDatabase, settings: { signupEnabled?: boolean; adminEmails?: string[]; baseURL?: string } = {}): LocalWorkspaceControl {
+  const access = createLocalAccountAccess(database, settings);
+
+  const scoped = (input: { workspaceId: string }) => database.forWorkspace(input.workspaceId);
+
+  const decorate = async (invitation: WorkspaceInvitationRow) =>
+    invitationEmailFields(database.forWorkspace(invitation.workspace_id), invitation, settings.baseURL ?? "http://127.0.0.1:8787");
+
+  async function forInvitation<T>(invitationId: string, work: (database: PostgresDatabase) => Promise<T>): Promise<T> {
+    const scope = await database.get<{ workspace_id: string | null }>("SELECT workspace_invitation_scope($1) AS workspace_id", invitationId);
+
+    if (!scope?.workspace_id) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
+
+    return changeWorkspaceControl(database.forWorkspace(scope.workspace_id), work);
+  }
 
   return {
-    invitationEmailAttempts: (invitationId, workspaceId, actorUserId, recentCutoffMs) => {
-      const cutoff = new Date(recentCutoffMs).toISOString();
+    invitationEmailAttempts: (invitationId, workspaceId, recentCutoffMs) =>
+      database.forWorkspace(workspaceId).all<InvitationEmailAttempt>(`SELECT * FROM workspace_invitation_email_attempts
+        WHERE invitation_id = $1 OR attempted_at > $2 ORDER BY attempted_at`, invitationId, new Date(recentCutoffMs).toISOString()),
+    invitationEmailActorLimitAttempt: async (actorUserId, recentCutoffMs) => {
+      const threshold = await database.get<{ attempted_at: string }>(`
+        SELECT attempted_at FROM (
+          SELECT attempted_at, SUM(attempts) OVER (ORDER BY attempted_at DESC) AS total
+          FROM actor_invitation_email_quota WHERE actor_user_id = $1 AND attempted_at > $2
+        ) AS quota WHERE total >= 50 ORDER BY attempted_at DESC LIMIT 1
+      `, actorUserId, new Date(recentCutoffMs).toISOString());
 
-      return database.query<InvitationEmailAttempt, SQLQueryBindings[]>(`
-        SELECT * FROM workspace_invitation_email_attempts
-        WHERE invitation_id = ? OR (workspace_id = ? AND attempted_at > ?) OR (actor_user_id = ? AND attempted_at > ?)
-        ORDER BY attempted_at
-      `).all(invitationId, workspaceId, cutoff, actorUserId, cutoff);
+      return threshold?.attempted_at ?? null;
     },
-    recordInvitationEmailAttempt: (input) => {
-      database.query("DELETE FROM workspace_invitation_email_attempts WHERE id IN (SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < ? ORDER BY attempted_at LIMIT 500)").run(new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString());
-      database.query("INSERT INTO workspace_invitation_email_attempts (id, workspace_id, invitation_id, actor_user_id, trigger, outcome, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET outcome = excluded.outcome").run(input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
-    },
-    refreshInvitation: (input) => decorate(refreshInvitation(database, input)),
+    recordInvitationEmailAttempt: (input) => database.forWorkspace(input.workspace_id).transaction(async (attempts) => {
+      const cutoff = new Date(Date.now() - INVITATION_EMAIL_ATTEMPT_RETENTION_MS).toISOString();
+      await attempts.run(`DELETE FROM workspace_invitation_email_attempts WHERE id IN (
+        SELECT id FROM workspace_invitation_email_attempts WHERE attempted_at < $1 ORDER BY attempted_at LIMIT 500
+      )`, cutoff);
+
+      const inserted = await attempts.run(`INSERT INTO workspace_invitation_email_attempts
+        (id, workspace_id, invitation_id, actor_user_id, "trigger", outcome, attempted_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT(id) DO NOTHING
+      `, input.id, input.workspace_id, input.invitation_id, input.actor_user_id, input.trigger, input.outcome, input.attempted_at);
+
+      if (!inserted) {
+        await attempts.run("UPDATE workspace_invitation_email_attempts SET outcome = $1 WHERE id = $2", input.outcome, input.id);
+      } else if (input.outcome !== "rate_limited") {
+        await attempts.run(`INSERT INTO actor_invitation_email_quota (actor_user_id, attempted_at, attempts)
+          VALUES ($1, $2, 1) ON CONFLICT (actor_user_id, attempted_at) DO UPDATE
+          SET attempts = actor_invitation_email_quota.attempts + 1
+        `, input.actor_user_id, input.attempted_at);
+        await attempts.run(`DELETE FROM actor_invitation_email_quota WHERE (actor_user_id, attempted_at) IN (
+          SELECT actor_user_id, attempted_at FROM actor_invitation_email_quota WHERE attempted_at < $1 ORDER BY attempted_at LIMIT 500
+        )`, new Date(Date.now() - 24 * 60 * 60_000).toISOString());
+      }
+    }),
+    refreshInvitation: (input) => changeWorkspaceControl(scoped(input), async (connection) => decorate(await refreshInvitation(connection, input))),
     canCreateWorkspaces: access.canCreateWorkspaces,
-    acceptInvitation: (input) => acceptInvitation(database, input),
-    applyWorkspaceMemberAction: (input) => applyWorkspaceMemberAction(database, input),
-    assertWorkspaceDeletion: (input) => assertWorkspaceDeletion(database, input),
+    acceptInvitation: (input) => forInvitation(input.invitationId, (connection) => acceptInvitation(connection, input)),
+    applyWorkspaceMemberAction: (input) => changeWorkspaceControl(scoped(input), (connection) => applyWorkspaceMemberAction(connection, input)),
+    assertWorkspaceDeletion: (input) => assertWorkspaceDeletion(scoped(input), input),
     authorizeApiKey: (input) => authorizeApiKey(database, input),
-    createInvitation: (input) => decorate(createInvitation(database, input)),
-    cancelInvitation: (input) => cancelInvitation(database, input),
-    completeWorkspaceDeletionIntent: (input) => {
-      database.query("DELETE FROM workspace_deletion_intents WHERE workspace_id = ?").run(input.workspaceId);
+    createInvitation: (input) => changeWorkspaceControl(scoped(input), async (connection) => decorate(await createInvitation(connection, input))),
+    cancelInvitation: (input) => changeWorkspaceControl(scoped(input), (connection) => cancelInvitation(connection, input)),
+    completeWorkspaceDeletionIntent: async (input) => {
+      await scoped(input).run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", input.workspaceId);
     },
-    declineInvitation: (input) => declineInvitation(database, input),
-    completeStarterTemplateBootstrap: (input) => {
-      database.query("DELETE FROM workspace_product_bootstraps WHERE workspace_id = ?").run(input.workspaceId);
+    declineInvitation: (input) => forInvitation(input.invitationId, (connection) => declineInvitation(connection, input)),
+    completeStarterTemplateBootstrap: async (input) => {
+      await scoped(input).run("DELETE FROM workspace_product_bootstraps WHERE workspace_id = $1", input.workspaceId);
     },
-    createWorkspace: (input) => {
-      if (!access.canCreateWorkspaces(input.userId)) throw new LocalWorkspaceControlError("workspace_creation_restricted", "Only installation admins can create workspaces.");
+    createWorkspace: async (input) => {
+      if (!await access.canCreateWorkspaces(input.userId)) throw new LocalWorkspaceControlError("workspace_creation_restricted", "Only installation admins can create workspaces.");
 
-      return createWorkspace(database, input);
+      return await createWorkspace(database, input);
     },
-    deleteWorkspace: (input) => deleteWorkspace(database, input),
-    revokeWorkspaceForDeletion: (input) => revokeWorkspaceForDeletion(database, input),
-    getAcceptedWorkspaceContext: (input) => getAcceptedWorkspaceContext(database, input),
-    hasPendingStarterTemplateBootstrap: (input) =>
+    deleteWorkspace: (input) => changeWorkspaceControl(scoped(input), (connection) => deleteWorkspace(connection, input)),
+    revokeWorkspaceForDeletion: (input) => changeWorkspaceControl(scoped(input), async (connection) => {
+      if (input.lease) await lockPostgresWorkspaceDeletionLease(connection, input.workspaceId, input.lease);
+
+      return revokeWorkspaceForDeletion(connection, input);
+    }),
+    getAcceptedWorkspaceContext: (input) => getAcceptedWorkspaceContext(scoped(input), input),
+    hasPendingStarterTemplateBootstrap: async (input) =>
       Boolean(
-        database
-          .query("SELECT 1 FROM workspace_product_bootstraps WHERE workspace_id = ? LIMIT 1")
-          .get(input.workspaceId),
+        await scoped(input).get("SELECT 1 FROM workspace_product_bootstraps WHERE workspace_id = $1 LIMIT 1", input.workspaceId),
       ),
-    listPendingInvitations: (input) => listAvailableWorkspaceInvitations(database, input.email).map(decorate),
-    leaveWorkspace: (input) => leaveWorkspace(database, input, access.canCreateWorkspaces(input.userId)),
-    listWorkspaceInvitations: (input) => listWorkspaceInvitations(database, input).map(decorate),
-    listWorkspaceUsers: (input) => listWorkspaceUsers(database, input),
-    listWorkspaceDeletionIntents: () =>
-      database
-        .query<{ workspace_id: string }, SQLQueryBindings[]>(
-          "SELECT workspace_id FROM workspace_deletion_intents ORDER BY requested_at ASC, workspace_id ASC",
-        )
-        .all()
+    listPendingInvitations: async (input) => Promise.all((await listAvailableWorkspaceInvitations(database, input.email)).map(decorate)),
+    leaveWorkspace: (input) => changeWorkspaceControl(database, async (connection) => leaveWorkspace(connection, input, await access.canCreateWorkspaces(input.userId))),
+    listWorkspaceInvitations: async (input) => Promise.all((await listWorkspaceInvitations(scoped(input), input)).map(decorate)),
+    listWorkspaceUsers: (input) => listWorkspaceUsers(scoped(input), input),
+    listWorkspaceDeletionIntents: async () =>
+      (await database.all<{ workspace_id: string }>("SELECT workspace_id FROM list_pending_workspace_deletions()"))
         .map((row) => row.workspace_id),
-    recordWorkspaceDeletionIntent: (input) => {
-      database
-        .query("INSERT OR IGNORE INTO workspace_deletion_intents (workspace_id, requested_at) VALUES (?, ?)")
-        .run(input.workspaceId, nowIso());
-    },
-    listAcceptedWorkspaces: (input) => {
-      if (access.canCreateWorkspaces(input.userId)) return listAcceptedWorkspaces(database, input);
+    recordWorkspaceDeletionIntent: (input) => scoped(input).transaction(async (tx) => {
+      await recordWorkspaceDeletionIntent(tx, input.workspaceId);
+    }),
+    listAcceptedWorkspaces: async (input) => {
+      const memberships = await listMembershipWorkspaces(database, input.userId);
 
-      return database.transaction(() => {
-        const existing = listMembershipWorkspaces(database, input.userId);
+      if (input.readOnly || memberships.length) return memberships;
+
+      return changeWorkspaceControl(database, async (database) => {
+        if (await access.canCreateWorkspaces(input.userId)) return listAcceptedWorkspaces(database, input);
+        const existing = await listMembershipWorkspaces(database, input.userId);
 
         if (existing.length) return existing;
-        const user = database.query<{ email: string }, [string]>("SELECT email FROM user WHERE id = ?").get(input.userId);
+        const user = await database.get<{ email: string }>("SELECT email FROM \"user\" WHERE id = $1", input.userId);
 
         if (user) {
-          for (const invitation of listAvailableWorkspaceInvitations(database, user.email)) {
-            acceptInvitation(database, { invitationId: invitation.id, userId: input.userId, userEmail: user.email });
+          for (const invitation of await listAvailableWorkspaceInvitations(database, user.email)) {
+            await acceptInvitation(database.forWorkspace(invitation.workspace_id), { invitationId: invitation.id, userId: input.userId, userEmail: user.email });
           }
         }
 
-        return listMembershipWorkspaces(database, input.userId);
-      }).immediate();
+        return await listMembershipWorkspaces(database, input.userId);
+      });
     },
-    renameWorkspace: (input) => renameWorkspace(database, input),
-    setWorkspaceSourceRetention: (input) => setWorkspaceSourceRetention(database, input),
-    rotateApiKey: (input) => rotateApiKey(database, input),
-    workspaceExists: (input) =>
-      Boolean(database.query("SELECT 1 FROM workspaces WHERE id = ? LIMIT 1").get(input.workspaceId)),
+    renameWorkspace: (input) => changeWorkspaceControl(scoped(input), (connection) => renameWorkspace(connection, input)),
+    setWorkspaceSourceRetention: (input) => changeWorkspaceControl(scoped(input), (connection) => setWorkspaceSourceRetention(connection, input)),
+    rotateApiKey: (input) => changeWorkspaceControl(scoped(input), (connection) => rotateApiKey(connection, input)),
+    workspaceExists: async (input) =>
+      Boolean(await scoped(input).get("SELECT 1 FROM workspaces WHERE id = $1 LIMIT 1", input.workspaceId)),
   };
 }
 
 type CancelInvitationResult = { ok: true; invitation_id: string; status: "cancelled" };
 
-function cancelInvitation(
-  database: Database,
+async function cancelInvitation(
+  database: PostgresDatabase,
   input: { workspaceId: string; invitationId: string; userId: string },
-): CancelInvitationResult {
-  requireManager(database, input.workspaceId, input.userId, "Only owners/admins can manage invitations");
+): Promise<CancelInvitationResult> {
+  await requireManager(database, input.workspaceId, input.userId, "Only owners/admins can manage invitations");
 
-  const invitation = database
-    .query("SELECT id FROM workspace_invitations WHERE id = ? AND workspace_id = ? AND status = 'pending' LIMIT 1")
-    .get(input.invitationId, input.workspaceId);
+  const invitation = await database.get("SELECT id FROM workspace_invitations WHERE id = $1 AND workspace_id = $2 AND status = 'pending' LIMIT 1", input.invitationId, input.workspaceId);
 
   if (!invitation) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
-  database
-    .query("UPDATE workspace_invitations SET status = 'cancelled', updated_at = ? WHERE id = ?")
-    .run(nowIso(), input.invitationId);
+  await database.run("UPDATE workspace_invitations SET status = 'cancelled', updated_at = $1 WHERE id = $2", nowIso(), input.invitationId);
 
   return { ok: true, invitation_id: input.invitationId, status: "cancelled" };
 }
 
 type DeclineInvitationResult = { ok: true; invitation_id: string; status: "cancelled" };
 
-function declineInvitation(
-  database: Database,
+async function declineInvitation(
+  database: PostgresDatabase,
   input: { invitationId: string; userEmail: string },
-): DeclineInvitationResult {
-  const invitation = database
-    .query<{ id: string; email: string; status: string }, SQLQueryBindings[]>(
-      "SELECT id, email, status FROM workspace_invitations WHERE id = ? LIMIT 1",
-    )
-    .get(input.invitationId);
+): Promise<DeclineInvitationResult> {
+  const invitation = await database.get<{ id: string; email: string; status: string }>("SELECT id, email, status FROM workspace_invitations WHERE id = $1 LIMIT 1", input.invitationId);
 
   if (!invitation || invitation.status !== "pending")
     throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
   if (normalizeInvitationEmail(invitation.email) !== normalizeInvitationEmail(input.userEmail))
     throw new LocalWorkspaceControlError("forbidden", "This invitation is for a different email address");
-  database
-    .query("UPDATE workspace_invitations SET status = 'cancelled', updated_at = ? WHERE id = ?")
-    .run(nowIso(), input.invitationId);
+  await database.run("UPDATE workspace_invitations SET status = 'cancelled', updated_at = $1 WHERE id = $2", nowIso(), input.invitationId);
 
   return { ok: true, invitation_id: input.invitationId, status: "cancelled" };
 }
 
 type AcceptInvitationResult = { ok: true; workspace_id: string; role: "owner" | "admin" | "member" };
 
-function acceptInvitation(
-  database: Database,
+async function acceptInvitation(
+  database: PostgresDatabase,
   input: { invitationId: string; userId: string; userEmail: string },
-): AcceptInvitationResult {
-  const invitation = database
-    .query<
-      { workspace_id: string; email: string; role: "admin" | "member"; status: string; expires_at: string },
-      SQLQueryBindings[]
-    >(
-      `SELECT id, workspace_id, email, role, status, expires_at
-     FROM workspace_invitations WHERE id = ? LIMIT 1`,
-    )
-    .get(input.invitationId);
+): Promise<AcceptInvitationResult> {
+  const invitation = await database.get<{ workspace_id: string; email: string; role: "admin" | "member"; status: string; expires_at: string }>(`SELECT id, workspace_id, email, role, status, expires_at
+     FROM workspace_invitations WHERE id = $1 LIMIT 1`, input.invitationId);
 
   if (!invitation || invitation.status !== "pending") {
     throw new LocalWorkspaceControlError("not_found", "Invitation not found");
@@ -317,93 +340,69 @@ function acceptInvitation(
   }
 
   const now = nowIso();
-  const existingMembership = getMembership(database, invitation.workspace_id, input.userId);
+  const existingMembership = await getMembership(database, invitation.workspace_id, input.userId);
 
-  const accept = database.transaction(() => {
+  await database.transaction(async (database) => {
     if (!existingMembership) {
-      database
-        .query(
-          `INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at)
-         VALUES (?, ?, ?, ?)`,
-        )
-        .run(invitation.workspace_id, input.userId, invitation.role, now);
+      await database.run(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, $4)`, invitation.workspace_id, input.userId, invitation.role, now);
     }
 
-    database
-      .query(
-        `UPDATE workspace_invitations SET status = 'accepted', accepted_by_user_id = ?, updated_at = ? WHERE id = ?`,
-      )
-      .run(input.userId, now, input.invitationId);
+    await database.run(`UPDATE workspace_invitations SET status = 'accepted', accepted_by_user_id = $1, updated_at = $2 WHERE id = $3`, input.userId, now, input.invitationId);
   });
-
-  accept();
 
   return { ok: true, workspace_id: invitation.workspace_id, role: existingMembership?.role ?? invitation.role };
 }
 
-function createInvitation(
-  database: Database,
+async function createInvitation(
+  database: PostgresDatabase,
   input: { workspaceId: string; inviterUserId: string; email: string; role?: string },
-): WorkspaceInvitationRow {
-  requireManager(database, input.workspaceId, input.inviterUserId, "Only owners/admins can invite users");
+): Promise<WorkspaceInvitationRow> {
+  await requireManager(database, input.workspaceId, input.inviterUserId, "Only owners/admins can invite users");
   const email = normalizeInvitationEmail(input.email);
 
   if (!email) {
     throw new LocalWorkspaceControlError("not_found", "Invitation email is required");
   }
 
-  const existingMember = database
-    .query(
-      `SELECT 1 FROM workspace_memberships m JOIN user u ON u.id = m.user_id
-     WHERE m.workspace_id = ? AND lower(u.email) = ? LIMIT 1`,
-    )
-    .get(input.workspaceId, email);
+  const existingMember = await database.get(`SELECT 1 FROM workspace_memberships m JOIN "user" u ON u.id = m.user_id
+     WHERE m.workspace_id = $1 AND lower(u.email) = $2 LIMIT 1`, input.workspaceId, email);
 
-  const existingInvitation = hasAvailableWorkspaceInvitation(database, email, { workspaceId: input.workspaceId });
+  const existingInvitation = await hasAvailableWorkspaceInvitation(database, email, { workspaceId: input.workspaceId });
 
   if (existingMember || existingInvitation) {
     throw new LocalWorkspaceControlError("invite_exists", "A pending invitation already exists for this user");
   }
 
-  database.query("UPDATE workspace_invitations SET status = 'cancelled', updated_at = ? WHERE workspace_id = ? AND email = ? AND status = 'pending' AND expires_at <= ?").run(nowIso(), input.workspaceId, email, nowIso());
+  await database.run("UPDATE workspace_invitations SET status = 'cancelled', updated_at = $1 WHERE workspace_id = $2 AND email = $3 AND status = 'pending' AND expires_at <= $4", nowIso(), input.workspaceId, email, nowIso());
 
   const id = newId("invite");
   const createdAt = nowIso();
   const expiresAt = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   const role = input.role === "admin" ? "admin" : "member";
-  database
-    .query(
-      `INSERT INTO workspace_invitations (id, workspace_id, email, role, status, invited_by_user_id, accepted_by_user_id, created_at, updated_at, expires_at)
-     VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)`,
-    )
-    .run(id, input.workspaceId, email, role, input.inviterUserId, createdAt, createdAt, expiresAt);
+  await database.run(`INSERT INTO workspace_invitations (id, workspace_id, email, role, status, invited_by_user_id, accepted_by_user_id, created_at, updated_at, expires_at)
+     VALUES ($1, $2, $3, $4, 'pending', $5, NULL, $6, $7, $8)`, id, input.workspaceId, email, role, input.inviterUserId, createdAt, createdAt, expiresAt);
 
-  return database
-    .query<WorkspaceInvitationRow, SQLQueryBindings[]>(INVITATION_SELECT + " WHERE i.id = ? LIMIT 1")
-    .get(id)!;
+  return (await database.get<WorkspaceInvitationRow>(INVITATION_SELECT + " WHERE i.id = $1 LIMIT 1", id))!;
 }
 
-function listWorkspaceInvitations(
-  database: Database,
+async function listWorkspaceInvitations(
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string },
-): WorkspaceInvitationRow[] {
-  requireManager(database, input.workspaceId, input.userId, "Only owners/admins can manage invitations");
+): Promise<WorkspaceInvitationRow[]> {
+  await requireManager(database, input.workspaceId, input.userId, "Only owners/admins can manage invitations");
 
-  return database
-    .query<WorkspaceInvitationRow, SQLQueryBindings[]>(
-      INVITATION_SELECT +
-        " WHERE i.workspace_id = ? AND i.status = 'pending' ORDER BY i.updated_at DESC",
-    )
-    .all(input.workspaceId);
+  return await database.all<WorkspaceInvitationRow>(INVITATION_SELECT +
+        " WHERE i.workspace_id = $1 AND i.status = 'pending' ORDER BY i.updated_at DESC", input.workspaceId);
 }
 
 function leaveWorkspace(
-  database: Database,
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string; userName?: string | null },
   canCreateWorkspaces: boolean,
-): LocalWorkspaceLeaveResult {
-  const leave = database.transaction(() => {
-    const membership = getMembership(database, input.workspaceId, input.userId);
+): Promise<LocalWorkspaceLeaveResult> {
+  return database.transaction(async (database) => {
+    const membership = await getMembership(database.forWorkspace(input.workspaceId), input.workspaceId, input.userId);
 
     if (!membership) {
       throw new LocalWorkspaceControlError("not_found", "Workspace not found");
@@ -413,7 +412,7 @@ function leaveWorkspace(
       throw new LocalWorkspaceControlError("forbidden", "Workspace owners cannot leave their workspace");
     }
 
-    const acceptedWorkspaces = listMembershipWorkspaces(database, input.userId);
+    const acceptedWorkspaces = await listMembershipWorkspaces(database, input.userId);
 
     if (acceptedWorkspaces.length <= 1 && !canCreateWorkspaces) {
       throw new LocalWorkspaceControlError("last_workspace", "You cannot leave your last workspace. Ask a workspace admin for an invitation to another workspace.");
@@ -421,23 +420,21 @@ function leaveWorkspace(
 
     const replacementWorkspace =
       acceptedWorkspaces.length <= 1
-        ? createWorkspaceRecord(database, {
+        ? await createWorkspaceRecord(database, {
             userId: input.userId,
             name: `${normalizedUserName(input.userName)} Workspace`,
             bootstrapProductData: true,
           })
         : null;
 
-    database
-      .query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
-      .run(input.workspaceId, input.userId);
+    await database.forWorkspace(input.workspaceId).run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", input.workspaceId, input.userId);
 
     const nextWorkspace = replacementWorkspace
-      ? getAcceptedWorkspaceContext(database, {
+      ? (await getAcceptedWorkspaceContext(database.forWorkspace(replacementWorkspace.workspace_id), {
           workspaceId: replacementWorkspace.workspace_id,
           userId: input.userId,
-        })!
-      : listMembershipWorkspaces(database, input.userId)[0]!;
+        }))!
+      : (await listMembershipWorkspaces(database, input.userId))[0]!;
 
     const result: LocalWorkspaceLeaveResult = {
       ok: true,
@@ -449,39 +446,33 @@ function leaveWorkspace(
 
     return result;
   });
-
-  return leave();
 }
 
-function listWorkspaceUsers(
-  database: Database,
+async function listWorkspaceUsers(
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string },
-): LocalWorkspaceMember[] {
-  if (!getMembership(database, input.workspaceId, input.userId)) {
+): Promise<LocalWorkspaceMember[]> {
+  if (!await getMembership(database, input.workspaceId, input.userId)) {
     throw new LocalWorkspaceControlError("forbidden", "You do not have access to this workspace");
   }
 
-  return database
-    .query<LocalWorkspaceMember, SQLQueryBindings[]>(
-      `SELECT m.user_id, u.name, u.email, m.role
+  return await database.all<LocalWorkspaceMember>(`SELECT m.user_id, u.name, u.email, m.role
      FROM workspace_memberships m
-     JOIN user u ON u.id = m.user_id
-     WHERE m.workspace_id = ?
+     JOIN "user" u ON u.id = m.user_id
+     WHERE m.workspace_id = $1
      ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END ASC,
               m.created_at ASC,
-              m.user_id ASC`,
-    )
-    .all(input.workspaceId);
+              m.user_id ASC`, input.workspaceId);
 }
 
 function applyWorkspaceMemberAction(
-  database: Database,
+  database: PostgresDatabase,
   input: { workspaceId: string; actorUserId: string; targetUserId: string; action: string },
-): LocalWorkspaceMemberActionResult {
-  const apply = database.transaction((): LocalWorkspaceMemberActionResult => {
-    const actor = getMembership(database, input.workspaceId, input.actorUserId);
+): Promise<LocalWorkspaceMemberActionResult> {
+  return database.transaction(async (database): Promise<LocalWorkspaceMemberActionResult> => {
+    const actor = await getMembership(database, input.workspaceId, input.actorUserId);
     const isSelf = input.actorUserId === input.targetUserId;
-    const target = actor && (isSelf ? actor : getMembership(database, input.workspaceId, input.targetUserId));
+    const target = actor && (isSelf ? actor : await getMembership(database, input.workspaceId, input.targetUserId));
 
     const decision = evaluateWorkspaceMemberAction({
       action: input.action,
@@ -495,126 +486,96 @@ function applyWorkspaceMemberAction(
     const { action, role } = decision;
 
     if (role === null) {
-      database
-        .query("DELETE FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
-        .run(input.workspaceId, input.targetUserId);
+      await database.run("DELETE FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2", input.workspaceId, input.targetUserId);
     } else {
       if (action === "make_owner") {
-        database
-          .query("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = ? AND user_id = ?")
-          .run(input.workspaceId, input.actorUserId);
+        await database.run("UPDATE workspace_memberships SET role = 'admin' WHERE workspace_id = $1 AND user_id = $2", input.workspaceId, input.actorUserId);
       }
 
-      database
-        .query("UPDATE workspace_memberships SET role = ? WHERE workspace_id = ? AND user_id = ?")
-        .run(role, input.workspaceId, input.targetUserId);
+      await database.run("UPDATE workspace_memberships SET role = $1 WHERE workspace_id = $2 AND user_id = $3", role, input.workspaceId, input.targetUserId);
     }
 
     return { workspace_id: input.workspaceId, user_id: input.targetUserId, action, role };
   });
-
-  return apply();
 }
 
-function authorizeApiKey(database: Database, input: { apiKey: string }): LocalApiKeyWorkspace | null {
-  const row = database
-    .query<WorkspaceRow<LocalApiKeyWorkspace>, SQLQueryBindings[]>(
-      `SELECT id, name, created_at, max_source_file_bytes, source_retention_disabled, api_key_hash IS NOT NULL AS has_api_key
-     FROM workspaces
-     WHERE api_key_hash = ?
-     LIMIT 1`,
-    )
-    .get(hashApiKey(input.apiKey));
+async function authorizeApiKey(database: PostgresDatabase, input: { apiKey: string }): Promise<LocalApiKeyWorkspace | null> {
+  const row = await database.get<WorkspaceRow<LocalApiKeyWorkspace>>("SELECT * FROM find_workspace_by_api_key($1)", hashApiKey(input.apiKey));
 
   return row && withApiKeyFlag(row);
 }
 
-function listAcceptedWorkspaces(
-  database: Database,
+async function listAcceptedWorkspaces(
+  database: PostgresDatabase,
   input: { userId: string; userName?: string | null },
-): LocalWorkspace[] {
-  const workspaces = listMembershipWorkspaces(database, input.userId);
+): Promise<LocalWorkspace[]> {
+  const workspaces = await listMembershipWorkspaces(database, input.userId);
 
   if (workspaces.length > 0) {
     return workspaces;
   }
 
-  createWorkspace(database, {
+  await createWorkspace(database, {
     userId: input.userId,
     name: `${normalizedUserName(input.userName)} Workspace`,
     bootstrapProductData: true,
   });
 
-  return listMembershipWorkspaces(database, input.userId);
+  return await listMembershipWorkspaces(database, input.userId);
 }
 
 function createWorkspace(
-  database: Database,
+  database: PostgresDatabase,
   input: { userId: string; name?: string; bootstrapProductData?: boolean },
-): CreatedLocalWorkspace {
-  const create = database.transaction(() => createWorkspaceRecord(database, input));
-
-  return create();
+): Promise<CreatedLocalWorkspace> {
+  return createWorkspaceRecord(database, input);
 }
 
-function createWorkspaceRecord(
-  database: Database,
+async function createWorkspaceRecord(
+  database: PostgresDatabase,
   input: { userId: string; name?: string; bootstrapProductData?: boolean },
-): CreatedLocalWorkspace {
+): Promise<CreatedLocalWorkspace> {
   const workspaceId = newId("workspace");
-  const createdAt = nowIso();
-  const name = input.name?.trim() || "New Workspace";
-  database
-    .query(
-      `INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash, max_source_file_bytes)
-     VALUES (?, ?, ?, ?, NULL, NULL)`,
-    )
-    .run(workspaceId, name, createdAt, input.userId);
-  database
-    .query(
-      `INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at)
-     VALUES (?, ?, 'owner', ?)`,
-    )
-    .run(workspaceId, input.userId, createdAt);
 
-  if (input.bootstrapProductData) {
-    database
-      .query(
-        `INSERT INTO workspace_product_bootstraps (workspace_id, created_at)
-       VALUES (?, ?)`,
-      )
-      .run(workspaceId, createdAt);
-  }
+  return database.forWorkspace(workspaceId).transaction(async (database) => {
+    const createdAt = nowIso();
+    const name = input.name?.trim() || "New Workspace";
+    await database.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id, api_key_hash, max_source_file_bytes)
+       VALUES ($1, $2, $3, $4, NULL, NULL)`, workspaceId, name, createdAt, input.userId);
+    await database.run(`INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at)
+       VALUES ($1, $2, 'owner', $3)`, workspaceId, input.userId, createdAt);
 
-  return {
-    workspace_id: workspaceId,
-    has_api_key: false,
-    name,
-    role: "owner",
-    created_at: createdAt,
-  };
+    if (input.bootstrapProductData) {
+      await database.run(`INSERT INTO workspace_product_bootstraps (workspace_id, created_at)
+         VALUES ($1, $2)`, workspaceId, createdAt);
+    }
+
+    return {
+      workspace_id: workspaceId,
+      has_api_key: false,
+      name,
+      role: "owner",
+      created_at: createdAt,
+    };
+  });
 }
 
-function getAcceptedWorkspaceContext(
-  database: Database,
+async function getAcceptedWorkspaceContext(
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string },
-): LocalWorkspace | null {
-  const row = database
-    .query<WorkspaceRow<LocalWorkspace>, SQLQueryBindings[]>(
-      `${MEMBERSHIP_WORKSPACE_SELECT} WHERE w.id = ? AND m.user_id = ? LIMIT 1`,
-    )
-    .get(input.workspaceId, input.userId);
+): Promise<LocalWorkspace | null> {
+  const row = await database.get<WorkspaceRow<LocalWorkspace>>(`${MEMBERSHIP_WORKSPACE_SELECT} WHERE w.id = $1 AND m.user_id = $2 LIMIT 1`, input.workspaceId, input.userId);
 
   return row && withApiKeyFlag(row);
 }
 
 type RenameWorkspaceResult = { workspace_id: string; name: string };
 
-function renameWorkspace(
-  database: Database,
+async function renameWorkspace(
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string; name: string },
-): RenameWorkspaceResult {
-  const membership = getMembership(database, input.workspaceId, input.userId);
+): Promise<RenameWorkspaceResult> {
+  const membership = await getMembership(database, input.workspaceId, input.userId);
 
   if (!membership) {
     throw new LocalWorkspaceControlError("not_found", "Workspace not found");
@@ -624,18 +585,18 @@ function renameWorkspace(
     throw new LocalWorkspaceControlError("forbidden", "Only owners/admins can update workspace settings");
   }
 
-  database.query("UPDATE workspaces SET name = ? WHERE id = ?").run(input.name, input.workspaceId);
+  await database.run("UPDATE workspaces SET name = $1 WHERE id = $2", input.name, input.workspaceId);
 
   return { workspace_id: input.workspaceId, name: input.name };
 }
 
 type SetWorkspaceSourceRetentionResult = { workspace_id: string; source_retention_disabled: boolean };
 
-function setWorkspaceSourceRetention(
-  database: Database,
+async function setWorkspaceSourceRetention(
+  database: PostgresDatabase,
   input: { workspaceId: string; userId: string; disabled: boolean },
-): SetWorkspaceSourceRetentionResult {
-  const membership = getMembership(database, input.workspaceId, input.userId);
+): Promise<SetWorkspaceSourceRetentionResult> {
+  const membership = await getMembership(database, input.workspaceId, input.userId);
 
   if (!membership) throw new LocalWorkspaceControlError("not_found", "Workspace not found");
 
@@ -643,39 +604,48 @@ function setWorkspaceSourceRetention(
     throw new LocalWorkspaceControlError("forbidden", "Only owners/admins can update workspace settings");
   }
 
-  database
-    .query("UPDATE workspaces SET source_retention_disabled = ? WHERE id = ?")
-    .run(Number(input.disabled), input.workspaceId);
+  await database.run("UPDATE workspaces SET source_retention_disabled = $1 WHERE id = $2", Number(input.disabled), input.workspaceId);
 
   return { workspace_id: input.workspaceId, source_retention_disabled: input.disabled };
 }
 
 type RotateApiKeyResult = { workspace_id: string; api_key: string; has_api_key: true; rotated_at: string };
 
-function rotateApiKey(database: Database, input: { workspaceId: string; userId: string }): RotateApiKeyResult {
-  requireManager(database, input.workspaceId, input.userId, "Only owners/admins can rotate workspace API keys");
+async function rotateApiKey(database: PostgresDatabase, input: { workspaceId: string; userId: string }): Promise<RotateApiKeyResult> {
+  await requireManager(database, input.workspaceId, input.userId, "Only owners/admins can rotate workspace API keys");
   const apiKey = newId("key");
   const rotatedAt = nowIso();
-  database.query("UPDATE workspaces SET api_key_hash = ? WHERE id = ?").run(hashApiKey(apiKey), input.workspaceId);
+  await database.run("UPDATE workspaces SET api_key_hash = $1 WHERE id = $2", hashApiKey(apiKey), input.workspaceId);
 
   return { workspace_id: input.workspaceId, api_key: apiKey, has_api_key: true, rotated_at: rotatedAt };
 }
 
-function deleteWorkspace(database: Database, input: { workspaceId: string; userId: string }): void {
-  assertWorkspaceDeletion(database, input);
-  revokeWorkspaceForDeletion(database, input);
+async function deleteWorkspace(database: PostgresDatabase, input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void> {
+  await assertWorkspaceDeletion(database, input);
+
+  if (input.enqueueDeletion) {
+    await recordWorkspaceDeletionIntent(database, input.workspaceId);
+  }
+
+  await revokeWorkspaceForDeletion(database, input);
 }
 
-function revokeWorkspaceForDeletion(database: Database, input: { workspaceId: string }): boolean {
-  if (!database.query("SELECT 1 FROM workspaces WHERE id = ? LIMIT 1").get(input.workspaceId)) {
+async function recordWorkspaceDeletionIntent(tx: PostgresDatabase, workspaceId: string) {
+  // Serialize the intent with late writes that hold a Workspace key-share lock.
+  await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+  await tx.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2) ON CONFLICT DO NOTHING", workspaceId, nowIso());
+}
+
+async function revokeWorkspaceForDeletion(database: PostgresDatabase, input: { workspaceId: string }): Promise<boolean> {
+  if (!await database.get("SELECT 1 FROM workspaces WHERE id = $1 LIMIT 1", input.workspaceId)) {
     return false;
   }
 
-  return database.query("DELETE FROM workspaces WHERE id = ?").run(input.workspaceId).changes > 0;
+  return await database.run("DELETE FROM workspaces WHERE id = $1", input.workspaceId) > 0;
 }
 
-function assertWorkspaceDeletion(database: Database, input: { workspaceId: string; userId: string }): void {
-  const membership = getMembership(database, input.workspaceId, input.userId);
+async function assertWorkspaceDeletion(database: PostgresDatabase, input: { workspaceId: string; userId: string }): Promise<void> {
+  const membership = await getMembership(database, input.workspaceId, input.userId);
 
   if (!membership) {
     throw new LocalWorkspaceControlError("not_found", "Workspace not found");
@@ -686,11 +656,7 @@ function assertWorkspaceDeletion(database: Database, input: { workspaceId: strin
   }
 
   const count = Number(
-    database
-      .query<{ count: number }, SQLQueryBindings[]>(
-        "SELECT COUNT(*) AS count FROM workspace_memberships WHERE user_id = ?",
-      )
-      .get(input.userId)!.count,
+    (await database.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM list_user_workspaces($1)", input.userId))!.count,
   );
 
   if (count <= 1) {
@@ -698,37 +664,29 @@ function assertWorkspaceDeletion(database: Database, input: { workspaceId: strin
   }
 }
 
-function listMembershipWorkspaces(database: Database, userId: string): LocalWorkspace[] {
-  const rows = database
-    .query<WorkspaceRow<LocalWorkspace>, SQLQueryBindings[]>(
-      `${MEMBERSHIP_WORKSPACE_SELECT} WHERE m.user_id = ? ORDER BY w.created_at DESC`,
-    )
-    .all(userId);
+async function listMembershipWorkspaces(database: PostgresDatabase, userId: string): Promise<LocalWorkspace[]> {
+  const rows = await database.all<WorkspaceRow<LocalWorkspace>>("SELECT * FROM list_user_workspaces($1)", userId);
 
   return rows.map(withApiKeyFlag);
 }
 
-function getMembership(
-  database: Database,
+async function getMembership(
+  database: PostgresDatabase,
   workspaceId: string,
   userId: string,
-): { role: WorkspaceRole } | null {
-  return database
-    .query<{ role: WorkspaceRole }, SQLQueryBindings[]>(
-      "SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ? LIMIT 1",
-    )
-    .get(workspaceId, userId);
+): Promise<{ role: WorkspaceRole } | null> {
+  return await database.get<{ role: WorkspaceRole }>("SELECT role FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1", workspaceId, userId);
 }
 
-function requireManager(database: Database, workspaceId: string, userId: string, message: string): void {
-  const membership = getMembership(database, workspaceId, userId);
+async function requireManager(database: PostgresDatabase, workspaceId: string, userId: string, message: string): Promise<void> {
+  const membership = await getMembership(database, workspaceId, userId);
 
   if (membership?.role !== "owner" && membership?.role !== "admin") {
     throw new LocalWorkspaceControlError("forbidden", message);
   }
 }
 
-/** SQLite returns flags as 0/1. */
+/** Stored retention is a numeric flag. */
 type WorkspaceFlags = { has_api_key: boolean; source_retention_disabled: boolean };
 
 type WorkspaceRow<T extends WorkspaceFlags> = Omit<T, keyof WorkspaceFlags> & {
@@ -737,27 +695,12 @@ type WorkspaceRow<T extends WorkspaceFlags> = Omit<T, keyof WorkspaceFlags> & {
 };
 
 function withApiKeyFlag<T extends WorkspaceFlags>(row: WorkspaceRow<T>): T {
-  // SAFETY: WorkspaceRow preserves every T property except the two SQLite 0/1 flags, which are converted back to their declared boolean fields here.
+  // SAFETY: WorkspaceRow preserves every T property except the API-key and retention flags, which are converted back to their declared boolean fields here.
   return {
     ...row,
     has_api_key: Boolean(row.has_api_key),
     source_retention_disabled: Boolean(row.source_retention_disabled),
   } as T;
-}
-
-function ensureControlSchemaColumns(database: Database): void {
-  const columns = new Set(
-    database
-      .query<{ name: string }, SQLQueryBindings[]>("PRAGMA table_info(workspaces)")
-      .all()
-      .map((column) => column.name),
-  );
-
-  if (!columns.has("source_retention_disabled")) {
-    database.exec(
-      "ALTER TABLE workspaces ADD COLUMN source_retention_disabled INTEGER NOT NULL DEFAULT 0 CHECK (source_retention_disabled IN (0, 1))",
-    );
-  }
 }
 
 function hashApiKey(apiKey: string): string {
@@ -773,76 +716,12 @@ const MEMBERSHIP_WORKSPACE_SELECT = `
   FROM workspaces w
   JOIN workspace_memberships m ON m.workspace_id = w.id`;
 
-const CONTROL_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS workspaces (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    created_by_user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-    api_key_hash TEXT UNIQUE,
-    max_source_file_bytes INTEGER
-  );
-
-  CREATE TABLE IF NOT EXISTS workspace_memberships (
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, user_id)
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_workspace_memberships_user
-    ON workspace_memberships(user_id);
-
-  CREATE TABLE IF NOT EXISTS workspace_product_bootstraps (
-    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS workspace_invitations (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    email TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('admin', 'member')),
-    status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'cancelled', 'expired')),
-    invited_by_user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-    accepted_by_user_id TEXT REFERENCES user(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_workspace_invitations_email_status
-    ON workspace_invitations(email, status);
-  CREATE INDEX IF NOT EXISTS idx_workspace_invitations_workspace_status
-    ON workspace_invitations(workspace_id, status);
-
-  CREATE TABLE IF NOT EXISTS workspace_invitation_email_attempts (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL,
-    invitation_id TEXT NOT NULL,
-    actor_user_id TEXT NOT NULL,
-    trigger TEXT NOT NULL CHECK(trigger IN ('create', 'resend')),
-    outcome TEXT NOT NULL CHECK(outcome IN ('sent', 'captured', 'failed', 'rate_limited')),
-    attempted_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_invitation_email_time ON workspace_invitation_email_attempts(attempted_at);
-  CREATE INDEX IF NOT EXISTS idx_invitation_email_invitation_time ON workspace_invitation_email_attempts(invitation_id, attempted_at);
-  CREATE INDEX IF NOT EXISTS idx_invitation_email_actor_time ON workspace_invitation_email_attempts(actor_user_id, attempted_at);
-  CREATE INDEX IF NOT EXISTS idx_invitation_email_workspace_time ON workspace_invitation_email_attempts(workspace_id, attempted_at);
-
-  CREATE TABLE IF NOT EXISTS workspace_deletion_intents (
-    workspace_id TEXT PRIMARY KEY,
-    requested_at TEXT NOT NULL
-  );
-`;
-
-function refreshInvitation(database: Database, input: { workspaceId: string; invitationId: string; userId: string }): WorkspaceInvitationRow {
-  const invitation = listWorkspaceInvitations(database, input).find((item) => item.id === input.invitationId);
+async function refreshInvitation(database: PostgresDatabase, input: { workspaceId: string; invitationId: string; userId: string }): Promise<WorkspaceInvitationRow> {
+  const invitation = (await listWorkspaceInvitations(database, input)).find((item) => item.id === input.invitationId);
 
   if (!invitation) throw new LocalWorkspaceControlError("not_found", "Invitation not found");
 
-  const conflict = hasAvailableWorkspaceInvitation(database, invitation.email, {
+  const conflict = await hasAvailableWorkspaceInvitation(database, invitation.email, {
     workspaceId: input.workspaceId,
     excludingInvitationId: invitation.id,
   });
@@ -851,7 +730,7 @@ function refreshInvitation(database: Database, input: { workspaceId: string; inv
 
   invitation.expires_at = new Date(Date.now() + INVITATION_TTL_MS).toISOString();
   invitation.updated_at = nowIso();
-  database.query("UPDATE workspace_invitations SET expires_at = ?, updated_at = ? WHERE id = ?").run(invitation.expires_at, invitation.updated_at, invitation.id);
+  await database.run("UPDATE workspace_invitations SET expires_at = $1, updated_at = $2 WHERE id = $3", invitation.expires_at, invitation.updated_at, invitation.id);
 
   return invitation;
 }
@@ -880,8 +759,8 @@ export function invitationEmailResendPolicy(
   return { remainingResends, availableAt };
 }
 
-function invitationEmailFields(database: Database, invitation: WorkspaceInvitationRow, baseURL: string): LocalWorkspaceInvitation {
-  const attempts = database.query<InvitationEmailAttempt, SQLQueryBindings[]>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = ? ORDER BY attempted_at DESC").all(invitation.id);
+async function invitationEmailFields(database: PostgresDatabase, invitation: WorkspaceInvitationRow, baseURL: string): Promise<LocalWorkspaceInvitation> {
+  const attempts = await database.all<InvitationEmailAttempt>("SELECT * FROM workspace_invitation_email_attempts WHERE invitation_id = $1 ORDER BY attempted_at DESC", invitation.id);
   const successful = attempts.find((attempt) => attempt.outcome === "sent" || attempt.outcome === "captured");
   const now = Date.now();
   const { remainingResends, availableAt } = invitationEmailResendPolicy(attempts, now);

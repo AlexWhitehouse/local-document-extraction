@@ -1,0 +1,100 @@
+import { readSourceStorageConfiguration } from "./localConfiguration";
+import { firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+
+export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): readonly RollingPostgresMigration[] {
+  return [{
+    version: firstRollingMigrationVersion,
+    kind: "expand",
+    statements: ["ALTER TABLE installation_runtime ADD COLUMN oldest_supported_release text"],
+  }, {
+    version: 27,
+    kind: "expand",
+    get statements() {
+      const { originalRetentionEnabled, workspaceOverridesEnabled } = readSourceStorageConfiguration(environment);
+
+      // Only missing keys are seeded. Both interpolated values are validated booleans.
+      return [`
+        UPDATE installation_settings SET settings = jsonb_build_object(
+          'SOURCE_ORIGINAL_RETENTION_ENABLED', '${originalRetentionEnabled}',
+          'SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED', '${workspaceOverridesEnabled}'
+        ) || settings WHERE id = 1
+      `];
+    },
+  }, {
+    version: 28,
+    kind: "expand",
+    statements: [`
+      CREATE TABLE installation_retired_database_receipt (
+        singleton boolean PRIMARY KEY CHECK (singleton),
+        relocation_id uuid NOT NULL
+      )
+    `],
+  }, {
+    version: 30,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE mcp_operations ADD COLUMN claimed_by uuid",
+      "ALTER TABLE mcp_operations ADD COLUMN lease_expires_at timestamptz",
+      "CREATE INDEX mcp_operations_executing ON mcp_operations (lease_expires_at) WHERE status = 'executing'",
+    ],
+    replaceOperation: {
+      signature: "recover_interrupted_mcp_operations(text)",
+      returns: "void",
+      sql: `
+        WITH abandoned AS (
+          SELECT workspace_id, id FROM mcp_operations o WHERE status = 'executing'
+            AND (lease_expires_at <= clock_timestamp()
+              OR (claimed_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM machines WHERE id = o.claimed_by))
+              OR (claimed_by IS NULL AND expires_at <= to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+          ORDER BY lease_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE mcp_operations o SET status = 'failed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
+        FROM abandoned a WHERE (o.workspace_id, o.id) = (a.workspace_id, a.id)`,
+    },
+  }, {
+    version: 31,
+    kind: "expand",
+    workspaceTables: ["evaluation_actions", "evaluation_action_runs"],
+    statements: [
+      `CREATE TABLE evaluation_actions (
+         workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+         id text NOT NULL,
+         session_id text NOT NULL,
+         evaluation_id text NOT NULL,
+         gateway_url text NOT NULL,
+         credential_ciphertext text NOT NULL,
+         sequential_calls boolean NOT NULL,
+         created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+         expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, id)
+       )`,
+      "CREATE INDEX evaluation_actions_by_session ON evaluation_actions (workspace_id, session_id, created_at DESC, id)",
+      "CREATE INDEX evaluation_actions_expiry ON evaluation_actions (expires_at)",
+      `CREATE TABLE evaluation_action_runs (
+         workspace_id text NOT NULL DEFAULT current_setting('app.workspace_id'),
+         id uuid NOT NULL,
+         action_id text NOT NULL,
+         expires_at timestamptz NOT NULL,
+         PRIMARY KEY (workspace_id, id)
+       )`,
+      "CREATE INDEX evaluation_action_runs_by_action ON evaluation_action_runs (workspace_id, action_id, expires_at)",
+      "CREATE INDEX evaluation_action_runs_expiry ON evaluation_action_runs (expires_at)",
+    ],
+  }, {
+    version: 35,
+    kind: "expand",
+    statements: [
+      `CREATE TABLE relocated_postgres_peers AS
+        SELECT id AS machine_id, managed_postgres_peer AS peer, NULL::timestamptz AS revoked_at, true AS admitted
+        FROM machines WHERE managed_postgres_peer IS NOT NULL`,
+      "CREATE INDEX relocated_postgres_peers_machine_id ON relocated_postgres_peers (machine_id)",
+    ],
+  }, {
+    version: 36,
+    kind: "expand",
+    statements: [
+      "ALTER TABLE workspace_deletion_intents ADD COLUMN database_rows_erased boolean NOT NULL DEFAULT false",
+      "ALTER TABLE workspace_deletion_intents ADD COLUMN pending_vacuum_tables text[] NOT NULL DEFAULT '{}'",
+    ],
+  }];
+}

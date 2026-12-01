@@ -1,19 +1,23 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
-import { createLocalSourceFileRetention } from "./localSourceFileRetention";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 
 test("Source retention deletes completed and expired failed binaries but preserves durable jobs", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-source-retention-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-"));
   const workspaceId = "workspace_retention";
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  await store.createTemplate({
+    templateId: "template_retention", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
   const sourceKeys = new Map<string, string>();
 
   try {
@@ -26,7 +30,7 @@ test("Source retention deletes completed and expired failed binaries but preserv
       });
 
       sourceKeys.set(jobId, sourceFileKey);
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "template_retention",
         templateVersion: 1,
@@ -38,24 +42,24 @@ test("Source retention deletes completed and expired failed binaries but preserv
       });
     }
 
-    store.failQueuedExtractionJob({
+    await store.failQueuedExtractionJob({
       jobId: "job_failed_old",
       failedAt: "2026-01-01T00:01:00.000Z",
       errorCode: "test",
       errorMessage: "old",
     });
-    store.failQueuedExtractionJob({
+    await store.failQueuedExtractionJob({
       jobId: "job_failed_recent",
       failedAt: "2026-01-10T00:01:00.000Z",
       errorCode: "test",
       errorMessage: "recent",
     });
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_completed",
       attempt: 1,
       claimedAt: "2026-01-01T00:01:00.000Z",
     });
-    store.completeExtractionJob({
+    await store.completeExtractionJob({
       jobId: "job_completed",
       attempt: 1,
       completedAt: "2026-01-01T00:02:00.000Z",
@@ -88,24 +92,29 @@ test("Source retention deletes completed and expired failed binaries but preserv
     registry.closeAll();
   }
 
-  const database = new Database(join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`));
+  const database = testProductQueries({ stateDirectory, workspaceId });
 
   try {
-    expect(database.query("SELECT COUNT(*) AS count FROM jobs").get()).toEqual({ count: 4 });
-    expect(database.query("SELECT COUNT(*) AS count FROM source_files WHERE deleted_at IS NOT NULL").get()).toEqual({
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM jobs")).toEqual({ count: 4 });
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM source_files WHERE deleted_at IS NOT NULL")).toEqual({
       count: 2,
     });
   } finally {
-    database.close();
+
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("a cleanup claim interrupted before the file is deleted is finished by the next sweep", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-source-retention-crash-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-source-retention-crash-"));
   const workspaceId = "workspace_retention_crash";
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  await store.createTemplate({
+    templateId: "template_retention", name: "Test", description: null,
+    fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
   const jobId = "job_failed_interrupted";
 
   const sourceFileKey = await sourceFiles.write({
@@ -116,7 +125,7 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
   });
 
   try {
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId,
       templateId: "template_retention",
       templateVersion: 1,
@@ -126,10 +135,10 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
       sourceFilePageCount: 1,
       submittedAt: "2026-01-01T00:00:00.000Z",
     });
-    store.failQueuedExtractionJob({ jobId, failedAt: "2026-01-01T00:01:00.000Z", errorCode: "test", errorMessage: "old" });
+    await store.failQueuedExtractionJob({ jobId, failedAt: "2026-01-01T00:01:00.000Z", errorCode: "test", errorMessage: "old" });
 
     // The process stops after the claim commits and before the file is deleted.
-    expect(store.claimSourceFileCleanup({ jobId, sourceFileKey, cleanedAt: "2026-01-12T00:00:00.000Z" })).toBe(true);
+    expect(await store.claimSourceFileCleanup({ jobId, sourceFileKey, cleanedAt: "2026-01-12T00:00:00.000Z" })).toBe(true);
   } finally {
     store.close();
   }
@@ -152,15 +161,72 @@ test("a cleanup claim interrupted before the file is deleted is finished by the 
     registry.closeAll();
   }
 
-  const database = new Database(join(stateDirectory, "data", "workspaces", `${workspaceId}.sqlite`));
+  const database = testProductQueries({ stateDirectory, workspaceId });
 
   try {
-    expect(database.query("SELECT COUNT(*) AS count FROM source_file_deletion_intents").get()).toEqual({ count: 0 });
-    expect(database.query("SELECT deleted_at FROM source_files WHERE job_id = ?").get(jobId)).toEqual({
+    expect(await database.get("SELECT COUNT(*)::integer AS count FROM source_file_deletion_intents")).toEqual({ count: 0 });
+    expect(await database.get("SELECT deleted_at FROM source_files WHERE job_id = $1", jobId)).toEqual({
       deleted_at: "2026-01-12T00:00:00.000Z",
     });
   } finally {
-    database.close();
+
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("interrupted working Source publications are reconciled by exact key after the late-write window", async () => {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "working-publication-"));
+  const workspaceId = "workspace_publication";
+  const jobId = "job_retry";
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  const lease = registry.acquire({ workspaceId, mode: "create" })!;
+  const { store } = lease;
+  const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
+  let now = startedAt;
+  const objects = new Set(["committed"]);
+  let failDelete = true;
+
+  const retention = createLocalSourceFileRetention({
+    now: () => now,
+    productStoreRegistry: registry,
+    sourceFileStore: {
+      async delete(key) {
+        if (key === "interrupted" && failDelete) throw new Error("storage unavailable");
+        objects.delete(key);
+      },
+    },
+    stateDirectory,
+  });
+
+  try {
+    const at = new Date(now).toISOString();
+
+    for (const sourceFileKey of ["interrupted", "committed", "never-committed"]) {
+      await store.prepareWorkingSourcePublication({ jobId, sourceFileKey, startedAt: at });
+    }
+
+    await store.createTemplate({ templateId: "template", name: "Test", description: null, fields: [], createdAt: at });
+    await store.createQueuedExtractionJob({
+      jobId, templateId: "template", templateVersion: 1, sourceFileKey: "committed",
+      sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1, submittedAt: at,
+    });
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "never-committed", committedAt: at })).toBe(false);
+    expect(await store.commitWorkingSourcePublication({ jobId, sourceFileKey: "committed", committedAt: at })).toBe(true);
+
+    // An ambiguous PUT can arrive after an eager cleanup removed the key.
+    await retention.run();
+    objects.add("interrupted");
+    now += 16 * 60_000;
+    await retention.run();
+    expect(objects.has("interrupted")).toBe(true);
+    failDelete = false;
+    await retention.run();
+    expect([...objects]).toEqual(["committed"]);
+    expect(retention.snapshot().failures).toBe(1);
+    expect((await store.getProcessingSource(jobId))?.source_file_key).toBe("committed");
+  } finally {
+    lease.release();
+    registry.closeAll();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });

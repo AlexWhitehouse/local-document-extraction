@@ -1,3 +1,4 @@
+import { createTestControlDatabase } from "../src/testing/controlDatabaseFixture";
 import { isString, isNumber, isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 /**
  * PROTOTYPE — disposable capacity harness.
@@ -11,7 +12,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { cpus, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 import { PDFDocument } from "pdf-lib";
 
 import { createLocalApplication } from "../src/localApplication";
@@ -22,12 +22,13 @@ import {
 } from "../src/localExtractionQueue";
 import { createLocalExtractionRunner } from "../src/testing/processingAdapter";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
-import { createLocalSourceFileStore } from "../src/localSourceFileStore";
+import { createLocalSourceFileStore } from "../src/testing/localSourceFileStore";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "../src/localWorkspaceProductOperations";
-import { createLocalWorkspaceProductStore } from "../src/localWorkspaceProductStore";
+import { createPostgresWorkspaceProductStore } from "../src/postgresWorkspaceProductStore";
+import { bindPostgresWorkspace, listPostgresProductWorkspaces } from "../src/postgresConnection";
 import { createLocalWorkspaceProductStoreRegistry } from "../src/localWorkspaceProductStoreRegistry";
-import { configureTestWorkspace } from "../src/testing/workspaceModelFixture";
+import { testWorkspaceModelConfiguration } from "../src/testing/workspaceModelFixture";
 
 type Profile = "baseline" | "bounded";
 
@@ -70,8 +71,6 @@ type ServerReport = {
   gatewayPeakActive: number;
   pollNotModified: number;
   pollOk: number;
-  sqliteBusyOutcomes: number;
-  sqliteBusyRetries: number;
   timing: {
     firstSubmissionReceivedAt: string | null;
     firstJobCompletedAt: string | null;
@@ -153,7 +152,6 @@ async function runComparison(): Promise<void> {
         "runner peak": server.queue.peakActive,
         "queue peak": server.queue.peakPending,
         "gateway peak": server.gatewayPeakActive,
-        "SQLite busy/retry": `${server.sqliteBusyOutcomes}/${server.sqliteBusyRetries}`,
         "poll 304": server.pollNotModified,
       })),
     );
@@ -473,11 +471,11 @@ async function runServer(profile: Profile): Promise<void> {
 
   const stateDirectory = await mkdtemp(join(tmpdir(), `document-extraction-prototype-server-${profile}-`));
   await ensureLocalStateDirectories(stateDirectory);
-  const controlDatabase = new Database(":memory:");
+  const controlDatabase = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     baseURL: "http://127.0.0.1",
-    database: controlDatabase,
+    pool: controlDatabase.pool,
     mailSink: { capture: async () => undefined },
     secret: "prototype-only-012345678901234567",
   });
@@ -500,24 +498,28 @@ async function runServer(profile: Profile): Promise<void> {
 
   if (!isJsonObject(user) || !isJsonObject(user.user) || !isString(user.user.id) || !isString(user.user.name))
     throw new Error("Signup did not return user identity");
-  const workspace = workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-  workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
-  const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+  await workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
   const templateId = "tpl_throughput_prototype";
-  configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const setupStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
-  setupStore.createTemplate({
+  const setupStore = createPostgresWorkspaceProductStore(bindPostgresWorkspace(controlDatabase.pool, workspace.id));
+  await setupStore.putModelConfiguration({
+    expectedRevision: null,
+    configuration: testWorkspaceModelConfiguration({ workspaceId: workspace.id }),
+    updatedAt: new Date().toISOString(),
+  });
+  await setupStore.createTemplate({
     templateId,
     name: "Throughput prototype",
     description: "Disposable load-test Template",
     fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
     createdAt: new Date().toISOString(),
   });
-  setupStore.close();
+  await setupStore.close();
 
   const sourceFileStore = createLocalSourceFileStore({ stateDirectory });
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
-  const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ postgres: controlDatabase.pool });
 
   const queue =
     profile === "baseline"
@@ -536,6 +538,7 @@ async function runServer(profile: Profile): Promise<void> {
 
   const runner = createLocalExtractionRunner({
     extract: gateway.extract,
+    listRecoveryWorkspaces: () => listPostgresProductWorkspaces(controlDatabase.url, "extraction"),
     onJobLifecycleChange: (_workspaceId, job) => {
       if (job.status !== "completed" || completedJobIds.has(job.job_id)) return;
       const recordedAtMs = performance.now();
@@ -563,7 +566,7 @@ async function runServer(profile: Profile): Promise<void> {
 
   const application = createLocalApplication({
     auth,
-    scheduleQueuedJob: queue.schedule,
+    scheduleQueuedJob: async (job) => { await queue.schedule(job); },
     sourceFileStore,
     stateDirectory,
     workspaceControl,
@@ -577,8 +580,6 @@ async function runServer(profile: Profile): Promise<void> {
   let admissionRejected = 0;
   let pollNotModified = 0;
   let pollOk = 0;
-  let sqliteBusyOutcomes = 0;
-  const sqliteBusyRetries = 0;
   const sampler = createResourceSampler();
 
   const server = Bun.serve({
@@ -604,8 +605,6 @@ async function runServer(profile: Profile): Promise<void> {
           gatewayPeakActive: gateway.peakActive(),
           pollNotModified,
           pollOk,
-          sqliteBusyOutcomes,
-          sqliteBusyRetries,
           timing: {
             firstSubmissionReceivedAt,
             firstJobCompletedAt,
@@ -622,8 +621,7 @@ async function runServer(profile: Profile): Promise<void> {
           sampler.stop();
           server.stop(true);
           productStoreRegistry.closeAll();
-          controlDatabase.close();
-          void rm(stateDirectory, { recursive: true, force: true }).finally(() => process.exit(0));
+          void controlDatabase.close().then(() => rm(stateDirectory, { recursive: true, force: true })).finally(() => process.exit(0));
         }, 10);
 
         return Response.json({ ok: true });
@@ -652,14 +650,7 @@ async function runServer(profile: Profile): Promise<void> {
       }
 
       try {
-        let response: Response;
-
-        try {
-          response = await application(request);
-        } catch (error) {
-          if (isSqliteBusy(error)) sqliteBusyOutcomes += 1;
-          throw error;
-        }
+        const response = await application(request);
 
         if (isSubmission && response.status === 202) {
           accepted += 1;
@@ -718,6 +709,8 @@ function createInstrumentedBaselineQueue(): PrototypeQueue {
       void Promise.all(Array.from(handlers, (handler) => handler(job, { suspend() {}, resume: async () => {} }))).finally(() => {
         active -= 1;
       });
+
+      return "accepted";
     },
     subscribe: (handler) => {
       handlers.add(handler);
@@ -736,8 +729,10 @@ function createBoundedPrototypeQueue(maxConcurrent: number): PrototypeQueue {
 
   return {
     schedule: async (job) => {
-      await queue.schedule(job);
+      const admission = await queue.schedule(job);
       peakPending = Math.max(peakPending, queue.snapshot().pending);
+
+      return admission;
     },
     subscribe: (handler) =>
       queue.subscribe(async (job, capacity) => {
@@ -955,13 +950,6 @@ function serverRuntimeFlags(): string[] {
   return parsed;
 }
 
-function isSqliteBusy(cause: unknown): boolean {
-  return (
-    cause instanceof Error &&
-    (("code" in cause && cause.code === "SQLITE_BUSY") || /\bSQLITE_BUSY\b|database is locked/i.test(cause.message))
-  );
-}
-
 function resultPrefix(): string {
   return "PROTOTYPE_RESULT ";
 }
@@ -1005,8 +993,6 @@ function isServerReport(value: JsonValue | undefined): value is ServerReport {
     isNumber(value.gatewayPeakActive) &&
     isNumber(value.pollNotModified) &&
     isNumber(value.pollOk) &&
-    isNumber(value.sqliteBusyOutcomes) &&
-    isNumber(value.sqliteBusyRetries) &&
     isJsonObject(value.timing) &&
     (isString(value.timing.firstSubmissionReceivedAt) || value.timing.firstSubmissionReceivedAt === null) &&
     (isString(value.timing.firstJobCompletedAt) || value.timing.firstJobCompletedAt === null) &&

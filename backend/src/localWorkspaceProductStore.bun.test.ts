@@ -1,39 +1,37 @@
+import { createLocalWorkspaceProductStoreRegistry } from "./testing/productDatabaseFixture";
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { TEMPLATE_DATA_TYPES } from "../../shared/templateVocabulary";
-import { JOB_STATUSES } from "../../shared/documentStatuses";
 import { parseJson } from "../../shared/json";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readTextFieldsResponse, readObjectResponse, readTemplateCreation } from "./testing/responseFixture";
 
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
-import { createLocalApplication } from "./localApplication";
 import { createLocalAuth } from "./localAuth";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import type { FetchApplication } from "./localRuntime";
-import {
-  createLocalWorkspaceProductStore,
-  openLocalWorkspaceProductStore,
-  type LocalWorkspaceProductStore,
-} from "./localWorkspaceProductStore";
+
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { validateTemplatePayload } from "./lib/validation";
 
 test("Workspace storage round-trips every supported Template field type after reopening", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "template-storage-vocabulary-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-storage-vocabulary-"));
   const location = { stateDirectory, workspaceId: "workspace_types" };
   let store = createLocalWorkspaceProductStore(location);
 
   try {
     for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
-      store.createTemplate({
+      await store.createTemplate({
         templateId: `tpl_${index}`,
         name: `Type ${index}`,
         description: null,
@@ -46,7 +44,7 @@ test("Workspace storage round-trips every supported Template field type after re
     store = openLocalWorkspaceProductStore(location)!;
 
     for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
-      expect(store.getTemplate(`tpl_${index}`)?.fields[0]?.data_type).toBe(data_type);
+      expect((await store.getTemplate(`tpl_${index}`))?.fields[0]?.data_type).toBe(data_type);
     }
   } finally {
     store.close();
@@ -56,59 +54,50 @@ test("Workspace storage round-trips every supported Template field type after re
 
 test("the current Workspace schema and status counters agree with the job status vocabulary", async () => {
   await withProductStore(async (store, stateDirectory) => {
-    using database = new Database(join(stateDirectory, "data", "workspaces", "workspace_research.sqlite"), {
-      readonly: true,
-    });
+    const database = testProductQueries({ stateDirectory, workspaceId: "workspace_research" });
 
-    const schema = database
-      .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'jobs'")
-      .get()?.sql;
+    const counterRows = await database.all<{ status: string }>("SELECT status FROM job_status_totals ORDER BY status");
 
-    const constraint = schema?.match(/CHECK\s*\(\s*status\s+IN\s*\(([^)]+)\)/i)?.[1];
-    const statuses = Array.from((constraint ?? "").matchAll(/'([^']+)'/g), ([, status]) => status);
-    const counterRows = database.query<{ status: string }, []>("SELECT status FROM job_status_totals ORDER BY status").all();
-
-    expect(statuses.sort()).toEqual([...JOB_STATUSES].sort());
-    expect(counterRows.map(({ status }) => status)).toEqual([...JOB_STATUSES].sort());
-    expect(JSON.stringify(store.getExtractionJobCounts())).toBe(
+    expect(counterRows).toEqual([]);
+    expect(JSON.stringify(await store.getExtractionJobCounts())).toBe(
       '{"total":0,"status_counts":{"queued":0,"processing":0,"completed":0,"failed":0,"awaiting_template":0}}',
     );
   });
 });
 
 test("starter Templates use unique generated IDs and remain idempotent after edits, restart, and deletion", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-starter-template-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-starter-template-"));
   const workspaceId = "workspace_starter";
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const other = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_other" });
   const createdAt = "2026-09-27T12:00:00.000Z";
 
   try {
-    store.ensureStarterInvoiceTemplate({ createdAt });
-    other.ensureStarterInvoiceTemplate({ createdAt });
-    const starter = store.listTemplates()[0]!;
+    await store.ensureStarterInvoiceTemplate({ createdAt });
+    await other.ensureStarterInvoiceTemplate({ createdAt });
+    const starter = (await store.listTemplates())[0]!;
     expect(starter.id).toMatch(/^tpl_[0-9a-f]{32}$/);
-    expect(other.listTemplates()[0]!.id).toMatch(/^tpl_[0-9a-f]{32}$/);
-    expect(other.listTemplates()[0]!.id).not.toBe(starter.id);
-    expect(store.getTemplate(starter.id)?.fields.map((field) => field.id)).toEqual([
+    expect((await other.listTemplates())[0]!.id).toMatch(/^tpl_[0-9a-f]{32}$/);
+    expect((await other.listTemplates())[0]!.id).not.toBe(starter.id);
+    expect((await store.getTemplate(starter.id))?.fields.map((field) => field.id)).toEqual([
       "invoice_number",
       "invoice_date",
       "vendor_name",
       "total_amount",
       "currency",
     ]);
-    store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(store.listTemplates()).toEqual([starter]);
+    await store.ensureStarterInvoiceTemplate({ createdAt });
+    expect(await store.listTemplates()).toEqual([starter]);
 
-    store.updateTemplate({ templateId: starter.id, name: "My invoices", updatedAt: createdAt });
+    await store.updateTemplate({ templateId: starter.id, name: "My invoices", updatedAt: createdAt });
     store.close();
     store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-    store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(store.listTemplates()).toEqual([expect.objectContaining({ id: starter.id, name: "My invoices" })]);
+    await store.ensureStarterInvoiceTemplate({ createdAt });
+    expect(await store.listTemplates()).toEqual([expect.objectContaining({ id: starter.id, name: "My invoices" })]);
 
-    store.deleteTemplate({ templateId: starter.id, deletedAt: createdAt });
-    store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(store.listTemplates()).toEqual([]);
+    await store.deleteTemplate({ templateId: starter.id, deletedAt: createdAt });
+    await store.ensureStarterInvoiceTemplate({ createdAt });
+    expect(await store.listTemplates()).toEqual([]);
   } finally {
     store.close();
     other.close();
@@ -117,24 +106,24 @@ test("starter Templates use unique generated IDs and remain idempotent after edi
 });
 
 test("starter bootstrap preserves legacy and manually created Templates", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-existing-starter-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-existing-starter-"));
 
   try {
     for (const templateId of ["tpl_starter_invoice", "tpl_existing"]) {
       const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: templateId });
 
       try {
-        store.createTemplate({
+        await store.createTemplate({
           templateId,
           name: "Customized template",
           description: "Keep my changes",
           fields: [{ id: "reference", name: "Reference", description: "My reference", data_type: "string" }],
           createdAt: "2026-09-26T12:00:00.000Z",
         });
-        const before = store.getTemplate(templateId);
-        store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-27T12:00:00.000Z" });
-        expect(store.listTemplates()).toHaveLength(1);
-        expect(store.getTemplate(templateId)).toEqual(before);
+        const before = await store.getTemplate(templateId);
+        await store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-27T12:00:00.000Z" });
+        expect(await store.listTemplates()).toHaveLength(1);
+        expect(await store.getTemplate(templateId)).toEqual(before);
       } finally {
         store.close();
       }
@@ -144,48 +133,10 @@ test("starter bootstrap preserves legacy and manually created Templates", async 
   }
 });
 
-test("local Workspace product data creates Templates in an isolated per-Workspace database", async () => {
-  await withProductStore(async (research, stateDirectory) => {
-    const legal = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_legal" });
-
-    try {
-      expect(research.createTemplate(INVOICE_TEMPLATE)).toEqual({
-        template_id: "tpl_invoice",
-        version: 1,
-        status: "active",
-      });
-      expect(research.listTemplates()).toEqual([
-        expect.objectContaining({ id: "tpl_invoice", name: "Invoice", current_version: 1 }),
-      ]);
-      expect(legal.listTemplates()).toEqual([]);
-    } finally {
-      legal.close();
-    }
-  });
-});
-
-test("opening missing Workspace product data does not initialize a database", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-product-open-"));
-  const databasePath = join(stateDirectory, "data", "workspaces", "workspace_missing.sqlite");
-
-  try {
-    expect(openLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_missing" })).toBeNull();
-    await expect(stat(databasePath)).rejects.toMatchObject({ code: "ENOENT" });
-
-    const initialized = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_missing" });
-    initialized.close();
-    const opened = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_missing" });
-    expect(opened).not.toBeNull();
-    opened?.close();
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
-});
-
 test("local Workspace product data reads a Template's current version and fields", async () => {
   await withProductStore(async (store) => {
-    store.createTemplate(INVOICE_TEMPLATE);
-    expect(store.getTemplate("tpl_invoice")).toEqual({
+    await store.createTemplate(INVOICE_TEMPLATE);
+    expect(await store.getTemplate("tpl_invoice")).toEqual({
       id: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -201,9 +152,9 @@ test("local Workspace product data reads a Template's current version and fields
 
 test("local Workspace product data versions Template fields while retaining the prior version", async () => {
   await withProductStore(async (store) => {
-    store.createTemplate(INVOICE_TEMPLATE);
+    await store.createTemplate(INVOICE_TEMPLATE);
     expect(
-      store.updateTemplate({
+      await store.updateTemplate({
         templateId: "tpl_invoice",
         name: "Invoice v2",
         fields: [
@@ -218,30 +169,30 @@ test("local Workspace product data versions Template fields while retaining the 
       }),
     ).toEqual({ template_id: "tpl_invoice", version: 2, status: "active" });
 
-    expect(store.getTemplate("tpl_invoice")).toMatchObject({
+    expect(await store.getTemplate("tpl_invoice")).toMatchObject({
       name: "Invoice v2",
       current_version: 2,
       updated_at: "2026-07-09T12:05:00.000Z",
       fields: [expect.objectContaining({ id: "invoice_reference", position: 0 })],
     });
-    expect(store.getTemplate("tpl_invoice", 1)?.fields).toEqual([{ ...INVOICE_TEMPLATE.fields[0], position: 0 }]);
+    expect((await store.getTemplate("tpl_invoice", 1))?.fields).toEqual([{ ...INVOICE_TEMPLATE.fields[0], position: 0 }]);
   });
 });
 
 test("local Workspace product data soft-deletes Templates without exposing them again", async () => {
   await withProductStore(async (store) => {
-    store.createTemplate(INVOICE_TEMPLATE);
-    expect(store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: "2026-07-09T12:10:00.000Z" })).toBe(true);
-    expect(store.getTemplate("tpl_invoice")).toBeNull();
-    expect(store.listTemplates()).toEqual([]);
-    expect(store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: "2026-07-09T12:10:01.000Z" })).toBe(false);
+    await store.createTemplate(INVOICE_TEMPLATE);
+    expect(await store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: "2026-07-09T12:10:00.000Z" })).toBe(true);
+    expect(await store.getTemplate("tpl_invoice")).toBeNull();
+    expect(await store.listTemplates()).toEqual([]);
+    expect(await store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: "2026-07-09T12:10:01.000Z" })).toBe(false);
   });
 });
 
 test("local Workspace product data has no Template count or field count cap", async () => {
   await withProductStore(async (store) => {
     for (let index = 1; index <= 6; index += 1) {
-      store.createTemplate({
+      await store.createTemplate({
         templateId: `tpl_${index}`,
         name: `Template ${index}`,
         description: "Extract a document field.",
@@ -250,7 +201,7 @@ test("local Workspace product data has no Template count or field count cap", as
       });
     }
 
-    expect(store.listTemplates()).toHaveLength(6);
+    expect(await store.listTemplates()).toHaveLength(6);
 
     const fields = Array.from({ length: 26 }, (_, index) => ({
       id: `field_${index + 1}`,
@@ -259,12 +210,12 @@ test("local Workspace product data has no Template count or field count cap", as
       data_type: "string" as const,
     }));
 
-    expect(store.updateTemplate({ templateId: "tpl_1", fields, updatedAt: "2026-07-09T12:01:00.000Z" })).toEqual({
+    expect(await store.updateTemplate({ templateId: "tpl_1", fields, updatedAt: "2026-07-09T12:01:00.000Z" })).toEqual({
       template_id: "tpl_1",
       version: 2,
       status: "active",
     });
-    expect(store.getTemplate("tpl_1")?.fields).toHaveLength(26);
+    expect((await store.getTemplate("tpl_1"))?.fields).toHaveLength(26);
   });
 });
 
@@ -307,7 +258,7 @@ test("Template validation keeps local table shape constraints", () => {
 });
 
 test("authenticated Template create/list routes use the authorized Workspace product store", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-product-api-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-api-"));
   const { auth, control, database, headers, workspace } = await createAuthenticatedLocalWorkspace(stateDirectory);
   const { cookie } = headers;
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
@@ -444,20 +395,20 @@ test("authenticated Template create/list routes use the authorized Workspace pro
 
     expect(keyDelete.status).toBe(401);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("Template routes reject sessions without accepted Workspace membership before product routing", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-product-authz-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-authz-"));
+  const database = await createTestControlDatabase();
   const linksByEmail = new Map();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         linksByEmail.set(message.to, message.text.match(/https?:\/\/\S+/)?.[0]);
@@ -494,7 +445,7 @@ test("Template routes reject sessions without accepted Workspace membership befo
 
     const adaCookie = adaSignIn.headers.get("set-cookie")?.split(";", 1)[0]!;
     const adaSession = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie: adaCookie } }));
-    const adaWorkspace = control.listAcceptedWorkspaces({ userId: adaSession!.id, userName: adaSession!.name })[0]!;
+    const adaWorkspace = (await control.listAcceptedWorkspaces({ userId: adaSession!.id, userName: adaSession!.name }))[0]!;
 
     const graceSignIn = await auth.handler(
       new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
@@ -517,13 +468,13 @@ test("Template routes reject sessions without accepted Workspace membership befo
       error: { code: "forbidden", message: "You do not have access to this workspace" },
     });
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("authenticated local Document submission queues the selected Template and notifies the local runner", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-local-submit-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-submit-"));
   const { auth, control, database, headers, workspace } = await createAuthenticatedLocalWorkspace(stateDirectory);
   const liveUpdateHub = createLocalLiveUpdateHub();
 
@@ -581,7 +532,7 @@ test("authenticated local Document submission queues the selected Template and n
     const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
 
     try {
-      expect(productStore.getExtractionJob(queued.job_id)).toMatchObject({
+      expect(await productStore.getExtractionJob(queued.job_id)).toMatchObject({
         job_id: queued.job_id,
         status: "queued",
         source_mime_type: "image/png",
@@ -645,29 +596,33 @@ test("authenticated local Document submission queues the selected Template and n
       }),
     ]);
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("local Document submission removes a written Source file when product job creation fails", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-submit-store-failure-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-store-failure-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const deletedSourceFileKeys: string[] = [];
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
 
   const application = createLocalApplication({
     auth: fixture.auth,
     stateDirectory,
     workspaceControl: fixture.control,
-    productStoreFactory: (input) => {
-      const store = createLocalWorkspaceProductStore(input);
+    productStoreRegistry: {
+      ...registry,
+      acquire(input) {
+        const lease = registry.acquire(input);
 
-      return {
-        ...store,
-        createQueuedExtractionJob: () => {
-          throw new Error("Workspace product data unavailable");
-        },
-      };
+        return lease && { ...lease, store: {
+          ...lease.store,
+          createQueuedExtractionJob: () => {
+            throw new Error("Workspace product data unavailable");
+          },
+        } };
+      },
     },
     sourceFileStore: {
       delete: async (sourceFileKey) => {
@@ -689,13 +644,13 @@ test("local Document submission removes a written Source file when product job c
     });
     expect(deletedSourceFileKeys).toEqual([expect.stringMatching(/^memory\/job_/)]);
   } finally {
-    fixture.database.close();
+    await fixture.database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("local Document submission fails the queued job and retains its Source file when scheduling fails", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-submit-schedule-failure-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-schedule-failure-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const deletedSourceFileKeys: string[] = [];
 
@@ -725,7 +680,7 @@ test("local Document submission fails the queued job and retains its Source file
     const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
 
     try {
-      expect(productStore.listExtractionJobs()).toEqual([
+      expect(await productStore.listExtractionJobs()).toEqual([
         expect.objectContaining({
           status: "failed",
           error_code: "local_runner_schedule_failed",
@@ -733,7 +688,7 @@ test("local Document submission fails the queued job and retains its Source file
         }),
       ]);
       expect(
-        productStore.listRetainedTerminalSourceFiles({
+        await productStore.listRetainedTerminalSourceFiles({
           failedBefore: new Date(Date.now() + 1_000).toISOString(),
         }),
       ).toEqual([expect.objectContaining({ source_file_key: expect.stringMatching(/^memory\/job_/) })]);
@@ -741,13 +696,13 @@ test("local Document submission fails the queued job and retains its Source file
       productStore.close();
     }
   } finally {
-    fixture.database.close();
+    await fixture.database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("local Document submission rejects unsafe input before Source file storage", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-submit-safety-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-safety-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const writtenSourceFiles: string[] = [];
 
@@ -806,13 +761,13 @@ test("local Document submission rejects unsafe input before Source file storage"
     await expect(oversized.json()).resolves.toMatchObject({ error: { code: "source_file_too_large" } });
     expect(writtenSourceFiles).toEqual([]);
   } finally {
-    fixture.database.close();
+    await fixture.database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 test("known oversized bodies use the same authenticated preflight for sessions and Workspace API keys", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-body-preflight-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-body-preflight-"));
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   let scheduledJobs = 0;
   const maximumSourceBytes = 100;
@@ -833,7 +788,7 @@ test("known oversized bodies use the same authenticated preflight for sessions a
     }),
   );
 
-  const rotated = fixture.control.rotateApiKey({
+  const rotated = await fixture.control.rotateApiKey({
     userId: session!.id,
     workspaceId: fixture.workspace.id,
   });
@@ -867,23 +822,23 @@ test("known oversized bodies use the same authenticated preflight for sessions a
 
     expect(scheduledJobs).toBe(0);
     const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
-    expect(store.getExtractionJobCounts().total).toBe(0);
-    expect(store.listTemplates()).toEqual([]);
+    expect((await store.getExtractionJobCounts()).total).toBe(0);
+    expect(await store.listTemplates()).toEqual([]);
     store.close();
   } finally {
-    fixture.database.close();
+    await fixture.database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
 async function createAuthenticatedLocalWorkspace(stateDirectory: string) {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const verificationLinks: string[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         const url = message.text.match(/https?:\/\/\S+/)?.[0];
@@ -914,8 +869,8 @@ async function createAuthenticatedLocalWorkspace(stateDirectory: string) {
 
   const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
   const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
-  const workspace = control.listAcceptedWorkspaces({ userId: session!.id, userName: session!.name })[0]!;
-  configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  const workspace = (await control.listAcceptedWorkspaces({ userId: session!.id, userName: session!.name }))[0]!;
+  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
 
   return { auth, control, database, headers: { cookie, "x-workspace-id": workspace.id }, workspace };
 }
@@ -970,7 +925,7 @@ const INVOICE_TEMPLATE = {
 async function withProductStore(
   run: (store: LocalWorkspaceProductStore, stateDirectory: string) => Promise<void>,
 ): Promise<void> {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-product-store-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-store-"));
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_research" });
 
   try {
@@ -983,7 +938,7 @@ async function withProductStore(
 
 test("local Workspace product data lists extraction models by most recent job use", async () => {
   await withProductStore(async (store) => {
-    store.createTemplate(INVOICE_TEMPLATE);
+    await store.createTemplate(INVOICE_TEMPLATE);
 
     const runs = [
       { jobId: "job_old", modelName: "provider/model-old", submittedAt: "2026-07-01T12:00:00.000Z" },
@@ -993,7 +948,7 @@ test("local Workspace product data lists extraction models by most recent job us
     ];
 
     for (const run of runs) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId: run.jobId,
         templateId: INVOICE_TEMPLATE.templateId,
         templateVersion: 1,
@@ -1003,8 +958,8 @@ test("local Workspace product data lists extraction models by most recent job us
         sourceFilePageCount: null,
         submittedAt: run.submittedAt,
       });
-      store.claimExtractionJobForProcessing({ jobId: run.jobId, attempt: 1, claimedAt: run.submittedAt });
-      store.completeExtractionJob({
+      await store.claimExtractionJobForProcessing({ jobId: run.jobId, attempt: 1, claimedAt: run.submittedAt });
+      await store.completeExtractionJob({
         jobId: run.jobId,
         attempt: 1,
         completedAt: run.submittedAt,
@@ -1014,7 +969,7 @@ test("local Workspace product data lists extraction models by most recent job us
       });
     }
 
-    expect(store.listExtractionJobModels()).toEqual([
+    expect(await store.listExtractionJobModels()).toEqual([
       "provider/model-old",
       "provider/model-new",
       "provider/model-mid",

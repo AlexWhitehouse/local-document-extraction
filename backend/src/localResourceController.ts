@@ -1,10 +1,10 @@
+import { SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
 import { readdir, stat, statfs } from "node:fs/promises";
 import { cpus, totalmem } from "node:os";
 import { join } from "node:path";
 
 import type { LocalExtractionQueueSnapshot } from "./localExtractionQueue";
 import type { LocalMemoryPressureLevel } from "./localMemoryPressure";
-import { measureWorkspaceProductDatabaseStorage } from "./localWorkspaceProductDatabaseFiles";
 
 type GatewayOutcome = "failed" | "success" | "throttled" | "timeout";
 
@@ -17,8 +17,6 @@ type LocalResourceControllerSnapshot = {
     availableBytes: number | null;
     reserveBytes: number;
     sourceBytes: number;
-    sqliteBytes: number;
-    walBytes: number;
   };
   eventLoopLagMs: number;
   gateway: Record<GatewayOutcome, number>;
@@ -31,6 +29,7 @@ type LocalResourceControllerSnapshot = {
     heapUsedBytes: number;
     ratio: number;
     rssBytes: number;
+    reservedForServicesBytes: number;
     totalBytes: number;
   };
   memoryPressure: {
@@ -51,6 +50,7 @@ type LocalResourceControllerSnapshot = {
     maximum: number;
     lastChangeReason: string | null;
   };
+  serviceCpuRatio: number;
   sampledAt: string;
 };
 
@@ -60,6 +60,7 @@ export function createLocalResourceController({
   diskReserveBytes = 1024 * 1024 * 1024,
   evictIdleStores = () => 0,
   getQueueSnapshot,
+  hasDurableBacklog = () => false,
   initialPermits = 16,
   maximumPermits = 32,
   memoryLimitRatio = 0.8,
@@ -67,6 +68,8 @@ export function createLocalResourceController({
   now = Date.now,
   sampleIntervalMs = 5_000,
   setPermits,
+  serviceResources = { initial: { memoryBytes: 0, cpuCores: 0 }, sample: async () => ({ memoryBytes: 0, cpuCores: 0 }) },
+  onServiceMemoryChanged = () => {},
   sourceInventoryIntervalMs = 15 * 60_000,
   stateDirectory,
   totalMemoryBytes = totalmem(),
@@ -76,6 +79,7 @@ export function createLocalResourceController({
   diskReserveBytes?: number;
   evictIdleStores?: () => number;
   getQueueSnapshot: () => LocalExtractionQueueSnapshot;
+  hasDurableBacklog?: () => boolean;
   initialPermits?: number;
   maximumPermits?: number;
   memoryLimitRatio?: number;
@@ -83,6 +87,11 @@ export function createLocalResourceController({
   now?: () => number;
   sampleIntervalMs?: number;
   setPermits: (permits: number) => void;
+  serviceResources?: {
+    initial: { memoryBytes: number; cpuCores: number };
+    sample: () => Promise<{ memoryBytes: number; cpuCores: number }>;
+  };
+  onServiceMemoryChanged?: (memoryBytes: number) => void;
   /**
    * How often the diagnostic Source byte total walks the Source tree. The Go processor and
    * several Bun paths write and remove Sources, so the total is sampled rather than tracked.
@@ -122,13 +131,14 @@ export function createLocalResourceController({
   const gateway = { failed: 0, success: 0, throttled: 0, timeout: 0 };
   let gatewayWindow = { ...gateway };
 
-  const readMemory = () => {
+  const readMemory = (serviceMemoryBytes: number) => {
     const usage = process.memoryUsage();
 
     return {
       externalBytes: usage.external,
       heapUsedBytes: usage.heapUsed,
-      ratio: usage.rss / totalMemoryBytes,
+      ratio: (usage.rss + serviceMemoryBytes) / totalMemoryBytes,
+      reservedForServicesBytes: serviceMemoryBytes,
       rssBytes: usage.rss,
       totalBytes: totalMemoryBytes,
     };
@@ -143,13 +153,12 @@ export function createLocalResourceController({
       availableBytes: null,
       reserveBytes: Math.max(0, Math.trunc(diskReserveBytes)),
       sourceBytes: 0,
-      sqliteBytes: 0,
-      walBytes: 0,
     },
     eventLoopLagMs: 0,
     gateway,
     limits: { cpuRatio: cpuLimitRatio, memoryRatio: memoryLimitRatio },
-    memory: readMemory(),
+    memory: readMemory(serviceResources.initial.memoryBytes),
+    serviceCpuRatio: serviceResources.initial.cpuCores / cores,
     memoryPressure: {
       activeLevel: null,
       evictedIdleStores: 0,
@@ -187,11 +196,14 @@ export function createLocalResourceController({
     const cpu = process.cpuUsage(previousCpu);
     previousCpu = process.cpuUsage();
     previousCpuSampleAt = sampledAt;
-    state.cpuRatio = Math.min(1, (cpu.user + cpu.system) / elapsedMicros / cores);
+    const services = await serviceResources.sample();
+    state.serviceCpuRatio = Math.min(1, services.cpuCores / cores);
+    state.cpuRatio = Math.min(1, (cpu.user + cpu.system) / elapsedMicros / cores + state.serviceCpuRatio);
     state.eventLoopLagMs = Math.max(0, sampledAt - expectedSampleAt);
     expectedSampleAt = sampledAt + normalizedSampleIntervalMs;
 
-    state.memory = readMemory();
+    if (state.memory.reservedForServicesBytes !== services.memoryBytes) onServiceMemoryChanged(services.memoryBytes);
+    state.memory = readMemory(services.memoryBytes);
 
     while (completedAt[0] !== undefined && completedAt[0] < sampledAt - 60_000) completedAt.shift();
     state.completedJobs = completedJobs;
@@ -240,7 +252,7 @@ export function createLocalResourceController({
         updatePermits(Math.max(1, Math.floor(currentPermits * 0.8)), "cpu_limit");
       } else {
         const queue = getQueueSnapshot();
-        const saturated = queue.pending + queue.deferred > 0 && queue.active >= currentPermits;
+        const saturated = (queue.pending + queue.deferred > 0 || hasDurableBacklog()) && queue.active >= currentPermits;
 
         const hasHeadroom =
           state.cpuRatio < cpuLimitRatio * 0.88 &&
@@ -284,25 +296,16 @@ export function createLocalResourceController({
     return capacitySampling;
   };
 
-  // Database files are one flat directory and cheap to stat every minute. The Source tree grows
-  // with retained history, so its diagnostic total is walked far less often.
+  // The Source tree grows with retained history, so inventory it less often than disk capacity.
   const refreshStorageSample = async () => {
     await refreshDiskCapacity();
     const startedAt = now();
-    const inventorySources = startedAt - sourceInventoryAt >= normalizedSourceInventoryIntervalMs;
 
-    const [sourceBytes, databaseBytes] = await Promise.all([
-      inventorySources ? directoryBytes(join(stateDirectory, "source-files")) : null,
-      measureWorkspaceProductDatabaseStorage(stateDirectory),
-    ]);
-
-    if (sourceBytes !== null) {
-      state.disk.sourceBytes = sourceBytes;
+    if (startedAt - sourceInventoryAt >= normalizedSourceInventoryIntervalMs) {
+      state.disk.sourceBytes = await directoryBytes(join(stateDirectory, SOURCE_CACHE_DIRECTORY));
       sourceInventoryAt = startedAt;
     }
 
-    state.disk.sqliteBytes = databaseBytes.sqliteBytes;
-    state.disk.walBytes = databaseBytes.walBytes;
     storageSampledAt = now();
   };
 
@@ -316,7 +319,10 @@ export function createLocalResourceController({
 
       if (capacitySampling || now() - capacitySampledAt >= 2_000) await refreshDiskCapacity();
       const usage = process.memoryUsage();
-      const withinMemory = usage.rss + Math.max(0, requestBytes) < totalMemoryBytes * memoryLimitRatio;
+
+      const withinMemory =
+        usage.rss + state.memory.reservedForServicesBytes + Math.max(0, requestBytes) < totalMemoryBytes * memoryLimitRatio;
+
       const availableBytes = state.disk.availableBytes;
 
       const withinDisk =

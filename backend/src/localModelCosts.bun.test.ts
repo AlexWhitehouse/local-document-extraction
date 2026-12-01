@@ -1,10 +1,12 @@
+import { withTestProductDatabase } from "./testing/productDatabaseFixture";
+import { readPostgresPacketCosts } from "./localModelCosts";
+import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { readModelCallUsage } from "./consumer/modelUsage";
 import type { ProcessingCostStage } from "../../shared/processingCosts";
 
@@ -17,13 +19,13 @@ afterEach(async () => {
 const at = "2026-10-04T12:00:00.000Z";
 
 async function fixture() {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "model-costs-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "model-costs-"));
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   cleanups.push(async () => {
     store.close();
     await rm(stateDirectory, { recursive: true, force: true });
   });
-  store.createTemplate({
+  await store.createTemplate({
     templateId: "invoice",
     name: "Invoice",
     description: null,
@@ -32,10 +34,10 @@ async function fixture() {
   });
 
   return {
+    location: { stateDirectory, workspaceId: "test" },
     get store() {
       return store;
     },
-    path: join(stateDirectory, "data/workspaces/test.sqlite"),
     reopen() {
       store.close();
       store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
@@ -43,8 +45,8 @@ async function fixture() {
   };
 }
 
-function addJob(store: LocalWorkspaceProductStore, jobId = "job") {
-  store.createQueuedExtractionJob({
+async function addJob(store: LocalWorkspaceProductStore, jobId = "job") {
+  await store.createQueuedExtractionJob({
     jobId,
     templateId: "invoice",
     templateVersion: 1,
@@ -60,17 +62,17 @@ function observer(store: LocalWorkspaceProductStore, ownerId: string, stage: Pro
   return store.modelCallObserver({ ownerId, stage, model: "any/model", configurationRevision: 1, now: () => at });
 }
 
-function charge(store: LocalWorkspaceProductStore, ownerId: string, stage: ProcessingCostStage, amount: number | null) {
+async function charge(store: LocalWorkspaceProductStore, ownerId: string, stage: ProcessingCostStage, amount: number | null) {
   const call = observer(store, ownerId, stage),
-    id = call.started();
+    id = await call.started();
 
-  call.finished(id, readModelCallUsage({ usage: { cost: amount } }));
+  await call.finished(id, readModelCallUsage({ usage: { cost: amount } }));
 
   return { call, id };
 }
 
-function addPacket(store: LocalWorkspaceProductStore, pages = [2, 3, 4, 7, 8]) {
-  store.createDocumentPacket({
+async function addPacket(store: LocalWorkspaceProductStore, pages = [2, 3, 4, 7, 8]) {
+  await store.createDocumentPacket({
     packetId: "packet",
     templateId: "invoice",
     templateVersion: 1,
@@ -83,60 +85,64 @@ function addPacket(store: LocalWorkspaceProductStore, pages = [2, 3, 4, 7, 8]) {
     sourceFilePageCount: 10,
     submittedAt: at,
   });
-  store.claimPacketRound({ packetId: "packet", updatedAt: at, configurationSnapshot: testModelSnapshot });
+  await store.claimPacketRound({ packetId: "packet", updatedAt: at, configurationSnapshot: testModelSnapshot });
+}
+
+function packetCosts(location: Parameters<typeof withTestProductDatabase>[0]) {
+  return withTestProductDatabase(location, async (db) => (await readPostgresPacketCosts(db, ["packet"])).get("packet")!);
 }
 
 test("accounts for retries once, preserves zero, and survives interrupted calls and restart", async () => {
   const f = await fixture();
-  addJob(f.store);
-  const receipt = charge(f.store, "job", "extraction", 0.0022842);
-  receipt.call.finished(receipt.id, readModelCallUsage({ usage: { cost: 42 } }));
-  charge(f.store, "job", "extraction", 0);
-  observer(f.store, "job", "extraction").started(); // process dies before the response
+  await addJob(f.store);
+  const receipt = await charge(f.store, "job", "extraction", 0.0022842);
+  await receipt.call.finished(receipt.id, readModelCallUsage({ usage: { cost: 42 } }));
+  await charge(f.store, "job", "extraction", 0);
+  await observer(f.store, "job", "extraction").started(); // process dies before the response
   f.reopen();
-  charge(f.store, "job", "extraction", 0.001);
-  expect(f.store.getExtractionJob("job")?.costs?.total).toMatchObject({
+  await charge(f.store, "job", "extraction", 0.001);
+  expect((await f.store.getExtractionJob("job"))?.costs?.total).toMatchObject({
     complete: false,
     reported_calls: 3,
     unreported_calls: 1,
   });
-  expect(f.store.getDocumentCosts("job").total.amount).toBeCloseTo(0.0032842, 12);
-  expect(f.store.getDocumentCosts("job").auto_template).toMatchObject({ amount: 0, complete: true });
+  expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total.amount).toBeCloseTo(0.0032842, 12);
+  expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.auto_template).toMatchObject({ amount: 0, complete: true });
 });
 
 test("allocates split by selected pages, retains excluded overhead, and rolls up child stages without duplication", async () => {
   const f = await fixture();
-  addPacket(f.store);
-  charge(f.store, "packet", "split", 0.01);
-  charge(f.store, "packet", "split", 0.01); // reassessment
+  await addPacket(f.store);
+  await charge(f.store, "packet", "split", 0.01);
+  await charge(f.store, "packet", "split", 0.01); // reassessment
 
-  const packet = f.store.acceptDocumentPacketPlan({
+  const packet = (await f.store.acceptDocumentPacketPlan({
     packetId: "packet",
     revision: 1,
     expectedRound: 1,
     groups: [[2, 3, 4], [7]],
     exclusions: [{ page: 8, reason: "Blank", verified_blank: true }],
     updatedAt: at,
-  })!;
+  }))!;
 
   const [first, second] = packet.child_slots;
 
   for (const child of packet.child_slots)
-    f.store.materializePacketChild({
+    await f.store.materializePacketChild({
       packetId: "packet",
       jobId: child.job_id,
       sourceFileKey: `${child.job_id}/source.pdf`,
       sourceFilePageCount: child.pages.length,
       updatedAt: at,
     });
-  charge(f.store, first!.job_id, "auto_template", 0.002);
-  charge(f.store, first!.job_id, "extraction", 0.003);
-  charge(f.store, second!.job_id, "extraction", 0.004);
+  await charge(f.store, first!.job_id, "auto_template", 0.002);
+  await charge(f.store, first!.job_id, "extraction", 0.003);
+  await charge(f.store, second!.job_id, "extraction", 0.004);
 
-  const firstCosts = f.store.getDocumentCosts(first!.job_id),
-    secondCosts = f.store.getDocumentCosts(second!.job_id);
+  const firstCosts = (await f.store.getDocumentCostsBatch([first!.job_id])).get(first!.job_id)!,
+    secondCosts = (await f.store.getDocumentCostsBatch([second!.job_id])).get(second!.job_id)!;
 
-  const costs = f.store.getDocumentPacket("packet")!.costs!;
+  const costs = (await f.store.getDocumentPacket("packet"))!.costs!;
   expect(firstCosts.split.amount).toBeCloseTo(0.012, 12);
   expect(firstCosts.split_allocation).toEqual({ document_pages: 3, packet_pages: 5 });
   expect(secondCosts.split.amount).toBeCloseTo(0.004, 12);
@@ -146,19 +152,19 @@ test("allocates split by selected pages, retains excluded overhead, and rolls up
     firstCosts.total.amount! + secondCosts.total.amount! + costs.excluded_pages_cost!.amount!,
     12,
   );
-  f.store.deleteExtractionJob({ jobId: first!.job_id });
-  expect(f.store.getPacketCosts("packet").total.amount).toBeCloseTo(0.029, 12);
-  expect(f.store.getDocumentCosts(second!.job_id).split.amount).toBeCloseTo(0.004, 12);
-  f.store.deleteDocumentPacket({ packetId: "packet" });
-  expect(f.store.getPacketCosts("packet").total.amount).toBeCloseTo(0.029, 12);
+  await f.store.deleteExtractionJob({ jobId: first!.job_id });
+  expect((await packetCosts(f.location)).total.amount).toBeCloseTo(0.029, 12);
+  expect((await f.store.getDocumentCostsBatch([second!.job_id])).get(second!.job_id)!.split.amount).toBeCloseTo(0.004, 12);
+  await f.store.deleteDocumentPacket({ packetId: "packet" });
+  expect((await packetCosts(f.location)).total.amount).toBeCloseTo(0.029, 12);
 });
 
 test("all-blank packets keep the entire split cost and unknown stages make totals partial", async () => {
   const f = await fixture();
-  addPacket(f.store, [2, 4]);
-  charge(f.store, "packet", "split", 0.007);
+  await addPacket(f.store, [2, 4]);
+  await charge(f.store, "packet", "split", 0.007);
   const exclusions = [2, 4].map((page) => ({ page, reason: "Verified blank", verified_blank: true }));
-  f.store.recordPacketAssessment({
+  await f.store.recordPacketAssessment({
     packetId: "packet",
     round: 1,
     reason: "Blank",
@@ -167,7 +173,7 @@ test("all-blank packets keep the entire split cost and unknown stages make total
     exclusions,
     updatedAt: at,
   });
-  f.store.acceptDocumentPacketPlan({
+  await f.store.acceptDocumentPacketPlan({
     packetId: "packet",
     revision: 1,
     expectedRound: 1,
@@ -175,29 +181,13 @@ test("all-blank packets keep the entire split cost and unknown stages make total
     exclusions,
     updatedAt: at,
   });
-  expect(f.store.getPacketCosts("packet").excluded_pages_cost?.amount).toBe(0.007);
-  addJob(f.store);
-  charge(f.store, "job", "auto_template", null);
-  expect(f.store.getDocumentCosts("job").total).toMatchObject({ amount: null, complete: false });
-  charge(f.store, "job", "extraction", 0.003);
-  expect(f.store.getDocumentCosts("job").total).toMatchObject({ amount: 0.003, complete: false });
-  f.store.deleteExtractionJob({ jobId: "job" });
+  expect((await packetCosts(f.location)).excluded_pages_cost?.amount).toBe(0.007);
+  await addJob(f.store);
+  await charge(f.store, "job", "auto_template", null);
+  expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total).toMatchObject({ amount: null, complete: false });
+  await charge(f.store, "job", "extraction", 0.003);
+  expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total).toMatchObject({ amount: 0.003, complete: false });
+  await f.store.deleteExtractionJob({ jobId: "job" });
   expect(() => observer(f.store, "job", "extraction").started()).toThrow();
-  expect(f.store.getDocumentCosts("job").total.amount).toBe(0.003);
-});
-
-test("migration marks historical calls unknown without backfilling invented zero costs", async () => {
-  const f = await fixture();
-  addJob(f.store);
-  f.store.claimExtractionJobForProcessing({ jobId: "job", attempt: 1, claimedAt: at });
-  addPacket(f.store);
-  f.store.close();
-  const db = new Database(f.path);
-  db.exec("DROP TABLE model_call_costs; DELETE FROM product_schema_version WHERE version=12");
-  db.close();
-  f.reopen();
-  expect(f.store.getDocumentCosts("job").extraction).toMatchObject({ amount: null, complete: false });
-  expect(f.store.getPacketCosts("packet").split).toMatchObject({ amount: null, complete: false });
-  f.reopen();
-  expect(f.store.getDocumentCosts("job").extraction.unreported_calls).toBe(1);
+  expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total.amount).toBe(0.003);
 });

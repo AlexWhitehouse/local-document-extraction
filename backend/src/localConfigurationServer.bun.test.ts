@@ -31,6 +31,7 @@ test("the real server publishes runtime capabilities and keeps analytics disable
     expect(response.headers.get("cache-control")).toBe("no-store");
     const config = await response.json();
     expect(config).toEqual({
+      maintenance: false,
       auth: {
         emailPasswordEnabled: true,
         googleEnabled: false,
@@ -39,7 +40,7 @@ test("the real server publishes runtime capabilities and keeps analytics disable
         mailDelivery: "local",
       },
       limits: { maxSourceFileBytes: 512 },
-      sourceStorage: { configured: false, retainsOriginals: false },
+      sourceStorage: { configured: true, retainsOriginals: false },
     });
     expect(JSON.stringify(config)).not.toContain("private-");
 

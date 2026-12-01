@@ -1,19 +1,26 @@
+import { testProductQueries } from "./testing/productDatabaseFixture";
+import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { createPdfPageOperations, renderPdfPages } from "./lib/pdfPageOperations";
 import { PdfSourceFileCapacityError } from "./lib/pdfProcessPool";
 import { createPdfSourceFilePageCounter } from "./lib/sourceFilePageCount";
 import { expect, spyOn, test } from "bun:test";
-import { chmod, mkdtemp, rm, symlink } from "node:fs/promises";
+import { chmod, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
-import { Database } from "bun:sqlite";
+
 import { startGoProcessor } from "./goProcessor";
+import { createInstallationSourceFiles } from "./installationSourceFiles";
+import type { LocalSourceFileStore } from "./sourceFileStore";
+import { testObjectStorage } from "./testing/installationObjectStorage";
+import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { readLocalConfiguration } from "./localConfiguration";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
+
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
-import { createLocalExtractionRunner } from "./localExtractionRunner";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
+
 import { createLocalRuntimeBackgroundWork, createLocalRuntimeShutdown } from "./localRuntimeShutdown";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import { parseJson, isJsonObject, isNumber, isJsonArray, isString } from "../../shared/json";
@@ -28,12 +35,15 @@ async function fixture(
   mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
-  bridgeOptions: Pick<Parameters<typeof startGoProcessor>[1], "trackCallback"> = {},
+  { createSourceFiles = (stateDirectory) => createLocalSourceFileStore({ stateDirectory }), ...bridgeOptions }:
+    Pick<Parameters<typeof startGoProcessor>[1], "trackCallback" | "now"> & {
+      createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
+    } = {},
 ) {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"));
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const sourceFiles = createLocalSourceFileStore({ stateDirectory });
+  const sourceFiles = createSourceFiles(stateDirectory);
   const scheduled: LocalQueuedExtractionJob[] = [];
   let calls = 0;
   let original = new Uint8Array();
@@ -85,18 +95,18 @@ async function fixture(
     return Response.json({ id: `request-${calls}`, usage: { cost: 0.01, prompt_tokens: 10, completion_tokens: 5 }, choices: [{ message: { content: mode === "invalid_result" ? "invalid JSON" : JSON.stringify(result) } }] });
   } });
 
-  store.putModelConfiguration({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
-    gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/qwen3.5", credential_ciphertext: createWorkspaceCredentialVault(stateDirectory).encrypt(workspaceId, "test-only"),
+  await store.putModelConfiguration({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
+    gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/qwen3.5", credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "test-only"),
     sequential_calls: false, supports_pdf_input: !rendered, supports_structured_output: true,
   } });
-  store.createTemplate({ templateId: "tpl_test", name: "Test", description: "Fixture", tags: ["fixture"], fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }], createdAt: new Date().toISOString() });
+  await store.createTemplate({ templateId: "tpl_test", name: "Test", description: "Fixture", tags: ["fixture"], fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }], createdAt: new Date().toISOString() });
 
   const observe = () => {
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
   const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
-  const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, scheduleJob: (job) => { scheduled.push(job); } });
+  const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
     store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls,
@@ -108,8 +118,8 @@ async function fixture(
       const sourceFileKey = await sourceFiles.write({ workspaceId, jobId: "document_test", mimeType: "application/pdf", bytes: original });
       const base = { templateId: automatic ? null : "tpl_test", templateVersion: automatic ? null : 1, templateTags: ["fixture"], sourceFileKey, sourceMimeType: "application/pdf", sourceName: "fixture.pdf", sourceFilePageCount: 2, submittedAt: new Date().toISOString() };
 
-      if (packet) store.createDocumentPacket({ ...base, packetId: "document_test", templateTags: ["fixture"], selectedPages: [1, 2], processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false } });
-      else store.createQueuedExtractionJob({ ...base, jobId: "document_test" });
+      if (packet) await store.createDocumentPacket({ ...base, packetId: "document_test", templateTags: ["fixture"], selectedPages: [1, 2], processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false } });
+      else await store.createQueuedExtractionJob({ ...base, jobId: "document_test" });
       const queued: LocalQueuedExtractionJob = { job_id: "document_test", workspace_id: workspaceId, template_id: base.templateId, template_version: base.templateVersion, enqueued_at: base.submittedAt };
 
       if (packet) queued.kind = "packet";
@@ -140,8 +150,8 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
 
     if (!resolveSource) throw new Error("Expected a processing Source resolver");
 
-    f.sourceFiles.resolveProcessingSource = async (key) => {
-      const source = await resolveSource(key);
+    f.sourceFiles.resolveProcessingSource = async (key, directory) => {
+      const source = await resolveSource(key, directory);
       callbackStarted.resolve();
       await releaseCallback.promise;
       await pages.preview(source.path, 1);
@@ -160,20 +170,22 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
 
     const shutdown = createLocalRuntimeShutdown({
       backgroundWork,
-      closeAdmission: async () => {},
       closeAuth: () => {},
       closePdfPools: async () => {
         poolsClosing = Promise.all([pages.close(), inspection.close()]).then(() => {});
         await poolsClosing;
       },
+      closeProcessor: async () => {},
       closeProductStores: () => {},
-      closeQueue: async () => {
+      drainQueue: async () => {
         await f.processor.close();
         await run;
         bridgeStopped.resolve();
       },
+      drainRequests: async () => {},
+      drainTimeoutMs: 250,
       flushAnalytics: async () => {},
-      forceAfterMs: 250,
+      interruptWork: async () => {},
       scheduleTimeout: (handler, delayMs) => {
         expect(delayMs).toBe(250);
         expire = handler;
@@ -181,7 +193,7 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
         return undefined;
       },
       stopRecurringWork: () => {},
-      stopServer: () => {},
+      stopServer: async () => {},
     });
 
     const completed = shutdown.request();
@@ -225,7 +237,7 @@ goTest("Go completes smart splitting, smart template selection, extraction, acco
     await f.submit(true, true);
 
     for (const child of f.scheduled.splice(0)) await f.runner.run(child);
-    const packet = f.store.getDocumentPacket("document_test")!;
+    const packet = (await f.store.getDocumentPacket("document_test"))!;
     expect(packet.status).toBe("completed");
     expect(packet.children).toHaveLength(2);
     expect(packet.children.every((job) => job.status === "completed")).toBe(true);
@@ -243,7 +255,7 @@ goTest("Go completes smart splitting, smart template selection, extraction, acco
 
     expect(packet.costs?.total).toMatchObject({ amount: 0.05, complete: true, reported_calls: 5, unreported_calls: 0 });
 
-    for (const child of packet.children) expect(f.store.getExtractionJob(child.job_id)?.results[0]?.answer).toBe("TEST");
+    for (const child of packet.children) expect((await f.store.getExtractionJob(child.job_id))?.results[0]?.answer).toBe("TEST");
   } finally { await f.close(); }
 }, 30000);
 
@@ -252,14 +264,14 @@ goTest("Go durably reschedules a throttled extraction and resumes with the persi
 
   try {
     await f.submit(false, false);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("queued");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("queued");
     expect(f.scheduled).toHaveLength(1);
     const retry = f.scheduled[0]!;
     expect(retry.attempt).toBe(2);
     expect(Date.parse(retry.not_before!) - Date.parse(retry.enqueued_at)).toBeGreaterThanOrEqual(1000);
     await Bun.sleep(Math.max(0, Date.parse(retry.not_before!) - Date.now()));
     await f.runner.run(retry);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("completed");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
     expect(f.calls()).toBe(2);
   } finally { await f.close(); }
 }, 15000);
@@ -269,10 +281,10 @@ goTest("Go retains failed sources and does not retry deterministic gateway rejec
 
   try {
     await f.submit(false, false);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("failed");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("failed");
     expect(f.scheduled).toHaveLength(0);
     expect(f.calls()).toBe(1);
-    expect(await f.sourceFiles.read(f.store.getProcessingSource("document_test")!.source_file_key)).not.toBeNull();
+    expect(await f.sourceFiles.read((await f.store.getProcessingSource("document_test"))!.source_file_key)).not.toBeNull();
   } finally { await f.close(); }
 }, 15000);
 
@@ -281,7 +293,7 @@ goTest("Go holds unmatched Documents for manual template selection", async () =>
 
   try {
     await f.submit(false, true);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("awaiting_template");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("awaiting_template");
     expect(f.calls()).toBe(1);
   } finally { await f.close(); }
 }, 15000);
@@ -291,8 +303,8 @@ goTest("Go reassesses invalid split plans without losing or duplicating pages", 
 
   try {
     await f.submit(true, false);
-    expect(f.store.getDocumentPacket("document_test")?.status).toBe("awaiting_review");
-    expect(f.store.getDocumentPacket("document_test")?.children).toHaveLength(0);
+    expect((await f.store.getDocumentPacket("document_test"))?.status).toBe("awaiting_review");
+    expect((await f.store.getDocumentPacket("document_test"))?.children).toHaveLength(0);
     expect(f.calls()).toBe(3);
   } finally { await f.close(); }
 }, 15000);
@@ -302,7 +314,7 @@ goTest("Go renders a Document once across template selection and extraction", as
 
   try {
     await f.submit(false, true);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("completed");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
     expect((await f.processor.diagnostics()).pdf_operations).toBe(1);
     const pages = await renderPdfPages(f.original());
 
@@ -320,13 +332,10 @@ goTest("Go renders a Document once across template selection and extraction", as
     const rendered = await Promise.all(f.attachments[0]!.map((dataUrl) => geometry(Buffer.from(dataUrl.split(",")[1]!, "base64"))));
     expect(rendered).toEqual(pages.map(() => ({ width: 200, height: 200, inked: true })));
     expect(f.attachments[0]).toEqual(f.attachments[1]);
-    const database = new Database(join(f.stateDirectory, "data", "workspaces", `${f.workspaceId}.sqlite`), { readonly: true });
-
-    try { expect(database.query("SELECT count(*) AS total FROM model_call_costs").get()).toEqual({ total: 2 }); }
-    finally { database.close(); }
+    const database = testProductQueries({ stateDirectory: f.stateDirectory, workspaceId: f.workspaceId });
+    expect(await database.get("SELECT count(*)::integer AS total FROM model_call_costs")).toEqual({ total: 2 });
   } finally { await f.close(); }
 }, 15000);
-
 
 goTest("Go process crash preserves accepted work and restarts for durable recovery", async () => {
   const f = await fixture("crash");
@@ -344,12 +353,12 @@ goTest("Go process crash preserves accepted work and restarts for durable recove
     if (!isNumber(pid)) throw new Error("Missing processor PID");
     process.kill(pid, "SIGKILL");
     expect(await observed).toBeInstanceOf(Error);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("processing");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("processing");
     await f.runner.recover();
     expect(f.scheduled).toHaveLength(1);
     await f.runner.run(f.scheduled[0]!);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("completed");
-    expect(f.store.getExtractionJobSummary("document_test")?.completed_attempt).toBe(2);
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.completed_attempt).toBe(2);
     expect(f.calls()).toBe(2);
   } finally { await f.close(); }
 }, 20000);
@@ -359,51 +368,47 @@ goTest("cleared model configuration terminally fails accepted work without spend
 
   try {
     const queued = await f.submit(false, false, false);
-    f.store.clearModelConfiguration(f.store.getModelConfiguration()!.revision);
+    await f.store.clearModelConfiguration((await f.store.getModelConfiguration())!.revision);
     await f.runner.run(queued);
-    expect(f.store.getExtractionJobSummary("document_test")).toMatchObject({ status: "failed", error_code: "workspace_model_not_configured", current_attempt: 1 });
+    expect(await f.store.getExtractionJobSummary("document_test")).toMatchObject({ status: "failed", error_code: "workspace_model_not_configured", current_attempt: 1 });
     expect(f.scheduled).toHaveLength(0);
     expect(f.calls()).toBe(0);
   } finally { await f.close(); }
 }, 15000);
-
 
 goTest("Go retries an unreadable assessment response within the same durable round", async () => {
   const f = await fixture("empty_assessment");
 
   try {
     await f.submit(false, true);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("completed");
-    expect(f.store.getDocumentRouting("document_test")?.routing_rounds).toBe(1);
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
+    expect((await f.store.getDocumentRouting("document_test"))?.routing_rounds).toBe(1);
     expect(f.calls()).toBe(3);
   } finally { await f.close(); }
 }, 15000);
-
 
 goTest("Go persists large extraction results while preserving accounting", async () => {
   const f = await fixture("large_response");
 
   try {
     await f.submit(false, false);
-    expect(f.store.getExtractionJob("document_test")?.results[0]?.answer).toBe("R".repeat(64 * 1024));
-    expect(f.store.getExtractionJobSummary("document_test")?.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1 });
+    expect((await f.store.getExtractionJob("document_test"))?.results[0]?.answer).toBe("R".repeat(64 * 1024));
+    expect((await f.store.getExtractionJobSummary("document_test"))?.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1 });
   } finally { await f.close(); }
 }, 15000);
-
 
 goTest("observer failures do not turn accepted Documents into failed extractions", async () => {
   const f = await fixture("success", false, true);
 
   try {
     await f.submit(false, false);
-    expect(f.store.getExtractionJobSummary("document_test")?.status).toBe("completed");
-    expect(f.store.getExtractionJob("document_test")?.results[0]?.answer).toBe("TEST");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
+    expect((await f.store.getExtractionJob("document_test"))?.results[0]?.answer).toBe("TEST");
     expect(f.calls()).toBe(1);
   } finally { await f.close(); }
 }, 15000);
 
-
-goTest("split children reuse the parent's pixels with isolated model context and no child PDF", async () => {
+goTest("split children own one-page PDFs and use isolated model context", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -411,11 +416,11 @@ goTest("split children reuse the parent's pixels with isolated model context and
     const parentPages = f.attachments[0]!;
     expect(parentPages).toHaveLength(2);
     expect(parentPages[0]).not.toBe(parentPages[1]);
-    expect(f.store.getProcessingSource("document_test")).toBeNull();
+    expect(await f.store.getProcessingSource("document_test")).toBeNull();
 
     for (const [index, child] of f.scheduled.splice(0).entries()) {
-      const source = f.store.getProcessingSource(child.job_id)!;
-      expect(source.source_file_key.endsWith("/source.view")).toBe(true);
+      const source = (await f.store.getProcessingSource(child.job_id))!;
+      expect(source.source_file_key.endsWith("/source.pdf")).toBe(true);
       const download = await f.sourceFiles.open!(source.source_file_key);
       expect((await PDFDocument.load(await download!.arrayBuffer())).getPageCount()).toBe(1);
       await f.runner.run(child);
@@ -424,14 +429,14 @@ goTest("split children reuse the parent's pixels with isolated model context and
     }
 
     const stats = await f.processor.diagnostics();
-    expect(stats.render_operations).toBe(1);
-    expect(stats.materialize_operations).toBe(0);
-    expect(stats.page_cache).toMatchObject({ hits: 2, bytes: 0, pages: 0 });
-    expect(f.store.getDocumentPacket("document_test")!.status).toBe("completed");
+    expect(stats.render_operations).toBe(3);
+    expect(stats.materialize_operations).toBe(1);
+    expect(stats.page_cache).toMatchObject({ bytes: 0, pages: 0 });
+    expect((await f.store.getDocumentPacket("document_test"))!.status).toBe("completed");
   } finally { await f.close(); }
 }, 30000);
 
-goTest("virtual children recover after losing the processor and its pixel cache", async () => {
+goTest("materialized children recover after losing the processor and its pixel cache", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -443,13 +448,12 @@ goTest("virtual children recover after losing the processor and its pixel cache"
     await Bun.sleep(100);
 
     for (const child of f.scheduled.splice(0)) await f.runner.run(child);
-    expect(f.store.getDocumentPacket("document_test")!.status).toBe("completed");
+    expect((await f.store.getDocumentPacket("document_test"))!.status).toBe("completed");
     expect(f.attachments[1]).toEqual([f.attachments[0]![0]!]);
     expect(f.attachments[2]).toEqual([f.attachments[0]![1]!]);
     expect((await f.processor.diagnostics()).render_operations).toBe(2);
   } finally { await f.close(); }
 }, 30000);
-
 
 goTest("native-PDF extraction materializes only the pages owned by each child", async () => {
   const f = await fixture("success");
@@ -459,7 +463,7 @@ goTest("native-PDF extraction materializes only the pages owned by each child", 
     const runner = createLocalExtractionRunner({ stateDirectory: f.stateDirectory, execute: f.processor.run, scheduleJob: () => {} });
 
     for (const child of f.scheduled.splice(0)) await runner.run(child);
-    expect(f.store.getDocumentPacket("document_test")!.status).toBe("completed");
+    expect((await f.store.getDocumentPacket("document_test"))!.status).toBe("completed");
 
     for (const parts of f.attachments.slice(1)) {
       const pdf = await PDFDocument.load(Buffer.from(parts[0]!.split(",")[1]!, "base64"));
@@ -468,20 +472,18 @@ goTest("native-PDF extraction materializes only the pages owned by each child", 
   } finally { await f.close(); }
 }, 30000);
 
-
 goTest("invalid extraction output records usage before scheduling its existing durable retry", async () => {
   const f = await fixture("invalid_result");
 
   try {
     await f.submit(false, false);
-    const job = f.store.getExtractionJobSummary("document_test")!;
+    const job = (await f.store.getExtractionJobSummary("document_test"))!;
     expect(job.status).toBe("queued");
     expect(job.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1, unreported_calls: 0 });
     expect(f.calls()).toBe(1);
     expect(f.scheduled).toHaveLength(1);
   } finally { await f.close(); }
 }, 15000);
-
 
 // Out-of-range values fail installation configuration before the processor starts.
 test.each([
@@ -496,9 +498,9 @@ test.each([
 ])("Go processor starts=$starts and receives '$forwarded' with model=$model and extraction=$extraction", async ({
   model, extraction, forwarded, starts, relaunch,
 }) => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "go-processor-capacity-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-capacity-"));
   const wrapper = join(stateDirectory, "record-capacity");
-  const recorded = join(stateDirectory, "temporary", "submissions", "model-concurrency");
+  const recorded = join(stateDirectory, "scratch", "active", "go", "model-concurrency");
 
   const configuration = readLocalConfiguration({
     environment: {
@@ -556,7 +558,7 @@ exec "$(dirname "$0")/processor"
 });
 
 test("a missing processor fails startup clearly without selecting another engine", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "missing-go-processor-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "missing-go-processor-"));
 
   try {
     await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
@@ -564,4 +566,139 @@ test("a missing processor fails startup clearly without selecting another engine
       timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }
+});
+
+goTest("a transient Source read outage defers an acknowledged extraction without spending a model attempt", async () => {
+  let now = Date.now();
+  const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
+  const unavailable = spyOn(f.sourceFiles, "resolveProcessingSource").mockRejectedValue(new SourceObjectUnavailableError("S3 read failed"));
+
+  try {
+    const job = await f.submit(false, false);
+    expect(unavailable).toHaveBeenCalledTimes(3);
+    expect(f.calls()).toBe(0);
+    expect((await f.store.getExtractionJobSummary(job.job_id))?.status).toBe("queued");
+
+    await f.runner.recover();
+    const retry = f.scheduled.at(-1);
+
+    if (!retry?.not_before) throw new Error("Missing Source retry deadline");
+    expect(retry.attempt).toBe(1);
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(now + 30_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 30_000);
+    now = Date.parse(retry.not_before);
+    await testProductQueries(f).run("UPDATE jobs SET next_retry_at = created_at WHERE id = $1", job.job_id);
+    unavailable.mockRestore();
+    await f.runner.run(retry);
+    expect((await f.store.getExtractionJobSummary(job.job_id))?.status).toBe("completed");
+    expect(f.calls()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("an interrupted child upload resumes the accepted split plan", async () => {
+  let now = Date.now();
+  const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
+  const unavailable = spyOn(f.sourceFiles, "promoteTemporary").mockRejectedValueOnce(new SourceObjectUnavailableError("S3 write failed"));
+
+  try {
+    const job = await f.submit(true, false);
+    expect(await f.store.getDocumentPacket(job.job_id)).toMatchObject({ status: "materializing", plan_accepted: true });
+    expect(f.scheduled).toHaveLength(0);
+    expect(f.calls()).toBe(1);
+
+    await f.runner.recover();
+    const retry = f.scheduled.at(-1);
+
+    if (!retry?.not_before) throw new Error("Missing packet retry deadline");
+    expect(retry.kind).toBe("packet");
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(now + 30_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 30_000);
+    now = Date.parse(retry.not_before);
+    await testProductQueries(f).run("UPDATE document_packets SET next_retry_at = created_at WHERE id = $1", job.job_id);
+    unavailable.mockRestore();
+    await f.runner.run(retry);
+    expect((await f.store.getDocumentPacket(job.job_id))?.children).toHaveLength(2);
+    expect(f.calls()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("a confirmed missing working Source fails with its own code", async () => {
+  const f = await fixture("success");
+
+  try {
+    const job = await f.submit(false, false, false);
+    const source = (await f.store.getProcessingSource(job.job_id))!;
+
+    await f.sourceFiles.delete(source.source_file_key);
+    await f.runner.run(job);
+    expect(await f.store.getExtractionJobSummary(job.job_id)).toMatchObject({
+      status: "failed",
+      error_code: "missing_source_file",
+    });
+    expect(f.calls()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("the Go processor recreates its scratch root before running a durable extraction", async () => {
+  const f = await fixture("success", true);
+
+  try {
+    const job = await f.submit(false, false, false);
+    await rm(join(f.stateDirectory, "scratch"), { force: true, recursive: true });
+    await f.runner.run(job);
+    expect((await f.store.getExtractionJobSummary(job.job_id))?.status).toBe("completed");
+  } finally {
+    await f.close();
+  }
+});
+
+goTest("RustFS packet children upload only their selected PDF pages with no warm-cache GETs", async () => {
+  const configuration = testObjectStorage();
+  const namespace = crypto.randomUUID();
+  let trace: { put: ReturnType<typeof spyOn>; get: ReturnType<typeof spyOn>; remove: ReturnType<typeof spyOn> } | undefined;
+
+  const f = await fixture("success", false, false, {
+    createSourceFiles(stateDirectory) {
+      const files = createInstallationSourceFiles({ configuration, namespace, stateDirectory });
+      trace = { put: spyOn(files.objects, "put"), get: spyOn(files.objects, "bytes"), remove: spyOn(files.objects, "delete") };
+
+      return files;
+    },
+  });
+
+  const reader = createInstallationSourceFiles({ configuration, namespace, stateDirectory: f.stateDirectory });
+
+  try {
+    const packet = await f.submit(true, false, false);
+    const parent = (await f.store.getProcessingSource(packet.job_id))!;
+    const scratch = join(f.stateDirectory, "warm");
+    await reader.resolveProcessingSource(parent.source_file_key, scratch);
+    await f.runner.run(packet);
+
+    expect(f.scheduled).toHaveLength(2);
+    expect(await reader.read(parent.source_file_key)).toBeNull();
+
+    for (const child of f.scheduled) {
+      const source = (await f.store.getProcessingSource(child.job_id))!;
+      expect(source.source_file_key).toEndWith("/source.pdf");
+      const key = `${configuration.prefix}${namespace}/${source.source_file_key}`;
+      const bytes = await reader.objects.bytes(key);
+      expect((await PDFDocument.load(bytes)).getPageCount()).toBe(1);
+      await f.runner.run(child);
+    }
+
+    expect((await f.store.getDocumentPacket(packet.job_id))?.status).toBe("completed");
+    expect(trace?.put).toHaveBeenCalledTimes(3);
+    expect(trace?.get).toHaveBeenCalledTimes(0);
+    expect(trace?.remove).toHaveBeenCalledTimes(3);
+  } finally {
+    await reader.eraseWorkspace(f.workspaceId);
+    await f.close();
+  }
 });

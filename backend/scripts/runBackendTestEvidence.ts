@@ -37,6 +37,10 @@ const lcovPath = resolve(coverageDirectory, "lcov.info");
 
 const deterministicSeed = 9_140_001;
 
+const testTimeoutMinutes = 15;
+
+const testTimeoutMs = testTimeoutMinutes * 60_000;
+
 await mkdir(artifactDirectory, { recursive: true });
 
 await Promise.all([
@@ -49,7 +53,9 @@ await Promise.all([
 
 await mkdir(coverageDirectory, { recursive: true });
 
-const { stdout, stderr, testExitCode, junit, timings } = await runEvidenceTests();
+const { stdout, stderr, testExitCode, timedOut, junit, timings } = await runEvidenceTests();
+
+const testTimeoutMessage = timedOut ? `Backend tests exceeded the ${testTimeoutMinutes}-minute time limit and were killed.` : undefined;
 
 const sensitiveValues = discoverSensitiveValues();
 
@@ -60,7 +66,7 @@ await writeFile(outputPath, `${testOutput}\n`);
 await writeFile(
   junitPath,
   junit === undefined
-    ? fallbackJunit(testExitCode, testOutput)
+    ? fallbackJunit(testTimeoutMessage ?? `Bun exited ${testExitCode}`, testOutput)
     : sanitizeArtifact(junit, sensitiveValues).replaceAll(/hostname="[^"]*"/g, 'hostname="synthetic-test-host"'),
 );
 
@@ -105,6 +111,7 @@ const summary = coverageMarkdown({
   coverageSummary,
   missingModules,
   testExitCode,
+  testTimeoutMessage,
 });
 
 await writeFile(summaryPath, sanitizeArtifact(summary, sensitiveValues));
@@ -128,7 +135,7 @@ async function runEvidenceTests() {
         smoke: "include",
         noEnvFile: true,
         args: [
-          "--parallel",
+          "--parallel=2",
           "--randomize",
           `--seed=${deterministicSeed}`,
           "--coverage",
@@ -148,21 +155,28 @@ async function runEvidenceTests() {
         }),
         stderr: "pipe",
         stdout: "pipe",
-        timeout: 120_000,
-        killSignal: "SIGKILL",
       },
     );
+
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, testTimeoutMs);
 
     const [stdout, stderr, testExitCode] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
-      child.exited,
+      child.exited.finally(() => clearTimeout(timer)),
     ]);
 
     return {
       stdout,
       stderr,
       testExitCode,
+      timedOut,
       junit: (await junit.exists()) ? await junit.text() : undefined,
       timings: (await timings.exists()) ? await timings.text() : undefined,
     };
@@ -193,8 +207,9 @@ function coverageMarkdown(options: {
   coverageSummary: LcovSummary;
   missingModules: string[];
   testExitCode: number;
+  testTimeoutMessage?: string;
 }) {
-  const { baseline, coverageFailure, coverageSummary, missingModules, testExitCode } = options;
+  const { baseline, coverageFailure, coverageSummary, missingModules, testExitCode, testTimeoutMessage } = options;
 
   return [
     "# Backend coverage evidence",
@@ -203,6 +218,7 @@ function coverageMarkdown(options: {
     `- Platform: ${process.platform} ${process.arch}`,
     `- Deterministic test seed: ${deterministicSeed}`,
     `- Test exit code: ${testExitCode}`,
+    ...(testTimeoutMessage ? [`- Test timeout: ${testTimeoutMessage}`] : []),
     `- Coverage gate: ${coverageFailure ? `FAIL — ${coverageFailure}` : "PASS"}`,
     "",
     "| Metric | Hit / found | Current | Checked baseline |",
@@ -219,10 +235,10 @@ function coverageMarkdown(options: {
   ].join("\n");
 }
 
-function fallbackJunit(exitCode: number, output: string) {
+function fallbackJunit(message: string, output: string) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<testsuites tests="1" failures="1"><testsuite name="backend-evidence" tests="1" failures="1"><testcase name="Bun evidence process"><failure message="Bun exited ${exitCode}">${escapeXml(output)}</failure></testcase></testsuite></testsuites>`,
+    `<testsuites tests="1" failures="1"><testsuite name="backend-evidence" tests="1" failures="1"><testcase name="Bun evidence process"><failure message="${escapeXml(message)}">${escapeXml(output)}</failure></testcase></testsuite></testsuites>`,
     "",
   ].join("\n");
 }

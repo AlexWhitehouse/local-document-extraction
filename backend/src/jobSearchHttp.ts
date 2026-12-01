@@ -28,22 +28,22 @@ const noStore = { "cache-control": "private, no-store" };
 const RETRY_LIMIT = 500;
 
 /** The Workspace's search catalogue, with whether a model can interpret requests and what the caller may search by. */
-function buildSearchCatalog(
-  store: Pick<LocalWorkspaceProductStoreHandle, "getSearchCatalog" | "getModelConfiguration">,
+async function buildSearchCatalog(
+  store: Pick<LocalWorkspaceProductStoreHandle, "getSearchCatalog" | "readModelConfiguration">,
   capabilities: SearchCapabilities,
-): SearchCatalog {
+): Promise<SearchCatalog> {
   return {
-    ...store.getSearchCatalog(),
-    interpretation: store.getModelConfiguration()
+    ...await store.getSearchCatalog(),
+    interpretation: (await store.readModelConfiguration())
       ? { available: true }
       : { available: false, reason: "model_not_configured" },
     capabilities,
   };
 }
 
-export function handleSearchCatalog({ product, request }: { product: ProductServices; request: Request }) {
-  return withAuthorizedProductStore(product, request, ({ store, canReadCosts }) =>
-    Response.json(buildSearchCatalog(store, { cost: canReadCosts() }), { headers: noStore }),
+export async function handleSearchCatalog({ product, request }: { product: ProductServices; request: Request }) {
+  return await withAuthorizedProductStore(product, request, async ({ store, canReadCosts }) =>
+    Response.json(await buildSearchCatalog(store, { cost: await canReadCosts() }), { headers: noStore }),
   );
 }
 
@@ -156,7 +156,7 @@ function decodeSearchCursor(cursor: string | null, fingerprint: string, secret: 
   return { createdAt: parsed.created_at, jobId: parsed.job_id };
 }
 
-export function handleJobSearch({
+export async function handleJobSearch({
   product,
   request,
   jobCursorSecret,
@@ -165,15 +165,15 @@ export function handleJobSearch({
   request: Request;
   jobCursorSecret: Uint8Array;
 }): Promise<Response> {
-  return withAuthorizedProductStore(product, request, async ({ store, canReadCosts }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, canReadCosts }) => {
     try {
       const search = readSearchRequest(parseJsonBody(await request.text()));
 
       // The same rule as GET /v1/workspaces/:id/costs/overview: costs are for owners and admins.
-      if (usesCost(search.filter) && !canReadCosts())
+      if (usesCost(search.filter) && !await canReadCosts())
         throw new HttpError(403, "forbidden", "Only workspace owners and admins can search by cost.");
       // Checking a filter needs Templates and fields only; known values are for the palette and interpreter.
-      const catalog = store.getSearchFields();
+      const catalog = await store.getSearchFields();
       const filter = checkFilterAgainstCatalog(search.filter, catalog);
 
       if (filter.template_ids?.some((id) => !catalog.templates.some((template) => template.id === id)))
@@ -181,7 +181,7 @@ export function handleJobSearch({
 
       const fingerprint = filterFingerprint(filter);
 
-      const page = store.searchExtractionJobs({
+      const page = await store.searchExtractionJobs({
         filter,
         catalog,
         cursor: decodeSearchCursor(search.cursor, fingerprint, jobCursorSecret),
@@ -212,7 +212,7 @@ export function handleJobSearch({
         );
       }
 
-      const summaries = store.getExtractionJobSummaries(page.jobs.map((job) => job.job_id));
+      const summaries = await store.getExtractionJobSummaries(page.jobs.map((job) => job.job_id));
 
       return Response.json(
         {
@@ -256,7 +256,7 @@ function readRetryJobIds(body: JsonValue): string[] {
 }
 
 /** Moves failed documents back to the queue on their Template's current version. */
-export function handleJobRetry({
+export async function handleJobRetry({
   product,
   request,
   scheduleQueuedJob,
@@ -267,15 +267,15 @@ export function handleJobRetry({
   scheduleQueuedJob: (job: LocalQueuedExtractionJob) => void | Promise<void>;
   liveUpdateHub?: LocalLiveUpdateHub;
 }): Promise<Response> {
-  return withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
+  return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
     try {
       const jobIds = readRetryJobIds(parseJsonBody(await request.text()));
-      assertAuthorized();
+      await assertAuthorized();
       const retriedAt = nowIso();
-      const { retried, skipped } = store.retryFailedExtractionJobs({ jobIds, retriedAt });
+      const { retried, skipped } = await store.retryFailedExtractionJobs({ jobIds, retriedAt });
 
       for (const job of retried) {
-        const summary = liveUpdateHub?.observes(workspace.id) ? store.getExtractionJobSummary(job.job_id) : null;
+        const summary = liveUpdateHub?.observes(workspace.id) ? await store.getExtractionJobSummary(job.job_id) : null;
 
         if (summary) liveUpdateHub?.broadcastJob(workspace.id, summary);
 

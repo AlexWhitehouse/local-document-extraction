@@ -4,11 +4,12 @@ import { readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 import { ensurePrivateStateDirectory } from "./localStatePaths";
+import { SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
 
 type EvaluationStagingPurpose = "evaluation" | "evaluation-document";
 
 export function evaluationStagingDirectory(stateDirectory: string, purpose: EvaluationStagingPurpose): string {
-  return resolve(stateDirectory, "temporary", purpose === "evaluation" ? "evaluations" : "evaluation-documents");
+  return resolve(stateDirectory, SOURCE_ACTIVE_DIRECTORY, purpose === "evaluation" ? "evaluations" : "evaluation-documents");
 }
 
 export function newTemporaryUploadPath(directory: string): string {
@@ -40,8 +41,7 @@ export function createEvaluationStaging(stateDirectory: string, purpose: Evaluat
   return {
     async initialize() {
       await ensurePrivateStateDirectory(stateDirectory, { recursive: true });
-      await ensurePrivateStateDirectory(join(stateDirectory, "temporary"), { recursive: true });
-      await ensurePrivateStateDirectory(directory);
+      await ensurePrivateStateDirectory(directory, { recursive: true });
     },
     stageUpload<T extends { source: { temporaryPath: string } }>(parse: () => Promise<T>): Promise<T> {
       return duringUpload(async () => {

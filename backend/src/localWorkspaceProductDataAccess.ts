@@ -6,8 +6,6 @@ import {
 import {
   LocalWorkspaceProductStoreRegistryError,
   type LocalWorkspaceProductStoreHandle,
-  type LocalWorkspaceProductStoreLease,
-  type LocalWorkspaceProductStoreRegistry,
 } from "./localWorkspaceProductStoreRegistry";
 
 type AccessFailure =
@@ -34,14 +32,16 @@ type AccessScope = { workspaceId: string; jobId?: string; mode: "create" | "exis
 
 type AccessContext<Store> = { store: Store; signal: AbortSignal };
 
-export type LocalWorkspaceProductDataAccess = {
+type StoreLease<Store> = { store: Store; release(): void };
+
+export type LocalWorkspaceProductDataAccess<Store = LocalWorkspaceProductStoreHandle> = {
   run<T>(
     scope: AccessScope & { mode: "create" },
-    work: (context: AccessContext<LocalWorkspaceProductStoreHandle>) => T | Promise<T>,
+    work: (context: AccessContext<Store>) => T | Promise<T>,
   ): Promise<T>;
   run<T>(
     scope: AccessScope,
-    work: (context: AccessContext<LocalWorkspaceProductStoreHandle | null>) => T | Promise<T>,
+    work: (context: AccessContext<Store | null>) => T | Promise<T>,
   ): Promise<T>;
 };
 
@@ -50,19 +50,19 @@ export type LocalWorkspaceProductDataAccess = {
  * them before returning; cancellation does not release a still-running callback.
  * Existing-only access admits the callback even when no product store exists.
  */
-export function createLocalWorkspaceProductDataAccess({
+export function createLocalWorkspaceProductDataAccess<Store>({
   operations,
   registry,
 }: {
   operations: LocalWorkspaceProductOperations;
-  registry: LocalWorkspaceProductStoreRegistry;
-}): LocalWorkspaceProductDataAccess {
+  registry: { acquire(input: { workspaceId: string; mode: "create" | "existing" }): StoreLease<Store> | null };
+}): LocalWorkspaceProductDataAccess<Store> {
   async function run<T>(
     scope: AccessScope,
-    work: (context: AccessContext<LocalWorkspaceProductStoreHandle | null>) => T | Promise<T>,
+    work: (context: AccessContext<Store | null>) => T | Promise<T>,
   ): Promise<T> {
     let operation: LocalWorkspaceProductOperation | undefined;
-    let lease: LocalWorkspaceProductStoreLease | null = null;
+    let lease: StoreLease<Store> | null = null;
     let failed = false;
 
     try {
@@ -94,11 +94,11 @@ export function createLocalWorkspaceProductDataAccess({
   }
 
   // SAFETY: create mode rejects a missing lease before invoking work; the overload may therefore expose a non-null store, while existing mode retains its nullable store contract.
-  return { run } as LocalWorkspaceProductDataAccess;
+  return { run } as LocalWorkspaceProductDataAccess<Store>;
 }
 
 function releaseAccess(
-  lease: LocalWorkspaceProductStoreLease | null,
+  lease: { release(): void } | null,
   operation: LocalWorkspaceProductOperation | undefined,
   failed: boolean,
 ): void {

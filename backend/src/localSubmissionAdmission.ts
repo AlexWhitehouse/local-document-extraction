@@ -18,6 +18,7 @@ export function createLocalSubmissionAdmission({
   const normalizedUnknownRequestBytes = positiveInteger(unknownRequestBytes, 11 * 1024 * 1024);
   const normalizedRetryAfterSeconds = positiveInteger(retryAfterSeconds, 1);
   let active = 0;
+  let uploads = 0;
   let accepting = true;
   const closeWaiters: Array<() => void> = [];
   let rejected = 0;
@@ -36,6 +37,7 @@ export function createLocalSubmissionAdmission({
       if (active === 0) return;
       await new Promise<void>((resolve) => closeWaiters.push(resolve));
     },
+    uploadsInProgress: () => uploads,
     run: async (request: Request, handle: () => Response | Promise<Response>): Promise<Response> => {
       const reservation = requestReservationBytes(request, normalizedUnknownRequestBytes);
 
@@ -72,7 +74,15 @@ export function createLocalSubmissionAdmission({
           return await rejectSubmission(request, normalizedRetryAfterSeconds);
         }
 
-        return await handle();
+        const upload = /^multipart\/form-data(?:\s*;|$)/i.test(request.headers.get("content-type") ?? "");
+
+        if (upload) uploads += 1;
+
+        try {
+          return await handle();
+        } finally {
+          if (upload) uploads -= 1;
+        }
       } finally {
         active -= 1;
         reservedBytes -= reservation;

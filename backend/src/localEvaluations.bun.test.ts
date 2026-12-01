@@ -1,14 +1,16 @@
+import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import type { JsonObject } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations } from "./localEvaluations";
+import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalRuntimeBackgroundWork } from "./localRuntimeShutdown";
-import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 import { parseExtractionContent, RetryableError } from "./consumer/modelGateway";
@@ -40,8 +42,8 @@ async function until(predicate: () => boolean) {
   throw new Error("Timed out");
 }
 
-function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
-  const stateDirectory = mkdtempSync(join(tmpdir(), "evaluation-test-"));
+async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"));
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace", mode: "create" })!;
 
@@ -51,24 +53,25 @@ function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> 
     sequential_calls: false,
     supports_pdf_input: false,
     supports_structured_output: false,
-    credential_ciphertext: createWorkspaceCredentialVault(stateDirectory).encrypt("workspace", "private-credential"),
+    credential_ciphertext: createWorkspaceCredentialVault().encrypt("workspace", "private-credential"),
   };
 
-  lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
+  await lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
   let active = true;
   const queue = options.queue || createLocalExtractionQueue({ maxConcurrent: 2 });
 
   const service = createLocalEvaluations({
+    actions: createPostgresEvaluationActions(testProductDatabase(stateDirectory)),
     stateDirectory,
     productStoreRegistry,
     queue,
     maxSourceFileBytes: 10000,
     auth: {
-      getSession: async () => ({ id: "user", email: "user@example.test", name: "User", isActive: () => active }),
+      getSession: async () => ({ id: "user", email: "user@example.test", name: "User", isActive: async () => active }),
       handler: async () => new Response(),
     },
     workspaceControl: workspaceControlFixture({
-      getAcceptedWorkspaceContext: ({ workspaceId }) =>
+      getAcceptedWorkspaceContext: async ({ workspaceId }) =>
         workspaceId === "workspace" ? workspaceFixture({ id: "workspace" }) : null,
     }),
     extract: async () => [{ field_id: "total", status: "ok", answer: 12 }],
@@ -125,7 +128,7 @@ function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> 
     revoke: () => {
       active = false;
     },
-    files: () => readdirSync(join(stateDirectory, "temporary", "evaluations")),
+    files: () => readdirSync(join(stateDirectory, "scratch", "active", "evaluations")),
   };
 }
 
@@ -139,7 +142,7 @@ const events = async (response: Response) =>
 test("a fenced extraction response completes an Evaluation without retries", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
 
@@ -167,7 +170,7 @@ test.each(["{broken}", "{}", '{"results":[null]}'])(
   async (content) => {
     let calls = 0;
 
-    const f = fixture({
+    const f = await fixture({
       extract: async () => {
         calls++;
 
@@ -192,7 +195,7 @@ test.each(["{broken}", "{}", '{"results":[null]}'])(
 );
 
 test("unexpected extraction errors keep a generic Evaluation failure message", async () => {
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       throw new Error("private-upstream-response");
     },
@@ -218,7 +221,7 @@ test("eight candidates share one Source and scheduler with Documents without per
 
   const gate = deferred();
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (_env, _fields, source) => {
       calls++;
       active++;
@@ -266,11 +269,11 @@ test("eight candidates share one Source and scheduler with Documents without per
   expect(peak).toBe(2);
   expect(documents).toBe(1);
   expect(f.files()).toEqual([]);
-  expect(f.lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
+  expect(await f.lease.store.listExtractionJobs({ limit: 10 })).toEqual([]);
 });
 
 test("session-only setup hides secrets and rejects keys, foreign origins and Workspaces", async () => {
-  const f = fixture();
+  const f = await fixture();
 
   const setup = await f.service.handle(
     new Request("http://localhost/v1/evaluations/setup", { headers: { "x-workspace-id": "workspace" } }),
@@ -297,10 +300,11 @@ test("session-only setup hides secrets and rejects keys, foreign origins and Wor
 test("queue overflow rejects individual candidates and retry readmission settles without durable deferrals", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 1 });
   queue.setMaxConcurrent(0);
-  const f = fixture({ queue });
+  const f = await fixture({ queue });
   const response = await f.submit();
   const result = events(response);
-  expect(queue.snapshot()).toMatchObject({ pending: 1, durableDeferrals: 0 });
+  await until(() => queue.snapshot().pending === 1);
+  expect(queue.snapshot()).toMatchObject({ durableDeferrals: 0 });
   queue.setMaxConcurrent(1);
   const updates = await result;
   expect(updates.some((e) => e.admission === "full")).toBe(true);
@@ -312,7 +316,7 @@ test("configuration snapshots survive retry; changed revision blocks future subm
   const gate = deferred();
   const seen: string[] = [];
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (env) => {
       seen.push(env.model_name);
 
@@ -331,7 +335,7 @@ test("configuration snapshots survive retry; changed revision blocks future subm
 
   const result = events(response);
   await until(() => seen.length === 1);
-  f.lease.store.putModelConfiguration({
+  await f.lease.store.putModelConfiguration({
     configuration: { ...f.configuration, model_name: "replacement" },
     expectedRevision: 1,
     updatedAt: new Date().toISOString(),
@@ -357,18 +361,18 @@ test("success reports the successful attempt's model call cost without persistin
     cached_input_tokens: null,
   });
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (env) => {
       const observer = env.modelCallObserver!;
       attempts++;
 
       if (attempts === 1) {
-        observer.finished(observer.started(), receipt(0.5));
+        await observer.finished(await observer.started(), receipt(0.5));
         throw new RetryableError("transient");
       }
 
-      observer.finished(observer.started(), receipt(0.002));
-      observer.finished(observer.started(), receipt(0.001));
+      await observer.finished(await observer.started(), receipt(0.002));
+      await observer.finished(await observer.started(), receipt(0.001));
 
       return [{ field_id: "total", status: "ok", answer: 12 }];
     },
@@ -382,10 +386,10 @@ test("success reports the successful attempt's model call cost without persistin
   expect(cost.amount).toBeCloseTo(0.003);
   expect(cost).toMatchObject({ complete: true, reported_calls: 2, unreported_calls: 0 });
 
-  const unreported = fixture({
+  const unreported = await fixture({
     extract: async (env) => {
       const observer = env.modelCallObserver!;
-      observer.finished(observer.started(), receipt(null));
+      await observer.finished(await observer.started(), receipt(null));
 
       return [{ field_id: "total", status: "ok", answer: 12 }];
     },
@@ -400,7 +404,7 @@ test("revoked queued work never reaches the gateway or sends results", async () 
   const queue = createLocalExtractionQueue();
   queue.setMaxConcurrent(0);
 
-  const f = fixture({
+  const f = await fixture({
     queue,
     extract: async () => {
       calls++;
@@ -411,18 +415,19 @@ test("revoked queued work never reaches the gateway or sends results", async () 
 
   const response = await f.submit();
   const result = events(response);
+  await until(() => queue.snapshot().pending > 0);
   f.revoke();
   queue.setMaxConcurrent(2);
   const updates = await result;
   expect(calls).toBe(0);
   expect(updates.some((e) => e.type === "success")).toBe(false);
-  expect(f.files()).toEqual([]);
+  await until(() => f.files().length === 0);
 });
 
 test("failed deletion preserves success and recovery removes only orphan uploads", async () => {
   let allowRemoval = false;
 
-  const f = fixture({
+  const f = await fixture({
     remove: async (path) => {
       if (!allowRemoval) throw new Error("busy");
       await rm(path, { force: true });
@@ -433,7 +438,7 @@ test("failed deletion preserves success and recovery removes only orphan uploads
   expect(updates.filter((e) => e.type === "success")).toHaveLength(2);
   expect(updates.find((e) => e.type === "cleanup").status).toBe("pending");
   expect(f.files()).toHaveLength(1);
-  writeFileSync(join(f.stateDirectory, "temporary", "evaluations", "keep.txt"), "other");
+  writeFileSync(join(f.stateDirectory, "scratch", "active", "evaluations", "keep.txt"), "other");
   allowRemoval = true;
   await f.service.sweep();
   expect(f.files()).toEqual(["keep.txt"]);
@@ -443,7 +448,7 @@ test("duplicate submission is rejected before a second upload and does not relea
   const gate = deferred();
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async () => {
       calls++;
       await gate.promise;
@@ -468,7 +473,7 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
   const backgroundWork = createLocalRuntimeBackgroundWork();
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, trackTransientWork: backgroundWork.track });
 
-  const f = fixture({
+  const f = await fixture({
     queue,
     extract: async () => {
       calls++;
@@ -530,7 +535,7 @@ test("retry readmission failure is terminal and does not leak the shared Source"
   const gate = deferred();
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     queue,
     extract: async () => {
       calls++;
@@ -562,15 +567,15 @@ test("retry readmission failure is terminal and does not leak the shared Source"
 });
 
 test("historical reads preserve field versions and expose current descriptive metadata", async () => {
-  const f = fixture();
-  f.lease.store.createTemplate({
+  const f = await fixture();
+  await f.lease.store.createTemplate({
     templateId: "invoice",
     name: "Old name",
     description: "Old description",
     fields,
     createdAt: new Date().toISOString(),
   });
-  f.lease.store.updateTemplate({
+  await f.lease.store.updateTemplate({
     templateId: "invoice",
     name: "Current name",
     description: "Current description",
@@ -603,7 +608,7 @@ test("historical reads preserve field versions and expose current descriptive me
 test("candidate inputs cannot change the controlled comparison or send arbitrary gateway destinations", async () => {
   let calls = 0;
 
-  const f = fixture({
+  const f = await fixture({
     extract: async (env) => {
       calls++;
       expect(env.gateway_url).toBe("http://localhost:1234");
@@ -629,4 +634,40 @@ test("candidate inputs cannot change the controlled comparison or send arbitrary
   expect(updates.some((e) => e.type === "success")).toBe(true);
   expect(calls).toBe(1);
   expect(f.files()).toEqual([]);
+});
+
+test("a queued Evaluation rehydrates its staged original after scratch is removed", async () => {
+  const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
+  queue.setMaxConcurrent(0);
+  const staged = new Map<string, Blob>();
+
+  const f = await fixture({
+    queue,
+    sourceStaging: {
+      async put({ file }) {
+        staged.set("sample", new Blob([await file.arrayBuffer()]));
+
+        return "sample";
+      },
+      async open(key) { return staged.get(key) ?? null; },
+      async delete(key) { staged.delete(key); },
+    },
+    extract: async (_configuration, _fields, source) => {
+      const bytes = source instanceof Blob ? await source.arrayBuffer() : source;
+      expect(new Uint8Array(bytes)).toEqual(new Uint8Array([1, 2, 3]));
+
+      return [{ field_id: "total", status: "ok", answer: 12 }];
+    },
+  });
+
+  const response = await f.submit();
+
+  expect(response.status).toBe(200);
+  expect(staged.size).toBe(1);
+  await rm(join(f.stateDirectory, "scratch"), { force: true, recursive: true });
+  queue.setMaxConcurrent(1);
+  const updates = await events(response);
+
+  expect(updates.filter((event) => event.type === "success")).toHaveLength(2);
+  expect(staged.size).toBe(0);
 });

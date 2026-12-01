@@ -1,10 +1,12 @@
-import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { readCapturedPostgresMail, withWorkspaceTransaction } from "./postgresConnection";
+import type { JsonObject } from "../../shared/json";
 import { jsonArray, jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
 import { createConnection } from "node:net";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,13 +46,17 @@ test("the Bun server supports the complete local product path", async () => {
 
     cleanup.defer(() => modelGateway.stop(true));
 
+    const database = await createTestControlDatabase({ AUTH_REQUIRE_EMAIL_VERIFICATION: "true" });
+    cleanup.defer(database.close);
+
     const runtime = await startLocalRuntimeSmokeProcess({
       backendDirectory,
       env: {
         ...process.env,
-        AUTH_REQUIRE_EMAIL_VERIFICATION: "true",
+        DOCUMENT_EXTRACTION_POSTGRES_URL: database.url.href,
+        BETTER_AUTH_SECRET: database.secret,
         DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-        LOCAL_SHUTDOWN_TIMEOUT_MS: "50",
+        DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "50",
         LOCAL_MEMORY_LIMIT_RATIO: "0.5",
         MODEL_PREPARATION_MAX_BYTES: String(512 * 1024 * 1024),
       },
@@ -90,7 +96,7 @@ test("the Bun server supports the complete local product path", async () => {
 
     expect(signUp.status).toBe(200);
 
-    const verificationMail = await waitForMail(stateDirectory);
+    const verificationMail = await waitForMail(database.url);
     expect(verificationMail.type).toBe("account_email_verification");
     expect(verificationMail.action_url).toContain("/api/auth/verify-email?");
     const verified = await fetch(verificationMail.action_url, { redirect: "manual" });
@@ -203,7 +209,13 @@ test("the Bun server supports the complete local product path", async () => {
       jsonText(createdTemplate.template_id),
     );
 
-    const analytics = await waitFor(() => readTodayJsonl(join(stateDirectory, "analytics")));
+    const analytics = await waitFor(async () => {
+      const result = await withWorkspaceTransaction(database.pool, workspaceId!, (client) => client.query("SELECT event FROM product_analytics"));
+      const events = result.rows.map(({ event }) => JSON.stringify(event)).join("\n");
+
+      return events.includes("extraction_completed") ? events : null;
+    });
+
     expect(analytics).toContain("template_created");
     expect(analytics).toContain("document_submitted");
     expect(analytics).toContain("extraction_completed");
@@ -217,26 +229,11 @@ test("the Bun server supports the complete local product path", async () => {
   }
 }, 30_000);
 
-async function waitForMail(stateDirectory: string): Promise<{ type: string; action_url: string }> {
+async function waitForMail(postgresUrl: URL) {
   return waitFor(async () => {
-    const content = await readTodayJsonl(join(stateDirectory, "mail")).catch(() => "");
+    const [mail] = await readCapturedPostgresMail(postgresUrl, { type: "account_email_verification", recipient: "smoke@example.com" });
 
-    if (!content) {
-      return null;
-    }
-
-    const record = parseJson(content.trim().split("\n")[0] || "{}");
-
-    if (
-      !isJsonObject(record) ||
-      !isString(record.type) ||
-      !record.type ||
-      !isString(record.action_url) ||
-      !record.action_url
-    )
-      return null;
-
-    return { type: record.type, action_url: record.action_url };
+    return mail?.action_url ? { ...mail, action_url: mail.action_url } : null;
   });
 }
 
@@ -254,10 +251,6 @@ async function fetchJsonObject(url: string, init: RequestInit = {}, expectedStat
   expect(response.status).toBe(expectedStatus);
 
   return readObjectResponse(response);
-}
-
-async function readTodayJsonl(directory: string): Promise<string> {
-  return readFile(join(directory, `${new Date().toISOString().slice(0, 10)}.jsonl`), "utf8");
 }
 
 async function waitFor<T>(read: () => T | Promise<T>): Promise<NonNullable<T>> {

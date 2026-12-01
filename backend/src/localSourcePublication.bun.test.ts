@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { createSourceDirectoryPublication } from "./localSourcePublication";
+import { createSourceDirectoryPublication } from "./testing/localSourcePublication";
 
 test("publication waits for parent barriers and later renames require a fresh barrier", async () => {
   const calls: string[] = [];

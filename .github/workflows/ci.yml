@@ -115,6 +115,9 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run lint
 
+      - name: Start managed PostgreSQL and RustFS
+        run: bun run services
+
       - name: Test development tooling
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run test:tooling
@@ -122,6 +125,9 @@ jobs:
       - name: Build application
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run build
+
+      - name: Check storage against managed services
+        run: bun run test:services
 
       - name: Generate backend test evidence
         id: backend-evidence
@@ -140,6 +146,10 @@ jobs:
             .scratch/ci/backend/backend-test-output.txt
             .scratch/ci/backend/backend-coverage-summary.md
             .scratch/ci/backend/coverage/lcov.info
+
+      - name: Stop managed services
+        if: always() && steps.dependencies.outcome == 'success'
+        run: bun run services stop
 
       - name: Generate frontend coverage evidence
         id: frontend-evidence
@@ -170,6 +180,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-go@v7
         with:
@@ -190,7 +201,7 @@ jobs:
           restore-keys: release-build-${{ runner.os }}-${{ hashFiles('backend-go/go.sum', 'scripts/pdfium.ts') }}-
       - name: Require the project license before packaging
         run: test -s LICENSE
-      - name: Package source release and checksum
+      - name: Package source and managed service release assets
         run: bun run package:release --version "$RELEASE_VERSION"
         env:
           RELEASE_VERSION: ${{ inputs.release-version || 'development' }}
@@ -231,6 +242,37 @@ jobs:
         env:
           INSTALLER_TEST_RELEASE_DIR: ${{ runner.temp }}/release
 
+  installer-glibc-floor:
+    name: Managed installation on glibc 2.36 (${{ matrix.os }})
+    needs: package-release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    container: debian:12-slim
+    timeout-minutes: 15
+    steps:
+      - name: Install base installer prerequisites
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl unzip procps
+          getconf GNU_LIBC_VERSION
+          useradd --create-home installer
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v5
+        with:
+          artifact-ids: ${{ needs.package-release.outputs.artifact-id }}
+          path: /tmp/release
+      - name: Start, stop and restart under an unprivileged user
+        run: |
+          chmod -R a+rX /tmp/release
+          cp scripts/smokeManagedInstallation.sh /tmp/smokeManagedInstallation.sh
+          cd /tmp
+          runuser -u installer -- bash /tmp/smokeManagedInstallation.sh /tmp/release
+
   backend-worker-benchmark:
     name: Backend worker benchmark (${{ matrix.os }})
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.workflow == 'CI')
@@ -254,9 +296,15 @@ jobs:
       - run: bun ci
       - name: Build document processor
         run: bun run build:go
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
       - name: Measure backend Bun worker caps
         shell: bash
         run: bun run --cwd backend benchmark:test-parallel | tee backend-test-parallel-${{ matrix.os }}.md
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
       - name: Upload backend worker-cap evidence
         if: always()
@@ -284,8 +332,14 @@ jobs:
       - run: bun ci
       - name: Verify Go formatting
         run: test -z "$(gofmt -l backend-go)"
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
       - name: Go race checks and processing integration
         run: bun run test:go
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
   backend-flake:
     name: Backend randomized repetition lane
@@ -326,8 +380,16 @@ jobs:
       - name: Build document processor
         run: bun run build:go
 
+      - name: Start managed PostgreSQL and RustFS
+        id: services
+        run: bun run services
+
       - name: Run randomized repeated backend tests
         run: bun run --cwd backend test:bun:flake
+
+      - name: Stop managed services
+        if: ${{ always() && steps.services.outcome == 'success' }}
+        run: bun run services stop
 
       - name: Upload backend flake evidence
         if: always()
@@ -367,6 +429,9 @@ jobs:
 
       - name: Install Chromium and system dependencies
         run: bunx playwright install --with-deps chromium
+
+      - name: Start managed PostgreSQL and RustFS
+        run: bun run services
 
       - name: Run isolated browser journey
         run: bun run test:e2e

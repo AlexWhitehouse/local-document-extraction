@@ -4,7 +4,7 @@ Issue 101 lets Workspace owners and admins move every retained original of their
 
 ## Decision
 
-- **Target.** A move copies originals into the destination new uploads use: the Workspace bucket, or the installation bucket without one. Moving into installation `local` storage is not supported; job rows would need a new local key as well as a cleared object key.
+- **Target.** A move copies originals into the destination new uploads use: the Workspace bucket, or the installation bucket without one. The installation bucket remains the authority for working Sources and staging.
 - **Scope.** Job, packet, packet child and Evaluation library originals. Each owner moves on its own. Jobs and packets move only once they have completed or failed, because processing may still read the original. A packet child's slot copy of its key follows the child.
 - **Keys.** Keys contain the destination's prefix, so every move writes a new key. Product rows still hold only the key.
 - **Protocol per original.** (1) Read the original fully, within the 32 MiB upload limit, and hash it. (2) In one control-database transaction, insert a `source_object_move_items` row and a `preparing` manifest entry for the new key, with the owner and size. (3) PUT the copy as a single request, read it back and compare its size and SHA-256. (4) Compare-and-swap the owner's reference from the old key, or the local file, to the new key, in the product database. The swap also requires the owner to still be settled. (5) Settle the item.
@@ -20,7 +20,7 @@ Issue 101 lets Workspace owners and admins move every retained original of their
 
 ## Consequences
 
-- Moving off the installation bucket empties its `installation` manifest entries, so the startup guard then allows `SOURCE_STORAGE_S3_*` to change. Emptied retired Workspace destinations are pruned by existing cleanup.
+- Moving originals out of the installation bucket releases their `installation` manifest entries. The installation bucket location remains fixed because it also holds working Sources and staging. Cleanup prunes emptied retired Workspace destinations.
 - Data passes through the server, so providers may charge egress. Memory per original is bounded by twice the 32 MiB limit, times four concurrent originals.
 - Versioned or Object Lock source buckets keep old versions after the move's deletes, as for any deletion.
 - Reading back and hashing every copy doubles target reads. Provider checksums vary across S3-compatible services, so they are not relied on.

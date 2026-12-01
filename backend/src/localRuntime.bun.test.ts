@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, mock } from "bun:test";
 
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
-import { createLocalApplication } from "./localApplication";
 
 const temporaryDirectories: string[] = [];
 
@@ -13,7 +14,7 @@ afterEach(async () => {
 });
 
 async function createTemporaryDirectory(prefix: string): Promise<string> {
-  const directory = await mkdtemp(join(tmpdir(), prefix));
+  const directory = await createTestProductDirectory(join(tmpdir(), prefix));
   temporaryDirectories.push(directory);
 
   return directory;
@@ -35,7 +36,7 @@ describe("local Bun runtime", () => {
 
     await ensureLocalStateDirectories(stateDirectory);
 
-    const directories = ["data", "data/workspaces", "source-files/workspaces", "mail", "analytics"];
+    const directories = ["data", "mail", "analytics"];
 
     await Promise.all(
       directories.map(async (directory) => {
@@ -79,7 +80,7 @@ describe("local Bun runtime", () => {
     await writeFile(join(assetsDirectory, "app.js"), "console.log('ready')");
     const api = mock(async () => new Response(null, { status: 404 }));
     const handler = createLocalRuntimeFetchHandler({ assetsDirectory, api });
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => handler(request) });
     const assetUrl = `http://127.0.0.1:${server.port}/app.js`;
 
     try {

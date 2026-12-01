@@ -44,7 +44,7 @@ test("tag routing, split review, page preview and all-blank completion work thro
 }, testInfo) => {
   test.setTimeout(120_000);
   page.setDefaultTimeout(15_000);
-  const harness = await startRuntimeHarness({ sourceStorage: "local" });
+  const harness = await startRuntimeHarness({ keepOriginals: true });
 
   try {
     await submitSignUp(page, harness, {
@@ -206,7 +206,7 @@ test("single-page uploads and one-document split plans display as ordinary docum
 }, testInfo) => {
   test.setTimeout(120_000);
   page.setDefaultTimeout(15_000);
-  const harness = await startRuntimeHarness({ sourceStorage: "local" });
+  const harness = await startRuntimeHarness({ keepOriginals: true });
 
   try {
     await submitSignUp(page, harness, {

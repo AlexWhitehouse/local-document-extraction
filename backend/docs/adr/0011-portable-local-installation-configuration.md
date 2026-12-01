@@ -1,5 +1,7 @@
 # Portable Local Installation Configuration
 
+The current placement of installation settings and database state is recorded in [Shared PostgreSQL and object storage for multi-machine installations](../../../docs/adr/0005-shared-postgresql-and-object-storage.md).
+
 The public distribution must start without a maintainer account, deployment domain, model endpoint, or private credential. One shared loader validates deployment settings for startup, migration, and installation checks. The frontend reads only public authentication capabilities and upload limits from `/v1/config`.
 
 This decision extends ADR-0005. Local email capture remains the default. Cloudflare Email REST transport is an explicit option for account-email delivery. Deployment configuration supplies the sender identity to templates in the code. The application waits for each bounded delivery attempt. External delivery does not also capture usable account links locally.

@@ -3,6 +3,8 @@ import { isString } from "../../../../shared/json.ts";
 
 const RECONNECT_DELAY_MS = 1000;
 
+const ACCESS_REVALIDATION_RETRY_MS = 3000;
+
 const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_DELAY_MS = 150;
 
 const WORKSPACE_CONTEXT_INVALIDATION_REFRESH_MIN_INTERVAL_MS = 3000;
@@ -16,6 +18,7 @@ export function useWorkspaceLiveUpdates({
   onWorkspaceCapacityRefresh,
   onWorkspaceAccessRevalidation,
   onModelConfigurationInvalidation,
+  onEvaluationLibraryRevalidation,
   onEvaluationDocumentChanged,
 }) {
   const normalizedWorkspaceId = String(workspaceId || "").trim();
@@ -40,6 +43,7 @@ export function useWorkspaceLiveUpdates({
       onWorkspaceCapacityRefresh,
       onWorkspaceAccessRevalidation,
       onModelConfigurationInvalidation,
+      onEvaluationLibraryRevalidation,
       onEvaluationDocumentChanged,
     };
   }, [
@@ -47,6 +51,7 @@ export function useWorkspaceLiveUpdates({
     onWorkspaceCapacityRefresh,
     onWorkspaceAccessRevalidation,
     onModelConfigurationInvalidation,
+    onEvaluationLibraryRevalidation,
     onEvaluationDocumentChanged,
   ]);
 
@@ -54,9 +59,11 @@ export function useWorkspaceLiveUpdates({
   useLayoutEffect(() => {
     const lifetime = {
       reconnectTimer: null,
+      revalidateAfterReconnect: false,
       capacityRefreshTimer: null,
       lastCapacityRefreshAt: 0,
       accessRevalidationPending: false,
+      lastAccessRevalidationAt: null,
     };
 
     lifetimeRef.current = lifetime;
@@ -107,15 +114,16 @@ export function useWorkspaceLiveUpdates({
     const lifetime = lifetimeRef.current;
     const revalidate = callbacks.current?.onWorkspaceAccessRevalidation;
 
-    if (!lifetime || !revalidate) return;
+    if (!lifetime || !revalidate || lifetime.accessRevalidationPending) return;
     cancelCapacityRefresh(lifetime);
-    lifetime.lastCapacityRefreshAt = Date.now();
+    lifetime.lastAccessRevalidationAt = Date.now();
+    lifetime.lastCapacityRefreshAt = lifetime.lastAccessRevalidationAt;
     lifetime.accessRevalidationPending = true;
     Promise.resolve(revalidate())
-      .then(() => {
+      .catch(() => {})
+      .finally(() => {
         lifetime.accessRevalidationPending = false;
-      })
-      .catch(() => {});
+      });
   }, []);
 
   useEffect(() => {
@@ -123,36 +131,53 @@ export function useWorkspaceLiveUpdates({
     const lifetime = lifetimeRef.current;
     const socket = new WebSocket(createWorkspaceLiveUpdateUrl(scope.apiBase, scope.workspaceId));
     let active = true;
+    let opened = false;
     const isCurrent = () => active && lifetimeRef.current === lifetime;
 
     socket.onopen = () => {
       if (!isCurrent()) return;
+      opened = true;
       setConnection({ scope, status: "open" });
       void callbacks.current.onModelConfigurationInvalidation?.();
+
+      if (lifetime.revalidateAfterReconnect) {
+        lifetime.revalidateAfterReconnect = false;
+        void documentSubscriber.current?.refresh();
+      }
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (event) => {
       if (!isCurrent()) return;
+      const failedReconnect = lifetime.revalidateAfterReconnect && !opened;
+      const lastCheck = lifetime.lastAccessRevalidationAt;
+
+      if (!callbacks.current.isWorkspaceDeletionInProgress && (
+        event?.code === 1008 ||
+        (failedReconnect && (lastCheck === null || Date.now() - lastCheck >= ACCESS_REVALIDATION_RETRY_MS))
+      )) {
+        revalidateAccess();
+      }
+
       active = false;
+      lifetime.revalidateAfterReconnect = true;
       setConnection({ scope, status: "waiting" });
       lifetime.reconnectTimer = window.setTimeout(() => {
         if (lifetimeRef.current !== lifetime) return;
         lifetime.reconnectTimer = null;
         setConnection({ scope, status: "reconnecting" });
-        void documentSubscriber.current?.refresh();
-      }, RECONNECT_DELAY_MS);
+      }, event?.code === 1012 ? 0 : RECONNECT_DELAY_MS);
     };
 
     socket.onclose = scheduleReconnect;
     socket.onerror = scheduleReconnect;
     socket.onmessage = (event) => {
       if (!isCurrent()) return;
-      const { jobs, invalidationReasons, evaluationDocuments } = parseWorkspaceLiveUpdateMessage(event?.data);
+      const { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs } = parseWorkspaceLiveUpdateMessage(event?.data);
 
       // Library changes are freshness hints for an open Evaluation and carry no content.
       for (const change of evaluationDocuments) callbacks.current.onEvaluationDocumentChanged?.(change);
 
-      if (invalidationReasons.includes("model_configuration_changed")) {
+      if (revalidateWorkspace || invalidationReasons.includes("model_configuration_changed")) {
         void callbacks.current.onModelConfigurationInvalidation?.();
       }
 
@@ -164,10 +189,13 @@ export function useWorkspaceLiveUpdates({
 
       if (lifetime.accessRevalidationPending) return;
 
-      if (invalidationReasons.some((reason) => reason !== "model_configuration_changed")) {
+      if (revalidateWorkspace) callbacks.current.onEvaluationLibraryRevalidation?.();
+
+      if (revalidateWorkspace || invalidationReasons.some((reason) => reason !== "model_configuration_changed")) {
         scheduleCapacityRefresh();
       }
 
+      if (revalidateWorkspace || revalidateJobs) void documentSubscriber.current?.refresh();
       documentSubscriber.current?.receive(jobs);
     };
 
@@ -206,6 +234,8 @@ function parseWorkspaceLiveUpdateMessage(message) {
   const jobs = [];
   const invalidationReasons = [];
   const evaluationDocuments = [];
+  let revalidateWorkspace = false;
+  let revalidateJobs = false;
   let envelope = null;
 
   try {
@@ -215,7 +245,7 @@ function parseWorkspaceLiveUpdateMessage(message) {
   }
 
   if (Number(envelope?.version) !== 1 || !Array.isArray(envelope.events)) {
-    return { jobs, invalidationReasons, evaluationDocuments };
+    return { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs };
   }
 
   for (const event of envelope.events) {
@@ -229,6 +259,10 @@ function parseWorkspaceLiveUpdateMessage(message) {
       event.occurred_at.trim()
     ) {
       invalidationReasons.push(event.reason.trim());
+    } else if (event?.type === "workspace_live_revalidate") {
+      revalidateWorkspace = true;
+    } else if (event?.type === "extraction_jobs_revalidate") {
+      revalidateJobs = true;
     } else if (event?.type === "evaluation_document_changed" && isString(event.document_id) && event.document_id) {
       evaluationDocuments.push({
         document_id: event.document_id,
@@ -238,5 +272,5 @@ function parseWorkspaceLiveUpdateMessage(message) {
     }
   }
 
-  return { jobs, invalidationReasons, evaluationDocuments };
+  return { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs };
 }

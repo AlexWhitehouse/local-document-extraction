@@ -10,7 +10,7 @@ test("date formats, field errors and table cell statuses survive saving and reus
   let harness: RuntimeHarness | undefined;
 
   try {
-    harness = await startRuntimeHarness({ sourceStorage: "local" });
+    harness = await startRuntimeHarness({ keepOriginals: true });
     await submitSignUp(page, harness, {
       email: "expected-answers@example.test",
       name: "Expected Answers",

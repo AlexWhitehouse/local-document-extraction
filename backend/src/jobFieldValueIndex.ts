@@ -1,55 +1,8 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { PostgresDatabase } from "./postgresConnection";
 
-import {
-  dayMonthYearToIso,
-  normalizeSearchText,
-  searchValueType,
-  type SearchCatalog,
-  type SearchCatalogTemplate,
-  type SearchValueState,
-} from "../../shared/documentSearch";
+import { dayMonthYearToIso, normalizeSearchText, searchValueType, type SearchCatalogTemplate, type SearchValueState } from "../../shared/documentSearch";
 
-/**
- * One searchable scalar result per completed job and field, typed by the field's data type in the
- * job's own Template version. Tables, objects and arrays get no row.
- */
-const JOB_FIELD_VALUE_SCHEMA = `
-  CREATE TABLE job_field_values (
-    job_id TEXT NOT NULL,
-    template_id TEXT NOT NULL,
-    template_version INTEGER NOT NULL,
-    field_id TEXT NOT NULL,
-    field_name TEXT NOT NULL,
-    data_type TEXT NOT NULL,
-    value_state TEXT NOT NULL CHECK (value_state IN ('value', 'missing', 'invalid', 'empty')),
-    text_value TEXT,
-    text_norm TEXT,
-    num_value REAL,
-    date_value TEXT,
-    bool_value INTEGER,
-    PRIMARY KEY (job_id, field_id)
-  );
-  CREATE INDEX idx_job_field_values_state ON job_field_values(template_id, field_id, data_type, value_state);
-  CREATE INDEX idx_job_field_values_number ON job_field_values(template_id, field_id, num_value);
-  CREATE INDEX idx_job_field_values_date ON job_field_values(template_id, field_id, date_value);
-  CREATE INDEX idx_job_field_values_text ON job_field_values(template_id, field_id, text_norm);
-  CREATE INDEX idx_job_field_values_boolean ON job_field_values(template_id, field_id, bool_value);
-  CREATE VIRTUAL TABLE job_field_value_search USING fts5(text_norm,
-    content='job_field_values', content_rowid='rowid', tokenize='trigram');
-  CREATE TRIGGER job_field_values_search_insert AFTER INSERT ON job_field_values BEGIN
-    INSERT INTO job_field_value_search(rowid, text_norm) VALUES (new.rowid, new.text_norm);
-  END;
-  CREATE TRIGGER job_field_values_search_delete AFTER DELETE ON job_field_values BEGIN
-    INSERT INTO job_field_value_search(job_field_value_search, rowid, text_norm) VALUES ('delete', old.rowid, old.text_norm);
-  END;
-  CREATE TRIGGER job_field_values_search_update AFTER UPDATE OF text_norm ON job_field_values
-  WHEN old.text_norm IS NOT new.text_norm BEGIN
-    INSERT INTO job_field_value_search(job_field_value_search, rowid, text_norm) VALUES ('delete', old.rowid, old.text_norm);
-    INSERT INTO job_field_value_search(rowid, text_norm) VALUES (new.rowid, new.text_norm);
-  END;
-`;
-
-export type IndexedFieldValue = {
+type IndexedFieldValue = {
   value_state: SearchValueState;
   text_value: string | null;
   text_norm: string | null;
@@ -114,58 +67,40 @@ type StoredResultRow = {
   normalized_value: string | null;
 };
 
-const STORED_RESULTS = `SELECT r.job_id, j.template_id, j.template_version, r.field_id, f.name AS field_name,
-    f.data_type, r.status, r.normalized_value
-  FROM job_results r
-  JOIN jobs j ON j.id = r.job_id
-  JOIN template_fields f ON f.template_id = j.template_id AND f.version = j.template_version AND f.field_id = r.field_id
-  WHERE j.status = 'completed'`;
+/** Rebuild the typed values in the transaction that completes the job. */
+export async function replacePostgresJobFieldValues(db: PostgresDatabase, jobId: string) {
+  await db.run("DELETE FROM job_field_values WHERE job_id = $1", jobId);
 
-function insertIndexedRows(database: Database, rows: Iterable<StoredResultRow>): void {
-  const insert = database.query(
-    `INSERT OR REPLACE INTO job_field_values (job_id, template_id, template_version, field_id, field_name, data_type,
-       value_state, text_value, text_norm, num_value, date_value, bool_value)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  const results = await db.all<StoredResultRow>(
+    `SELECT r.job_id, j.template_id, j.template_version, r.field_id, f.name AS field_name, f.data_type, r.status, r.normalized_value
+     FROM job_results r
+     JOIN jobs j ON (j.workspace_id, j.id) = (r.workspace_id, r.job_id)
+     JOIN template_fields f
+       ON (f.workspace_id, f.template_id, f.version, f.field_id) = (j.workspace_id, j.template_id, j.template_version, r.field_id)
+     WHERE r.job_id = $1 AND j.status = 'completed'`,
+    jobId,
   );
 
-  for (const row of rows) {
+  const rows = results.flatMap((row) => {
     const indexed = indexedFieldValue(row.data_type, row.status, row.normalized_value);
 
-    if (!indexed) continue;
-    insert.run(
-      row.job_id,
-      row.template_id,
-      row.template_version,
-      row.field_id,
-      row.field_name,
-      row.data_type,
-      indexed.value_state,
-      indexed.text_value,
-      indexed.text_norm,
-      indexed.num_value,
-      indexed.date_value,
-      indexed.bool_value,
-    );
-  }
-}
+    return indexed ? [{ ...row, ...indexed }] : [];
+  });
 
-/** Schema version 17: creates the index and backfills every completed job. */
-export function migrateJobFieldValueIndex(database: Database): void {
-  database.exec(JOB_FIELD_VALUE_SCHEMA);
-  insertIndexedRows(database, database.query<StoredResultRow, SQLQueryBindings[]>(STORED_RESULTS).iterate());
-}
-
-/** Replaces a completed job's indexed values. Call inside the transaction that completes it. */
-export function replaceJobFieldValues(database: Database, jobId: string): void {
-  deleteJobFieldValues(database, jobId);
-  insertIndexedRows(
-    database,
-    database.query<StoredResultRow, SQLQueryBindings[]>(`${STORED_RESULTS} AND r.job_id = ?`).all(jobId),
+  if (!rows.length) return;
+  await db.run(
+    `INSERT INTO job_field_values (
+       job_id, template_id, template_version, field_id, field_name, data_type, value_state,
+       text_value, text_norm, num_value, date_value, bool_value
+     )
+     SELECT job_id, template_id, template_version, field_id, field_name, data_type, value_state,
+       text_value, text_norm, num_value, date_value, bool_value
+     FROM jsonb_to_recordset($1::jsonb) AS values_by_field(
+       job_id text, template_id text, template_version integer, field_id text, field_name text, data_type text,
+       value_state text, text_value text, text_norm text, num_value double precision, date_value text, bool_value integer
+     )`,
+    JSON.stringify(rows),
   );
-}
-
-export function deleteJobFieldValues(database: Database, jobId: string): void {
-  database.query("DELETE FROM job_field_values WHERE job_id = ?").run(jobId);
 }
 
 const KNOWN_VALUES_PER_FIELD = 20;
@@ -181,28 +116,17 @@ const KNOWN_VALUES_TOTAL = 1_500;
  */
 const KNOWN_VALUE_SAMPLE = 25_000;
 
-/** Active Templates with their current-version fields, without known values. */
-export function readSearchFields(database: Database): SearchCatalogTemplate[] {
-  const rows = database
-    .query<
-      {
-        template_id: string;
-        name: string;
-        current_version: number;
-        field_id: string | null;
-        field_name: string | null;
-        data_type: string | null;
-      },
-      SQLQueryBindings[]
-    >(
-      `SELECT t.id AS template_id, t.name, t.current_version, f.field_id, f.name AS field_name, f.data_type
-       FROM templates t
-       LEFT JOIN template_fields f ON f.template_id = t.id AND f.version = t.current_version
-       WHERE t.status = 'active' AND t.deleted_at IS NULL
-       ORDER BY t.created_at DESC, t.id, f.position`,
-    )
-    .all();
+type SearchFieldRow = {
+  template_id: string;
+  name: string;
+  current_version: number;
+  field_id: string | null;
+  field_name: string | null;
+  data_type: string | null;
+};
 
+/** Active Templates with their current-version fields, without known values. */
+function searchFieldsFromRows(rows: SearchFieldRow[]) {
   const templates = new Map<string, SearchCatalogTemplate>();
 
   for (const row of rows) {
@@ -226,26 +150,9 @@ export function readSearchFields(database: Database): SearchCatalogTemplate[] {
 }
 
 /** Up to 20 frequent values per field, most frequent first, from one grouped read. */
-function readKnownValues(database: Database): Map<string, string[]> {
-  const rows = database
-    .query<{ template_id: string; field_id: string; value: string }, SQLQueryBindings[]>(
-      `WITH recent AS (
-         SELECT template_id, field_id, text_norm, text_value FROM job_field_values
-         WHERE data_type = 'string' AND value_state = 'value' AND length(text_value) <= ${KNOWN_VALUE_CHARACTERS}
-         ORDER BY rowid DESC LIMIT ${KNOWN_VALUE_SAMPLE}
-       ), counted AS (
-         SELECT template_id, field_id, MIN(text_value) AS value, COUNT(*) AS uses
-         FROM recent GROUP BY template_id, field_id, text_norm
-       ), ranked AS (
-         SELECT template_id, field_id, value,
-           ROW_NUMBER() OVER (PARTITION BY template_id, field_id ORDER BY uses DESC, value) AS position
-         FROM counted
-       )
-       SELECT template_id, field_id, value FROM ranked
-       WHERE position <= ${KNOWN_VALUES_PER_FIELD} ORDER BY template_id, field_id, position`,
-    )
-    .all();
+type KnownValueRow = { template_id: string; field_id: string; value: string };
 
+function knownValuesFromRows(rows: KnownValueRow[]) {
   const values = new Map<string, string[]>();
 
   for (const row of rows) {
@@ -260,9 +167,7 @@ function readKnownValues(database: Database): Map<string, string[]> {
 }
 
 /** Active Templates with their current-version fields and frequent short text values. */
-export function readSearchCatalog(database: Database, models: string[]): Omit<SearchCatalog, "interpretation" | "capabilities"> {
-  const templates = readSearchFields(database);
-  const known = readKnownValues(database);
+function assembleSearchCatalog(templates: SearchCatalogTemplate[], known: Map<string, string[]>, models: string[]) {
   let remaining = KNOWN_VALUES_TOTAL;
 
   for (const template of templates) {
@@ -276,4 +181,43 @@ export function readSearchCatalog(database: Database, models: string[]): Omit<Se
   }
 
   return { templates, models };
+}
+
+export async function readPostgresSearchFields(db: PostgresDatabase) {
+  const rows = await db.all<SearchFieldRow>(
+    `SELECT t.id AS template_id, t.name, t.current_version, f.field_id, f.name AS field_name, f.data_type
+     FROM templates t LEFT JOIN template_fields f ON (f.workspace_id, f.template_id, f.version) = (t.workspace_id, t.id, t.current_version)
+     WHERE t.status = 'active' AND t.deleted_at IS NULL ORDER BY t.created_at DESC, t.id, f.position`,
+  );
+
+  return searchFieldsFromRows(rows);
+}
+
+export async function readPostgresSearchCatalog(db: PostgresDatabase) {
+  const templates = await readPostgresSearchFields(db);
+
+  const rows = await db.all<KnownValueRow>(
+    `WITH recent AS (
+       SELECT v.template_id, v.field_id, v.text_norm, v.text_value FROM job_field_values v
+       JOIN jobs j ON (j.workspace_id, j.id) = (v.workspace_id, v.job_id)
+       WHERE v.data_type = 'string' AND v.value_state = 'value' AND length(v.text_value) <= ${KNOWN_VALUE_CHARACTERS}
+       ORDER BY j.completed_at DESC NULLS LAST, j.id DESC, v.field_id LIMIT ${KNOWN_VALUE_SAMPLE}
+     ), counted AS (
+       SELECT template_id, field_id, MIN(text_value COLLATE "C") AS value, COUNT(*) AS uses
+       FROM recent GROUP BY template_id, field_id, text_norm
+     ), ranked AS (
+       SELECT template_id, field_id, value,
+         ROW_NUMBER() OVER (PARTITION BY template_id, field_id ORDER BY uses DESC, value) AS position
+       FROM counted
+     )
+     SELECT template_id, field_id, value FROM ranked
+     WHERE position <= ${KNOWN_VALUES_PER_FIELD} ORDER BY template_id, field_id, position`,
+  );
+
+  const models = await db.all<{ model_name: string }>(
+    `SELECT model_name FROM jobs WHERE model_name IS NOT NULL AND trim(model_name) <> ''
+     GROUP BY model_name ORDER BY MAX(created_at) DESC, lower(model_name COLLATE "C")`,
+  );
+
+  return assembleSearchCatalog(templates, knownValuesFromRows(rows), models.map((row) => row.model_name));
 }

@@ -1,18 +1,20 @@
+import { testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import { createConfiguredTestProductStore, testModelSnapshot } from "./testing/workspaceModelFixture";
 import type { DocumentClassification, DocumentSplitAssessment } from "./consumer/documentAssessmentContract";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalRetainedSourceObjects, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
-import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -47,7 +49,7 @@ const plan = (groups: number[][]): DocumentSplitAssessment => ({
 
 test("real gateway calls retain split reassessments, automatic selection, and rejected extraction response costs", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
 
   let splitCalls = 0,
     classificationCalls = 0,
@@ -93,8 +95,8 @@ test("real gateway calls retain split reassessments, automatic selection, and re
   cleanups.push(() => {
     gateway.stop(true);
   });
-  const configuration = f.store.getModelConfiguration()!;
-  f.store.putModelConfiguration({
+  const configuration = (await f.store.getModelConfiguration())!;
+  await f.store.putModelConfiguration({
     expectedRevision: configuration.revision,
     configuration: { ...configuration, gateway_url: gateway.url.toString() },
     updatedAt: at,
@@ -104,7 +106,7 @@ test("real gateway calls retain split reassessments, automatic selection, and re
   await runner.run(f.queued("cost_packet", "packet"));
 
   for (let work = 0; f.scheduled.length && work < 10; work++) await runner.run(f.scheduled.shift()!);
-  const packet = f.store.getDocumentPacket("cost_packet")!;
+  const packet = (await f.store.getDocumentPacket("cost_packet"))!;
   expect(packet.status).toBe("completed");
   expect([splitCalls, classificationCalls, extractionCalls]).toEqual([2, 2, 3]);
   expect(packet.costs?.split.amount).toBeCloseTo(0.02, 12);
@@ -117,17 +119,17 @@ test("real gateway calls retain split reassessments, automatic selection, and re
 });
 
 async function fixture() {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-processing-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"));
   cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
   const workspaceId = "workspace_a";
-  const store = createConfiguredTestProductStore({ stateDirectory, workspaceId });
+  const store = await createConfiguredTestProductStore({ stateDirectory, workspaceId });
   cleanups.push(() => store.close());
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const scheduled: LocalQueuedExtractionJob[] = [];
   const fields = [{ id: "total", name: "Total", description: "PRIVATE FIELD GUIDANCE", data_type: "number" as const }];
 
-  const template = (id: string, tags = ["invoice"]) =>
-    store.createTemplate({ templateId: id, name: id, description: `${id} description`, fields, tags, createdAt: at });
+  const template = async (id: string, tags = ["invoice"]) =>
+    await store.createTemplate({ templateId: id, name: id, description: `${id} description`, fields, tags, createdAt: at });
 
   const queued = (jobId: string, kind?: "packet"): LocalQueuedExtractionJob => ({
     job_id: jobId,
@@ -146,7 +148,7 @@ async function fixture() {
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId,
       templateId,
       templateVersion: templateId ? 1 : null,
@@ -176,7 +178,7 @@ async function fixture() {
       bytes: await pdf.save(),
     });
 
-    store.createDocumentPacket({
+    await store.createDocumentPacket({
       packetId,
       templateId: options.templateId ?? null,
       templateVersion: options.templateId ? 1 : null,
@@ -223,11 +225,11 @@ async function fixture() {
 
 test("automatic jobs filter tags with any-match and classify using only metadata and the configured role", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
-  f.template("tpl_finance", ["finance"]);
-  f.template("tpl_receipt", ["receipt"]);
-  const configuration = f.store.getModelConfiguration()!;
-  f.store.putModelConfiguration({
+  await f.template("tpl_invoice");
+  await f.template("tpl_finance", ["finance"]);
+  await f.template("tpl_receipt", ["receipt"]);
+  const configuration = (await f.store.getModelConfiguration())!;
+  await f.store.putModelConfiguration({
     expectedRevision: configuration.revision,
     configuration: {
       ...configuration,
@@ -262,13 +264,13 @@ test("automatic jobs filter tags with any-match and classify using only metadata
 
   await runner.run(f.queued("job_auto"));
   expect(calls).toBe(1);
-  expect(f.store.getExtractionJob("job_auto")).toMatchObject({
+  expect(await f.store.getExtractionJob("job_auto")).toMatchObject({
     status: "completed",
     template_id: "tpl_invoice",
     template_version: 1,
     model_name: "test/model",
   });
-  expect(f.store.getDocumentRouting("job_auto")).toMatchObject({
+  expect(await f.store.getDocumentRouting("job_auto")).toMatchObject({
     routing_rounds: 1,
     configuration_snapshot: { model_name: "classification/model" },
   });
@@ -278,10 +280,10 @@ test("automatic jobs filter tags with any-match and classify using only metadata
 
 test("uncertainty stops after initial plus two rounds, preserves source, and never resets on restart", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   const source = await f.addJob("job_auto");
-  f.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: { ...testModelSnapshot, model_name: "old/model" } });
-  f.store.recordRoutingAssessment({
+  await f.store.claimRoutingRound({ jobId: "job_auto", updatedAt: at, configurationSnapshot: { ...testModelSnapshot, model_name: "old/model" } });
+  await f.store.recordRoutingAssessment({
     jobId: "job_auto",
     round: 1,
     reason: uncertain.reason,
@@ -302,8 +304,8 @@ test("uncertainty stops after initial plus two rounds, preserves source, and nev
 
   await f.runner({ classify }).run(f.queued("job_auto"));
   expect(calls).toBe(2);
-  expect(f.store.getExtractionJobSummary("job_auto")?.status).toBe("awaiting_template");
-  expect(f.store.getDocumentRouting("job_auto")?.routing_rounds).toBe(3);
+  expect((await f.store.getExtractionJobSummary("job_auto"))?.status).toBe("awaiting_template");
+  expect((await f.store.getDocumentRouting("job_auto"))?.routing_rounds).toBe(3);
   expect(await f.sourceFiles.read(source)).not.toBeNull();
   await f.runner({ classify }).run(f.queued("job_auto"));
   expect(calls).toBe(2);
@@ -311,7 +313,7 @@ test("uncertainty stops after initial plus two rounds, preserves source, and nev
 
 test("no matching candidates makes no model call; an explicit template bypasses classification", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_unknown", null, ["unknown"]);
   await f.addJob("job_explicit", "tpl_invoice", ["unknown"]);
   let calls = 0;
@@ -327,35 +329,35 @@ test("no matching candidates makes no model call; an explicit template bypasses 
   await runner.run(f.queued("job_unknown"));
   await runner.run(f.queued("job_explicit"));
   expect(calls).toBe(0);
-  expect(f.store.getExtractionJobSummary("job_unknown")?.status).toBe("awaiting_template");
-  expect(f.store.getDocumentRouting("job_unknown")?.routing_rounds).toBe(0);
-  expect(f.store.getExtractionJobSummary("job_explicit")?.status).toBe("completed");
+  expect((await f.store.getExtractionJobSummary("job_unknown"))?.status).toBe("awaiting_template");
+  expect((await f.store.getDocumentRouting("job_unknown"))?.routing_rounds).toBe(0);
+  expect((await f.store.getExtractionJobSummary("job_explicit"))?.status).toBe("completed");
 });
 
 test("tag edits during classification prevent stale selection and do not broaden the scope", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
-  f.template("tpl_receipt", ["receipt"]);
+  await f.template("tpl_invoice");
+  await f.template("tpl_receipt", ["receipt"]);
   await f.addJob("job_auto");
   let calls = 0;
   await f
     .runner({
       classify: async () => {
         calls++;
-        f.store.updateTemplate({ templateId: "tpl_invoice", tags: [], updatedAt: at });
+        await f.store.updateTemplate({ templateId: "tpl_invoice", tags: [], updatedAt: at });
 
         return selection("tpl_invoice");
       },
     })
     .run(f.queued("job_auto"));
   expect(calls).toBe(1);
-  expect(f.store.getExtractionJobSummary("job_auto")).toMatchObject({ template_id: null, status: "awaiting_template" });
+  expect(await f.store.getExtractionJobSummary("job_auto")).toMatchObject({ template_id: null, status: "awaiting_template" });
 });
 
 test("a clear split creates stable page-isolated children which route independently", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
-  f.template("tpl_finance", ["invoice"]);
+  await f.template("tpl_invoice");
+  await f.template("tpl_finance", ["invoice"]);
   const original = await f.addPacket("pkt_auto");
   let splitCalls = 0;
   const seenPages: number[][] = [];
@@ -390,7 +392,7 @@ test("a clear split creates stable page-isolated children which route independen
   });
 
   await runner.run(f.queued("pkt_auto", "packet"));
-  const packet = f.store.getDocumentPacket("pkt_auto")!;
+  const packet = (await f.store.getDocumentPacket("pkt_auto"))!;
   expect(packet.child_slots.map((child) => child.pages)).toEqual([
     [1, 2],
     [3, 4],
@@ -402,11 +404,11 @@ test("a clear split creates stable page-isolated children which route independen
     [101, 102],
     [103, 104],
   ]);
-  expect(f.store.getDocumentPacket("pkt_auto")?.status).toBe("completed");
+  expect((await f.store.getDocumentPacket("pkt_auto"))?.status).toBe("completed");
   expect(await f.sourceFiles.read(original)).toBeNull();
   await runner.run(f.queued("pkt_auto", "packet"));
   expect(splitCalls).toBe(1);
-  expect(f.store.getDocumentPacket("pkt_auto")?.child_slots.map((child) => child.job_id)).toEqual(
+  expect((await f.store.getDocumentPacket("pkt_auto"))?.child_slots.map((child) => child.job_id)).toEqual(
     packet.child_slots.map((child) => child.job_id),
   );
   expect(f.scheduled).toHaveLength(2);
@@ -415,7 +417,7 @@ test("a clear split creates stable page-isolated children which route independen
 test("verified all-blank packets complete with no children or classification and honor retained source policy", async () => {
   for (const retained of [false, true]) {
     const f = await fixture();
-    f.template("tpl_invoice");
+    await f.template("tpl_invoice");
     const original = await f.addPacket("pkt_blank", { blank: true, retained });
     let classificationCalls = 0;
 
@@ -433,7 +435,7 @@ test("verified all-blank packets complete with no children or classification and
 
     await runner.run(f.queued("pkt_blank", "packet"));
     await f.runner().run(f.queued("pkt_blank", "packet"));
-    expect(f.store.getDocumentPacket("pkt_blank")).toMatchObject({
+    expect(await f.store.getDocumentPacket("pkt_blank")).toMatchObject({
       status: "completed",
       outcome: "no_documents",
       children: [],
@@ -447,10 +449,10 @@ test("verified all-blank packets complete with no children or classification and
 
 test("explicit packet children keep the accepted template version through template edits and deletion", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addPacket("pkt_explicit", { templateId: "tpl_invoice" });
-  f.store.updateTemplate({ templateId: "tpl_invoice", fields: [{ ...f.fields[0]!, id: "new_field" }], updatedAt: at });
-  f.store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: at });
+  await f.store.updateTemplate({ templateId: "tpl_invoice", fields: [{ ...f.fields[0]!, id: "new_field" }], updatedAt: at });
+  await f.store.deleteTemplate({ templateId: "tpl_invoice", deletedAt: at });
 
   const runner = f.runner({
     splitDocument: async () =>
@@ -474,13 +476,13 @@ test("explicit packet children keep the accepted template version through templa
   for (const child of f.scheduled) {
     expect(child).toMatchObject({ template_id: "tpl_invoice", template_version: 1 });
     await runner.run(child);
-    expect(f.store.getExtractionJobSummary(child.job_id)?.status).toBe("completed");
+    expect((await f.store.getExtractionJobSummary(child.job_id))?.status).toBe("completed");
   }
 });
 
 test("uncertain splitting uses three persisted rounds and holds without creating runnable children", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   const original = await f.addPacket("pkt_uncertain");
   let calls = 0;
 
@@ -493,7 +495,7 @@ test("uncertain splitting uses three persisted rounds and holds without creating
   await f.runner({ splitDocument }).run(f.queued("pkt_uncertain", "packet"));
   await f.runner({ splitDocument }).run(f.queued("pkt_uncertain", "packet"));
   expect(calls).toBe(3);
-  expect(f.store.getDocumentPacket("pkt_uncertain")).toMatchObject({
+  expect(await f.store.getDocumentPacket("pkt_uncertain")).toMatchObject({
     status: "awaiting_review",
     assessment_rounds: 3,
     children: [],
@@ -505,11 +507,11 @@ test("uncertain splitting uses three persisted rounds and holds without creating
 
 test("committed partial fan-out resumes without reassessment or recreating deleted children", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addPacket("pkt_resume", { templateId: "tpl_invoice" });
-  f.store.claimPacketRound({ packetId: "pkt_resume", updatedAt: at, configurationSnapshot: testModelSnapshot });
+  await f.store.claimPacketRound({ packetId: "pkt_resume", updatedAt: at, configurationSnapshot: testModelSnapshot });
 
-  const packet = f.store.acceptDocumentPacketPlan({
+  const packet = (await f.store.acceptDocumentPacketPlan({
     packetId: "pkt_resume",
     revision: 1,
     expectedRound: 1,
@@ -519,7 +521,7 @@ test("committed partial fan-out resumes without reassessment or recreating delet
     ],
     exclusions: [],
     updatedAt: at,
-  })!;
+  }))!;
 
   const first = packet.child_slots[0]!;
 
@@ -530,14 +532,14 @@ test("committed partial fan-out resumes without reassessment or recreating delet
     bytes: new Uint8Array([1]),
   });
 
-  f.store.materializePacketChild({
+  await f.store.materializePacketChild({
     packetId: packet.packet_id,
     jobId: first.job_id,
     sourceFileKey: sourceKey,
     sourceFilePageCount: 2,
     updatedAt: at,
   });
-  f.store.deleteExtractionJob({ jobId: first.job_id });
+  await f.store.deleteExtractionJob({ jobId: first.job_id });
 
   const runner = f.runner({
     splitDocument: async () => {
@@ -547,13 +549,13 @@ test("committed partial fan-out resumes without reassessment or recreating delet
 
   await runner.run(f.queued("pkt_resume", "packet"));
   expect(f.scheduled.map((job) => job.job_id)).toEqual([packet.child_slots[1]!.job_id]);
-  expect(f.store.getExtractionJobSummary(first.job_id)).toBeNull();
-  expect(f.store.getDocumentPacket("pkt_resume")?.child_slots[0]?.state).toBe("deleted");
+  expect(await f.store.getExtractionJobSummary(first.job_id)).toBeNull();
+  expect((await f.store.getDocumentPacket("pkt_resume"))?.child_slots[0]?.state).toBe("deleted");
 });
 
 test("deletion cancels assessment and ignores its late result", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_cancel");
   const operations = createLocalWorkspaceProductOperations();
   let started!: () => void;
@@ -585,16 +587,16 @@ test("deletion cancels assessment and ignores its late result", async () => {
   release();
   await running;
   await deletion;
-  expect(f.store.getExtractionJobSummary("job_cancel")?.template_id).toBeNull();
-  f.store.deleteExtractionJob({ jobId: "job_cancel" });
+  expect((await f.store.getExtractionJobSummary("job_cancel"))?.template_id).toBeNull();
+  await f.store.deleteExtractionJob({ jobId: "job_cancel" });
   operations.completeDocumentDeletion({ workspaceId: f.workspaceId, jobId: "job_cancel" });
-  expect(f.store.getExtractionJobSummary("job_cancel")).toBeNull();
+  expect(await f.store.getExtractionJobSummary("job_cancel")).toBeNull();
 });
 
 test("a resolving follow-up stops immediately and transport retries do not consume new decision rounds", async () => {
   const { RetryableError } = await import("./consumer/modelGateway");
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_retry");
   let calls = 0;
   await f
@@ -611,26 +613,24 @@ test("a resolving follow-up stops immediately and transport retries do not consu
     })
     .run(f.queued("job_retry"));
   expect(calls).toBe(3);
-  expect(f.store.getDocumentRouting("job_retry")?.routing_rounds).toBe(2);
-  expect(f.store.getExtractionJobSummary("job_retry")?.status).toBe("completed");
+  expect((await f.store.getDocumentRouting("job_retry"))?.routing_rounds).toBe(2);
+  expect((await f.store.getExtractionJobSummary("job_retry"))?.status).toBe("completed");
 });
 
 test("remote retained children get independent manifest ownership and the parent keeps its original", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   const original = await f.addPacket("pkt_remote", { templateId: "tpl_invoice", retained: true });
   // Capture remote retention at packet acceptance, as the ordinary upload path does.
-  const { Database } = await import("bun:sqlite");
-  const database = new Database(join(f.stateDirectory, "data", "workspaces", `${f.workspaceId}.sqlite`));
-  database.query("UPDATE source_files SET retained_key='parent-original' WHERE job_id='pkt_remote'").run();
-  database.close();
-  const prepared: Array<{ objectKey: string; ownerKind: string; ownerId: string }> = [];
-  const linked: string[] = [];
-  const removed: string[] = [];
+  const database = testProductQueries({ stateDirectory: f.stateDirectory, workspaceId: f.workspaceId });
+  await database.run("UPDATE source_files SET retained_key='parent-original' WHERE job_id='pkt_remote'");
+
+  const manifest = createLocalSourceObjectManifest(testProductDatabase(f.stateDirectory));
   const objects = new Map<string, Blob>();
 
   const sourceObjects = singleBucketSourceObjects({
     put: async ({ key, file }) => {
+      expect(await manifest.entry(key)).toMatchObject({ owner_kind: "job", phase: "preparing" });
       objects.set(key, file);
     },
     open: async (key) => {
@@ -638,19 +638,7 @@ test("remote retained children get independent manifest ownership and the parent
 
       return { size: file.size, stream: () => file.stream() };
     },
-    manifest: {
-      prepare: (entry) => {
-        prepared.push(entry);
-      },
-      link: ({ objectKey }) => {
-        linked.push(objectKey);
-
-        return true;
-      },
-      markDeleting: ({ objectKey }) => {
-        removed.push(objectKey);
-      },
-    },
+    manifest,
   });
 
   const runner = f.runner({
@@ -663,28 +651,26 @@ test("remote retained children get independent manifest ownership and the parent
   });
 
   await runner.run(f.queued("pkt_remote", "packet"));
-  expect(prepared).toHaveLength(2);
-  expect(prepared.map((entry) => entry.ownerKind)).toEqual(["job", "job"]);
-  expect(linked).toHaveLength(2);
-  expect(removed).toEqual([]);
+  expect(await manifest.counts()).toEqual({ preparing: 0, linked: 2, deleting: 0 });
   expect(await f.sourceFiles.read(original)).toBeNull();
-  expect(f.store.getProcessingSource("pkt_remote")?.retained_object_key).toBe("parent-original");
+  expect((await f.store.getProcessingSource("pkt_remote"))?.retained_object_key).toBe("parent-original");
 
   for (const child of f.scheduled) {
-    const retained = f.store.getRetainedSourceFile(child.job_id)!;
+    const retained = (await f.store.getRetainedSourceFile(child.job_id))!;
     expect(retained.retained_object_key).toBe(`remote-${child.job_id}`);
+    expect(await manifest.entry(retained.retained_object_key!)).toMatchObject({ owner_id: child.job_id, phase: "linked" });
     expect(
       (await PDFDocument.load(await objects.get(retained.retained_object_key!)!.arrayBuffer())).getPageCount(),
     ).toBe(2);
     await runner.run(child);
     expect(await f.sourceFiles.read(retained.source_file_key)).toBeNull();
-    expect(f.store.getRetainedSourceFile(child.job_id)?.retained_object_key).toBe(`remote-${child.job_id}`);
+    expect((await f.store.getRetainedSourceFile(child.job_id))?.retained_object_key).toBe(`remote-${child.job_id}`);
   }
 });
 
 test("recovery schedules packet analysis and ordinary unbound jobs without model work", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_pending");
   await f.addPacket("pkt_pending");
   let calls = 0;
@@ -709,7 +695,7 @@ test("recovery schedules packet analysis and ordinary unbound jobs without model
 test("exhausted transport attempts hold once and cannot reset their allowance by recovery", async () => {
   const { RetryableError } = await import("./consumer/modelGateway");
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_transport");
   let calls = 0;
 
@@ -720,8 +706,8 @@ test("exhausted transport attempts hold once and cannot reset their allowance by
 
   await f.runner({ classify }).run(f.queued("job_transport"));
   expect(calls).toBe(3);
-  expect(f.store.getExtractionJobSummary("job_transport")?.status).toBe("awaiting_template");
-  expect(f.store.getDocumentRouting("job_transport")?.routing_rounds).toBe(1);
+  expect((await f.store.getExtractionJobSummary("job_transport"))?.status).toBe("awaiting_template");
+  expect((await f.store.getDocumentRouting("job_transport"))?.routing_rounds).toBe(1);
   await f.runner({ classify }).recover(f.workspaceId);
   await f.runner({ classify }).run(f.queued("job_transport"));
   expect(f.scheduled).toHaveLength(0);
@@ -730,7 +716,7 @@ test("exhausted transport attempts hold once and cannot reset their allowance by
 
 test("each classification round snapshots the current role without resetting prior work", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addJob("job_configuration");
   const models: string[] = [];
   await f
@@ -739,8 +725,8 @@ test("each classification round snapshots the current role without resetting pri
         models.push(environment.model_name);
 
         if (models.length === 1) {
-          const configuration = f.store.getModelConfiguration()!;
-          f.store.putModelConfiguration({
+          const configuration = (await f.store.getModelConfiguration())!;
+          await f.store.putModelConfiguration({
             expectedRevision: configuration.revision,
             configuration: {
               ...configuration,
@@ -761,7 +747,7 @@ test("each classification round snapshots the current role without resetting pri
     })
     .run(f.queued("job_configuration"));
   expect(models).toEqual(["test/model", "new/classification"]);
-  const routing = f.store.getDocumentRouting("job_configuration")!;
+  const routing = (await f.store.getDocumentRouting("job_configuration"))!;
   expect(routing.routing_rounds).toBe(2);
   expect(routing.configuration_snapshot).toMatchObject({
     model_name: "new/classification",
@@ -773,12 +759,11 @@ test("each classification round snapshots the current role without resetting pri
 
 test("partial remote fan-out failure preserves committed children, releases failed artifacts, and never retries the failed parent", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   const original = await f.addPacket("pkt_partial", { templateId: "tpl_invoice", retained: true });
-  const { Database } = await import("bun:sqlite");
-  const database = new Database(join(f.stateDirectory, "data", "workspaces", `${f.workspaceId}.sqlite`));
-  database.query("UPDATE source_files SET retained_key='parent-original' WHERE job_id='pkt_partial'").run();
-  database.close();
+  const database = testProductQueries({ stateDirectory: f.stateDirectory, workspaceId: f.workspaceId });
+  await database.run("UPDATE source_files SET retained_key='parent-original' WHERE job_id='pkt_partial'");
+
   let writes = 0;
   let splitCalls = 0;
   const deleting: string[] = [];
@@ -791,7 +776,7 @@ test("partial remote fan-out failure preserves committed children, releases fail
       throw new Error("Not expected");
     },
     manifest: {
-      markDeleting: ({ objectKey }) => {
+      markDeleting: async ({ objectKey }) => {
         deleting.push(objectKey);
       },
     },
@@ -810,10 +795,10 @@ test("partial remote fan-out failure preserves committed children, releases fail
   });
 
   await runner.run(f.queued("pkt_partial", "packet"));
-  const failed = f.store.getDocumentPacket("pkt_partial")!;
+  const failed = (await f.store.getDocumentPacket("pkt_partial"))!;
   expect(failed.status).toBe("failed");
   expect(failed.child_slots.map((slot) => slot.state)).toEqual(["materialized", "deleted"]);
-  expect(f.store.listRetainedTerminalSourceFiles({ failedBefore: at })).toContainEqual({
+  expect(await f.store.listRetainedTerminalSourceFiles({ failedBefore: at })).toContainEqual({
     job_id: failed.child_slots[1]!.job_id,
     source_file_key: failed.child_slots[1]!.source_file_key!,
     retained_object_key: `remote-${failed.child_slots[1]!.job_id}`,
@@ -827,15 +812,15 @@ test("partial remote fan-out failure preserves committed children, releases fail
   expect(f.scheduled.map((job) => job.job_id)).toEqual([failed.child_slots[0]!.job_id, failed.child_slots[0]!.job_id]);
   await runner.run(f.scheduled[0]!);
   await runner.run(f.queued("pkt_partial", "packet"));
-  expect(f.store.getDocumentPacket("pkt_partial")?.status).toBe("failed");
-  expect(f.store.getExtractionJobSummary(failed.child_slots[0]!.job_id)?.status).toBe("completed");
+  expect((await f.store.getDocumentPacket("pkt_partial"))?.status).toBe("failed");
+  expect((await f.store.getExtractionJobSummary(failed.child_slots[0]!.job_id))?.status).toBe("completed");
   expect(splitCalls).toBe(1);
   expect(writes).toBe(2);
 });
 
 test("materialization failure leaves no runnable children and preserves the accepted plan", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   await f.addPacket("pkt_memory", { templateId: "tpl_invoice" });
 
   const runner = f.runner({
@@ -850,18 +835,18 @@ test("materialization failure leaves no runnable children and preserves the acce
   });
 
   await runner.run(f.queued("pkt_memory", "packet"));
-  expect(f.store.getDocumentPacket("pkt_memory")?.plan_accepted).toBe(true);
-  expect(f.store.getDocumentPacket("pkt_memory")?.status).toBe("failed");
+  expect((await f.store.getDocumentPacket("pkt_memory"))?.plan_accepted).toBe(true);
+  expect((await f.store.getDocumentPacket("pkt_memory"))?.status).toBe("failed");
   expect(f.scheduled).toHaveLength(0);
 });
 
 test("manual all-blank completion immediately cleans the unretained original without model work", async () => {
   const f = await fixture();
-  f.template("tpl_invoice");
+  await f.template("tpl_invoice");
   const original = await f.addPacket("pkt_manual_blank", { templateId: "tpl_invoice", blank: true });
-  f.store.holdDocumentPacket({ packetId: "pkt_manual_blank", reason: "Review blank pages", updatedAt: at });
+  await f.store.holdDocumentPacket({ packetId: "pkt_manual_blank", reason: "Review blank pages", updatedAt: at });
 
-  const accepted = f.store.acceptDocumentPacketPlan({
+  const accepted = await f.store.acceptDocumentPacketPlan({
     packetId: "pkt_manual_blank",
     revision: 1,
     manual: true,
@@ -881,7 +866,7 @@ test("manual all-blank completion immediately cleans the unretained original wit
     .run(f.queued("pkt_manual_blank", "packet"));
   expect(await f.sourceFiles.read(original)).toBeNull();
   expect(f.scheduled).toHaveLength(0);
-  expect(f.store.getDocumentPacket("pkt_manual_blank")?.status).toBe("completed");
+  expect((await f.store.getDocumentPacket("pkt_manual_blank"))?.status).toBe("completed");
 });
 
 /** One in-memory bucket behind the routing seam; child keys are `remote-<jobId>`. */
@@ -904,16 +889,16 @@ function singleBucketSourceObjects({
   return {
     store: { open },
     manifest: {
-      prepare: () => {},
-      link: () => true,
-      markDeleting: () => {},
-      markJobDeleting: () => {},
-      markOwnerDeleting: () => {},
-      markWorkspaceDeleting: () => {},
+      prepare: async () => {},
+      link: async () => true,
+      markDeleting: async () => {},
+      markJobDeleting: async () => {},
+      markOwnerDeleting: async () => {},
+      markWorkspaceDeleting: async () => {},
       ...manifest,
     },
-    destinationFor: () => ({ ...destination, release: () => {} }),
-    destinationOf: () => destination,
-    acquireRead: () => () => {},
+    destinationFor: async () => ({ ...destination, release: () => {} }),
+    destinationOf: async () => destination,
+    acquireRead: async () => () => {},
   };
 }

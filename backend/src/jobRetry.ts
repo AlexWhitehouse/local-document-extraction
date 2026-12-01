@@ -1,4 +1,5 @@
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 
 export type JobRetrySkipReason =
   | "not_found"
@@ -29,6 +30,31 @@ type RetryCandidate = {
 
 const FINISHED_PACKET_STATUSES = ["completed", "failed"];
 
+type EligibleRetry = RetryCandidate & { template_id: string; current_version: number };
+
+function evaluateRetry(job: RetryCandidate | null): { job: EligibleRetry } | { reason: JobRetrySkipReason } {
+  if (!job) return { reason: "not_found" };
+
+  const { template_id, current_version } = job;
+
+  if (job.status !== "failed") return { reason: "not_failed" };
+
+  if (template_id === null || current_version === null || job.field_count < 1) return { reason: "template_unavailable" };
+
+  if (!job.source_available) return { reason: "source_unavailable" };
+
+  if (
+    job.packet_id !== null &&
+    FINISHED_PACKET_STATUSES.includes(job.packet_status ?? "") &&
+    (job.packet_status !== "failed" || job.packet_error_code !== null)
+  ) {
+    return { reason: "packet_unavailable" };
+  }
+
+  return { job: { ...job, template_id, current_version } };
+}
+
+
 /**
  * Moves failed jobs back to the queue on their Template's current version. The attempt counter
  * restarts, so the next claim is attempt 1 and recovery grants the full retry budget again.
@@ -36,66 +62,71 @@ const FINISHED_PACKET_STATUSES = ["completed", "failed"];
  * A packet that failed only because of its children returns to extraction, so the child's
  * completion settles it again. Call inside one write transaction.
  */
-export function retryFailedJobs(
-  database: Database,
-  { jobIds, retriedAt }: { jobIds: readonly string[]; retriedAt: string },
-): JobRetryResult {
-  const result: JobRetryResult = { retried: [], skipped: [], reopened_packet_ids: [] };
-
-  const read = database.query<RetryCandidate, SQLQueryBindings[]>(
-    `SELECT j.status, t.id AS template_id, t.current_version,
-       (SELECT COUNT(*) FROM template_fields f WHERE f.template_id = t.id AND f.version = t.current_version) AS field_count,
-       (s.job_id IS NOT NULL AND (s.deleted_at IS NULL OR s.retained_key IS NOT NULL)) AS source_available,
-       p.id AS packet_id, p.status AS packet_status, p.error_code AS packet_error_code
-     FROM jobs j
-     LEFT JOIN templates t ON t.id = j.template_id AND t.status = 'active' AND t.deleted_at IS NULL
-     LEFT JOIN source_files s ON s.job_id = j.id
-     LEFT JOIN document_packet_children c ON c.job_id = j.id AND c.state <> 'deleted'
-     LEFT JOIN document_packets p ON p.id = c.packet_id
-     WHERE j.id = ?`,
+async function lockRetryRows(db: PostgresDatabase, jobIds: readonly string[]) {
+  await lockWorkspaceTemplateWrites(db);
+  // Acquire packet locks before job locks, in the same order as recovery and completion.
+  await db.run(
+    `SELECT p.id FROM document_packet_children c
+     JOIN document_packets p ON (p.workspace_id, p.id) = (c.workspace_id, c.packet_id)
+     WHERE c.job_id = ANY($1) AND c.state <> 'deleted' ORDER BY p.id FOR NO KEY UPDATE OF p`,
+    jobIds,
   );
+  await db.run("SELECT id FROM jobs WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE", jobIds);
+}
 
-  const reopenPacket = database.query(
-    `UPDATE document_packets SET status = 'processing_children', updated_at = ?
-     WHERE id = ? AND status = 'failed' AND error_code IS NULL`,
-  );
+export function createPostgresJobRetryStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
+  return {
+    retryFailedExtractionJobs: ({ jobIds, retriedAt }: { jobIds: readonly string[]; retriedAt: string }) =>
+      workspace.transaction(async (client) => {
+        const db = postgresDatabase(client);
+        const result: JobRetryResult = { retried: [], skipped: [], reopened_packet_ids: [] };
 
-  const requeue = database.query(
-    `UPDATE jobs SET status = 'queued', template_version = ?, error_code = NULL, error_message = NULL,
-       next_retry_at = NULL, current_attempt = 0, updated_at = ?
-     WHERE id = ? AND status = 'failed'`,
-  );
+        if (!jobIds.length) return result;
+        await lockRetryRows(db, jobIds);
 
-  const skip = (jobId: string, reason: JobRetrySkipReason) => result.skipped.push({ job_id: jobId, reason });
+        for (const jobId of jobIds) {
+          const candidate = await db.get<RetryCandidate>(
+            `SELECT j.status, t.id AS template_id, t.current_version,
+               (SELECT COUNT(*)::integer FROM template_fields f
+                WHERE (f.workspace_id, f.template_id, f.version) = (t.workspace_id, t.id, t.current_version)) AS field_count,
+               (s.job_id IS NOT NULL AND (s.deleted_at IS NULL OR s.retained_key IS NOT NULL))::integer AS source_available,
+               p.id AS packet_id, p.status AS packet_status, p.error_code AS packet_error_code
+             FROM jobs j
+             LEFT JOIN templates t ON (t.workspace_id, t.id) = (j.workspace_id, j.template_id)
+               AND t.status = 'active' AND t.deleted_at IS NULL
+             LEFT JOIN source_files s ON (s.workspace_id, s.job_id) = (j.workspace_id, j.id)
+             LEFT JOIN document_packet_children c ON (c.workspace_id, c.job_id) = (j.workspace_id, j.id) AND c.state <> 'deleted'
+             LEFT JOIN document_packets p ON (p.workspace_id, p.id) = (c.workspace_id, c.packet_id)
+             WHERE j.id = $1`,
+            jobId,
+          );
 
-  for (const jobId of jobIds) {
-    const job = read.get(jobId);
+          const eligibility = evaluateRetry(candidate);
 
-    if (!job) skip(jobId, "not_found");
-    else if (job.status !== "failed") skip(jobId, "not_failed");
-    else if (job.template_id === null || job.current_version === null || job.field_count < 1)
-      skip(jobId, "template_unavailable");
-    else if (!job.source_available) skip(jobId, "source_unavailable");
-    else if (
-      job.packet_id !== null &&
-      FINISHED_PACKET_STATUSES.includes(job.packet_status ?? "") &&
-      (job.packet_status !== "failed" || job.packet_error_code !== null)
-    )
-      // The packet itself failed, or finished without this child; its outcome can't be reopened.
-      skip(jobId, "packet_unavailable");
-    else if (requeue.run(job.current_version, retriedAt, jobId).changes < 1) skip(jobId, "not_failed");
-    else {
-      if (job.packet_id !== null && reopenPacket.run(retriedAt, job.packet_id).changes > 0)
-        result.reopened_packet_ids.push(job.packet_id);
+          if ("reason" in eligibility) {
+            result.skipped.push({ job_id: jobId, reason: eligibility.reason });
+            continue;
+          }
 
-      result.retried.push({
-        job_id: jobId,
-        template_id: job.template_id,
-        template_version: job.current_version,
-        attempt: 1,
-      });
-    }
-  }
+          const { job } = eligibility;
+          await db.run(
+            `UPDATE jobs SET status = 'queued', template_version = $2, error_code = NULL, error_message = NULL,
+               next_retry_at = NULL, current_attempt = 0, updated_at = $3 WHERE id = $1 AND status = 'failed'`,
+            jobId, job.current_version, retriedAt,
+          );
 
-  return result;
+          if (job.packet_id !== null && await db.run(
+            `UPDATE document_packets SET status = 'processing_children', updated_at = $2
+             WHERE id = $1 AND status = 'failed' AND error_code IS NULL`,
+            job.packet_id, retriedAt,
+          )) {
+            result.reopened_packet_ids.push(job.packet_id);
+          }
+
+          result.retried.push({ job_id: jobId, template_id: job.template_id, template_version: job.current_version, attempt: 1 });
+        }
+
+        return result;
+      }),
+  };
 }

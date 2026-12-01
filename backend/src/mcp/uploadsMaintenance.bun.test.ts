@@ -1,15 +1,20 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createInstallationSourceFiles } from "../installationSourceFiles";
+import { testObjectStorage } from "../testing/installationObjectStorage";
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "../testing/productDatabaseFixture";
+import { createPostgresMachineRegistry } from "../postgresMachineRegistry";
+import { createLocalApplication } from "../testing/productRuntimeFixture";
+import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
+import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { parseJson, type JsonObject } from "../../../shared/json";
 import { createLocalAuth } from "../localAuth";
-import { createLocalApplication } from "../localApplication";
+
 import { createLocalWorkspaceControl } from "../localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "../localWorkspaceProductStore";
+
 import { ensureLocalStateDirectories } from "../localRuntime";
 import { configureTestWorkspace } from "../testing/workspaceModelFixture";
 import { pruneUnusedMcpClients } from "./maintenance";
@@ -25,20 +30,27 @@ const toolResult = z.object({ result: z.object({ structuredContent: z.record(z.s
 const errorResult = z.object({ error: z.object({ code: z.string() }) });
 
 async function fixture() {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "mcp-uploads-test-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "mcp-uploads-test-"));
   await ensureLocalStateDirectories(stateDirectory);
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request) => fetchApplication(request) });
   const origin = server.url.origin;
   const callback = "https://client.example/callback";
 
-  const auth = await createLocalAuth({ database, baseURL: origin, secret: randomBytes(32).toString("hex"),
+  const auth = await createLocalAuth({ pool: database.pool, baseURL: origin, secret: randomBytes(32).toString("hex"),
     mailSink: { capture: async () => {} }, mcp: { enabled: true, sensitiveActions: true } });
 
   const control = createLocalWorkspaceControl(database);
-  fetchApplication = createLocalApplication({ auth, workspaceControl: control, stateDirectory });
-  cleanups.push(async () => { await server.stop(true); database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
+  const sourceFileStore = createInstallationSourceFiles({ configuration: testObjectStorage(), namespace: crypto.randomUUID(), stateDirectory });
+  const machineId = crypto.randomUUID();
+  await createPostgresMachineRegistry(database.admin).register({ id: machineId, address: origin, release: "test" });
+
+  const application = createLocalApplication({
+    mcpOperationLeases: { machineId, leaseMs: 120_000, renewalMs: 30_000 }, sourceFileStore, auth, workspaceControl: control, stateDirectory });
+
+  fetchApplication = application;
+  cleanups.push(async () => { await server.stop(true); await database.close(); await rm(stateDirectory, { recursive: true, force: true }); });
 
   async function request(path: string, body?: JsonObject, cookie?: string) {
     const headers = new Headers({ origin });
@@ -67,7 +79,7 @@ async function fixture() {
   expect(signup.status).toBe(200);
   const cookie = signup.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
   const userId = z.object({ user: z.object({ id: z.string() }) }).parse(await signup.json()).user.id;
-  const workspace = control.listAcceptedWorkspaces({ userId })[0]!;
+  const workspace = (await control.listAcceptedWorkspaces({ userId }))[0]!;
 
   async function connect(clientId: string, scopes = "workspace:read documents:submit documents:read offline_access") {
     const verifier = randomBytes(32).toString("base64url");
@@ -109,17 +121,17 @@ async function fixture() {
     return sourceRef;
   }
 
-  function jobCount() {
+  async function jobCount() {
     const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
 
-    try { return store.getExtractionJobCounts().total; }
+    try { return (await store.getExtractionJobCounts()).total; }
     finally { store.close(); }
   }
 
-  const uploadStatus = (id: string) => database.query<{ status: string }, [string]>("SELECT status FROM mcp_uploads WHERE id = ?").get(id)?.status;
-  const configure = () => configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  const uploadStatus = async (id: string) => (await database.admin.get<{ status: string }>("SELECT status FROM mcp_uploads WHERE id = $1", id))?.status;
+  const configure = async () => await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
 
-  return { database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory };
+  return { sourceFileStore, database, register, connect, call, upload, jobCount, uploadStatus, configure, stateDirectory, maintain: application.maintainMcp };
 }
 
 test("a submission rejected before admission keeps the upload and key for a retry", async () => {
@@ -129,19 +141,22 @@ test("a submission rejected before admission keeps the upload and key for a retr
   const submit = (operation_id: string) => app.call(token, "submit_document", { source_ref: sourceRef, operation_id, template_tags: ["invoice"] });
 
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
-  expect(app.uploadStatus(sourceRef)).toBe("uploaded");
-  expect(await Bun.file(join(app.stateDirectory, "temporary", "mcp-uploads", `${sourceRef}.source`)).exists()).toBe(true);
+  expect(await app.uploadStatus(sourceRef)).toBe("uploaded");
+  const uploaded = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", sourceRef);
+
+  if (!uploaded) throw new Error("Expected stored upload");
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).not.toBeNull();
   expect(errorResult.parse(await submit("submit-key-1")).error.code).toBe("workspace_model_not_configured");
 
-  app.configure();
+  await app.configure();
   const accepted = await submit("submit-key-1");
   expect(accepted.job_id).toBeString();
-  expect(app.uploadStatus(sourceRef)).toBe("consumed");
-  expect(await Bun.file(join(app.stateDirectory, "temporary", "mcp-uploads", `${sourceRef}.source`)).exists()).toBe(false);
+  expect(await app.uploadStatus(sourceRef)).toBe("consumed");
+  expect(await app.sourceFileStore.staging.open(uploaded.object_key)).toBeNull();
 
   expect((await submit("submit-key-1")).job_id).toBe(accepted.job_id);
   expect(errorResult.parse(await submit("submit-key-2")).error.code).toBe("mcp_upload_used");
-  expect(app.jobCount()).toBe(1);
+  expect(await app.jobCount()).toBe(1);
 });
 
 test("a new key can submit an upload after a rejected attempt, and the old key cannot duplicate it", async () => {
@@ -151,19 +166,19 @@ test("a new key can submit an upload after a rejected attempt, and the old key c
   const submit = (operation_id: string, extra: JsonObject = { template_tags: ["invoice"] }) => app.call(token, "submit_document", { source_ref: sourceRef, operation_id, ...extra });
 
   expect(errorResult.parse(await submit("submit-key-1", { template_id: "tpl_missing" })).error.code).toBe("workspace_model_not_configured");
-  app.configure();
+  await app.configure();
   expect(errorResult.parse(await submit("submit-key-1", { template_id: "tpl_missing" })).error.code).toBe("template_not_found");
 
   expect((await submit("submit-key-2")).job_id).toBeString();
   expect(errorResult.parse(await submit("submit-key-1", { template_id: "tpl_missing" })).error.code).toBe("mcp_upload_used");
-  expect(app.jobCount()).toBe(1);
+  expect(await app.jobCount()).toBe(1);
 });
 
 test("concurrent submissions of one upload admit exactly one Document", async () => {
   const app = await fixture();
   const token = await app.connect(await app.register());
   const sourceRef = await app.upload(token);
-  app.configure();
+  await app.configure();
 
   const results = await Promise.all(["key-a-0001", "key-b-0001", "key-a-0001", "key-c-0001"]
     .map((operation_id) => app.call(token, "submit_document", { source_ref: sourceRef, operation_id, template_tags: ["invoice"] })));
@@ -175,7 +190,7 @@ test("concurrent submissions of one upload admit exactly one Document", async ()
   }));
 
   expect(jobs.size).toBe(1);
-  expect(app.jobCount()).toBe(1);
+  expect(await app.jobCount()).toBe(1);
 });
 
 test("maintenance prunes only old clients that no grant, token or consent references", async () => {
@@ -184,40 +199,81 @@ test("maintenance prunes only old clients that no grant, token or consent refere
   await app.connect(connected, "workspace:read offline_access");
   const revoked = await app.register();
   await app.connect(revoked, "workspace:read");
-  app.database.query("UPDATE mcp_grants SET revoked_at = ? WHERE client_id = ?").run(new Date().toISOString(), revoked);
-  app.database.query("DELETE FROM oauthConsent WHERE clientId = ?").run(revoked);
+  await app.database.admin.run("UPDATE mcp_grants SET revoked_at = $1 WHERE client_id = $2", new Date().toISOString(), revoked);
+  await app.database.run("DELETE FROM \"oauthConsent\" WHERE \"clientId\" = $1", revoked);
   const unused = await app.register();
   const recent = await app.register();
 
-  // Better Auth stores client dates as ISO text; keep that representation when backdating.
-  const createdAt = app.database.query<{ type: string }, [string]>("SELECT typeof(createdAt) AS type FROM oauthClient WHERE clientId = ?").get(unused);
-  expect(createdAt?.type).toBe("text");
+  // Backdate clients with their PostgreSQL timestamp type.
+  const createdAt = await app.database.get<{ type: string }>("SELECT pg_typeof(\"createdAt\")::text AS type FROM \"oauthClient\" WHERE \"clientId\" = $1", unused);
+  expect(createdAt?.type).toBe("timestamp with time zone");
   const old = new Date(Date.now() - 2 * 86400_000).toISOString();
-  app.database.query("UPDATE oauthClient SET createdAt = ? WHERE clientId != ?").run(old, recent);
+  await app.database.run("UPDATE \"oauthClient\" SET \"createdAt\" = $1 WHERE \"clientId\" != $2", old, recent);
 
-  pruneUnusedMcpClients(app.database);
-  const remaining = app.database.query<{ clientId: string }, []>("SELECT clientId FROM oauthClient").all().map((row) => row.clientId);
+  await pruneUnusedMcpClients(app.database);
+  const remaining = (await app.database.all<{ clientId: string }>("SELECT \"clientId\" FROM \"oauthClient\"")).map((row) => row.clientId);
   expect(remaining.sort()).toEqual([connected, revoked, recent].sort());
 });
 
-test("maintenance expires provider tokens by their stored ISO timestamps", async () => {
+test("maintenance expires provider tokens by their stored timestamps", async () => {
   const app = await fixture();
   const clientId = await app.register();
   await app.connect(clientId, "workspace:read offline_access");
-  const stored = app.database.query<{ type: string; expiresAt: string }, []>("SELECT typeof(expiresAt) AS type, expiresAt FROM oauthRefreshToken").all();
+  const stored = await app.database.all<{ id: string; type: string; expiresAt: Date }>("SELECT pg_typeof(\"expiresAt\")::text AS type, id, \"expiresAt\" FROM \"oauthRefreshToken\"");
   expect(stored).toHaveLength(1);
-  expect(stored[0]!.type).toBe("text");
+  expect(stored[0]!.type).toBe("timestamp with time zone");
   expect(new Date(stored[0]!.expiresAt).getTime()).toBeGreaterThan(Date.now());
 
-  const token = await app.connect(clientId, "workspace:read offline_access");
-  app.database.query("UPDATE oauthRefreshToken SET expiresAt = ? WHERE rowid = (SELECT MIN(rowid) FROM oauthRefreshToken)").run(new Date(Date.now() - 1000).toISOString());
-  // Maintenance runs at most once a minute and already ran during consent.
+  await app.connect(clientId, "workspace:read offline_access");
+  await app.database.run("UPDATE \"oauthRefreshToken\" SET \"expiresAt\" = $1 WHERE id = $2", new Date(Date.now() - 1000), stored[0]!.id);
   setSystemTime(new Date(Date.now() + 61_000));
 
-  try { await app.call(token, "workspace_context"); }
+  try { await app.maintain(); }
   finally { setSystemTime(); }
 
-  const remaining = app.database.query<{ expiresAt: string }, []>("SELECT expiresAt FROM oauthRefreshToken").all();
+  const remaining = await app.database.all<{ expiresAt: string }>("SELECT \"expiresAt\" FROM \"oauthRefreshToken\"");
   expect(remaining).toHaveLength(1);
   expect(new Date(remaining[0]!.expiresAt).getTime()).toBeGreaterThan(Date.now());
+});
+
+test("an expired upload with unavailable storage cannot block unrelated MCP requests", async () => {
+  const app = await fixture();
+  const token = await app.connect(await app.register());
+  const first = await app.upload(token);
+  const second = await app.upload(token);
+  const failed = await app.database.admin.get<{ object_key: string }>("SELECT object_key FROM mcp_uploads WHERE id = $1", first);
+
+  if (!failed) throw new Error("Expected stored upload");
+  const staging = app.sourceFileStore.staging;
+  const remove = staging.delete;
+
+  const deletes = spyOn(staging, "delete").mockImplementation(async (key) => {
+    if (key === failed.object_key) throw new Error("storage unavailable");
+    await remove(key);
+  });
+
+  await app.database.admin.run("UPDATE mcp_uploads SET expires_at = $1", new Date(Date.now() - 1000).toISOString());
+  setSystemTime(new Date(Date.now() + 61_000));
+
+  try {
+    expect(await app.call(token, "workspace_context")).toBeObject();
+    expect(deletes).not.toHaveBeenCalled();
+    expect((await app.call(token, "request_document_upload")).source_ref).toBeString();
+    expect(deletes).not.toHaveBeenCalled();
+
+    await app.maintain();
+    expect(await app.uploadStatus(first)).toBe("uploaded");
+    expect(await app.uploadStatus(second)).toBeUndefined();
+    expect(deletes).toHaveBeenCalledTimes(2);
+
+    await app.maintain();
+    expect(deletes).toHaveBeenCalledTimes(2);
+    deletes.mockImplementation(remove);
+    setSystemTime(new Date(Date.now() + 61_000));
+    await app.maintain();
+    expect(await app.uploadStatus(first)).toBeUndefined();
+  } finally {
+    deletes.mockRestore();
+    setSystemTime();
+  }
 });

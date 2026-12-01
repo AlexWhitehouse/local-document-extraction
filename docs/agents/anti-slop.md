@@ -5,7 +5,7 @@
 - Preserve known types. Use domain contracts for internal code and parse untrusted input at boundaries. JSON inputs use `shared/json.ts`; checking that a value is JSON does not validate its domain contract.
 - Runtime representation checks belong in typed guard functions. Avoid ad hoc `typeof` checks throughout business logic.
 - Use typed dependency seams in tests. Do not replace whole modules or cast incomplete test doubles to complete services.
-- Prefer typed SQLite query results and explicit narrowing over assertions. A necessary non-const assertion needs a nearby `SAFETY:` comment stating the actual invariant that makes it valid.
+- Prefer typed PostgreSQL query results and explicit narrowing over assertions. A necessary non-const assertion needs a nearby `SAFETY:` comment stating the actual invariant that makes it valid.
 - Preserve omission semantics when constructing optional fields. Assign optional properties conditionally; do not replace omitted fields with `undefined` unless the receiving contract treats them identically.
 - Avoid adjacent eager array filtering/mapping and growing accumulator copies. Review callback ordering and filtering behavior when combining passes.
 - Keep blank lines around declarations and control-flow boundaries as enforced by the spacing rule.

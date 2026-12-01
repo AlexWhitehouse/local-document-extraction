@@ -29,20 +29,12 @@ const productErrorEnvelope = {
   message: "Render product API errors with errorResponse or httpErrorResponse from lib/http.ts.",
 };
 
-// The product store registry and the control database own SQLite connections and their lifetimes.
-const sqliteConnection = {
-  selector: "NewExpression[callee.name='Database']",
-  message: "Open Workspace data through the product store registry or the control database owner.",
-};
-
 const workbookDynamicImport = {
   selector: "ImportExpression[source.value=/(^exceljs$|jobExportWorkbook)/]",
   message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
 };
 
 const errorProtocolOwners = ["backend/src/lib/http.ts", "backend/src/mcp/server.ts", "backend/src/mcp/authorization.ts"];
-
-const sqliteOwners = ["backend/src/localWorkspaceProductStore.ts", "backend/src/localAuthRuntime.ts"];
 
 const rawErrorMessages = ["", "ChainExpression > "].map((chain) => ({
   selector: `JSXExpressionContainer > ${chain}MemberExpression[property.name='message'][object.name=/^(error|err|e|failure|reason)$/]`,
@@ -54,6 +46,59 @@ const clipboardWrite = {
   selector: "CallExpression[callee.object.property.name='clipboard'][callee.property.name=/^write(Text)?$/]",
   message: "Copy through copyWithFeedback from lib/copyWithFeedback.js.",
 };
+
+const postgresImport = {
+  name: "pg",
+  allowTypeImports: true,
+  message: "Open PostgreSQL connections through postgresConnection.ts.",
+};
+
+const postgresDriverImports = [
+  postgresImport,
+  { name: "postgres", message: "Open PostgreSQL connections through postgresConnection.ts." },
+  { name: "bun", importNames: ["SQL", "sql", "postgres"], allowTypeImports: true, message: "Open PostgreSQL connections through postgresConnection.ts." },
+];
+
+const postgresConnectionSyntax = [
+  "ImportExpression[source.value=/^(pg($|\\/)|postgres($|\\/)|bun$)/]",
+  "CallExpression[callee.name='require'][arguments.0.value=/^(pg($|\\/)|postgres($|\\/)|bun$)/]",
+  "MemberExpression[object.name='Bun'][property.name=/^(SQL|sql|postgres)$/]",
+].map((selector) => ({ selector, message: "Open PostgreSQL connections through postgresConnection.ts." }));
+
+const rawPostgresPool = {
+  group: ["**/postgresConnection", "**/postgresConnection.ts", "**/postgresConnection.js"],
+  importNames: ["createPostgresPool"],
+  message: "Use a restricted application pool or a specific maintenance operation from postgresConnection.ts.",
+};
+
+const s3Imports = [
+  { name: "bun", importNames: ["S3Client"], allowTypeImports: true, message: "Create object storage clients through s3Client.ts." },
+  { name: "aws4fetch", message: "Sign S3 bucket requests through s3Client.ts." },
+];
+
+const bunS3Globals = {
+  selector: "MemberExpression[object.name='Bun']:matches([property.name=/^(S3Client|s3)$/], [property.value=/^(S3Client|s3)$/])",
+  message: "Create and use S3 clients through s3Client.ts.",
+};
+
+function backendLibraryImports(paths, workbooks = false, postgresDriverOwner = false) {
+  const patterns = postgresDriverOwner ? [] : [rawPostgresPool, {
+    group: ["pg/**", "postgres/**"],
+    message: "Open PostgreSQL connections through postgresConnection.ts.",
+  }];
+
+  return ["error", {
+    paths: workbooks ? [...paths, { name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }] : paths,
+    patterns: workbooks ? [
+        ...patterns,
+        {
+          group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
+          allowTypeImports: true,
+          message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
+        },
+      ] : patterns,
+  }];
+}
 
 const unusedVariables = {
   argsIgnorePattern: "^_",
@@ -108,37 +153,40 @@ export default tseslint.config(
     },
   },
   {
-    // ExcelJS is heavy; only the export worker loads the workbook builder.
     files: ["backend/src/**/*.ts"],
-    ignores: [
-      "backend/src/**/*.test.ts",
-      "backend/src/jobExportWorker.ts",
-      "backend/src/jobExportWorkbook.ts",
-    ],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
     rules: {
-      "@typescript-eslint/no-restricted-imports": [
-        "error",
-        {
-          paths: [{ name: "exceljs", message: "Build workbooks in jobExportWorkbook.ts." }],
-          patterns: [
-            {
-              group: ["**/jobExportWorkbook", "**/jobExportWorkbook.*"],
-              allowTypeImports: true,
-              message: "Run workbook builds through localJobExportWorker so the API process does not load ExcelJS.",
-            },
-          ],
-        },
-      ],
+      "@typescript-eslint/no-restricted-imports": backendLibraryImports([...postgresDriverImports, ...s3Imports], true),
+    },
+  },
+  {
+    files: ["backend/src/jobExportWorker.ts", "backend/src/jobExportWorkbook.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports([...postgresDriverImports, ...s3Imports]) },
+  },
+  {
+    files: ["backend/src/postgresConnection.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports(s3Imports, true, true) },
+  },
+  {
+    files: ["backend/src/s3Client.ts"],
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports(postgresDriverImports, true) },
+  },
+  {
+    files: ["scripts/**/*.ts", "backend/benchmarks/**/*.ts"],
+    ignores: ["**/*.test.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": backendLibraryImports(postgresDriverImports),
+      "no-restricted-syntax": ["error", ...postgresConnectionSyntax],
     },
   },
   {
     // Installation configuration owns operator settings. The exceptions launch child processes
-    // with their own environment contracts or read retired names to migrate them.
+    // with their own environment contracts.
     files: ["backend/src/**/*.ts", "shared/**/*.ts"],
     ignores: [
       "**/*.test.ts",
       "backend/src/localConfiguration.ts",
-      "backend/src/retireGlobalModelConfiguration.ts",
+      "backend/src/testing/**",
       "backend/src/goProcessor.ts",
       "backend/src/lib/pdfProcessPool.ts",
     ],
@@ -167,19 +215,23 @@ export default tseslint.config(
   {
     // Product API errors share one envelope; protocol owners render their own.
     files: ["backend/src/**/*.ts"],
-    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**"],
+    ignores: ["backend/src/**/*.test.ts", "backend/src/testing/**", "backend/src/testSupport/**", "backend/src/s3Client.ts"],
     rules: {
-      "no-restricted-syntax": ["error", productErrorEnvelope, sqliteConnection, workbookDynamicImport],
+      "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport, bunS3Globals, ...postgresConnectionSyntax],
     },
+  },
+  {
+    files: ["backend/src/s3Client.ts"],
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport, ...postgresConnectionSyntax] },
   },
   {
     // The error envelope's owner and the JSON-RPC and OAuth protocol owners keep the other backend rules.
     files: errorProtocolOwners,
-    rules: { "no-restricted-syntax": ["error", sqliteConnection, workbookDynamicImport] },
+    rules: { "no-restricted-syntax": ["error", workbookDynamicImport, bunS3Globals, ...postgresConnectionSyntax] },
   },
   {
-    files: sqliteOwners,
-    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport] },
+    files: ["backend/src/postgresConnection.ts"],
+    rules: { "no-restricted-syntax": ["error", productErrorEnvelope, workbookDynamicImport, bunS3Globals] },
   },
   {
     files: ["backend/**/*.test.ts"],

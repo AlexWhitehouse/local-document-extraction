@@ -89,7 +89,7 @@ test("the local live update hub closes every Workspace connection during forced 
     occurredAt: "2026-08-20T12:00:00.000Z",
   });
 
-  expect(closed).toEqual([{ code: 1001, reason: "Local Bun Runtime shutting down" }]);
+  expect(closed).toEqual([{ code: 1012, reason: "Service restart" }]);
   expect(messages).toEqual([]);
 });
 

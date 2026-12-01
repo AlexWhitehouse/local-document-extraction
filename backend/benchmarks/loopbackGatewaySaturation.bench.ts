@@ -1,5 +1,5 @@
+import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "../src/postgresConnection";
 import { isString, isNumber, isBoolean, isJsonObject, parseJson, type JsonValue } from "../../shared/json";
-import { type SQLQueryBindings, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, tmpdir, totalmem } from "node:os";
@@ -9,10 +9,12 @@ import { createCanvas } from "@napi-rs/canvas";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 
 import { createLocalAuth } from "../src/localAuth";
+import { readPostgresConfiguration } from "../src/localConfiguration";
+import { migratePostgresInstallation } from "../src/localPostgresMigrations";
+import { createPostgresSchemaFixture } from "../src/testing/postgresFixture";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
 import { createLocalWorkspaceControl } from "../src/localWorkspaceControl";
-import { workspaceProductDatabasePath } from "../src/localWorkspaceProductDatabaseFiles";
-import { createLocalWorkspaceProductStore } from "../src/localWorkspaceProductStore";
+import { createPostgresWorkspaceTemplateStore } from "../src/workspaceTemplates";
 import { PDF_INSPECTION_LIMITS } from "../src/lib/pdfInspectionLimits";
 import { PDF_PAGE_OPERATION_LIMITS } from "../src/lib/pdfPageOperations";
 
@@ -49,7 +51,7 @@ type ResourceSnapshot = {
   cpuRatio: number;
   eventLoopLagMs: number;
   gateway: { failed: number; success: number; throttled: number; timeout: number };
-  memory: { externalBytes: number; heapUsedBytes: number; ratio: number; rssBytes: number };
+  memory: { externalBytes: number; heapUsedBytes: number; ratio: number; rssBytes: number; reservedForServicesBytes: number };
   permits: { current: number; initial: number; maximum: number };
 };
 
@@ -98,6 +100,7 @@ type BenchmarkSettings = {
   responseAnswerBytes: number;
   resultFields: number;
   inlinePayloadBytes: number;
+  keepOriginals: boolean;
   memoryLimitRatio: number;
   preparationMaxBytes: number;
   cpuProfile: boolean;
@@ -136,6 +139,7 @@ type ModeResult = {
     peakProcessTreeRssBytes: number;
     peakProcessTreeCpuCoreEquivalents: number;
     minimumPermits: number;
+    peakServiceMemoryBytes: number;
     peakCpuCoreEquivalents: number;
     peakEventLoopLagMs: number;
     peakHealthNormalizedCpu: number;
@@ -168,6 +172,8 @@ type ModeResult = {
     peakPending: number;
   };
   serverTiming: PersistedTiming;
+  sourceCleanupElapsedMs: number;
+  sourceCleanupsPerSecond: number;
   stateDirectory: string;
 };
 
@@ -204,6 +210,12 @@ type CapturedChild = {
 const backendDirectory = resolve(import.meta.dir, "..");
 
 const repositoryRoot = resolve(backendDirectory, "..");
+
+const benchmarkAuthSecret = "loopback-benchmark-auth-secret-0123456789";
+
+const benchmarkModelKey = "a3".repeat(32);
+
+process.env.MODEL_CREDENTIAL_KEY = benchmarkModelKey;
 
 const benchmarkPath = resolve(import.meta.path);
 
@@ -263,6 +275,7 @@ async function runCoordinator(): Promise<void> {
       `LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES=${settings.responseAnswerBytes}`,
       `LOOPBACK_BENCH_RESULT_FIELDS=${settings.resultFields}`,
       `LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES=${settings.inlinePayloadBytes}`,
+      `LOOPBACK_BENCH_KEEP_ORIGINALS=${settings.keepOriginals}`,
       `LOOPBACK_BENCH_CPU_PROFILE=${settings.cpuProfile ? "true" : "false"}`,
       `LOOPBACK_BENCH_MEMORY_LIMIT_RATIO=${settings.memoryLimitRatio}`,
       `LOOPBACK_BENCH_PREPARATION_MAX_BYTES=${settings.preparationMaxBytes}`,
@@ -319,19 +332,28 @@ async function runMode({
   const fixtureIdentity = identityForFixture(fixture, settings.renderPages);
   const workload = scenarioWorkload(scenario, fixtureIdentity.pages);
   await writeFile(join(modeDirectory, "fixture.pdf"), fixture);
-  const workspace = await setupWorkspace(stateDirectory, mode, settings.resultFields);
+  const { postgresUrl, authSecret } = readPostgresConfiguration();
+  const installationSecret = authSecret ?? benchmarkAuthSecret;
+
   const gateway = await startGateway(settings.gatewayLatencyMs, settings.responseAnswerBytes, settings.resultFields);
   let app: Awaited<ReturnType<typeof startApplication>> | null = null;
+  let postgres: Awaited<ReturnType<typeof createPostgresSchemaFixture>> | undefined;
 
   try {
     assertLoopbackOrigin(gateway.origin);
+
+    if (!postgresUrl) throw new Error("Start the development services before running the benchmark.");
+    postgres = await createPostgresSchemaFixture(postgresUrl);
     app = await startApplication({
+      installationSecret,
+      postgresUrl: postgres.url,
       fixtureBytes: fixture.byteLength,
       profileDirectory,
       settings,
       stateDirectory,
     });
     assertLoopbackOrigin(app.origin);
+    const workspace = await setupWorkspace(stateDirectory, mode, settings.resultFields, installationSecret, postgres.url);
 
     const configuration = await fetch(
       new URL(`/v1/workspaces/${workspace.workspaceId}/model-configuration`, app.origin),
@@ -382,21 +404,46 @@ async function runMode({
     });
 
     const gatewayReport = await readGatewayReport(gateway.origin);
-    await stopCapturedChild(app.process, 30_000);
-    await app.flushLogs(modeDirectory);
-    app = null;
-    await gateway.stop();
-    await gateway.flushLogs(modeDirectory);
 
-    const serverTiming = readPersistedTiming({
-      jobsPerSubmission: workload.jobsPerSubmission,
-      splitting: workload.splitting,
-      loadStartedAt: load.loadStartedAt,
-      loadStoppedAt: load.loadStoppedAt,
-      stateDirectory,
-      warmupSeconds: settings.warmupSeconds,
-      workspaceId: workspace.workspaceId,
-    });
+    const timingPool = createApplicationPostgresPool(postgres.url, installationSecret, 1);
+    const timingWorkspace = bindPostgresWorkspace(timingPool, workspace.workspaceId);
+
+    let sourceCleanup: Awaited<ReturnType<typeof waitForWorkingSourceCleanup>>;
+    let serverTiming: PersistedTiming;
+
+    try {
+      sourceCleanup = await waitForWorkingSourceCleanup(timingWorkspace, load.loadStartedAt, settings);
+      await stopCapturedChild(app.process, 30_000);
+      await app.flushLogs(modeDirectory);
+      app = null;
+      await gateway.stop();
+      await gateway.flushLogs(modeDirectory);
+      serverTiming = await timingWorkspace.transaction(async (client) => {
+        const database = postgresDatabase(client);
+        const jobs = await database.all<TimedOutcome>("SELECT status, created_at, completed_at FROM jobs");
+
+        const packets = workload.splitting ? await database.all<TimedPacketOutcome>(
+          `SELECT p.status, p.created_at, max(j.completed_at) AS completed_at,
+             COUNT(c.job_id)::integer AS children,
+             COUNT(*) FILTER (WHERE j.status = 'completed')::integer AS completed_children,
+             COUNT(*) FILTER (WHERE j.status = 'failed')::integer AS failed_children
+           FROM document_packets p
+           LEFT JOIN document_packet_children c ON (c.workspace_id, c.packet_id) = (p.workspace_id, p.id)
+           LEFT JOIN jobs j ON (j.workspace_id, j.id) = (c.workspace_id, c.job_id)
+           GROUP BY p.workspace_id, p.id`,
+        ) : null;
+
+        return summarizePersistedTiming({
+          jobs, packets,
+          jobsPerSubmission: workload.jobsPerSubmission,
+          loadStartedAt: load.loadStartedAt,
+          loadStoppedAt: load.loadStoppedAt,
+          warmupSeconds: settings.warmupSeconds,
+        });
+      });
+    } finally {
+      await timingPool.end();
+    }
 
     const profilePath = join(profileDirectory, "app-cpu.md");
     const profileMarkdown = settings.cpuProfile ? await readFile(profilePath, "utf8") : "";
@@ -417,6 +464,7 @@ async function runMode({
           ),
         ),
         minimumPermits: min(observations.map((sample) => sample.health.diagnostics.resources.permits.current)),
+        peakServiceMemoryBytes: max(observations.map((sample) => sample.health.diagnostics.resources.memory.reservedForServicesBytes)),
         peakCpuCoreEquivalents: max(observations.map((sample) => (sample.appProcess?.cpuPercent ?? 0) / 100)),
         peakEventLoopLagMs: max(observations.map((sample) => sample.health.diagnostics.resources.eventLoopLagMs)),
         peakHealthNormalizedCpu: max(observations.map((sample) => sample.health.diagnostics.resources.cpuRatio)),
@@ -453,6 +501,8 @@ async function runMode({
         peakPending: max(observations.map((sample) => sample.health.diagnostics.extractionQueue.pending)),
       },
       serverTiming,
+      sourceCleanupElapsedMs: sourceCleanup.elapsedMs,
+      sourceCleanupsPerSecond: sourceCleanup.steadyPerSecond,
       stateDirectory,
     };
   } catch (error) {
@@ -477,6 +527,8 @@ async function runMode({
     await gateway.stop().catch(() => undefined);
     await gateway.flushLogs(modeDirectory).catch(() => undefined);
     throw error;
+  } finally {
+    await postgres?.close();
   }
 }
 
@@ -708,14 +760,9 @@ async function generateLoad({
   };
 }
 
-async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number): Promise<WorkspaceSetup> {
+async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number, installationSecret: string, postgresUrl: URL): Promise<WorkspaceSetup> {
   await ensureLocalStateDirectories(stateDirectory);
-  const authSecret = "loopback-benchmark-auth-secret-0123456789";
-  await writeFile(join(stateDirectory, "data", "better-auth-secret"), `${authSecret}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
-  const database = new Database(join(stateDirectory, "data", "control.sqlite"));
+  const pool = createApplicationPostgresPool(postgresUrl, installationSecret, 2);
 
   try {
     let verificationResolve!: (url: string) => void;
@@ -727,7 +774,7 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
     const auth = await createLocalAuth({
       requireEmailVerification: true,
       baseURL: "http://127.0.0.1",
-      database,
+      pool,
       logger: { error: () => undefined },
       mailSink: {
         capture: async (message) => {
@@ -736,7 +783,7 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
           if (url) verificationResolve(url);
         },
       },
-      secret: authSecret,
+      secret: installationSecret,
     });
 
     const response = await auth.handler(
@@ -789,53 +836,48 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
     const sessionCookie = signedIn.headers.get("set-cookie")?.split(";", 1)[0];
 
     if (!sessionCookie) throw new Error("Benchmark sign-in returned no session cookie");
-    const workspaceControl = createLocalWorkspaceControl(database);
+    const workspaceControl = createLocalWorkspaceControl(postgresDatabase(pool));
 
-    const workspace = workspaceControl.listAcceptedWorkspaces({
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({
       userId: body.user.id,
       userName: isString(body.user.name) ? body.user.name : "Loopback benchmark",
-    })[0];
+    }))[0];
 
     if (!workspace) throw new Error("Benchmark Workspace setup failed");
-    workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
+    await workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
 
-    const apiKey = workspaceControl.rotateApiKey({
+    const apiKey = (await workspaceControl.rotateApiKey({
       userId: body.user.id,
       workspaceId: workspace.id,
-    }).api_key;
+    })).api_key;
 
     const templateId = benchmarkTemplateId;
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
-
-    try {
-      productStore.createTemplate({
-        createdAt: new Date().toISOString(),
-        description: "Synthetic loopback saturation benchmark Template",
-        fields: Array.from({ length: fieldCount }, (_, index) => ({
-            data_type: "string" as const,
-            description: "Synthetic benchmark reference",
-            id: benchmarkFieldId(index),
-            name: index === 0 ? "Reference" : `Reference ${index + 1}`,
-          })),
-        name: "Loopback saturation",
-        tags: [benchmarkTemplateTag],
-        templateId,
-      });
-      productStore.createTemplate({
-        createdAt: new Date().toISOString(),
-        templateId: "tpl_loopback_alternative",
-        name: "Unrelated document",
-        description: "A different synthetic document category",
-        tags: [benchmarkTemplateTag],
-        fields: [{ id: "other", name: "Other", description: "Other", data_type: "string" }],
-      });
-    } finally {
-      productStore.close();
-    }
+    const templateStore = createPostgresWorkspaceTemplateStore(bindPostgresWorkspace(pool, workspace.id));
+    await templateStore.createTemplate({
+      createdAt: new Date().toISOString(),
+      description: "Synthetic loopback saturation benchmark Template",
+      fields: Array.from({ length: fieldCount }, (_, index) => ({
+          data_type: "string" as const,
+          description: "Synthetic benchmark reference",
+          id: benchmarkFieldId(index),
+          name: index === 0 ? "Reference" : `Reference ${index + 1}`,
+        })),
+      name: "Loopback saturation",
+      tags: [benchmarkTemplateTag],
+      templateId,
+    });
+    await templateStore.createTemplate({
+      createdAt: new Date().toISOString(),
+      templateId: "tpl_loopback_alternative",
+      name: "Unrelated document",
+      description: "A different synthetic document category",
+      tags: [benchmarkTemplateTag],
+      fields: [{ id: "other", name: "Other", description: "Other", data_type: "string" }],
+    });
 
     return { apiKey, sessionCookie, templateId, workspaceId: workspace.id };
   } finally {
-    database.close();
+    await pool.end();
   }
 }
 
@@ -994,11 +1036,15 @@ async function startGateway(latencyMs: number, answerBytes: number, fieldCount: 
 
 async function startApplication({
   fixtureBytes,
+  installationSecret,
+  postgresUrl,
   profileDirectory,
   settings,
   stateDirectory,
 }: {
   fixtureBytes: number;
+  installationSecret: string;
+  postgresUrl?: URL;
   profileDirectory: string;
   settings: BenchmarkSettings;
   stateDirectory: string;
@@ -1018,6 +1064,45 @@ async function startApplication({
   const maxSourceBytes = Math.max(2 * 1024 * 1024, fixtureBytes + 1024 * 1024);
   const reservedBytes = Math.max(256 * 1024 * 1024, maxSourceBytes * settings.submitters * 2);
 
+  const environment = minimalEnvironment({
+    BETTER_AUTH_SECRET: installationSecret,
+    MODEL_CREDENTIAL_KEY: benchmarkModelKey,
+    DOCUMENT_EXTRACTION_MANAGED_SERVICES: process.env.DOCUMENT_EXTRACTION_MANAGED_SERVICES ?? "",
+    DOCUMENT_EXTRACTION_POSTGRES_URL: postgresUrl?.href ?? "",
+    DOCUMENT_EXTRACTION_S3_BUCKET: process.env.DOCUMENT_EXTRACTION_S3_BUCKET ?? "",
+    DOCUMENT_EXTRACTION_S3_ENDPOINT: process.env.DOCUMENT_EXTRACTION_S3_ENDPOINT ?? "",
+    DOCUMENT_EXTRACTION_S3_REGION: process.env.DOCUMENT_EXTRACTION_S3_REGION ?? "",
+    DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID: process.env.DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID ?? "",
+    DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY: process.env.DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY ?? "",
+    DOCUMENT_EXTRACTION_SERVICE_STATE_DIR: process.env.DOCUMENT_EXTRACTION_SERVICE_STATE_DIR ?? resolve(repositoryRoot, ".local"),
+    GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_BINARY ?? "",
+    GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS ?? "128",
+    GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? "6",
+    GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS ?? "4",
+    GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? String(settings.runnerConcurrency),
+    DOCUMENT_EXTRACTION_ASSETS_DIR: resolve(repositoryRoot, "frontend", "dist"),
+    DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
+    EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
+    EXTRACTION_MAX_BUFFERED: String(Math.max(1_000, settings.backlog * 2)),
+    EXTRACTION_MAX_CONCURRENCY: String(settings.runnerConcurrency),
+    EXTRACTION_MAX_CONCURRENCY_LIMIT: String(settings.runnerConcurrency),
+    EXTRACTION_RETRY_DELAY_MS: "100",
+    FAILED_SOURCE_RETENTION_MS: "0",
+    LOCAL_CPU_LIMIT_RATIO: "1",
+    LOCAL_DISK_RESERVE_BYTES: "0",
+    LOCAL_MEMORY_LIMIT_RATIO: String(settings.memoryLimitRatio),
+    MODEL_PREPARATION_MAX_BYTES: String(settings.preparationMaxBytes),
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "30000",
+    MAX_SOURCE_FILE_BYTES: String(maxSourceBytes),
+    MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "30000",
+    PORT: "0",
+    SOURCE_RETENTION_SWEEP_INTERVAL_MS: "60000",
+    SUBMISSION_MAX_CONCURRENCY: String(settings.submitters),
+    SUBMISSION_MAX_RESERVED_BYTES: String(reservedBytes),
+  });
+
+  if (postgresUrl) await migratePostgresInstallation(postgresUrl, installationSecret, environment);
+
   const captured = captureChild(
     Bun.spawn(
       [
@@ -1030,33 +1115,7 @@ async function startApplication({
       ],
       {
         cwd: backendDirectory,
-        env: minimalEnvironment({
-          GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_BINARY ?? "",
-          GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS ?? "128",
-          GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? "6",
-          GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS ?? "4",
-          GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? String(settings.runnerConcurrency),
-          DOCUMENT_EXTRACTION_ASSETS_DIR: resolve(repositoryRoot, "frontend", "dist"),
-          DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-          EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
-          EXTRACTION_MAX_BUFFERED: String(Math.max(1_000, settings.backlog * 2)),
-          EXTRACTION_MAX_CONCURRENCY: String(settings.runnerConcurrency),
-          EXTRACTION_MAX_CONCURRENCY_LIMIT: String(settings.runnerConcurrency),
-          EXTRACTION_RECONCILE_INTERVAL_MS: "60000",
-          EXTRACTION_RETRY_DELAY_MS: "100",
-          FAILED_SOURCE_RETENTION_MS: "0",
-          LOCAL_CPU_LIMIT_RATIO: "1",
-          LOCAL_DISK_RESERVE_BYTES: "0",
-          LOCAL_MEMORY_LIMIT_RATIO: String(settings.memoryLimitRatio),
-          MODEL_PREPARATION_MAX_BYTES: String(settings.preparationMaxBytes),
-          LOCAL_SHUTDOWN_TIMEOUT_MS: "30000",
-          MAX_SOURCE_FILE_BYTES: String(maxSourceBytes),
-          MODEL_GATEWAY_REQUEST_TIMEOUT_MS: "30000",
-          PORT: "0",
-          SOURCE_RETENTION_SWEEP_INTERVAL_MS: "60000",
-          SUBMISSION_MAX_CONCURRENCY: String(settings.submitters),
-          SUBMISSION_MAX_RESERVED_BYTES: String(reservedBytes),
-        }),
+        env: environment,
         stderr: "pipe",
         stdout: "pipe",
       },
@@ -1360,76 +1419,80 @@ async function sampleProcess(pid: number): Promise<ProcessSample | null> {
   }
 }
 
-export function readPersistedTiming({
-  loadStartedAt,
-  loadStoppedAt,
-  stateDirectory,
-  warmupSeconds,
-  workspaceId,
-  splitting,
-  jobsPerSubmission,
-}: {
-  loadStartedAt: string;
-  loadStoppedAt: string;
-  stateDirectory: string;
-  warmupSeconds: number;
-  workspaceId: string;
-  splitting: boolean;
-  jobsPerSubmission: number;
-}): PersistedTiming {
-  const database = new Database(workspaceProductDatabasePath({ stateDirectory, workspaceId }), {
-    readonly: true,
-  });
+async function waitForWorkingSourceCleanup(
+  workspace: ReturnType<typeof bindPostgresWorkspace>,
+  loadStartedAt: string,
+  settings: BenchmarkSettings,
+) {
+  const started = performance.now();
+  const timeoutMs = settings.drainTimeoutSeconds * 1_000;
+  const loadStart = Date.parse(loadStartedAt);
+  const warmupEnds = new Date(loadStart + settings.warmupSeconds * 1_000).toISOString();
+  const loadEnds = new Date(loadStart + settings.durationSeconds * 1_000).toISOString();
+  let pending: number | undefined;
 
-  try {
-    const rows = database
-      .query<TimedOutcome, SQLQueryBindings[]>("SELECT status, created_at, completed_at FROM jobs")
-      .all();
+  while (performance.now() - started < timeoutMs) {
+    const outcome = await workspace.transaction(async (client) => {
+      const database = postgresDatabase(client);
 
-    const stopMs = Date.parse(loadStoppedAt);
-    const startMs = Math.min(stopMs, Date.parse(loadStartedAt) + warmupSeconds * 1_000);
-    let submissions = rows;
+      const row = await database.get<{ pending: number; cleaned: number }>(`SELECT
+        ((SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)) +
+         (SELECT COUNT(*) FROM source_file_deletion_intents))::integer AS pending,
+        (SELECT COUNT(*)::integer FROM source_files WHERE deleted_at > $1 AND deleted_at <= $2) AS cleaned`,
+        warmupEnds, loadEnds,
+      );
 
-    if (splitting) {
-      // Packet status may be refreshed lazily by GET. Durable child completions determine completion.
-      const packets = database
-        .query<
-          TimedOutcome & { children: number; completed_children: number; failed_children: number },
-          SQLQueryBindings[]
-        >(
-          `
-        SELECT p.status, p.created_at, MAX(j.completed_at) AS completed_at,
-          COUNT(c.job_id) AS children,
-          SUM(CASE WHEN j.status = 'completed' THEN 1 ELSE 0 END) AS completed_children,
-          SUM(CASE WHEN j.status = 'failed' THEN 1 ELSE 0 END) AS failed_children
-        FROM document_packets p
-        LEFT JOIN document_packet_children c ON c.packet_id = p.id
-        LEFT JOIN jobs j ON j.id = c.job_id
-        GROUP BY p.id
-      `,
-        )
-        .all();
+      return row;
+    });
 
-      submissions = packets.map((packet) => ({
-        ...packet,
-        status:
-          packet.status === "failed" || packet.failed_children > 0
-            ? "failed"
-            : ["completed", "processing_children"].includes(packet.status) &&
-                packet.children === jobsPerSubmission &&
-                packet.completed_children === jobsPerSubmission
-              ? "completed"
-              : "incomplete",
-      }));
+    pending = outcome?.pending;
+
+    if (outcome && pending === 0) {
+      return { elapsedMs: performance.now() - started, steadyPerSecond: outcome.cleaned / (settings.durationSeconds - settings.warmupSeconds) };
     }
 
-    return {
-      ...summarizeOutcomes(rows, startMs, stopMs),
-      submissions: summarizeOutcomes(submissions, startMs, stopMs),
-    };
-  } finally {
-    database.close();
+    await Bun.sleep(250);
   }
+
+  throw new Error(`Working Source cleanup did not drain (${pending ?? "unknown"} pending records)`);
+}
+
+type TimedPacketOutcome = TimedOutcome & { children: number; completed_children: number; failed_children: number };
+
+export function summarizePersistedTiming({
+  jobs,
+  packets,
+  loadStartedAt,
+  loadStoppedAt,
+  warmupSeconds,
+  jobsPerSubmission,
+}: {
+  jobs: TimedOutcome[];
+  packets: TimedPacketOutcome[] | null;
+  loadStartedAt: string;
+  loadStoppedAt: string;
+  warmupSeconds: number;
+  jobsPerSubmission: number;
+}): PersistedTiming {
+  const stopMs = Date.parse(loadStoppedAt);
+  const startMs = Math.min(stopMs, Date.parse(loadStartedAt) + warmupSeconds * 1_000);
+
+  const submissions = packets ? packets.map((packet) => ({
+    ...packet,
+    status:
+      packet.status === "failed" || packet.failed_children > 0
+        ? "failed"
+        : ["completed", "processing_children"].includes(packet.status) &&
+            packet.children === jobsPerSubmission &&
+            packet.completed_children === jobsPerSubmission
+          ? "completed"
+          : "incomplete",
+  })) : jobs;
+
+  return {
+    ...summarizeOutcomes(jobs, startMs, stopMs),
+    submissions: summarizeOutcomes(submissions, startMs, stopMs),
+  };
 }
 
 export function resultFailures(
@@ -1497,6 +1560,14 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
     ),
     "",
     "Uploads/s counts fully completed submissions in the steady window. A split upload completes at its last child's persisted completion timestamp; upload latency starts at persisted acceptance and includes assessment, materialization, routing, and all child extractions. Jobs/s counts extracted Documents, so splitting can increase jobs per upload. Warm-up and drain completions are excluded from both rates; latency percentiles include all completed work. Full job latency and completion-span figures remain in `result.json`. Process-tree RSS includes PDF subprocesses; it sums resident pages, so shared pages can be counted more than once. CPU samples from ps are process-lifetime averages; short-lived children between samples may be missed.",
+    "",
+    "| Mode / scenario | Sources cleaned/s in steady window | Cleanup after job drain | Jobs/s including warm-up, job drain and Source cleanup |",
+    "| --- | ---: | ---: | ---: |",
+    ...evidence.results.map((result) => {
+      const elapsedSeconds = (result.loadElapsedMs + result.drainElapsedMs + result.sourceCleanupElapsedMs) / 1_000;
+
+      return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupsPerSecond)} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
+    }),
     "",
     `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. Each model call delays ${evidence.settings.gatewayLatencyMs} ms. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
     "",
@@ -1591,7 +1662,7 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
     );
   } else if (result.queue.peakPending > 0) {
     findings.push(
-      `the queue grew while application CPU stayed below one full core (${formatNumber(result.app.peakCpuCoreEquivalents)}); inspect stage queues and SQLite/filesystem/HTTP waits before attributing the limit to CPU.`,
+      `the queue grew while application CPU stayed below one full core (${formatNumber(result.app.peakCpuCoreEquivalents)}); inspect stage queues and PostgreSQL, filesystem and HTTP waits before attributing the limit to CPU.`,
     );
   }
 
@@ -1687,6 +1758,7 @@ function readSettings(): BenchmarkSettings {
 
   return {
     cpuProfile: process.env.LOOPBACK_BENCH_CPU_PROFILE === "true",
+    keepOriginals: process.env.LOOPBACK_BENCH_KEEP_ORIGINALS === "true",
     memoryLimitRatio,
     preparationMaxBytes: positiveInteger(
       process.env.LOOPBACK_BENCH_PREPARATION_MAX_BYTES,

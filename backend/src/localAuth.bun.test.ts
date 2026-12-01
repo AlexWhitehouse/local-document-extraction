@@ -1,21 +1,21 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectList, jsonTextFields } from "./testing/responseFixture";
 
 import type { JsonValue } from "../../shared/json";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 
 import { createLocalAuth, localTrustedOrigins } from "./localAuth";
-import { createLocalApplication } from "./localApplication";
+import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import type { LocalMailMessage } from "./localMailSink";
 
 test("email/password sign-up captures an Account email verification link", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -47,7 +47,7 @@ test("email/password sign-up captures an Account email verification link", async
     ]);
     expect(capturedMessages[0]?.text).toContain("/api/auth/verify-email?");
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
@@ -60,14 +60,14 @@ test("auth trusts configured origins without a maintainer deployment", () => {
 });
 
 test("Better Auth records the Cloudflare connecting IP only when its header is explicitly trusted", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
     trustedIpHeaders: ["cf-connecting-ip"],
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -99,22 +99,22 @@ test("Better Auth records the Cloudflare connecting IP only when its header is e
     );
 
     expect(signIn.status).toBe(200);
-    expect(database.query("SELECT ipAddress FROM session ORDER BY createdAt DESC LIMIT 1").get()).toEqual({
+    expect(await database.get("SELECT \"ipAddress\" FROM \"session\" ORDER BY \"createdAt\" DESC LIMIT 1")).toEqual({
       ipAddress: "203.0.113.42",
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("the local Fetch application delegates email/password sign-up to Better Auth", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -141,17 +141,17 @@ test("the local Fetch application delegates email/password sign-up to Better Aut
     expect(response.status).toBe(200);
     expect(capturedMessages).toHaveLength(1);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("the local Fetch application rejects sign-up passwords that fail the Account password policy", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -175,18 +175,18 @@ test("the local Fetch application rejects sign-up passwords that fail the Accoun
       },
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("unverified accounts stay blocked until their captured verification link is consumed", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -229,18 +229,18 @@ test("unverified accounts stay blocked until their captured verification link is
 
     expect(verifiedSignIn.status).toBe(200);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Better Auth updates the signed-in user's profile name and refreshes the session", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -283,18 +283,18 @@ test("Better Auth updates the signed-in user's profile name and refreshes the se
       { name: "Ada Byron", email: "ada@example.com" },
     );
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("password reset requests do not disclose account existence and captured reset links change the password", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const capturedMessages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         capturedMessages.push(message);
@@ -359,19 +359,19 @@ test("password reset requests do not disclose account existence and captured res
 
     expect(updatedSignIn.status).toBe(200);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("configured local admin emails receive persisted Application admin sessions", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -407,19 +407,19 @@ test("configured local admin emails receive persisted Application admin sessions
 
     expect(session?.role).toBe("admin");
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Better Auth admin routes authorize persisted Application admins and reject regular users", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -443,19 +443,19 @@ test("Better Auth admin routes authorize persisted Application admins and reject
     expect(adminList.status).toBe(200);
     expect(userList.status).toBe(403);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can search local accounts through Better Auth", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -484,19 +484,19 @@ test("Application admins can search local accounts through Better Auth", async (
       }),
     );
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can promote and demote another local account", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -528,19 +528,19 @@ test("Application admins can promote and demote another local account", async ()
       expect.objectContaining({ user: expect.objectContaining({ id: user.id, role: "user" }) }),
     );
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins cannot change their own local role", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -563,19 +563,19 @@ test("Application admins cannot change their own local role", async () => {
       message: "Application admins cannot change their own role.",
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can ban a local account with a reason", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -600,19 +600,19 @@ test("Application admins can ban a local account with a reason", async () => {
       }),
     );
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins must give a reason when banning a local account", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -636,19 +636,19 @@ test("Application admins must give a reason when banning a local account", async
       message: "A ban reason is required.",
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can unban a local account so it can sign in again", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -683,19 +683,19 @@ test("Application admins can unban a local account so it can sign in again", asy
 
     expect(signIn.status).toBe(200);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can impersonate a regular local account and stop impersonating", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -734,19 +734,19 @@ test("Application admins can impersonate a regular local account and stop impers
 
     expect(restoredSession).toEqual(expect.objectContaining({ email: "admin@example.com", role: "admin" }));
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("regular local accounts cannot perform Application admin actions", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -766,19 +766,19 @@ test("regular local accounts cannot perform Application admin actions", async ()
 
     expect(response.status).toBe(403);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can only impersonate active regular local accounts", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -809,19 +809,19 @@ test("Application admins can only impersonate active regular local accounts", as
 
     expect(bannedTarget.status).toBe(403);
   } finally {
-    database.close();
+    await database.close();
   }
 });
 
 test("Application admins can only assign local Application roles", async () => {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     adminEmails: ["admin@example.com"],
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: {
       capture: async (message) => {
         messages.push(message);
@@ -845,7 +845,7 @@ test("Application admins can only assign local Application roles", async () => {
       message: "Application roles must be admin or user.",
     });
   } finally {
-    database.close();
+    await database.close();
   }
 });
 

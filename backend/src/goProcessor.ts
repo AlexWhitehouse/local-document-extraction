@@ -7,8 +7,9 @@ import { join } from "node:path";
 import { isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
-import { createGoProcessingSession, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
+import { createGoProcessingSession, processingSourceError, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
 import type { LocalConfiguration } from "./localConfiguration";
+import { SOURCE_ACTIVE_DIRECTORY } from "./sourceScratchCache";
 
 /** A private authenticated callback listener keeps product stores owned by Bun.
  * No callback route is exposed by the public application server.
@@ -44,10 +45,11 @@ export async function startGoProcessor(
   const filesystem = await statfs(options.stateDirectory);
   const artifactMiB = Math.max(96, Math.min(4096, Math.floor(filesystem.bavail * filesystem.bsize / (4 * 1024 * 1024))));
 
-  const temporaryRoot = join(options.stateDirectory, "temporary", "submissions");
+  const temporaryRoot = join(options.stateDirectory, SOURCE_ACTIVE_DIRECTORY, "go");
   await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
 
   const launch = async () => {
+    await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
     const cacheDirectory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-pages-`));
 
 
@@ -134,13 +136,16 @@ export async function startGoProcessor(
 
   return {
     run: async (context: GoProcessingContext) => {
+      context.signal.throwIfAborted();
       const service = await processForRun();
       const { origin } = service;
       const id = randomBytes(24).toString("hex");
+      await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
       const directory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-`));
-      sessions.set(id, createGoProcessingSession(context, options, directory));
 
       try {
+        context.signal.throwIfAborted();
+        sessions.set(id, createGoProcessingSession(context, options, directory));
         // Long-lived control requests must not consume Bun fetch's shared 256-request
         // allowance. Model traffic is separately bounded by the Go transport.
         await new Promise<void>((resolve, reject) => {
@@ -203,7 +208,9 @@ async function handleCallback(
     const result = await session(operation, body);
 
     return Response.json(result);
-  } catch (error) {
+  } catch (cause) {
+    const error = cause instanceof Error ? processingSourceError(cause) ?? cause : cause;
+
     return Response.json({
       message: error instanceof HttpError || error instanceof RetryableError ? error.message : "Document processing operation failed",
       retryable: error instanceof RetryableError,

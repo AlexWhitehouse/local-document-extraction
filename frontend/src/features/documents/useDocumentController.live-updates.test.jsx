@@ -832,7 +832,7 @@ describe("Workspace live updates with Document reconciliation", () => {
     expect(documentIds()).toEqual(["job_newer_1", "job_processing_1", "job_older_1"]);
   });
 
-  it("revalidates job and model configuration state over HTTP after reconnecting live updates", async () => {
+  it.each([{ code: 1012, delay: 0 }, { code: 1006, delay: 1000 }])("revalidates over HTTP after reconnecting from close code $code", async ({ code, delay }) => {
     vi.useFakeTimers();
     const WebSocketStub = installWebSocketStub();
     const request = vi.fn(async () => jobList([]));
@@ -846,14 +846,12 @@ describe("Workspace live updates with Document reconciliation", () => {
       request.mockClear();
 
       act(() => {
-        WebSocketStub.instances[0].onclose();
+        WebSocketStub.instances[0].onclose({ code });
       });
-      await act(async () => {
-        vi.runOnlyPendingTimers();
-        await Promise.resolve();
-      });
+      await act(() => vi.advanceTimersByTimeAsync(delay));
 
       expect(WebSocketStub.instances).toHaveLength(2);
+      expect(request).not.toHaveBeenCalled();
       act(() => {
         WebSocketStub.instances[1].onopen();
       });
@@ -878,6 +876,54 @@ describe("Workspace live updates with Document reconciliation", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("revalidates access over HTTP when a reconnect cannot open", async () => {
+    vi.useFakeTimers();
+    const { instances: sockets } = installWebSocketStub();
+
+    const revalidate = vi.fn()
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValue(undefined);
+
+    renderController({ onWorkspaceAccessRevalidation: revalidate });
+    act(() => sockets[0].onopen());
+    act(() => sockets[0].onclose({ code: 1006 }));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+
+    expect(sockets).toHaveLength(2);
+    expect(revalidate).not.toHaveBeenCalled();
+    await act(async () => {
+      sockets[1].onerror();
+      sockets[1].onclose({ code: 1006 });
+    });
+    expect(revalidate).toHaveBeenCalledOnce();
+
+    for (const index of [2, 3, 4]) {
+      await act(() => vi.advanceTimersByTimeAsync(1000));
+      act(() => sockets[index].onclose({ code: 1006 }));
+    }
+
+    expect(revalidate).toHaveBeenCalledTimes(2);
+  });
+
+  it("revalidates over HTTP when the server restores its PostgreSQL listener", async () => {
+    const WebSocketStub = installWebSocketStub();
+    const request = vi.fn(async () => jobList([]));
+    const onModelConfigurationInvalidation = vi.fn();
+
+    renderController({ request, onModelConfigurationInvalidation });
+    await act(async () => WebSocketStub.instances[0].onopen());
+    request.mockClear();
+    onModelConfigurationInvalidation.mockClear();
+
+    await act(async () => {
+      WebSocketStub.instances[0].onmessage(liveMessage({ type: "workspace_live_revalidate" }));
+    });
+
+    expect(request).toHaveBeenCalledWith("/jobs", { method: "GET" });
+    expect(onModelConfigurationInvalidation).toHaveBeenCalledTimes(1);
+    expect(WebSocketStub.instances).toHaveLength(1);
   });
 
   it("does not restore a locally deleted Document when a stale lifecycle message arrives", async () => {

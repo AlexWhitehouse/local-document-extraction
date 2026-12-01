@@ -1,14 +1,75 @@
+import { existsSync, readFileSync } from "node:fs";
+import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../shared/sourceFileTypes";
 import { dirname, resolve } from "node:path";
 import { homedir, tmpdir, totalmem, cpus } from "node:os";
 import { isIP } from "node:net";
+import type { InstallationReleaseTarget } from "./installationRelease";
+import { detectedMachineAddress, isMachineAddress } from "./machineAddresses";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { validateMcpConfiguration } from "./mcp/configuration";
+import { parsePostgresUrl } from "./postgresConnection";
+import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
 export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
+
+function configurationBoolean(environment: Environment, name: string, fallback: boolean) {
+  const value = environment[name]?.trim().toLowerCase();
+
+  if (!value) return fallback;
+
+  if (["true", "1", "yes", "on"].includes(value)) return true;
+
+  if (["false", "0", "no", "off"].includes(value)) return false;
+  throw new Error(`${name} must be true or false.`);
+}
+
+export function machineConfigurationEnvironment(): Environment {
+  return process.env;
+}
+
+function configurationSecret(environment: Environment, name: string) {
+  const value = environment[name]?.trim() || undefined;
+
+  if (value && /[\r\n\0]/.test(value)) throw new Error(`${name} must not contain control characters.`);
+
+  return value;
+}
+
+export function readPostgresConfiguration(environment = machineConfigurationEnvironment()) {
+  const value = configurationSecret(environment, "DOCUMENT_EXTRACTION_POSTGRES_URL");
+  const postgresUrl = value ? parsePostgresUrl(value) : undefined;
+  const authSecret = configurationSecret(environment, "BETTER_AUTH_SECRET");
+
+  if (authSecret && authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must contain at least 32 characters.");
+
+  return { postgresUrl, authSecret };
+}
+
+export function parseMachineIdentity(value: string) {
+  const uuid = value.toLowerCase();
+
+  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid)) return { id: uuid };
+
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(value))
+    throw new Error("Machine IDs must be 1 to 253 characters using letters, digits, periods, underscores or hyphens, starting with a letter or digit.");
+  // Coordination and join records use UUIDs. UUID version 8 keeps named IDs distinct from random version 4 IDs.
+  const hash = createHash("sha256").update(`document-extraction:machine:${value}`).digest("hex");
+
+  return { id: `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`, name: value };
+}
+
+export function readMachineIdentity(environment = machineConfigurationEnvironment()) {
+  const value = environment.DOCUMENT_EXTRACTION_MACHINE_ID?.trim();
+
+  return value ? parseMachineIdentity(value) : undefined;
+}
+
+export type ManagedService = "postgres" | "objects";
 
 export type SourceStorageProvider = "none" | "local" | "s3";
 
@@ -23,6 +84,7 @@ export type S3SourceStorageConfiguration = {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
+  caFile?: string;
 };
 
 export type LocalSourceStorageConfiguration = {
@@ -67,16 +129,7 @@ export function readLocalConfiguration({
     return value;
   };
 
-  const boolean = (name: string, fallback: boolean) => {
-    const value = text(name)?.toLowerCase();
-
-    if (value === undefined) return fallback;
-
-    if (["true", "1", "yes", "on"].includes(value)) return true;
-
-    if (["false", "0", "no", "off"].includes(value)) return false;
-    throw new Error(`${name} must be true or false.`);
-  };
+  const boolean = (name: string, fallback: boolean) => configurationBoolean(env, name, fallback);
 
   const ratio = (name: string, fallback: number) => {
     const value = Number(text(name) ?? fallback);
@@ -97,13 +150,7 @@ export function readLocalConfiguration({
     ),
   ];
 
-  const secret = (name: string) => {
-    const value = text(name);
-
-    if (value && /[\r\n\0]/.test(value)) throw new Error(`${name} must not contain control characters.`);
-
-    return value;
-  };
+  const secret = (name: string) => configurationSecret(env, name);
 
   const origin = (value: string, name: string) => {
     try {
@@ -141,11 +188,40 @@ export function readLocalConfiguration({
   validateMcpConfiguration(authBaseURL ?? "http://127.0.0.1", mcp);
 
   const port = integer("PORT", 8787, 0, 65535);
-  const host = text("HOST") ?? "127.0.0.1";
-
-  if (!isIP(host) && !/^(?=.{1,253}$)[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host))
-    throw new Error("HOST must be an IP address or hostname, without a port or URL scheme.");
+  const listenAddress = text("DOCUMENT_EXTRACTION_LISTEN_ADDRESS");
+  const legacyHost = text("HOST");
   const stateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_STATE_DIR") ?? ".local");
+
+  const machineAddress = text("DOCUMENT_EXTRACTION_MACHINE_ADDRESS");
+
+  if (machineAddress && (!isMachineAddress(machineAddress) || machineAddress === "0.0.0.0" || machineAddress === "::"))
+    throw new Error("DOCUMENT_EXTRACTION_MACHINE_ADDRESS must name a specific interface address.");
+
+  const machineIdentity = readMachineIdentity(env);
+
+  const joinedManagedObjects = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_OBJECTS", false);
+  const joinedManagedPostgres = boolean("DOCUMENT_EXTRACTION_JOINED_MANAGED_POSTGRES", false);
+  const joinPort = integer("DOCUMENT_EXTRACTION_JOIN_PORT", 8788, 1, 65535);
+  const metricsPort = text("DOCUMENT_EXTRACTION_METRICS_PORT");
+
+  const metrics = metricsPort === undefined ? undefined : {
+    port: integer("DOCUMENT_EXTRACTION_METRICS_PORT", 0, 0, 65535),
+    host: text("DOCUMENT_EXTRACTION_METRICS_HOST") ?? "127.0.0.1",
+    token: secret("DOCUMENT_EXTRACTION_METRICS_TOKEN"),
+  };
+
+  if (metrics) {
+    const family = isIP(metrics.host);
+    const loopback = metrics.host === "::1" || (family === 4 && metrics.host.startsWith("127."));
+
+    if (!family) throw new Error("DOCUMENT_EXTRACTION_METRICS_HOST must be an IP address.");
+
+    if (!loopback && !metrics.token)
+      throw new Error("DOCUMENT_EXTRACTION_METRICS_TOKEN is required for a non-loopback metrics listener.");
+
+    if (metrics.token && !/^[A-Za-z0-9._~+/-]+=*$/.test(metrics.token))
+      throw new Error("DOCUMENT_EXTRACTION_METRICS_TOKEN must be a valid bearer token.");
+  }
 
   const sharedDirectories = [
     "/",
@@ -234,11 +310,65 @@ export function readLocalConfiguration({
   const memoryLimits = readLocalMemoryLimits(env, totalMemoryBytes);
 
   const email: LocalEmailConfiguration = { provider, fromAddress, fromName, cloudflareAccountId, cloudflareApiToken };
-  const sourceStorage = readSourceStorageConfiguration(text, boolean, secret);
+  const sourceStorage = readSourceStorageConfiguration(env);
+  const managedServices: ManagedService[] = [];
+
+  for (const service of list("DOCUMENT_EXTRACTION_MANAGED_SERVICES")) {
+    if (service !== "postgres" && service !== "objects")
+      throw new Error("DOCUMENT_EXTRACTION_MANAGED_SERVICES accepts postgres and objects.");
+    managedServices.push(service);
+  }
+
+  const { postgresUrl, authSecret } = readPostgresConfiguration(env);
+  const objectStorage = readS3Configuration("DOCUMENT_EXTRACTION_S3", text, boolean, secret);
+  const remoteServices = Boolean(postgresUrl && objectStorage && !managedServices.length && !joinedManagedPostgres && !joinedManagedObjects);
+  const configuredHost = listenAddress ?? legacyHost;
+  const automaticNetwork = !configuredHost && remoteServices && authBaseURL;
+
+  const interfaceAddress = automaticNetwork || configuredHost === "0.0.0.0" || configuredHost === "::"
+    ? detectedMachineAddress() : undefined;
+
+  const host = configuredHost ?? (interfaceAddress ? isIP(interfaceAddress) === 6 ? "::" : "0.0.0.0" : "127.0.0.1");
+
+  if (!isMachineAddress(host))
+    throw new Error(`${listenAddress ? "DOCUMENT_EXTRACTION_LISTEN_ADDRESS" : "HOST"} must be an IP address or hostname, without a port or URL scheme.`);
+
+  const advertisedAddress = machineAddress ?? interfaceAddress ?? host;
+  const machineStaleAfterMs = integer("DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS", 600_000, 3_000, 2_147_483_647);
+
+  const serviceStateDirectory = resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_SERVICE_STATE_DIR") ?? stateDirectory);
+
+  const serviceBinaryDirectory = resolve(repositoryRoot,
+    text("DOCUMENT_EXTRACTION_SERVICE_BINARY_DIR") ?? resolve(serviceStateDirectory, "services/bin"));
+
+  const serviceCaFile = text("DOCUMENT_EXTRACTION_SERVICE_CA_FILE") ?? servicesCaFile(serviceStateDirectory);
+
+  if (objectStorage?.endpoint?.startsWith("https://") && (joinedManagedObjects || managedServices.includes("objects")))
+    objectStorage.caFile = serviceCaFile;
+
+  if (managedServices.includes("postgres") && !postgresUrl)
+    throw new Error("Managed PostgreSQL requires DOCUMENT_EXTRACTION_POSTGRES_URL.");
+
+  if (managedServices.includes("objects") && !objectStorage)
+    throw new Error("Managed RustFS requires DOCUMENT_EXTRACTION_S3 settings.");
+
+  const modelCredentialKey = readModelCredentialKey(env);
 
   return {
     host,
     port,
+    machineAddress,
+    machineId: machineIdentity?.id,
+    machineName: machineIdentity?.name,
+    advertisedAddress,
+    remoteServices,
+    machineStaleAfterMs,
+    joinPort,
+    joinedManagedPostgres,
+    joinedManagedObjects,
+    serviceCaFile,
+    serviceBinaryDirectory,
+    metrics,
     stateDirectory,
     assetsDirectory: resolve(repositoryRoot, text("DOCUMENT_EXTRACTION_ASSETS_DIR") ?? "frontend/dist"),
     maxSourceFileBytes,
@@ -249,22 +379,47 @@ export function readLocalConfiguration({
     extractionMaxWaiting,
     goProcessor,
     extractionMaxBuffered: integer("EXTRACTION_MAX_BUFFERED", 10000),
-    extractionReconcileIntervalMs: integer("EXTRACTION_RECONCILE_INTERVAL_MS", 60000, 1, 2147483647),
+    coordination: {
+      release: installationRelease(env),
+      leaseMs: env.NODE_ENV === "test" ? integer("TEST_WORK_LEASE_MS", 120_000) : 120_000,
+      renewalMs: env.NODE_ENV === "test" ? integer("TEST_WORK_RENEWAL_MS", 30_000) : 30_000,
+      pollMs: env.NODE_ENV === "test" ? integer("TEST_WORK_POLL_MS", 250) : 250,
+      taskPollMs: env.NODE_ENV === "test" ? integer("TEST_TASK_POLL_MS", 3_000) : 3_000,
+      taskIntervalMs: env.NODE_ENV === "test" && env.TEST_TASK_INTERVAL_MS ? integer("TEST_TASK_INTERVAL_MS", 1_000) : null,
+    },
     submissionMaxConcurrency: integer("SUBMISSION_MAX_CONCURRENCY", 24),
     submissionMaxReservedBytes,
     extractionAdaptiveConcurrency: boolean("EXTRACTION_ADAPTIVE_CONCURRENCY", true),
     localCpuLimitRatio: ratio("LOCAL_CPU_LIMIT_RATIO", 0.85),
     memoryLimits,
+    managedServices,
+    postgresUrl,
+    postgresPoolMax: integer("DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX", 40),
+    objectStorage,
+    modelCredentialKey,
+    installationConfigFile: text("DOCUMENT_EXTRACTION_CONFIG_FILE"),
+    serviceStateDirectory,
+    serviceReserve: {
+      postgres: {
+        memoryBytes: integer("DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES", 256 * 1024 ** 2, 0),
+        cpuCores: integer("DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES", 250, 0) / 1000,
+      },
+      objects: {
+        memoryBytes: integer("DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES", 256 * 1024 ** 2, 0),
+        cpuCores: integer("DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES", 250, 0) / 1000,
+      },
+    },
     memoryPressureLargeSubmissionBytes: integer("MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES", 4 * 1024 * 1024),
     localDiskReserveBytes: integer("LOCAL_DISK_RESERVE_BYTES", 1024 * 1024 * 1024, 0),
     sourceRetentionSweepIntervalMs: integer("SOURCE_RETENTION_SWEEP_INTERVAL_MS", 3600000, 1, 2147483647),
     failedSourceRetentionMs: integer("FAILED_SOURCE_RETENTION_MS", 604800000, 0, 8640000000000000),
-    shutdownTimeoutMs: integer("LOCAL_SHUTDOWN_TIMEOUT_MS", 10000, 1, 2147483647),
+    drainTimeoutMs: integer("DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS", 120_000, 1, 2147483647),
     modelGatewayRequestTimeoutMs: integer("MODEL_GATEWAY_REQUEST_TIMEOUT_MS", DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS, 1, 2147483647),
     analyticsEnabled: boolean("LOCAL_ANALYTICS_ENABLED", true),
     sourceStorage,
     auth: {
       mcp,
+      secret: authSecret,
       baseURL: authBaseURL,
       adminEmails: list("DOCUMENT_EXTRACTION_ADMIN_EMAILS").map((email) =>
         emailAddress(email, "DOCUMENT_EXTRACTION_ADMIN_EMAILS").toLowerCase(),
@@ -302,66 +457,78 @@ function providerConcurrency(goModelConcurrency: string | undefined, explicitLoc
  * Source file retention is distinct from processing cleanup: FAILED_SOURCE_RETENTION_MS and
  * SOURCE_RETENTION_SWEEP_INTERVAL_MS govern processing files whose originals are not retained.
  */
-function readSourceStorageConfiguration(
+export function readSourceStorageConfiguration(environment: Environment): LocalSourceStorageConfiguration {
+  return {
+    provider: "s3",
+    originalRetentionEnabled: configurationBoolean(environment, "SOURCE_ORIGINAL_RETENTION_ENABLED", false),
+    workspaceOverridesEnabled: configurationBoolean(environment, "SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true),
+  };
+}
+
+function readS3Configuration(
+  prefix: string,
   text: (name: string) => string | undefined,
   boolean: (name: string, fallback: boolean) => boolean,
   secret: (name: string) => string | undefined,
-): LocalSourceStorageConfiguration {
-  const provider = text("SOURCE_STORAGE_PROVIDER")?.toLowerCase() ?? "none";
+) {
+  const bucket = text(`${prefix}_BUCKET`);
+  const region = text(`${prefix}_REGION`);
+  const accessKeyId = secret(`${prefix}_ACCESS_KEY_ID`);
+  const secretAccessKey = secret(`${prefix}_SECRET_ACCESS_KEY`);
+  const endpoint = text(`${prefix}_ENDPOINT`);
+  const keyPrefix = text(`${prefix}_PREFIX`);
+  const forcePathStyle = text(`${prefix}_FORCE_PATH_STYLE`);
+  const sessionToken = secret(`${prefix}_SESSION_TOKEN`);
 
-  if (provider !== "none" && provider !== "local" && provider !== "s3")
-    throw new Error("SOURCE_STORAGE_PROVIDER must be none, local or s3.");
-  // Workspace buckets have their own switch; SOURCE_ORIGINAL_RETENTION_ENABLED governs installation storage only.
-  const workspaceOverridesEnabled = boolean("SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED", true);
-  // Selecting a store enables retention by default; installations without one never retain there.
-  const originalRetentionEnabled = boolean("SOURCE_ORIGINAL_RETENTION_ENABLED", provider !== "none");
+  if (![bucket, region, accessKeyId, secretAccessKey, endpoint, keyPrefix, forcePathStyle, sessionToken].some(Boolean))
+    return undefined;
 
-  if (originalRetentionEnabled && provider === "none") {
-    throw new Error("SOURCE_ORIGINAL_RETENTION_ENABLED requires SOURCE_STORAGE_PROVIDER to be local or s3.");
-  }
-
-  if (provider !== "s3") return { provider, originalRetentionEnabled, workspaceOverridesEnabled };
-
-  const bucket = text("SOURCE_STORAGE_S3_BUCKET");
-  const region = text("SOURCE_STORAGE_S3_REGION");
-  const accessKeyId = secret("SOURCE_STORAGE_S3_ACCESS_KEY_ID");
-  const secretAccessKey = secret("SOURCE_STORAGE_S3_SECRET_ACCESS_KEY");
-
-  if (!bucket || !region || !accessKeyId || !secretAccessKey) {
+  if (!bucket || !region || !accessKeyId || !secretAccessKey)
     throw new Error(
-      "SOURCE_STORAGE_PROVIDER=s3 requires SOURCE_STORAGE_S3_BUCKET, SOURCE_STORAGE_S3_REGION, SOURCE_STORAGE_S3_ACCESS_KEY_ID and SOURCE_STORAGE_S3_SECRET_ACCESS_KEY.",
+      `${prefix} requires ${prefix}_BUCKET, ${prefix}_REGION, ${prefix}_ACCESS_KEY_ID and ${prefix}_SECRET_ACCESS_KEY.`,
     );
-  }
-
-  const endpoint = text("SOURCE_STORAGE_S3_ENDPOINT");
-  const prefix = text("SOURCE_STORAGE_S3_PREFIX");
-  const forcePathStyle = text("SOURCE_STORAGE_S3_FORCE_PATH_STYLE");
 
   const location = parseS3SourceStorageLocation(
     {
       bucket,
       region,
       endpoint,
-      prefix,
-      forcePathStyle:
-        forcePathStyle === undefined ? undefined : boolean("SOURCE_STORAGE_S3_FORCE_PATH_STYLE", false),
+      prefix: keyPrefix,
+      forcePathStyle: forcePathStyle === undefined ? undefined : boolean(`${prefix}_FORCE_PATH_STYLE`, false),
     },
-    (field) => S3_LOCATION_ENVIRONMENT[field],
+    (field) => `${prefix}_${field.toUpperCase()}`,
   );
 
   const s3: S3SourceStorageConfiguration = { ...location, accessKeyId, secretAccessKey };
-  const sessionToken = secret("SOURCE_STORAGE_S3_SESSION_TOKEN");
 
   if (sessionToken) s3.sessionToken = sessionToken;
 
-  return { provider, originalRetentionEnabled, workspaceOverridesEnabled, s3 };
+  return s3;
+}
+
+export function readModelCredentialKey(env: Environment = process.env) {
+  const key = env.MODEL_CREDENTIAL_KEY?.trim();
+
+  if (key && !/^[a-fA-F0-9]{64}$/.test(key))
+    throw new Error("MODEL_CREDENTIAL_KEY must contain 64 hexadecimal characters.");
+
+  return key ? Buffer.from(key, "hex") : undefined;
+}
+
+export function requireInstallationSecrets(configuration: LocalConfiguration): asserts configuration is LocalConfiguration & {
+  auth: { secret: string };
+  modelCredentialKey: Buffer;
+} {
+  if (!configuration.auth.secret) throw new Error("Set BETTER_AUTH_SECRET in your installation configuration.");
+
+  if (!configuration.modelCredentialKey) throw new Error("Set MODEL_CREDENTIAL_KEY in your installation configuration.");
 }
 
 const S3_LOCATION_ENVIRONMENT = {
-  bucket: "SOURCE_STORAGE_S3_BUCKET",
-  region: "SOURCE_STORAGE_S3_REGION",
-  endpoint: "SOURCE_STORAGE_S3_ENDPOINT",
-  prefix: "SOURCE_STORAGE_S3_PREFIX",
+  bucket: "DOCUMENT_EXTRACTION_S3_BUCKET",
+  region: "DOCUMENT_EXTRACTION_S3_REGION",
+  endpoint: "DOCUMENT_EXTRACTION_S3_ENDPOINT",
+  prefix: "DOCUMENT_EXTRACTION_S3_PREFIX",
 } as const;
 
 const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
@@ -487,9 +654,33 @@ export function publicLocalConfiguration(configuration: LocalConfiguration) {
     },
     limits: { maxSourceFileBytes: configuration.maxSourceFileBytes },
     sourceStorage: {
-      configured: configuration.sourceStorage.provider !== "none",
+      configured: Boolean(configuration.objectStorage),
       retainsOriginals:
-        configuration.sourceStorage.provider !== "none" && configuration.sourceStorage.originalRetentionEnabled,
+        Boolean(configuration.objectStorage) && configuration.sourceStorage.originalRetentionEnabled,
     },
   };
+}
+
+export function installationRelease(environment: NodeJS.ProcessEnv) {
+  return installationReleaseTarget(environment).release;
+}
+
+export function installationReleaseTarget(environment: NodeJS.ProcessEnv): InstallationReleaseTarget {
+  const override = configurationSecret(environment, "DOCUMENT_EXTRACTION_RELEASE");
+
+  if (override) return { release: override };
+  const metadata = resolve(dirname(fileURLToPath(import.meta.url)), "../../release.json");
+
+  if (!existsSync(metadata)) return { release: "development" };
+  const release = parseJson(readFileSync(metadata, "utf8"));
+
+  if (!isJsonObject(release) || !isString(release.version) || !isString(release.revision)) {
+    throw new Error("Application release metadata is invalid.");
+  }
+
+  const target: InstallationReleaseTarget = { release: `${release.version} (${release.revision})` };
+
+  if (isString(release.previousRelease)) target.previousRelease = release.previousRelease;
+
+  return target;
 }

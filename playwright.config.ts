@@ -6,8 +6,8 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,
-  // Each spec starts its own runtime on a free port with private state.
-  workers: "50%",
+  // Each spec starts its own runtime against the same managed PostgreSQL server.
+  workers: 4,
   retries: 0,
   forbidOnly: Boolean(process.env.CI),
   outputDir: ".scratch/ci/playwright/results",

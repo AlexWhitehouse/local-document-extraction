@@ -9,7 +9,7 @@
 ## Commands that matter
 
 - Install dependencies once from the repository root: `bun install`.
-- Initialize local state: `bun run migrate`. Repeated runs are safe.
+- Start the development data services with `bun run services`, then initialize local state with `bun run migrate`. Repeated runs are safe.
 - Run the complete app from the root: `bun run build && bun run start`.
 - Run the Bun server with reload: `bun run dev`.
 - Run the Vite UI separately: `bun run dev:frontend`.
@@ -19,7 +19,7 @@
 
 - The frontend development server forwards `/api/auth` and `/v1` to `http://127.0.0.1:8787`. See `frontend/vite.config.js`. Keep the Bun server running for most frontend work.
 - Local runtime state uses `.local/` by default. To use another location, set `DOCUMENT_EXTRACTION_STATE_DIR`.
-- `bun run migrate` initializes the local control database and Better Auth schema. Workspace product databases initialize on first use. Repeated initialization is safe.
+- `bun run migrate` applies versioned PostgreSQL migrations for Better Auth, control data and the shared Workspace product schema. Repeated initialization is safe.
 
 ## Auth, API, and routing quirks
 
@@ -30,7 +30,7 @@
 ## Safety / gotchas
 
 - Treat `.env` files and `LITELLM_KEY` as sensitive local secrets. Never commit them.
-- Local state includes SQLite databases, Source files, captured transactional mail, and analytics logs with privacy filters. Never commit `.local/`.
+- Local state includes managed service data and Source files. PostgreSQL holds control data, Workspace product data, captured transactional mail and privacy-filtered analytics. Never commit `.local/`.
 - First, run focused checks for the change. Before finishing broad runtime work, run the root Bun commands.
 
 ## Agent skills
@@ -39,7 +39,7 @@
 
 Follow the enforced anti-slop policy in `docs/agents/anti-slop.md`. `bun run lint` checks both existing ESLint rules and the vendored anti-slop rules.
 
-`bun run lint` also enforces architecture rules. Production modules must not form import cycles, cross runtime layers or export values that no other module imports. See `docs/dependency-graph.md` and ADR 0002. Environment reads, product API errors, spreadsheet generation, SQLite connections and browser network access each have one owner. See `docs/adr/0003-lint-enforced-ownership.md`.
+`bun run lint` also enforces architecture rules. Production modules must not form import cycles, cross runtime layers or export values that no other module imports. See `docs/dependency-graph.md` and ADR 0002. Environment reads, product API errors, spreadsheet generation, PostgreSQL connections, and browser network access each have one owner. See `docs/adr/0003-lint-enforced-ownership.md`.
 
 ### UI guidelines
 

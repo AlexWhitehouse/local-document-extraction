@@ -95,6 +95,11 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 			for _, created := range paths {
 				_ = os.Remove(created)
 			}
+			if _, statErr := os.Stat(page.path); os.IsNotExist(statErr) {
+				c.removeEntry(element)
+				c.misses.Add(uint64(len(keys)))
+				return nil, 0, nil
+			}
 			return nil, 0, err
 		}
 		paths = append(paths, path)
@@ -111,6 +116,9 @@ func (c *pageCache) put(keys, paths []string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if os.MkdirAll(c.directory, 0700) != nil {
+		return
+	}
 	for i, key := range keys {
 		if element := c.entries[key]; element != nil {
 			c.touch(element, element.Value.(cachedPage))
@@ -150,7 +158,7 @@ func (c *pageCache) touch(element *list.Element, page cachedPage) {
 
 func (c *pageCache) removeEntry(element *list.Element) bool {
 	page := element.Value.(cachedPage)
-	if os.Remove(page.path) != nil {
+	if err := os.Remove(page.path); err != nil && !os.IsNotExist(err) {
 		return false
 	}
 	c.bytes -= page.bytes

@@ -1,26 +1,27 @@
+import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalApplication } from "./testing/productRuntimeFixture";
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { readObjectResponse, responseError, readUserResponse } from "./testing/responseFixture";
 
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
-import { createLocalApplication } from "./localApplication";
+
 import { createLocalAuth } from "./localAuth";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import { createLocalWorkspaceProductStore } from "./localWorkspaceProductStore";
 
 test("the Document adapter searches one Workspace's stable job metadata and returns its unfiltered total", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-job-search-"));
-  const database = new Database(":memory:");
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-search-"));
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
     requireEmailVerification: true,
     baseURL: "http://127.0.0.1:8787",
-    database,
+    pool: database.pool,
     mailSink: { capture: async () => undefined },
     secret: "01234567890123456789012345678901",
   });
@@ -37,11 +38,11 @@ test("the Document adapter searches one Workspace's stable job metadata and retu
     );
 
     const user = await readUserResponse(signUp);
-    const workspace = workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name })[0]!;
-    const isolatedWorkspace = workspaceControl.createWorkspace({ userId: user.user.id, name: "Isolated Workspace" });
-    createSearchableJobs({ stateDirectory, workspaceId: workspace.id });
-    createIsolatedJob({ stateDirectory, workspaceId: isolatedWorkspace.workspace_id });
-    const apiKey = workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id }).api_key;
+    const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+    const isolatedWorkspace = await workspaceControl.createWorkspace({ userId: user.user.id, name: "Isolated Workspace" });
+    await createSearchableJobs({ stateDirectory, workspaceId: workspace.id });
+    await createIsolatedJob({ stateDirectory, workspaceId: isolatedWorkspace.workspace_id });
+    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
     const application = createLocalApplication({ auth, stateDirectory, workspaceControl });
     const adapter = createDocumentRequestAdapter({ request: createApiKeyRequest(application, apiKey) });
 
@@ -104,23 +105,23 @@ test("the Document adapter searches one Workspace's stable job metadata and retu
       total: 4,
     });
   } finally {
-    database.close();
+    await database.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
-function createSearchableJobs({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }) {
+async function createSearchableJobs({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }) {
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoices",
       name: "Invoices",
       description: null,
       fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_receipts",
       name: "Receipts",
       description: null,
@@ -134,7 +135,7 @@ function createSearchableJobs({ stateDirectory, workspaceId }: { stateDirectory:
       ["job_receipt_failed", "tpl_receipts", "receipt.jpg", "2026-07-10T12:00:00.000Z"],
       ["job_completed", "tpl_invoices", "completed.png", "2026-07-11T12:00:00.000Z"],
     ]) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId,
         templateVersion: 1,
@@ -146,19 +147,19 @@ function createSearchableJobs({ stateDirectory, workspaceId }: { stateDirectory:
       });
     }
 
-    store.claimExtractionJobForProcessing({ jobId: "job_report", attempt: 1, claimedAt: "2026-07-10T12:01:00.000Z" });
-    store.failQueuedExtractionJob({
+    await store.claimExtractionJobForProcessing({ jobId: "job_report", attempt: 1, claimedAt: "2026-07-10T12:01:00.000Z" });
+    await store.failQueuedExtractionJob({
       jobId: "job_receipt_failed",
       failedAt: "2026-07-10T12:01:00.000Z",
       errorCode: "test_failure",
       errorMessage: "Test failure",
     });
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_completed",
       attempt: 1,
       claimedAt: "2026-07-11T12:01:00.000Z",
     });
-    store.completeExtractionJob({
+    await store.completeExtractionJob({
       jobId: "job_completed",
       attempt: 1,
       completedAt: "2026-07-11T12:02:00.000Z",
@@ -180,18 +181,18 @@ function createSearchableJobs({ stateDirectory, workspaceId }: { stateDirectory:
   }
 }
 
-function createIsolatedJob({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }) {
+async function createIsolatedJob({ stateDirectory, workspaceId }: { stateDirectory: string; workspaceId: string }) {
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_isolated",
       name: "Isolated",
       description: null,
       fields: [{ id: "value", name: "Value", description: "Value", data_type: "string" }],
       createdAt: "2026-07-10T12:00:00.000Z",
     });
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId: "job_isolated",
       templateId: "tpl_isolated",
       templateVersion: 1,
@@ -201,12 +202,12 @@ function createIsolatedJob({ stateDirectory, workspaceId }: { stateDirectory: st
       sourceFilePageCount: null,
       submittedAt: "2026-07-10T12:00:00.000Z",
     });
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_isolated",
       attempt: 1,
       claimedAt: "2026-07-10T12:01:00.000Z",
     });
-    store.completeExtractionJob({
+    await store.completeExtractionJob({
       jobId: "job_isolated",
       attempt: 1,
       completedAt: "2026-07-10T12:02:00.000Z",

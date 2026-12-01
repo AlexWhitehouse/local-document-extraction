@@ -1,27 +1,28 @@
+import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { RetryableError } from "./consumer/modelGateway";
-import { createLocalSourceFileStore } from "./localSourceFileStore";
+import { createLocalSourceFileStore } from "./testing/localSourceFileStore";
 import {
   createConfiguredTestProductStore as createLocalWorkspaceProductStore,
   configureTestWorkspace,
 } from "./testing/workspaceModelFixture";
 
 test("runner startup recovers queued jobs across local Workspace product stores", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-runner-recovery-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-runner-recovery-"));
   const scheduledJobs: Array<{ job_id: string; workspace_id: string; attempt: number }> = [];
   const workspaces = ["workspace_research", "workspace_legal"];
 
   try {
     for (const workspaceId of workspaces) {
-      const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+      const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
       try {
-        store.createTemplate({
+        await store.createTemplate({
           templateId: "tpl_invoice",
           name: "Invoice",
           description: "Extract invoice details.",
@@ -35,7 +36,7 @@ test("runner startup recovers queued jobs across local Workspace product stores"
           ],
           createdAt: "2026-07-09T12:00:00.000Z",
         });
-        store.createQueuedExtractionJob({
+        await store.createQueuedExtractionJob({
           jobId: `job_${workspaceId}`,
           templateId: "tpl_invoice",
           templateVersion: 1,
@@ -71,13 +72,13 @@ test("runner startup recovers queued jobs across local Workspace product stores"
 });
 
 test("runner startup requeues stale processing work and stops jobs that exhaust their retry attempts", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-stale-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-stale-runner-"));
   const workspaceId = "workspace_research";
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -93,7 +94,7 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
     });
 
     for (const jobId of ["job_stale", "job_exhausted"]) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "tpl_invoice",
         templateVersion: 1,
@@ -103,7 +104,7 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
         sourceFilePageCount: null,
         submittedAt: "2026-07-09T12:01:00.000Z",
       });
-      store.claimExtractionJobForProcessing({
+      await store.claimExtractionJobForProcessing({
         jobId,
         attempt: 1,
         claimedAt: "2020-01-01T00:00:00.000Z",
@@ -126,15 +127,15 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
         { job_id: "job_exhausted", attempt: 2 },
       ]),
     );
-    expect(store.getExtractionJob("job_stale")).toMatchObject({ status: "queued", current_attempt: 1 });
+    expect(await store.getExtractionJob("job_stale")).toMatchObject({ status: "queued", current_attempt: 1 });
 
-    store.claimExtractionJobForProcessing({
+    await store.claimExtractionJobForProcessing({
       jobId: "job_exhausted",
       attempt: 2,
       claimedAt: "2020-01-01T00:00:00.000Z",
     });
     await runner.recover();
-    expect(store.getExtractionJob("job_exhausted")).toMatchObject({
+    expect(await store.getExtractionJob("job_exhausted")).toMatchObject({
       status: "failed",
       error_code: "retry_exhausted",
       last_failed_attempt: 2,
@@ -146,12 +147,12 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
 });
 
 test("recovery selects ready queued jobs ahead of older deferred retries", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-ready-recovery-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-ready-recovery-"));
   const workspaceId = "workspace_research";
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -166,11 +167,11 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
       createdAt: "2026-07-09T12:00:00.000Z",
     });
 
-    for (const [jobId, requeuedAt, nextRetryAt] of [
-      ["job_deferred_first", "2026-07-09T12:03:00.000Z", "2026-07-09T20:00:00.000Z"],
-      ["job_deferred_second", "2026-07-09T12:04:00.000Z", "2026-07-09T21:00:00.000Z"],
+    for (const [jobId, requeuedAt, retryDelayMs] of [
+      ["job_deferred_first", "2026-07-09T12:03:00.000Z", 60_000],
+      ["job_deferred_second", "2026-07-09T12:04:00.000Z", 120_000],
     ] as const) {
-      store.createQueuedExtractionJob({
+      await store.createQueuedExtractionJob({
         jobId,
         templateId: "tpl_invoice",
         templateVersion: 1,
@@ -180,22 +181,22 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
         sourceFilePageCount: null,
         submittedAt: "2026-07-09T12:01:00.000Z",
       });
-      store.claimExtractionJobForProcessing({
+      await store.claimExtractionJobForProcessing({
         jobId,
         attempt: 1,
         claimedAt: "2026-07-09T12:02:00.000Z",
       });
-      store.requeueExtractionJob({
+      await store.requeueExtractionJob({
         jobId,
         attempt: 1,
         requeuedAt,
         errorCode: "model_gateway_retry",
         errorMessage: "Temporary failure",
-        nextRetryAt,
+        retryDelayMs,
       });
     }
 
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId: "job_ready",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -206,7 +207,7 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
       submittedAt: "2026-07-09T12:05:00.000Z",
     });
 
-    const recovered = store.recoverExtractionJobs({
+    const recovered = await store.recoverExtractionJobs({
       limit: 2,
       maxAttempts: 3,
       recoveredAt: "2026-07-09T13:00:00.000Z",
@@ -221,14 +222,14 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
 });
 
 test("runner retries transient model failures within bounds and protects terminal jobs from duplicate attempts", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-retry-runner-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-runner-"));
   const workspaceId = "workspace_research";
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -250,7 +251,7 @@ test("runner retries transient model failures within bounds and protects termina
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId: "job_retry",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -260,7 +261,7 @@ test("runner retries transient model failures within bounds and protects termina
       sourceFilePageCount: null,
       submittedAt: "2026-07-09T12:01:00.000Z",
     });
-    configureTestWorkspace({
+    await configureTestWorkspace({
       stateDirectory,
       workspaceId,
       modelName: "retry/model",
@@ -296,7 +297,7 @@ test("runner retries transient model failures within bounds and protects termina
     };
 
     await runner.run(firstAttempt);
-    expect(store.getExtractionJob("job_retry")).toMatchObject({
+    expect(await store.getExtractionJob("job_retry")).toMatchObject({
       status: "queued",
       current_attempt: 1,
       last_failed_attempt: 1,
@@ -306,13 +307,13 @@ test("runner retries transient model failures within bounds and protects termina
     expect(scheduledJobs).toEqual([{ job_id: "job_retry", attempt: 2 }]);
 
     await runner.run({ ...firstAttempt, attempt: 2 });
-    expect(store.getExtractionJob("job_retry")).toMatchObject({
+    expect(await store.getExtractionJob("job_retry")).toMatchObject({
       status: "completed",
       current_attempt: 2,
       completed_attempt: 2,
     });
     await runner.run({ ...firstAttempt, attempt: 2 });
-    expect(store.getExtractionJob("job_retry")).toMatchObject({
+    expect(await store.getExtractionJob("job_retry")).toMatchObject({
       status: "completed",
       completed_attempt: 2,
     });
@@ -323,14 +324,14 @@ test("runner retries transient model failures within bounds and protects termina
 });
 
 test("runner schedules a retry no earlier than the configured retry delay", async () => {
-  const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-retry-delay-"));
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-retry-delay-"));
   const workspaceId = "workspace_research";
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createLocalSourceFileStore({ stateDirectory });
   const scheduledJobs: Array<{ attempt: number; not_before?: string }> = [];
 
   try {
-    store.createTemplate({
+    await store.createTemplate({
       templateId: "tpl_invoice",
       name: "Invoice",
       description: "Extract invoice details.",
@@ -352,7 +353,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
       bytes: new Uint8Array([137, 80, 78, 71]),
     });
 
-    store.createQueuedExtractionJob({
+    await store.createQueuedExtractionJob({
       jobId: "job_retry_delay",
       templateId: "tpl_invoice",
       templateVersion: 1,
@@ -383,6 +384,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
       stateDirectory,
     });
 
+    const beforeRetry = Date.now();
     await runner.run({
       job_id: "job_retry_delay",
       workspace_id: workspaceId,
@@ -392,12 +394,13 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
       attempt: 1,
     });
 
-    expect(scheduledJobs).toEqual([
-      {
-        attempt: 2,
-        not_before: "2026-07-10T20:16:00.000Z",
-      },
-    ]);
+    expect(scheduledJobs).toHaveLength(1);
+    const [retry] = scheduledJobs;
+
+    if (!retry?.not_before) throw new Error("Missing retry deadline");
+    expect(retry.attempt).toBe(2);
+    expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(beforeRetry + 15 * 60_000);
+    expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
 
     await runner.run({
       job_id: "job_retry_delay",
@@ -411,12 +414,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
 
     scheduledJobs.length = 0;
     await runner.recover();
-    expect(scheduledJobs).toEqual([
-      {
-        attempt: 2,
-        not_before: "2026-07-10T20:16:00.000Z",
-      },
-    ]);
+    expect(scheduledJobs).toEqual([retry]);
   } finally {
     store.close();
     await rm(stateDirectory, { recursive: true, force: true });

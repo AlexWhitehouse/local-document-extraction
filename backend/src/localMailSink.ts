@@ -15,8 +15,10 @@ export type LocalMailMessage = {
 };
 
 export type LocalMailSink = {
-  capture(message: LocalMailMessage): Promise<void>;
+  capture(message: LocalMailMessage, workspaceId?: string): Promise<void>;
 };
+
+export type CapturedLocalMail = LocalMailMessage & { occurred_at: string; action_url?: string };
 
 export type LocalMailLogger = {
   info(...args: unknown[]): void;
@@ -24,20 +26,20 @@ export type LocalMailLogger = {
 
 export function createLocalMailSink({
   directory,
+  write = (mail) => writeLocalMail(directory, mail),
   logger = console,
   now = () => new Date(),
 }: {
   directory: string;
+  write?: (mail: CapturedLocalMail, workspaceId?: string) => Promise<void>;
   logger?: LocalMailLogger;
   now?: () => Date;
 }): LocalMailSink {
   return {
-    async capture(message) {
+    async capture(message, workspaceId) {
       const actionUrl = message.text.match(/https?:\/\/[^\s<>'"]+/)?.[0];
 
-      type CapturedMail = LocalMailMessage & { occurred_at: string; action_url?: string };
-
-      const record: CapturedMail = {
+      const record: CapturedLocalMail = {
         occurred_at: now().toISOString(),
         type: message.type,
         to: message.to,
@@ -50,22 +52,7 @@ export function createLocalMailSink({
 
       if (actionUrl) record.action_url = actionUrl;
 
-      await ensurePrivateStateDirectory(directory, { recursive: true });
-      const path = join(directory, `${record.occurred_at.slice(0, 10)}.jsonl`);
-      await assertRegularStateFile(path);
-
-      const file = await open(
-        path,
-        constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-        0o600,
-      );
-
-      try {
-        await file.chmod(0o600);
-        await file.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-      } finally {
-        await file.close();
-      }
+      await write(record, workspaceId);
 
       logger.info(
         actionUrl
@@ -74,4 +61,19 @@ export function createLocalMailSink({
       );
     },
   };
+}
+
+async function writeLocalMail(directory: string, mail: CapturedLocalMail) {
+  await ensurePrivateStateDirectory(directory, { recursive: true });
+  const path = join(directory, `${mail.occurred_at.slice(0, 10)}.jsonl`);
+  await assertRegularStateFile(path);
+
+  const file = await open(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+
+  try {
+    await file.chmod(0o600);
+    await file.writeFile(`${JSON.stringify(mail)}\n`, "utf8");
+  } finally {
+    await file.close();
+  }
 }

@@ -1,5 +1,5 @@
+import { testInstallationSecrets } from "../../backend/src/testing/installationSecrets";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
-import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,11 @@ import { join, resolve } from "node:path";
 import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "../../backend/src/testSupport/localRuntimeProcess";
 import { sanitizeConsoleText } from "./browserEvidence";
 import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
+import { migratePostgresInstallation } from "../../backend/src/localPostgresMigrations";
+import { readCapturedPostgresMail } from "../../backend/src/postgresConnection";
+import { createS3SourceObjectStore } from "../../backend/src/s3SourceObjectStore";
+import { readTestServiceConfiguration } from "../../backend/src/testing/installationObjectStorage";
+import { createPostgresSchemaFixture } from "../../backend/src/testing/postgresFixture";
 
 const rootDirectory = resolve(import.meta.dir, "../..");
 
@@ -21,6 +26,49 @@ try {
     await rm(stateDirectory, { recursive: true, force: true });
     console.log("E2E_CLEANUP state_done");
   });
+
+  const { postgresUrl, auth, objectStorage } = readTestServiceConfiguration();
+
+  if (!postgresUrl || !auth.secret || !objectStorage)
+    throw new Error("Start PostgreSQL and RustFS with bun run services before running Playwright.");
+
+  const installationSettings = {
+    AUTH_EMAIL_PASSWORD_ENABLED: "true",
+    AUTH_GOOGLE_ENABLED: "false",
+    AUTH_REQUIRE_EMAIL_VERIFICATION: process.env.AUTH_REQUIRE_EMAIL_VERIFICATION ?? "false",
+    AUTH_SIGNUP_ENABLED: process.env.AUTH_SIGNUP_ENABLED ?? "true",
+    DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
+    EMAIL_PROVIDER: "local",
+    MCP_ENABLED: process.env.MCP_ENABLED ?? "false",
+    MCP_SENSITIVE_ACTIONS_ENABLED: process.env.MCP_SENSITIVE_ACTIONS_ENABLED ?? "false",
+    SOURCE_ORIGINAL_RETENTION_ENABLED: process.env.SOURCE_ORIGINAL_RETENTION_ENABLED ?? "false",
+  };
+
+  const postgres = await createPostgresSchemaFixture(postgresUrl);
+  cleanup.defer(postgres.close);
+  await migratePostgresInstallation(postgres.url, auth.secret, installationSettings);
+
+  const objectPrefix = `e2e-${crypto.randomUUID()}/`;
+  const objectStore = createS3SourceObjectStore({ ...objectStorage, prefix: objectPrefix });
+
+  cleanup.defer(async () => {
+    for await (const { key } of objectStore.list(objectPrefix)) await objectStore.delete(key);
+  });
+
+  const runtimeEnvironment = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    TMPDIR: process.env.TMPDIR,
+    ...testInstallationSecrets,
+    // The PostgreSQL application login is shared across schemas in this database.
+    BETTER_AUTH_SECRET: auth.secret,
+    DOCUMENT_EXTRACTION_POSTGRES_URL: postgres.url.href,
+    DOCUMENT_EXTRACTION_S3_PREFIX: objectPrefix,
+    DOCUMENT_EXTRACTION_MANAGED_SERVICES: "",
+    DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
+    DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS: "5000",
+    NODE_ENV: "test",
+  };
 
   let requestShutdown!: () => void;
 
@@ -40,20 +88,33 @@ try {
         return new Response(null, { status: 202 });
       }
 
+      if (url.pathname === runtimeHarnessProtocol.mailPath) {
+        const recipient = url.searchParams.get("recipient");
+        const type = url.searchParams.get("type");
+
+        if (!recipient || !type) return new Response(null, { status: 400 });
+
+        return Response.json(await readCapturedPostgresMail(postgres.url, { recipient, type }));
+      }
+
       // Journeys can't wait out the 10-minute resend cooldown, so this moves every recorded
       // invitation email attempt 11 minutes back. Quotas still count them.
       if (url.pathname === runtimeHarnessProtocol.invitationEmailCooldownPath && request.method === "POST") {
-        const control = new Database(join(stateDirectory, "data", "control.sqlite"));
-
-        try {
-          control
-            .query("UPDATE workspace_invitation_email_attempts SET attempted_at = ?")
-            .run(new Date(Date.now() - 11 * 60 * 1000).toISOString());
-        } finally {
-          control.close();
-        }
+        await postgres.pool.query("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", [
+          new Date(Date.now() - 11 * 60 * 1000).toISOString(),
+        ]);
 
         return new Response(null, { status: 204 });
+      }
+
+      if (url.pathname === runtimeHarnessProtocol.expireUploadPath && request.method === "POST") {
+        const uploadId = url.searchParams.get("id");
+
+        const expired = await postgres.pool.query("UPDATE mcp_uploads SET expires_at = $1 WHERE id = $2", [
+          new Date(Date.now() - 60_000).toISOString(), uploadId,
+        ]);
+
+        return new Response(null, { status: expired.rowCount ? 204 : 404 });
       }
 
       if (url.pathname !== "/chat/completions" || request.method !== "POST") {
@@ -303,14 +364,7 @@ try {
   const runtime = await startLocalRuntimeSmokeProcess({
     backendDirectory: resolve(rootDirectory, "backend"),
     timeoutMs: 15_000,
-    env: {
-      ...process.env,
-      BETTER_AUTH_SECRET: "browser-journey-auth-secret-at-least-32-characters",
-      DOCUMENT_EXTRACTION_ADMIN_EMAILS: "browser-admin@example.test",
-      DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
-      LOCAL_SHUTDOWN_TIMEOUT_MS: "5000",
-      NODE_ENV: "test",
-    },
+    env: runtimeEnvironment,
   });
 
   cleanup.defer(async () => {

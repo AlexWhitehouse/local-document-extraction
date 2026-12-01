@@ -1,5 +1,5 @@
+import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createLocalAuth } from "./localAuth";
 import { boundLocalApiBody } from "./localApiBodyLimit";
 import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
@@ -7,10 +7,10 @@ import { setLocalAuthRequestPeerAddress } from "./localAuthClientAddress";
 const origin = "http://127.0.0.1:8787";
 
 async function fixture(trustedIpHeaders: string[] = []) {
-  const database = new Database(":memory:");
+  const database = await createTestControlDatabase();
 
   const auth = await createLocalAuth({
-    database,
+    pool: database.pool,
     baseURL: origin,
     trustedIpHeaders,
     secret: "synthetic-test-only-secret-for-auth-limits",
@@ -49,7 +49,7 @@ test("authentication limits apply outside production before repeated password ha
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get("x-retry-after"))).toBeGreaterThan(0);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -63,8 +63,8 @@ test("separate authentication runtimes do not share an installation's attempt bu
     expect((await first.signIn(headers)).status).toBe(429);
     expect((await second.signIn(headers)).status).toBe(401);
   } finally {
-    first.database.close();
-    second.database.close();
+    await first.database.close();
+    await second.database.close();
   }
 });
 
@@ -97,7 +97,7 @@ test("transport peers have separate budgets and cannot spoof their address with 
     ).toBe(429);
     expect((await f.signIn({}, "192.0.2.41")).status).toBe(401);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -117,7 +117,7 @@ test("configured proxy addresses separate clients while invalid or appended chai
     expect((await f.signIn({ "x-forwarded-for": "203.0.113.22, 192.0.2.50" }, "192.0.2.50")).status).toBe(429);
     expect((await f.signIn({ "x-forwarded-for": "invalid" }, "192.0.2.51")).status).toBe(401);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -138,7 +138,7 @@ test("IPv6 equivalent addresses and addresses in one subnet share their attempt 
 
     expect((await f.signIn({}, "192.0.2.70")).status).toBe(429);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -150,7 +150,7 @@ test("concurrent login attempts cannot race past the sensitive endpoint limit", 
     expect(responses.filter((response) => response.status === 401)).toHaveLength(3);
     expect(responses.filter((response) => response.status === 429)).toHaveLength(7);
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
 
@@ -169,6 +169,6 @@ test("alternate spellings of an exhausted auth route cannot create fresh login b
       expect([404, 429]).toContain((await f.signIn({}, "192.0.2.90", path)).status);
     }
   } finally {
-    f.database.close();
+    await f.database.close();
   }
 });
