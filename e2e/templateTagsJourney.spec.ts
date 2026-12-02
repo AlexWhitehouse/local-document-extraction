@@ -157,7 +157,8 @@ test("manage shared template tags in the frontend without creating field version
     await expect(deleteTag).toContainText("removed from 2 templates");
     await deleteTag.getByRole("button", { name: "Delete tag", exact: true }).click();
     await expect(dropdown.getByRole("button", { name: "Delete finance docs", exact: true })).toBeHidden();
-    expect(await readTags()).toEqual([]);
+    // The confirmation closes before the DELETE request settles, so wait for the server state.
+    await expect.poll(readTags).toEqual([]);
     expect(await readTemplate(firstId)).toMatchObject({
       tags: [],
       current_version: original.current_version,
