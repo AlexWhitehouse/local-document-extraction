@@ -66,8 +66,13 @@ jobs:
         os:
           - ubuntu-24.04
           - ubuntu-24.04-arm
-          - macos-15
-    runs-on: ${{ matrix.os }}
+          - macos-arm64
+        # macOS runs on the maintainer's self-hosted Mac Studio. Fork PRs never reach it:
+        # jobs skip fork PRs and the repository requires approval for external contributors.
+        include:
+          - os: macos-arm64
+            runner: [self-hosted, macOS, ARM64]
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 20
 
     steps:
@@ -220,8 +225,13 @@ jobs:
         os:
           - ubuntu-24.04
           - ubuntu-24.04-arm
-          - macos-15
-    runs-on: ${{ matrix.os }}
+          - macos-arm64
+        # macOS runs on the maintainer's self-hosted Mac Studio. Fork PRs never reach it:
+        # jobs skip fork PRs and the repository requires approval for external contributors.
+        include:
+          - os: macos-arm64
+            runner: [self-hosted, macOS, ARM64]
+    runs-on: ${{ matrix.runner || matrix.os }}
     # The installer suite takes 8–10 minutes since the multi-machine and PostgreSQL major-upgrade cases were added.
     timeout-minutes: 20
     steps:
@@ -279,8 +289,13 @@ jobs:
       matrix:
         os:
           - ubuntu-24.04
-          - macos-15
-    runs-on: ${{ matrix.os }}
+          - macos-arm64
+        # macOS runs on the maintainer's self-hosted Mac Studio. Fork PRs never reach it:
+        # jobs skip fork PRs and the repository requires approval for external contributors.
+        include:
+          - os: macos-arm64
+            runner: [self-hosted, macOS, ARM64]
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
