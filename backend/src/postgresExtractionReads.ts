@@ -117,20 +117,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
       return summary ? readJob(db, summary) : null;
     }),
-    getExtractionJobCounts: () => transaction(async (db) => {
-      // SAFETY: JOB_STATUSES includes every JobStatus exactly once.
-      const status_counts = Object.fromEntries(JOB_STATUSES.map((status) => [status, 0])) as Record<JobStatus, number>;
-
-      const rows = await db.all<{ status: JobStatus; count: number }>(
-        `WITH deleting AS (SELECT status, COUNT(*) AS count FROM jobs WHERE deletion_requested GROUP BY status)
-         SELECT t.status, (t.count - COALESCE(deleting.count, 0))::integer AS count
-         FROM job_status_totals t LEFT JOIN deleting ON deleting.status = t.status`,
-      );
-
-      for (const row of rows) status_counts[row.status] = row.count;
-
-      return { total: Object.values(status_counts).reduce((sum, count) => sum + count, 0), status_counts };
-    }),
+    getExtractionJobCounts: () => transaction(readPostgresExtractionJobCounts),
     listExtractionJobModels: () => transaction(async (db) => {
       const rows = await db.all<{ model_name: string }>(
         `SELECT model_name FROM jobs WHERE model_name IS NOT NULL AND trim(model_name) != ''
@@ -162,7 +149,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
         return inListedOrder(rows, await readPostgresJobSummaries(db, rows.map((row) => row.id)));
       }),
-    listDocumentEntries: (input: DocumentListQuery) => transaction((db) => listEntries(db, input)),
+    listDocumentEntries: (input: DocumentListQuery) => transaction((db) => listPostgresDocumentEntries(db, input)),
     getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (client) => {
       if (!ids.length) return [];
       const db = postgresDatabase(client);
@@ -231,6 +218,21 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
   };
 }
 
+export async function readPostgresExtractionJobCounts(db: PostgresDatabase) {
+  // SAFETY: JOB_STATUSES includes every JobStatus exactly once.
+  const status_counts = Object.fromEntries(JOB_STATUSES.map((status) => [status, 0])) as Record<JobStatus, number>;
+
+  const rows = await db.all<{ status: JobStatus; count: number }>(
+    `WITH deleting AS (SELECT status, COUNT(*) AS count FROM jobs WHERE deletion_requested GROUP BY status)
+     SELECT t.status, (t.count - COALESCE(deleting.count, 0))::integer AS count
+     FROM job_status_totals t LEFT JOIN deleting ON deleting.status = t.status`,
+  );
+
+  for (const row of rows) status_counts[row.status] = row.count;
+
+  return { total: Object.values(status_counts).reduce((sum, count) => sum + count, 0), status_counts };
+}
+
 const resultByteSize = "octet_length(COALESCE(answer_json, '')) + octet_length(COALESCE(evidence_text, ''))";
 
 function documentMetadataParameters(input: Omit<DocumentListQuery, "limit">) {
@@ -274,7 +276,7 @@ function entryBoundary(alias: "j" | "p", prefix: "document:" | "packet:", cursor
   return `${alias}.created_at ${cursor.jobId < prefix ? "<" : "<="} $5 AND $6::text IS NOT NULL`;
 }
 
-function listEntries(db: PostgresDatabase, input: DocumentListQuery) {
+export function listPostgresDocumentEntries(db: PostgresDatabase, input: DocumentListQuery) {
   const metadata = documentMetadataParameters(input);
   const jobs = documentMetadataSql("j");
 
