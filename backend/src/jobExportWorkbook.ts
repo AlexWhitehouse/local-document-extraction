@@ -298,9 +298,7 @@ function collectHeaderExtractionColumns(group: TemplateGroup): ExportColumn[] {
       });
     }
 
-    for (const discovered of [...discoveredPaths.values()].sort((left, right) =>
-      pathKey(left.path).localeCompare(pathKey(right.path), undefined, { sensitivity: "base" }),
-    )) {
+    for (const discovered of [...discoveredPaths.values()].sort((left, right) => comparePaths(left.path, right.path))) {
       columns.push({
         key: `field:${field.id}:${pathKey(discovered.path)}`,
         fieldId: field.id,
@@ -333,11 +331,15 @@ function headerCellValue(result: LocalWorkspaceExtractionResult | undefined, col
     return cellValue(result.answer, column.dataType);
   }
 
-  if (column.path.length === 0) {
-    return isWorkbookObject(result.answer) && Object.keys(result.answer).length === 0 ? "{}" : null;
+  const value = readPath(result.answer, column.path);
+
+  // Discovery gives every member of a non-empty object its own column. Any other value, including an invalid
+  // scalar or array where an object was expected, stays visible in the column for its own path.
+  if (isWorkbookObject(value) && Object.keys(value).length > 0) {
+    return null;
   }
 
-  return cellValue(readPath(result.answer, column.path), column.dataType);
+  return cellValue(value, column.dataType);
 }
 
 function addTableWorksheet({
@@ -391,7 +393,7 @@ function addTableWorksheet({
 
       for (const column of tableColumns) {
         const sourceKey = column.path?.[0] || "";
-        row[column.key] = cellValue(sourceRow[sourceKey], column.dataType);
+        row[column.key] = cellValue(ownValue(sourceRow, sourceKey), column.dataType);
       }
 
       worksheet.addRow(row);
@@ -552,7 +554,7 @@ function readPath(value: WorkbookValue, path: string[]): WorkbookValue {
       return null;
     }
 
-    current = current[key];
+    current = ownValue(current, key);
   }
 
   return current;
@@ -641,11 +643,49 @@ function statusSentinel(status: string): string {
 }
 
 function setWorksheetColumns(worksheet: ExcelJS.Worksheet, columns: ExportColumn[]): void {
-  worksheet.columns = columns.map((column) => ({
-    header: column.heading,
-    key: column.key,
-    width: Math.min(Math.max(column.heading.length + 2, 12), 42),
-  }));
+  const headings = distinctHeadings(columns);
+
+  worksheet.columns = columns.map((column, index) => {
+    const heading = headings[index] ?? column.heading;
+
+    return {
+      header: heading,
+      key: column.key,
+      width: Math.min(Math.max(heading.length + 2, 12), 42),
+    };
+  });
+}
+
+/** Readable headings can coincide for distinct paths, so shared headings name their source path and then a counter. */
+function distinctHeadings(columns: ExportColumn[]): string[] {
+  const headingCounts = new Map<string, number>();
+
+  for (const column of columns) {
+    const identity = headingIdentity(column.heading);
+    headingCounts.set(identity, (headingCounts.get(identity) ?? 0) + 1);
+  }
+
+  const used = new Set<string>();
+
+  return columns.map((column) => {
+    const shared = (headingCounts.get(headingIdentity(column.heading)) ?? 0) > 1;
+    const heading = shared && column.path?.length ? `${column.heading} (${column.path.join(" › ")})` : column.heading;
+    let candidate = heading;
+    let suffixNumber = 2;
+
+    while (used.has(headingIdentity(candidate))) {
+      candidate = `${heading} (${suffixNumber})`;
+      suffixNumber += 1;
+    }
+
+    used.add(headingIdentity(candidate));
+
+    return candidate;
+  });
+}
+
+function headingIdentity(heading: string): string {
+  return heading.toLocaleLowerCase();
 }
 
 function finishWorksheet(worksheet: ExcelJS.Worksheet): void {
@@ -700,8 +740,30 @@ function replaceControlCharacters(value: string): string {
   return [...value].map((character) => (character.charCodeAt(0) < 32 ? " " : character)).join("");
 }
 
+/** Structural identity: `["a.b"]` and `["a", "b"]` are different paths even though both read as "a.b". */
 function pathKey(path: string[]): string {
-  return path.join(".");
+  return JSON.stringify(path);
+}
+
+function comparePaths(left: string[], right: string[]): number {
+  const sharedLength = Math.min(left.length, right.length);
+
+  for (let index = 0; index < sharedLength; index += 1) {
+    const leftSegment = left[index] ?? "";
+    const rightSegment = right[index] ?? "";
+
+    const order =
+      leftSegment.localeCompare(rightSegment, undefined, { sensitivity: "base" }) || leftSegment.localeCompare(rightSegment);
+
+    if (order) return order;
+  }
+
+  return left.length - right.length;
+}
+
+/** Answers are plain JSON, so absent keys such as `constructor` must not resolve to prototype members. */
+function ownValue(value: WorkbookObject, key: string): WorkbookValue {
+  return Object.hasOwn(value, key) ? value[key] : undefined;
 }
 
 function readableObjectKey(value: string): string {
