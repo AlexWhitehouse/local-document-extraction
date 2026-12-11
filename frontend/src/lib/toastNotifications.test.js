@@ -16,6 +16,9 @@ describe("app action toast notifications", () => {
     expect(getActionToast("evaluation.removeCandidate", "success").message).toBe("Candidate removed");
     expect(getActionToast("evaluation.removeDocument", "success", { targetName: "a.pdf" }).message).toBe("Document removed: a.pdf");
     expect(getActionToast("evaluation.discardChanges", "success").message).toBe("Changes discarded");
+    expect(getActionToast("evaluation.restoreCandidate", "failure", { limit: 8 }).message).toBe(
+      "Couldn't restore the removed candidate. An evaluation holds up to 8 candidates.",
+    );
     expect(getActionToast("packet.removeSplit", "success").message).toBe("Document removed from the split plan");
   });
 

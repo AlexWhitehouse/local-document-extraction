@@ -185,6 +185,8 @@ const failureMessages = {
   "evaluation.improve": () => "Couldn't load the results for this candidate.",
   "evaluation.applyAssistant": () => "Couldn't save the changes to the template. Try again.",
   "evaluation.testChanges": () => "Couldn't create a copy to test the changes.",
+  "evaluation.restoreCandidate": ({ limit }) =>
+    `Couldn't restore the removed candidate. An evaluation holds up to ${limit} candidates.`,
 };
 
 // Partial successes: the action happened, but something the user relies on didn't.

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { MAX_CANDIDATES, documentRunnable } from "./useEvaluations.js";
 import { Chips } from "./EvaluationLibrary.jsx";
 import { documentChips, kilobytes, saveUnavailableMessage, unavailableText } from "./evaluationLibrary.js";
@@ -65,6 +65,8 @@ export function EvaluationSetup({
   const [version, setVersion] = useState("");
   const [versions, setVersions] = useState([]);
   const [models, setModels] = useState(() => [workspaceModel, ""]);
+  const modelsRef = useRef(models);
+  modelsRef.current = models;
   const [preview, setPreview] = useState(null);
   const [starting, setStarting] = useState(false);
   const template = templates.find((t) => t.id === templateId);
@@ -108,7 +110,11 @@ export function EvaluationSetup({
     setModels(models.filter((_, i) => i !== index));
     showActionToast("evaluation.removeCandidate", "success", {
       targetName: removed.trim(),
-      undo: () => setModels((current) => insertAt(current, index, removed)),
+      undo: () => {
+        if (modelsRef.current.length >= MAX_CANDIDATES)
+          showActionToast("evaluation.restoreCandidate", "failure", { limit: MAX_CANDIDATES });
+        else setModels((current) => (current.length >= MAX_CANDIDATES ? current : insertAt(current, index, removed)));
+      },
     });
   };
 
