@@ -6,6 +6,7 @@ import { createLibraryClient, documentDirty, emptyReferenceSet, parseReferenceSe
 import { createResultCache } from "./resultCache.js";
 import { createEvaluationRunCoordinator } from "./evaluationRunCoordinator.js";
 import { markUnavailable, resultCacheError, SOURCE_FAILURES } from "./evaluationRunState.js";
+import { applyReferenceInverse, referenceInverse } from "./referenceUndo.js";
 import { describeError } from "../../lib/describeError";
 import { insertAt } from "../../lib/lists";
 
@@ -450,14 +451,23 @@ export function useEvaluations({
         ),
       }));
 
+      // Undo returns "candidate_limit", restoring nothing, when candidates added since fill the evaluation.
       return () => {
         // Undo does nothing once the evaluation was cleared or its mode changed since the removal.
         if (generation.current !== generationAtStart || stateRef.current.mode !== modeAtStart) return;
 
+        if (stateRef.current.candidates.some((c) => c.id === candidate.id)) return;
+
+        if (stateRef.current.candidates.length >= MAX_CANDIDATES) return "candidate_limit";
+
         restoreDetails(details);
 
         setState((previous) => {
-          if (previous.candidates.some((c) => c.id === candidate.id)) return previous;
+          if (
+            previous.candidates.some((c) => c.id === candidate.id) ||
+            previous.candidates.length >= MAX_CANDIDATES
+          )
+            return previous;
 
           const candidates = insertAt(previous.candidates, index, candidate);
           const pairs = { ...previous.pairs };
@@ -686,76 +696,61 @@ export function useEvaluations({
     },
     // Writes many accepted answers, across one or more documents, in one update of the working copies.
     // `changes` are { docKey, identity, from?, value, definition }; `from` is an answer saved for an earlier
-    // field type that the new answer replaces. Returns an undo that puts back each answer still holding the
-    // accepted value, so undo never overwrites newer work; null when there was nothing to write.
+    // field type that the new answer replaces. Returns an undo that puts back each field still holding what was
+    // accepted, so undo never overwrites newer work; null when there was nothing to write.
     acceptReferences(changes) {
-      const documents = new Map(stateRef.current.documents.map((d) => [d.key, d]));
-      const applied = changes.filter((change) => documents.has(change.docKey));
+      const documents = new Map(stateRef.current.documents.map((d) => [d.key, d])),
+        accepted = new Map();
 
-      if (!applied.length) return null;
+      for (const change of changes) {
+        if (!documents.has(change.docKey)) continue;
 
-      const entry = (set, identity) => ({
-        reference: set.references[identity],
-        definition: set.definitions[identity],
-        present: identity in set.references,
-      });
+        if (accepted.has(change.docKey)) accepted.get(change.docKey).push(change);
+        else accepted.set(change.docKey, [change]);
+      }
 
-      const previous = applied.map((change) => {
-        const set = documents.get(change.docKey).reference;
+      if (!accepted.size) return null;
 
-        return { change, own: entry(set, change.identity), from: change.from ? entry(set, change.from) : null };
-      });
+      const accept = (set, mine) => {
+        const references = { ...set.references },
+          definitions = { ...set.definitions };
 
-      const write = (update) =>
-        setState((prior) => ({
-          ...prior,
-          documents: prior.documents.map((d) => {
-            const mine = previous.filter(({ change }) => change.docKey === d.key);
+        for (const change of mine) {
+          if (change.from && change.from !== change.identity) {
+            delete references[change.from];
+            delete definitions[change.from];
+          }
 
-            if (!mine.length) return d;
-
-            const references = { ...d.reference.references },
-              definitions = { ...d.reference.definitions };
-
-            for (const item of mine) update(item, references, definitions);
-
-            return { ...d, reference: { references, definitions } };
-          }),
-        }));
-
-      const restore = (references, definitions, identity, saved) => {
-        if (saved.present) {
-          references[identity] = saved.reference;
-          definitions[identity] = saved.definition;
-        } else {
-          delete references[identity];
-          delete definitions[identity];
+          references[change.identity] = change.value;
+          definitions[change.identity] = change.definition;
         }
+
+        return { references, definitions };
       };
 
-      write(({ change }, references, definitions) => {
-        if (change.from && change.from !== change.identity) {
-          delete references[change.from];
-          delete definitions[change.from];
-        }
+      const inverses = new Map();
 
-        references[change.identity] = change.value;
-        definitions[change.identity] = change.definition;
-      });
+      for (const [docKey, mine] of accepted) {
+        const before = documents.get(docKey).reference,
+          inverse = referenceInverse(before, accept(before, mine));
+
+        if (inverse) inverses.set(docKey, inverse);
+      }
+
+      setState((prior) => ({
+        ...prior,
+        documents: prior.documents.map((d) =>
+          accepted.has(d.key) ? { ...d, reference: accept(d.reference, accepted.get(d.key)) } : d,
+        ),
+      }));
 
       return () =>
-        write(({ change, own, from }, references, definitions) => {
-          if (
-            JSON.stringify(references[change.identity]) !== JSON.stringify(change.value) ||
-            JSON.stringify(definitions[change.identity]) !== JSON.stringify(change.definition)
-          )
-            return;
-
-          restore(references, definitions, change.identity, own);
-
-          if (from && change.from !== change.identity && !(change.from in references))
-            restore(references, definitions, change.from, from);
-        });
+        setState((prior) => ({
+          ...prior,
+          documents: prior.documents.map((d) =>
+            inverses.has(d.key) ? { ...d, reference: applyReferenceInverse(d.reference, inverses.get(d.key)) } : d,
+          ),
+        }));
     },
     // Links a renamed Template field to one of this document's saved answers of the same type, or unlinks it.
     // Links are temporary comparison settings: they are never saved with the answer set.
@@ -787,34 +782,17 @@ export function useEvaluations({
 
       if (!document?.base) return null;
 
-      const previous = structuredClone(document.reference),
-        base = document.base;
+      // Covers answers the edits added and saved answers they deleted, so undo removes what the discard brought back.
+      const inverse = referenceInverse(document.reference, document.base),
+        base = structuredClone(document.base);
 
-      updateDocument(docKey, () => ({ reference: structuredClone(base) }));
+      updateDocument(docKey, () => ({ reference: base }));
 
-      // Puts back each answer that still matches the discarded base. An answer edited since the discard
-      // keeps the edit, so undo never overwrites newer work.
-      return () =>
-        updateDocument(docKey, (d) => {
-          const references = { ...d.reference.references },
-            definitions = { ...d.reference.definitions };
-
-          for (const identity of new Set([...Object.keys(previous.references), ...Object.keys(previous.definitions)])) {
-            const unchanged =
-              JSON.stringify(references[identity]) === JSON.stringify(base.references[identity]) &&
-              JSON.stringify(definitions[identity]) === JSON.stringify(base.definitions[identity]);
-
-            if (!unchanged) continue;
-
-            if (identity in previous.references) references[identity] = structuredClone(previous.references[identity]);
-            else delete references[identity];
-
-            if (identity in previous.definitions) definitions[identity] = structuredClone(previous.definitions[identity]);
-            else delete definitions[identity];
-          }
-
-          return { reference: { references, definitions } };
-        });
+      // Puts back each field that still holds the saved answers. A field edited since the discard keeps the edit,
+      // so undo never overwrites newer work.
+      return () => {
+        if (inverse) updateDocument(docKey, (d) => ({ reference: applyReferenceInverse(d.reference, inverse) }));
+      };
     },
     useSavedVersion: applyEntry,
     async loadLatest(docKey) {

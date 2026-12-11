@@ -514,6 +514,50 @@ it("removes a candidate at once and offers undo that restores it", async () => {
   expect(undo).toHaveBeenCalledTimes(1);
 });
 
+it("explains when undo can't restore a removed candidate because the evaluation is full", async () => {
+  const toast = { success: vi.fn(), error: vi.fn() };
+  const undo = vi.fn(() => "candidate_limit");
+  const candidate = { id: "a", revision: 0, model: "alpha", status: "idle", template };
+
+  const evaluation = setup(
+    { mode: "models", candidates: [candidate, { ...candidate, id: "b", model: "beta" }] },
+    [],
+    { toast },
+  );
+
+  evaluation.remove.mockResolvedValue(undo);
+
+  openMenu(2);
+  fireEvent.click(screen.getByRole("button", { name: "Remove candidate" }));
+  await waitFor(() => expect(toast.success).toHaveBeenCalled());
+
+  toast.success.mock.calls[0][1].action.onClick();
+  expect(undo).toHaveBeenCalledTimes(1);
+  expect(toast.error).toHaveBeenCalledWith(
+    "Couldn't restore the removed candidate. An evaluation holds up to 8 candidates.",
+    expect.anything(),
+  );
+});
+
+it("keeps setup candidate rows within the limit when undo would exceed it", async () => {
+  const toast = { success: vi.fn(), error: vi.fn() };
+  setup({ mode: "models", candidates: [] }, [], { toast });
+
+  for (let i = 0; i < 6; i++) fireEvent.click(screen.getByRole("button", { name: "Add model" }));
+  expect(screen.getByLabelText("Candidate 8 model")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Remove candidate 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add model" }));
+  await waitFor(() => expect(toast.success).toHaveBeenCalled());
+
+  act(() => toast.success.mock.calls[0][1].action.onClick());
+  expect(screen.getByLabelText("Candidate 8 model").value).toBe("");
+  expect(screen.queryByLabelText("Candidate 9 model")).toBeNull();
+  expect(toast.error).toHaveBeenCalledWith(
+    "Couldn't restore the removed candidate. An evaluation holds up to 8 candidates.",
+    expect.anything(),
+  );
+});
+
 it("removes a setup candidate row at once, and undo puts the model back in its row", async () => {
   const toast = { success: vi.fn(), error: vi.fn() };
   setup({ mode: "models", candidates: [] }, [], { toast });

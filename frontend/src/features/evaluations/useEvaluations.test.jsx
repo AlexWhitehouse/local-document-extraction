@@ -695,6 +695,78 @@ it("discards answer edits at once, and undo restores them unless they changed si
   expect(current()).toEqual({ verified: true, value: 13 });
 });
 
+it("undo after a discard deletes a saved answer the edits had removed", async () => {
+  const supplier = { id: "supplier", name: "Supplier", data_type: "string" };
+
+  const reference = {
+    version: 1,
+    definitions: { "total:number": template.fields[0], "supplier:string": supplier },
+    references: { "total:number": { verified: true, value: 10 }, "supplier:string": { verified: true, value: "Fenwick" } },
+  };
+
+  overrides["GET /evaluations/documents/evd_a"] = () => Response.json({ document: { id: "evd_a", name: "A", revision: 1 }, reference });
+  const { result } = await initialized({ documents: 0 });
+
+  await act(async () => { await result.current.addSaved([{ id: "evd_a" }]); });
+  const doc = result.current.state.documents[0].key;
+  const set = () => result.current.state.documents[0].reference;
+
+  act(() => result.current.removeReference(doc, "supplier:string"));
+  let undo;
+  act(() => {
+    undo = result.current.discardChanges(doc);
+  });
+  expect(set().references["supplier:string"]).toEqual({ verified: true, value: "Fenwick" });
+
+  act(() => undo());
+  expect(set()).toEqual({
+    definitions: { "total:number": template.fields[0] },
+    references: { "total:number": { verified: true, value: 10 } },
+  });
+});
+
+it("undo after a discard restores exactly one version of a replaced field type and keeps unrelated edits", async () => {
+  const text = { id: "total", name: "Total", data_type: "string" };
+  const supplier = { id: "supplier", name: "Supplier", data_type: "string" };
+
+  const reference = {
+    version: 1,
+    definitions: { "total:string": text },
+    references: { "total:string": { verified: true, value: "ten" } },
+  };
+
+  overrides["GET /evaluations/documents/evd_a"] = () => Response.json({ document: { id: "evd_a", name: "A", revision: 1 }, reference });
+  const { result } = await initialized({ documents: 0 });
+
+  await act(async () => { await result.current.addSaved([{ id: "evd_a" }]); });
+  const doc = result.current.state.documents[0].key;
+  const set = () => result.current.state.documents[0].reference;
+  const total = { verified: true, value: 10 };
+  const name = { verified: true, value: "Fenwick" };
+
+  act(() => result.current.reviewReference(doc, "total:string", "total:number", total, template.fields[0]));
+  let undo;
+  act(() => {
+    undo = result.current.discardChanges(doc);
+  });
+  expect(Object.keys(set().references)).toEqual(["total:string"]);
+
+  // An answer for another field, added after the discard, stays.
+  act(() => result.current.setReference(doc, "supplier:string", name, supplier));
+  act(() => undo());
+  expect(set().references).toEqual({ "supplier:string": name, "total:number": total });
+  expect(set().definitions).toEqual({ "supplier:string": supplier, "total:number": template.fields[0] });
+
+  // The field itself edited after the discard: undo keeps the newer answer and adds no second version.
+  act(() => {
+    undo = result.current.discardChanges(doc);
+  });
+  const edited = { verified: true, value: "eleven" };
+  act(() => result.current.setReference(doc, "total:string", edited, text));
+  act(() => undo());
+  expect(set().references).toEqual({ "total:string": edited, "supplier:string": name });
+});
+
 it("accepts many answers in one update, replaces an earlier field type, and undo keeps newer edits", async () => {
   const text = { id: "total", name: "Total", data_type: "string" };
   const supplier = { id: "supplier", name: "Supplier", data_type: "string" };
@@ -733,6 +805,39 @@ it("accepts many answers in one update, replaces an earlier field type, and undo
   expect(set().references).toEqual({ "total:string": { verified: true, value: "ten" }, "supplier:string": edited });
   expect(set().definitions["total:string"]).toEqual(text);
   expect(result.current.acceptReferences([{ docKey: "gone", identity: "x:string", value: name, definition: supplier }])).toBeNull();
+});
+
+it("undo of a candidate removal stays within the eight-candidate limit", async () => {
+  const hook = renderHook(useTestEvaluations, { initialProps: props });
+  await waitFor(() => expect(hook.result.current.state.setup).toEqual(setup));
+  act(() => {
+    hook.result.current.start("models", Array.from({ length: 8 }, (_, i) => ({ template, model: `m${i}` })));
+  });
+  const removed = hook.result.current.state.candidates[3];
+  let undo;
+  await act(async () => {
+    undo = await hook.result.current.remove(removed.id);
+  });
+  act(() => {
+    hook.result.current.duplicate(hook.result.current.state.candidates[0].id);
+  });
+  expect(hook.result.current.state.candidates).toHaveLength(8);
+
+  let outcome;
+  act(() => {
+    outcome = undo();
+  });
+  expect(outcome).toBe("candidate_limit");
+  expect(hook.result.current.state.candidates).toHaveLength(8);
+  expect(hook.result.current.state.candidates.some((c) => c.id === removed.id)).toBe(false);
+
+  // Below the limit again, the same undo puts the candidate back in its position.
+  await act(() => hook.result.current.remove(hook.result.current.state.candidates[7].id));
+  act(() => {
+    outcome = undo();
+  });
+  expect(outcome).toBeUndefined();
+  expect(hook.result.current.state.candidates[3].id).toBe(removed.id);
 });
 
 it("does not restore a removed candidate after the mode changed", async () => {

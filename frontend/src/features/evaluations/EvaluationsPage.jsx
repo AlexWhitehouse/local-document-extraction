@@ -557,14 +557,16 @@ export function EvaluationsPage({
       ? edit(candidate.id, { [key]: value })
       : patch({ candidates: state.candidates.map((c) => ({ ...c, [key]: value, revision: c.revision + 1 })) });
 
-  // Removes at once; the toast's Undo restores the candidate with its results.
+  // Removes at once; the toast's Undo restores the candidate with its results, within the candidate limit.
   const removeCandidate = async (candidate) => {
     const undo = await evaluation.remove(candidate.id);
 
     if (undo)
       notify("evaluation.removeCandidate", "success", {
         targetName: candidate.model || candidate.template?.name,
-        undo,
+        undo: () => {
+          if (undo() === "candidate_limit") notify("evaluation.restoreCandidate", "failure", { limit: MAX_CANDIDATES });
+        },
       });
   };
 
