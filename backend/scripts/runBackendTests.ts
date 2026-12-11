@@ -1,10 +1,11 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, relative } from "node:path";
+import { backendServicesTests, backendSmokeTest } from "../../scripts/testSuites";
 
-const smokeTest = "localRuntimeSmoke.bun.test.ts";
+const smokeTest = basename(backendSmokeTest);
 
-const servicesTests = "{managedServicesIntegration,installationTransfer,multiMachineIntegration}.bun.test.ts";
+const servicesTests = `{${backendServicesTests.map((path) => basename(path, ".bun.test.ts")).join(",")}}.bun.test.ts`;
 
 export async function backendTestSchemaCache() {
   const directory = await mkdtemp(join(tmpdir(), "backend-test-schema-cache-"));
@@ -32,7 +33,7 @@ export function backendTestCommand({
 
   if (!repeatServices) command.push(`--path-ignore-patterns=**/${servicesTests}`);
 
-  if (smoke === "only") command.push(`src/${smokeTest}`);
+  if (smoke === "only") command.push(relative("backend", backendSmokeTest));
   command.push(...args);
 
   return command;
