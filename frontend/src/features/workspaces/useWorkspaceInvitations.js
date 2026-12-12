@@ -206,7 +206,6 @@ export function useWorkspaceInvitations({
         request(
           `/workspaces/${encodeURIComponent(scope.workspaceId)}/invitations/${encodeURIComponent(invitationId)}`,
           { method: "DELETE" },
-          true,
           false,
         ),
     });

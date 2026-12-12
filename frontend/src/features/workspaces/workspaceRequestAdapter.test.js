@@ -29,7 +29,6 @@ describe("Workspace invitation requests", () => {
     expect(request).toHaveBeenCalledWith(
       "/workspaces/ws_1/invitations/inv%2F1",
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "resend" }) },
-      true,
       false,
     );
   });

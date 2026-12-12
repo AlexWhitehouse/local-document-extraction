@@ -340,7 +340,6 @@ export function useWorkspaceController({
       const data = await request(
         "/workspaces",
         { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name: NEW_WORKSPACE_NAME }) },
-        true,
         false,
       );
 
@@ -415,7 +414,6 @@ export function useWorkspaceController({
       data = await requestRef.current(
         `/workspaces/${encodeURIComponent(targetWorkspaceId)}/api-key`,
         { method: "POST" },
-        true,
         false,
       );
     } catch (error) {
@@ -459,10 +457,10 @@ export function useWorkspaceController({
 
       try {
         // The Workspace request can accept invitations on first sign-in for an invite-only account.
-        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, true, false);
+        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, false);
 
         if (!isCurrent()) return null;
-        const invitationData = await requestRef.current("/invitations", { method: "GET" }, true, false);
+        const invitationData = await requestRef.current("/invitations", { method: "GET" }, false);
 
         if (!isCurrent()) return null;
         const workspaces = Array.isArray(workspaceData?.workspaces) ? workspaceData.workspaces : [];
@@ -567,7 +565,6 @@ export function useWorkspaceController({
       const data = await requestRef.current(
         `/workspaces/${encodeURIComponent(targetWorkspaceId)}/context`,
         { method: "GET", signal: scope.signal },
-        true,
         false,
       );
 
@@ -721,7 +718,6 @@ export function useWorkspaceController({
       const data = await request(
         `/invitations/${encodeURIComponent(invitation.id.trim())}/accept`,
         { method: "POST" },
-        true,
         false,
       );
 
@@ -756,7 +752,6 @@ export function useWorkspaceController({
       await request(
         `/invitations/${encodeURIComponent(invitation.id.trim())}/decline`,
         { method: "POST" },
-        true,
         false,
       );
       applyWorkspaceContextUpdate({ selectedWorkspaceInvitationId: "" });
