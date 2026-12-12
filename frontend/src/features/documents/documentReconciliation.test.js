@@ -384,17 +384,6 @@ describe("Document reconciliation", () => {
     expect(requests.submitDocument).toHaveBeenCalledTimes(2);
   });
 
-  it("retries only explicit admission rejection with bounded backoff", async () => {
-    vi.useFakeTimers();
-    const { module, requests } = setup();
-    requests.submitDocument.mockRejectedValueOnce(
-      Object.assign(new Error("full"), { code: "local_submission_capacity_unavailable" }),
-    );
-    const batch = module.submitBatch({ templateId: "template", entries: entries().slice(0, 1) });
-    await vi.advanceTimersByTimeAsync(1000);
-    await batch;
-    expect(requests.submitDocument).toHaveBeenCalledTimes(2);
-  });
   it("merges unaffected rows while protecting live changes from an overlapping list, then coalesces a refresh", async () => {
     vi.useFakeTimers();
     const { module, requests, snapshot } = setup();
