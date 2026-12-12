@@ -9,6 +9,7 @@ import { createTestLocalApplication as createLocalApplication } from "./testing/
 import type { LocalMailMessage } from "./localMailSink";
 
 const credentials = { email: "ada@example.com", password: "Strong1!" };
+
 const ada = { name: "Ada Lovelace", ...credentials };
 
 function authPost(path: string, body: Record<string, string | undefined>) {
