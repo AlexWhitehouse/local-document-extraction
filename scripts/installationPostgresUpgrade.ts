@@ -3,6 +3,8 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm } from "node:fs/p
 import { join } from "node:path";
 import { postgresEventPublisher } from "../backend/src/installationEvents";
 import { type LocalConfiguration, readLocalConfiguration } from "../backend/src/localConfiguration";
+import { writePrivateFile } from "../backend/src/localConfigurationFile";
+import { hasFilesystemErrorCode } from "../backend/src/localStatePaths";
 import { postgresAdminUser } from "../backend/src/managedPostgresAccess";
 import { createPostgresMaintenanceDatabase, withPostgresDataOperation, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { isJsonObject, isNumber, isString, parseJson } from "../shared/json";
@@ -10,8 +12,7 @@ import { exportInstallationDataUnderLock } from "./installationExport";
 import { askArchivePassphrase } from "./installationRecovery";
 import { createSetupTerminal, setupQuestions } from "./installerConfiguration";
 import {
-  hasSystemErrorCode, parseInstallation, POSTGRES_UPGRADE_INCOMPLETE_FILE, runApplicationCommand,
-  UPGRADE_INCOMPLETE_FILE, writePrivateFile, type Installation,
+  parseInstallation, POSTGRES_UPGRADE_INCOMPLETE_FILE, runApplicationCommand, UPGRADE_INCOMPLETE_FILE, type Installation,
 } from "./manageInstallation";
 import { installManagedBinaries, MANAGED_POSTGRES_MAJOR, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { stopManagedServices } from "./managedServiceProcesses";
@@ -41,7 +42,7 @@ function upgradePaths(root: string, state: string) {
 
 async function entry(path: string) {
   return await lstat(path).catch((error) => {
-    if (!hasSystemErrorCode(error, "ENOENT")) throw error;
+    if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
 
     return undefined;
   });

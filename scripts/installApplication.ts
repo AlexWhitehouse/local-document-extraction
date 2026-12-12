@@ -1,5 +1,6 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
-import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
+import { parseConfigurationValues, renderInstallerConfiguration, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { hasFilesystemErrorCode } from "../backend/src/localStatePaths";
 import { machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { createPostgresMaintenanceDatabase, withPostgresDataOperation } from "../backend/src/postgresConnection";
 import { resetPostgresApplicationPassword, verifyKitlessRecovery } from "../backend/src/postgresInstallationRecovery";
@@ -36,7 +37,6 @@ import { hasPendingMachineJoin, pendingMachineJoinDirectory } from "./pendingMac
 import {
   applicationEnvironment,
   checkInstallationPrerequisites,
-  hasSystemErrorCode,
   parseInstallation,
   POSTGRES_UPGRADE_INCOMPLETE_FILE,
   privateDirectory,
@@ -47,7 +47,6 @@ import {
   stopInstallation,
   UPGRADE_INCOMPLETE_FILE,
   withManagementLock,
-  writePrivateFile,
   type Installation,
 } from "./manageInstallation";
 
@@ -186,7 +185,7 @@ async function installPrepared(
 
   for (const marker of ["data/better-auth-secret", "secrets/model-gateway.key"]) {
     const legacySecret = await lstat(join(state, marker)).catch((error) => {
-      if (!hasSystemErrorCode(error, "ENOENT")) throw error;
+      if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
     });
 
     if (legacySecret) {
