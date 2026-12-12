@@ -196,18 +196,6 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
         input.jobId, input.attempt, input.claimedAt, input.model?.modelName ?? null,
         input.model?.route ?? null, input.model?.configurationRevision ?? null, input.claimToken ?? null,
       )),
-    recordExtractionJobModel: (input: {
-      jobId: string;
-      attempt: number;
-      modelName: string;
-      route: string;
-      configurationRevision?: number;
-    }) =>
-      transaction(async (db) => await db.run(
-        `UPDATE jobs SET model_name = $3, model_gateway_route = $4, model_configuration_revision = $5
-         WHERE id = $1 AND status = 'processing' AND current_attempt = $2`,
-        input.jobId, input.attempt, input.modelName, input.route, input.configurationRevision ?? null,
-      ) > 0),
     completeExtractionJob: (input: {
       jobId: string;
       attempt: number;

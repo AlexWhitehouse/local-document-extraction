@@ -91,7 +91,6 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
   const { transaction, read } = workspace;
 
   return {
-    getDocumentRoutings: (jobIds: readonly string[]) => read((db) => readPostgresRoutings(db, jobIds)),
     getDocumentRouting: (jobId: string) => read((db) => readRouting(db, jobId)),
     getRoutingCandidates: (tags: string[]) => read((db) => readCandidates(db, tags)),
     claimRoutingRound: (input: Parameters<DocumentProcessingStore["claimRoutingRound"]>[0]) =>

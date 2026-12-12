@@ -166,8 +166,9 @@ test("PostgreSQL completion persists results and typed search values for the acc
     jobId, sourceFileKey: "source.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1,
     submittedAt, templateId, templateVersion: 1,
   });
-  await jobs.claimExtractionJobForProcessing({ jobId, attempt: 1, claimedAt: submittedAt });
-  expect(await jobs.recordExtractionJobModel({ jobId, attempt: 1, modelName: "model", route: "/chat", configurationRevision: 4 })).toBe(true);
+  await jobs.claimExtractionJobForProcessing({
+    jobId, attempt: 1, claimedAt: submittedAt, model: { modelName: "model", route: "/chat", configurationRevision: 4 },
+  });
 
   const input: Parameters<typeof jobs.completeExtractionJob>[0] = {
     jobId, attempt: 1, completedAt, modelName: "model", route: "/chat",
