@@ -24,6 +24,10 @@ export function clientHost(uri) {
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+export function isLoopbackHost(hostname) {
+  return LOOPBACK_HOSTS.has(hostname);
+}
+
 // Where Studio sends the authorization result. The server reads it from the signed request,
 // so unlike the app's name and website it is the address that actually receives access.
 export function callbackDestination(uri) {
