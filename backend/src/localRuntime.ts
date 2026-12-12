@@ -8,12 +8,7 @@ export async function ensureLocalStateDirectories(stateDirectory: string): Promi
   // Restrict the root first: existing databases and captured action links must
   // also be protected when upgrading an installation made with a broad umask.
   await ensurePrivateStateDirectory(stateDirectory, { recursive: true });
-
-  for (const directory of [
-    "data",
-  ]) {
-    await ensurePrivateStateDirectory(resolve(stateDirectory, directory));
-  }
+  await ensurePrivateStateDirectory(resolve(stateDirectory, "data"));
 }
 
 export function createLocalRuntimeFetchHandler({

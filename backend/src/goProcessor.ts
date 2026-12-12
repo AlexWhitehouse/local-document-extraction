@@ -47,13 +47,10 @@ export async function startGoProcessor(
   const artifactMiB = Math.max(96, Math.min(4096, Math.floor(filesystem.bavail * filesystem.bsize / (4 * 1024 * 1024))));
 
   const temporaryRoot = join(options.stateDirectory, SOURCE_ACTIVE_DIRECTORY, "go");
-  await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
 
   const launch = async () => {
     await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
     const cacheDirectory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-pages-`));
-
-
     const child = Bun.spawn([binary], {
       env: {
         GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS,
@@ -145,7 +142,6 @@ export async function startGoProcessor(
       if (hasFilesystemErrorCode(error, "ESRCH")) await rm(join(temporaryRoot, entry.name), { recursive: true, force: true });
     }
   }
-
 
   return {
     run: async (context: GoProcessingContext) => {
