@@ -1,7 +1,7 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Button } from "../ui/Button.jsx";
 import { StateNotice } from "../ui/States.jsx";
-import { useDocumentOriginal } from "./documentViewing";
+import { createPreviewRequest } from "./previewRequest.js";
 
 // Only these types reach the viewer. A PDF iframe must never receive another type, because an
 // object URL is same-origin and would otherwise render arbitrary content inside the app.
@@ -26,7 +26,7 @@ const AVAILABILITY_COPY = {
 };
 
 export function SourceFilePreview({ document: job, loadOriginal }) {
-  const original = useDocumentOriginal({ documentId: job.job_id, enabled: true, loadOriginal });
+  const original = useDocumentOriginal(job.job_id, loadOriginal);
   const pages = Number(job.source_file_page_count);
 
   const typeLabel =
@@ -113,4 +113,43 @@ function AvailabilityNotice({ status, onRetry }) {
       }
     />
   );
+}
+
+/** Maps retrieval failures to the Document pane's availability states. */
+function originalAvailability(error) {
+  if (error?.code === "source_not_retained") return "not_retained";
+
+  if (error?.code === "source_missing") return "missing";
+
+  return "unavailable";
+}
+
+/**
+ * Loads a retained original into memory for preview. The request is aborted and the object URL
+ * revoked when the Document changes or the pane closes, so nothing outlives the pane.
+ */
+function useDocumentOriginal(documentId, loadOriginal) {
+  const [attempt, setAttempt] = useState(0);
+  const [state, setState] = useState({ key: "", status: "idle", url: "", mimeType: "" });
+  const key = documentId ? `${documentId}:${attempt}` : "";
+
+  useEffect(() => {
+    if (!key) return undefined;
+
+    const preview = createPreviewRequest({
+      readBlob: ({ blob }) => blob,
+      onReady: (url, blob) => setState({ key, status: "ready", url, mimeType: blob.type }),
+      onError: (error) => setState({ key, status: originalAvailability(error), url: "", mimeType: "" }),
+    });
+
+    setState({ key, status: "loading", url: "", mimeType: "" });
+    loadOriginal(documentId, { signal: preview.signal }).then(preview.resolve, preview.reject);
+
+    return preview.cleanup;
+  }, [documentId, key, loadOriginal]);
+
+  const retry = useCallback(() => setAttempt((value) => value + 1), []);
+  const visible = state.key === key ? state : { status: key ? "loading" : "idle", url: "", mimeType: "" };
+
+  return { ...visible, retry };
 }

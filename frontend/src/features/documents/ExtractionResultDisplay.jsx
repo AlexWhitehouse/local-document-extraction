@@ -3,13 +3,10 @@ import React from "react";
 import { ScrollArea } from "../layout/ScrollArea.jsx";
 import { DataTable } from "../ui/DataTable.jsx";
 
-const LIVE_DOCUMENT_STATUSES = new Set(["queued", "processing"]);
-
 const MAX_FAILURE_REASON_LENGTH = 300;
 
 export function ExtractionJobStatusDisplay({ job }) {
   const isFailure = job.status === "failed";
-  const isProcessing = LIVE_DOCUMENT_STATUSES.has(job.status);
   const isHeld = job.status === "awaiting_template";
   const failureReason = isFailure ? displayableFailureReason(job.error_message) : "";
 
@@ -19,11 +16,9 @@ export function ExtractionJobStatusDisplay({ job }) {
       ? "Choosing a template"
       : isFailure
         ? "Extraction failed"
-        : job.status === "queued"
-          ? "This document is queued…"
-          : isProcessing
-            ? "This document is processing…"
-            : "This document is queued…";
+        : job.status === "processing"
+          ? "This document is processing…"
+          : "This document is queued…";
 
   const isTerminal = isFailure || isHeld;
   const currentAttempt = Number(job.current_attempt || 0);
@@ -141,12 +136,8 @@ function isStructuredResult(result) {
   return (
     result.data_type === "array<object>" ||
     isTableAnswer(result.answer) ||
-    (Array.isArray(result.answer) && result.answer.length > 0 && result.answer.every(isPlainObject))
+    (Array.isArray(result.answer) && result.answer.length > 0 && result.answer.every(isJsonObject))
   );
-}
-
-function isPlainObject(value) {
-  return isJsonObject(value);
 }
 
 function ResultConfidence({ value }) {
@@ -173,7 +164,7 @@ function renderAnswer(answer) {
       return <p className="muted">No rows returned.</p>;
     }
 
-    if (answer.every(isPlainObject)) {
+    if (answer.every(isJsonObject)) {
       const keys = [...new Set(answer.flatMap((row) => Object.keys(row)))];
 
       return <StructuredTable columns={keys.map((key) => ({ key, heading: key }))} rows={answer} />;
@@ -204,7 +195,7 @@ function renderAnswer(answer) {
     return <StructuredTable columns={columns} rows={answer.rows} />;
   }
 
-  if (Array.isArray(answer) || isJsonObject(answer)) {
+  if (isJsonObject(answer)) {
     const entries = Object.entries(answer);
 
     if (!entries.length) {
@@ -264,12 +255,7 @@ function formatAnswerValue(value) {
 }
 
 function isTableAnswer(value) {
-  return (
-    Boolean(value) &&
-    (Array.isArray(value) || isJsonObject(value)) &&
-    Array.isArray(value.columns) &&
-    Array.isArray(value.rows)
-  );
+  return isJsonObject(value) && Array.isArray(value.columns) && Array.isArray(value.rows);
 }
 
 // Confidence bands on the shared tone vocabulary: above 90% success, 80 to 90% warning, below 80% danger.
