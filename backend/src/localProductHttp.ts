@@ -161,7 +161,6 @@ export async function handleTemplateRequest({
 
       const updated = await updateWorkspaceTemplate(store, templateId, patch);
 
-      if (!updated) throw templateNotFound();
       productAnalytics?.record({
         type: "template_updated",
         workspaceId: workspace.id,

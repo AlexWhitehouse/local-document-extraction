@@ -75,6 +75,15 @@ export async function handleWorkspaceModelConfiguration(input: {
           return Response.json(publicModelConfiguration(record, workspaceId, canManage, vault), { status, headers });
         };
 
+        const announceChange = (occurredAt: string) => {
+          input.onModelConfigurationChanged?.(workspaceId);
+          input.liveUpdateHub?.broadcastWorkspaceContextInvalidation({
+            workspaceId,
+            reason: "model_configuration_changed",
+            occurredAt,
+          });
+        };
+
         if (request.method === "GET") return represent(await read());
         const ifMatch = request.headers.get("if-match");
         const ifNoneMatch = request.headers.get("if-none-match");
@@ -90,12 +99,7 @@ export async function handleWorkspaceModelConfiguration(input: {
           const cleared = await configuration.clear(current.revision, input.delegation?.receipt);
 
           if (!cleared) throw failedCondition();
-          input.onModelConfigurationChanged?.(workspaceId);
-          input.liveUpdateHub?.broadcastWorkspaceContextInvalidation({
-            workspaceId,
-            reason: "model_configuration_changed",
-            occurredAt: new Date().toISOString(),
-          });
+          announceChange(new Date().toISOString());
 
           return new Response(null, { status: 204, headers: noStore });
         }
@@ -166,12 +170,7 @@ export async function handleWorkspaceModelConfiguration(input: {
         const saved = await configuration.put(update, input.delegation?.receipt);
 
         if (!saved) throw failedCondition();
-        input.onModelConfigurationChanged?.(workspaceId);
-        input.liveUpdateHub?.broadcastWorkspaceContextInvalidation({
-          workspaceId,
-          reason: "model_configuration_changed",
-          occurredAt: saved.updated_at,
-        });
+        announceChange(saved.updated_at);
 
         return represent(saved, creating ? 201 : 200);
       },

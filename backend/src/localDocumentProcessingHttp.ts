@@ -109,12 +109,7 @@ export async function handleDocumentProcessingRequest({
         if (!packetId && request.method === "GET") {
           const cursorRaw = new URL(request.url).searchParams.get("cursor");
 
-          let cursor:
-            | {
-                createdAt: string;
-                packetId: string;
-              }
-            | undefined;
+          let cursor: { createdAt: string; packetId: string } | undefined;
 
           if (cursorRaw) {
             try {
@@ -168,7 +163,6 @@ export async function handleDocumentProcessingRequest({
 
           const render = () => withPacketSourceAdmission(() => withPacketFile(product, source, workspace.id, signal,
             (file) => renderPdfPagePreview(file, page, signal)));
-
 
           const preview = await product.sourceFileStore.cachedFile({
             workspaceId: workspace.id, identity: `preview:${cache.etag}`,
@@ -297,13 +291,11 @@ export async function handleDocumentProcessingRequest({
               return removed;
             });
 
-            if (!deleted) throw new HttpError(404, "not_found", "Packet not found");
-
             for (const source of deleted.sources) {
-              if (source.retained_object_key && !product.sourceObjects) continue;
-
-              if (source.retained_object_key)
-                await product.sourceObjects!.manifest.markDeleting({ objectKey: source.retained_object_key, workspaceId: workspace.id });
+              if (source.retained_object_key) {
+                if (!product.sourceObjects) continue;
+                await product.sourceObjects.manifest.markDeleting({ objectKey: source.retained_object_key, workspaceId: workspace.id });
+              }
 
               try {
                 await product.sourceFileStore.delete(source.source_file_key, workspace.id);
@@ -352,12 +344,7 @@ export async function handleDocumentProcessingRequest({
 
         if (signal.aborted) return errorResponse(499, "document_processing_cancelled", "Request cancelled", noStore);
 
-        return errorResponse(
-          500,
-          "document_processing_failed",
-          "The document operation could not be completed",
-          noStore,
-        );
+        return errorResponse(500, "document_processing_failed", "The document operation could not be completed", noStore);
       }
     },
     { sessionOnly },

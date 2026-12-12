@@ -10,8 +10,6 @@ import {
   createWorkspaceCredentialVault,
 } from "./workspaceModelConfiguration";
 
-const noStore = { "cache-control": "no-store" };
-
 const SEGMENT_TYPE = /^[a-z_]{1,32}$/;
 
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
@@ -125,24 +123,23 @@ export async function handleSearchInterpretation({
 
       if (signal.aborted) throw new ExtractionCancelledError("Search interpretation cancelled");
 
-      return Response.json({ interpretation }, { headers: noStore });
+      return Response.json({ interpretation });
     } catch (error) {
-      if (cancelled.aborted) return errorResponse(499, "request_cancelled", "The request was cancelled.", noStore);
+      if (cancelled.aborted) return errorResponse(499, "request_cancelled", "The request was cancelled.");
 
       if (deadline.aborted || error instanceof ExtractionCancelledError)
         return errorResponse(
           502,
           "search_interpretation_failed",
           "The configured model didn't respond in time. Try again.",
-          noStore,
         );
 
-      if (error instanceof HttpError) return httpErrorResponse(error, noStore);
+      if (error instanceof HttpError) return httpErrorResponse(error);
 
       if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-        return errorResponse(502, "search_interpretation_failed", "The configured model couldn't interpret this request.", noStore);
+        return errorResponse(502, "search_interpretation_failed", "The configured model couldn't interpret this request.");
 
-      return errorResponse(500, "search_interpretation_failed", "The request couldn't be interpreted.", noStore);
+      return errorResponse(500, "search_interpretation_failed", "The request couldn't be interpreted.");
     }
   });
 
