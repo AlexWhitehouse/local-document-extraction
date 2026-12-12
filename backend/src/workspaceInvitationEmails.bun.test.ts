@@ -1,5 +1,6 @@
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime } from "bun:test";
+import { fixtureTest as test, onFixtureTestFinished } from "./testing/fixtureTest";
 import { createLocalAuth } from "./localAuth";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import { createLocalWorkspaceControl, invitationEmailResendPolicy } from "./localWorkspaceControl";
@@ -12,44 +13,30 @@ import { createLocalProductAnalytics } from "./localProductAnalytics";
 
 const origin = "http://localhost:8787";
 
-test("only resends use the three-resend quota, including failed resends", () => {
-  const attemptedAt = "2026-07-10T12:00:00.000Z";
-  const now = Date.parse(attemptedAt);
-  const creation = { trigger: "create", outcome: "captured", attempted_at: attemptedAt } as const;
-  const failedResend = { trigger: "resend", outcome: "failed", attempted_at: attemptedAt } as const;
+test("resend policy: only resends use the three-resend quota, the cooldown is ten minutes, and rate-limited attempts count for neither", () => {
+  const at = (time: string) => `2026-07-10T${time}:00.000Z`;
+  const creation = { trigger: "create", outcome: "captured", attempted_at: at("12:00") } as const;
+  const failedResend = { trigger: "resend", outcome: "failed", attempted_at: at("12:00") } as const;
 
-  expect(invitationEmailResendPolicy([creation, failedResend, failedResend], now).remainingResends).toBe(1);
-  expect(invitationEmailResendPolicy([creation, failedResend, failedResend, failedResend], now)).toEqual({
+  expect(invitationEmailResendPolicy([creation, failedResend, failedResend], Date.parse(at("12:00"))).remainingResends).toBe(1);
+  expect(invitationEmailResendPolicy([creation, failedResend, failedResend, failedResend], Date.parse(at("12:00")))).toEqual({
     remainingResends: 0,
     availableAt: null,
   });
-});
 
-test("the cooldown ends exactly ten minutes after the latest attempt", () => {
-  const attempts = [
-    { trigger: "resend", outcome: "failed", attempted_at: "2026-07-10T12:00:00.000Z" },
-    { trigger: "create", outcome: "captured", attempted_at: "2026-07-10T11:00:00.000Z" },
-  ] as const;
+  const cooling = [failedResend, { ...creation, attempted_at: at("11:00") }];
+  const cooldownEnd = Date.parse(at("12:10"));
 
-  const cooldownEnd = Date.parse("2026-07-10T12:10:00.000Z");
+  expect(invitationEmailResendPolicy(cooling, cooldownEnd - 1)).toEqual({ remainingResends: 2, availableAt: cooldownEnd });
+  expect(invitationEmailResendPolicy(cooling, cooldownEnd)).toEqual({ remainingResends: 2, availableAt: null });
 
-  expect(invitationEmailResendPolicy(attempts, cooldownEnd - 1)).toEqual({ remainingResends: 2, availableAt: cooldownEnd });
-  expect(invitationEmailResendPolicy(attempts, cooldownEnd)).toEqual({ remainingResends: 2, availableAt: null });
-});
-
-test("rate-limited attempts neither use a resend nor extend the cooldown", () => {
-  const attemptedAt = "2026-07-10T12:10:00.000Z";
-
-  const attempts = [
-    { trigger: "create", outcome: "captured", attempted_at: "2026-07-10T12:00:00.000Z" },
-    { trigger: "resend", outcome: "rate_limited", attempted_at: attemptedAt },
-  ] as const;
-
-  expect(invitationEmailResendPolicy(attempts, Date.parse(attemptedAt))).toEqual({ remainingResends: 3, availableAt: null });
+  const limited = [creation, { trigger: "resend", outcome: "rate_limited", attempted_at: at("12:10") } as const];
+  expect(invitationEmailResendPolicy(limited, cooldownEnd)).toEqual({ remainingResends: 3, availableAt: null });
 });
 
 async function fixture(mailSink?: LocalMailSink, provider: "local" | "cloudflare" = "local") {
   const database = await createTestControlDatabase();
+  onFixtureTestFinished(() => database.close());
   const messages: LocalMailMessage[] = [];
   const sink = mailSink ?? { capture: async (message: LocalMailMessage) => { messages.push(message); } };
   const auth = await createLocalAuth({ pool: database.pool, baseURL: origin, mailSink: sink, requireEmailVerification: false, secret: "01234567890123456789012345678901" });
@@ -81,32 +68,26 @@ test("create captures invitation mail with the emailed action URL and an inviter
     logger: { info() {} },
   }));
 
-  try {
-    const response = await app.request("", { email: app.value.email });
-    expect(response.status).toBe(201);
-    const invitation = await response.json();
-    expect(invitation.email_delivery.status).toBe("captured");
-    expect(new URL(invitation.invite_url).searchParams.has("auth")).toBe(false);
-    const [record] = captured;
-    expect(record?.type).toBe("workspace_invitation");
-    expect(record?.action_url).toBe(`${invitation.invite_url}&auth=signup`);
-    expect(invitation.email_last_sent_at).toBeString();
-    expect(invitation.email_resends_remaining).toBe(3);
-  } finally {
-    await app.database.close();
-  }
+  const response = await app.request("", { email: app.value.email });
+  expect(response.status).toBe(201);
+  const invitation = await response.json();
+  expect(invitation.email_delivery.status).toBe("captured");
+  expect(new URL(invitation.invite_url).searchParams.has("auth")).toBe(false);
+  const [record] = captured;
+  expect(record?.type).toBe("workspace_invitation");
+  expect(record?.action_url).toBe(`${invitation.invite_url}&auth=signup`);
+  expect(invitation.email_last_sent_at).toBeString();
+  expect(invitation.email_resends_remaining).toBe(3);
 });
 
 test("Cloudflare failure retains the invitation and reports failed", async () => {
   const sink = createCloudflareMailSink({ accountId: "a".repeat(32), apiToken: "test-token", fetcher: async () => new Response(null, { status: 503 }) });
   const app = await fixture(sink, "cloudflare");
 
-  try {
-    const response = await app.request("", { email: app.value.email });
-    expect(response.status).toBe(201);
-    expect(await response.json()).toMatchObject({ email_delivery: { status: "failed" }, email_last_sent_at: null });
-    expect(await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId })).toHaveLength(1);
-  } finally { await app.database.close(); }
+  const response = await app.request("", { email: app.value.email });
+  expect(response.status).toBe(201);
+  expect(await response.json()).toMatchObject({ email_delivery: { status: "failed" }, email_last_sent_at: null });
+  expect(await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId })).toHaveLength(1);
 });
 
 test("Workspace cap skips create mail and returns 429 on resend without refreshing expiry", async () => {
@@ -134,69 +115,61 @@ test("Workspace cap skips create mail and returns 429 on resend without refreshi
     expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
   } finally {
     setSystemTime();
-    await app.database.close();
   }
 });
 
 test("resends enforce cooldown and maximum, include expired pending invitations, and refresh expiry", async () => {
   const app = await fixture();
+  const invitation = await app.emails.create(app.value);
+  await expect(app.resend(invitation.id)).rejects.toBeInstanceOf(InvitationEmailRateLimitError);
+  await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", invitation.id);
+  expect((await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId }))[0]?.expired).toBe(true);
 
-  try {
-    const invitation = await app.emails.create(app.value);
-    await expect(app.resend(invitation.id)).rejects.toBeInstanceOf(InvitationEmailRateLimitError);
-    await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", invitation.id);
-    expect((await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId }))[0]?.expired).toBe(true);
+  for (let index = 0; index < 3; index++) {
+    await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", new Date(Date.now() - 11 * 60000).toISOString());
+    const resent = await app.resend(invitation.id);
+    expect(Date.parse(resent.expires_at)).toBeGreaterThan(Date.now() + 6.99 * 86400000);
+    expect(resent.expired).toBe(false);
+    expect(resent.email_resends_remaining).toBe(2 - index);
+  }
 
-    for (let index = 0; index < 3; index++) {
-      await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", new Date(Date.now() - 11 * 60000).toISOString());
-      const resent = await app.resend(invitation.id);
-      expect(Date.parse(resent.expires_at)).toBeGreaterThan(Date.now() + 6.99 * 86400000);
-      expect(resent.expired).toBe(false);
-      expect(resent.email_resends_remaining).toBe(2 - index);
-    }
-
-    const response = await app.request(`/${invitation.id}`, { action: "resend" });
-    expect(response.status).toBe(429);
-    expect(await response.json()).toMatchObject({ error: { retry_after_seconds: null } });
-    expect(app.messages).toHaveLength(4);
-  } finally { await app.database.close(); }
+  const response = await app.request(`/${invitation.id}`, { action: "resend" });
+  expect(response.status).toBe(429);
+  expect(await response.json()).toMatchObject({ error: { retry_after_seconds: null } });
+  expect(app.messages).toHaveLength(4);
 });
 
 test("replacement cancels expired pending invitations and unknown resend actions are rejected", async () => {
   const app = await fixture();
 
-  try {
-    const previous = await app.emails.create(app.value);
-    await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", previous.id);
-    const replacement = await app.emails.create(app.value);
-    expect(replacement.id).not.toBe(previous.id);
-    expect((await app.database.admin.get<{ status: string }>("SELECT status FROM workspace_invitations WHERE id = $1", previous.id))?.status).toBe("cancelled");
-    expect((await app.request(`/${previous.id}`, { action: "resend" })).status).toBe(404);
-    expect((await app.request(`/${replacement.id}`, { action: "unknown" })).status).toBe(400);
-    await expect(app.emails.create(app.value)).rejects.toMatchObject({ code: "invite_exists" });
-  } finally { await app.database.close(); }
+  const previous = await app.emails.create(app.value);
+  await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", previous.id);
+  const replacement = await app.emails.create(app.value);
+  expect(replacement.id).not.toBe(previous.id);
+  expect((await app.database.admin.get<{ status: string }>("SELECT status FROM workspace_invitations WHERE id = $1", previous.id))?.status).toBe("cancelled");
+  expect((await app.request(`/${previous.id}`, { action: "resend" })).status).toBe(404);
+  expect((await app.request(`/${replacement.id}`, { action: "unknown" })).status).toBe(400);
+  await expect(app.emails.create(app.value)).rejects.toMatchObject({ code: "invite_exists" });
 });
 
 test("existing accounts get sign-in links, templates escape hostile content and keep a fixed subject", async () => {
   const app = await fixture();
 
-  try {
-    await app.auth.handler(new Request(`${origin}/api/auth/sign-up/email`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Existing", email: "existing@example.com", password: "Strong1!" }),
-    }));
-    const invitation = await app.emails.create({ ...app.value, email: "existing@example.com" });
-    expect(app.messages[0]?.text).toContain(`${invitation.invite_url}&auth=signin`);
-    expect(app.messages[0]?.text).toContain("Sign in to accept.");
-    const content = renderWorkspaceInvitationEmail({ workspaceName: '<img src="https://evil.example">', inviterName: "A".repeat(100), inviterEmail: "owner@example.com", email: "new@example.com", role: "admin", expiresAt: "2030-01-02T03:04:00.000Z", url: `${origin}/invitations/example?email=new%40example.com&auth=signup`, existingAccount: false });
-    expect(content.subject).toBe("You've been invited to a Workspace on Document Extraction");
-    expect(content.html).toContain("&lt;img src=&quot;https://evil.example&quot;&gt;");
-    expect(content.html).not.toContain('<img src="https://evil.example">');
-    expect(content.text.match(/https?:\/\/\S+/)?.[0]).toContain("/invitations/example?");
-    expect(content.text).toContain("2 January 2030 at 03:04 UTC");
-    expect(content.text).toContain("A".repeat(80) + "…");
-    expect(content.text).toContain("Create an account with this email address to accept.");
-  } finally { await app.database.close(); }
+  await app.auth.handler(new Request(`${origin}/api/auth/sign-up/email`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Existing", email: "existing@example.com", password: "Strong1!" }),
+  }));
+  const invitation = await app.emails.create({ ...app.value, email: "existing@example.com" });
+  expect(app.messages[0]?.text).toContain(`${invitation.invite_url}&auth=signin`);
+  expect(app.messages[0]?.text).toContain("Sign in to accept.");
+  const content = renderWorkspaceInvitationEmail({ workspaceName: '<img src="https://evil.example">', inviterName: "A".repeat(100), inviterEmail: "owner@example.com", email: "new@example.com", role: "admin", expiresAt: "2030-01-02T03:04:00.000Z", url: `${origin}/invitations/example?email=new%40example.com&auth=signup`, existingAccount: false });
+  expect(content.subject).toBe("You've been invited to a Workspace on Document Extraction");
+  expect(content.html).toContain("&lt;img src=&quot;https://evil.example&quot;&gt;");
+  expect(content.html).not.toContain('<img src="https://evil.example">');
+  expect(content.text.match(/https?:\/\/\S+/)?.[0]).toContain("/invitations/example?");
+  expect(content.text).toContain("2 January 2030 at 03:04 UTC");
+  expect(content.text).toContain("A".repeat(80) + "…");
+  expect(content.text).toContain("Create an account with this email address to accept.");
 });
 
 test.each([false, true])("invitation copy includes the recipient once for existingAccount=%s", (existingAccount) => {
@@ -226,127 +199,113 @@ test("invitation analytics serializes only approved fields", async () => {
   const analytics = createLocalProductAnalytics({ appendWorkspace: async (_workspaceId, events) => { lines.push(...events); } });
   app.emails.setAnalytics(analytics);
 
-  try {
-    await app.emails.create(app.value);
-    await analytics.flush();
-    expect(JSON.parse(lines.join("").trim())).toMatchObject({ type: "workspace_invitation_email_sent", workspace_id: app.value.workspaceId, trigger: "create", provider: "local" });
-    expect(lines.join("")).not.toContain("@example.com");
-    expect(lines.join("")).not.toContain("Owner");
-  } finally { await app.database.close(); }
+  await app.emails.create(app.value);
+  await analytics.flush();
+  expect(JSON.parse(lines.join("").trim())).toMatchObject({ type: "workspace_invitation_email_sent", workspace_id: app.value.workspaceId, trigger: "create", provider: "local" });
+  expect(lines.join("")).not.toContain("@example.com");
+  expect(lines.join("")).not.toContain("Owner");
 });
 
 test("an expired invitation cannot be resent alongside a newer active invitation", async () => {
   const app = await fixture();
 
-  try {
-    const previous = await app.emails.create(app.value);
-    await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", previous.id);
-    await app.emails.create(app.value);
-    // Older databases can contain both pending rows from before replacement cancelled expired rows.
-    await app.database.admin.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", previous.id);
-    await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = '2000-01-01T00:00:00.000Z'");
-    expect((await app.request(`/${previous.id}`, { action: "resend" })).status).toBe(409);
-    expect(app.messages).toHaveLength(2);
-  } finally { await app.database.close(); }
+  const previous = await app.emails.create(app.value);
+  await app.database.admin.run("UPDATE workspace_invitations SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = $1", previous.id);
+  await app.emails.create(app.value);
+  // Older databases can contain both pending rows from before replacement cancelled expired rows.
+  await app.database.admin.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", previous.id);
+  await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = '2000-01-01T00:00:00.000Z'");
+  expect((await app.request(`/${previous.id}`, { action: "resend" })).status).toBe(409);
+  expect(app.messages).toHaveLength(2);
 });
 
 test("actor quota spans Workspaces and expires after 24 hours", async () => {
   const app = await fixture();
 
-  try {
-    for (let workspaceIndex = 0; workspaceIndex < 3; workspaceIndex++) {
-      const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
-      const count = workspaceIndex === 2 ? 10 : 20;
+  for (let workspaceIndex = 0; workspaceIndex < 3; workspaceIndex++) {
+    const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
+    const count = workspaceIndex === 2 ? 10 : 20;
 
-      for (let index = 0; index < count; index++) {
-        const invitation = await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id, email: `person${index}@example.com` });
-        expect(invitation.email_delivery.status).toBe("captured");
-      }
+    for (let index = 0; index < count; index++) {
+      const invitation = await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id, email: `person${index}@example.com` });
+      expect(invitation.email_delivery.status).toBe("captured");
     }
+  }
 
-    const invitation = await app.emails.create(app.value);
-    expect(invitation.email_delivery.status).toBe("rate_limited");
-    expect(app.messages).toHaveLength(50);
-    const response = await app.request(`/${invitation.id}`, { action: "resend" });
-    expect(response.status).toBe(429);
-    expect(await response.json()).toMatchObject({ error: { retry_after_seconds: expect.any(Number) } });
-    expect(response.headers.get("Retry-After")).toBeString();
-    expect((await app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, 0)).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
-    await app.database.admin.run("UPDATE actor_invitation_email_quota SET attempted_at = '2000' || substring(attempted_at FROM 5)");
-    expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
-  } finally { await app.database.close(); }
+  const invitation = await app.emails.create(app.value);
+  expect(invitation.email_delivery.status).toBe("rate_limited");
+  expect(app.messages).toHaveLength(50);
+  const response = await app.request(`/${invitation.id}`, { action: "resend" });
+  expect(response.status).toBe(429);
+  expect(await response.json()).toMatchObject({ error: { retry_after_seconds: expect.any(Number) } });
+  expect(response.headers.get("Retry-After")).toBeString();
+  expect((await app.control.invitationEmailAttempts(invitation.id, app.value.workspaceId, 0)).every((attempt) => attempt.actor_user_id === app.value.inviterUserId)).toBe(true);
+  await app.database.admin.run("UPDATE actor_invitation_email_quota SET attempted_at = '2000' || substring(attempted_at FROM 5)");
+  expect((await app.resend(invitation.id)).email_delivery.status).toBe("captured");
 });
 
 test("attempt lookup retains invitation history but bounds Workspace history", async () => {
   const app = await fixture();
 
-  try {
-    const own = await app.emails.create(app.value);
-    const other = await app.emails.create({ ...app.value, email: "other@example.com" });
-    const cutoff = Date.parse("2000-01-01T00:00:00.000Z");
-    await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", new Date(cutoff).toISOString());
+  const own = await app.emails.create(app.value);
+  const other = await app.emails.create({ ...app.value, email: "other@example.com" });
+  const cutoff = Date.parse("2000-01-01T00:00:00.000Z");
+  await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", new Date(cutoff).toISOString());
 
-    const attempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff);
-    expect(attempts.map((attempt) => attempt.invitation_id)).toEqual([own.id]);
-    const earlierAttempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff - 1);
-    expect(earlierAttempts.map((attempt) => attempt.invitation_id)).toContain(other.id);
-  } finally { await app.database.close(); }
+  const attempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff);
+  expect(attempts.map((attempt) => attempt.invitation_id)).toEqual([own.id]);
+  const earlierAttempts = await app.control.invitationEmailAttempts(own.id, app.value.workspaceId, cutoff - 1);
+  expect(earlierAttempts.map((attempt) => attempt.invitation_id)).toContain(other.id);
 });
 
 test("resend rejects malformed and unreadable JSON bodies as invalid actions", async () => {
   const app = await fixture();
 
-  try {
-    const invitation = await app.emails.create(app.value);
+  const invitation = await app.emails.create(app.value);
 
-    for (const [body, status] of [["{", 400], [JSON.stringify({ action: "resend" }).repeat(100000), 413]] as const) {
-      const response = await app.requestRaw(`/${invitation.id}`, body);
-      expect(response.status).toBe(status);
-    }
-  } finally { await app.database.close(); }
+  for (const [body, status] of [["{", 400], [JSON.stringify({ action: "resend" }).repeat(100000), 413]] as const) {
+    const response = await app.requestRaw(`/${invitation.id}`, body);
+    expect(response.status).toBe(status);
+  }
 });
 
 test("deleting Workspaces and their invitations preserves the actor email cap", async () => {
   const app = await fixture();
 
-  try {
-    for (const count of [20, 20, 10]) {
-      const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
+  for (const count of [20, 20, 10]) {
+    const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
 
-      for (let index = 0; index < count; index++) {
-        expect((await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id, email: `person${index}@example.com` })).email_delivery.status).toBe("captured");
-      }
-
-      await app.control.deleteWorkspace({ workspaceId: workspace.workspace_id, userId: app.value.inviterUserId });
-      expect(await app.database.admin.get("SELECT 1 FROM workspace_invitations WHERE workspace_id = $1", workspace.workspace_id)).toBeNull();
+    for (let index = 0; index < count; index++) {
+      expect((await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id, email: `person${index}@example.com` })).email_delivery.status).toBe("captured");
     }
 
-    const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
-    const invitation = await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id });
-    expect(invitation.email_delivery.status).toBe("rate_limited");
-    expect(invitation.email_last_sent_at).toBeNull();
-    expect(await app.control.listWorkspaceInvitations({ workspaceId: workspace.workspace_id, userId: app.value.inviterUserId })).toHaveLength(1);
-    expect(app.messages).toHaveLength(50);
-    expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(1);
-  } finally { await app.database.close(); }
+    await app.control.deleteWorkspace({ workspaceId: workspace.workspace_id, userId: app.value.inviterUserId });
+    expect(await app.database.admin.get("SELECT 1 FROM workspace_invitations WHERE workspace_id = $1", workspace.workspace_id)).toBeNull();
+  }
+
+  const workspace = await app.control.createWorkspace({ userId: app.value.inviterUserId });
+  const invitation = await app.emails.create({ ...app.value, workspaceId: workspace.workspace_id });
+  expect(invitation.email_delivery.status).toBe("rate_limited");
+  expect(invitation.email_last_sent_at).toBeNull();
+  expect(await app.control.listWorkspaceInvitations({ workspaceId: workspace.workspace_id, userId: app.value.inviterUserId })).toHaveLength(1);
+  expect(app.messages).toHaveLength(50);
+  expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(1);
 });
 
 test("recording attempts prunes history older than seven days in bounded batches", async () => {
   const app = await fixture();
 
-  try {
-    const invitation = await app.emails.create(app.value);
-    const old = new Date(Date.now() - 8 * 86400000).toISOString();
+  const invitation = await app.emails.create(app.value);
+  const old = new Date(Date.now() - 8 * 86400000).toISOString();
 
-    await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", old);
-    await app.database.admin.run(`INSERT INTO workspace_invitation_email_attempts
-      SELECT 'old_' || value, workspace_id, invitation_id, actor_user_id, "trigger", outcome, attempted_at
-      FROM workspace_invitation_email_attempts CROSS JOIN generate_series(0, 499) AS value`);
-    const attempt = { id: "recent", workspace_id: app.value.workspaceId, invitation_id: invitation.id, actor_user_id: app.value.inviterUserId, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString() } as const;
-    await app.control.recordInvitationEmailAttempt(attempt);
-    expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts WHERE attempted_at = $1", old))?.count).toBe(1);
-    await app.control.recordInvitationEmailAttempt(attempt);
-    expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(1);
-    expect((await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId }))[0]?.email_last_sent_at).toBe(attempt.attempted_at);
-  } finally { await app.database.close(); }
+  await app.database.admin.run("UPDATE workspace_invitation_email_attempts SET attempted_at = $1", old);
+  await app.database.admin.run(`INSERT INTO workspace_invitation_email_attempts
+    SELECT 'old_' || value, workspace_id, invitation_id, actor_user_id, "trigger", outcome, attempted_at
+    FROM workspace_invitation_email_attempts CROSS JOIN generate_series(0, 499) AS value`);
+  const attempt = { id: "recent", workspace_id: app.value.workspaceId, invitation_id: invitation.id, actor_user_id: app.value.inviterUserId, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString() } as const;
+  await app.control.recordInvitationEmailAttempt(attempt);
+  expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts WHERE attempted_at = $1", old))?.count).toBe(1);
+  await app.control.recordInvitationEmailAttempt(attempt);
+  expect((await app.database.admin.get<{ count: number }>("SELECT COUNT(*)::integer AS count FROM workspace_invitation_email_attempts"))?.count).toBe(1);
+  expect((await app.control.listWorkspaceInvitations({ workspaceId: app.value.workspaceId, userId: app.value.inviterUserId }))[0]?.email_last_sent_at).toBe(attempt.attempted_at);
 });
