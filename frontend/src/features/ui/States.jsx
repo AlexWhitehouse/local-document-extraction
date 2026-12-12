@@ -56,12 +56,12 @@ export function Skeleton({ rows = 3, height = 36, label = "Loading…" }) {
 }
 
 // Placeholder for a page body while its route resolves: a title line, a summary line and content rows.
-export function PageSkeleton({ rows = 5, label = "Loading…" }) {
+export function PageSkeleton() {
   return (
-    <div className="ui-page-skeleton" role="status" aria-label={label}>
+    <div className="ui-page-skeleton" role="status" aria-label="Loading…">
       <span className="ui-skeleton-row ui-page-skeleton-title" />
       <span className="ui-skeleton-row ui-page-skeleton-summary" />
-      {Array.from({ length: rows }, (_, index) => (
+      {Array.from({ length: 5 }, (_, index) => (
         <span key={index} className="ui-skeleton-row ui-page-skeleton-item" />
       ))}
     </div>

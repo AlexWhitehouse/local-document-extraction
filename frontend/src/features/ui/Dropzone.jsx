@@ -12,7 +12,6 @@ export function Dropzone({
   hint,
   multiple = true,
   disabled = false,
-  accept = SOURCE_FILE_MIME_TYPES.join(","),
   className,
   onFiles,
   children,
@@ -61,7 +60,7 @@ export function Dropzone({
         type="file"
         tabIndex={-1}
         aria-label={label}
-        accept={accept}
+        accept={SOURCE_FILE_MIME_TYPES.join(",")}
         multiple={multiple}
         disabled={disabled}
         className="ui-dropzone-input"
