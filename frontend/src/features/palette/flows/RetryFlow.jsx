@@ -8,7 +8,8 @@ import { ErrorState, Skeleton } from "../../ui/States.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction";
 import { describeFilter } from "../describeFilter.js";
 import { bulkLimit, failedTargetIds, searchDocuments } from "../paletteSearch.js";
-import { formatUploadDay, templateName, useBusyFlow, useLoad } from "../paletteState.js";
+import { formatUploadDay, templateName } from "../paletteState.js";
+import { useBusyFlow, useLoad } from "./flowHooks.js";
 import { FlowStep } from "./flowParts.jsx";
 
 const LIST_LIMIT = 100;

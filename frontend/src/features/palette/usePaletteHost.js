@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { parseSearchCatalog, usePaletteShortcut } from "./paletteState.js";
+import { isJsonArray, isJsonObject, isString } from "../../../../shared/json.ts";
 import { utcToday } from "./paletteCalendar.js";
+import { EMPTY_CATALOG } from "./paletteState.js";
 
 export function usePaletteHost({ workspaceId, canUsePalette, request, context }) {
   // The command palette (⌘K / Ctrl+K and the sidebar Search button). Its catalogue of Templates
@@ -116,5 +117,82 @@ export function usePaletteHost({ workspaceId, canUsePalette, request, context })
               onClose: () => closePalette(palette.key),
             },
           },
+  };
+}
+
+function isPaletteShortcut(event) {
+  return (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    String(event.key || "").toLowerCase() === "k"
+  );
+}
+
+// ⌘K / Ctrl+K toggles the palette from anywhere, including fields. It is ignored while another
+// dialog is open, so it never stacks over a pending decision.
+function usePaletteShortcut({ enabled, onToggle }) {
+  const latest = useRef(onToggle);
+  latest.current = onToggle;
+
+  useEffect(() => {
+    if (!enabled) return undefined;
+
+    function toggleOnShortcut(event) {
+      if (!isPaletteShortcut(event)) return;
+
+      // Another dialog (a modal, a confirmation or the onboarding tour, which makes the page inert)
+      // keeps the shortcut off, and so does a palette action that is still running.
+      const otherDialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].some(
+        (dialog) => !dialog.closest("[data-command-palette]"),
+      );
+
+      if (otherDialog || document.querySelector('[data-command-palette-busy="true"]')) return;
+
+      event.preventDefault();
+      latest.current();
+    }
+
+    window.addEventListener("keydown", toggleOnShortcut, true);
+
+    return () => window.removeEventListener("keydown", toggleOnShortcut, true);
+  }, [enabled]);
+}
+
+/** Reads `GET /v1/search/catalog` at the boundary: unknown or malformed entries are dropped. */
+function parseSearchCatalog(value) {
+  if (!isJsonObject(value)) return EMPTY_CATALOG;
+
+  const templates = isJsonArray(value.templates)
+    ? value.templates.flatMap((template) =>
+        isJsonObject(template) && isString(template.id) && isString(template.name)
+          ? [
+              {
+                id: template.id,
+                name: template.name,
+                current_version: Number.isSafeInteger(template.current_version) ? template.current_version : 1,
+                fields: isJsonArray(template.fields)
+                  ? template.fields.flatMap((field) =>
+                      isJsonObject(field) && isString(field.field_id) && isString(field.name) ? [field] : [],
+                    )
+                  : [],
+              },
+            ]
+          : [],
+      )
+    : [];
+
+  const interpretation = isJsonObject(value.interpretation) ? value.interpretation : {};
+  const capabilities = isJsonObject(value.capabilities) ? value.capabilities : {};
+
+  return {
+    templates,
+    models: isJsonArray(value.models) ? value.models.filter(isString) : [],
+    interpretation:
+      interpretation.available === true
+        ? { available: true }
+        : { available: false, reason: isString(interpretation.reason) ? interpretation.reason : "model_unavailable" },
+    // Searching by cost is off unless the server says this caller may read costs.
+    capabilities: { cost: capabilities.cost === true },
   };
 }

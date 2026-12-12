@@ -11,7 +11,7 @@ import { Segmented } from "../../ui/Tabs.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction";
 import { describeFilter } from "../describeFilter.js";
 import { bulkLimit, capNote, searchTargets } from "../paletteSearch.js";
-import { useBusyFlow, useLoad } from "../paletteState.js";
+import { useBusyFlow, useLoad } from "./flowHooks.js";
 import { FlowStep } from "./flowParts.jsx";
 
 const FORMATS = [

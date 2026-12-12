@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
   checkCondition,
   conditionLeaves,
@@ -8,11 +7,10 @@ import {
   normalizeSearchText,
   usesCost,
 } from "../../../../shared/documentSearch.ts";
-import { isJsonArray, isJsonObject, isString } from "../../../../shared/json.ts";
 import { isCostPhrase } from "./commandConditions.js";
 import { PROCESSING_COST_LABEL } from "./commandVocabulary.js";
 
-// Pure helpers and small hooks shared by the command palette shell, its results and its bulk flows.
+// Pure helpers shared by the command palette shell, its results and its flows.
 
 export const PILL_TYPE_LABELS = {
   action: "Action",
@@ -72,45 +70,6 @@ export function paletteShortcutLabel() {
   return isApplePlatform()
     ? { text: "⌘K", keys: ["⌘", "K"], aria: "Meta+K", ask: ["⌘", "↵"] }
     : { text: "Ctrl K", keys: ["Ctrl", "K"], aria: "Control+K", ask: ["Ctrl", "↵"] };
-}
-
-function isPaletteShortcut(event) {
-  return (
-    (event.metaKey || event.ctrlKey) &&
-    !event.altKey &&
-    !event.shiftKey &&
-    String(event.key || "").toLowerCase() === "k"
-  );
-}
-
-// ⌘K / Ctrl+K toggles the palette from anywhere, including fields. It is ignored while another
-// dialog is open, so it never stacks over a pending decision.
-export function usePaletteShortcut({ enabled, onToggle }) {
-  const latest = useRef(onToggle);
-  latest.current = onToggle;
-
-  useEffect(() => {
-    if (!enabled) return undefined;
-
-    function toggleOnShortcut(event) {
-      if (!isPaletteShortcut(event)) return;
-
-      // Another dialog (a modal, a confirmation or the onboarding tour, which makes the page inert)
-      // keeps the shortcut off, and so does a palette action that is still running.
-      const otherDialog = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')].some(
-        (dialog) => !dialog.closest("[data-command-palette]"),
-      );
-
-      if (otherDialog || document.querySelector('[data-command-palette-busy="true"]')) return;
-
-      event.preventDefault();
-      latest.current();
-    }
-
-    window.addEventListener("keydown", toggleOnShortcut, true);
-
-    return () => window.removeEventListener("keydown", toggleOnShortcut, true);
-  }, [enabled]);
 }
 
 // Changes whenever a document is added, removed or changes status, so open results can refresh.
@@ -277,37 +236,6 @@ export function highlightParts(display, { condition, text } = {}) {
   ].filter((part) => part.text);
 }
 
-/**
- * Loads data for a palette step. `key` names the request; a new key loads again and drops any
- * response to the previous one. Returns { status: "loading"|"ready"|"error", data, error, retry }.
- */
-export function useLoad(load, key) {
-  const latest = useRef(load);
-  latest.current = load;
-  const [attempt, setAttempt] = useState(0);
-  const [state, setState] = useState({ status: "loading", data: null, error: null, key: null });
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setState((current) => ({ ...current, status: "loading", error: null }));
-
-    latest
-      .current(controller.signal)
-      .then((data) => {
-        if (!controller.signal.aborted) setState({ status: "ready", data, error: null, key });
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setState({ status: "error", data: null, error, key });
-      });
-
-    return () => controller.abort();
-  }, [key, attempt]);
-
-  const retry = useCallback(() => setAttempt((value) => value + 1), []);
-
-  return { ...state, retry };
-}
-
 export function optionId(listboxId, item) {
   return `${listboxId}-${item.id.replace(/[^\w-]/g, "_")}`;
 }
@@ -321,64 +249,4 @@ export function formatUploadDay(value) {
   if (date.getFullYear() !== new Date().getFullYear()) options.year = "numeric";
 
   return date.toLocaleDateString("en-GB", options);
-}
-
-/** Reads `GET /v1/search/catalog` at the boundary: unknown or malformed entries are dropped. */
-export function parseSearchCatalog(value) {
-  if (!isJsonObject(value)) return EMPTY_CATALOG;
-
-  const templates = isJsonArray(value.templates)
-    ? value.templates.flatMap((template) =>
-        isJsonObject(template) && isString(template.id) && isString(template.name)
-          ? [
-              {
-                id: template.id,
-                name: template.name,
-                current_version: Number.isSafeInteger(template.current_version) ? template.current_version : 1,
-                fields: isJsonArray(template.fields)
-                  ? template.fields.flatMap((field) =>
-                      isJsonObject(field) && isString(field.field_id) && isString(field.name) ? [field] : [],
-                    )
-                  : [],
-              },
-            ]
-          : [],
-      )
-    : [];
-
-  const interpretation = isJsonObject(value.interpretation) ? value.interpretation : {};
-  const capabilities = isJsonObject(value.capabilities) ? value.capabilities : {};
-
-  return {
-    templates,
-    models: isJsonArray(value.models) ? value.models.filter(isString) : [],
-    interpretation:
-      interpretation.available === true
-        ? { available: true }
-        : { available: false, reason: isString(interpretation.reason) ? interpretation.reason : "model_unavailable" },
-    // Searching by cost is off unless the server says this caller may read costs.
-    capabilities: { cost: capabilities.cost === true },
-  };
-}
-
-/**
- * Ties a flow's running action to the palette: while `pending`, Esc and Back do nothing (the
- * registered back handler reports it handled them), and the palette can't be closed.
- */
-export function useBusyFlow(pending, { registerBack, onBusyChange }) {
-  const busy = useRef(pending);
-  busy.current = pending;
-
-  useEffect(() => {
-    if (!registerBack) return undefined;
-    registerBack(() => busy.current);
-
-    return () => registerBack(null);
-  }, [registerBack]);
-
-  useEffect(() => {
-    onBusyChange?.(pending);
-  }, [pending, onBusyChange]);
-
-  useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 }

@@ -6,7 +6,7 @@ import { CheckboxField, Field, Select } from "../../ui/Field.jsx";
 import { describeError } from "../../../lib/describeError";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep, FlowThinking } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 
 function modelNames(setupModel, catalogModels) {
   return [...new Set([setupModel, ...catalogModels].flatMap((model) => (model?.trim() ? [model.trim()] : [])))];
