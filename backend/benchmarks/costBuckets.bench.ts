@@ -4,7 +4,8 @@
  *
  * Runs in a private schema on the development PostgreSQL service and drops it afterwards.
  * Settings: COST_BENCH_MONTHS (13), COST_BENCH_DOCUMENTS_PER_MONTH (100000),
- * COST_BENCH_ITERATIONS (40), COST_BENCH_WRITE_UPLOADS (500), COST_BENCH_OUTPUT (Markdown path).
+ * COST_BENCH_ITERATIONS (40), COST_BENCH_WRITE_UPLOADS (500), COST_BENCH_OUTPUT (Markdown path) and
+ * COST_BENCH_PHASES (reads,writes,candidates).
  */
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -106,6 +107,16 @@ const candidateUpsert = `INSERT INTO cost_uploads (id, day, created_at, is_multi
   page_sort = excluded.page_sort, data = excluded.data, metrics = excluded.metrics, search_text = excluded.search_text,
   ${typedColumns.map((column) => `${column} = excluded.${column}`).join(", ")}`;
 
+/** Typed metric values in `typedColumns` order. */
+function typedValues(metrics: CostMetrics) {
+  return [
+    metrics.documents, metrics.pages, metrics.fullyCostedDocuments, metrics.fullyCostedPages, metrics.fullyCostedAmount,
+    ...typedStages.flatMap((stage) => [metrics.costs[stage].amount ?? 0, metrics.costs[stage].reported_calls, metrics.costs[stage].unreported_calls]),
+  ];
+}
+
+const typedColumnType = (column: string) => (/amount$/.test(column) ? "double precision" : "integer");
+
 type AggregateRow = { bucket: string } & Record<string, number>;
 
 const typedAggregate = `SELECT substr(created_at, 1, $3::integer) AS bucket,
@@ -173,7 +184,7 @@ type Seeded = { upload: CostUpload; documents: CostDocument[]; metrics: CostMetr
 
 type UploadRow = {
   id: string; day: string; created_at: string; is_multi: number; total_sort: number; page_sort: number;
-  data: string; metrics: string; search_text: string;
+  data: string; metrics: string; search_text: string; typed: number[];
 };
 
 type DocumentRow = { id: string; upload_id: string; day: string; created_at: string; eligible: number; sample_key: string; data: string };
@@ -290,6 +301,7 @@ async function seed(database: TestControlDatabase) {
         page_sort: upload.costs.total.amount === null || !upload.pages ? -1 : upload.costs.total.amount / upload.pages,
         data: JSON.stringify(upload), metrics: JSON.stringify(seeded.metrics),
         search_text: [upload.name, ...seeded.documents.map((document) => `${document.name} ${document.template}`)].join(" ").toLowerCase(),
+        typed: typedValues(seeded.metrics),
       });
 
       for (const document of seeded.documents) {
@@ -304,9 +316,11 @@ async function seed(database: TestControlDatabase) {
     documents += children.length;
     await database.admin.transaction(async (db) => {
       await db.run("SELECT set_config('app.workspace_id', $1, true)", WORKSPACE);
-      await db.run(`INSERT INTO cost_uploads (id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text)
-        SELECT * FROM jsonb_to_recordset($1::jsonb) AS u(id text, day text, created_at text, is_multi integer,
-          total_sort double precision, page_sort double precision, data text, metrics text, search_text text)`, JSON.stringify(uploads));
+      await db.run(`INSERT INTO cost_uploads (id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text, ${typedColumns.join(", ")})
+        SELECT id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text,
+          ${typedColumns.map((column, index) => `(typed->>${index})::${typedColumnType(column)}`).join(", ")}
+        FROM jsonb_to_recordset($1::jsonb) AS u(id text, day text, created_at text, is_multi integer,
+          total_sort double precision, page_sort double precision, data text, metrics text, search_text text, typed jsonb)`, JSON.stringify(uploads));
       await db.run(`INSERT INTO cost_documents (id, upload_id, day, created_at, eligible, sample_key, data)
         SELECT * FROM jsonb_to_recordset($1::jsonb) AS d(id text, upload_id text, day text, created_at text,
           eligible integer, sample_key text, data text)`, JSON.stringify(children));
@@ -672,13 +686,16 @@ async function plan(database: TestControlDatabase, sql: string, parameters: Read
 
 type ReadResult = { design: string; preset: string; warm: Latency; ingesting: Latency; cold: Latency; cpuMs: number };
 
-async function measureReads(database: TestControlDatabase, design: string, reader: Reader, ingestPrefix: string, intercept: Interceptor | null, iterations = settings.iterations) {
+async function measureReads(
+  database: TestControlDatabase, design: string, reader: Reader, ingestPrefix: string, intercept: Interceptor | null,
+  { iterations = settings.iterations, coldIterations = 10 } = {},
+) {
   const results: ReadResult[] = [];
   let ingestRate = 0;
 
   for (const [index, preset] of presets.entries()) {
     const warm = await measureWarm(database, reader, preset, iterations);
-    const cold = await measureCold(database, reader, preset, index * 10);
+    const cold = await measureCold(database, reader, preset, index * 10, coldIterations);
     const cpuMs = await measureCpu(database, reader, preset);
     const stop = startIngestion(database, `${ingestPrefix}-${index}`, intercept);
     const ingesting = await measureWarm(database, reader, preset, iterations);
@@ -722,37 +739,36 @@ const ms = (value: number) => `${value.toFixed(value < 10 ? 2 : 1)} ms`;
 
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`;
 
-async function run() {
-  await using database = await createTestControlDatabase({}, 8);
-  await database.seedWorkspaces(WORKSPACE);
-  await createPostgresWorkspaceTemplateStore(bindPostgresWorkspace(database.pool, WORKSPACE)).createTemplate({
-    templateId: "tpl", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: new Date(END - 400 * DAY).toISOString(),
-  });
+const noResults: ReadResult[] = [];
 
-  log(`seeding ${settings.months} months at ${settings.documentsPerMonth} Documents/month`);
-  const seedStarted = performance.now();
-  const seeded = await seed(database);
+const skipped = { results: noResults, ingestRate: 0 };
+
+/** Adds typed columns' values to rows written without them, times a full rewrite and builds the covering index. */
+async function expand(database: TestControlDatabase, uploads: number) {
+  const backfill = (where: string) => database.admin.run(
+    `UPDATE cost_uploads SET (${typedColumns.join(", ")}) = (SELECT ${typedExpressions("m").join(", ")} FROM (SELECT metrics::jsonb AS m OFFSET 0) parsed) WHERE ${where}`);
+
+  const pendingBackfill = await timed(() => backfill("m_documents IS NULL"));
+  let weekRows = 0;
+  const week = await timed(async () => { weekRows = await backfill(`created_at >= '${new Date(END - 7 * DAY).toISOString()}'`); });
+
+  const index = await timed(() => database.admin.transaction(async (db) => {
+    await db.run("SET LOCAL maintenance_work_mem = '256MB'");
+    await db.run(`CREATE INDEX cost_uploads_metrics ON cost_uploads (workspace_id, created_at) INCLUDE (${typedColumns.join(", ")})`);
+  }));
+
   await database.admin.run("VACUUM (ANALYZE) cost_uploads");
-  await database.admin.run("VACUUM (ANALYZE) cost_documents");
-  await database.admin.run("VACUUM (ANALYZE) cost_buckets");
-  log(`seeded ${seeded.uploads} uploads, ${seeded.documents} Documents, ${seeded.buckets} buckets in ${((performance.now() - seedStarted) / 1000).toFixed(0)} s`);
 
-  const bucketReads = await measureReads(database, "Buckets", readBuckets, "ingest-buckets", null);
-  const overview = await measureOverview(database);
-  const bucketWrites = await measureWrites(database, "write-buckets", null);
-  const sizesBefore = await relationSizes(database);
-  const jsonReads = await measureReads(database, "JSON aggregation", aggregateReader(jsonAggregate), "ingest-json", null, 5);
+  return { pendingBackfill, weekRows, week, fullBackfill: (week / weekRows) * uploads, index };
+}
 
-  // Expand: typed columns, a backfill from the stored metrics and a covering index.
-  const expansion = { addColumns: 0, backfill: 0, index: 0, vacuum: 0 };
-  expansion.addColumns = await timed(() => database.admin.run(typedColumns.map((column) =>
-    `ALTER TABLE cost_uploads ADD COLUMN ${column} ${/amount$/.test(column) ? "double precision" : "integer"}`).join("; ")));
-  expansion.backfill = await timed(() => database.admin.run(
-    `UPDATE cost_uploads SET (${typedColumns.join(", ")}) = (SELECT ${typedExpressions("m").join(", ")} FROM (SELECT metrics::jsonb AS m OFFSET 0) parsed)`));
-  expansion.index = await timed(() => database.admin.run(
-    `CREATE INDEX cost_uploads_metrics ON cost_uploads (workspace_id, created_at) INCLUDE (${typedColumns.join(", ")})`));
-  expansion.vacuum = await timed(() => database.admin.run("VACUUM (FULL, ANALYZE) cost_uploads"));
-  const sizesAfter = await relationSizes(database);
+async function measureCandidates(database: TestControlDatabase, uploads: number) {
+  const json = await measureReads(database, "JSON aggregation", aggregateReader(jsonAggregate), "ingest-json", null, { iterations: 5, coldIterations: 3 });
+  const expansion = await expand(database, uploads);
+  const sizes = await relationSizes(database);
+
+  const typedBytes = await database.admin.get<{ bytes: string }>(
+    `SELECT SUM(${typedColumns.map((column) => `pg_column_size(${column})`).join(" + ")})::text AS bytes FROM cost_uploads`);
 
   const equivalence = await checkEquivalence(database);
   log(`equivalence: ${equivalence.mismatched} of ${equivalence.buckets} buckets differ in counts; max amount difference ${equivalence.amountDifference}`);
@@ -763,10 +779,37 @@ async function run() {
     typed: await plan(database, typedAggregate, [widest.start, widest.end, 10]),
   };
 
-  const typedReads = await measureReads(database, "Typed SQL aggregation", aggregateReader(typedAggregate), "ingest-typed", candidateWriter);
-  const typedWrites = await measureWrites(database, "write-typed", candidateWriter);
+  const typed = await measureReads(database, "Typed SQL aggregation", aggregateReader(typedAggregate), "ingest-typed", candidateWriter);
+  const writes = await measureWrites(database, "write-typed", candidateWriter);
 
-  const report = render({ seeded, bucketReads, jsonReads, typedReads, overview, bucketWrites, typedWrites, sizesBefore, sizesAfter, expansion, equivalence, plans });
+  return { json, typed, writes, expansion, storage: { sizes, typedBytes: Number(typedBytes?.bytes ?? 0) }, equivalence, plans };
+}
+
+async function run() {
+  const phases = new Set((process.env.COST_BENCH_PHASES ?? "reads,writes,candidates").split(","));
+  await using database = await createTestControlDatabase({}, 8);
+  await database.seedWorkspaces(WORKSPACE);
+  await createPostgresWorkspaceTemplateStore(bindPostgresWorkspace(database.pool, WORKSPACE)).createTemplate({
+    templateId: "tpl", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: new Date(END - 400 * DAY).toISOString(),
+  });
+
+  // Typed columns exist from the start but stay unindexed until the candidate phase. Bucket-phase
+  // writes leave them unset, as a predecessor release would; the expansion backfills those rows.
+  for (const column of typedColumns) await database.admin.run(`ALTER TABLE cost_uploads ADD COLUMN ${column} ${typedColumnType(column)}`);
+
+  log(`seeding ${settings.months} months at ${settings.documentsPerMonth} Documents/month`);
+  const seedStarted = performance.now();
+  const seeded = await seed(database);
+
+  for (const table of ["cost_uploads", "cost_documents", "cost_buckets"]) await database.admin.run(`VACUUM (ANALYZE) ${table}`);
+  log(`seeded ${seeded.uploads} uploads, ${seeded.documents} Documents, ${seeded.buckets} buckets in ${((performance.now() - seedStarted) / 1000).toFixed(0)} s`);
+
+  const bucketReads = phases.has("reads") ? await measureReads(database, "Buckets", readBuckets, "ingest-buckets", null) : skipped;
+  const overview = phases.has("reads") ? await measureOverview(database) : [];
+  const bucketWrites = phases.has("writes") ? await measureWrites(database, "write-buckets", null) : [];
+  const candidates = phases.has("candidates") ? await measureCandidates(database, seeded.uploads) : null;
+
+  const report = render({ seeded, bucketReads, overview, bucketWrites, candidates });
   await mkdir(dirname(settings.output), { recursive: true });
   await writeFile(settings.output, report);
   process.stdout.write(report);
@@ -775,32 +818,57 @@ async function run() {
 type Report = {
   seeded: Awaited<ReturnType<typeof seed>>;
   bucketReads: Awaited<ReturnType<typeof measureReads>>;
-  jsonReads: Awaited<ReturnType<typeof measureReads>>;
-  typedReads: Awaited<ReturnType<typeof measureReads>>;
   overview: Awaited<ReturnType<typeof measureOverview>>;
   bucketWrites: Awaited<ReturnType<typeof measureWrites>>;
-  typedWrites: Awaited<ReturnType<typeof measureWrites>>;
-  sizesBefore: Map<string, number>;
-  sizesAfter: Map<string, number>;
-  expansion: Record<string, number>;
-  equivalence: Awaited<ReturnType<typeof checkEquivalence>>;
-  plans: Record<string, string>;
+  candidates: Awaited<ReturnType<typeof measureCandidates>> | null;
 };
 
+function renderCandidates({ storage: { sizes, typedBytes }, expansion, equivalence, plans }: NonNullable<Report["candidates"]>) {
+  const index = sizes.get("cost_uploads_metrics") ?? 0;
+  const projection = sumSizes(sizes, isCostProjection) - index;
+  const added = typedBytes + index;
+  const buckets = sumSizes(sizes, (name) => name.startsWith("cost_buckets"));
+
+  return [
+    "## Storage",
+    "",
+    "| Relation | Size |",
+    "| --- | ---: |",
+    ...[...sizes].map(([name, bytes]) => `| ${name} | ${mib(bytes)} |`),
+    "",
+    `Cost projection tables without the candidate index: ${mib(projection)}, including ${mib(typedBytes)} of typed column values. The typed values and covering index add ${mib(added)}; dropping buckets would save ${mib(buckets)}. Net change: ${(((added - buckets) / (projection - typedBytes)) * 100).toFixed(1)}%.`,
+    "",
+    `Expansion: backfilling rows written without typed values took ${ms(expansion.pendingBackfill)}. Rewriting the newest week (${expansion.weekRows.toLocaleString("en-US")} rows) took ${ms(expansion.week)}, about ${(expansion.fullBackfill / 1000).toFixed(0)} s for every upload. The covering index took ${ms(expansion.index)}.`,
+    "",
+    "## Equivalence",
+    "",
+    `${equivalence.mismatched} of ${equivalence.buckets} stored buckets differ from SQL aggregation in counts. Largest amount difference: ${equivalence.amountDifference.toExponential(2)} USD. Sampling quotas ${equivalence.quotasMatch ? "match" : "differ"} for every range.`,
+    "",
+    "## 366-day plans",
+    "",
+    "```text",
+    "-- buckets",
+    plans.buckets,
+    "-- typed SQL aggregation",
+    plans.typed,
+    "```",
+    "",
+  ];
+}
+
 function render(report: Report) {
-  const projectionBefore = sumSizes(report.sizesBefore, isCostProjection);
-  const added = (report.sizesAfter.get("cost_uploads") ?? 0) - (report.sizesBefore.get("cost_uploads") ?? 0) + (report.sizesAfter.get("cost_uploads_metrics") ?? 0);
-  const buckets = sumSizes(report.sizesBefore, (name) => name.startsWith("cost_buckets"));
-  const reads = [...report.bucketReads.results, ...report.jsonReads.results, ...report.typedReads.results];
+  const { candidates } = report;
+  const reads = [...report.bucketReads.results, ...candidates?.json.results ?? [], ...candidates?.typed.results ?? []];
+  const writes = [["Buckets", report.bucketWrites] as const, ["Typed SQL aggregation", candidates?.writes ?? []] as const];
 
   return [
     "# Cost bucket benchmark",
     "",
     `- PostgreSQL in a private schema; ${report.seeded.uploads.toLocaleString("en-US")} uploads, ${report.seeded.documents.toLocaleString("en-US")} Documents and ${report.seeded.buckets.toLocaleString("en-US")} buckets over ${report.seeded.days} days (${settings.documentsPerMonth.toLocaleString("en-US")} Documents/month).`,
-    `- ${settings.iterations} warm iterations (5 for JSON aggregation), 10 cold iterations. Each read covers the current and prior windows in one REPEATABLE READ Workspace snapshot.`,
+    `- ${settings.iterations} warm iterations and 10 cold iterations (5 and 3 for JSON aggregation). Each read covers the current and prior windows in one REPEATABLE READ Workspace snapshot.`,
     "- Cold: a new connection and DISCARD ALL, with a window not read before. Shared buffers and the OS page cache are not dropped.",
     "- CPU: PostgreSQL backend CPU time per read with parallel query disabled.",
-    `- Ingestion: two writers adding uploads in the newest hour and projecting them (${report.bucketReads.ingestRate.toFixed(0)} uploads/s with buckets, ${report.typedReads.ingestRate.toFixed(0)} uploads/s with typed columns).`,
+    `- Ingestion: two writers adding uploads in the newest hour and projecting them (${report.bucketReads.ingestRate.toFixed(0)} uploads/s with buckets, ${(candidates?.typed.ingestRate ?? 0).toFixed(0)} uploads/s with typed columns).`,
     "",
     "## Reads",
     "",
@@ -820,33 +888,10 @@ function render(report: Report) {
     "",
     "| Design | Pass | ms/upload | Statements/upload | Bucket statements/upload | Bucket ms/upload | WAL bytes/upload | WAL records/upload |",
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ...[["Buckets", report.bucketWrites] as const, ["Typed SQL aggregation", report.typedWrites] as const].flatMap(([design, passes]) =>
+    ...writes.flatMap(([design, passes]) =>
       passes.map((row) => `| ${design} | ${row.pass} | ${row.msPerUpload.toFixed(3)} | ${row.statementsPerUpload.toFixed(2)} | ${row.bucketStatementsPerUpload.toFixed(2)} | ${row.bucketMsPerUpload.toFixed(3)} | ${row.walBytesPerUpload.toFixed(0)} | ${row.walRecordsPerUpload.toFixed(1)} |`)),
     "",
-    "## Storage",
-    "",
-    "| Relation | Before | After expansion |",
-    "| --- | ---: | ---: |",
-    ...[...new Set([...report.sizesBefore.keys(), ...report.sizesAfter.keys()])].sort().map((name) =>
-      `| ${name} | ${mib(report.sizesBefore.get(name) ?? 0)} | ${mib(report.sizesAfter.get(name) ?? 0)} |`),
-    "",
-    `Cost projection tables before: ${mib(projectionBefore)}. Typed columns and covering index add ${mib(added)}; dropping buckets would save ${mib(buckets)}. Net change: ${(((added - buckets) / projectionBefore) * 100).toFixed(1)}%.`,
-    "",
-    `Expansion at this scale: add columns ${ms(report.expansion.addColumns!)}, backfill ${ms(report.expansion.backfill!)}, covering index ${ms(report.expansion.index!)}, VACUUM FULL ${ms(report.expansion.vacuum!)}.`,
-    "",
-    "## Equivalence",
-    "",
-    `${report.equivalence.mismatched} of ${report.equivalence.buckets} stored buckets differ from SQL aggregation in counts. Largest amount difference: ${report.equivalence.amountDifference.toExponential(2)} USD. Sampling quotas ${report.equivalence.quotasMatch ? "match" : "differ"} for every preset.`,
-    "",
-    "## 366-day plans",
-    "",
-    "```text",
-    "-- buckets",
-    report.plans.buckets,
-    "-- typed SQL aggregation",
-    report.plans.typed,
-    "```",
-    "",
+    ...candidates ? renderCandidates(candidates) : [],
   ].join("\n");
 }
 
