@@ -1,5 +1,6 @@
 import { isJsonObject, isNumber, isString } from "../../../../shared/json.ts";
 
+// List reads take the selected Workspace's abort signal, so leaving the Workspace cancels them.
 export function createWorkspaceRequestAdapter({ request }) {
   function normalizedWorkspaceId(workspaceId) {
     const value = String(workspaceId || "").trim();
@@ -28,12 +29,12 @@ export function createWorkspaceRequestAdapter({ request }) {
 
       return result;
     },
-    async listWorkspaceUsers(workspaceId) {
+    async listWorkspaceUsers(workspaceId, { signal }) {
       const normalizedId = normalizedWorkspaceId(workspaceId);
 
       const result = await request(
         `/workspaces/${encodeURIComponent(normalizedId)}/users`,
-        { method: "GET" },
+        { method: "GET", signal },
         true,
         false,
       );
@@ -65,12 +66,12 @@ export function createWorkspaceRequestAdapter({ request }) {
         false,
       );
     },
-    async listWorkspaceInvitations(workspaceId) {
+    async listWorkspaceInvitations(workspaceId, { signal }) {
       const normalizedId = normalizedWorkspaceId(workspaceId);
 
       const result = await request(
         `/workspaces/${encodeURIComponent(normalizedId)}/invitations`,
-        { method: "GET" },
+        { method: "GET", signal },
         true,
         false,
       );
