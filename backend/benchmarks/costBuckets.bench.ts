@@ -5,7 +5,7 @@
  * Runs in a private schema on the development PostgreSQL service and drops it afterwards.
  * Settings: COST_BENCH_MONTHS (13), COST_BENCH_DOCUMENTS_PER_MONTH (100000),
  * COST_BENCH_ITERATIONS (40), COST_BENCH_WRITE_UPLOADS (500), COST_BENCH_OUTPUT (Markdown path) and
- * COST_BENCH_PHASES (reads,writes,candidates).
+ * COST_BENCH_INGEST_RATE (25 uploads/s) and COST_BENCH_PHASES (reads,writes,candidates).
  */
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -34,6 +34,7 @@ const settings = {
   documentsPerMonth: positiveNumber(process.env.COST_BENCH_DOCUMENTS_PER_MONTH, 100_000),
   iterations: positiveNumber(process.env.COST_BENCH_ITERATIONS, 40),
   writeUploads: positiveNumber(process.env.COST_BENCH_WRITE_UPLOADS, 500),
+  ingestRate: positiveNumber(process.env.COST_BENCH_INGEST_RATE, 25),
   output: resolve(import.meta.dir, "../..", process.env.COST_BENCH_OUTPUT ?? ".scratch/cost-buckets/results.md"),
 };
 
@@ -119,14 +120,23 @@ const typedColumnType = (column: string) => (/amount$/.test(column) ? "double pr
 
 type AggregateRow = { bucket: string } & Record<string, number>;
 
-const typedAggregate = `SELECT substr(created_at, 1, $3::integer) AS bucket,
-  ${typedColumns.map((column) => `SUM(${column})::double precision AS ${column}`).join(", ")}
-  FROM cost_uploads WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`;
+type Aggregate = (unit: CostRange["unit"]) => string;
 
-const jsonAggregate = `SELECT substr(created_at, 1, $3::integer) AS bucket,
-  ${typedExpressions("m").map((expression, index) => `SUM(${expression})::double precision AS ${typedColumns[index]}`).join(", ")}
-  FROM cost_uploads CROSS JOIN LATERAL (SELECT metrics::jsonb AS m OFFSET 0) parsed
-  WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`;
+/**
+ * Daily ranges group by the stored day, which the candidate index keeps in order. Hourly
+ * ranges read one or two days and group by hour. `$3` and `$4` are the first and last day.
+ */
+const aggregate = (sums: readonly string[], source: string): Aggregate => (unit) =>
+  `SELECT ${unit === "hour" ? "substr(created_at, 1, 13)" : "day"} AS bucket,
+  ${sums.map((sum, index) => `SUM(${sum})::double precision AS ${typedColumns[index]}`).join(", ")}
+  FROM ${source} WHERE day >= $3 AND day <= $4 AND created_at >= $1 AND created_at < $2 GROUP BY 1`;
+
+const typedAggregate = aggregate(typedColumns, "cost_uploads");
+
+const jsonAggregate = aggregate(typedExpressions("m"), "cost_uploads CROSS JOIN LATERAL (SELECT metrics::jsonb AS m OFFSET 0) parsed");
+
+const aggregateParameters = (range: CostRange) =>
+  [range.start, range.end, range.start.slice(0, 10), new Date(Date.parse(range.end) - 1).toISOString().slice(0, 10)];
 
 function metricsFromRow(row: AggregateRow): CostMetrics {
   const metrics = emptyMetrics();
@@ -158,8 +168,8 @@ const readBuckets: Reader = async (db, range) => {
   return new Map(rows.map((row) => [row.bucket, decodeCost<CostMetrics>(row)]));
 };
 
-const aggregateReader = (sql: string): Reader => async (db, range) => {
-  const rows = await db.all<AggregateRow>(sql, range.start, range.end, range.unit === "hour" ? 13 : 10);
+const aggregateReader = (sql: Aggregate): Reader => async (db, range) => {
+  const rows = await db.all<AggregateRow>(sql(range.unit), ...aggregateParameters(range));
 
   return new Map(rows.map((row) => [row.bucket, metricsFromRow(row)]));
 };
@@ -504,15 +514,22 @@ async function project(workspace: ReturnType<typeof bindPostgresWorkspace>, inte
   return { counters, transactions: transactions + 1 };
 }
 
-/** Two writers add uploads in the hottest hour and project them while reads run. */
+/**
+ * Two writers add uploads in the newest hour and project them while reads run. The rate
+ * (default 25 uploads/s, several hundred times the average arrival rate) is bounded so that
+ * ingested rows do not swamp the measured windows of later phases.
+ */
 function startIngestion(database: TestControlDatabase, prefix: string, intercept: Interceptor | null) {
   const stores = productStores(database.pool);
+  const interval = 2000 / settings.ingestRate;
   let stopped = false;
   let added = 0;
   const started = performance.now();
 
   const writer = async (lane: number) => {
     for (let index = 0; !stopped; index++) {
+      const due = started + (index + lane / 2) * interval;
+      await Bun.sleep(Math.max(0, due - performance.now()));
       await addUpload(stores, `${prefix}-${lane}-${index}`, new Date(END - HOUR + (index % 3600) * 1000).toISOString());
       await stores.workspace.transaction((client) => processPostgresCostUpdates(instrumented(postgresDatabase(client), intercept, { bucket: 0, other: 0, bucketMs: 0 }), 50, 250));
       added += 1;
@@ -754,7 +771,7 @@ async function expand(database: TestControlDatabase, uploads: number) {
 
   const index = await timed(() => database.admin.transaction(async (db) => {
     await db.run("SET LOCAL maintenance_work_mem = '256MB'");
-    await db.run(`CREATE INDEX cost_uploads_metrics ON cost_uploads (workspace_id, created_at) INCLUDE (${typedColumns.join(", ")})`);
+    await db.run(`CREATE INDEX cost_uploads_metrics ON cost_uploads (workspace_id, day, created_at) INCLUDE (${typedColumns.join(", ")})`);
   }));
 
   await database.admin.run("VACUUM (ANALYZE) cost_uploads");
@@ -776,7 +793,7 @@ async function measureCandidates(database: TestControlDatabase, uploads: number)
 
   const plans = {
     buckets: await plan(database, "SELECT bucket, data FROM cost_buckets WHERE bucket = ANY($1)", [bucketKeys(widest)]),
-    typed: await plan(database, typedAggregate, [widest.start, widest.end, 10]),
+    typed: await plan(database, typedAggregate("day"), aggregateParameters(widest)),
   };
 
   const typed = await measureReads(database, "Typed SQL aggregation", aggregateReader(typedAggregate), "ingest-typed", candidateWriter);
@@ -868,7 +885,7 @@ function render(report: Report) {
     `- ${settings.iterations} warm iterations and 10 cold iterations (5 and 3 for JSON aggregation). Each read covers the current and prior windows in one REPEATABLE READ Workspace snapshot.`,
     "- Cold: a new connection and DISCARD ALL, with a window not read before. Shared buffers and the OS page cache are not dropped.",
     "- CPU: PostgreSQL backend CPU time per read with parallel query disabled.",
-    `- Ingestion: two writers adding uploads in the newest hour and projecting them (${report.bucketReads.ingestRate.toFixed(0)} uploads/s with buckets, ${(candidates?.typed.ingestRate ?? 0).toFixed(0)} uploads/s with typed columns).`,
+    `- Ingestion: two writers adding uploads in the newest hour at up to ${settings.ingestRate} uploads/s and projecting them (${report.bucketReads.ingestRate.toFixed(0)} uploads/s with buckets, ${(candidates?.typed.ingestRate ?? 0).toFixed(0)} uploads/s with typed columns).`,
     "",
     "## Reads",
     "",
