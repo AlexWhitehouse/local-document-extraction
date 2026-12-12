@@ -1,4 +1,4 @@
-import type { PostgresMigration } from "./postgresConnection";
+import type { PostgresMigration } from "./postgresMigrationRunner";
 
 export const postgresWorkspaceProductMigration = {
   version: 3,

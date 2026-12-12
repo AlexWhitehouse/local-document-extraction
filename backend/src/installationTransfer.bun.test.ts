@@ -16,9 +16,9 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { issueMachineJoin, useMachineJoin } from "./postgresMachineJoins";
 import { protectInstallationObjectDelete } from "./postgresInstallationObjects";
 import {
-  bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, resetPostgresApplicationPassword,
-  withPostgresDataOperation, createPostgresPool,
+  bindPostgresWorkspace, checkPostgres, createApplicationPostgresPool, createPostgresMaintenanceDatabase, withPostgresDataOperation, createPostgresPool,
 } from "./postgresConnection";
+import { resetPostgresApplicationPassword } from "./postgresInstallationRecovery";
 import { postgresAdminUser } from "./managedPostgresAccess";
 import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";

@@ -1,4 +1,4 @@
-import type { PostgresMigration } from "./postgresConnection";
+import type { PostgresMigration } from "./postgresMigrationRunner";
 
 export const postgresJoinMigration: PostgresMigration = {
   version: 12,

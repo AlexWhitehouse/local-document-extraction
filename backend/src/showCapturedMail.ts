@@ -1,5 +1,5 @@
 import { readPostgresConfiguration } from "./localConfiguration";
-import { readCapturedPostgresMail } from "./postgresConnection";
+import { readCapturedPostgresMail } from "./postgresCapturedMail";
 
 try {
   const { postgresUrl } = readPostgresConfiguration();

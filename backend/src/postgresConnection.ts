@@ -1,17 +1,13 @@
-import { createHash, createHmac, pbkdf2Sync, randomBytes, randomUUID } from "node:crypto";
-import { symmetricEncrypt } from "better-auth/crypto";
-import { generateExportedKeyPair } from "better-auth/plugins/jwt";
+import { createHash, createHmac } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { Client, DatabaseError, escapeIdentifier, escapeLiteral, Pool, type ClientConfig, type PoolClient } from "pg";
 
-import { compareInstallationReleases, type InstallationReleaseTarget } from "./installationRelease";
 import { HttpError } from "./lib/http";
-import { checkRollingMigration, firstRollingMigrationVersion, type RollingPostgresMigration, type WorkspaceTablePolicy } from "./postgresMigrationCompatibility";
 
-const workerIdleTransactionTimeoutMillis = 2_000;
+export const workerIdleTransactionTimeoutMillis = 2_000;
 
 // pg accepts user and password from the query. The transfer tools also use
 // libpq, which can load credentials from a service definition or password file.
@@ -261,69 +257,6 @@ export async function postgresRoundTrip(url: URL) {
   }
 }
 
-function scramVerifier(password: string) {
-  const salt = randomBytes(16);
-  const iterations = 4096;
-  const saltedPassword = pbkdf2Sync(password, salt, iterations, 32, "sha256");
-  const clientKey = createHmac("sha256", saltedPassword).update("Client Key").digest();
-  const storedKey = createHash("sha256").update(clientKey).digest("base64");
-  const serverKey = createHmac("sha256", saltedPassword).update("Server Key").digest("base64");
-
-  return `SCRAM-SHA-256$${iterations}:${salt.toString("base64")}$${storedKey}:${serverKey}`;
-}
-
-const provisioningLogSettings = [
-  ["log_statement", "none"],
-  ["log_min_duration_statement", "-1"],
-  ["log_parameter_max_length", "0"],
-  ["log_min_duration_sample", "-1"],
-  ["log_transaction_sample_rate", "0"],
-  ["log_min_error_statement", "panic"],
-] as const;
-
-async function createPostgresLogin(client: PoolClient, url: URL, installerOwner = false) {
-  const role = escapeIdentifier(decodeURIComponent(url.username));
-  const verifier = escapeLiteral(scramVerifier(decodeURIComponent(url.password)));
-
-  await client.query(`
-    SELECT set_config(setting, value, $3)
-    FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
-    WHERE has_parameter_privilege(setting, 'SET')
-  `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value), !installerOwner]);
-  await client.query(`CREATE ROLE ${role} LOGIN ${installerOwner ? "CREATEROLE " : ""}PASSWORD ${verifier}`);
-}
-
-export async function provisionManagedPostgres(adminUrl: URL, ownerUrl: URL) {
-  const pool = createPostgresPool(adminUrl, { max: 1, connectionTimeoutMillis: 400 });
-  const user = decodeURIComponent(ownerUrl.username);
-  const database = decodeURIComponent(ownerUrl.pathname.slice(1));
-  const owner = escapeIdentifier(user);
-
-  try {
-    const client = await pool.connect();
-
-    try {
-      const existingRole = await client.query<{ rolcreaterole: boolean }>("SELECT rolcreaterole FROM pg_roles WHERE rolname = $1", [user]);
-
-      if (!existingRole.rowCount) {
-        await createPostgresLogin(client, ownerUrl, true);
-      } else if (!existingRole.rows[0]?.rolcreaterole) {
-        await client.query(`ALTER ROLE ${owner} CREATEROLE`);
-      }
-
-      const logSettings = provisioningLogSettings.map(([name]) => escapeIdentifier(name)).join(", ");
-      await client.query(`GRANT SET ON PARAMETER ${logSettings} TO ${owner}`);
-      const existingDatabase = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [database]);
-
-      if (!existingDatabase.rowCount) await client.query(`CREATE DATABASE ${escapeIdentifier(database)} OWNER ${owner}`);
-    } finally {
-      client.release();
-    }
-  } finally {
-    await pool.end();
-  }
-}
-
 export async function withWorkspaceTransaction<T>(
   pool: Pool,
   workspaceId: string,
@@ -433,7 +366,8 @@ async function transact<T>(pool: Pool, begin: string, operation: (client: PoolCl
   }
 }
 
-function scopedConnection(ownerUrl: URL, installationSecret: string) {
+/** The restricted login that migrations grant and the application pools use. */
+export function applicationPostgresLogin(ownerUrl: URL, installationSecret: string) {
   const identity = `${decodeURIComponent(ownerUrl.username)}\0${decodeURIComponent(ownerUrl.pathname.slice(1))}`;
   const hash = createHash("sha256").update(identity).digest("hex").slice(0, 32);
   const url = new URL(ownerUrl);
@@ -525,7 +459,7 @@ export async function readPostgresApplicationConnectionLimit(ownerUrl: URL, mach
 }
 
 export function createApplicationPostgresPool(ownerUrl: URL, installationSecret: string, max: number) {
-  const url = scopedConnection(ownerUrl, installationSecret);
+  const url = applicationPostgresLogin(ownerUrl, installationSecret);
   const options = url.searchParams.get("options");
   url.searchParams.set("options", `${options ? `${options} ` : ""}-c synchronous_commit=on`);
 
@@ -541,7 +475,7 @@ export async function openPostgresListener(
   ownerUrl: URL, secret: string, machineId: string, channels: readonly string[],
   onNotification: (channel: string, payload: string) => void,
 ) {
-  const url = scopedConnection(ownerUrl, secret);
+  const url = applicationPostgresLogin(ownerUrl, secret);
   url.searchParams.set("application_name", `de-events:${machineId}`);
   const pool = createPostgresPool(url, { max: 1, expectedRole: { login: url.username, owner: decodeURIComponent(ownerUrl.username) } });
   const { promise: disconnected, resolve: lost } = Promise.withResolvers<void>();
@@ -708,31 +642,6 @@ function postgresQueries(
   return database;
 }
 
-export async function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipient: string; type: string }) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
-
-  try {
-    const result = await pool.query<{ occurred_at: string; recipient: string; subject: string; action_url: string | null; type: string }>(`
-      SELECT to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at,
-             recipient, subject, action_url, type
-      FROM (
-        (SELECT id, occurred_at, recipient, subject, action_url, message->>'type' AS type FROM installation_mail
-         WHERE ($1::text IS NULL OR recipient = $1) AND ($2::text IS NULL OR message->>'type' = $2)
-         ORDER BY occurred_at DESC, id DESC LIMIT 10)
-        UNION ALL
-        (SELECT id, occurred_at, recipient, subject, action_url, message->>'type' AS type FROM workspace_mail
-         WHERE ($1::text IS NULL OR recipient = $1) AND ($2::text IS NULL OR message->>'type' = $2)
-         ORDER BY occurred_at DESC, id DESC LIMIT 10)
-      ) recent
-      ORDER BY recent.occurred_at DESC, recent.id DESC LIMIT 10
-    `, [filter?.recipient, filter?.type]);
-
-    return result.rows.reverse();
-  } finally {
-    await pool.end();
-  }
-}
-
 /** The worker's bounded cross-Workspace pool is separate from request transactions. */
 export function createPostgresMaintenanceDatabase(ownerUrl: URL, { runtime = false } = {}) {
   const pool = createPostgresPool(ownerUrl, { max: 4, idleTransactionTimeoutMillis: runtime ? workerIdleTransactionTimeoutMillis : undefined });
@@ -740,92 +649,53 @@ export function createPostgresMaintenanceDatabase(ownerUrl: URL, { runtime = fal
   return { db: postgresDatabase(pool), close: () => pool.end() };
 }
 
-/** Maintenance enumerates scopes, then each store works through the restricted app pool. */
-export async function listPostgresSourceCleanupWorkspaces(ownerUrl: URL) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
+/** Timeouts for one owner session. Infrastructure modules receive the session, never its pool. */
+type PostgresMaintenanceSessionOptions = {
+  connectionTimeoutMillis?: number; queryTimeoutMillis?: number; lockTimeoutMillis?: number; idleTransactionTimeoutMillis?: number;
+};
+
+async function withMaintenanceConnection<T>(url: URL, options: PostgresMaintenanceSessionOptions, work: (pool: Pool) => Promise<T>) {
+  const pool = createPostgresPool(url, { ...options, max: 1 });
 
   try {
-    const result = await pool.query<{ workspace_id: string }>(
-      `SELECT workspace_id FROM source_file_deletion_intents
-       UNION SELECT workspace_id FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)
-       ORDER BY workspace_id`,
-    );
-
-    return result.rows.map((row) => row.workspace_id);
+    return await work(pool);
   } finally {
     await pool.end();
   }
 }
 
-/** Only maintenance can discover Evaluation cleanup work across Workspaces. */
-export async function listEvaluationCleanupWorkspaces(ownerUrl: URL): Promise<string[]> {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
-
-  try {
-    const result = await pool.query<{ workspace_id: string }>(
-      "SELECT DISTINCT workspace_id FROM evaluation_document_deletion_intents ORDER BY workspace_id",
-    );
-
-    return result.rows.map((row) => row.workspace_id);
-  } finally {
-    await pool.end();
-  }
-}
-
-export type PostgresWorkspaceDeletionLease = { claimToken: string; signal?: AbortSignal };
-
-export type PostgresWorkspaceCleanupPhase = "prepare" | "retained_objects" | "working_objects" | "database";
-
-/** Call inside the transaction that will use the deletion lease. */
-export async function lockPostgresWorkspaceDeletionLease(
-  db: PostgresDatabase, workspaceId: string, lease: PostgresWorkspaceDeletionLease, { erasesSources = false } = {},
+/** Runs provisioning work outside a transaction on one owner session. */
+export function withPostgresMaintenanceSession<T>(
+  url: URL, options: PostgresMaintenanceSessionOptions, work: (client: PoolClient) => Promise<T>,
 ) {
-  lease.signal?.throwIfAborted();
-  // Let PostgreSQL release the guard even if the worker dies during a blocked
-  // query. Bound the server statement below the client query timeout as well.
-  await db.run("SET LOCAL client_connection_check_interval = '100ms'; SET LOCAL statement_timeout = '5s'");
+  return withMaintenanceConnection(url, options, async (pool) => {
+    const client = await pool.connect();
 
-  // Fenced Workspace erasure still holds this row while it deletes each Source.
-  if (erasesSources) await db.run("SET LOCAL idle_in_transaction_session_timeout = '75s'");
-
-  const locked = await db.get<{ cleanup_phase: PostgresWorkspaceCleanupPhase }>(
-    `WITH locked AS MATERIALIZED (
-      SELECT cleanup_phase, lease_expires_at FROM workspace_deletion_intents
-      WHERE workspace_id = $1 AND claim_token = $2 FOR UPDATE
-    )
-    SELECT cleanup_phase FROM locked WHERE lease_expires_at > clock_timestamp()`,
-    workspaceId, lease.claimToken,
-  );
-
-  if (!locked) throw new Error("Workspace deletion lease expired or was transferred");
-  lease.signal?.throwIfAborted();
-
-  return locked.cleanup_phase;
+    try {
+      return await work(client);
+    } finally {
+      client.release();
+    }
+  });
 }
 
-/** Removes a deleted Workspace's MCP grants and their OAuth provider references atomically. */
-export async function erasePostgresWorkspaceMcpGrants(ownerUrl: URL, workspaceId: string, lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
-
-  try {
-    await transaction(pool, async (client) => {
-      if (lease) await lockPostgresWorkspaceDeletionLease(postgresDatabase(client), workspaceId, lease);
-
-      // Delete the provider's grant references before deleting the IDs they use.
-      for (const table of ['"oauthRefreshToken"', '"oauthAccessToken"', '"oauthConsent"']) {
-        await client.query(`DELETE FROM ${table}
-          WHERE "referenceId" IN (SELECT id FROM mcp_grants WHERE workspace_id = $1)
-        `, [workspaceId]);
-      }
-
-      await client.query("DELETE FROM mcp_grants WHERE workspace_id = $1", [workspaceId]);
-    });
-  } finally {
-    await pool.end();
-  }
+/** Runs one owner transaction, such as a migration, on its own session. */
+export function withPostgresMaintenanceTransaction<T>(
+  url: URL, { synchronousCommit = false, ...options }: PostgresMaintenanceSessionOptions & { synchronousCommit?: boolean },
+  work: (client: PoolClient) => Promise<T>,
+) {
+  return withMaintenanceConnection(url, options, (pool) => transact(pool, synchronousCommit ? "BEGIN; SET LOCAL synchronous_commit = on" : "BEGIN", work));
 }
 
-async function vacuumWorkspaceTables(
+/** Gives batched work, such as Workspace erasure, its own transactions on one owner session. */
+export function withPostgresMaintenanceDatabase<T>(
+  url: URL, options: PostgresMaintenanceSessionOptions, work: (db: PostgresDatabase) => Promise<T>,
+) {
+  return withMaintenanceConnection(url, options, (pool) => work(postgresDatabase(pool)));
+}
+
+/** Abort closes the VACUUM session itself, so erasure calls this instead of holding the client. */
+export async function vacuumPostgresWorkspaceTables(
   ownerUrl: URL, tables: ReadonlySet<string>, signal?: AbortSignal, acknowledge?: (table: string) => Promise<number>,
 ) {
   if (!tables.size) return;
@@ -866,79 +736,6 @@ async function vacuumWorkspaceTables(
   }
 }
 
-/** Tables are supplied in dependent-first order by the migrations that own them. */
-export async function erasePostgresWorkspaceRows(ownerUrl: URL, workspaceId: string, tables: readonly string[], lease?: PostgresWorkspaceDeletionLease) {
-  const pool = createPostgresPool(ownerUrl, { max: 1, idleTransactionTimeoutMillis: lease ? workerIdleTransactionTimeoutMillis : undefined });
-  const db = postgresDatabase(pool);
-  const batchSize = 1000;
-
-  function withLease<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    if (!lease) return work(db);
-
-    return db.transaction(async (tx) => {
-      await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease);
-      // The progress pool can reconnect while the separate VACUUM session runs.
-      await tx.run("SET LOCAL synchronous_commit = on");
-
-      return work(tx);
-    });
-  }
-
-  try {
-    if (!lease) await pool.query("SET synchronous_commit = on");
-
-    const progress = lease ? await withLease(async (tx) => {
-      const state = await tx.get<{ database_rows_erased: boolean; pending_vacuum_tables: string[] }>(
-        "SELECT database_rows_erased, pending_vacuum_tables FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId,
-      );
-
-      if (!state) throw new Error("Workspace deletion progress is missing");
-
-      return state;
-    }) : null;
-
-    const affected = new Set(progress?.pending_vacuum_tables);
-
-    if (!progress?.database_rows_erased) {
-      for (const table of tables) {
-        const name = escapeIdentifier(table);
-        let deleted: number;
-
-        do {
-          deleted = await withLease(async (tx) => {
-            const rows = await tx.run(`
-              WITH batch AS (SELECT ctid FROM ${name} WHERE workspace_id = $1 LIMIT $2 FOR UPDATE)
-              DELETE FROM ${name} WHERE ctid IN (SELECT ctid FROM batch)
-            `, workspaceId, batchSize);
-
-            if (lease && rows > 0 && !affected.has(table)) {
-              await tx.run(`UPDATE workspace_deletion_intents SET pending_vacuum_tables = array_append(pending_vacuum_tables, $2)
-                WHERE workspace_id = $1`, workspaceId, table);
-            }
-
-            return rows;
-          });
-
-          if (deleted > 0) affected.add(table);
-        } while (deleted === batchSize);
-      }
-
-      if (lease) {
-        await withLease((tx) => tx.run(
-          "UPDATE workspace_deletion_intents SET database_rows_erased = true WHERE workspace_id = $1", workspaceId,
-        ));
-      }
-    }
-
-    await vacuumWorkspaceTables(ownerUrl, affected, lease?.signal, lease ? (table) => withLease((tx) => tx.run(
-      `UPDATE workspace_deletion_intents SET pending_vacuum_tables = array_remove(pending_vacuum_tables, $2)
-        WHERE workspace_id = $1`, workspaceId, table,
-    )) : undefined);
-  } finally {
-    await pool.end();
-  }
-}
-
 /** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
 export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
   return await workspaceWriteBlock(tx, workspaceId) === null;
@@ -962,284 +759,17 @@ export async function assertLivePostgresWorkspace(tx: PostgresDatabase, workspac
   if (blocked === "not_found") throw new HttpError(404, blocked, "Workspace not found");
 }
 
-export type PostgresMigration = {
-  version: number;
-  workspaceTables?: readonly WorkspaceTablePolicy[];
-  up(client: PoolClient, access: {
-    grantApplicationAccess(table: string, privileges: readonly ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[]): Promise<void>;
-    exposeWorkspaceOperation(signature: string, returns: string, sql: string): Promise<void>;
-  }): Promise<void>;
-};
-
-const installationMigrationLock = 114758413;
-
-export function lockInstallationMigration(db: PostgresDatabase) {
-  return db.run("SELECT pg_advisory_xact_lock($1, 1)", installationMigrationLock);
-}
-
-export async function lockPostgresMachineRegistration(db: PostgresDatabase) {
-  await db.run("SELECT pg_advisory_xact_lock_shared($1, 1)", installationMigrationLock);
-}
-
-export async function assertInstallationRestoreReady(db: PostgresDatabase, archive?: string) {
-  if (!await db.get("SELECT 1 WHERE to_regclass('document_extraction_restore.pending') IS NOT NULL")) return;
-  const record = await db.get<{ archive: string }>("SELECT archive FROM document_extraction_restore.pending");
-
-  if (!archive || record?.archive !== archive) {
-    throw new Error("Installation restore is incomplete. Rerun the installer with the same --restore archive and directories.");
-  }
-}
-
-export async function runPostgresMigrations(
-  ownerUrl: URL,
-  installationSecret: string,
-  migrations: readonly (PostgresMigration | RollingPostgresMigration)[],
-  target?: InstallationReleaseTarget,
-  afterMigrate?: (db: PostgresDatabase, fresh: boolean) => Promise<void>,
-  restoreArchive?: string,
-) {
-  // Allow five minutes for each DDL statement, but only five seconds for each lock.
-  const pool = createPostgresPool(ownerUrl, { max: 1, queryTimeoutMillis: 301_000, lockTimeoutMillis: 5_000 });
-
-  try {
-    await transact(pool, "BEGIN; SET LOCAL synchronous_commit = on", async (client) => {
-      const db = postgresDatabase(client);
-
-      await lockInstallationMigration(db);
-      await assertInstallationRestoreReady(db, restoreArchive);
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS installation_schema_migrations (
-          version integer PRIMARY KEY,
-          applied_at timestamptz NOT NULL DEFAULT now()
-        )
-      `);
-      const scopedUrl = scopedConnection(ownerUrl, installationSecret);
-      const role = escapeIdentifier(scopedUrl.username);
-      const existing = await client.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [scopedUrl.username]);
-
-      if (!existing.rowCount) {
-        await createPostgresLogin(client, scopedUrl);
-      }
-
-      const identities = await client.query<{ schema: string; owner: string; database: string }>(
-        "SELECT current_schema() AS schema, current_user AS owner, current_database() AS database",
-      );
-
-      const identity = identities.rows[0];
-
-      if (!identity) throw new Error("PostgreSQL connection has no database identity.");
-
-      const schema = escapeIdentifier(identity.schema);
-      const owner = escapeIdentifier(identity.owner);
-      const database = escapeIdentifier(identity.database);
-      await client.query(`GRANT CONNECT ON DATABASE ${database} TO ${role}; GRANT USAGE ON SCHEMA ${schema} TO ${role}`);
-
-      const grantApplicationAccess: Parameters<PostgresMigration["up"]>[1]["grantApplicationAccess"] = async (table, privileges) => {
-        await client.query(`GRANT ${privileges.join(", ")} ON ${schema}.${escapeIdentifier(table)} TO ${role}`);
-      };
-
-      async function protectWorkspaceTable(table: string, workspaceColumn = "workspace_id") {
-        const name = `${schema}.${escapeIdentifier(table)}`;
-        await client.query(`
-          ALTER TABLE ${name} ENABLE ROW LEVEL SECURITY;
-          ALTER TABLE ${name} FORCE ROW LEVEL SECURITY;
-          CREATE POLICY workspace_scope ON ${name} TO ${role}
-            USING (${escapeIdentifier(workspaceColumn)} = current_setting('app.workspace_id', true))
-            WITH CHECK (${escapeIdentifier(workspaceColumn)} = current_setting('app.workspace_id', true));
-          CREATE POLICY installation_maintenance ON ${name} TO ${owner} USING (true) WITH CHECK (true)
-        `);
-        await grantApplicationAccess(table, ["SELECT", "INSERT", "UPDATE", "DELETE"]);
-      }
-
-      // Migrations supply fixed SQL. Keep owner privileges inside explicitly granted operations.
-      async function exposeWorkspaceOperation(signature: string, returns: string, sql: string, replace = false) {
-        const name = `${schema}.${signature}`;
-        await client.query(`
-          CREATE ${replace ? "OR REPLACE " : ""}FUNCTION ${name} RETURNS ${returns}
-            LANGUAGE sql SECURITY DEFINER SET search_path TO pg_catalog, ${schema}, pg_temp
-            AS $operation$${sql}$operation$;
-          REVOKE ALL ON FUNCTION ${name} FROM PUBLIC;
-          GRANT EXECUTE ON FUNCTION ${name} TO ${role}
-        `);
-      }
-
-      async function retireReplacedIndex(oldIndex: string, newIndex: string) {
-        const oldName = `${schema}.${escapeIdentifier(oldIndex)}`;
-        const newName = `${schema}.${escapeIdentifier(newIndex)}`;
-
-        const replacement = await client.query(
-          `SELECT 1 FROM pg_index original JOIN pg_index replacement USING (indrelid)
-           WHERE original.indexrelid = $1::regclass AND replacement.indexrelid = $2::regclass
-             AND NOT original.indisunique AND NOT original.indisexclusion AND NOT original.indisreplident
-             AND replacement.indisvalid`,
-          [oldName, newName],
-        );
-
-        if (!replacement.rowCount) throw new Error(`Cannot replace auxiliary index ${oldIndex} with ${newIndex}.`);
-        await client.query(`DROP INDEX ${oldName}`);
-      }
-
-      const applied = await client.query<{ version: number }>("SELECT version FROM installation_schema_migrations");
-      const versions = new Set(applied.rows.map(({ version }) => version));
-
-      const knownVersions = new Set(migrations.map(({ version }) => version));
-      const newerSchema = "The installation schema is newer than this release. Update this machine.";
-
-      if (target && applied.rows.some(({ version }) => !knownVersions.has(version))) throw new Error(newerSchema);
-
-      const hasRuntime = versions.has(9);
-      const supportsRolling = versions.has(firstRollingMigrationVersion);
-
-      const current = target && hasRuntime
-        ? (await client.query<{ schema_release: string; oldest_supported_release: string | null }>(
-            `SELECT schema_release, ${supportsRolling ? "oldest_supported_release" : "NULL::text AS oldest_supported_release"}
-             FROM installation_runtime WHERE singleton`,
-          )).rows[0]
-        : undefined;
-
-      let previousRelease: string | undefined;
-
-      if (target && current) {
-        if (target.release === current.schema_release) {
-          previousRelease = current.oldest_supported_release ?? undefined;
-        } else {
-          const order = compareInstallationReleases(target.release, current.schema_release);
-
-          if (order !== null && order <= 0) throw new Error(newerSchema);
-
-          if (order === null && compareInstallationReleases(current.schema_release, current.schema_release) === 0) {
-            throw new Error("Run migrate from this installation's release or a newer stable release.");
-          }
-
-          if (supportsRolling && order === 1 && target.previousRelease === current.schema_release) previousRelease = current.schema_release;
-        }
-      }
-
-      const pending = migrations.filter(({ version }) => !versions.has(version));
-
-      const exclusiveRuntime = pending.some((migration) =>
-        "kind" in migration && migration.kind === "expand" && migration.requiresExclusiveRuntime,
-      );
-
-      if (exclusiveRuntime && target && hasRuntime) {
-        const incompatible = await client.query(
-          "SELECT 1 FROM machines WHERE release <> $1 LIMIT 1", [target.release],
-        );
-
-        if (incompatible.rowCount) {
-          throw new Error("Stop and remove machines from older releases before migrating installation provider credentials.");
-        }
-
-        previousRelease = undefined;
-      }
-
-      for (const migration of pending) {
-        if (!("kind" in migration)) {
-          if (migration.version >= firstRollingMigrationVersion) {
-            throw new Error(`Migration ${migration.version} must declare an expand or contract policy.`);
-          }
-
-          continue;
-        }
-
-        checkRollingMigration(migration, { release: target?.release, previousRelease });
-      }
-
-      if (pending.some((migration) => "kind" in migration && migration.kind === "contract")) {
-        if (!target) throw new Error("Contract migrations require an installation release.");
-
-        if (hasRuntime) {
-          const incompatible = await client.query(
-            "SELECT 1 FROM machines WHERE release <> ALL($1::text[]) LIMIT 1",
-            [previousRelease ? [target.release, previousRelease] : [target.release]],
-          );
-
-          if (incompatible.rowCount) {
-            throw new Error("Stop and remove machines outside the target compatibility range before running contract migrations.");
-          }
-        }
-      }
-
-      for (const migration of pending) {
-        if ("kind" in migration) {
-          for (const statement of migration.statements) await client.query(statement);
-
-          if (migration.kind === "expand" && migration.replaceIndex) {
-            await retireReplacedIndex(migration.replaceIndex.oldIndex, migration.replaceIndex.newIndex);
-          }
-
-          if (migration.kind === "expand" && migration.addOperation) {
-            const { signature, returns, sql } = migration.addOperation;
-            await exposeWorkspaceOperation(signature, returns, sql);
-          }
-
-          if (migration.kind === "expand" && migration.replaceOperation) {
-            const { signature, returns, sql } = migration.replaceOperation;
-            // PostgreSQL checks the existing signature and return type on replacement.
-            await client.query("SELECT $1::regprocedure", [`${schema}.${signature}`]);
-            await exposeWorkspaceOperation(signature, returns, sql, true);
-          }
-        } else {
-          await migration.up(client, { grantApplicationAccess, exposeWorkspaceOperation });
-        }
-
-        for (const policy of migration.workspaceTables ?? []) await protectWorkspaceTable(policy.table, policy.workspaceColumn);
-        await client.query("INSERT INTO installation_schema_migrations (version) VALUES ($1)", [migration.version]);
-      }
-
-      if (target) {
-        await client.query(
-          `INSERT INTO installation_runtime (singleton, schema_release, oldest_supported_release) VALUES (true, $1, $2)
-           ON CONFLICT (singleton) DO UPDATE
-           SET schema_release = excluded.schema_release, oldest_supported_release = excluded.oldest_supported_release
-           WHERE (installation_runtime.schema_release, installation_runtime.oldest_supported_release)
-             IS DISTINCT FROM (excluded.schema_release, excluded.oldest_supported_release)`,
-          [target.release, previousRelease ?? null],
-        );
-      }
-
-      await afterMigrate?.(postgresDatabase(client), !versions.has(1));
-    });
-  } finally {
-    await pool.end();
-  }
-}
-
-export function restrictPostgresInstallationSettings(db: PostgresDatabase, ownerUrl: URL, secret: string) {
-  const role = escapeIdentifier(scopedConnection(ownerUrl, secret).username);
-
-  return db.run(`REVOKE UPDATE ON installation_settings FROM ${role}`);
-}
-
-export async function withPostgresInstallationSettingsWrite<T>(ownerUrl: URL, work: (db: PostgresDatabase) => Promise<T>) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
-
-  try {
-    return await transaction(pool, (client) => work(postgresDatabase(client)));
-  } finally {
-    await pool.end();
-  }
+export function withPostgresInstallationSettingsWrite<T>(ownerUrl: URL, work: (db: PostgresDatabase) => Promise<T>) {
+  return withPostgresMaintenanceTransaction(ownerUrl, {}, (client) => work(postgresDatabase(client)));
 }
 
 const installationDataOperationLock = 119000121;
 
-export async function recoverAbandonedInstallationMaintenance(db: PostgresDatabase, id: string) {
-  return await db.transaction(async (tx) => {
-    const lock = await tx.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${installationDataOperationLock}) AS acquired`);
+/** Recovery takes this lock only when no installation data operation holds it. */
+export async function tryLockInstallationDataOperation(tx: PostgresDatabase) {
+  const lock = await tx.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${installationDataOperationLock}) AS acquired`);
 
-    if (!lock?.acquired) return false;
-
-    const recovered = await tx.run(
-      `UPDATE installation_runtime SET maintenance = false, maintenance_id = NULL
-       WHERE maintenance_id = $1 AND retired_at IS NULL
-         AND NOT EXISTS (SELECT 1 FROM installation_relocation_receipts WHERE relocation_id = $1)`,
-      id,
-    );
-
-    if (recovered) await tx.run("DELETE FROM installation_relocations WHERE NOT published");
-
-    return recovered === 1;
-  });
+  return lock?.acquired === true;
 }
 
 export class InstallationDataOperationBusy extends Error {
@@ -1328,77 +858,6 @@ export function postgresIdentifier(name: string) {
   return escapeIdentifier(name);
 }
 
-export async function verifyKitlessRecovery(db: PostgresDatabase, destination: string) {
-  await assertInstallationRestoreReady(db);
-
-  const identity = await db.get<{ destination: string | null }>(`
-    SELECT s.destination FROM source_storage_installation s CROSS JOIN installation_runtime r
-    WHERE s.singleton = 1 AND r.singleton AND NOT r.maintenance AND r.retired_at IS NULL FOR SHARE OF r
-  `);
-
-  if (identity?.destination !== destination) {
-    throw new Error("The database and bucket do not match the recorded installation destination.");
-  }
-
-  if (await db.get("SELECT 1 FROM machines WHERE last_seen_at >= clock_timestamp() - interval '45 seconds' LIMIT 1")) {
-    throw new Error("Stop all machines before recovering an installation without a recovery kit.");
-  }
-}
-
-export async function resetPostgresApplicationPassword(ownerUrl: URL, secret: string, destination: string) {
-  const pool = createPostgresPool(ownerUrl, { max: 1 });
-  const app = scopedConnection(ownerUrl, secret);
-
-  try {
-    await transact(pool, "BEGIN", async (client) => {
-      const db = postgresDatabase(client);
-
-      await lockInstallationMigration(db);
-      await verifyKitlessRecovery(db, destination);
-
-      const role = escapeIdentifier(app.username);
-      const verifier = escapeLiteral(scramVerifier(app.password));
-
-      await client.query(`
-        SELECT set_config(setting, value, true)
-        FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
-        WHERE has_parameter_privilege(setting, 'SET')
-      `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
-      await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
-      await client.query(`
-        DELETE FROM "oauthConsent";
-        DELETE FROM "oauthAccessToken";
-        DELETE FROM "oauthRefreshToken";
-        DELETE FROM jwks;
-        DELETE FROM verification;
-        DELETE FROM "session";
-        UPDATE mcp_grants SET revoked_at = COALESCE(revoked_at, ${postgresUtcTimestamp("statement_timestamp()")});
-        UPDATE workspace_model_configuration SET credential_reentry_required = true;
-        UPDATE source_storage_destinations SET credential_reentry_required = true;
-      `);
-
-      // Match Better Auth's encrypted JWK representation before publishing the new credentials.
-      const keys = await generateExportedKeyPair(undefined);
-      const privateKey = await symmetricEncrypt({ key: secret, data: JSON.stringify(keys.privateWebKey) });
-
-      await db.run(`INSERT INTO jwks (id, "publicKey", "privateKey", "createdAt", alg, crv)
-        VALUES ($1, $2, $3, clock_timestamp(), $4, $5)`, randomUUID(), JSON.stringify(keys.publicWebKey),
-      JSON.stringify(privateKey), keys.alg, keys.publicWebKey.crv ?? null);
-
-      if (await db.get(`SELECT 1 FROM pg_attribute WHERE attrelid = 'installation_settings'::regclass
-        AND attname = 'provider_secrets_ciphertext' AND NOT attisdropped`)) {
-        await db.run(`UPDATE installation_settings SET
-          settings = CASE WHEN provider_secrets_ciphertext ? 'GOOGLE_CLIENT_SECRET' AND NOT settings ? 'GOOGLE_CLIENT_SECRET'
-              THEN (settings - 'GOOGLE_CLIENT_ID') || '{"AUTH_GOOGLE_ENABLED":"false","AUTH_EMAIL_PASSWORD_ENABLED":"true"}'::jsonb
-              ELSE settings END
-            || CASE WHEN provider_secrets_ciphertext ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN'
-              THEN '{"EMAIL_PROVIDER":"local"}'::jsonb ELSE '{}'::jsonb END,
-          provider_secrets_ciphertext = '{}'::jsonb WHERE id = 1`);
-        await db.run(`UPDATE installation_settings SET settings = settings - 'CLOUDFLARE_ACCOUNT_ID'
-          WHERE id = 1 AND NOT settings ? 'CLOUDFLARE_EMAIL_API_TOKEN' AND settings->>'EMAIL_PROVIDER' = 'local'`);
-      }
-    });
-  } finally {
-    await pool.end();
-  }
+export function postgresLiteral(value: string) {
+  return escapeLiteral(value);
 }

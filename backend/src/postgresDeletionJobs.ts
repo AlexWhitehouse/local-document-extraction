@@ -1,6 +1,7 @@
 import { postgresEventPublisher } from "./installationEvents";
 import { workspaceObjectCleanupIsHeld } from "./postgresInstallationObjects";
-import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceCleanupPhase } from "./postgresConnection";
+import type { PostgresDatabase } from "./postgresConnection";
+import { lockPostgresWorkspaceDeletionLease, type PostgresWorkspaceCleanupPhase } from "./postgresWorkspaceErasure";
 
 export type DocumentDeletion = { workspace_id: string; id: string; packet: boolean };
 

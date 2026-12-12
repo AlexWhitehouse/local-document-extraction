@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { loadInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { installationPostgresMigrations, migratePostgresInstallation } from "./localPostgresMigrations";
-import { runPostgresMigrations } from "./postgresConnection";
+import { runPostgresMigrations } from "./postgresMigrationRunner";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
