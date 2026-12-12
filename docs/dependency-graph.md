@@ -31,6 +31,23 @@ Every runtime export from production code must have an importer in another modul
 
 When the check reports an unused export, remove `export` if the module still uses the value, or delete it.
 
+## Export report
+
+`bun scripts/generateDependencyGraph.ts --exports` lists the production value exports that no production module imports. It is a report for review and always exits 0. Each line gives the category, file, line and name, and the last line counts every category.
+
+| Category | Importers |
+| --- | --- |
+| `production` | At least one production module in `shared/`, `backend/src/` or `frontend/src/`. Only the count is printed. |
+| `test-only` | Only tests and test support: `*.test.*` and `*.spec.*` files, `test/`, `testing/` and `testSupport/` directories, and `e2e/`. |
+| `tooling-only` | At least one script, benchmark, lint tool or root configuration, and possibly tests. The installer and operations CLI in `scripts/` count as tooling, so this category includes code an installation runs. |
+| `unused` | No importer. The architecture check fails on these unless a re-export reaches them, as described below. |
+
+A re-export counts the modules that import the name from the barrel rather than the barrel itself. This applies to named and renamed re-exports, `export *` and `export * as`, through any number of barrels. A production barrel that only tests import from therefore leaves its source export `test-only`. A re-export nobody imports leaves the source export `unused` in the report even though the architecture check accepts it, because the check counts the re-export as an import.
+
+The report sees module exports only. A method of an object that an exported factory returns belongs to that export. For example, `processCostUpdates` in the store that `createPostgresWorkspaceCostStore` returns ([postgresWorkspaceCosts.ts](../backend/src/postgresWorkspaceCosts.ts)) is called only by tests, but the factory is imported by production code, so the report shows it as `production`. The same applies to class members and to names a namespace import or dynamic import reaches, which count for every export of the target.
+
+A `test-only` export is often a deliberate seam, such as a parser, limit or pure helper a test pins directly. The report does not change what the architecture check accepts.
+
 ## Boundaries outside the import graph
 
 | Boundary | Where to inspect it |
