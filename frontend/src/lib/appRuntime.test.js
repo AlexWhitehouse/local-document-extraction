@@ -2,12 +2,11 @@ import { createDocumentRequestAdapter } from "../features/documents/documentRequ
 import { describe, expect, it, vi } from "vitest";
 import { createAppRuntimeCore, createAuthTransport, createWorkspaceRequestLayer } from "./appRuntime.js";
 
+const createCore = (options) => createAppRuntimeCore({ apiBase: "/v1", toast: { success: vi.fn(), error: vi.fn() }, ...options });
+
 describe("app runtime requests", () => {
   it("sends authenticated Workspace requests with session credentials", async () => {
-    const core = createAppRuntimeCore({
-      apiBase: "/v1/",
-      toast: { success: vi.fn(), error: vi.fn() },
-    });
+    const core = createCore({ apiBase: "/v1/" });
 
     const runtime = createWorkspaceRequestLayer({
       coreRequest: core.request,
@@ -36,10 +35,7 @@ describe("app runtime requests", () => {
   });
 
   it("returns binary responses without decoding workbook bytes", async () => {
-    const core = createAppRuntimeCore({
-      apiBase: "/v1",
-      toast: { success: vi.fn(), error: vi.fn() },
-    });
+    const core = createCore();
 
     globalThis.fetch = vi.fn().mockResolvedValue(
       new Response("xlsx-bytes", {
@@ -62,10 +58,7 @@ describe("app runtime requests", () => {
   });
 
   it("treats a conditional 304 as a successful header-only response", async () => {
-    const core = createAppRuntimeCore({
-      apiBase: "/v1",
-      toast: { success: vi.fn(), error: vi.fn() },
-    });
+    const core = createCore();
 
     globalThis.fetch = vi
       .fn()
@@ -83,10 +76,7 @@ describe("app runtime requests", () => {
   it("lets Document reconciliation own forbidden-access effects", async () => {
     const onForbiddenWorkspaceAccess = vi.fn();
 
-    const core = createAppRuntimeCore({
-      apiBase: "/v1",
-      toast: { success: vi.fn(), error: vi.fn() },
-    });
+    const core = createCore();
 
     const runtime = createWorkspaceRequestLayer({
       coreRequest: core.request,
@@ -112,7 +102,7 @@ describe("app runtime requests", () => {
 
   it("reports a 401 so the caller can check whether the session ended", async () => {
     const onUnauthorized = vi.fn();
-    const core = createAppRuntimeCore({ apiBase: "/v1", toast: { success: vi.fn(), error: vi.fn() }, onUnauthorized });
+    const core = createCore({ onUnauthorized });
 
     globalThis.fetch = vi
       .fn()
@@ -126,7 +116,7 @@ describe("app runtime requests", () => {
   });
 
   it("keeps structured error details and uses the runtime message fallbacks", async () => {
-    const core = createAppRuntimeCore({ apiBase: "/v1", toast: { success: vi.fn(), error: vi.fn() } });
+    const core = createCore();
     const details = { code: "revision_conflict", message: "Changed", stage: "save" };
 
     globalThis.fetch = vi
