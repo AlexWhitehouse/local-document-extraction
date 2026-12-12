@@ -1,5 +1,5 @@
 import type { DocumentListQuery } from "./localDocumentListing";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { readPostgresDocumentPackets } from "./postgresDocumentPackets";
 import { listPostgresDocumentEntries, readPostgresExtractionJobCounts, readPostgresJobSummaries } from "./postgresExtractionReads";
 
@@ -39,6 +39,6 @@ export function createPostgresDocumentPageStore(workspace: ReturnType<typeof bin
   return {
     // A read-only REPEATABLE READ transaction for one page only; later pages take their own snapshots.
     readDocumentPage: (query: DocumentPageQuery) =>
-      workspace.readSnapshot((client) => readPostgresDocumentPage(postgresDatabase(client), query)),
+      workspace.readSnapshot((db) => readPostgresDocumentPage(db, query)),
   };
 }

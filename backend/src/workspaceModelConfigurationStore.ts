@@ -1,7 +1,7 @@
 import type { JsonObject } from "../../shared/json";
 import { HttpError } from "./lib/http";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import type { StoredWorkspaceModelConfiguration } from "./workspaceModelConfiguration";
 
 export type ModelConfigurationInput = {
@@ -76,9 +76,7 @@ async function lockRevision(database: PostgresDatabase) {
 
 export function createPostgresWorkspaceModelConfigurationStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function mutate<T>(work: (database: PostgresDatabase) => Promise<T>, receipt?: ModelConfigurationReceipt) {
-    return workspace.transaction(async (client) => {
-      const database = postgresDatabase(client);
-
+    return workspace.transaction(async (database) => {
       if (!receipt) return await work(database);
       let committed: T | undefined;
 
@@ -97,7 +95,7 @@ export function createPostgresWorkspaceModelConfigurationStore(workspace: Return
   }
 
   return {
-    get: () => workspace.read((client) => readConfiguration(postgresDatabase(client))),
+    get: () => workspace.read((db) => readConfiguration(db)),
     put: (input: ModelConfigurationInput, receipt?: ModelConfigurationReceipt) => mutate(async (database) => {
       await lockRevision(database);
       const current = await readConfiguration(database);

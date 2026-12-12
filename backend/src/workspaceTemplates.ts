@@ -2,7 +2,7 @@ import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/te
 import { HttpError } from "./lib/http";
 import { newId } from "./lib/ids";
 import type { FieldDefinition } from "./lib/types";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 export type LocalWorkspaceTemplate = {
   id: string;
@@ -141,13 +141,10 @@ export function lockWorkspaceTemplateWrites(db: PostgresDatabase) {
 }
 
 export function createPostgresWorkspaceTemplateStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function read<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.read((client) => work(postgresDatabase(client)));
-  }
+  const { read } = workspace;
 
   function mutate<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction(async (client) => {
-      const db = postgresDatabase(client);
+    return workspace.transaction(async (db) => {
       // Tag edits touch every assigned Template. Use the same lock order for those
       // edits, version creation, and the empty-Workspace starter check.
       await lockWorkspaceTemplateWrites(db);

@@ -4,7 +4,7 @@ import { linkPreparedSourceObject } from "./localSourceObjectManifest";
 import type {
   LocalRetainedOriginal, LocalRetainedSourceFile, LocalRetainedTerminalSourceFile,
 } from "./localWorkspaceProductStore";
-import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type bindPostgresWorkspace } from "./postgresConnection";
 
 const RETAINED_ORIGINALS = `SELECT CASE WHEN p.id IS NULL THEN 'job' ELSE 'packet' END AS owner_kind, s.job_id AS owner_id,
     s.retained_key AS retained_object_key,
@@ -18,12 +18,7 @@ const SOURCE_CLEANUP_DUE = `COALESCE(publication_expires_at <= clock_timestamp()
   not_before <= ${postgresUtcTimestamp("clock_timestamp()")}, true)`;
 
 export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) {
-    return workspace.transaction((client) => work(postgresDatabase(client)), options);
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   return {
     getProcessingSource: (jobId: Parameters<DocumentProcessingStore["getProcessingSource"]>[0]) =>
@@ -151,9 +146,7 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
       cleanedAt: string;
       retainedObjectKey: string | null;
     }) =>
-      workspace.cleanupTransaction(async (client) => {
-        const db = postgresDatabase(client);
-
+      workspace.cleanupTransaction(async (db) => {
         const source = await db.run(
           "UPDATE source_files SET deleted_at = COALESCE(deleted_at, $3) WHERE job_id = $1 AND key = $2",
           input.jobId, input.sourceFileKey, input.cleanedAt,

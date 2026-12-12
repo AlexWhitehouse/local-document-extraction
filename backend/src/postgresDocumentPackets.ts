@@ -7,7 +7,7 @@ import {
 } from "./localDocumentProcessingStore";
 import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { linkPreparedSourceObject, prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
-import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
 import { emptyCosts } from "./workspaceCostProjection";
@@ -230,12 +230,7 @@ export async function readPostgresDocumentPackets(db: PostgresDatabase, ids: rea
 }
 
 export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   async function readPacket(db: PostgresDatabase, id: string) {
     return (await readPostgresDocumentPackets(db, [id])).get(id) ?? null;
@@ -456,8 +451,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         return queued;
       }),
     hasCommittedPacketChildSource: (input: { packetId: string; jobId: string; sourceFileKey: string }) =>
-      workspace.cleanupTransaction(async (client) => {
-        const db = postgresDatabase(client);
+      workspace.cleanupTransaction(async (db) => {
         // A lost COMMIT reply can leave the publisher's transaction in flight on its connection.
         await lockPacket(db, input.packetId);
 

@@ -25,17 +25,15 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
   const packetId = "packet";
   const jobId = "job";
   await templates.createTemplate({ templateId, name: "Test", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: submittedAt });
-  await workspace.transaction(async (client) => {
-    await client.query(
-      `INSERT INTO source_files (key, job_id, mime_type, page_count, created_at) VALUES ('packet.pdf', $1, 'application/pdf', 2, $2)`,
-      [packetId, submittedAt],
+  await workspace.transaction(async (db) => {
+    await db.run(
+      `INSERT INTO source_files (key, job_id, mime_type, page_count, created_at) VALUES ('packet.pdf', $1, 'application/pdf', 2, $2)`, packetId, submittedAt,
     );
-    await client.query(
+    await db.run(
       `INSERT INTO document_packets (
          id, status, source_file_key, source_mime_type, source_file_page_count, template_tags,
          selected_pages, processing_policy, created_at, updated_at
-       ) VALUES ($1, 'materializing', 'packet.pdf', 'application/pdf', 2, '[]', '[1,2]', '{}', $2, $2)`,
-      [packetId, submittedAt],
+       ) VALUES ($1, 'materializing', 'packet.pdf', 'application/pdf', 2, '[]', '[1,2]', '{}', $2, $2)`, packetId, submittedAt,
     );
   });
 
@@ -54,13 +52,12 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
 
   await expect(jobs.createQueuedExtractionJob({ ...submission, templateId: "missing" })).rejects.toMatchObject({ code: "23503" });
   await jobs.createQueuedExtractionJob(submission);
-  await workspace.transaction(async (client) => {
-    await client.query(
-      "INSERT INTO document_packet_children (packet_id, job_id, position, pages, state) VALUES ($1, $2, 0, '[1]', 'materialized')",
-      [packetId, jobId],
+  await workspace.transaction(async (db) => {
+    await db.run(
+      "INSERT INTO document_packet_children (packet_id, job_id, position, pages, state) VALUES ($1, $2, 0, '[1]', 'materialized')", packetId, jobId,
     );
-    await client.query("UPDATE document_packets SET status = 'processing_children' WHERE id = $1", [packetId]);
-    await client.query("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", [jobId, futureRetryAt]);
+    await db.run("UPDATE document_packets SET status = 'processing_children' WHERE id = $1", packetId);
+    await db.run("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", jobId, futureRetryAt);
   });
 
   const claim = { jobId, attempt: 1, claimedAt };
@@ -69,7 +66,7 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
   expect(await jobs.recoverExtractionJobs(recovery)).toEqual([
     { job_id: jobId, template_id: templateId, template_version: 1, attempt: 1, not_before: futureRetryAt },
   ]);
-  await workspace.transaction((client) => client.query("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", [jobId, retryAt]));
+  await workspace.transaction((db) => db.run("UPDATE jobs SET next_retry_at = $2 WHERE id = $1", jobId, retryAt));
 
   const claims = await Promise.all([
     jobs.claimExtractionJobForProcessing({ ...claim, claimedAt: retryAt }),
@@ -89,11 +86,11 @@ test("PostgreSQL extraction claims and recovery preserve attempt gating and pack
   expect(await jobs.claimExtractionJobForProcessing({ ...claim, attempt: 2, claimedAt: retryAt })).not.toBeNull();
   expect(await jobs.recoverExtractionJobs(recovery)).toEqual([]);
 
-  await workspace.transaction(async (client) => {
-    const job = await client.query("SELECT status, error_code, last_failed_attempt FROM jobs WHERE id = $1", [jobId]);
-    const packet = await client.query("SELECT status FROM document_packets WHERE id = $1", [packetId]);
-    expect(job.rows).toEqual([{ status: "failed", error_code: "retry_exhausted", last_failed_attempt: 2 }]);
-    expect(packet.rows).toEqual([{ status: "failed" }]);
+  await workspace.transaction(async (db) => {
+    const job = await db.all("SELECT status, error_code, last_failed_attempt FROM jobs WHERE id = $1", jobId);
+    const packet = await db.all("SELECT status FROM document_packets WHERE id = $1", packetId);
+    expect(job).toEqual([{ status: "failed", error_code: "retry_exhausted", last_failed_attempt: 2 }]);
+    expect(packet).toEqual([{ status: "failed" }]);
   });
   await templates.updateTemplate({ templateId, fields: STARTER_INVOICE_FIELDS, updatedAt: recoveredAt });
   const retries = createPostgresJobRetryStore(workspace);
@@ -185,15 +182,15 @@ test("PostgreSQL completion persists results and typed search values for the acc
   expect(await jobs.completeExtractionJob(input)).toBe(true);
   expect(await jobs.completeExtractionJob({ ...input, results: [] })).toBe(false);
 
-  await workspace.transaction(async (client) => {
-    const results = await client.query("SELECT field_id, answer_json, confidence FROM job_results ORDER BY field_id");
-    const indexed = await client.query("SELECT field_id, num_value, value_state FROM job_field_values ORDER BY field_id");
-    expect(results.rows).toEqual([
+  await workspace.transaction(async (db) => {
+    const results = await db.all("SELECT field_id, answer_json, confidence FROM job_results ORDER BY field_id");
+    const indexed = await db.all("SELECT field_id, num_value, value_state FROM job_field_values ORDER BY field_id");
+    expect(results).toEqual([
       { field_id: "invoice_number", answer_json: null, confidence: null },
       { field_id: "total_amount", answer_json: "5.5", confidence: 0.9 },
       { field_id: "vendor_name", answer_json: JSON.stringify("Paperware _100"), confidence: 1 },
     ]);
-    expect(indexed.rows).toEqual([
+    expect(indexed).toEqual([
       { field_id: "invoice_number", num_value: null, value_state: "missing" },
       { field_id: "total_amount", num_value: 5.5, value_state: "value" },
       { field_id: "vendor_name", num_value: null, value_state: "value" },
@@ -257,30 +254,28 @@ test("PostgreSQL completion stores and searches a 10 KiB string answer", async (
     results: [{ field_id: fieldId, status: "ok", answer, normalized_value: answer, confidence: 1, evidence: null }],
   })).toBe(true);
 
-  await workspace.transaction(async (client) => {
-    const result = await client.query(
+  await workspace.transaction(async (db) => {
+    const result = await db.all(
       `SELECT j.status, r.answer_json, v.text_value, v.text_norm FROM jobs j
        JOIN job_results r ON (r.workspace_id, r.job_id) = (j.workspace_id, j.id)
        JOIN job_field_values v ON (v.workspace_id, v.job_id, v.field_id) = (r.workspace_id, r.job_id, r.field_id)
-       WHERE j.id = $1 AND r.field_id = $2`,
-      [jobId, fieldId],
+       WHERE j.id = $1 AND r.field_id = $2`, jobId, fieldId,
     );
 
-    expect(result.rows).toEqual([{
+    expect(result).toEqual([{
       status: "completed", answer_json: JSON.stringify(answer), text_value: answer, text_norm: normalizeSearchText(answer),
     }]);
 
     // Show the available exact-match plan on a fixture with one value.
-    await client.query("SET LOCAL enable_seqscan = off");
+    await db.run("SET LOCAL enable_seqscan = off");
 
-    const plan = await client.query<{ "QUERY PLAN": string }>(
+    const plan = await db.all<{ "QUERY PLAN": string }>(
       `EXPLAIN (COSTS OFF) SELECT job_id FROM job_field_values
        WHERE template_id = $1 AND field_id = $2 AND data_type = 'string' AND value_state = 'value'
-         AND md5(text_norm) = md5($3::text) AND text_norm = $3`,
-      [templateId, fieldId, normalizeSearchText(answer)],
+         AND md5(text_norm) = md5($3::text) AND text_norm = $3`, templateId, fieldId, normalizeSearchText(answer),
     );
 
-    const details = plan.rows.map((row) => row["QUERY PLAN"]).join("\n");
+    const details = plan.map((row) => row["QUERY PLAN"]).join("\n");
     expect(details).toContain("idx_job_field_values_text_digest");
     expect(details).toMatch(/Index Cond: .*md5\(text_norm\)/);
   });

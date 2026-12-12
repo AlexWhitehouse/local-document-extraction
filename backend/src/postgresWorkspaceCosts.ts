@@ -1,7 +1,7 @@
 import { isJsonObject, isNumber, isString, parseJson } from "../../shared/json";
 import { costRangeDays, type CostDocument, type CostMetrics, type CostRange, type CostUpload } from "../../shared/workspaceCosts";
 import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments } from "./postgresCostProjection";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { addMetrics, emptyMetrics } from "./workspaceCostProjection";
 import type { CostListQuery } from "./workspaceCostQueries";
 import { readPostgresSearchCosts } from "./workspaceModelCosts";
@@ -125,15 +125,11 @@ async function readCandidates(db: PostgresDatabase, query: CostListQuery, positi
 }
 
 export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
-
-  const readSnapshot = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.readSnapshot((client) => work(postgresDatabase(client)));
+  const { read, readSnapshot } = workspace;
 
   return {
     processCostUpdates: (maximum?: number, budgetMs?: number) =>
-      workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client), maximum, budgetMs)),
+      workspace.transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
     // Metadata, buckets, quotas, samples and search receipts share one snapshot, so a
     // concurrent refresh is either wholly visible or not at all. Search spend comes from
     // receipts and is never part of `totals`; projected totals may still lag by `pendingUploads`.

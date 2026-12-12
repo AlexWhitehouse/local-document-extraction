@@ -4,7 +4,7 @@ import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from 
 import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob } from "./localWorkspaceProductStore";
-import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 type RecoveryJob = {
   id: string;
@@ -139,13 +139,11 @@ export async function deletePostgresExtractionJob(
 }
 
 export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
+  const { transaction } = workspace;
 
   return {
     processingRoundPending: (jobId: string, packet: boolean) =>
-      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(packet
+      workspace.read(async (db) => Boolean(await db.get(packet
         ? "SELECT 1 FROM document_packets WHERE id = $1 AND round_pending"
         : "SELECT 1 FROM document_routing WHERE job_id = $1 AND round_pending", jobId))),
     lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>

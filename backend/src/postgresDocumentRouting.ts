@@ -2,7 +2,7 @@ import type { JobStatus } from "../../shared/documentStatuses";
 import type { DocumentRouting, RoutingCandidate } from "./documentProcessingJobs";
 import { decodeColumn, isInteger, isModelSnapshot, isPageList, isStringList, type DocumentProcessingStore } from "./localDocumentProcessingStore";
 import { isJsonArray, isJsonObject, isString, type JsonValue } from "../../shared/json";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { getPostgresSubmissionTemplate, lockWorkspaceTemplateWrites, TEMPLATE_TAG_NAMES } from "./workspaceTemplates";
 
 type RoutingRow = Omit<
@@ -88,12 +88,7 @@ function lockRoutingJob(db: PostgresDatabase, id: string) {
 }
 
 export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   return {
     getDocumentRoutings: (jobIds: readonly string[]) => read((db) => readPostgresRoutings(db, jobIds)),
@@ -143,8 +138,7 @@ export function createPostgresDocumentRoutingStore(workspace: ReturnType<typeof 
         input.jobId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
       ) > 0),
     bindDocumentTemplate: (input: Parameters<DocumentProcessingStore["bindDocumentTemplate"]>[0]) =>
-      workspace.transaction(async (client) => {
-        const db = postgresDatabase(client);
+      workspace.transaction(async (db) => {
         await lockWorkspaceTemplateWrites(db);
         const job = await lockRoutingJob(db, input.jobId);
 

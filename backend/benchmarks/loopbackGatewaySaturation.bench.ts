@@ -418,8 +418,7 @@ async function runMode({
       app = null;
       await gateway.stop();
       await gateway.flushLogs(modeDirectory);
-      serverTiming = await timingWorkspace.transaction(async (client) => {
-        const database = postgresDatabase(client);
+      serverTiming = await timingWorkspace.transaction(async (database) => {
         const jobs = await database.all<TimedOutcome>("SELECT status, created_at, completed_at FROM jobs");
 
         const packets = workload.splitting ? await database.all<TimedPacketOutcome>(
@@ -1432,9 +1431,7 @@ async function waitForWorkingSourceCleanup(
   let pending: number | undefined;
 
   while (performance.now() - started < timeoutMs) {
-    const outcome = await workspace.transaction(async (client) => {
-      const database = postgresDatabase(client);
-
+    const outcome = await workspace.transaction(async (database) => {
       const row = await database.get<{ pending: number; cleaned: number }>(`SELECT
         ((SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)) +
          (SELECT COUNT(*) FROM source_file_deletion_intents))::integer AS pending,

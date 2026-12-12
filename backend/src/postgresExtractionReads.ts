@@ -5,7 +5,7 @@ import { readPostgresDocumentCosts } from "./localModelCosts";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult } from "./localWorkspaceProductStore";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { parseJson, type JsonValue } from "../../shared/json";
 import { readPostgresRoutings } from "./postgresDocumentRouting";
 
@@ -92,9 +92,7 @@ async function readJobResults(db: PostgresDatabase, jobId: string) {
 }
 
 export function createPostgresExtractionReadStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function read<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.read((client) => work(postgresDatabase(client)));
-  }
+  const { read } = workspace;
 
   async function readSummary(db: PostgresDatabase, jobId: string) {
     return (await readPostgresJobSummaries(db, [jobId])).get(jobId) ?? null;
@@ -160,9 +158,8 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
         return inListedOrder(rows, await readPostgresJobSummaries(db, rows.map((row) => row.id)));
       }),
     listDocumentEntries: (input: DocumentListQuery) => read((db) => listPostgresDocumentEntries(db, input)),
-    getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (client) => {
+    getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (db) => {
       if (!ids.length) return [];
-      const db = postgresDatabase(client);
 
       const size = await db.get<{ bytes: string }>(
         `SELECT COALESCE(SUM(${resultByteSize}), 0) AS bytes FROM job_results

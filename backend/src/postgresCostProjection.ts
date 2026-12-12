@@ -4,7 +4,7 @@ import { allocateCost, COST_STAGE_IDS, costAmount, sumCosts, totalStageCost, typ
 import { fullyCosted, type CostDocument, type CostMetrics, type CostUpload } from "../../shared/workspaceCosts";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import { HttpError } from "./lib/http";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { createMaintenanceBackoff } from "./maintenanceBackoff";
 import { lockScheduledItem, type RunScheduledItem, type ScheduledTaskOutcome } from "./scheduledTaskItem";
 import { addMetrics, emptyCosts, emptyMetrics } from "./workspaceCostProjection";
@@ -440,9 +440,7 @@ export function createPostgresCostProjectionSweep({ now = Date.now, batchBudgetM
       let batch: CostProjectionBatch | undefined;
 
       try {
-        const ran = await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
-          const db = postgresDatabase(client);
-
+        const ran = await runItem(id, (claim) => workspaceFor(id).transaction(async (db) => {
           if (!await lockScheduledItem(db, id, claim)) return;
           batch = await projectPostgresCostUpdates(db, { maximum: 50, budgetMs: batchBudgetMs, skip: uploads.waiting(id), signal });
           signal.throwIfAborted();
