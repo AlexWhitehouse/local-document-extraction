@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseSearchCatalog, usePaletteShortcut } from "./paletteState.js";
-import { utcToday } from "./utcToday.js";
+import { utcToday } from "./paletteCalendar.js";
 
 export function usePaletteHost({ workspaceId, canUsePalette, request, context }) {
   // The command palette (⌘K / Ctrl+K and the sidebar Search button). Its catalogue of Templates

@@ -1,6 +1,5 @@
 import { templateNameKey } from "./commandLexicon.js";
-import { truncate } from "./commandText.js";
-import { phraseKey } from "./phraseKey.js";
+import { phraseKey, truncate } from "./commandText.js";
 
 /**
  * Entity resolution: decides which catalogue Template or field a phrase means when the lexicon offers

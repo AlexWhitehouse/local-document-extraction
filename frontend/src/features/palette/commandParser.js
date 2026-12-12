@@ -6,10 +6,9 @@ import { askLooksLikeQuestion, lexCommand } from "./commandLexer.js";
 import { lexiconFor } from "./commandLexicon.js";
 import { createInterpretState } from "./commandState.js";
 import { readFilterSegments } from "./commandTerms.js";
-import { notUsedNote, significantWords, truncate } from "./commandText.js";
+import { notUsedNote, phraseKey, significantWords, truncate } from "./commandText.js";
 import { FILTER_ACTIONS } from "./commandVocabulary.js";
-import { phraseKey } from "./phraseKey.js";
-import { utcToday } from "./utcToday.js";
+import { utcToday } from "./paletteCalendar.js";
 
 /**
  * Local command interpretation for the command palette. Pure and synchronous: it runs on every keystroke.

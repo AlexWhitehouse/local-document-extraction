@@ -1,6 +1,5 @@
-import { matchAt } from "./commandText.js";
+import { matchAt, phraseKey } from "./commandText.js";
 import { ACTION_BY_VERB, PAGE_BY_WORD, RESERVED_VALUES, STOP_WORDS } from "./commandVocabulary.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * The workspace catalogue as phrases the lexer can look up: Template names and their short forms, field

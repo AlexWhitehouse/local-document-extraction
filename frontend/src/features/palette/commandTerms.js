@@ -8,10 +8,9 @@ import {
   rangeCondition,
 } from "./commandConditions.js";
 import { fieldEntry, resolveField, resolveKnownValue } from "./commandEntities.js";
-import { isQuoted, significantWords, stripQuotes } from "./commandText.js";
+import { isQuoted, phraseKey, significantWords, stripQuotes } from "./commandText.js";
 import { PROCESSING_COST_LABEL, STATUS_BY_WORD } from "./commandVocabulary.js";
 import { formatRange, parseDatePhrase, resolveDateCore, resolveDateRange } from "./paletteCalendar.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * Reads the filter phrases of a document command (statuses, dates, field, value and cost conditions)

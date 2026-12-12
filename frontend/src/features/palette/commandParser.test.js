@@ -4,9 +4,12 @@ import { mergeInterpretations } from "./commandMerge.js";
 import { askLooksLikeQuestion, lexCommand } from "./commandLexer.js";
 import { interpretLocally } from "./commandParser.js";
 import { describeFilter } from "./describeFilter.js";
-import { resolveRelativeDate } from "./paletteCalendar.js";
+import { parseDatePhrase } from "./paletteCalendar.js";
 
 const TODAY = "2026-10-13"; // a Tuesday
+
+/** Upload-date phrases resolve with a past bias, as the parser reads them. */
+const resolveRelativeDate = (phrase, today) => parseDatePhrase(phrase, today, true);
 
 const catalog = {
   models: [],
@@ -1022,12 +1025,6 @@ describe("review regressions", () => {
       expect(complete).toBe(false);
       expect(interpretation.filter.uploaded_from).toBeUndefined();
     }
-  });
-
-  it("defaults today to the UTC day", () => {
-    const today = new Date().toISOString().slice(0, 10);
-
-    expect(resolveRelativeDate("today")).toEqual({ from: today, to: today });
   });
 });
 

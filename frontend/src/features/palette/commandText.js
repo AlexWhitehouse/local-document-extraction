@@ -3,6 +3,11 @@ import { STOP_WORDS } from "./commandVocabulary.js";
 /** Small text helpers shared by every stage of reading a command. */
 
 /** @param {string} value */
+export function phraseKey(value) {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/** @param {string} value */
 export function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

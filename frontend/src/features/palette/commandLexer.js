@@ -1,7 +1,7 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { isCostPhrase } from "./commandConditions.js";
 import { lexiconFor, lookupPhrase, lookupWithPrefix, templateNameKey, workspaceIndex } from "./commandLexicon.js";
-import { escapeRegExp, matchAt, significantWords } from "./commandText.js";
+import { escapeRegExp, matchAt, phraseKey, significantWords } from "./commandText.js";
 import {
   ACTION_BY_VERB,
   COMPARE_BY_PHRASE,
@@ -16,7 +16,6 @@ import {
   TEXT_BY_PHRASE,
 } from "./commandVocabulary.js";
 import { DATE_CORE, DATE_PHRASE, DATE_RANGE_PHRASE, DAY_OR_MONTH } from "./paletteCalendar.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * Lexing: splits a command into typed phrases (segments) using the fixed vocabulary and the catalogue
