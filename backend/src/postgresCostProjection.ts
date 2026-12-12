@@ -5,7 +5,8 @@ import { fullyCosted, type CostDocument, type CostMetrics, type CostUpload } fro
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import { HttpError } from "./lib/http";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
-import { lockScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
+import { createMaintenanceBackoff } from "./maintenanceBackoff";
+import { lockScheduledItem, type RunScheduledItem, type ScheduledTaskOutcome } from "./scheduledTaskItem";
 import { addMetrics, emptyCosts, emptyMetrics } from "./workspaceCostProjection";
 
 type EncodedData = { data: string };
@@ -292,49 +293,165 @@ export async function retainDeletedPostgresCostPacket(db: PostgresDatabase, pack
   await db.run("UPDATE cost_documents SET data = jsonb_set(data::jsonb, '{deleted}', 'true')::text WHERE upload_id = $1", packetId);
 }
 
-export async function processPostgresCostUpdates(db: PostgresDatabase, maximum = 50, budgetMs = 8) {
+type DirtyUpload = { id: string; generation: string };
+
+type CostProjectionBatch = {
+  /** Another transaction holds this Workspace's projection lock, so nothing was attempted. */
+  contended: boolean;
+  refreshed: string[];
+  failed: Array<DirtyUpload & { error: unknown }>;
+  /** Dirty uploads remain apart from those this caller skipped or that failed. */
+  remaining: boolean;
+};
+
+/**
+ * Refreshes each dirty upload under its own savepoint. A failing upload rolls back
+ * its own documents, buckets and dirty row together without undoing the others.
+ * `skip` passes over uploads at a dirty generation that already failed; a newer
+ * generation is attempted again.
+ */
+async function projectPostgresCostUpdates(
+  db: PostgresDatabase,
+  { maximum, budgetMs, skip = [], signal }: { maximum: number; budgetMs: number; skip?: readonly DirtyUpload[]; signal?: AbortSignal },
+): Promise<CostProjectionBatch> {
   const locked = await db.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${costLockKey}) AS acquired`);
 
-  if (!locked?.acquired) return true;
+  if (!locked?.acquired) return { contended: true, refreshed: [], failed: [], remaining: true };
   const deadline = performance.now() + budgetMs;
-  const rows = await db.all<{ id: string; generation: string }>("SELECT id, generation FROM cost_dirty ORDER BY id LIMIT $1", maximum);
 
-  for (const { id, generation } of rows) {
-    await refresh(db, id);
-    await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", id, generation);
+  const pending = `FROM cost_dirty d WHERE NOT EXISTS (
+    SELECT 1 FROM unnest($1::text[], $2::bigint[]) AS skipped(id, generation)
+    WHERE skipped.id = d.id AND skipped.generation = d.generation)`;
+
+  const excluded = (uploads: readonly DirtyUpload[]) => [uploads.map(({ id }) => id), uploads.map(({ generation }) => generation)];
+  const rows = await db.all<DirtyUpload>(`SELECT d.id, d.generation ${pending} ORDER BY d.id LIMIT $3`, ...excluded(skip), maximum);
+  const refreshed: string[] = [];
+  const failed: CostProjectionBatch["failed"] = [];
+
+  for (const row of rows) {
+    signal?.throwIfAborted();
+    await db.run("SAVEPOINT cost_refresh");
+
+    try {
+      await refresh(db, row.id);
+      await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", row.id, row.generation);
+      await db.run("RELEASE SAVEPOINT cost_refresh");
+      refreshed.push(row.id);
+    } catch (error) {
+      await db.run("ROLLBACK TO SAVEPOINT cost_refresh; RELEASE SAVEPOINT cost_refresh");
+      failed.push({ ...row, error });
+    }
 
     if (performance.now() >= deadline) break;
   }
 
-  return Boolean(await db.get("SELECT 1 FROM cost_dirty LIMIT 1"));
+  const remaining = await db.get(`SELECT 1 ${pending} LIMIT 1`, ...excluded([...skip, ...failed]));
+
+  return { contended: false, refreshed, failed, remaining: Boolean(remaining) };
 }
 
-export async function sweepPostgresCostUpdates(
-  installation: PostgresDatabase,
-  workspaceFor: (id: string) => ReturnType<typeof bindPostgresWorkspace>,
-  runItem: RunScheduledItem,
-  signal: AbortSignal,
-) {
-  const workspaces = await installation.all<{ workspace_id: string }>(`
-    SELECT DISTINCT d.workspace_id FROM cost_dirty d JOIN workspaces w ON w.id = d.workspace_id
-    WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents deleting WHERE deleting.workspace_id = d.workspace_id)
-    ORDER BY d.workspace_id`);
+/** Refreshes a batch and reports whether work remains. Any failed upload fails the whole batch. */
+export async function processPostgresCostUpdates(db: PostgresDatabase, maximum = 50, budgetMs = 8) {
+  const batch = await projectPostgresCostUpdates(db, { maximum, budgetMs });
+  const [failure] = batch.failed;
 
-  for (const { workspace_id: id } of workspaces) {
-    signal.throwIfAborted();
+  if (failure) throw failure.error;
 
-    try {
-      await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
-        const db = postgresDatabase(client);
+  return batch.remaining;
+}
 
-        if (!await lockScheduledItem(db, id, claim)) return;
-        await processPostgresCostUpdates(db, 50, 250);
-        signal.throwIfAborted();
-      }));
-    } catch (error) {
-      if (!(error instanceof HttpError) || (error.code !== "workspace_deleting" && error.code !== "not_found")) throw error;
-    }
+export type CostProjectionSweepSnapshot = {
+  runs: number;
+  refreshed: number;
+  failures: number;
+  /** Uploads and Workspaces skipped until their retry time after a failure. */
+  backingOff: number;
+  lastFailureAt: string | null;
+};
+
+/**
+ * Each sweep gives every dirty Workspace one bounded batch. A failing upload or
+ * Workspace is logged, counted and skipped with exponential backoff, so it cannot
+ * stop later uploads or Workspaces. When some batch made progress and left work,
+ * the sweep asks to run again promptly instead of waiting for its interval.
+ */
+export function createPostgresCostProjectionSweep({
+  now = Date.now, batchSize = 50, batchBudgetMs = 250, retryBaseMs = 5_000, retryMaxMs = 5 * 60_000,
+}: { now?: () => number; batchSize?: number; batchBudgetMs?: number; retryBaseMs?: number; retryMaxMs?: number } = {}) {
+  const uploads = createMaintenanceBackoff<DirtyUpload>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
+  const workspaces = createMaintenanceBackoff<string>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
+  const counters: Omit<CostProjectionSweepSnapshot, "backingOff"> = { runs: 0, refreshed: 0, failures: 0, lastFailureAt: null };
+
+  function countFailure() {
+    counters.failures += 1;
+    counters.lastFailureAt = new Date(now()).toISOString();
   }
+
+  async function sweep(
+    installation: PostgresDatabase,
+    workspaceFor: (id: string) => ReturnType<typeof bindPostgresWorkspace>,
+    runItem: RunScheduledItem,
+    signal: AbortSignal,
+  ): Promise<ScheduledTaskOutcome> {
+    counters.runs += 1;
+
+    const dirty = await installation.all<{ workspace_id: string }>(`
+      SELECT DISTINCT d.workspace_id FROM cost_dirty d JOIN workspaces w ON w.id = d.workspace_id
+      WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents deleting WHERE deleting.workspace_id = d.workspace_id)
+      ORDER BY d.workspace_id`);
+
+    const waiting = new Set(workspaces.waiting(""));
+    let moreWork = false;
+
+    for (const { workspace_id: id } of dirty) {
+      signal.throwIfAborted();
+
+      if (waiting.has(id)) continue;
+      let batch: CostProjectionBatch | undefined;
+
+      try {
+        const ran = await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
+          const db = postgresDatabase(client);
+
+          if (!await lockScheduledItem(db, id, claim)) return;
+          batch = await projectPostgresCostUpdates(db, { maximum: batchSize, budgetMs: batchBudgetMs, skip: uploads.waiting(id), signal });
+          signal.throwIfAborted();
+        }));
+
+        workspaces.succeeded("", id);
+
+        // Contention for the item or projection lock is not progress.
+        if (!ran || !batch || batch.contended) continue;
+      } catch (error) {
+        if (signal.aborted) throw error;
+
+        if (error instanceof HttpError && (error.code === "workspace_deleting" || error.code === "not_found")) continue;
+        workspaces.failed("", id, id);
+        countFailure();
+        console.warn(`Cost projection failed for Workspace ${id}`, error);
+        continue;
+      }
+
+      counters.refreshed += batch.refreshed.length;
+
+      for (const upload of batch.refreshed) uploads.succeeded(id, upload);
+
+      for (const { error, ...upload } of batch.failed) {
+        uploads.failed(id, upload.id, upload);
+        countFailure();
+        console.warn(`Cost projection could not refresh upload ${upload.id} in Workspace ${id}`, error);
+      }
+
+      if (batch.refreshed.length && batch.remaining) moreWork = true;
+    }
+
+    return { moreWork };
+  }
+
+  return {
+    run: sweep,
+    snapshot: (): CostProjectionSweepSnapshot => ({ ...counters, backingOff: uploads.waitingCount() + workspaces.waitingCount() }),
+  };
 }
 
 function readExcludedPages(encoded: string): number[] {

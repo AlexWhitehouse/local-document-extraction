@@ -15,7 +15,7 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { sweepPostgresCostUpdates } from "./postgresCostProjection";
+import { createPostgresCostProjectionSweep } from "./postgresCostProjection";
 import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
@@ -481,6 +481,8 @@ const localSourceFileRetention = createLocalSourceFileRetention({
   workspaceControl: localAuth.workspaceControl,
 });
 
+const costProjection = createPostgresCostProjectionSweep();
+
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   durable: { pool: applicationPostgres, wake: () => deletionWorker.wake() },
   eraseWorkspaceData: async (workspaceId, lease) => {
@@ -612,6 +614,7 @@ const application = createLocalApplication({
         nodeVersion: process.versions.node,
       },
       sourceRetention: localSourceFileRetention.snapshot(),
+      costProjection: costProjection.snapshot(),
       evaluationDocuments: localEvaluationDocuments.snapshot(),
     };
 
@@ -641,7 +644,7 @@ const managesNetworkPostgres = managedNetworkAddress && configuration.managedSer
 
 const recurringTasks = [
   { name: "cost-projection", intervalMs: 3_000, run: (runItem: RunScheduledItem, signal: AbortSignal) =>
-    sweepPostgresCostUpdates(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
+    costProjection.run(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
   ...(managesNetworkPostgres ? [{
     name: "managed-postgres-access",
     intervalMs: 1_000,

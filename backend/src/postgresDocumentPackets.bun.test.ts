@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { ModelCallUsage } from "./consumer/modelUsage";
 import { createPostgresModelCostStore } from "./localModelCosts";
 import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
-import { retainDeletedPostgresCostPacket, sweepPostgresCostUpdates } from "./postgresCostProjection";
+import { createPostgresCostProjectionSweep, retainDeletedPostgresCostPacket } from "./postgresCostProjection";
 import { createPostgresDocumentPacketStore, deletePostgresDocumentPacket } from "./postgresDocumentPackets";
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresExtractionQueueStore } from "./postgresExtractionQueue";
@@ -122,7 +122,7 @@ test("PostgreSQL packet materialization retains accepted children and settles wh
       FOR EACH STATEMENT EXECUTE FUNCTION count_document_projection()
   `);
 
-  await sweepPostgresCostUpdates(admin, (id) => bindPostgresWorkspace(database.pool, id), runUnclaimedScheduledItem, new AbortController().signal);
+  await createPostgresCostProjectionSweep().run(admin, (id) => bindPostgresWorkspace(database.pool, id), runUnclaimedScheduledItem, new AbortController().signal);
   expect(await admin.get("SELECT count(*)::integer AS statements FROM document_projection_statements")).toEqual({ statements: 1 });
   expect(await admin.get("SELECT count(*)::integer AS documents FROM cost_documents WHERE upload_id = $1", packetId)).toEqual({ documents: 2 });
   expect(await generation()).toBeNull();
