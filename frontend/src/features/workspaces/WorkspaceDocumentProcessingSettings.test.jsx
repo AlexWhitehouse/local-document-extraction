@@ -107,10 +107,10 @@ describe("Workspace document processing settings", () => {
 
   it("ignores a save response after switching Workspace and suppresses simultaneous writes", async () => {
     const { coreRequest, completeSave } = slowSaves();
-    const { result, rerender } = renderHook(
-      (scope) => useWorkspaceDocumentProcessingSettings({ ...scope, coreRequest }),
-      { initialProps: props },
-    );
+
+    const { result, rerender } = renderHook((scope) => useWorkspaceDocumentProcessingSettings({ ...scope, coreRequest }), {
+      initialProps: props,
+    });
 
     await waitFor(() => expect(result.current.settings).not.toBeNull());
     let pending;
