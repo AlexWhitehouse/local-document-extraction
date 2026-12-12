@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
-import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresCostProjectionSweep, processPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
+import { expectBucketsMatchUploads as expectBucketsMatchUploadSnapshots, readCostAccounting } from "./testing/costBucketAccounting";
 import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
 
 let warnings: ReturnType<typeof spyOn<Console, "warn">>;
@@ -200,3 +201,130 @@ test("the scheduled sweep drains a 1,000 upload backlog without waiting an inter
   expect(large).toBeLessThan(20_000);
   expect(sweep.snapshot()).toMatchObject({ refreshed: 1_000, failures: 0 });
 }, 40_000);
+
+type Receipt = { id: string; owner: string; amount: number | null };
+
+/** Records finished extraction receipts directly; the receipt trigger advances each upload's dirty generation. */
+async function addReceipts(database: TestControlDatabase, workspaceId: string, receipts: readonly Receipt[]) {
+  await database.admin.run(
+    `INSERT INTO model_call_costs (workspace_id, id, owner_id, stage, amount, currency, started_at, finished_at)
+     SELECT $1, id, owner, 'extraction', amount, 'USD', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'
+     FROM jsonb_to_recordset($2::jsonb) AS r(id text, owner text, amount double precision)`,
+    workspaceId, JSON.stringify(receipts),
+  );
+}
+
+/** Counts statements and lets a test act from another connection before one runs. */
+function observedDatabase(db: PostgresDatabase, before?: (sql: string, parameters: readonly unknown[]) => Promise<void>) {
+  const counts = { bucket: 0, other: 0 };
+
+  async function observe(sql: string, parameters: readonly unknown[]) {
+    await before?.(sql, parameters);
+
+    if (sql.includes("cost_buckets")) counts.bucket += 1;
+    else counts.other += 1;
+  }
+
+  const observed: PostgresDatabase = {
+    all: (sql, ...parameters) => observe(sql, parameters).then(() => db.all(sql, ...parameters)),
+    get: (sql, ...parameters) => observe(sql, parameters).then(() => db.get(sql, ...parameters)),
+    run: (sql, ...parameters) => observe(sql, parameters).then(() => db.run(sql, ...parameters)),
+    transaction: (work) => db.transaction(() => work(observed)),
+    forWorkspace: (id) => db.forWorkspace(id),
+  };
+
+  return { db: observed, counts };
+}
+
+async function storedBuckets(database: TestControlDatabase, workspaceId: string) {
+  return (await readCostAccounting(database.admin.forWorkspace(workspaceId))).buckets;
+}
+
+const expectBucketsMatchUploads = (database: TestControlDatabase, workspaceId: string) =>
+  expectBucketsMatchUploadSnapshots(database.admin.forWorkspace(workspaceId));
+
+test("fifty uploads sharing one hour update their buckets with one read and one write per batch", async () => {
+  await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("a");
+  await seedUploads(database, "a", 50);
+  const workspace = bindPostgresWorkspace(database.pool, "a");
+
+  // Known, zero, unknown and partially reported costs share the same two buckets.
+  await addReceipts(database, "a", Array.from({ length: 50 }, (_, index) => ({
+    id: `first-${index}`, owner: `job-${String(index + 1).padStart(4, "0")}`,
+    amount: index % 10 === 0 ? null : index % 10 === 1 ? 0 : index / 1000,
+  })));
+
+  for (const pass of ["new uploads", "late receipts"]) {
+    if (pass === "late receipts") {
+      await addReceipts(database, "a", Array.from({ length: 50 }, (_, index) => ({
+        id: `late-${index}`, owner: `job-${String(index + 1).padStart(4, "0")}`, amount: index % 7 === 0 ? null : 0.01,
+      })));
+    }
+
+    const observed = await workspace.transaction(async (client) => {
+      const { db, counts } = observedDatabase(postgresDatabase(client));
+      expect(await processPostgresCostUpdates(db, 50, 60_000)).toBe(false);
+
+      return counts;
+    });
+
+    // Previously each upload read and wrote both of its buckets: 200 bucket statements.
+    expect({ pass, bucketStatements: observed.bucket }).toEqual({ pass, bucketStatements: 2 });
+    expect(await expectBucketsMatchUploads(database, "a")).toBe(2);
+  }
+
+  expect((await storedBuckets(database, "a")).get("2026-01-01T00")).toMatchObject({
+    documents: 50, costs: { total: { reported_calls: 100 - 13, unreported_calls: 5 + 8 } },
+  });
+});
+
+test("batched bucket deltas match upload snapshots through failures, rollback and concurrent dirty generations", async () => {
+  await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("a");
+  await seedUploads(database, "a", 6);
+  await addReceipts(database, "a", ["job-0001", "job-0002", "job-0003"].map((owner, index) => ({ id: `r${index}`, owner, amount: 0.1 })));
+  const workspace = bindPostgresWorkspace(database.pool, "a");
+  const projection = sweeper(database);
+
+  // A failing upload rolls back alone and adds nothing to the buckets the others update.
+  await failProjection(database, "NEW.id = 'job-0002'");
+  await projection.sweep();
+  expect(await dirtyCounts(database)).toEqual({ a: 1 });
+  await expectBucketsMatchUploads(database, "a");
+  expect((await storedBuckets(database, "a")).get("2026-01-01")).toMatchObject({ documents: 5 });
+
+  // A batch that rolls back leaves buckets, snapshots and dirty generations untouched.
+  await database.admin.run("DROP TRIGGER reject_cost_projection ON cost_uploads");
+  await addReceipts(database, "a", [{ id: "r3", owner: "job-0001", amount: 0.2 }]);
+  const before = await storedBuckets(database, "a");
+  await expect(workspace.transaction(async (client) => {
+    await processPostgresCostUpdates(postgresDatabase(client), 50, 60_000);
+    throw new Error("Fixture rollback");
+  })).rejects.toThrow("Fixture rollback");
+  expect(await storedBuckets(database, "a")).toEqual(before);
+  expect(await dirtyCounts(database)).toEqual({ a: 2 });
+
+  // A receipt that commits while job-0003 is refreshing advances its generation, so it stays dirty.
+  await addReceipts(database, "a", [{ id: "r4", owner: "job-0003", amount: 0.3 }]);
+  let raced = false;
+
+  await workspace.transaction(async (client) => {
+    const { db } = observedDatabase(postgresDatabase(client), async (sql, parameters) => {
+      if (raced || !sql.startsWith("DELETE FROM cost_dirty") || parameters[0] !== "job-0003") return;
+      raced = true;
+      await addReceipts(database, "a", [{ id: "r5", owner: "job-0003", amount: 0.4 }]);
+    });
+
+    expect(await processPostgresCostUpdates(db, 50, 60_000)).toBe(true);
+  });
+
+  expect(raced).toBe(true);
+  expect(await dirtyCounts(database)).toEqual({ a: 1 });
+  await expectBucketsMatchUploads(database, "a");
+
+  await workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client), 50, 60_000));
+  expect(await dirtyCounts(database)).toEqual({});
+  await expectBucketsMatchUploads(database, "a");
+  expect((await storedBuckets(database, "a")).get("2026-01-01T00")?.costs.total.amount).toBeCloseTo(0.1 + 0.1 + 0.2 + 0.1 + 0.3 + 0.4, 12);
+});
