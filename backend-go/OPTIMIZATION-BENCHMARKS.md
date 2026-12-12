@@ -23,3 +23,21 @@ overlaps encoding and allows 128 operations.
 Both runs use the earlier PDF.js renderer.
 
 See [the processor guide](README.md) for current rendering and artifact ownership.
+
+## PDFium rendering verification
+
+Matched runs on one six-vCPU, 11.4 GiB host compare `main` (PDF.js with the fast
+encoder and overlap) with PDFium rendering and the reduced adapter round trips.
+Both use the same harness, `rendered-pages` mode, 96 local/model permits, six
+renderers, 24 submitters, backlog 192, a 40-second window with a ten-second warm-up
+and a zero-delay simulated provider. `LOOPBACK_BENCH_FIXTURE=scan` replaces each
+vector page with a 200 DPI grayscale JPEG, as a scanner produces.
+
+| Fixture and scenario | PDF.js Documents/s | PDFium Documents/s | Change |
+| --- | ---: | ---: | ---: |
+| Vector, explicit Template | 17.60 | 44.90 | 2.6× |
+| Vector, split + automatic Template | 27.93 | 56.43 | 2.0× |
+| Scanned, explicit Template | 2.42 | 16.88 | 7.0× |
+| Scanned, split + automatic Template | 2.13 | 26.46 | 12.4× |
+
+Every accepted Document completed. Peak process-tree RSS fell from 2.3 GiB to 1.4–1.6 GiB. See the [PDFium ADR](../backend/docs/adr/0023-pdfium-rendering-and-fewer-adapter-round-trips.md) for the decision and qualification context.

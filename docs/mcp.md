@@ -4,13 +4,13 @@ Connected apps act as a signed-in user in one explicitly selected Workspace. The
 
 ## Enable an installation
 
-1. Put the single Bun process behind an operator-managed HTTPS reverse proxy. Hosted clients cannot reach the installation's loopback address. There is no managed relay or hosted conversion.
+1. Expose the installation through an operator-managed HTTPS reverse proxy. Hosted clients cannot reach the installation's loopback address. There is no managed relay or hosted conversion.
 2. Set `BETTER_AUTH_URL` to the canonical public origin, such as `https://documents.example.com`.
 3. Set `MCP_ENABLED=true`. Leave `MCP_SENSITIVE_ACTIONS_ENABLED=false` until ordinary reads and submissions have been qualified.
 4. Forward `/mcp`, `/.well-known/*`, `/api/auth/*`, `/v1/*`, application assets and the existing live-update WebSocket. Preserve the public Host and bearer Authorization headers. Disable proxy caching for authenticated responses. Allow JSON and request-scoped SSE, uploads up to the installation limit, and requests lasting up to six minutes.
 5. Restart and use `https://documents.example.com/mcp` as the connection address. Clients register their callbacks automatically; no operator callback list is required.
 
-`MCP_ALLOWED_REDIRECT_URIS` has been removed. Existing values are ignored and can be deleted from deployment settings. Enabling MCP enables unauthenticated dynamic client registration; Workspace access still requires sign-in and explicit consent.
+The registration endpoint is public. Workspace consent requires sign-in.
 
 Only explicitly configured trusted proxy IP headers affect auth rate limiting. The proxy must overwrite those headers. Forwarding headers cannot change the canonical resource, issuer or accepted Origin. HTTP on loopback is available for development; binding the process to a non-loopback interface does not make a loopback URL reachable from a hosted client.
 
@@ -81,11 +81,11 @@ The transport allows four concurrent responses and 120 requests/minute per user/
 
 Security activity is stored separately from product analytics in PostgreSQL. It contains actor/client/grant/Workspace IDs, action, request/approval references, outcome and time. It excludes tokens, passwords, credentials, filenames and Document contents. There is no delegated audit-reader or dashboard; only the installation operator can inspect the private database. Activity, expired grants and operation records are cleaned after 90 days during request-triggered maintenance. Product receipts are cleaned when a product store opens after that retention period. OAuth expiry, revocation and upload cleanup remain effective even when MCP is off. Account deletion cascades grants; missing-grant uploads and operations are removed by maintenance. Workspace deletion immediately removes authority and uses existing durable cleanup.
 
-Back up the complete installation state and matching machine keys together while the server is stopped. Restoring an older backup also restores its old grants and signing keys: start with MCP disabled and disconnect restored grants before reopening access. There is no automatic database downgrade or multi-instance deployment. Do not run two independent servers against the same state.
+Back up the complete installation state and matching machine keys together while the server is stopped. Restoring an older backup also restores its old grants and signing keys: start with MCP disabled and disconnect restored grants before reopening access. For shared PostgreSQL and object storage across machines, use the [machine join procedure](setup.md#adding-a-machine).
 
 ## Client release checklist
 
-For **each** of Claude Desktop and ChatGPT, record the exact client/version (or hosted test date), public origin/proxy, callback URI, registration behavior and negotiated protocol. Prove login → consent → read → refresh → disconnect; denied/expired consent; reconnect; upload → real extraction → result; exact-action approval and secret exclusion. Confirm metadata is JSON, both JSON/SSE responses work and revoked tokens fail. Test Google continuation separately on an installation with Google configured. Do not mark issue 71 qualified from SDK or browser harness tests alone.
+For **each** of Claude Desktop and ChatGPT, record the exact client/version (or hosted test date), public origin/proxy, callback URI, registration behavior and negotiated protocol. Prove login → consent → read → refresh → disconnect; denied/expired consent; reconnect; upload → real extraction → result; exact-action approval and secret exclusion. Confirm metadata is JSON, both JSON/SSE responses work and revoked tokens fail. Test Google continuation separately on an installation with Google configured.
 
 Local automated evidence lives in `backend/src/mcp/authorization.bun.test.ts`, `e2e/delegatedMcpAccessJourney.spec.ts` and the delegation frontend tests. The browser journey uses real DCR, PKCE, cookies, verification, consent, approvals and token revocation against the Bun server. Complete the client checklist before claiming coverage of every client scenario; automated protocol tests alone do not establish client interoperability.
 

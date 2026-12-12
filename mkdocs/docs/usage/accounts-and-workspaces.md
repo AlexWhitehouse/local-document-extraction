@@ -24,7 +24,7 @@ A Workspace holds templates, documents, jobs, members, API keys, and model setti
 
 All Workspace roles can view the members list. The list offers actions for other members based on your role and theirs. To change an owner's role, the owner transfers ownership with **Make owner**. The previous owner becomes an admin. Role changes apply to the member's open tabs without a reload.
 
-Invitations appear in the app when the invited user signs in. The app also attempts delivery through the configured mail provider. Local delivery captures the message for the operator. Cloudflare sends it to the invitee. In invite-only mode, non-admin invitees without memberships join a pending Workspace and receive no personal Workspace. They cannot leave their last Workspace.
+Invitations appear in the app when the invited user signs in. The app also attempts delivery through the configured mail provider. Local delivery captures the message for the operator. Cloudflare sends it to the invitee. In invite-only mode, invitees without memberships who lack installation admin access join a pending Workspace and receive no personal Workspace. They cannot leave their last Workspace.
 
 ## Model settings
 

@@ -18,11 +18,10 @@ There is no fixed support period or guaranteed response time. Use the latest rel
 
 ## Running the app safely
 
-- **Network.** By default, the app listens only on the local machine. Remote access requires explicit setup. Configure an HTTPS proxy, correct addresses, and trusted proxy headers. See [Access from other machines](docs/configuration.md#access-from-other-machines).
-- **Email.** By default, the app does not send account email. It saves verification and password-reset links on the machine. The machine operator can use these links. If other people use the app, configure email delivery.
-- **Your model provider sees your documents.** The app sends documents and extraction instructions to the Workspace's model gateway. The provider's data policy applies. Owners and admins can select any gateway address, including private network addresses. Give these roles only to trusted people.
-- **Data and backups are sensitive.** Data folders, logs, and backups contain accounts, documents, and keys for saved credentials. Keep them private. Never publish them. Back up encryption keys with their matching databases.
-- **No shared default secrets.** Each installation creates its own session-signing secret and credential encryption key.
+- Configure HTTPS and explicitly trusted proxy headers for remote access. [Network configuration](docs/configuration.md#access-from-other-machines)
+- Limit access to server logs and captured account links. [Transactional email](docs/configuration.md#transactional-email)
+- Treat Workspace owners and admins as trusted operators. They can direct documents to a model gateway on the local network or an external provider. [Model settings](docs/configuration.md#model-settings-are-per-workspace)
+- Keep data, backup archives and the matching installation secrets private. [Backup and recovery](docs/setup.md#backing-up-and-restoring)
 
 ## Before publishing a fork
 

@@ -4,7 +4,7 @@ Playwright tests run the real app in Chromium. They use the production frontend 
 
 ## Run them
 
-For the first run, install Chromium from the repository root:
+Follow the [source prerequisites](../CONTRIBUTING.md#set-up), then install Chromium from the repository root:
 
 ```bash
 bunx playwright install chromium
@@ -22,8 +22,6 @@ This command builds the frontend and runs every journey in `e2e/*.spec.ts`. Pass
 ```bash
 bun run test:e2e e2e/extractionJourney.spec.ts
 ```
-
-The tests require the Bun version specified in `package.json`. If your version differs, use the specified version. For example, run `bunx bun@1.4.5 run test:e2e`.
 
 ## What the harness does
 
