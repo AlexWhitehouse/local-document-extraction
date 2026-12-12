@@ -1,5 +1,37 @@
 import React from "react";
-import { PILL_TYPE_LABELS, pillFamily } from "./paletteState.js";
+
+const PILL_TYPE_LABELS = {
+  action: "Action",
+  quantity: "Quantity",
+  subject: "Subject",
+  template: "Template",
+  field: "Field",
+  condition: "Condition",
+  value: "Value",
+  date: "Date",
+  status: "Status",
+  person: "Person",
+  role: "Role",
+  format: "Format",
+  page: "Page",
+  workspace: "Workspace",
+  instruction: "Instruction",
+};
+
+// Several pill types share a colour family (see the --pill-* tokens in styles.css).
+const PILL_FAMILIES = {
+  template: "subject",
+  page: "subject",
+  workspace: "subject",
+  value: "condition",
+  person: "quantity",
+  role: "quantity",
+  format: "quantity",
+};
+
+function pillFamily(type) {
+  return PILL_FAMILIES[type] || type;
+}
 
 const UNUSED_NOTE = "Not used. It didn't match an action, template, field or value.";
 

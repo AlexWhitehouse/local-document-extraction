@@ -16,7 +16,7 @@ import { Callout } from "../ui/Callout.jsx";
 import { LoadMore } from "../ui/Pager.jsx";
 import { EmptyState, ErrorState, Skeleton } from "../ui/States.jsx";
 import { StatusDot } from "../ui/Status.jsx";
-import { canUseAlternative, formatUploadDay, highlightParts, optionId, templateName } from "./paletteState.js";
+import { applyAlternative, formatUploadDay, highlightParts, optionId, templateName } from "./paletteState.js";
 import { failedTargetIds } from "./paletteSearch.js";
 
 const ROW_ICONS = {
@@ -200,9 +200,10 @@ export function InterpretationNotes({ interpretation, catalog, onUseAlternative 
   return (
     <div className="palette-notes">
       {notes.map((note, index) => {
+        // Only alternatives that can take the ambiguous condition are offered.
         const alternatives =
           note.kind === "ambiguous_field"
-            ? note.alternatives.filter((alternative) => canUseAlternative(interpretation, alternative, catalog))
+            ? note.alternatives.filter((alternative) => applyAlternative(interpretation, alternative, catalog) !== null)
             : [];
 
         return (

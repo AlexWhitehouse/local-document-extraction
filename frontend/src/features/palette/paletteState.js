@@ -12,39 +12,6 @@ import { PROCESSING_COST_LABEL } from "./commandVocabulary.js";
 
 // Pure helpers shared by the command palette shell, its results and its flows.
 
-export const PILL_TYPE_LABELS = {
-  action: "Action",
-  quantity: "Quantity",
-  subject: "Subject",
-  template: "Template",
-  field: "Field",
-  condition: "Condition",
-  value: "Value",
-  date: "Date",
-  status: "Status",
-  person: "Person",
-  role: "Role",
-  format: "Format",
-  page: "Page",
-  workspace: "Workspace",
-  instruction: "Instruction",
-};
-
-// Several pill types share a colour family (see the --pill-* tokens in styles.css).
-const PILL_FAMILIES = {
-  template: "subject",
-  page: "subject",
-  workspace: "subject",
-  value: "condition",
-  person: "quantity",
-  role: "quantity",
-  format: "quantity",
-};
-
-export function pillFamily(type) {
-  return PILL_FAMILIES[type] || type;
-}
-
 export const NO_MODEL_MESSAGE = "Set up a model in workspace settings to ask in plain language";
 
 export const EMPTY_CATALOG = Object.freeze({
@@ -200,11 +167,6 @@ function listNames(names) {
   if (unique.length <= 1) return unique.join("");
 
   return `${unique.slice(0, -1).join(", ")} and ${unique.at(-1)}`;
-}
-
-/** Whether an alternative can take the ambiguous condition, so its button is only offered when it works. */
-export function canUseAlternative(interpretation, alternative, catalog) {
-  return applyAlternative(interpretation, alternative, catalog) !== null;
 }
 
 /**
