@@ -835,15 +835,6 @@ export async function openPostgresExportSnapshot(url: URL) {
   }
 }
 
-export async function withPostgresExportSnapshot<T>(
-  url: URL,
-  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
-): Promise<T> {
-  await using opened = await openPostgresExportSnapshot(url);
-
-  return await work(opened.db, opened.snapshot);
-}
-
 export function postgresIdentifier(name: string) {
   return escapeIdentifier(name);
 }
