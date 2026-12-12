@@ -26,7 +26,6 @@ function renderController(coreRequest, extraProps = {}) {
     sessionUserId: "user_1",
     sessionId: "session_1",
     showActionToast: vi.fn(),
-    onActivePageChange: vi.fn(),
     onClearWorkspaceScopedData: vi.fn(),
     ...extraProps,
   };

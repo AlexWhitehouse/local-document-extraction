@@ -40,9 +40,7 @@ export function useWorkspaceController({
   hasSession,
   sessionUserId,
   sessionId = sessionUserId,
-  onActivePageChange,
   onClearWorkspaceScopedData,
-  beforeWorkspaceSelection,
   requestedWorkspaceId = "",
   requestedInvitationId = "",
   requestedInvitationEmail = "",
@@ -879,50 +877,15 @@ export function useWorkspaceController({
     }
   }
 
-  // Selection stays synchronous unless a discard check has to ask first.
-  function whenSelectionAllowed(apply) {
-    const verdict = beforeWorkspaceSelection ? beforeWorkspaceSelection() : true;
-
-    if (verdict === true) {
-      apply();
-
-      return undefined;
-    }
-
-    if (verdict === false) return undefined;
-
-    return Promise.resolve(verdict).then((allowed) => {
-      if (allowed) apply();
-    });
-  }
-
+  // Selection is a route change; the app's navigation guard asks about discarding edits first.
   function selectInvitedWorkspace(workspace) {
-    if (onWorkspaceNavigation) {
-      onWorkspaceNavigation("", { invitationId: workspace.invitation_id });
-
-      return;
-    }
-
-    return whenSelectionAllowed(() => {
-      applyWorkspaceContextUpdate({ selectedWorkspaceInvitationId: String(workspace.invitation_id || "") });
-      onActivePageChange("workspace");
-    });
+    onWorkspaceNavigation?.("", { invitationId: workspace.invitation_id });
   }
 
+  // Without a router (the hook tests), selection applies at once.
   function selectAcceptedWorkspace(workspace) {
-    if (onWorkspaceNavigation) {
-      onWorkspaceNavigation(workspace.id);
-
-      return;
-    }
-
-    if (workspace.id === workspaceIdRef.current) {
-      applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace));
-
-      return;
-    }
-
-    return whenSelectionAllowed(() => applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace)));
+    if (onWorkspaceNavigation) onWorkspaceNavigation(workspace.id);
+    else applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace));
   }
 
   function clearSessionWorkspaceData() {

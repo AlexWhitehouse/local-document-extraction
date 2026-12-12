@@ -249,7 +249,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     hasSession,
     sessionUserId,
     sessionId,
-    onActivePageChange: setActivePage,
     requestedWorkspaceId: route.workspaceId,
     requestedInvitationId: route.invitationId,
     requestedInvitationEmail: invitationLink?.email || "",
@@ -257,7 +256,6 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     persistWorkspacePreference: !isAccountPage,
     onWorkspaceNavigation: (id, options = {}) =>
       navigate(appPath({ workspaceId: id, invitationId: options.invitationId }), options),
-    beforeWorkspaceSelection: () => evaluation.confirmDiscard(),
     onClearWorkspaceScopedData: (options) => {
       evaluation.clear();
       templateController.actions.clearWorkspaceScopedTemplates();
