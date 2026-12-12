@@ -20,7 +20,7 @@ import {
   summaryCompatibility,
   unavailableText,
 } from "./evaluationLibrary.js";
-import { documentRunnable } from "./useEvaluations.js";
+import { documentRunnable } from "./evaluationRunState.js";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { EmptyState, ErrorState } from "../ui/States.jsx";
 import { describeError } from "../../lib/describeError";
@@ -228,7 +228,7 @@ function LibraryTable({ list, fields, selected, onToggle, inEvaluation, actions 
   );
 }
 
-function LibraryModal({ label, description, onClose, children, footer }) {
+function LibraryModal({ label, onClose, children, footer }) {
   return (
     <ModalDialog
       label={label}
@@ -239,7 +239,6 @@ function LibraryModal({ label, description, onClose, children, footer }) {
       <header className="evaluation-library-head">
         <div>
           <h2>Evaluation library</h2>
-          {description && <p>{description}</p>}
         </div>
         <IconButton size="sm" label="Close library" icon={CloseIcon} className="modal-close" onClick={onClose} />
       </header>
@@ -374,22 +373,21 @@ export function ManageLibrary({ evaluation, fields, onClose, notify }) {
       confirmLabel: "Delete document",
       pendingLabel: "Deleting…",
       action: async () => {
+        let deleted = true;
+
         try {
           await evaluation.library.remove(entry.id);
         } catch (error) {
           // Other failures stay inline in the confirmation; already gone on the
           // server means drop it locally and report nothing.
           if (error.code !== "document_not_found") throw error;
-
-          list.drop(entry.id);
-          evaluation.entryDeleted(entry.id);
-
-          return;
+          deleted = false;
         }
 
         list.drop(entry.id);
         evaluation.entryDeleted(entry.id);
-        notify("library.delete", "success", { targetName: entry.name });
+
+        if (deleted) notify("library.delete", "success", { targetName: entry.name });
       },
     });
 

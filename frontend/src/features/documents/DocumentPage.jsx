@@ -14,6 +14,7 @@ import { StatusDot } from "../ui/Status.jsx";
 import { StateNotice } from "../ui/States.jsx";
 import { AssistantIcon } from "../layout/Icons.jsx";
 import { improvableTemplate } from "./templateImprovement.js";
+import { pluralize } from "../../lib/text";
 
 const NARROW_SPLIT_WIDTH = 600;
 
@@ -191,9 +192,7 @@ function DocumentDetail({
       <div className="studio-document-summary">
         <StatusDot tone={statusTone(status)} pulse={isBusyStatus(status)} label={statusLabel(status)} />
         {results.length ? (
-          <span>
-            {results.length} {results.length === 1 ? "field" : "fields"} extracted
-          </span>
+          <span>{pluralize(results.length, "field")} extracted</span>
         ) : null}
         {average !== null ? (
           <span>

@@ -58,10 +58,6 @@ function exampleQuestions(templates) {
   ];
 }
 
-function wordsOf(query) {
-  return query.toLowerCase().split(/\s+/).filter(Boolean);
-}
-
 function matchesAll(words, text) {
   const haystack = text.toLowerCase();
 
@@ -143,7 +139,7 @@ export function localMatches(query, sources) {
     return items;
   }
 
-  const words = wordsOf(trimmed);
+  const words = trimmed.toLowerCase().split(/\s+/);
 
   for (const entry of ACTIONS) {
     if (allowed(entry, role) && matchesAll(words, `${entry.label} ${entry.keywords}`))
@@ -188,14 +184,6 @@ export function localMatches(query, sources) {
   return askFirst || !items.length ? [ask, ...items] : [...items, ask];
 }
 
-function jsonRequest(body, signal) {
-  const options = { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
-
-  if (signal) options.signal = signal;
-
-  return options;
-}
-
 /** Documents whose name or ID matches, for the Documents group. */
 export async function fetchDocumentMatches(request, query, signal) {
   const result = await request(`/jobs?search=${encodeURIComponent(query)}`, { method: "GET", signal });
@@ -235,29 +223,22 @@ export function failedTargetIds(targets) {
 
 // Upload dates are UTC days, so the interpreter resolves "last week" in UTC too.
 export async function interpretRequest(request, { text, segments, today, signal }) {
-  const result = await request(
-    "/search/interpret",
-    jsonRequest(
-      { text, segments: segments.map((segment) => ({ type: segment.type, text: segment.text })), today, time_zone: "UTC" },
-      signal,
-    ),
-  );
+  const result = await request("/search/interpret", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      text,
+      segments: segments.map((segment) => ({ type: segment.type, text: segment.text })),
+      today,
+      time_zone: "UTC",
+    }),
+    signal,
+  });
 
   return result?.interpretation;
 }
 
-// The search route reports filters that name a removed Template or field this way.
-export function searchErrorMessage(error, describe) {
-  if (error?.code === "invalid_search_filter")
-    return "This search uses a template or field that's no longer available. Edit your request and try again.";
-
-  return describe(error, "Couldn't search documents. Try again.");
-}
-
-/**
- * How many documents a bulk action may touch: "the latest 5" caps it at 5, and nothing goes past
- * the bulk limit. `capped` says whether the bulk limit, rather than the request, set the number.
- */
+/** How many documents a bulk action may touch: "the latest 5" caps it at 5, and nothing goes past the bulk limit. */
 export function bulkLimit(interpretation, ceiling = SEARCH_LIMITS.idsPageSize) {
   const requested = interpretation?.args?.limit;
 

@@ -1,5 +1,5 @@
 import { operatorsFor, SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
-import { escapeRegExp, isQuoted, stripQuotes } from "./commandText.js";
+import { escapeRegExp, isQuoted, phraseKey, stripQuotes } from "./commandText.js";
 import {
   COMPARE_BY_PHRASE,
   COST_COMPARE_BY_PHRASE,
@@ -9,7 +9,6 @@ import {
   TEXT_BY_PHRASE,
 } from "./commandVocabulary.js";
 import { isDateCore, resolveDateCore, resolveDateRange } from "./paletteCalendar.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * Structured filter conditions: reads a condition phrase ("is missing", "over 100", "between May and

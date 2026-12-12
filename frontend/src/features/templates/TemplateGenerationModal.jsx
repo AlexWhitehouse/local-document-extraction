@@ -23,8 +23,7 @@ export function TemplateGenerationModal({
 }) {
   const [uploadError, setUploadError] = useState("");
   useEffect(() => {
-    if (!isOpen) return;
-    setUploadError("");
+    if (isOpen) setUploadError("");
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -93,7 +92,12 @@ export function TemplateGenerationModal({
             )}
           </>
         )}
-        {isGenerating && <GenerationProgress />}
+        {isGenerating && (
+          <div className="template-generation-progress" role="status">
+            <span className="template-generation-spinner" aria-hidden="true" />
+            <strong>Generating template…</strong>
+          </div>
+        )}
         {(uploadError || error) && (
           <p className="form-error" role="alert">
             {uploadError || error}
@@ -113,14 +117,5 @@ export function TemplateGenerationModal({
           </Button>
         </div>
     </ModalDialog>
-  );
-}
-
-function GenerationProgress() {
-  return (
-    <div className="template-generation-progress" role="status">
-      <span className="template-generation-spinner" aria-hidden="true" />
-      <strong>Generating template…</strong>
-    </div>
   );
 }

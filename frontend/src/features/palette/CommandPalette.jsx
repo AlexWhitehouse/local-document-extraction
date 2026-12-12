@@ -518,14 +518,14 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
       navigateTo({ page: "documents" });
     });
 
-  const openFlow = (flowAction, flowInterpretation, targets, from) => {
+  const openFlow = (flowAction, flowInterpretation, targets = null) => {
     const entry = flows[flowAction];
 
     if (!entry?.Component || (maintenance && isWriteAction(flowAction))) return;
     backRef.current = null;
     flowToken.current += 1;
     setFlowBusy(false);
-    setFlow({ action: flowAction, title: entry.title, interpretation: flowInterpretation, targets, from });
+    setFlow({ action: flowAction, title: entry.title, interpretation: flowInterpretation, targets });
   };
 
   // Acts on an interpretation: searches show results, pages and workspaces open straight away,
@@ -545,12 +545,12 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
       const workspace = findWorkspace(workspaces, next.args.workspace);
 
       if (workspace) switchTo(workspace);
-      else openFlow("switch_workspace", next, null, "pills");
+      else openFlow("switch_workspace", next);
 
       return;
     }
 
-    openFlow(next.action, next, null, "pills");
+    openFlow(next.action, next);
   };
 
   const toEdit = (nextText) => {
@@ -654,7 +654,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
         setText("Find ");
         setHighlight(0);
         inputRef.current?.focus();
-      } else openFlow(item.action, null, null, "edit");
+      } else openFlow(item.action, null);
     } else if (item.kind === "document") close(() => navigateTo({ page: "documents", documentId: item.job.job_id }));
     else if (item.kind === "template") close(() => navigateTo({ page: "templates", templateId: item.template.id }));
     else if (item.kind === "page") goTo(item.page);
@@ -786,7 +786,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
     if (!interpretation) return;
 
     if (kind === "open") openInDocuments(interpretation.filter);
-    else openFlow(kind, { ...interpretation, action: kind }, results.targets, "pills");
+    else openFlow(kind, { ...interpretation, action: kind }, results.targets);
   };
 
   const FlowComponent = flow ? flows[flow.action]?.Component : null;

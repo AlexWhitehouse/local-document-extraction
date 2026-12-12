@@ -8,10 +8,9 @@ import {
   rangeCondition,
 } from "./commandConditions.js";
 import { fieldEntry, resolveField, resolveKnownValue } from "./commandEntities.js";
-import { isQuoted, significantWords, stripQuotes } from "./commandText.js";
+import { isQuoted, phraseKey, significantWords, stripQuotes } from "./commandText.js";
 import { PROCESSING_COST_LABEL, STATUS_BY_WORD } from "./commandVocabulary.js";
 import { formatRange, parseDatePhrase, resolveDateCore, resolveDateRange } from "./paletteCalendar.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * Reads the filter phrases of a document command (statuses, dates, field, value and cost conditions)
@@ -29,6 +28,9 @@ import { phraseKey } from "./phraseKey.js";
  */
 
 const COST_UNAVAILABLE = "Only owners and admins can search by cost.";
+
+/** "uploaded last week" is about the upload date, never a date field. */
+const UPLOAD_LEAD = /^(?:uploaded|added|created|received)\s/i;
 
 /**
  * Reads statuses, dates, quantities and field conditions for document actions.
@@ -161,9 +163,7 @@ export function readFilterSegments(state, consumed) {
       }
 
       case "date": {
-        // "uploaded last week" is about the upload date even straight after a date field.
-        const upload = /^(?:uploaded|added|created|received)\s/i.test(segment.text);
-        const dateField = !upload && pendingField?.entry.field.type === "date" ? pendingField : null;
+        const dateField = !UPLOAD_LEAD.test(segment.text) && pendingField?.entry.field.type === "date" ? pendingField : null;
 
         if (!dateField) settleField();
         const range = parseDatePhrase(segment.text, state.today, !dateField);
@@ -313,8 +313,7 @@ function readFollowing(state, index) {
   if (!entry) return false;
 
   if (segment.type === "date") {
-    // "uploaded last week" is about the upload date, never the field.
-    if (entry.field.type !== "date" || /^(?:uploaded|added|created|received)\s/i.test(segment.text)) return false;
+    if (entry.field.type !== "date" || UPLOAD_LEAD.test(segment.text)) return false;
     const range = parseDatePhrase(segment.text, state.today, false);
 
     if (!range) return false;

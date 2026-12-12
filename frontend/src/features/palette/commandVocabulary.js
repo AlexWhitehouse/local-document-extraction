@@ -19,6 +19,16 @@
  * @typedef {import("../../../../shared/documentStatuses.ts").JobStatus} JobStatus
  */
 
+/**
+ * Looks up the meaning of each phrase in a table of meanings and their phrases.
+ * @template T
+ * @param {Array<[T, string[]]>} table
+ * @returns {Map<string, T>}
+ */
+function byPhrase(table) {
+  return new Map(table.flatMap(([meaning, phrases]) => phrases.map((phrase) => [phrase, meaning])));
+}
+
 /** @type {Array<[CommandAction, string[]]>} */
 const ACTION_VERBS = [
   [
@@ -55,7 +65,7 @@ const ACTION_VERBS = [
 ];
 
 /** @type {Map<string, CommandAction>} */
-export const ACTION_BY_VERB = new Map(ACTION_VERBS.flatMap(([action, verbs]) => verbs.map((verb) => [verb, action])));
+export const ACTION_BY_VERB = byPhrase(ACTION_VERBS);
 
 /** Actions whose subject is a set of documents described by a filter. */
 export const FILTER_ACTIONS = new Set(["find_documents", "retry", "export", "delete"]);
@@ -73,7 +83,7 @@ const STATUS_WORDS = [
 ];
 
 /** @type {Map<string, JobStatus>} */
-export const STATUS_BY_WORD = new Map(STATUS_WORDS.flatMap(([status, words]) => words.map((word) => [word, status])));
+export const STATUS_BY_WORD = byPhrase(STATUS_WORDS);
 
 /** @type {Array<[CommandPage, string[]]>} */
 const PAGE_WORDS = [
@@ -86,7 +96,7 @@ const PAGE_WORDS = [
 ];
 
 /** @type {Map<string, CommandPage>} */
-export const PAGE_BY_WORD = new Map(PAGE_WORDS.flatMap(([page, words]) => words.map((word) => [word, page])));
+export const PAGE_BY_WORD = byPhrase(PAGE_WORDS);
 
 export const PAGE_LABELS = {
   documents: "Documents",
@@ -148,9 +158,7 @@ const STATE_PHRASES = {
 };
 
 /** @type {Map<string, SearchOperator>} */
-export const STATE_BY_PHRASE = new Map(
-  Object.entries(STATE_PHRASES).flatMap(([op, phrases]) => phrases.map((phrase) => [phrase, op])),
-);
+export const STATE_BY_PHRASE = byPhrase(Object.entries(STATE_PHRASES));
 
 /** Text operators. "is" on a number or date field becomes "eq". */
 const TEXT_PHRASES = {
@@ -175,9 +183,7 @@ const TEXT_PHRASES = {
 };
 
 /** @type {Map<string, SearchOperator>} */
-export const TEXT_BY_PHRASE = new Map(
-  Object.entries(TEXT_PHRASES).flatMap(([op, phrases]) => phrases.map((phrase) => [phrase, op])),
-);
+export const TEXT_BY_PHRASE = byPhrase(Object.entries(TEXT_PHRASES));
 
 /** Words before a value that leave it out: "excluding Acme", "not from Acme", "without Acme". */
 export const NEGATION_LEAD =
@@ -193,9 +199,7 @@ const COMPARE_PHRASES = {
 };
 
 /** @type {Map<string, SearchOperator>} */
-export const COMPARE_BY_PHRASE = new Map(
-  Object.entries(COMPARE_PHRASES).flatMap(([op, phrases]) => phrases.map((phrase) => [phrase, op])),
-);
+export const COMPARE_BY_PHRASE = byPhrase(Object.entries(COMPARE_PHRASES));
 
 /**
  * Words for what a document cost to process. They mean the processing cost only when an amount
@@ -219,7 +223,6 @@ export const COST_PHRASES = [
   "spending",
 ];
 
-
 /** Comparisons for an amount. Date words such as "after" or "since" don't apply to money. */
 const COST_COMPARE_PHRASES = {
   gt: ["over", "above", "more than", "greater than", "higher than", "in excess of", ">"],
@@ -230,9 +233,7 @@ const COST_COMPARE_PHRASES = {
 };
 
 /** @type {Map<string, SearchOperator>} */
-export const COST_COMPARE_BY_PHRASE = new Map(
-  Object.entries(COST_COMPARE_PHRASES).flatMap(([op, phrases]) => phrases.map((phrase) => [phrase, op])),
-);
+export const COST_COMPARE_BY_PHRASE = byPhrase(Object.entries(COST_COMPARE_PHRASES));
 
 export const PROCESSING_COST_LABEL = "Processing cost";
 

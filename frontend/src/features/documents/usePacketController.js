@@ -4,16 +4,12 @@ import { describeError } from "../../lib/describeError";
 const SPLIT_PLAN_CHANGED =
   "The split plan changed while you were reviewing. Your edits were replaced. Review the updated plan.";
 
-const noToast = () => {};
-
 const TERMINAL = new Set(["completed", "failed"]);
 
 const emptyState = () => ({
   packets: [],
   selectedId: "",
   selectedPacket: null,
-  cursor: null,
-  hasMore: false,
   loading: false,
   busy: false,
   error: "",
@@ -26,43 +22,32 @@ const hasPendingPackets = (state) =>
   state.packets.some((packet) => !TERMINAL.has(packet.status)) ||
   Boolean(state.selectedPacket && !TERMINAL.has(state.selectedPacket.status));
 
-// Match the API's descending (created_at, packet_id) order. A removed boundary
-// is still covered once the refreshed page reaches a packet older than it.
-function reachesLoadedBoundary(packet, boundary) {
-  if (packet.packet_id === boundary.packet_id) return true;
-
-  if (!packet.created_at || !boundary.created_at) return false;
-
-  return (
-    packet.created_at < boundary.created_at ||
-    (packet.created_at === boundary.created_at && packet.packet_id < boundary.packet_id)
-  );
-}
-
-/** Packet parents have their own lifecycle; they never become extraction rows or cached results. */
+/**
+ * Packet parents have their own lifecycle; they never become extraction rows or cached results.
+ * The Document list (`listing`) owns packet rows and their paging; this owns the open packet.
+ */
 export function usePacketController({
   requests,
   sessionId,
   workspaceId,
   enabled,
   onAccessDenied,
-  onJobsChanged,
-  showActionToast = noToast,
+  showActionToast,
   listing,
 }) {
   const [state, setState] = useState(emptyState);
   const context = useRef(null);
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
-  const callbacks = useRef({ onAccessDenied, onJobsChanged });
-  callbacks.current = { onAccessDenied, onJobsChanged };
+  const callbacks = useRef({ onAccessDenied });
+  callbacks.current = { onAccessDenied };
   const key = enabled ? `${sessionId}\0${workspaceId}` : "";
 
   if (context.current?.key === key) context.current.requests = requests;
   const stateRef = useRef(state);
   const listingRef = useRef(listing);
   listingRef.current = listing;
-  const currentState = listing ? { ...state, packets: listing.packets, loading: listing.loading } : state;
+  const currentState = { ...state, packets: listing.packets, loading: listing.loading };
   stateRef.current = currentState;
 
   const apply = useCallback((ctx, patch) => {
@@ -79,56 +64,9 @@ export function usePacketController({
     [apply],
   );
 
-  const refresh = useCallback(
-    async ({ append = false } = {}) => {
-      const ctx = context.current;
-
-      if (ctx?.active && listingRef.current) return listingRef.current.refresh({ append });
-
-      if (!ctx?.active || !ctx.requests.listPackets) return;
-      const revision = ++ctx.listRevision;
-      const boundary = append ? null : stateRef.current.packets.at(-1);
-      apply(ctx, { loading: true });
-
-      try {
-        let cursor = append ? stateRef.current.cursor : undefined;
-        let hasMore = false;
-        const incoming = [];
-        const visited = new Set();
-
-        // Refresh the range the user has already loaded, not just its first page.
-        // Following fresh cursors also covers new uploads and remote deletions.
-        do {
-          visited.add(cursor);
-          const result = await ctx.requests.listPackets({ cursor });
-
-          if (revision !== ctx.listRevision || context.current !== ctx || !ctx.active) return;
-          const page = Array.isArray(result?.packets) ? result.packets : [];
-          incoming.push(...page);
-          cursor = result.next_cursor || null;
-          hasMore = Boolean(result.has_more && cursor);
-
-          if (append || !boundary || page.some((packet) => reachesLoadedBoundary(packet, boundary)) || !page.length)
-            break;
-        } while (hasMore && !visited.has(cursor));
-
-        const packets = append
-          ? [
-              ...new Map(
-                [...stateRef.current.packets, ...incoming].map((packet) => [packet.packet_id, packet]),
-              ).values(),
-            ]
-          : incoming;
-
-        apply(ctx, { packets, cursor, hasMore, error: "" });
-      } catch (error) {
-        if (revision === ctx.listRevision) fail(ctx, error);
-      } finally {
-        if (revision === ctx.listRevision) apply(ctx, { loading: false });
-      }
-    },
-    [apply, fail],
-  );
+  const refresh = useCallback(async () => {
+    if (context.current?.active) return listingRef.current.refresh();
+  }, []);
 
   const loadPacket = useCallback(
     async (id) => {
@@ -164,7 +102,6 @@ export function usePacketController({
       key,
       active: Boolean(key),
       requests: requestsRef.current,
-      listRevision: 0,
       detailRevision: 0,
       selectedId: "",
     };
@@ -172,16 +109,15 @@ export function usePacketController({
     context.current = ctx;
     setState(emptyState());
 
-    if (ctx.active && ctx.requests.listPackets && !listingRef.current) void refresh();
-
     return () => {
       ctx.active = false;
     };
-  }, [key, refresh]);
+  }, [key]);
 
   const hasActivePackets = hasPendingPackets(currentState);
   useEffect(() => {
-    if (!key || !requestsRef.current.listPackets) return undefined;
+    // Polling also rereads the open packet, so it needs packet reads.
+    if (!key || !requestsRef.current.getPacket) return undefined;
     let cancelled = false;
     let timer;
 
@@ -240,13 +176,8 @@ export function usePacketController({
 
       if (!ctx?.active) return;
       ctx.selectedId = packet.packet_id;
-      ++ctx.listRevision;
-      apply(ctx, {
-        packets: [packet, ...stateRef.current.packets.filter((row) => row.packet_id !== packet.packet_id)],
-        selectedId: packet.packet_id,
-        selectedPacket: packet,
-      });
-      listingRef.current?.receivePackets([packet]);
+      apply(ctx, { selectedId: packet.packet_id, selectedPacket: packet });
+      listingRef.current.receivePackets([packet]);
       void loadPacket(packet.packet_id);
       void refresh();
     },
@@ -267,8 +198,6 @@ export function usePacketController({
         if (context.current !== ctx || !ctx.active) return false;
         await loadPacket(id);
         await refresh();
-
-        if (!listingRef.current) callbacks.current.onJobsChanged?.();
 
         return true;
       } catch (error) {
@@ -316,19 +245,14 @@ export function usePacketController({
           if (context.current !== ctx || !ctx.active) return removed;
         }
 
-        ++ctx.listRevision;
         ++ctx.detailRevision;
-        const gone = new Set(removed);
 
-        if (gone.has(ctx.selectedId)) {
+        if (removed.includes(ctx.selectedId)) {
           ctx.selectedId = "";
           apply(ctx, { selectedId: "", selectedPacket: null, detailStatus: "missing" });
         }
 
-        apply(ctx, { packets: stateRef.current.packets.filter((packet) => !gone.has(packet.packet_id)) });
-        listingRef.current?.removePackets(removed);
-
-        if (removed.length && !listingRef.current) callbacks.current.onJobsChanged?.();
+        listingRef.current.removePackets(removed);
         await refresh();
 
         return removed;
@@ -338,8 +262,6 @@ export function usePacketController({
     },
     [apply, refresh],
   );
-
-  const remove = useCallback((id) => removeMany([id]), [removeMany]);
 
   // Adapter replacements during polling must not restart a pending source preview.
   // A context change still replaces these callbacks and cancels the old preview.
@@ -371,7 +293,6 @@ export function usePacketController({
     select,
     admitted,
     confirmPlan,
-    remove,
     removeMany,
     loadOriginal,
     loadPagePreview,

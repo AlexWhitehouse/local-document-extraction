@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { pluralize } from "../../lib/text.js";
 import { createPortal } from "react-dom";
 import { diagnoseTemplateDraft, groupIssuesByLocation } from "../../../../shared/templateDiagnostics.ts";
 import {
@@ -9,8 +10,7 @@ import {
   isTemplateDataType,
   templateIdentity,
 } from "../../../../shared/templateVocabulary.ts";
-import { focusDiagnostic } from "./focusDiagnostic.js";
-import { issueMessage, issueRemedy } from "./issueMessages.js";
+import { focusDiagnostic, issueMessage, issueRemedy } from "./issues.js";
 import { Field, Select, TextInput, Textarea } from "../ui/Field.jsx";
 import { ScrollArea } from "../layout/ScrollArea.jsx";
 import { ModalDialog } from "../layout/ModalDialog.jsx";
@@ -58,11 +58,9 @@ export function TemplateFieldEditor({
   );
 
   const grouped = useMemo(() => groupIssuesByLocation(issues), [issues]);
-  const at = (property, fieldIndex = activeFieldIndex) => `field:${fieldIndex}:${property}`;
-
-  const diagnosticProps = (key) => ({ "data-diagnostic-location": key });
-  const errorAt = (key) => issueMessage(grouped.byKey.get(key));
   const [activeFieldIndex, setActiveFieldIndex] = useState(0);
+  const at = (property) => `field:${activeFieldIndex}:${property}`;
+  const errorAt = (key) => issueMessage(grouped.byKey.get(key));
   const [schemaEditorFieldIndex, setSchemaEditorFieldIndex] = useState(null);
 
   useEffect(() => {
@@ -300,18 +298,14 @@ export function TemplateFieldEditor({
       object_schema: source.object_schema ? structuredClone(source.object_schema) : undefined,
     };
 
-    onChange((prev) => {
-      const next = [...prev];
-      next.splice(index + 1, 0, copy);
-
-      return next;
-    });
+    onChange((prev) => insertAt(prev, index + 1, copy));
     setActiveFieldIndex(index + 1);
   }
 
   const activeField = fields[activeFieldIndex] || null;
 
   const objectColumns = activeField ? editableSchema(activeField.object_schema).columns : [];
+  const schemaError = activeField ? errorAt(at("object_schema")) : undefined;
 
   const schemaEditorField = schemaEditorFieldIndex === null ? null : fields[schemaEditorFieldIndex];
 
@@ -323,6 +317,7 @@ export function TemplateFieldEditor({
         <ScrollArea as="nav" className="field-nav" aria-label="Template fields" tabIndex={0}>
           {fields.map((field, index) => {
             const fieldName = field.name || `Field ${index + 1}`;
+            const problemCount = grouped.byField.get(index)?.length ?? 0;
 
             return (
               <div key={`${field.id || "field"}-${index}`} className="field-nav-row">
@@ -330,7 +325,7 @@ export function TemplateFieldEditor({
                   type="button"
                   className={
                     (index === activeFieldIndex ? "field-nav-item active" : "field-nav-item") +
-                    (grouped.byField.get(index)?.length ? " template-field-has-problems" : "")
+                    (problemCount ? " template-field-has-problems" : "")
                   }
                   aria-current={index === activeFieldIndex ? "true" : undefined}
                   onClick={() => setActiveFieldIndex(index)}
@@ -339,10 +334,8 @@ export function TemplateFieldEditor({
                   <div className="field-nav-top">
                     <div className="field-nav-label">
                       <strong>{fieldName}</strong>
-                      {grouped.byField.get(index)?.length > 0 ? (
-                        <span className="template-problem-badge">
-                          {grouped.byField.get(index).length} problem{grouped.byField.get(index).length === 1 ? "" : "s"}
-                        </span>
+                      {problemCount ? (
+                        <span className="template-problem-badge">{pluralize(problemCount, "problem")}</span>
                       ) : (
                         <span>{getDataTypeLabel(field.data_type)}</span>
                       )}
@@ -394,7 +387,7 @@ export function TemplateFieldEditor({
               <Field label="Name" error={errorAt(at("name"))}>
                 <TextInput
                   data-tour="field-name"
-                  {...diagnosticProps(at("name"))}
+                  data-diagnostic-location={at("name")}
                   value={activeField.name}
                   onChange={(event) => updateField(activeFieldIndex, "name", event.target.value)}
                   placeholder="e.g. Invoice number"
@@ -403,7 +396,7 @@ export function TemplateFieldEditor({
               <Field label="Type" error={errorAt(at("data_type"))}>
                 <Select
                   data-tour="field-type"
-                  {...diagnosticProps(at("data_type"))}
+                  data-diagnostic-location={at("data_type")}
                   value={activeField.data_type}
                   onChange={(event) => updateField(activeFieldIndex, "data_type", event.target.value)}
                 >
@@ -430,7 +423,7 @@ export function TemplateFieldEditor({
             <Field label="Extraction instructions" error={errorAt(at("description"))}>
               <Textarea
                 data-tour="field-description"
-                {...diagnosticProps(at("description"))}
+                data-diagnostic-location={at("description")}
                 value={activeField.description}
                 onChange={(event) => updateField(activeFieldIndex, "description", event.target.value)}
                 placeholder="e.g. The invoice number printed near the top"
@@ -446,12 +439,12 @@ export function TemplateFieldEditor({
                   <strong>Table columns</strong>
                   <p>
                     {objectColumns.length
-                      ? `${objectColumns.length} column${objectColumns.length === 1 ? "" : "s"} defined`
+                      ? `${pluralize(objectColumns.length, "column")} defined`
                       : "No columns yet."}
                   </p>
-                  {errorAt(at("object_schema")) ? (
+                  {schemaError ? (
                     <p id={`object-schema-error-${activeFieldIndex}`} className="ui-field-error">
-                      {errorAt(at("object_schema"))}
+                      {schemaError}
                     </p>
                   ) : null}
                 </div>
@@ -459,9 +452,9 @@ export function TemplateFieldEditor({
                   type="button"
                   variant="secondary"
                   data-tour="schema-open"
-                  {...diagnosticProps(at("object_schema"))}
-                  aria-describedby={errorAt(at("object_schema")) ? `object-schema-error-${activeFieldIndex}` : undefined}
-                  aria-invalid={errorAt(at("object_schema")) ? true : undefined}
+                  data-diagnostic-location={at("object_schema")}
+                  aria-describedby={schemaError ? `object-schema-error-${activeFieldIndex}` : undefined}
+                  aria-invalid={schemaError ? true : undefined}
                   onClick={() => setSchemaEditorFieldIndex(activeFieldIndex)}
                 >
                   Edit columns
@@ -720,7 +713,7 @@ function ObjectSchemaModal({
           </Button>
           {shownIssues.length ? (
             <p className="object-schema-modal-problems" role="alert">
-              Fix {shownIssues.length} {shownIssues.length === 1 ? "problem" : "problems"} to finish.
+              Fix {pluralize(shownIssues.length, "problem")} to finish.
             </p>
           ) : null}
         </div>

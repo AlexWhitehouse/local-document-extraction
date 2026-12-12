@@ -1,5 +1,5 @@
 import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController.js";
 
 const saved = {
@@ -82,8 +82,6 @@ const server = () => {
     throw new Error(`Unexpected path: ${path}`);
   });
 };
-
-afterEach(() => vi.restoreAllMocks());
 
 // Confirms or cancels the in-app dialog that delete flows open.
 async function answerDialog(name) {

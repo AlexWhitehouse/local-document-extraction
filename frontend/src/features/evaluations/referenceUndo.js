@@ -1,8 +1,9 @@
+import { baseName } from "./evaluationScoring.js";
+
 // Undo for expected-answer edits on one document's working copy.
 // Identities are "<field name>:<data type>", so every type of one field shares a name. A field is undone as a
 // unit: a type replacement deletes one identity and adds another, and undoing only half of it would leave both
 // versions, or neither.
-const fieldName = (identity) => identity.slice(0, identity.lastIndexOf(":"));
 
 // What a set holds for one identity. A missing key records explicit absence.
 const slotOf = (set, identity) => ({
@@ -37,7 +38,7 @@ export function referenceInverse(before, after) {
 
     if (sameSlot(change.before, change.after)) continue;
 
-    const name = fieldName(identity),
+    const name = baseName(identity),
       field = fields.get(name);
 
     if (field) field.push(change);

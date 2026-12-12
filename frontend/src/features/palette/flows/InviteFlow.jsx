@@ -9,7 +9,7 @@ import { useAsyncAction } from "../../ui/useAsyncAction.js";
 import { validateInviteEmail } from "../../workspaces/invitationEmail.js";
 import { createWorkspaceRequestAdapter } from "../../workspaces/workspaceRequestAdapter.js";
 import { FlowStep } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 
 const ROLES = [
   { value: "member", label: "Member" },

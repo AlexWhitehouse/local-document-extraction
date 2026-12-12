@@ -1,4 +1,4 @@
-import { isJsonObject, isString } from "../../../../shared/json.ts";
+import { isString } from "../../../../shared/json.ts";
 import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import {
   OBJECT_GUIDANCE_END,
@@ -11,7 +11,6 @@ import {
 import { normalizeTemplateTags } from "../../../../shared/templateTags.ts";
 import {
   MAX_TEMPLATE_OBJECT_COLUMNS,
-  MAX_TEMPLATE_TABLE_FIELDS,
   isTableType,
   isTemplateColumnDataType,
   isTemplateDataType,
@@ -47,71 +46,26 @@ export const EMPTY_FIELD = {
   data_type: "string",
 };
 
+// Runs after diagnoseTemplateDraft accepted the draft, so names, types, duplicates and the table limit
+// are already valid. A table field without a usable column schema still fails here.
 function normalizeFields(fields, options = {}) {
-  if (!Array.isArray(fields) || fields.length === 0) {
-    throw new Error("Add at least one field");
-  }
-
-  const ids = new Set();
-  const names = new Set();
-
-  const normalizedFields = fields.map((field, index) => {
-    if (!isJsonObject(field)) {
-      throw new Error(`Field ${index + 1}: must be an object`);
-    }
-
-    const name = normalizeTemplateName(String(field.name || ""));
-    const id = templateIdentity(name);
-    const description = String(field.description || "").trim();
+  return fields.map((field, index) => {
+    const name = normalizeTemplateName(field.name);
     const dataType = normalizeDataType(field.data_type);
+    const { baseDescription, objectSchema: descriptionObjectSchema } = extractObjectMetadata(field.description);
 
-    const { baseDescription, objectSchema: descriptionObjectSchema } = extractObjectMetadata(description);
-
-    const objectSchema = isObjectLikeType(dataType)
-      ? normalizeObjectSchema(field.object_schema || descriptionObjectSchema)
+    const objectColumns = isObjectLikeType(dataType)
+      ? validateObjectColumns(normalizeObjectSchema(field.object_schema || descriptionObjectSchema).columns, index)
       : null;
-
-    if (!name) {
-      throw new Error(`Field ${index + 1}: name is required`);
-    }
-
-    if (!id) {
-      throw new Error(`Field ${index + 1}: name must include letters or numbers`);
-    }
-
-    if (!baseDescription) {
-      throw new Error(`Field ${index + 1}: description is required`);
-    }
-
-    if (!isTemplateDataType(dataType)) {
-      throw new Error(`Field ${index + 1}: unsupported type "${dataType}"`);
-    }
-
-    if (ids.has(id)) {
-      throw new Error(`Duplicate field ID: ${id}`);
-    }
-
-    if (names.has(name)) {
-      throw new Error(`Duplicate field name: ${name}`);
-    }
-
-    ids.add(id);
-    names.add(name);
-
-    const objectColumns = objectSchema ? validateObjectColumns(objectSchema.columns, index) : null;
-
-    const finalDescription = objectColumns
-      ? appendObjectMetadata(baseDescription, objectColumns, dataType)
-      : baseDescription;
 
     const normalizedField = {
       name,
-      description: finalDescription,
+      description: objectColumns ? appendObjectMetadata(baseDescription, objectColumns, dataType) : baseDescription,
       data_type: dataType,
     };
 
     if (options.includeFieldIds) {
-      normalizedField.id = id;
+      normalizedField.id = templateIdentity(name);
     }
 
     if (options.includeObjectSchema && objectColumns) {
@@ -127,14 +81,6 @@ function normalizeFields(fields, options = {}) {
 
     return normalizedField;
   });
-
-  const tableFieldCount = normalizedFields.filter((field) => isObjectLikeType(field.data_type)).length;
-
-  if (tableFieldCount > MAX_TEMPLATE_TABLE_FIELDS) {
-    throw new Error("A Template may contain at most one table-shaped Template field");
-  }
-
-  return normalizedFields;
 }
 
 export function isObjectLikeType(dataType) {
@@ -182,7 +128,7 @@ function normalizeObjectSchema(schema) {
 }
 
 function validateObjectColumns(columns, fieldIndex) {
-  if (!Array.isArray(columns) || columns.length === 0) {
+  if (columns.length === 0) {
     throw new Error(`Field ${fieldIndex + 1}: object fields require at least one table column`);
   }
 
@@ -194,7 +140,7 @@ function validateObjectColumns(columns, fieldIndex) {
 
   const keys = new Set();
 
-  const normalized = columns.map((column, columnIndex) => {
+  return columns.map((column, columnIndex) => {
     const heading = String(column.heading || "").trim();
     const key = templateIdentity(heading);
     const description = String(column.description || "").trim();
@@ -225,8 +171,6 @@ function validateObjectColumns(columns, fieldIndex) {
       description,
     };
   });
-
-  return normalized;
 }
 
 function appendObjectMetadata(baseDescription, columns, dataType) {
@@ -272,19 +216,13 @@ function extractObjectMetadata(description) {
 
   if (schemaJson) {
     try {
-      const parsed = JSON.parse(schemaJson);
-      objectSchema = normalizeObjectSchema(parsed);
+      objectSchema = normalizeObjectSchema(JSON.parse(schemaJson));
     } catch {
-      objectSchema = null;
+      // A malformed embedded schema reads as no schema.
     }
   }
 
-  const baseDescription = stripObjectMarkers(raw);
-
-  return {
-    baseDescription,
-    objectSchema,
-  };
+  return { baseDescription: stripObjectMarkers(raw), objectSchema };
 }
 
 export function hydrateFieldFromTemplate(field) {
@@ -311,18 +249,6 @@ export function validateTemplateJsonPayload(input, options = {}) {
 
   if (diagnostics.length) {
     throw Object.assign(new Error(diagnostics[0].title), { diagnostics });
-  }
-
-  if (!isJsonObject(input)) {
-    throw new Error("Template JSON must be an object");
-  }
-
-  if (!isString(input.name) || input.name.trim().length === 0) {
-    throw new Error("Template name is required");
-  }
-
-  if (input.description !== undefined && input.description !== null && !isString(input.description)) {
-    throw new Error("Template description must be a string");
   }
 
   return {

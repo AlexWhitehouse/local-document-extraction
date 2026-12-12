@@ -999,16 +999,16 @@ describe("Workspace live updates with Document reconciliation", () => {
 
   it("exposes the workspace's models for evaluations, including ones seen in live updates", async () => {
     const WebSocketStub = installWebSocketStub();
-    const listDocuments = vi.fn(async () => jobList([], { total: 4 }));
+    const listDocumentEntries = vi.fn(async () => jobList([], { total: 4 }));
 
     const getFilterOptions = vi.fn(async () => ({
       available_models: ["provider/model-b", "provider/model-a", "provider/model-a"],
     }));
 
-    const { controller } = renderController({ documentRequests: { getFilterOptions, listDocuments } });
+    const { controller } = renderController({ documentRequests: { getFilterOptions, listDocumentEntries } });
 
     await waitFor(() => {
-      expect(listDocuments).toHaveBeenCalledWith({ cursor: null });
+      expect(listDocumentEntries).toHaveBeenCalledWith({ cursor: null });
       expect(controller().availableModels).toEqual(["provider/model-b", "provider/model-a"]);
     });
 
@@ -1024,13 +1024,13 @@ describe("Workspace live updates with Document reconciliation", () => {
   it("lists only a search's matches, runs it again on live updates, and Clear restores the full list", async () => {
     const WebSocketStub = installWebSocketStub();
     const all = [completedJob({ job_id: "job_a", source_name: "a.pdf" }), completedJob({ job_id: "job_b", source_name: "b.pdf" })];
-    const listDocuments = vi.fn(async () => jobList(all, { total: 2 }));
+    const listDocumentEntries = vi.fn(async () => jobList(all, { total: 2 }));
     let matches = [all[1]];
     const searchDocuments = vi.fn(async () => ({ jobs: matches, total: matches.length, total_capped: false, has_more: false }));
 
     const { controller, getAllByRole, getByRole } = renderController({
       showList: true,
-      documentRequests: { listDocuments, searchDocuments },
+      documentRequests: { listDocumentEntries, searchDocuments },
     });
 
     await waitFor(() => expect(getAllByRole("listitem")).toHaveLength(2));
@@ -1053,13 +1053,13 @@ describe("Workspace live updates with Document reconciliation", () => {
     fireEvent.click(getByRole("button", { name: "Clear search" }));
     await waitFor(() => expect(controller().contextList.searchFilter).toBeNull());
     expect(getByRole("heading", { name: "Documents" }).className).toBe("");
-    expect(listDocuments).toHaveBeenCalledTimes(2);
+    expect(listDocumentEntries).toHaveBeenCalledTimes(2);
   });
 
   it("selects every match of a search, loaded or not, and exports only the ready ones", async () => {
     installWebSocketStub();
     const loaded = completedJob({ job_id: "match_1", source_name: "match-1.pdf" });
-    const listDocuments = vi.fn(async () => jobList([loaded, completedJob({ job_id: "other" })], { total: 9 }));
+    const listDocumentEntries = vi.fn(async () => jobList([loaded, completedJob({ job_id: "other" })], { total: 9 }));
     const exportDocuments = vi.fn(async () => ({ blob: new Blob(), filename: "export.xlsx", exportedCount: 2 }));
 
     const searchDocuments = vi.fn(async ({ idsOnly, cursor }) => {
@@ -1072,7 +1072,7 @@ describe("Workspace live updates with Document reconciliation", () => {
 
     const { controller, getByRole } = renderController({
       showList: true,
-      documentRequests: { listDocuments, searchDocuments, exportDocuments },
+      documentRequests: { listDocumentEntries, searchDocuments, exportDocuments },
     });
 
     await waitFor(() => expect(controller().contextList.documents).toHaveLength(2));
@@ -1114,11 +1114,11 @@ describe("Workspace live updates with Document reconciliation", () => {
   it("exports the first 500 ready documents of a larger selection and says so", async () => {
     installWebSocketStub();
     const jobs = Array.from({ length: 501 }, (_, i) => completedJob({ job_id: `job_${i}` }));
-    const listDocuments = vi.fn(async () => jobList(jobs, { total: 501 }));
+    const listDocumentEntries = vi.fn(async () => jobList(jobs, { total: 501 }));
     const exportDocuments = vi.fn(async () => ({ blob: new Blob(), filename: "export.xlsx", exportedCount: 500 }));
     const showActionToast = vi.fn();
 
-    const { controller } = renderController({ documentRequests: { listDocuments, exportDocuments }, showActionToast });
+    const { controller } = renderController({ documentRequests: { listDocumentEntries, exportDocuments }, showActionToast });
 
     await waitFor(() => expect(controller().contextList.documents).toHaveLength(501));
     act(() => controller().contextList.onToggleAllDocumentSelections(jobs.map((job) => job.job_id), true));
@@ -1144,7 +1144,7 @@ describe("Workspace live updates with Document reconciliation", () => {
     const firstPage = [page("job_2", 2), page("job_1", 1)];
     const nextPage = [firstPage[1], page("job_0", 0)];
 
-    const listDocuments = vi.fn(async ({ cursor } = {}) =>
+    const listDocumentEntries = vi.fn(async ({ cursor } = {}) =>
       cursor
         ? jobList(nextPage, { total: 3 })
         : jobList(firstPage, { total: 3, next_cursor: "cursor_1", has_more: true }),
@@ -1153,7 +1153,7 @@ describe("Workspace live updates with Document reconciliation", () => {
     const documentIds = () => controller().contextList.documents.map((job) => job.job_id);
 
     const { controller } = renderController({
-      documentRequests: { listDocuments },
+      documentRequests: { listDocumentEntries },
       initialWorkspace: { selectedDocumentId: "job_2" },
     });
 
@@ -1268,7 +1268,7 @@ function DocumentControllerHarness({
   const resolvedDocumentRequests = {
     deleteDocument: vi.fn(async () => ({ deleted: true, job_id: "" })),
     getFilterOptions: () => request("/jobs/filter-options", { method: "GET" }),
-    listDocuments: async ({ cursor = null } = {}) => {
+    listDocumentEntries: async ({ cursor = null } = {}) => {
       const params = new URLSearchParams();
 
       if (cursor) params.set("cursor", cursor);

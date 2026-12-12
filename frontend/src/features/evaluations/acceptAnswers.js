@@ -1,13 +1,12 @@
 import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
 import {
+  baseName,
   linkAlignments,
   normalizeReferenceDates,
   scoreField,
   validateReference,
   VERIFIABLE_TYPES,
 } from "./evaluationScoring.js";
-
-const baseName = (identity) => identity.slice(0, identity.lastIndexOf(":"));
 
 const FOUND = ["ok", "found"];
 

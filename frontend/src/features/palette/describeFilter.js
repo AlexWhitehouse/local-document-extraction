@@ -1,8 +1,7 @@
 import { groupMembers, isConditionGroup, isCostTerm, isIsoDate } from "../../../../shared/documentSearch.ts";
 import { JOB_STATUSES } from "../../../../shared/documentStatuses.ts";
 import { statusLabel } from "../../lib/status.js";
-import { formatDay, formatRange } from "./paletteCalendar.js";
-import { utcToday } from "./utcToday.js";
+import { formatDay, formatRange, utcToday } from "./paletteCalendar.js";
 
 /**
  * @typedef {import("../../../../shared/documentSearch.ts").SearchCatalog} SearchCatalog

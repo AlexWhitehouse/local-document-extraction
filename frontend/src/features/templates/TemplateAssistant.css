@@ -53,7 +53,6 @@
 .template-assistant-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 18px; }
 .template-assistant-foot { display: grid; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--rule); background: var(--pane-nav); }
 .template-assistant-foot-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.template-assistant-foot-hint { margin: 0; text-align: right; color: var(--text-3); font-size: var(--font-size-2); }
 
 .template-assistant-stack { display: grid; gap: 14px; }
 @media (prefers-reduced-motion: no-preference) {
@@ -109,7 +108,6 @@ button.template-assistant-suggestion.selected { border-color: var(--tone-success
 .template-assistant-binary { display: grid; gap: 5px; }
 .template-assistant-sent ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: var(--font-size-3); color: var(--text-1); }
 .template-assistant-sent li strong { display: inline-block; min-width: 96px; color: var(--text-3); font: var(--font-size-2) var(--font-mono); letter-spacing: .04em; font-weight: 400; }
-
 
 .template-assistant-recap { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 10px; background: var(--pane-main); border: 1px solid var(--rule); }
 .template-assistant-recap p { margin: 3px 0 0; font-size: var(--font-size-4); color: var(--text-0); }

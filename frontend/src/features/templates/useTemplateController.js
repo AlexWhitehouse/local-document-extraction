@@ -503,14 +503,6 @@ export function useTemplateController({
     }
   }
 
-  function renameTemplateTag(tag, name) {
-    return mutateTemplateTag(tag, name);
-  }
-
-  function deleteTemplateTag(tag) {
-    return mutateTemplateTag(tag);
-  }
-
   async function persistTemplate(payload, { onNoChange, onSuccess, onFailure }) {
     const targetTemplateId = updateTemplateId.trim();
     const generation = generationRef.current;
@@ -538,9 +530,7 @@ export function useTemplateController({
       if (!isCurrent()) return null;
 
       const version =
-        data.version ??
-        data.template_version ??
-        (targetTemplateId && templateVersion ? templateVersion + (savePayload.fields ? 1 : 0) : 1);
+        data.version ?? (targetTemplateId && templateVersion ? templateVersion + (savePayload.fields ? 1 : 0) : 1);
 
       setLoadedTemplateSnapshot(serializeTemplatePayload(payload));
       setHasNewDraftEdits(false);
@@ -629,13 +619,7 @@ export function useTemplateController({
   async function deleteTemplate() {
     const deletedTemplateId = updateTemplateId.trim();
 
-    if (!deletedTemplateId) {
-      return;
-    }
-
-    if (isDeletingTemplate) {
-      return;
-    }
+    if (!deletedTemplateId || isDeletingTemplate) return;
 
     const deletedTemplateName =
       templates.find((template) => String(template.id || "") === deletedTemplateId)?.name || templateName;
@@ -752,7 +736,7 @@ export function useTemplateController({
       setShowDraftTemplateNav(false);
       setHasNewDraftEdits(false);
       setUpdateTemplateId(targetTemplateId);
-      setTemplateVersion(template.current_version ?? template.version ?? template.template_version ?? null);
+      setTemplateVersion(template.current_version ?? null);
       setTemplateName(template.name || "");
       setTemplateDescription(template.description || "");
       setTemplateTags(normalizeTemplateTags(template.tags ?? []));
@@ -794,14 +778,6 @@ export function useTemplateController({
     setTemplateTags([]);
     setTemplateFields(empty ? [{ ...EMPTY_FIELD }] : copyDefaultFields());
     setLoadedTemplateSnapshot(null);
-  }
-
-  function handleTemplateNavigation() {
-    const latestTemplateId = String(templates[0]?.id || "").trim();
-
-    if (latestTemplateId) {
-      void loadTemplateForEditing(latestTemplateId);
-    }
   }
 
   useEffect(() => {
@@ -964,8 +940,8 @@ export function useTemplateController({
         error: tagListError,
         isManaging: isManagingTags,
         onReload: listTemplateTags,
-        onRename: renameTemplateTag,
-        onDelete: deleteTemplateTag,
+        onRename: (tag, name) => mutateTemplateTag(tag, name),
+        onDelete: (tag) => mutateTemplateTag(tag),
       },
       onTemplateTagsChange: (tags) => {
         touchDraft();
@@ -1018,7 +994,6 @@ export function useTemplateController({
     },
     actions: {
       clearWorkspaceScopedTemplates,
-      handleTemplateNavigation,
       listTemplates,
       // { templateId, action, instructions, jobId, useOriginal }; consumed when that Template is open.
       prepareAssistant: (intent) => {

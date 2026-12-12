@@ -5,16 +5,7 @@ import { Button, IconButton } from "../ui/Button.jsx";
 import { CloseIcon } from "../layout/Icons.jsx";
 import { Field, Select } from "../ui/Field.jsx";
 
-export function TemplateVersionDialog({
-  templates,
-  source,
-  title,
-  description,
-  action,
-  loadTemplate,
-  onSelect,
-  onClose,
-}) {
+export function TemplateVersionDialog({ templates, source, title, action, loadTemplate, onSelect, onClose }) {
   const [templateId, setTemplateId] = useState(() => templates.some((t) => t.id === source?.id) ? source.id : "");
 
   const [version, setVersion] = useState("");
@@ -52,7 +43,6 @@ export function TemplateVersionDialog({
       <div className="evaluation-heading">
         <div>
           <h2>{title}</h2>
-          {description && <p>{description}</p>}
         </div>
         <IconButton size="sm" label="Close" icon={CloseIcon} className="modal-close" onClick={onClose} />
       </div>

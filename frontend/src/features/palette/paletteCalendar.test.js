@@ -2,8 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { lexCommand } from "./commandLexer.js";
 import { interpretLocally } from "./commandParser.js";
 import { describeFilter } from "./describeFilter.js";
-import { resolveRelativeDate } from "./paletteCalendar.js";
-import { utcToday } from "./utcToday.js";
+import { utcToday } from "./paletteCalendar.js";
 
 describe("Palette UTC day", () => {
   it("reads the UTC day from an explicit instant", () => {
@@ -16,13 +15,10 @@ describe("Palette UTC day", () => {
     const filter = { uploaded_from: "2025-12-31" };
 
     expect(utcToday()).toBe("2025-12-31");
-    expect(resolveRelativeDate("today")).toEqual({ from: "2025-12-31", to: "2025-12-31" });
     expect(describeFilter(filter, null)).toBe("uploaded since 31 Dec");
 
     vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     expect(utcToday()).toBe("2026-01-01");
-    expect(resolveRelativeDate("today")).toEqual({ from: "2026-01-01", to: "2026-01-01" });
-    expect(resolveRelativeDate("today", "2025-12-31")).toEqual({ from: "2025-12-31", to: "2025-12-31" });
     expect(describeFilter(filter, null)).toBe("uploaded since 31 Dec 2025");
     expect(describeFilter(filter, null, { today: "2025-12-31" })).toBe("uploaded since 31 Dec");
 

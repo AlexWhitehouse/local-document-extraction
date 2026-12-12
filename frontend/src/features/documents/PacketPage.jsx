@@ -15,7 +15,6 @@ import { DataTable } from "../ui/DataTable.jsx";
 import { Field, TextInput } from "../ui/Field.jsx";
 import { ChevronLeftIcon, ChevronRightIcon } from "../layout/Icons.jsx";
 import { insertAt } from "../../lib/lists";
-import { createNotifier, defaultToast } from "../../lib/notify";
 import { createPreviewRequest } from "./previewRequest.js";
 
 const LIVE_CHILD_STATUSES = new Set(["queued", "processing"]);
@@ -206,7 +205,7 @@ function PacketOverview({
   onConfirmPlan,
   onSelectDocument,
   loadPagePreview,
-  showActionToast = defaultShowActionToast,
+  showActionToast,
 }) {
   const documents = Array.isArray(packet.children) ? packet.children : [];
   const exclusions = packet.plan?.exclusions || [];
@@ -338,8 +337,6 @@ function PacketDocuments({ documents, templates, onSelectDocument }) {
     </section>
   );
 }
-
-const defaultShowActionToast = createNotifier(defaultToast);
 
 function SplitPlanEditor({ packet, busy, onConfirm, loadPagePreview, showActionToast }) {
   const pages = packet.selected_pages || [];

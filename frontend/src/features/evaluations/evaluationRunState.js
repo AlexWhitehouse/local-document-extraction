@@ -2,9 +2,8 @@ import { describeError } from "../../lib/describeError";
 
 const BUSY = ["staged", "submitting", "queued", "running", "retrying"];
 
+// Takes a pair, or a candidate as shown for one document (which carries its pair's status).
 export const pairBusy = (pair) => BUSY.includes(pair?.status);
-
-export const candidateBusy = (candidate) => BUSY.includes(candidate?.status);
 
 export const documentRunnable = (document) => (document.availability || "ok") === "ok";
 

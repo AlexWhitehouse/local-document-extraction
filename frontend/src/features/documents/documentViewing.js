@@ -1,19 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { createPreviewRequest } from "./previewRequest.js";
 
 const DOCUMENT_LAYOUTS = Object.freeze(["results", "side-by-side"]);
 
 const DEFAULT_LAYOUT = "results";
 
-export function documentViewingPreferenceKey(userId) {
-  return `document-extraction.document-viewing.v1:${userId}`;
-}
+const preferenceKey = (userId) => `document-extraction.document-viewing.v1:${userId}`;
 
 function readStoredLayout(userId) {
   if (!userId) return DEFAULT_LAYOUT;
 
   try {
-    const stored = window.localStorage.getItem(documentViewingPreferenceKey(userId));
+    const stored = window.localStorage.getItem(preferenceKey(userId));
 
     return DOCUMENT_LAYOUTS.includes(stored) ? stored : DEFAULT_LAYOUT;
   } catch {
@@ -41,7 +38,7 @@ export function useDocumentViewingPreference({ userId, readOnly = false }) {
       if (readOnly || !userId) return;
 
       try {
-        window.localStorage.setItem(documentViewingPreferenceKey(userId), next);
+        window.localStorage.setItem(preferenceKey(userId), next);
       } catch {
         // Storage can be unavailable (private windows, blocked site data); the choice still applies here.
       }
@@ -50,43 +47,4 @@ export function useDocumentViewingPreference({ userId, readOnly = false }) {
   );
 
   return [layout, setLayout];
-}
-
-/** Maps retrieval failures to the Document pane's availability states. */
-function originalAvailability(error) {
-  if (error?.code === "source_not_retained") return "not_retained";
-
-  if (error?.code === "source_missing") return "missing";
-
-  return "unavailable";
-}
-
-/**
- * Loads a retained original into memory for preview while `enabled`. The request is aborted and
- * the object URL revoked when the Document or visibility changes, so nothing outlives the pane.
- */
-export function useDocumentOriginal({ documentId, enabled, loadOriginal }) {
-  const [attempt, setAttempt] = useState(0);
-  const [state, setState] = useState({ key: "", status: "idle", url: "", mimeType: "" });
-  const key = enabled && documentId ? `${documentId}:${attempt}` : "";
-
-  useEffect(() => {
-    if (!key) return undefined;
-
-    const preview = createPreviewRequest({
-      readBlob: ({ blob }) => blob,
-      onReady: (url, blob) => setState({ key, status: "ready", url, mimeType: blob.type }),
-      onError: (error) => setState({ key, status: originalAvailability(error), url: "", mimeType: "" }),
-    });
-
-    setState({ key, status: "loading", url: "", mimeType: "" });
-    loadOriginal(documentId, { signal: preview.signal }).then(preview.resolve, preview.reject);
-
-    return preview.cleanup;
-  }, [documentId, key, loadOriginal]);
-
-  const retry = useCallback(() => setAttempt((value) => value + 1), []);
-  const visible = state.key === key ? state : { status: key ? "loading" : "idle", url: "", mimeType: "" };
-
-  return { ...visible, retry };
 }

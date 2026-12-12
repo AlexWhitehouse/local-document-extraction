@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { candidateBusy } from "./useEvaluations.js";
-import { scalarValue } from "../../../../shared/expectedAnswers.ts";
+import { pairBusy } from "./evaluationRunState.js";
+import { isExpectedScalarType, scalarValue } from "../../../../shared/expectedAnswers.ts";
 import { normalizeReferenceDates, validateReference } from "./evaluationScoring.js";
 import { DateFormatSelect, DatePreview } from "./DateFormatSelect.jsx";
 import { display, dollars, seconds } from "./evaluationFormat.js";
@@ -9,8 +9,6 @@ import { Badge, StatusDot } from "../ui/Status.jsx";
 import { Field } from "../ui/Field.jsx";
 import { Popover } from "../ui/Popover.jsx";
 import { CheckIcon, CloseIcon, ExternalIcon, MoreIcon } from "../layout/Icons.jsx";
-
-const SCALAR_TYPES = ["string", "number", "date", "boolean"];
 
 const STATUS = {
   idle: "Not run",
@@ -26,7 +24,7 @@ const STATUS = {
 export function StatusLine({ candidate }) {
   const edited = candidate.result && candidate.revision !== candidate.result.revision;
 
-  const busy = candidateBusy(candidate);
+  const busy = pairBusy(candidate);
 
   const tone = busy
     ? "info"
@@ -85,7 +83,7 @@ export function Mark({ state }) {
 
 export function RunCost({ result }) {
   if (!result) return null;
-  const label = result.cost ? dollars(result.cost) : "Cost not reported";
+  const label = dollars(result.cost);
 
   return (
     <span
@@ -140,15 +138,11 @@ function RunDetails({ candidate }) {
       </div>
       <div>
         <dt>Processing</dt>
-        <dd>
-          {seconds(result.processingMs)}
-        </dd>
+        <dd>{seconds(result.processingMs)}</dd>
       </div>
       <div>
         <dt>Cost</dt>
-        <dd>
-          {result.cost ? dollars(result.cost, { full: true }) : "Cost not reported"}
-        </dd>
+        <dd>{dollars(result.cost, { full: true })}</dd>
       </div>
       <div>
         <dt>Tokens</dt>
@@ -248,7 +242,7 @@ export function ExpectedInline({ field, reference, onSave, onOpenEditor }) {
     if (editing) input.current?.focus();
   }, [editing]);
 
-  if (!SCALAR_TYPES.includes(field.data_type)) {
+  if (!isExpectedScalarType(field.data_type)) {
     if (field.data_type !== "array<object>") return <span className="evaluation-muted">Not automatically scored</span>;
 
     return (

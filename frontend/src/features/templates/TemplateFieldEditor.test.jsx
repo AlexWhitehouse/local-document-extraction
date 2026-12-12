@@ -1,52 +1,11 @@
 import React, { useState } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TemplateFieldEditor } from "./TemplateFieldEditor.jsx";
 
 describe("Template field editor", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  it("keeps Template field editing focused on field configuration", async () => {
-    const user = userEvent.setup();
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "patient_name",
-          name: "Patient Name",
-          description: "Full name of the patient",
-          data_type: "string",
-        },
-      ]);
-
-      return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
-      );
-    }
-
-    render(<TemplateFieldHarness />);
-
-    expect(screen.queryByText(/^Total Field Limit /)).toBeNull();
-    expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
-
-    await user.selectOptions(screen.getByLabelText("Type"), "array<object>");
-    expect(screen.queryByRole("dialog", { name: "Table columns" })).toBeNull();
-
-    await user.click(screen.getByRole("button", { name: "Edit columns" }));
-    expect(screen.getByRole("table", { name: "Table columns" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Add column" }));
-    expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
-  });
-
   it("edits object-like Template field columns through the public field change interface", async () => {
     const user = userEvent.setup();
     let latestFields = [];
@@ -64,18 +23,14 @@ describe("Template field editor", () => {
       latestFields = fields;
 
       return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
+        <TemplateFieldEditor fields={fields} onChange={setFields} />
       );
     }
 
     render(<TemplateFieldHarness />);
 
     await user.selectOptions(screen.getByLabelText("Type"), "array<object>");
+    expect(screen.queryByRole("dialog", { name: "Table columns" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     await user.click(screen.getByRole("button", { name: "Add column" }));
 
@@ -125,8 +80,6 @@ describe("Template field editor", () => {
           },
         ]}
         onChange={() => {}}
-        title="Field Designer"
-        subtitle="Edit Template fields."
       />,
     );
 
@@ -155,12 +108,7 @@ describe("Template field editor", () => {
       latestFields = fields;
 
       return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
+        <TemplateFieldEditor fields={fields} onChange={setFields} />
       );
     }
 

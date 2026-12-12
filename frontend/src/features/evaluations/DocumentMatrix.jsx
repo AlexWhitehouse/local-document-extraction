@@ -11,7 +11,8 @@ import { TableComparison } from "./TableComparison.jsx";
 import { CandidateMenu, ExpectedInline, Mark, Meter, RunCost, StatusLine } from "./EvaluationParts.jsx";
 import { LinkSavedAnswer, LinkedNote, ReviewPrompt } from "./EvaluationLibrary.jsx";
 import { display, percent, templateLabel } from "./evaluationFormat.js";
-import { MAX_CANDIDATES, candidateBusy } from "./useEvaluations.js";
+import { MAX_CANDIDATES } from "./useEvaluations.js";
+import { pairBusy } from "./evaluationRunState.js";
 import { linkableFields, refText } from "./evaluationLibrary.js";
 import { adaptReferenceDraft } from "./referenceDraft.js";
 import { Button, IconButton } from "../ui/Button.jsx";
@@ -22,6 +23,7 @@ import { Callout } from "../ui/Callout.jsx";
 import { CloseIcon, ExternalIcon, MagicIcon, PlayIcon, PlusIcon } from "../layout/Icons.jsx";
 import {
   answerSignature,
+  baseName,
   bestCandidateId,
   candidateAccuracy,
   linkAlignments,
@@ -46,8 +48,6 @@ const FILTERS = [
 // Counted as a change, but only shown once a save is blocked by it.
 const NO_SAVED_ANSWER = "No saved answer · verify this field";
 
-const baseName = (identity) => identity.slice(0, identity.lastIndexOf(":"));
-
 export function FieldFilters({ value, onChange, editing = false }) {
   const items = FILTERS.flatMap(([id, label]) =>
     editing && ["differ", "mismatch"].includes(id) ? [] : [{ value: id, label }],
@@ -65,17 +65,7 @@ export function FieldFilters({ value, onChange, editing = false }) {
 }
 
 // The candidate column head for one document's comparison.
-function CandidateHead({
-  candidate,
-  menuCandidate = candidate,
-  index,
-  mode,
-  onModelChange,
-  menu,
-  children,
-  foot,
-  run,
-}) {
+function CandidateHead({ candidate, index, mode, onModelChange, menu, children, foot, run }) {
   const label = `Candidate ${index + 1}`;
   const { improve, ...menuProps } = menu;
 
@@ -102,7 +92,7 @@ function CandidateHead({
             onClick={improve}
           />
         ) : null}
-        <CandidateMenu label={label} candidate={menuCandidate} {...menuProps} />
+        <CandidateMenu label={label} candidate={candidate} {...menuProps} />
       </div>
       {children}
       <div className="evaluation-candidate-foot">
@@ -133,10 +123,10 @@ export function DocumentMatrix({
   menuFor,
   runFor,
   onAddCandidate,
-  filter = "all",
+  filter,
   onFilterChange,
-  showMissing = false,
-  extractionFor = () => null,
+  showMissing,
+  extractionFor,
 }) {
   const { state } = evaluation;
   const [referenceEditor, setReferenceEditor] = useState(null);
@@ -461,7 +451,7 @@ export function DocumentMatrix({
       ? "Loading result…"
       : candidate.detailState === "unavailable"
         ? "Details unavailable · run again"
-        : candidateBusy(candidate)
+        : pairBusy(candidate)
           ? "Running…"
           : "Run to compare";
 
@@ -471,11 +461,9 @@ export function DocumentMatrix({
         <Callout
           tone="warning"
           action={
-            onFilterChange && (
-              <Button variant="text" onClick={() => onFilterChange(filter === "changes" ? "all" : "changes")}>
-                {filter === "changes" ? "Show all fields" : "Review template changes"}
-              </Button>
-            )
+            <Button variant="text" onClick={() => onFilterChange(filter === "changes" ? "all" : "changes")}>
+              {filter === "changes" ? "Show all fields" : "Review template changes"}
+            </Button>
           }
         >
           {changes.size} {changes.size === 1 ? "field differs" : "fields differ"} from the saved answers. Review changed
@@ -499,7 +487,7 @@ export function DocumentMatrix({
                   const previous =
                     candidate.result &&
                     (candidate.previousShown ||
-                      candidateBusy(candidate) ||
+                      pairBusy(candidate) ||
                       ["failure", "interrupted"].includes(candidate.status));
 
                   return (
@@ -782,7 +770,7 @@ export function DocumentMatrix({
             );
             setReferenceEditor(null);
           }}
-          onSaveField={(value, field) => {
+          onSave={(value, field) => {
             if (referenceEditor.from)
               evaluation.reviewReference(
                 document.key,

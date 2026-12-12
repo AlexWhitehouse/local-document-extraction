@@ -73,7 +73,6 @@ export function ReferenceModal({
   previousField = row.field,
   schemas = [{ field: row.field, label: "Template" }],
   onSave,
-  onSaveField,
   onRemoveVerification,
   onClose,
 }) {
@@ -107,12 +106,8 @@ export function ReferenceModal({
         drafts.current.set(schema, draft);
         setSchema(index);
       }}
-      onSave={(answer) => (onSaveField ? onSaveField(answer, field) : onSave(answer))}
-      onRemoveVerification={
-        initial.verified
-          ? () => (onRemoveVerification ? onRemoveVerification() : onSave({ ...initial, verified: false }))
-          : null
-      }
+      onSave={(answer) => onSave(answer, field)}
+      onRemoveVerification={initial.verified ? onRemoveVerification : null}
       onClose={onClose}
     />
   );

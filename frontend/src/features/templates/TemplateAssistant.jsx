@@ -17,6 +17,7 @@ import { Pager } from "../ui/Pager.jsx";
 import { Segmented } from "../ui/Tabs.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { weakResultFields } from "../documents/templateImprovement.js";
+import { clip, jobName } from "./templateAssistantSuggestions.js";
 
 const OBSERVATION_LISTS = [
   {
@@ -55,10 +56,6 @@ const formatDate = (value) =>
   value
     ? new Date(value).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
     : "";
-
-const truncate = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
-
-const jobName = (job) => job.original_filename || job.job_id;
 
 const failureCount = (evidence) => evidence.documents.reduce((sum, document) => sum + document.failures.length, 0);
 
@@ -303,11 +300,11 @@ function ComposeView({ assistant, draft, issues, draftStatus, allowJobs }) {
           <li>
             <strong>Current draft</strong> {draft.name ? `“${draft.name}”` : "(untitled)"} ·{" "}
             {pluralize(draft.fields.length, "field")} · {draftStatus}
-            {issues.length ? ` · ${issues.length} problem${issues.length === 1 ? "" : "s"}` : ""}
+            {issues.length ? ` · ${pluralize(issues.length, "problem")}` : ""}
           </li>
           <li>
             <strong>Your request</strong>{" "}
-            {instructions.trim() ? `“${truncate(instructions.trim(), 80)}”` : "Review the draft"}
+            {instructions.trim() ? `“${clip(instructions.trim(), 80)}”` : "Review the draft"}
           </li>
           {job ? (
             <li>
@@ -425,7 +422,7 @@ function SuggestionCards({ suggestions, selected, onSend, onEdit }) {
                   </button>
                   <IconButton
                     size="sm"
-                    label={`Edit “${truncate(suggestion.label, 40)}” before sending`}
+                    label={`Edit “${clip(suggestion.label, 40)}” before sending`}
                     icon={EditIcon}
                     onClick={() => onEdit(suggestion.request)}
                   />
@@ -782,11 +779,7 @@ function FooterActions({ assistant, appliedActions, savesOnApply }) {
     );
   }
 
-  return (
-    <>
-      <div className="template-assistant-foot-actions">{actions}</div>
-    </>
-  );
+  return <div className="template-assistant-foot-actions">{actions}</div>;
 }
 
 function RequestRecap({ assistant, onRevise }) {

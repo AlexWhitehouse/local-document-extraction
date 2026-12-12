@@ -15,7 +15,7 @@ import { useAsyncAction } from "../../ui/useAsyncAction.js";
 import { describeError } from "../../../lib/describeError";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep, FlowThinking, PickList } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 import { editorDraft, proposalError, requestProposal, requestSuggestions, toggleGroup } from "./templateDrafts.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };

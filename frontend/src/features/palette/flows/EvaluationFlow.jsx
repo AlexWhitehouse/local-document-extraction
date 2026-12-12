@@ -6,7 +6,7 @@ import { CheckboxField, Field, Select } from "../../ui/Field.jsx";
 import { describeError } from "../../../lib/describeError";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep, FlowThinking } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 
 function modelNames(setupModel, catalogModels) {
   return [...new Set([setupModel, ...catalogModels].flatMap((model) => (model?.trim() ? [model.trim()] : [])))];
@@ -101,6 +101,17 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
 
   if (phase === "waiting") return <FlowThinking label="Setting up the evaluation…" />;
 
+  const openButton = (
+    <Button
+      onClick={() => {
+        openEvaluations();
+        finish();
+      }}
+    >
+      Open evaluations
+    </Button>
+  );
+
   if (evaluation?.state?.candidates?.length)
     return (
       <FlowStep
@@ -110,14 +121,7 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
             <Button variant="secondary" onClick={onBack}>
               Back
             </Button>
-            <Button
-              onClick={() => {
-                openEvaluations();
-                finish();
-              }}
-            >
-              Open evaluations
-            </Button>
+            {openButton}
           </>
         }
       >
@@ -149,14 +153,7 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
               Set up evaluation
             </Button>
           ) : (
-            <Button
-              onClick={() => {
-                openEvaluations();
-                finish();
-              }}
-            >
-              Open evaluations
-            </Button>
+            openButton
           )}
         </>
       }
