@@ -30,19 +30,10 @@ export function CountBadge({ count, label, tone = "neutral", className }) {
   );
 }
 
-// A neutral chip for a label such as a tag. With `selectable` it is a toggle button.
-export function Tag({ selectable = false, selected = false, onToggle, className, children, ...props }) {
-  const classes = ["ui-tag", selected && "is-selected", className].filter(Boolean).join(" ");
-
-  if (selectable)
-    return (
-      <button type="button" className={classes} aria-pressed={selected} onClick={onToggle} {...props}>
-        {children}
-      </button>
-    );
-
+// A neutral chip for a label such as a tag.
+export function Tag({ className, children, ...props }) {
   return (
-    <span className={classes} {...props}>
+    <span className={["ui-tag", className].filter(Boolean).join(" ")} {...props}>
       {children}
     </span>
   );

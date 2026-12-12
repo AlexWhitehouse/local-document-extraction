@@ -74,7 +74,6 @@
    */
   --tone-neutral-fg: #91a0b7;
   --tone-neutral-text: #c2cfdf;
-  --tone-neutral-bg-subtle: rgba(159, 176, 199, 0.06);
   --tone-neutral-bg: rgba(159, 176, 199, 0.12);
   --tone-neutral-border: rgba(159, 176, 199, 0.45);
 
@@ -219,7 +218,6 @@
 
   --tone-neutral-fg: #475467;
   --tone-neutral-text: #2b3849;
-  --tone-neutral-bg-subtle: rgba(71, 85, 105, 0.05);
   --tone-neutral-bg: rgba(71, 85, 105, 0.1);
   --tone-neutral-border: rgba(71, 85, 105, 0.35);
 
