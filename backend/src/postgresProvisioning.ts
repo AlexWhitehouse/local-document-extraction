@@ -23,15 +23,20 @@ const provisioningLogSettings = [
   ["log_min_error_statement", "panic"],
 ] as const;
 
+// Keep the password verifier out of server logs for the rest of the session or transaction.
+function suppressStatementLogging(client: PoolClient, transactionLocal: boolean) {
+  return client.query(`
+    SELECT set_config(setting, value, $3)
+    FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
+    WHERE has_parameter_privilege(setting, 'SET')
+  `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value), transactionLocal]);
+}
+
 export async function createPostgresLogin(client: PoolClient, url: URL, installerOwner = false) {
   const role = postgresIdentifier(decodeURIComponent(url.username));
   const verifier = postgresLiteral(scramVerifier(decodeURIComponent(url.password)));
 
-  await client.query(`
-    SELECT set_config(setting, value, $3)
-    FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
-    WHERE has_parameter_privilege(setting, 'SET')
-  `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value), !installerOwner]);
+  await suppressStatementLogging(client, !installerOwner);
   await client.query(`CREATE ROLE ${role} LOGIN ${installerOwner ? "CREATEROLE " : ""}PASSWORD ${verifier}`);
 }
 
@@ -40,11 +45,7 @@ export async function resetPostgresLoginPassword(client: PoolClient, login: URL)
   const role = postgresIdentifier(login.username);
   const verifier = postgresLiteral(scramVerifier(login.password));
 
-  await client.query(`
-    SELECT set_config(setting, value, true)
-    FROM unnest($1::text[], $2::text[]) AS configuration(setting, value)
-    WHERE has_parameter_privilege(setting, 'SET')
-  `, [provisioningLogSettings.map(([name]) => name), provisioningLogSettings.map(([, value]) => value)]);
+  await suppressStatementLogging(client, true);
   await client.query(`ALTER ROLE ${role} PASSWORD ${verifier}`);
 }
 

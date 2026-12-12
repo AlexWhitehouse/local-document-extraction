@@ -1,10 +1,10 @@
-import { withPostgresMaintenanceDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, withPostgresMaintenanceDatabase } from "./postgresConnection";
 
 /** Reads the newest captured installation and Workspace mail across Workspaces. */
 export function readCapturedPostgresMail(ownerUrl: URL, filter?: { recipient: string; type: string }) {
   return withPostgresMaintenanceDatabase(ownerUrl, {}, async (db) => {
     const rows = await db.all<{ occurred_at: string; recipient: string; subject: string; action_url: string | null; type: string }>(`
-      SELECT to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS occurred_at,
+      SELECT ${postgresUtcTimestamp("occurred_at")} AS occurred_at,
              recipient, subject, action_url, type
       FROM (
         (SELECT id, occurred_at, recipient, subject, action_url, message->>'type' AS type FROM installation_mail
