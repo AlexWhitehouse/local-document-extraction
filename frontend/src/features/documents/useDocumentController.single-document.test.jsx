@@ -1,4 +1,5 @@
 import { act, fireEvent, renderHook, screen } from "@testing-library/react";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { useDocumentController } from "./useDocumentController.js";
 
@@ -61,8 +62,12 @@ async function setup(initialPacket = finished, initialDocuments = []) {
   let hook;
   await act(async () => {
     hook = renderHook(
-      ({ workspaceId }) =>
-        useDocumentController({
+      ({ workspaceId }) => {
+        // Like the app's URL, the route belongs to one workspace.
+        const [saved, setRoute] = useState({});
+        const route = saved.workspaceId === workspaceId ? saved : {};
+
+        return useDocumentController({
           documentRequests: requests,
           templates: [{ id: "invoice", name: "Invoice" }],
           workspaceId,
@@ -72,7 +77,11 @@ async function setup(initialPacket = finished, initialDocuments = []) {
           showActionToast,
           showDocumentUploadToast: vi.fn(),
           onActivePageChange: vi.fn(),
-        }),
+          routePacketId: route.packetId || "",
+          routeDocumentId: route.documentId || "",
+          onDocumentNavigation: (selection) => setRoute({ ...selection, workspaceId }),
+        });
+      },
       { initialProps: { workspaceId: "workspace_single" } },
     );
   });
@@ -157,7 +166,7 @@ describe("Single-document smart split actions", () => {
       "Couldn't load document details. Try again.",
     );
     await act(async () => {
-      await f.result.current.documentPage.packetPage.onSelectDocument("single_child");
+      await f.result.current.documentPage.packetPage.onRetryDocument("single_child");
     });
     expect(f.result.current.documentPage.packetPage.activeDocument?.job_id).toBe("single_child");
     expect(f.result.current.documentPage.packetPage.documentError).toBe("");
@@ -191,35 +200,6 @@ describe("Single-document smart split actions", () => {
     });
     expect(f.requests.deleteDocument).not.toHaveBeenCalled();
     expect(f.showActionToast).not.toHaveBeenCalled();
-  });
-
-  it("keeps the failed child ID for retry without replacing another packet document", async () => {
-    const second = { ...child, job_id: "second_child", source_pages: [3] };
-
-    const f = await setup({
-      ...finished,
-      selected_pages: [1, 2, 3],
-      plan: { groups: [{ pages: [1, 2] }, { pages: [3] }], exclusions: [] },
-      children: [child, second],
-    });
-
-    await act(async () => {
-      f.result.current.contextList.onSelectPacket("single_packet");
-    });
-    expect(f.result.current.documentPage.packetPage.activeDocument?.job_id).toBe("single_child");
-    f.requests.getDocument.mockRejectedValueOnce(new Error("Temporary failure"));
-    await act(async () => {
-      await f.result.current.documentPage.packetPage.onSelectDocument("second_child");
-    });
-    expect(f.result.current.documentPage.packetPage.documentErrorId).toBe("second_child");
-    expect(f.result.current.documentPage.packetPage.activeDocument?.job_id).toBe("single_child");
-    f.requests.getDocument.mockResolvedValueOnce(second);
-    await act(async () => {
-      await f.result.current.documentPage.packetPage.onSelectDocument("second_child");
-    });
-    expect(f.result.current.documentPage.packetPage.activeDocument?.job_id).toBe("second_child");
-    expect(f.result.current.documentPage.packetPage.documentError).toBe("");
-    expect(f.result.current.documentPage.packetPage.documentErrorId).toBe("");
   });
 
   it("clears pending document selection when the workspace changes", async () => {

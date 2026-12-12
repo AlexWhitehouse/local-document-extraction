@@ -61,7 +61,7 @@ export function useDocumentController({
   const [isDownloadingOriginal, setIsDownloadingOriginal] = useState(false);
   // The packet tab showing a child document; empty shows the packet overview.
   const [packetChildId, setPacketChildId] = useState("");
-  // The packet tab being opened, { id, status: "loading" | "error", isOpening }. A loading tab highlights
+  // The packet tab being opened, { id, status: "loading" | "error" }. A loading tab highlights
   // at once, but its panel replaces the current one only when loaded. A failed one waits for an explicit retry.
   const [packetTabLoad, setPacketTabLoad] = useState(null);
   const packetTabRequestRef = useRef(0);
@@ -173,12 +173,12 @@ export function useDocumentController({
     if (hasApiAccess && routeDocumentId) void reconciliation.loadDetails(routeDocumentId, { showLoading: true });
   }, [reconciliation, hasApiAccess, normalizedWorkspaceId, sessionId, routeDocumentId]);
   useEffect(() => {
-    if (!onDocumentNavigation || !hasApiAccess) return;
+    if (!hasApiAccess) return;
     packetControllerRef.current.select(routePacketId);
     packetTabRequestRef.current += 1;
     setPacketChildId("");
     setPacketTabLoad(null);
-  }, [hasApiAccess, normalizedWorkspaceId, sessionId, routePacketId, routeDocumentId, onDocumentNavigation]);
+  }, [hasApiAccess, normalizedWorkspaceId, sessionId, routePacketId, routeDocumentId]);
 
   function openUploadModal() {
     if (!modelReady) {
@@ -279,7 +279,7 @@ export function useDocumentController({
       onComplete: (outcome) => {
         showDocumentUploadToast(outcome);
 
-        if (lastSelection && onDocumentNavigation) onDocumentNavigation(lastSelection);
+        if (lastSelection) onDocumentNavigation(lastSelection);
         else onActivePageChange("documents");
 
         // A full success is done, so the modal closes. Partial failures stay open with the failed rows listed.
@@ -311,7 +311,7 @@ export function useDocumentController({
         outcome = result;
         showDocumentUploadToast(result);
 
-        if (lastSelection && onDocumentNavigation) onDocumentNavigation(lastSelection);
+        if (lastSelection) onDocumentNavigation(lastSelection);
         else onActivePageChange("documents");
       },
     });
@@ -346,30 +346,8 @@ export function useDocumentController({
     }
   }
 
-  function selectPacket(id) {
-    if (onDocumentNavigation) {
-      onDocumentNavigation({ packetId: id });
-
-      return;
-    }
-
-    packetController.select(id);
-    // Packets that have split open on their first document; the rest open on the overview.
-    const packet = packetController.packets.find((row) => row.packet_id === id);
-    const firstChild = packet?.status !== "awaiting_review" ? packet?.children?.[0]?.job_id : "";
-    setPacketChildId("");
-
-    if (firstChild) void selectPacketChild(firstChild, { isOpening: true });
-    else cancelPacketTab();
-  }
-
-  function cancelPacketTab() {
-    packetTabRequestRef.current += 1;
-    setPacketTabLoad(null);
-  }
-
   const selectPacketChild = useCallback(
-    async (id, { isOpening = false } = {}) => {
+    async (id) => {
       const request = ++packetTabRequestRef.current;
 
       if (!id) {
@@ -379,14 +357,14 @@ export function useDocumentController({
         return;
       }
 
-      setPacketTabLoad({ id, status: "loading", isOpening });
+      setPacketTabLoad({ id, status: "loading" });
       const scope = actionScopeRef.current;
       const job = await reconciliation.loadDetails(id);
 
       if (request !== packetTabRequestRef.current || scope !== actionScopeRef.current) return;
 
       if (!job) {
-        setPacketTabLoad({ id, status: "error", isOpening: false });
+        setPacketTabLoad({ id, status: "error" });
 
         return;
       }
@@ -411,7 +389,7 @@ export function useDocumentController({
 
     // A tab that is loading or failed for this route is not requested again; a failure waits for retry.
     if (packetChildId !== routeDocumentId && packetTabLoad?.id !== routeDocumentId)
-      void selectPacketChild(routeDocumentId, { isOpening: true });
+      void selectPacketChild(routeDocumentId);
   }, [
     routePacketId,
     routeDocumentId,
@@ -421,19 +399,6 @@ export function useDocumentController({
     packetTabLoad?.id,
     selectPacketChild,
   ]);
-
-  function selectDocument(id) {
-    if (onDocumentNavigation) {
-      onDocumentNavigation({ documentId: id });
-
-      return;
-    }
-
-    packetController.select("");
-    cancelPacketTab();
-    setPacketChildId("");
-    reconciliation.selectDocument(id);
-  }
 
   const openPacket = packetController.selectedId ? packetController.selectedPacket : null;
   const soleChild = singlePacketDocument(openPacket);
@@ -445,19 +410,14 @@ export function useDocumentController({
       ? selectedDocument
       : null;
 
-  // The packet tab the user asked for: the route's document, or the tab being opened or shown.
-  const intendedPacketChildId = onDocumentNavigation
-    ? routeDocumentId
-    : (packetTabLoad?.status === "loading" && packetTabLoad.id) || packetChildId;
-
-  // What the toolbar acts on when no rows are ticked. A packet tab that is still opening or failed to
-  // open leaves it unresolved, so actions wait instead of widening to the whole packet.
+  // What the toolbar acts on when no rows are ticked. A packet tab the route names that is still opening
+  // or failed to open leaves it unresolved, so actions wait instead of widening to the whole packet.
   let actionTarget = null;
 
   if (!packetController.selectedId) actionTarget = selectedDocument ? { document: selectedDocument } : null;
   else if (isSingleDocument) actionTarget = { document: singleDocument, hiddenPacket: openPacket };
-  else if (intendedPacketChildId)
-    actionTarget = activePacketChild?.job_id === intendedPacketChildId ? { document: activePacketChild } : null;
+  else if (routeDocumentId)
+    actionTarget = activePacketChild?.job_id === routeDocumentId ? { document: activePacketChild } : null;
   else actionTarget = openPacket ? { packet: openPacket } : null;
 
   const actionDocument = actionTarget?.document || null;
@@ -474,7 +434,7 @@ export function useDocumentController({
     automaticSingleDocumentRef.current = automaticSingleDocumentKey;
 
     if (singleDocumentId && packetChildId !== singleDocumentId && packetTabLoad?.id !== singleDocumentId) {
-      void selectPacketChild(singleDocumentId, { isOpening: true });
+      void selectPacketChild(singleDocumentId);
     }
   }, [automaticSingleDocumentKey, singleDocumentId, packetChildId, packetTabLoad?.id, selectPacketChild]);
 
@@ -829,7 +789,7 @@ export function useDocumentController({
       retryPacket: () => packetController.select(routePacketId),
       retry: () =>
         routePacketId
-          ? selectPacketChild(routeDocumentId, { isOpening: true })
+          ? selectPacketChild(routeDocumentId)
           : reconciliation.loadDetails(routeDocumentId, { showLoading: true }),
       // Where /documents opens: the newest document, or the packet that owns it.
       defaultSelection: defaultDocumentSelection(selectedDocument, packetController.packets),
@@ -841,7 +801,7 @@ export function useDocumentController({
       selectedPacketId: packetController.selectedId,
       packetError: packetController.error,
       onRetryPackets: () => packetController.refresh(),
-      onSelectPacket: selectPacket,
+      onSelectPacket: (id) => onDocumentNavigation({ packetId: id }),
       selectedPacketIds: checkedPackets.map((packet) => packet.packet_id),
       onTogglePacketSelection: togglePacketSelection,
       selectedDocumentIds,
@@ -864,7 +824,7 @@ export function useDocumentController({
       onUploadDocument: openUploadModal,
       isDeletingDocuments: isDeletingDocument,
       isExportingDocuments,
-      onSelectDocument: selectDocument,
+      onSelectDocument: (id) => onDocumentNavigation({ documentId: id }),
       onToggleAllDocumentSelections: reconciliation.toggleSelection,
       onToggleDocumentSelection: (id, selected) => reconciliation.toggleSelection([id], selected),
       onLoadMoreDocuments: () => reconciliation.refresh({ append: true }),
@@ -925,13 +885,11 @@ export function useDocumentController({
         activeDocument: activePacketChild,
         templates,
         pendingDocumentId: packetTabLoad?.status === "loading" ? packetTabLoad.id : "",
-        isOpeningDocument: packetTabLoad?.status === "loading" && packetTabLoad.isOpening,
+        isOpeningDocument: packetTabLoad?.status === "loading",
         onConfirmPlan: packetController.confirmPlan,
-        onSelectDocument: onDocumentNavigation
-          ? (id) => onDocumentNavigation({ packetId: packetController.selectedId, documentId: id })
-          : selectPacketChild,
+        onSelectDocument: (id) => onDocumentNavigation({ packetId: packetController.selectedId, documentId: id }),
         // Reopening the tab the route already names doesn't navigate, so a retry loads it directly.
-        onRetryDocument: (id) => selectPacketChild(id, { isOpening: true }),
+        onRetryDocument: selectPacketChild,
         loadPagePreview: packetController.loadPagePreview,
         showActionToast,
       },

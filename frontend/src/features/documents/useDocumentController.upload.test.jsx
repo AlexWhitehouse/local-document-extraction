@@ -21,6 +21,7 @@ async function openAndSubmit(controller, showToast = vi.fn()) {
 }
 
 function renderUploadController({ submitDocument, showDocumentUploadToast = vi.fn() }) {
+  const onDocumentNavigation = vi.fn();
   let controller = null;
   const request = vi.fn(async (path) => (path === "/jobs?group_packets=true" ? { jobs: [], total: 0, has_more: false, next_cursor: null } : { available_models: [] }));
 
@@ -29,12 +30,19 @@ function renderUploadController({ submitDocument, showDocumentUploadToast = vi.f
     submitDocument,
   };
 
-  render(<UploadHarness documentRequests={documentRequests} showDocumentUploadToast={showDocumentUploadToast} onController={(value) => (controller = value)} />);
+  render(
+    <UploadHarness
+      documentRequests={documentRequests}
+      showDocumentUploadToast={showDocumentUploadToast}
+      onDocumentNavigation={onDocumentNavigation}
+      onController={(value) => (controller = value)}
+    />,
+  );
 
-  return { controller: () => controller, showDocumentUploadToast };
+  return { controller: () => controller, showDocumentUploadToast, onDocumentNavigation };
 }
 
-function UploadHarness({ documentRequests, showDocumentUploadToast, onController }) {
+function UploadHarness({ documentRequests, showDocumentUploadToast, onDocumentNavigation, onController }) {
   const controller = useDocumentController({
     initialWorkspace: {},
     templates,
@@ -45,11 +53,10 @@ function UploadHarness({ documentRequests, showDocumentUploadToast, onController
     showDocumentUploadToast,
     hasApiAccess: true,
     hasWorkspaceApiAccess: true,
-    isAppBusy: false,
-    isWorkspaceDeletionInProgress: false,
     workspaceId: "ws_1",
     sessionId: "user_1",
     onActivePageChange: vi.fn(),
+    onDocumentNavigation,
   });
 
   onController(controller);
@@ -60,13 +67,14 @@ function UploadHarness({ documentRequests, showDocumentUploadToast, onController
 describe("useDocumentController upload modal", () => {
   it("closes the modal once every file is queued and reports the batch", async () => {
     const submitDocument = vi.fn(async () => ({ job_id: "job_1", status: "queued" }));
-    const { controller, showDocumentUploadToast } = renderUploadController({ submitDocument });
+    const { controller, showDocumentUploadToast, onDocumentNavigation } = renderUploadController({ submitDocument });
 
     await openAndSubmit(controller);
 
     await waitFor(() => expect(controller().uploadModal.isOpen).toBe(false));
     expect(submitDocument).toHaveBeenCalledTimes(2);
     expect(showDocumentUploadToast).toHaveBeenCalledWith({ queued: 2, failed: 0 });
+    expect(onDocumentNavigation).toHaveBeenCalledWith({ documentId: "job_1" });
   });
 
   it("keeps the modal open on partial failure and marks which files failed", async () => {
