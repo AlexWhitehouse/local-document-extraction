@@ -1,8 +1,50 @@
 import type { JobStatus } from "../../shared/documentStatuses";
-import type { RoutingCandidate } from "./documentProcessingJobs";
-import { decodeRouting, type DocumentProcessingStore, type RoutingRow } from "./localDocumentProcessingStore";
+import type { DocumentRouting, RoutingCandidate } from "./documentProcessingJobs";
+import { decodeColumn, isInteger, isModelSnapshot, isPageList, isStringList, type DocumentProcessingStore } from "./localDocumentProcessingStore";
+import { isJsonArray, isJsonObject, isString, type JsonValue } from "../../shared/json";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { getPostgresSubmissionTemplate, lockWorkspaceTemplateWrites, TEMPLATE_TAG_NAMES } from "./workspaceTemplates";
+
+type RoutingRow = Omit<
+  DocumentRouting,
+  "template_tags" | "source_pages" | "candidates" | "evidence" | "configuration_snapshot"
+> & {
+  template_tags: string;
+  source_pages: string | null;
+  candidates: string;
+  evidence: string;
+  configuration_snapshot: string | null;
+};
+
+function isRoutingCandidates(value: JsonValue): value is RoutingCandidate[] {
+  return (
+    isJsonArray(value) &&
+    value.every(
+      (candidate) =>
+        isJsonObject(candidate) &&
+        isString(candidate.id) &&
+        isString(candidate.name) &&
+        (candidate.description === null || isString(candidate.description)) &&
+        isInteger(candidate.template_version) &&
+        isStringList(candidate.tags),
+    )
+  );
+}
+
+function decodeRouting(row: RoutingRow): DocumentRouting {
+  return {
+    ...row,
+    template_tags: decodeColumn(row.template_tags, "document_routing.template_tags", isStringList),
+    source_pages:
+      row.source_pages === null ? null : decodeColumn(row.source_pages, "document_routing.source_pages", isPageList),
+    candidates: decodeColumn(row.candidates, "document_routing.candidates", isRoutingCandidates),
+    evidence: decodeColumn(row.evidence, "document_routing.evidence", isStringList),
+    configuration_snapshot:
+      row.configuration_snapshot === null
+        ? null
+        : decodeColumn(row.configuration_snapshot, "document_routing.configuration_snapshot", isModelSnapshot),
+  };
+}
 
 const ROUTING_COLUMNS = `job_id, template_tags, selection_mode, routing_status, selection_reason, routing_rounds,
   parent_packet_id, source_pages, candidates, evidence, configuration_snapshot`;

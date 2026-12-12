@@ -3,11 +3,21 @@ import type { DocumentListQuery } from "./localDocumentListing";
 import type { PositionedField } from "./workspaceTemplates";
 import { readPostgresDocumentCosts } from "./localModelCosts";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
-import { parseStoredAnswer } from "./extractionResult";
 import { RETAINED_SOURCE_AVAILABLE_SQL } from "./localSourceFileRecord";
 import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult } from "./localWorkspaceProductStore";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { parseJson, type JsonValue } from "../../shared/json";
 import { readPostgresRoutings } from "./postgresDocumentRouting";
+
+function parseStoredAnswer(answerJson: string | null): JsonValue {
+  if (answerJson === null) return null;
+
+  try {
+    return parseJson(answerJson);
+  } catch {
+    return null;
+  }
+}
 
 export async function readPostgresJobSummaries(db: PostgresDatabase, ids: readonly string[]) {
   const summaries = new Map<string, LocalWorkspaceExtractionJobSummary>();
