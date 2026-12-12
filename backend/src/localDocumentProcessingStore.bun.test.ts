@@ -334,6 +334,8 @@ test("packet commit rejects late rounds and concurrent manual revisions without 
       round: 1,
       reason: "Late result",
       evidence: [],
+      groups: [],
+      exclusions: [],
       updatedAt: at,
     }),
   ).toBe(false);

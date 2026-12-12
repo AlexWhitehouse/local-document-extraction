@@ -296,11 +296,11 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
       }),
     recordPacketAssessment: (input: Parameters<DocumentProcessingStore["recordPacketAssessment"]>[0]) =>
       transaction(async (db) => await db.run(
-        `UPDATE document_packets SET reason = $3, evidence = $4, round_pending = false, groups_json = COALESCE($5, groups_json),
-           exclusions_json = COALESCE($6, exclusions_json), updated_at = $7
+        `UPDATE document_packets SET reason = $3, evidence = $4, round_pending = false, groups_json = $5,
+           exclusions_json = $6, updated_at = $7
          WHERE id = $1 AND assessment_rounds = $2 AND status = 'processing'`,
         input.packetId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
-        input.groups ? JSON.stringify(input.groups) : null, input.exclusions ? JSON.stringify(input.exclusions) : null, input.updatedAt,
+        JSON.stringify(input.groups), JSON.stringify(input.exclusions), input.updatedAt,
       ) > 0),
     failDocumentPacket: (input: Parameters<DocumentProcessingStore["failDocumentPacket"]>[0]) =>
       transaction(async (db) => {

@@ -98,7 +98,7 @@ export type DocumentProcessingStore = {
   createDocumentPacket(input: PacketInput): DocumentPacket;
   listDocumentPackets(input?: { limit?: number; cursor?: { createdAt: string; packetId: string } }): DocumentPacket[];
   claimPacketRound(input: RoundInput & { packetId: string }): DocumentPacket | null;
-  recordPacketAssessment(input: AssessmentInput & { packetId: string; groups?: number[][]; exclusions?: PacketExclusion[] }): boolean;
+  recordPacketAssessment(input: AssessmentInput & { packetId: string; groups: number[][]; exclusions: PacketExclusion[] }): boolean;
   failDocumentPacket(input: { packetId: string; reason: string; updatedAt: string; errorCode?: string; expectedStatus?: PacketStatus }): boolean;
   holdDocumentPacket(input: { packetId: string; reason: string; updatedAt: string }): boolean;
   acceptDocumentPacketPlan(input: {
