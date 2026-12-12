@@ -18,6 +18,11 @@ const workspaceId = "lease-workspace";
 
 const submittedAt = "2026-01-01T00:00:00.000Z";
 
+const sequentialModel = {
+  gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
+  sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
+};
+
 test("idle claims leave the transaction unassigned and do not generate WAL", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
   const { primary, store } = await prepareWork(database);
@@ -125,10 +130,7 @@ test("forced drain holds the Workspace slot while the execution is still canceli
   const cancellation = Promise.withResolvers<void>();
   const acknowledge = Promise.withResolvers<void>();
 
-  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
-    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
-    sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
-  } });
+  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
   await enqueueJob(store, "interrupted");
 
   const runner = createLocalExtractionRunner({
@@ -174,10 +176,7 @@ test("the local runner gives a waiting packet the next turn after a partial sequ
   const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
   const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   const queue = createLocalExtractionQueue({ maxConcurrent: 4 });
-  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
-    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
-    sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
-  } });
+  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
   await store.createDocumentPacket({
     packetId: "packet", templateId: "invoice", templateVersion: 1, templateTags: [],
     sourceFileKey: "packet.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 2,
@@ -228,10 +227,7 @@ test("a sequential Workspace runs a Document claimed while an Evaluation enters 
   const order: string[] = [];
 
   try {
-    await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: {
-      gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
-      sequential_calls: true, supports_pdf_input: true, supports_structured_output: true,
-    } });
+    await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
     await enqueueJob(store, "document");
     const [claim] = await leases.claim("job", 1);
 
@@ -278,10 +274,7 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
   const finish = Promise.withResolvers<void>();
   const finished = Promise.withResolvers<void>();
 
-  const configuration = {
-    gateway_url: "https://models.example.test/v1", model_name: "test", credential_ciphertext: "fixture",
-    sequential_calls: false, supports_pdf_input: true, supports_structured_output: true,
-  };
+  const configuration = { ...sequentialModel, sequential_calls: false };
 
   try {
     const original = await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration });
@@ -307,7 +300,7 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
     await Promise.race([entered.promise, finished.promise]);
     expect(await store.putModelConfiguration({
       expectedRevision: original.revision, updatedAt: submittedAt,
-      configuration: { ...configuration, sequential_calls: true },
+      configuration: sequentialModel,
     })).not.toBeNull();
     await enqueueJob(store, "serial-document");
     expect(await readPostgresScalingQueue(database.admin)).toMatchObject({ runnable: 0, held_back: 1 });

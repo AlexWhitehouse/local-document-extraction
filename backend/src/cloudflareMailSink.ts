@@ -1,3 +1,6 @@
+import { isJsonObject, parseJson, isString } from "../../shared/json";
+import type { LocalMailSink } from "./localMailSink";
+
 type EmailPayload = {
   to: string;
   from: string | { address: string; name?: string };
@@ -5,9 +8,6 @@ type EmailPayload = {
   text: string;
   html?: string;
 };
-
-import { isJsonObject, parseJson, isString } from "../../shared/json";
-import type { LocalMailSink } from "./localMailSink";
 
 const MAX_EMAIL_REQUEST_BYTES = 128 * 1024;
 

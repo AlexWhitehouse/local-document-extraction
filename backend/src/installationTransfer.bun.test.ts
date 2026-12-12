@@ -56,7 +56,7 @@ async function waitFor(predicate: () => Promise<boolean>) {
     await Bun.sleep(10);
   }
 
-  throw new Error("Timed out waiting for the export snapshot.");
+  throw new Error("Timed out waiting for the condition.");
 }
 
 test("online export releases the database snapshot before downloading protected Sources and restores it", async () => {

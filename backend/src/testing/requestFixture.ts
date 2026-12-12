@@ -1,23 +1,14 @@
-import { isString } from "../../../shared/json";
+import { isString, type JsonValue } from "../../../shared/json";
 
 /** Preserve omitted bodies and headers in HTTP fixtures, including multipart payloads. */
-export function fixtureRequestInit(
-  method: string,
-  body: import("../../../shared/json").JsonValue | FormData | undefined,
-  headers: HeadersInit = {},
-): RequestInit {
-  const init: RequestInit = { method, headers: new Headers(headers) };
+export function fixtureRequestInit(method: string, body: JsonValue | FormData | undefined, headers: HeadersInit = {}): RequestInit {
+  const requestHeaders = new Headers(headers);
+  const init: RequestInit = { method, headers: requestHeaders };
 
-  if (body !== undefined) {
-    if (body instanceof FormData) {
-      init.body = body;
-    } else {
-      const requestHeaders = new Headers(headers);
-
-      if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
-      init.headers = requestHeaders;
-      init.body = JSON.stringify(body);
-    }
+  if (body instanceof FormData) init.body = body;
+  else if (body !== undefined) {
+    if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
+    init.body = JSON.stringify(body);
   }
 
   return init;

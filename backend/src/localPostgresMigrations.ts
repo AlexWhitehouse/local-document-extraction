@@ -1,11 +1,7 @@
 import type { InstallationReleaseTarget } from "./installationRelease";
 import type { RollingPostgresMigration } from "./postgresMigrationCompatibility";
-import { postgresJoinMigration } from "./postgresJoinMigration";
-import { postgresServiceCaRotationMigration } from "./postgresServiceCaRotationMigration";
-import { postgresScheduledExportMigration } from "./postgresScheduledExportMigration";
-import { postgresEventsMigration } from "./postgresEventsMigration";
 import { installationReleaseTarget } from "./localConfiguration";
-import { postgresDataOperationsMigration, postgresMachineRegistrationMigration, postgresMachineNetworkMigration, postgresProcessingInterruptionsMigration, postgresRelocationPreflightMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemFenceMigration, postgresScheduledItemsMigration, postgresWorkspaceErasureMigration } from "./postgresRuntimeMigration";
+import { postgresDataOperationsMigration, postgresEventsMigration, postgresJoinMigration, postgresMachineRegistrationMigration, postgresMachineNetworkMigration, postgresProcessingInterruptionsMigration, postgresRelocationPreflightMigration, postgresRetiredInstallationMigration, postgresRuntimeMigration, postgresScheduledItemFenceMigration, postgresScheduledExportMigration, postgresScheduledItemsMigration, postgresServiceCaRotationMigration, postgresWorkspaceErasureMigration } from "./postgresRuntimeMigration";
 import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
 import { installationPublicUrlMigration, installationSettingsMigration, migrateInstallationProviderSettings } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";

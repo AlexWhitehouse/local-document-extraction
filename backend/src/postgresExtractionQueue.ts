@@ -50,7 +50,6 @@ function lockParent(db: PostgresDatabase, jobId: string) {
 }
 
 export async function settlePostgresDocumentPacket(db: PostgresDatabase, packetId: string, updatedAt: string) {
-
   const outcomes = await db.all<{ status: string; deleted: boolean }>(
     `SELECT DISTINCT COALESCE(j.status, '') AS status, (c.state = 'deleted' OR j.id IS NULL) AS deleted
      FROM document_packet_children c LEFT JOIN jobs j ON (j.workspace_id, j.id) = (c.workspace_id, c.job_id)
@@ -68,7 +67,6 @@ async function settleParent(db: PostgresDatabase, parent: PacketLock | null | un
 }
 
 async function exhaustRetries(db: PostgresDatabase, job: RecoveryJob, parent: PacketLock | undefined, status: "queued" | "processing", now: string) {
-
   const exhausted = await db.run(
     `UPDATE jobs SET status = 'failed', error_code = 'retry_exhausted',
        error_message = 'Extraction retry limit reached', updated_at = $5, last_failed_attempt = current_attempt
