@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { openTemplateJson, chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, signUp, createTemplateFromJson } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 const template = {
@@ -47,12 +47,11 @@ test("tag routing, split review, page preview and all-blank completion work thro
   const harness = await startRuntimeHarness({ keepOriginals: true });
 
   try {
-    await submitSignUp(page, harness, {
+    await signUp(page, harness, {
       name: "Processing Editor",
       email: "processing@example.test",
       password: "Strong1!",
     });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await saveModelGateway(page, harness, "browser/model");
     const model = page.getByRole("article", { name: "Model gateway" });
     await model.getByRole("button", { name: "Edit", exact: true }).click();
@@ -65,18 +64,7 @@ test("tag routing, split review, page preview and all-blank completion work thro
     await expect(model.getByText("browser/document-classifier", { exact: true })).toBeVisible();
 
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
-    await navigation.getByRole("link", { name: /Templates/ }).click();
-    await page.getByRole("button", { name: "Create template", exact: true }).click();
-    const json = await openTemplateJson(page);
-    await json.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(template));
-
-    const createdPromise = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
-
-    await json.getByRole("button", { name: "Save JSON", exact: true }).click();
-    const created = await createdPromise;
-    expect(created.status()).toBe(201);
+    const created = await createTemplateFromJson(page, template);
     const headers = { "x-workspace-id": created.request().headers()["x-workspace-id"]! };
     const templateId = (await created.json()).template_id;
 
@@ -144,9 +132,7 @@ test("tag routing, split review, page preview and all-blank completion work thro
       .locator('input[type="file"]')
       .setInputFiles({ name: "packet.pdf", mimeType: "application/pdf", buffer: await pdfFixture() });
 
-    const queuedPromise = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/extract" && response.request().method() === "POST",
-    );
+    const queuedPromise = apiResponse(page, "POST", "/v1/extract");
 
     await upload.getByRole("button", { name: "Upload documents", exact: true }).click();
     const queued = await queuedPromise;
@@ -207,12 +193,11 @@ test("single-page uploads and one-document split plans display as ordinary docum
   const harness = await startRuntimeHarness({ keepOriginals: true });
 
   try {
-    await submitSignUp(page, harness, {
+    await signUp(page, harness, {
       name: "Single Document Editor",
       email: "single-document@example.test",
       password: "Strong1!",
     });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await saveModelGateway(page, harness, "browser/model");
     const model = page.getByRole("article", { name: "Model gateway" });
     await model.getByRole("button", { name: "Edit", exact: true }).click();
@@ -226,18 +211,7 @@ test("single-page uploads and one-document split plans display as ordinary docum
     await expect(settings.getByRole("checkbox", { name: "Enable smart splitting" })).toBeChecked();
 
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
-    await navigation.getByRole("link", { name: /Templates/ }).click();
-    await page.getByRole("button", { name: "Create template", exact: true }).click();
-    const json = await openTemplateJson(page);
-    await json.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(template));
-
-    const createdPromise = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
-
-    await json.getByRole("button", { name: "Save JSON", exact: true }).click();
-    const created = await createdPromise;
-    expect(created.status()).toBe(201);
+    const created = await createTemplateFromJson(page, template);
     const headers = { "x-workspace-id": created.request().headers()["x-workspace-id"]! };
     const templateId = (await created.json()).template_id;
 
@@ -250,9 +224,7 @@ test("single-page uploads and one-document split plans display as ordinary docum
         .locator('input[type="file"]')
         .setInputFiles({ name: sourceName, mimeType: "application/pdf", buffer: pdfFixture(false, pageCount) });
 
-      const queuedPromise = page.waitForResponse(
-        (response) => new URL(response.url()).pathname === "/v1/extract" && response.request().method() === "POST",
-      );
+      const queuedPromise = apiResponse(page, "POST", "/v1/extract");
 
       await upload.getByRole("button", { name: "Upload documents", exact: true }).click();
       const queued = await queuedPromise;
