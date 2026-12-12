@@ -127,7 +127,7 @@ async function fixture(
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
-  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
+  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, outcome: observe, ...bridgeOptions });
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {

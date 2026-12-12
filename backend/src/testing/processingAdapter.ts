@@ -40,7 +40,6 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
   maxRetryDelayMs?: number;
   random?: () => number;
   productAnalytics?: GoProcessingOptions["productAnalytics"];
-  onJobLifecycleChange?: GoProcessingOptions["notify"];
   onGatewayOutcome?: GoProcessingOptions["outcome"];
 }) {
   const sourceFiles: LocalSourceFileStore = input.sourceFileStore ?? createTestSourceStorage(input.stateDirectory).files;
@@ -53,7 +52,7 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
     const session = createGoProcessingSession(context, {
       stateDirectory: input.stateDirectory, sourceFiles, sourceObjects: input.sourceObjects,
       timeoutMs: input.modelGatewayRequestTimeoutMs ?? 120000, retryDelayMs: input.retryDelayMs ?? 0,
-      schedule: input.scheduleJob ?? (() => {}), notify: input.onJobLifecycleChange ?? (() => {}),
+      schedule: input.scheduleJob ?? (() => {}),
       outcome: input.onGatewayOutcome ?? (() => {}), productAnalytics: input.productAnalytics,
       now: input.now, random: input.random, maxAttempts: input.maxAttempts, maxRetryDelayMs: input.maxRetryDelayMs,
     }, directory);

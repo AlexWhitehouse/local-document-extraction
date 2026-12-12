@@ -31,7 +31,6 @@ test("live Document deletion aborts and drains only its target job before erasur
   const workspaceControl = createLocalWorkspaceControl(database);
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
-  const lifecycleUpdates: Array<{ jobId: string; status: string }> = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
   let extractionStarted: () => void = () => {};
 
@@ -91,9 +90,6 @@ test("live Document deletion aborts and drains only its target job before erasur
 
         return [{ field_id: "invoice_number", status: "ok", answer: "INV-002" }];
       },
-      onJobLifecycleChange: (_workspaceId, job) => {
-        lifecycleUpdates.push({ jobId: job.job_id, status: job.status });
-      },
       productAnalytics: {
         flush: async () => {},
         record: (event) => analyticsEvents.push(event),
@@ -112,16 +108,12 @@ test("live Document deletion aborts and drains only its target job before erasur
     expect(deleteResponse.status).toBe(200);
     await expect(deleteResponse.json()).resolves.toEqual({ deleted: true, job_id: "job_processing" });
     expect(targetWasAborted).toBe(true);
-    expect(lifecycleUpdates.filter((update) => update.jobId === "job_processing")).toEqual([
-      { jobId: "job_processing", status: "processing" },
-    ]);
     expect(analyticsEvents.filter((event) => isJobAnalyticsEvent(event, "job_processing"))).toEqual([]);
     await expect(sourceFiles.read(sourceFileKeys.processing, workspace.id)).resolves.toBeNull();
 
     const queuedDelete = await application(deleteRequest("job_queued", apiKey));
     expect(queuedDelete.status).toBe(200);
     await runner.run(job("job_queued", workspace.id));
-    expect(lifecycleUpdates.some((update) => update.jobId === "job_queued")).toBe(false);
     expect(analyticsEvents.some((event) => isJobAnalyticsEvent(event, "job_queued"))).toBe(false);
     await expect(sourceFiles.read(sourceFileKeys.queued, workspace.id)).resolves.toBeNull();
 
@@ -135,11 +127,6 @@ test("live Document deletion aborts and drains only its target job before erasur
     } finally {
       store.close();
     }
-
-    expect(lifecycleUpdates.flatMap((update) => (update.jobId === "job_unrelated" ? [update.status] : []))).toEqual([
-      "processing",
-      "completed",
-    ]);
   } finally {
     await rm(stateDirectory, { recursive: true, force: true });
   }

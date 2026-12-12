@@ -28,7 +28,7 @@ import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./sourceFileStore";
 import { writeBoundedSourceStream } from "./sourceFileStreams";
 import type { LocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-import type { DocumentRouting, LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
+import type { DocumentRouting } from "./documentProcessingJobs";
 import type { LocalClaimedExtractionJob } from "./localWorkspaceProductStore";
 import type { PacketChildSlot, DocumentPacket, DocumentProcessingStore, ProcessingSource } from "./localDocumentProcessingStore";
 
@@ -51,8 +51,6 @@ export type GoProcessingOptions = {
   timeoutMs: number;
   retryDelayMs: number;
   schedule(job: LocalQueuedExtractionJob): void | Promise<void>;
-  /** Job summaries are built only for a notify observer; completion is still reported. */
-  notify?(workspaceId: string, job: LocalWorkspaceExtractionJobSummary): void;
   completed?(workspaceId: string): void;
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
@@ -130,16 +128,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     }
 
     return result;
-  };
-
-  const notify = async (id = ownerId) => {
-    if (!options.notify) return;
-    const summary = await store.getExtractionJobSummary(id);
-
-    if (summary) {
-      try { options.notify(workspaceId, summary); }
-      catch { /* Live-update observers cannot change a durable outcome. */ }
-    }
   };
 
   const outcome = (value: Parameters<GoProcessingOptions["outcome"]>[0]) => {
@@ -367,8 +355,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           return resolved.gateway;
         });
 
-        await notify();
-
         if (!routing || !gateway || !sourceMetadata) return { done: true };
         const projected = candidateMetadata(routing.candidates.map((c) => ({ id: c.id, name: c.name, description: c.description ?? "" })));
         const previous = routing.selection_reason ? feedback({ reason: routing.selection_reason, evidence: routing.evidence }) : undefined;
@@ -400,7 +386,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
               await store.recordRoutingAssessment({ jobId: ownerId, round, reason: "The selected template changed or no longer matches the supplied tags. Reassess the current candidates.", evidence: [], updatedAt });
           } else if (result.status === "no_match") await store.holdDocumentRouting({ jobId: ownerId, reason: result.reason, evidence: result.evidence, updatedAt });
         }, result.status === "selected" && result.template_id ? store.templateTransaction : store.transaction);
-        await notify();
 
         return {};
       }
@@ -584,8 +569,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
             if (!accepted) continue;
 
-            await notify(slot.job_id);
-
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
           } finally {
             if (!accepted) {
@@ -638,7 +621,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         if (!claim) return { done: true };
         claimed = claim.current;
-        await notify();
         const { gateway } = claim.resolved ?? await resolveModel("extraction");
 
         if (!claim.resolved) return { done: true };
@@ -653,8 +635,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         outcome("success");
 
         if (await write(async () => await store.completeExtractionJob({ jobId: ownerId, attempt, completedAt: updatedAt, modelName: model!.modelName, route: model!.route, results }))) {
-          await notify();
-
           try { options.completed?.(workspaceId); }
           catch { /* Diagnostics cannot change processing outcomes. */ }
 
@@ -765,8 +745,6 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           const { job: failed, errorCode } = failureOutcome;
           options.productAnalytics?.record({ type: "extraction_failed", workspaceId, templateId: failed.template_id, templateVersion: failed.template_version, extractionJobId: ownerId, status: "failed", attempt, sourceMimeType: failed.source_mime_type, errorCode, fieldCount: failed.fields.length });
         }
-
-        await notify();
 
         return {};
       }

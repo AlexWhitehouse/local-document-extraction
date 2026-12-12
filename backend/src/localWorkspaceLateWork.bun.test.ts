@@ -10,7 +10,6 @@ import { createLocalAuth } from "./localAuth";
 import { RetryableError } from "./consumer/modelGateway";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
-import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
@@ -31,7 +30,6 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
 
   const workspaceControl = createLocalWorkspaceControl(database);
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
-  const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];
   const scheduledJobs: string[] = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
 
@@ -101,7 +99,6 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
       modelCalls += 1;
       throw new Error("A deleted Workspace must not call the model");
     },
-    onJobLifecycleChange: (_workspaceId, job) => lifecycleUpdates.push(job),
     productAnalytics,
     scheduleJob: async (job) => {
       scheduledJobs.push(job.job_id);
@@ -123,7 +120,6 @@ test("late queue deliveries after hard deletion do not recreate a Workspace prod
   await runner.recover();
 
   expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-  expect(lifecycleUpdates).toEqual([]);
   expect(scheduledJobs).toEqual([]);
   expect(analyticsEvents).toEqual([]);
   expect(modelCalls).toBe(0);
@@ -146,7 +142,6 @@ test("a retryable extraction failure does not requeue work after its Workspace i
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: string[] = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
-  const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];
 
   const signUp = await auth.handler(
     new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
@@ -210,7 +205,6 @@ test("a retryable extraction failure does not requeue work after its Workspace i
 
       return extractionResult;
     },
-    onJobLifecycleChange: (_workspaceId, job) => lifecycleUpdates.push(job),
     productAnalytics: {
       flush: async () => {},
       record: (event) => analyticsEvents.push(event),
@@ -263,6 +257,5 @@ test("a retryable extraction failure does not requeue work after its Workspace i
 
   expect(scheduledJobs).toEqual([]);
   expect(analyticsEvents).toEqual([]);
-  expect(lifecycleUpdates.map((job) => job.status)).toEqual(["processing"]);
   expect(await testProductQueries({ stateDirectory, workspaceId: retryWorkspace.workspace_id }).all("SELECT id FROM templates")).toEqual([]);
 });

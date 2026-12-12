@@ -10,7 +10,6 @@ import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from 
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
-import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
 import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } from "./testing/workspaceModelFixture";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
@@ -21,7 +20,6 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
   const workspaceControl = createLocalWorkspaceControl(database);
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const workspaceProductOperations = createLocalWorkspaceProductOperations();
-  const lifecycleUpdates: LocalWorkspaceExtractionJobSummary[] = [];
   const scheduledJobs: string[] = [];
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
   const extractionStarted = Promise.withResolvers<void>();
@@ -76,7 +74,6 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
         );
       });
     },
-    onJobLifecycleChange: (_workspaceId, job) => lifecycleUpdates.push(job),
     productAnalytics: {
       flush: async () => {},
       record: (event) => analyticsEvents.push(event),
@@ -109,7 +106,6 @@ test("Workspace deletion aborts and drains in-flight extraction before hard eras
   await running;
 
   expect(wasAborted).toBe(true);
-  expect(lifecycleUpdates.map((job) => job.status)).toEqual(["processing"]);
   expect(scheduledJobs).toEqual([]);
   expect(analyticsEvents).toEqual([]);
   expect(await testProductQueries({ stateDirectory, workspaceId }).all("SELECT id FROM templates")).toEqual([]);
