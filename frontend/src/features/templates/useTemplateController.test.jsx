@@ -1,5 +1,5 @@
 import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController";
 
 function deferred() {
@@ -234,10 +234,6 @@ describe("template save settlement", () => {
 });
 
 describe("template deletion", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it("names the template and keeps the assistant open when the confirmation is cancelled", async () => {
     const internal = { ...template("t_internal"), name: "Invoice Pack" };
     const request = vi.fn(async (path) => (path === "/templates" ? { templates: [internal] } : internal));

@@ -1,6 +1,6 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController.js";
 import { TemplatePage } from "./TemplatePage.jsx";
 import { TemplateEditorModal } from "./TemplateEditorModal.jsx";
@@ -56,8 +56,6 @@ const open = (result) => {
 const submit = (result) => act(() => result.current.templatePage.assistant.onSubmit());
 
 const noAssist = async () => ({ templates: [] });
-
-afterEach(cleanup);
 
 describe("Template assistance", () => {
   it("opens and edits without model calls, then applies only focused raw changes once and saves them", async () => {

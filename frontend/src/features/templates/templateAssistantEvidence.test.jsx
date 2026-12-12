@@ -1,10 +1,8 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController.js";
 import { TemplateAssistant } from "./TemplateAssistant.jsx";
-
-afterEach(cleanup);
 
 const savedTemplate = {
   id: "invoice",
