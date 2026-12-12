@@ -122,32 +122,29 @@ export function createLocalApplication({
   const jobCursorSecret = randomBytes(32);
   const workspaceSourceStorage = workspaceSourceStorageResolver(sourceStorage, sourceStorageDestinations);
   let product: ProductServices | null = null;
-  const localWorkspaceDeletion = workspaceDeletion ?? null;
 
-  if (stateDirectory && workspaceControl && productStoreRegistry && sourceFileStore) {
+  if (auth && stateDirectory && workspaceControl && productStoreRegistry && sourceFileStore) {
     const operations = workspaceProductOperations ?? createLocalWorkspaceProductOperations();
 
-    if (auth) {
-      product = {
-        auth,
-        access: createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations }),
-        operations,
-        sourceFileStore,
-        sourceStorage: workspaceSourceStorage,
-        sourceObjects,
-        stateDirectory,
-        workspaceControl,
-      };
+    product = {
+      auth,
+      access: createLocalWorkspaceProductDataAccess({ registry: productStoreRegistry, operations }),
+      operations,
+      sourceFileStore,
+      sourceStorage: workspaceSourceStorage,
+      sourceObjects,
+      stateDirectory,
+      workspaceControl,
+    };
 
-      if (invitationEmails) product.invitationEmails = invitationEmails;
+    if (invitationEmails) product.invitationEmails = invitationEmails;
 
-      if (documentDeletion) product.documentDeletion = documentDeletion;
-    }
+    if (documentDeletion) product.documentDeletion = documentDeletion;
   }
 
   const mcpApplication = product && auth?.mcp && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: product.sourceFileStore.staging, leases: mcpOperationLeases, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
-    workspaceDeletion: localWorkspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
+    workspaceDeletion: workspaceDeletion ?? null, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
 
   const handle: FetchApplication = async (request, readOnly = false) => {
@@ -323,7 +320,7 @@ export function createLocalApplication({
           pathname,
           session,
           workspaceControl,
-          localWorkspaceDeletion,
+          workspaceDeletion,
           workspaceSourceStorage,
           readOnly,
           sourceStorageControl,
@@ -342,23 +339,13 @@ export function createLocalApplication({
     }
 
     if (request.method === "POST" && pathname === "/v1/templates/assist/suggestions") {
-      if (!product) {
-        const unavailable = productStoreUnavailable();
-        unavailable.headers.set("cache-control", "no-store");
-
-        return unavailable;
-      }
+      if (!product) return productStoreUnavailable({ "cache-control": "no-store" });
 
       return handleTemplateSuggestions({ product, request, modelGatewayRequestTimeoutMs });
     }
 
     if (request.method === "POST" && pathname === "/v1/search/interpret") {
-      if (!product) {
-        const unavailable = productStoreUnavailable();
-        unavailable.headers.set("cache-control", "no-store");
-
-        return unavailable;
-      }
+      if (!product) return productStoreUnavailable({ "cache-control": "no-store" });
 
       return handleSearchInterpretation({ product, request, modelGatewayRequestTimeoutMs });
     }
@@ -369,12 +356,7 @@ export function createLocalApplication({
       (request.method === "POST" && pathname === "/v1/templates/assist") ||
       (request.method === "GET" && assistanceEvidenceMatch)
     ) {
-      if (!product) {
-        const unavailable = productStoreUnavailable();
-        unavailable.headers.set("cache-control", "no-store");
-
-        return unavailable;
-      }
+      if (!product) return productStoreUnavailable({ "cache-control": "no-store" });
 
       return handleTemplateAssistance({
         product,
@@ -494,7 +476,7 @@ async function handleControlRequest(
   pathname: string,
   session: LocalSession,
   workspaceControl: LocalWorkspaceControl,
-  workspaceDeletion: LocalWorkspaceDeletion | null,
+  workspaceDeletion: LocalWorkspaceDeletion | undefined,
   sourceStorage: WorkspaceSourceStorageResolver,
   readOnly: boolean,
   sourceStorageControl: WorkspaceSourceStorageHttp | undefined,
@@ -679,12 +661,8 @@ async function readJsonObject(request: Request): Promise<JsonObject> {
 
 const invalidName = () => errorResponse(400, "invalid_name", "name must be a non-empty string");
 
-const productStoreUnavailable = () =>
-  errorResponse(
-    503,
-    "local_product_store_unavailable",
-    "Local Workspace product storage has not finished initializing.",
-  );
+const productStoreUnavailable = (headers?: HeadersInit) =>
+  errorResponse(503, "local_product_store_unavailable", "Local Workspace product storage has not finished initializing.", headers);
 
 function workspaceErrorResponse(cause: unknown): Response {
   if (cause instanceof InvitationEmailRateLimitError)
