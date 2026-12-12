@@ -52,7 +52,7 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
   expect(await reads.getExtractionJobExports([jobId])).toMatchObject([{ job_id: jobId, template_name: "Invoice" }]);
   expect(await reads.getTemplateAssistantEvidence(jobId, 1024 * 128)).toMatchObject({ job_id: jobId });
 
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
   expect(await costs.getCostOverview(range)).toMatchObject({
     updating: false,
     totals: { documents: 1, pages: 2, fullyCostedDocuments: 1, costs: { total: { amount: 0.4 } } },
@@ -212,7 +212,7 @@ test("a cost overview reads one snapshot while a projection refresh and a search
   await jobs.claimExtractionJobForProcessing(claim);
   await charge(0.5);
   await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
   await charge(0.25);
 
   const before = {
@@ -299,7 +299,7 @@ test("migration 51 drops the hourly cost expression indexes and hourly reads sta
     await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
   }
 
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
 
   // Restore the schema and migration ledger of an installation that v3.1.0 migrated.
   for (const [name, definition] of Object.entries(hourlyIndexes)) await admin.run(`CREATE INDEX ${name} ON ${definition}`);

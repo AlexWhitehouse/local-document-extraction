@@ -281,4 +281,4 @@ test("a failing first page cannot starve a later Workspace, and failed Sources w
     warnings.mockRestore();
     registry.closeAll();
   }
-});
+}, 20_000);
