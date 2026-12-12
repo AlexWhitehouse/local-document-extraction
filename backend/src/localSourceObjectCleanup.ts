@@ -148,6 +148,8 @@ export function createLocalSourceObjectCleanup({
     const lateWritesPossibleUntil = Date.parse(entry.created_at) + LATE_WRITE_GRACE_MS;
 
     if (at < lateWritesPossibleUntil) {
+      // The object is gone, but product rows may still name it. Backups therefore never list a
+      // 'deleting' entry; see snapshotObjectReferences.
       await manifest.deferDeletion({
         objectKey: entry.object_key,
         failed: false,

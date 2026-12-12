@@ -34,9 +34,7 @@ async function copyObject(
   const file = copyPath(directory);
 
   try {
-    const metadata = await writeTransferObject(file, object.stream(), signal);
-
-    if (metadata.size !== object.size) throw new Error("An object changed size during transfer.");
+    const metadata = await writeTransferObject(file, object.stream(), { size: object.size }, signal);
 
     try {
       await uploadTransferObject(target, newKey, file, metadata, object.mimeType || "application/octet-stream", signal);
@@ -85,7 +83,7 @@ export async function measureInstallationObjectCopy(
       const copy = copyPath(directory);
 
       try {
-        const verified = await writeTransferObject(copy, object.stream(), signal);
+        const verified = await writeTransferObject(copy, object.stream(), { size: data.length }, signal);
 
         const rate = Math.max(1, 1000 * verified.size / Math.max(1, performance.now() - started));
 
