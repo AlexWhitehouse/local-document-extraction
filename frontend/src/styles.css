@@ -140,9 +140,6 @@
   --mask-solid: #000;
   --pdf-surround: #525659;
   --paper: #ffffff;
-  --pane-glass: rgba(10, 15, 23, 0.9);
-  --pane-glass-strong: rgba(10, 15, 23, 0.98);
-  --pane-veil: rgba(19, 29, 43, 0.5);
 
   /* Focus: 2px accent outline, offset from the edge. Forced colours use CanvasText (see the forced-colors rule). */
   --focus-ring: 2px solid var(--accent);
@@ -276,9 +273,6 @@
   --wash-3: rgba(15, 23, 34, 0.07);
   --scrim: rgba(15, 23, 34, 0.4);
   --pdf-surround: #d5dbe3;
-  --pane-glass: rgba(255, 255, 255, 0.9);
-  --pane-glass-strong: rgba(255, 255, 255, 0.98);
-  --pane-veil: rgba(238, 242, 246, 0.6);
 
   --shadow-popover: 0 12px 32px rgba(15, 23, 34, 0.14);
   --shadow-modal: 0 16px 48px rgba(15, 23, 34, 0.2);
