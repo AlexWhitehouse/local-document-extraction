@@ -1,14 +1,9 @@
 import {
   type ModelMessage,
-  type ModelRequest,
-  ExtractionCancelledError,
-  getExtractionModelName,
-  readRunResultContent,
-  runViaModelGateway,
+  requestCorrectedModelJson,
   withModelTextAdmission,
   type ModelGatewayConfiguration,
 } from "./modelGateway";
-import { parseJson } from "../../../shared/json";
 import { JOB_STATUSES } from "../../../shared/documentStatuses";
 import {
   BOOLEAN_OPERATORS,
@@ -165,55 +160,22 @@ export async function interpretCommand(
 
   const outputBytes = INTERPRETATION_LIMITS.outputBytes;
 
-  return withModelTextAdmission(configuration, context.length + outputBytes * 2, signal, async () => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal.aborted) throw new ExtractionCancelledError("Search interpretation cancelled");
-
-      const request: ModelRequest = { model: getExtractionModelName(configuration), messages };
-
-      if (configuration.supports_structured_output)
-        request.response_format = { type: "json_object" };
-
-      const response = await runViaModelGateway(
-        configuration,
-        JSON.stringify(request),
-        signal,
-        INTERPRETATION_LIMITS.responseBytes,
-      );
-
-      let content = "";
-
-      try {
-        content = readRunResultContent(response);
-
-        if (Buffer.byteLength(content) > outputBytes) throw new Error("Interpretation output exceeds the 16 KiB limit.");
-
-        return validateCommandInterpretation(parseJson(content), input.catalog);
-      } catch (error) {
-        if (signal.aborted) throw new ExtractionCancelledError("Search interpretation cancelled");
-
-        if (attempt === 1)
-          throw new HttpError(
-            422,
-            "search_interpretation_invalid",
-            "The model couldn't turn this request into a supported search or action. Rephrase it and try again.",
-          );
-
-        const reason =
-          error instanceof SyntaxError
-            ? "Return valid JSON without markdown fences."
-            : error instanceof Error
-              ? error.message
-              : "Unsupported interpretation output.";
-
-        if (content && Buffer.byteLength(content) <= outputBytes) messages.push({ role: "assistant", content });
-        messages.push({
-          role: "user",
-          content: `Contract validation rejected the response: ${reason} Return corrected JSON for the same request, using only catalogue IDs.`,
-        });
-      }
-    }
-
-    throw new Error("Unreachable interpretation state");
-  });
+  return withModelTextAdmission(configuration, context.length + outputBytes * 2, signal, () =>
+    requestCorrectedModelJson(configuration, messages, signal, {
+      attempts: 2,
+      responseBytes: INTERPRETATION_LIMITS.responseBytes,
+      outputBytes,
+      tooLarge: "Interpretation output exceeds the 16 KiB limit.",
+      cancelled: "Search interpretation cancelled",
+      validate: (value) => validateCommandInterpretation(value, input.catalog),
+      exhausted: () =>
+        new HttpError(
+          422,
+          "search_interpretation_invalid",
+          "The model couldn't turn this request into a supported search or action. Rephrase it and try again.",
+        ),
+      correction: (reason) =>
+        `Contract validation rejected the response: ${reason} Return corrected JSON for the same request, using only catalogue IDs.`,
+    }),
+  );
 }

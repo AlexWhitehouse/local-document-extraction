@@ -28,13 +28,7 @@ export async function startLocalRuntimeSmokeProcess({
   const output: CapturedOutput = { stderr: "", stdout: "" };
   let reportedOrigin: string | null = null;
   let lastHealthResult = "not attempted";
-  let resolveOrigin!: (origin: string) => void;
-  let rejectOrigin!: (error: Error) => void;
-
-  const originReported = new Promise<string>((resolve, reject) => {
-    resolveOrigin = resolve;
-    rejectOrigin = reject;
-  });
+  const originReported = Promise.withResolvers<string>();
 
   const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, "src/server.ts"], {
     cwd: backendDirectory,
@@ -71,9 +65,9 @@ export async function startLocalRuntimeSmokeProcess({
         }
 
         reportedOrigin = origin.origin;
-        resolveOrigin(reportedOrigin);
+        originReported.resolve(reportedOrigin);
       } catch (error) {
-        rejectOrigin(new Error(`Invalid Local Bun Runtime ready event: ${errorMessage(error)}`));
+        originReported.reject(new Error(`Invalid Local Bun Runtime ready event: ${errorMessage(error)}`));
       }
     },
   );
@@ -101,7 +95,7 @@ export async function startLocalRuntimeSmokeProcess({
     const deadline = startedAt + timeoutMs;
 
     const origin = await Promise.race([
-      originReported,
+      originReported.promise,
       child.exited.then((exitCode) => {
         throw new Error(`child exited with code ${exitCode} before reporting readiness`);
       }),

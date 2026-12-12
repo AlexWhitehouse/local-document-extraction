@@ -1,6 +1,6 @@
 import { textRequestBody } from "../testing/requestFixture";
-import { jsonPath, jsonArray, jsonObject, jsonText } from "../testing/jsonFixture";
-import { parseJson, type JsonValue } from "../../../shared/json";
+import { jsonPath, jsonArray, jsonObject } from "../testing/jsonFixture";
+import { parseJson, type JsonObject, type JsonValue } from "../../../shared/json";
 import { fetchFixture, type FetchImplementation } from "../testing/fetchFixture";
 import { afterEach, describe, expect, it, mock } from "bun:test";
 import { PDFDocument, StandardFonts } from "pdf-lib";
@@ -159,27 +159,6 @@ describe("runExtraction", () => {
     expect(request.body).not.toHaveProperty("response_format");
   });
 
-  it("uses JSON Schema output for Gemma 4 model deployments", async () => {
-    const env = createEnv({ model_name: "google/gemma-4-e4b" });
-    const fetchMock = stubGatewayResponse(successfulGatewayPayload());
-
-    await runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png");
-
-    expect(readGatewayRequest(fetchMock).body).toMatchObject({
-      model: "google/gemma-4-e4b",
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: "extraction_results",
-          strict: true,
-          schema: {
-            required: ["results"],
-          },
-        },
-      },
-    });
-  });
-
   it("aborts model gateway execution when Workspace deletion cancels the caller signal", async () => {
     const controller = new AbortController();
 
@@ -241,51 +220,8 @@ describe("runExtraction", () => {
     },
   );
 
-  it("renders PDF Source file pages as images when direct PDF input is disabled", async () => {
-    const env = createEnv({
-      model_name: "google/gemma-4-e4b",
-      supports_pdf_input: false,
-    });
-
-    const fetchMock = stubGatewayResponse(successfulGatewayPayload());
-    const pdf = await PDFDocument.create();
-    const page = pdf.addPage([300, 200]);
-    const font = await pdf.embedFont(StandardFonts.Helvetica);
-    page.drawText("Patient: Ada Lovelace", { x: 30, y: 120, size: 18, font });
-    const pdfBytes = await pdf.save();
-
-    await runExtraction(env, fields, Uint8Array.from(pdfBytes).buffer, "application/pdf");
-
-    const request = readGatewayRequest(fetchMock);
-    const imageUrl = jsonText(jsonPath(request.body, "messages", 1, "content", 1, "image_url", "url"));
-    expect(request.body).toMatchObject({
-      messages: [
-        expect.any(Object),
-        {
-          role: "user",
-          content: [
-            expect.objectContaining({ type: "text", text: expect.any(String) }),
-            {
-              type: "image_url",
-              image_url: {
-                url: imageUrl,
-              },
-            },
-          ],
-        },
-      ],
-    });
-    expect(jsonPath(request.body, "messages", 1, "content", 1)).toEqual({
-      type: "image_url",
-      image_url: {
-        url: imageUrl,
-      },
-    });
-    expect(imageUrl).toMatch(/^data:image\/png;base64,/);
-  });
-
-  it.each(["qwen/qwen3.6-27b", "qwen3.8-27b-mlx", "qwen3-vl-32b-instruct-mlx"])(
-    "renders PDF Source file pages as image content accepted by Qwen model %s",
+  it.each(["google/gemma-4-e4b", "qwen/qwen3.6-27b", "qwen3.8-27b-mlx", "qwen3-vl-32b-instruct-mlx"])(
+    "renders PDF Source file pages as images with JSON Schema output for %s",
     async (model) => {
       const env = createEnv({
         model_name: model,
@@ -429,59 +365,14 @@ describe("runExtraction", () => {
     }
   });
 
-  it("parses OpenAI-style model responses into raw model field results", async () => {
-    const env = createEnv();
-    stubGatewayResponse(successfulGatewayPayload());
+  it.each<{ name: string; message: JsonObject }>([
+    { name: "OpenAI content parts", message: { content: [{ type: "text", text: successfulModelJson() }] } },
+    { name: "Qwen reasoning content when assistant content is empty", message: { content: "", reasoning_content: successfulModelJson() } },
+  ])("parses $name into raw model field results", async ({ message }) => {
+    stubGatewayResponse({ choices: [{ message }] });
 
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).resolves.toEqual([
-      {
-        field_id: "patient_name",
-        status: "ok",
-        answer: "Ada Lovelace",
-      },
-    ]);
-  });
-
-  it("parses OpenAI content-part model responses into raw model field results", async () => {
-    const env = createEnv();
-    stubGatewayResponse({
-      choices: [
-        {
-          message: {
-            content: [{ type: "text", text: successfulModelJson() }],
-          },
-        },
-      ],
-    });
-
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).resolves.toEqual([
-      {
-        field_id: "patient_name",
-        status: "ok",
-        answer: "Ada Lovelace",
-      },
-    ]);
-  });
-
-  it("parses Qwen reasoning content when assistant content is empty", async () => {
-    const env = createEnv({ model_name: "qwen/qwen3.6-27b" });
-    stubGatewayResponse({
-      choices: [
-        {
-          message: {
-            content: "",
-            reasoning_content: successfulModelJson(),
-          },
-        },
-      ],
-    });
-
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).resolves.toEqual([
-      {
-        field_id: "patient_name",
-        status: "ok",
-        answer: "Ada Lovelace",
-      },
+    await expect(runExtraction(createEnv(), fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).resolves.toEqual([
+      { field_id: "patient_name", status: "ok", answer: "Ada Lovelace" },
     ]);
   });
 
@@ -644,13 +535,13 @@ describe("runExtraction", () => {
     },
   );
 
-  it("does not retry deterministic Model gateway request failures", async () => {
-    const env = createEnv();
-    stubGatewayResponse({ error: { message: "invalid request" } }, { status: 400 });
+  it.each(["image/png", "application/pdf"])("does not retry deterministic %s Model gateway request failures", async (mime) => {
+    const fetchMock = stubGatewayResponse({ error: { message: "invalid request" } }, { status: 400 });
 
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).rejects.toThrow(
+    await expect(runExtraction(createEnv(), fields, new Uint8Array([1, 2, 3]).buffer, mime)).rejects.toThrow(
       ModelGatewayRequestError,
     );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not follow gateway redirects or consume their error bodies", async () => {
@@ -681,32 +572,12 @@ describe("runExtraction", () => {
     ]);
   });
 
-  it("treats deterministic inline PDF request failures as non-retryable", async () => {
-    const env = createEnv({ model_name: "azure_ai/gpt-configured" });
-
-    const fetchMock = stubGatewayResponse({ error: { message: "file upload rejected" } }, { status: 400 });
-
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "application/pdf")).rejects.toThrow(
-      ModelGatewayRequestError,
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
   it("treats invalid gateway JSON as retryable output", async () => {
     const env = createEnv();
     replaceFetch(mock(async () => new Response("not json", { status: 200 })));
 
     await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).rejects.toThrow(
       "Model gateway returned invalid JSON",
-    );
-  });
-
-  it("treats invalid model JSON content as retryable output", async () => {
-    const env = createEnv();
-    stubGatewayResponse(successfulGatewayPayload("not json"));
-
-    await expect(runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png")).rejects.toThrow(
-      "Model response content was not valid JSON",
     );
   });
 
@@ -734,8 +605,7 @@ describe("model gateway configuration", () => {
   ])("uses $source for the process-wide preparation budget", async ({ initialize, maxBytes }) => {
     const script = `
       import { readLocalConfiguration } from "../localConfiguration";
-      import { withDocumentProcessingMemory } from "./modelGateway";
-      import { getModelPreparationSnapshot, initializeModelPreparationBudget } from "./modelPreparationBudget";
+      import { getModelPreparationBudget, getModelPreparationSnapshot, initializeModelPreparationBudget } from "./modelPreparationBudget";
 
       if (${initialize}) {
         const configuration = readLocalConfiguration({
@@ -745,9 +615,7 @@ describe("model gateway configuration", () => {
         initializeModelPreparationBudget(configuration.memoryLimits.preparationMaxBytes);
       }
 
-      const snapshot = await withDocumentProcessingMemory(7, new AbortController().signal, async () =>
-        getModelPreparationSnapshot()
-      );
+      const snapshot = await getModelPreparationBudget().run(7, async () => getModelPreparationSnapshot());
       console.log(JSON.stringify(snapshot));
     `;
 

@@ -85,7 +85,7 @@ describe("isolated PDF page operations", () => {
     await expect(operations.materialize(await fixture(), [[1]])).rejects.toMatchObject({
       code: "pdf_source_file_limit_exceeded",
     });
-    expect(operations.snapshot()).toEqual({ active: 0, queued: 0 });
+    expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
   });
 
   it("bounds its queue and removes cancelled waiters before dispatch", async () => {
@@ -97,11 +97,11 @@ describe("isolated PDF page operations", () => {
     const others = [1, 2, 3].map(() => operations.materialize(source, [[3]]));
     const full = operations.materialize(source, [[4]]);
     await expect(full).rejects.toMatchObject({ code: "pdf_validation_capacity_unavailable" });
-    expect(operations.snapshot()).toEqual({ active: 1, queued: 4 });
+    expect(operations.diagnostics()).toMatchObject({ active: 1, queued: 4 });
     controller.abort();
     await expect(pending).rejects.toHaveProperty("name", "AbortError");
     await Promise.all([first, ...others]);
-    expect(operations.snapshot()).toEqual({ active: 0, queued: 0 });
+    expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
   });
 
   it("closes idle workers and drains admitted operations in order", async () => {
@@ -159,7 +159,7 @@ describe("isolated PDF page operations", () => {
     await Bun.sleep(1);
     controller.abort();
     await expect(running).rejects.toHaveProperty("name", "AbortError");
-    expect(operations.snapshot()).toEqual({ active: 0, queued: 0 });
+    expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
     await expect(operations.materialize(new TextEncoder().encode("private malformed source"), [[1]])).rejects.toThrow(
       "PDF Source file could not be read",
     );

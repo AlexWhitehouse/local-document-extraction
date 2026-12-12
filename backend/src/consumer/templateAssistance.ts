@@ -1,11 +1,7 @@
 import {
   type ModelMessage,
-  type ModelRequest,
   type ModelContentPart,
-  ExtractionCancelledError,
-  getExtractionModelName,
-  readRunResultContent,
-  runViaModelGateway,
+  requestCorrectedModelJson,
   withModelTextAdmission,
   withPreparedModelSource,
   type ModelGatewayConfiguration,
@@ -110,57 +106,23 @@ export async function assistTemplate(
       },
     ];
 
-    for (let attempt = 0; attempt < ASSISTANCE_LIMITS.attempts; attempt += 1) {
-      if (signal.aborted) throw new ExtractionCancelledError("Template assistance cancelled");
-
-      const request: ModelRequest = { model: getExtractionModelName(configuration), messages };
-
-      if (configuration.supports_structured_output)
-        request.response_format = { type: "json_object" };
-      const body = JSON.stringify(request);
-
-      if (!attempt) onPrepared(body.length + ASSISTANCE_LIMITS.outputBytes * ASSISTANCE_LIMITS.attempts);
-      const response = await runViaModelGateway(configuration, body, signal, 512 * 1024);
-      let content = "";
-
-      try {
-        content = readRunResultContent(response);
-
-        if (Buffer.byteLength(content) > ASSISTANCE_LIMITS.outputBytes)
-          throw new Error("Assistance output exceeds the 64 KiB limit");
-        const validated = validateAssistantOutput(parseJson(content), input.draft, input.action, input.evidenceContext);
-
-        if (signal.aborted) throw new ExtractionCancelledError("Template assistance cancelled");
-
-        return validated;
-      } catch (error) {
-        if (signal.aborted) throw new ExtractionCancelledError("Template assistance cancelled");
-
-        // Parser messages may quote private draft or model text; never expose them to HTTP or logs.
-        const reason =
-          error instanceof SyntaxError
-            ? "Return valid JSON without markdown fences."
-            : error instanceof Error
-              ? error.message
-              : "Unsupported assistance output.";
-
-        if (attempt === ASSISTANCE_LIMITS.attempts - 1)
-          throw new HttpError(
-            422,
-            "template_assistance_invalid",
-            "The model did not return a supported proposal after three attempts. Revise the request and try again; your draft is unchanged.",
-          );
-
-        if (content && Buffer.byteLength(content) <= ASSISTANCE_LIMITS.outputBytes)
-          messages.push({ role: "assistant", content });
-        messages.push({
-          role: "user",
-          content: `Contract validation rejected the response: ${reason}. Return corrected JSON for the original user request. Do not broaden its scope.`,
-        });
-      }
-    }
-
-    throw new Error("Unreachable assistance state");
+    return requestCorrectedModelJson(configuration, messages, signal, {
+      attempts: ASSISTANCE_LIMITS.attempts,
+      responseBytes: 512 * 1024,
+      outputBytes: ASSISTANCE_LIMITS.outputBytes,
+      tooLarge: "Assistance output exceeds the 64 KiB limit",
+      cancelled: "Template assistance cancelled",
+      validate: (value) => validateAssistantOutput(value, input.draft, input.action, input.evidenceContext),
+      exhausted: () =>
+        new HttpError(
+          422,
+          "template_assistance_invalid",
+          "The model did not return a supported proposal after three attempts. Revise the request and try again; your draft is unchanged.",
+        ),
+      correction: (reason) =>
+        `Contract validation rejected the response: ${reason}. Return corrected JSON for the original user request. Do not broaden its scope.`,
+      onFirstRequest: (characters) => onPrepared(characters + ASSISTANCE_LIMITS.outputBytes * ASSISTANCE_LIMITS.attempts),
+    });
   };
 
   return input.source
@@ -215,48 +177,16 @@ export async function suggestTemplateRequests(
     { role: "user", content: context },
   ];
 
-  return withModelTextAdmission(configuration, context.length + SUGGESTION_OUTPUT_BYTES * 2, signal, async () => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (signal.aborted) throw new ExtractionCancelledError("Template suggestions cancelled");
-
-      const request: ModelRequest = { model: getExtractionModelName(configuration), messages };
-
-      if (configuration.supports_structured_output)
-        request.response_format = { type: "json_object" };
-      const body = JSON.stringify(request);
-
-      const response = await runViaModelGateway(configuration, body, signal, 64 * 1024);
-      let content = "";
-
-      try {
-        content = readRunResultContent(response);
-
-        if (Buffer.byteLength(content) > SUGGESTION_OUTPUT_BYTES)
-          throw new Error("Suggestion output exceeds the 16 KiB limit");
-
-        return validateSuggestionOutput(parseJson(content));
-      } catch (error) {
-        if (signal.aborted) throw new ExtractionCancelledError("Template suggestions cancelled");
-
-        if (attempt === 1)
-          throw new HttpError(422, "template_suggestions_invalid", "The model did not return supported suggestions.");
-
-        const reason =
-          error instanceof SyntaxError
-            ? "Return valid JSON without markdown fences."
-            : error instanceof Error
-              ? error.message
-              : "Unsupported suggestion output.";
-
-        if (content && Buffer.byteLength(content) <= SUGGESTION_OUTPUT_BYTES)
-          messages.push({ role: "assistant", content });
-        messages.push({
-          role: "user",
-          content: `Contract validation rejected the response: ${reason}. Return corrected JSON.`,
-        });
-      }
-    }
-
-    throw new Error("Unreachable suggestion state");
-  });
+  return withModelTextAdmission(configuration, context.length + SUGGESTION_OUTPUT_BYTES * 2, signal, () =>
+    requestCorrectedModelJson(configuration, messages, signal, {
+      attempts: 2,
+      responseBytes: 64 * 1024,
+      outputBytes: SUGGESTION_OUTPUT_BYTES,
+      tooLarge: "Suggestion output exceeds the 16 KiB limit",
+      cancelled: "Template suggestions cancelled",
+      validate: validateSuggestionOutput,
+      exhausted: () => new HttpError(422, "template_suggestions_invalid", "The model did not return supported suggestions."),
+      correction: (reason) => `Contract validation rejected the response: ${reason}. Return corrected JSON.`,
+    }),
+  );
 }

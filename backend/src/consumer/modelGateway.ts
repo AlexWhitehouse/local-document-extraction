@@ -1,6 +1,5 @@
 import {
   isString,
-  isNumber,
   isJsonObject,
   isJsonArray,
   parseJson,
@@ -10,7 +9,7 @@ import {
 import type { WorkspaceGatewayModel } from "../workspaceModelConfiguration";
 import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
-import { MAX_RENDERED_PDF_BYTES, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
+import { PDF_PAGE_OPERATION_LIMITS, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
 import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
@@ -94,23 +93,22 @@ export async function withPreparedModelSource<T>(
 /** Source derivatives are created only after shared memory and sequencing admission. */
 export async function withPreparedModelSourceFactory<T>(
   configuration: ModelGatewayConfiguration,
-  sourceSizeUpperBound: number,
+  sourceSize: number,
   sourceMimeType: string,
   signal: AbortSignal | undefined,
   prepareSource: () => Promise<ArrayBuffer | Blob>,
   work: (parts: ModelContentPart[], onPrepared: (characters: number) => void) => Promise<T>,
   additionalContextCharacters = 0,
 ): Promise<T> {
-  const sourceSize = sourceSizeUpperBound;
-
   if (!Number.isSafeInteger(sourceSize) || sourceSize < 0)
     throw new ModelGatewayRequestError("Invalid model source size");
   const rendered = sourceMimeType === "application/pdf" && !configuration.supports_pdf_input;
 
-  const reservation =
-    Math.max(1024 * 1024, rendered ? MAX_RENDERED_PDF_BYTES * 3 + sourceSize + 16 * 1024 * 1024 : sourceSize * 4) +
+  const reservationFor = (size: number) =>
+    Math.max(1024 * 1024, rendered ? PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes * 3 + size + 16 * 1024 * 1024 : size * 4) +
     additionalContextCharacters * 6;
 
+  const reservation = reservationFor(sourceSize);
   const budget = getModelPreparationBudget();
 
   if (reservation > budget.maxBytes)
@@ -131,12 +129,7 @@ export async function withPreparedModelSourceFactory<T>(
 
           // A derivative reserves its worst-case output while it is built. Once its
           // actual size is known, free that unused allowance before model preparation.
-          const actualReservation =
-            Math.max(
-              1024 * 1024,
-              rendered ? MAX_RENDERED_PDF_BYTES * 3 + actualSize + 16 * 1024 * 1024 : actualSize * 4,
-            ) +
-            additionalContextCharacters * 6;
+          const actualReservation = reservationFor(actualSize);
 
           lease.shrinkTo(actualReservation);
           const sourceBytes = source instanceof Blob ? await source.arrayBuffer() : source;
@@ -154,32 +147,6 @@ export async function withPreparedModelSourceFactory<T>(
     if (signal?.aborted) throw new ExtractionCancelledError("Model preparation cancelled");
     throw error;
   });
-}
-
-/** Hold derived-artifact memory through persistence; do not nest another preparation lease inside work. */
-export async function withDocumentProcessingMemory<T>(
-  reservationBytes: number,
-  signal: AbortSignal,
-  work: (lease: { shrinkTo(bytes: number): void }) => Promise<T>,
-): Promise<T> {
-  const budget = getModelPreparationBudget();
-
-  if (
-    !Number.isSafeInteger(reservationBytes) ||
-    reservationBytes < 0 ||
-    reservationBytes > budget.maxBytes
-  )
-    throw new ModelGatewayRequestError("Document processing exceeds the local model preparation budget");
-
-  return budget.run(
-    reservationBytes,
-    async (lease) => {
-      signal.throwIfAborted();
-
-      return work(lease);
-    },
-    signal,
-  );
 }
 
 /** Source-free assistance shares the extraction scheduler and preparation memory budget. */
@@ -209,6 +176,68 @@ export async function withModelTextAdmission<T>(
     if (signal.aborted) throw new ExtractionCancelledError("Model request cancelled");
     throw error;
   });
+}
+
+/**
+ * Requests JSON until `validate` accepts it, returning each rejection to the model.
+ * Rejection messages may quote private draft or model text, so they go back to the model only,
+ * never to HTTP or logs; the caller's `exhausted` error is what surfaces.
+ */
+export async function requestCorrectedModelJson<T>(
+  configuration: ModelGatewayConfiguration,
+  messages: ModelMessage[],
+  signal: AbortSignal,
+  options: {
+    attempts: number;
+    responseBytes: number;
+    outputBytes: number;
+    tooLarge: string;
+    cancelled: string;
+    validate: (value: JsonValue) => T;
+    exhausted: () => Error;
+    correction: (reason: string) => string;
+    onFirstRequest?: (characters: number) => void;
+  },
+): Promise<T> {
+  for (let attempt = 0; attempt < options.attempts; attempt += 1) {
+    if (signal.aborted) throw new ExtractionCancelledError(options.cancelled);
+
+    const request: ModelRequest = { model: getExtractionModelName(configuration), messages };
+
+    if (configuration.supports_structured_output) request.response_format = { type: "json_object" };
+    const body = JSON.stringify(request);
+
+    if (!attempt) options.onFirstRequest?.(body.length);
+    const response = await runViaModelGateway(configuration, body, signal, options.responseBytes);
+    let content = "";
+
+    try {
+      content = readRunResultContent(response);
+
+      if (Buffer.byteLength(content) > options.outputBytes) throw new Error(options.tooLarge);
+      const validated = options.validate(parseJson(content));
+
+      if (signal.aborted) throw new ExtractionCancelledError(options.cancelled);
+
+      return validated;
+    } catch (error) {
+      if (signal.aborted) throw new ExtractionCancelledError(options.cancelled);
+
+      if (attempt === options.attempts - 1) throw options.exhausted();
+
+      const reason =
+        error instanceof SyntaxError
+          ? "Return valid JSON without markdown fences."
+          : error instanceof Error
+            ? error.message
+            : "Unsupported output.";
+
+      if (content && Buffer.byteLength(content) <= options.outputBytes) messages.push({ role: "assistant", content });
+      messages.push({ role: "user", content: options.correction(reason) });
+    }
+  }
+
+  throw new Error("Unreachable model correction state");
 }
 
 async function prepareSourceContent(
@@ -254,17 +283,11 @@ export async function runExtraction(
     onPrepared(requestBody.length);
     const runResult = await runViaModelGateway(configuration, requestBody, signal);
     const content = readRunResultContent(runResult);
-    const usage = isJsonObject(runResult) ? runResult.usage : undefined;
 
-    const tokens = (value: JsonValue | undefined) =>
-      isNumber(value) && Number.isSafeInteger(value) && value >= 0 ? value : null;
-
-    if (isJsonObject(usage))
-      onUsage?.({
-        input_tokens: tokens(usage.prompt_tokens ?? usage.input_tokens),
-        output_tokens: tokens(usage.completion_tokens ?? usage.output_tokens),
-        scope: "successful attempt",
-      });
+    if (isJsonObject(runResult) && isJsonObject(runResult.usage)) {
+      const { input_tokens, output_tokens } = readModelCallUsage(runResult);
+      onUsage?.({ input_tokens, output_tokens, scope: "successful attempt" });
+    }
 
     return parseExtractionContent(content);
   });
@@ -453,31 +476,19 @@ function buildObjectAnswerSchema(field: FieldDefinition): JsonObject {
 function readObjectSchemaColumns(description: string): Array<{ key: string; dataType: TemplateColumnDataType }> {
   const schemaJson = readObjectSchemaBlock(description);
 
-  if (!schemaJson) {
-    return [];
-  }
+  if (!schemaJson) return [];
 
   try {
     const schema = parseJson(schemaJson);
 
-    if (!isJsonObject(schema) || !isJsonArray(schema.columns)) {
-      return [];
-    }
+    if (!isJsonObject(schema) || !isJsonArray(schema.columns)) return [];
 
-    return schema.columns.flatMap((value) => {
-      if (!isJsonObject(value)) {
-        return [];
-      }
-
-      const column = value;
+    return schema.columns.flatMap((column) => {
+      if (!isJsonObject(column)) return [];
       const key = isString(column.key) ? column.key : "";
       const dataType = column.data_type;
 
-      if (!key || !isTemplateColumnDataType(dataType)) {
-        return [];
-      }
-
-      return [{ key, dataType }];
+      return key && isTemplateColumnDataType(dataType) ? [{ key, dataType }] : [];
     });
   } catch {
     return [];
@@ -703,20 +714,14 @@ export function readRunResultContent(payload: JsonValue | undefined): string {
 }
 
 function readContentValue(value: JsonValue | undefined): string | null {
-  if (isString(value) && value.trim().length > 0) {
-    return value;
-  }
+  if (isString(value) && value.trim().length > 0) return value;
 
-  if (!isJsonArray(value)) {
-    return null;
-  }
+  if (!isJsonArray(value)) return null;
 
   for (const part of value) {
     const text = isJsonObject(part) ? part.text : undefined;
 
-    if (isString(text) && text.trim().length > 0) {
-      return text;
-    }
+    if (isString(text) && text.trim().length > 0) return text;
   }
 
   return null;
