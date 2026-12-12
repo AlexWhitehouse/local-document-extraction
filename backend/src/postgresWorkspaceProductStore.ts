@@ -7,6 +7,7 @@ import type { DocumentProcessingJobs } from "./documentProcessingJobs";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { retainDeletedPostgresCostDocument, retainDeletedPostgresCostPacket } from "./postgresCostProjection";
+import { createPostgresDocumentPageStore } from "./postgresDocumentPage";
 import { createPostgresDocumentPacketStore, deletePostgresDocumentPacket } from "./postgresDocumentPackets";
 import { createPostgresDocumentRoutingStore } from "./postgresDocumentRouting";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
@@ -34,6 +35,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     ...createPostgresExtractionReadStore(workspace),
     ...createPostgresDocumentRoutingStore(workspace),
     ...createPostgresDocumentPacketStore(workspace),
+    ...createPostgresDocumentPageStore(workspace),
     ...createPostgresSourceRecordStore(workspace),
     ...createPostgresJobRetryStore(workspace),
     ...createPostgresJobSearchStore(workspace),

@@ -88,6 +88,44 @@ export async function deletePostgresDocumentPacket(
   return { packet_id: packetId, sources };
 }
 
+export async function readPostgresDocumentPackets(db: PostgresDatabase, ids: readonly string[]) {
+  const packets = new Map<string, DocumentPacket>();
+
+  if (!ids.length) return packets;
+
+  const rows = await db.all<PacketRow & { retained: boolean }>(
+    `SELECT p.*, COALESCE(${RETAINED_SOURCE_AVAILABLE_SQL}, false) AS retained FROM document_packets p
+     LEFT JOIN source_files s ON (s.workspace_id, s.key) = (p.workspace_id, p.source_file_key) WHERE p.id = ANY($1) AND NOT p.deletion_requested`,
+    ids,
+  );
+
+  if (!rows.length) return packets;
+
+  const children = await db.all<ChildRow>(
+    `SELECT packet_id, job_id, pages, state, source_file_key, retained_object_key FROM document_packet_children
+     WHERE packet_id = ANY($1) ORDER BY packet_id, position`,
+    ids,
+  );
+
+  const slotsByPacket = new Map<string, PacketChildSlot[]>();
+
+  for (const { packet_id, pages, ...slot } of children) {
+    const slots = slotsByPacket.get(packet_id) ?? [];
+    slots.push({ ...slot, pages: decodeColumn(pages, "document_packet_children.pages", isPageList) });
+    slotsByPacket.set(packet_id, slots);
+  }
+
+  const childIds = children.map((child) => child.job_id);
+  const summaries = await readPostgresJobSummaries(db, childIds);
+  const costs = await readPostgresPacketCosts(db, ids);
+
+  for (const row of rows) {
+    packets.set(row.id, decodePacket(row, slotsByPacket.get(row.id) ?? [], summaries, row.retained, costs.get(row.id) ?? emptyCosts()));
+  }
+
+  return packets;
+}
+
 export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
     return workspace.transaction((client) => work(postgresDatabase(client)));
@@ -96,46 +134,8 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
   const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
     workspace.read((client) => work(postgresDatabase(client)));
 
-  async function readPackets(db: PostgresDatabase, ids: readonly string[]) {
-    const packets = new Map<string, DocumentPacket>();
-
-    if (!ids.length) return packets;
-
-    const rows = await db.all<PacketRow & { retained: boolean }>(
-      `SELECT p.*, COALESCE(${RETAINED_SOURCE_AVAILABLE_SQL}, false) AS retained FROM document_packets p
-       LEFT JOIN source_files s ON (s.workspace_id, s.key) = (p.workspace_id, p.source_file_key) WHERE p.id = ANY($1) AND NOT p.deletion_requested`,
-      ids,
-    );
-
-    if (!rows.length) return packets;
-
-    const children = await db.all<ChildRow>(
-      `SELECT packet_id, job_id, pages, state, source_file_key, retained_object_key FROM document_packet_children
-       WHERE packet_id = ANY($1) ORDER BY packet_id, position`,
-      ids,
-    );
-
-    const slotsByPacket = new Map<string, PacketChildSlot[]>();
-
-    for (const { packet_id, pages, ...slot } of children) {
-      const slots = slotsByPacket.get(packet_id) ?? [];
-      slots.push({ ...slot, pages: decodeColumn(pages, "document_packet_children.pages", isPageList) });
-      slotsByPacket.set(packet_id, slots);
-    }
-
-    const childIds = children.map((child) => child.job_id);
-    const summaries = await readPostgresJobSummaries(db, childIds);
-    const costs = await readPostgresPacketCosts(db, ids);
-
-    for (const row of rows) {
-      packets.set(row.id, decodePacket(row, slotsByPacket.get(row.id) ?? [], summaries, row.retained, costs.get(row.id) ?? emptyCosts()));
-    }
-
-    return packets;
-  }
-
   async function readPacket(db: PostgresDatabase, id: string) {
-    return (await readPackets(db, [id])).get(id) ?? null;
+    return (await readPostgresDocumentPackets(db, [id])).get(id) ?? null;
   }
 
   return {
@@ -158,7 +158,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         return packet;
       }),
     getDocumentPacket: (id: string) => read((db) => readPacket(db, id)),
-    getDocumentPackets: (ids: readonly string[]) => read((db) => readPackets(db, ids)),
+    getDocumentPackets: (ids: readonly string[]) => read((db) => readPostgresDocumentPackets(db, ids)),
     getDocumentPacketChild: (packetId: string, jobId: string) => read((db) => readChild(db, packetId, jobId)),
     listDocumentPackets: (input: Parameters<DocumentProcessingStore["listDocumentPackets"]>[0] = {}) =>
       transaction(async (db) => {
@@ -170,7 +170,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
           input.limit ?? 50, cursor?.createdAt ?? null, cursor?.packetId ?? null,
         );
 
-        const packets = await readPackets(db, rows.map((row) => row.id));
+        const packets = await readPostgresDocumentPackets(db, rows.map((row) => row.id));
 
         return rows.flatMap((row) => {
           const packet = packets.get(row.id);
