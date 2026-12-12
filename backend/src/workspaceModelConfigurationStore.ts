@@ -10,7 +10,7 @@ export type ModelConfigurationInput = {
   updatedAt: string;
 };
 
-export type WorkspaceModelConfigurationRow = Omit<
+type WorkspaceModelConfigurationRow = Omit<
   StoredWorkspaceModelConfiguration,
   "assistant_model" | "classification_model" | "sequential_calls" | "supports_pdf_input" | "supports_structured_output"
 > & {
@@ -48,23 +48,15 @@ function decodeWorkspaceModelConfiguration(row: WorkspaceModelConfigurationRow |
     sequential_calls: Boolean(row.sequential_calls),
     supports_pdf_input: Boolean(row.supports_pdf_input),
     supports_structured_output: Boolean(row.supports_structured_output),
-    classification_model:
-      classification_model_name === null
-        ? null
-        : {
-            model_name: classification_model_name,
-            supports_pdf_input: Boolean(classification_supports_pdf_input),
-            supports_structured_output: Boolean(classification_supports_structured_output),
-          },
-    assistant_model:
-      assistant_model_name === null
-        ? null
-        : {
-            model_name: assistant_model_name,
-            supports_pdf_input: Boolean(assistant_supports_pdf_input),
-            supports_structured_output: Boolean(assistant_supports_structured_output),
-          },
+    classification_model: taskModel(classification_model_name, classification_supports_pdf_input, classification_supports_structured_output),
+    assistant_model: taskModel(assistant_model_name, assistant_supports_pdf_input, assistant_supports_structured_output),
   };
+}
+
+function taskModel(model_name: string | null, pdf: number | null, structured: number | null) {
+  return model_name === null
+    ? null
+    : { model_name, supports_pdf_input: Boolean(pdf), supports_structured_output: Boolean(structured) };
 }
 
 type ModelConfigurationReceipt = { id: string; inputHash: string; result: JsonObject };

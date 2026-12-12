@@ -40,18 +40,12 @@ export async function hasAvailableWorkspaceInvitation(
   scope?: { workspaceId: string; excludingInvitationId?: string },
 ): Promise<boolean> {
   if (!scope) return Boolean(await database.get("SELECT 1 FROM list_recipient_workspace_invitations($1, $2) LIMIT 1", email, nowIso()));
-  let sql = `SELECT 1 FROM workspace_invitations i WHERE ${AVAILABLE_INVITATION_WHERE}`;
-  const bindings = [email, nowIso()];
+  const excluding = scope.excludingInvitationId === undefined ? [] : [scope.excludingInvitationId];
 
-  sql += ` AND i.workspace_id = $${bindings.length + 1}`;
-  bindings.push(scope.workspaceId);
-
-  if (scope.excludingInvitationId !== undefined) {
-    sql += ` AND i.id != $${bindings.length + 1}`;
-    bindings.push(scope.excludingInvitationId);
-  }
-
-  return Boolean(await database.get(`${sql} LIMIT 1`, ...bindings));
+  return Boolean(await database.get(
+    `SELECT 1 FROM workspace_invitations i WHERE ${AVAILABLE_INVITATION_WHERE} AND i.workspace_id = $3${excluding.length ? " AND i.id != $4" : ""} LIMIT 1`,
+    email, nowIso(), scope.workspaceId, ...excluding,
+  ));
 }
 
 export async function listAvailableWorkspaceInvitations(database: PostgresDatabase, email: string): Promise<WorkspaceInvitationRow[]> {
