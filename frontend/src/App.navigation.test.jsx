@@ -15,6 +15,7 @@ const createAuthClient = () => ({
 const toast = { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() };
 
 import { App } from "./App.jsx";
+import { WORKSPACE_STORAGE_KEY } from "./test/appHarness.js";
 
 const account = { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: "session" } };
 
@@ -51,10 +52,7 @@ beforeEach(() => {
   templates.splice(2);
   removedDocuments = new Set();
   delayDetail = null;
-  localStorage.setItem(
-    "documentextraction.workspace.v1",
-    JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }),
-  );
+  localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }));
   vi.stubGlobal("WebSocket", undefined);
   globalThis.fetch = vi.fn(async (input, options = {}) => {
     const path = new URL(String(input), window.location.origin).pathname;
@@ -134,20 +132,19 @@ describe("stable app navigation", () => {
   it.each([null, { workspaceId: "private", workspaceName: "Previous Workspace" }])(
     "preserves the remembered Workspace on direct Connected apps navigation (%j)",
     async (preference) => {
-      const storageKey = "documentextraction.workspace.v1";
       const stored = preference && JSON.stringify(preference);
 
-      if (stored) localStorage.setItem(storageKey, stored);
-      else localStorage.removeItem(storageKey);
+      if (stored) localStorage.setItem(WORKSPACE_STORAGE_KEY, stored);
+      else localStorage.removeItem(WORKSPACE_STORAGE_KEY);
 
       open("/connected-apps");
       await screen.findByRole("heading", { name: "Connected apps" });
       await waitFor(() => expect(nav(/Workspaces/).getAttribute("href")).toBe("/workspaces/a"));
 
-      expect(localStorage.getItem(storageKey)).toBe(stored);
+      expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBe(stored);
       await userEvent.click(nav(/Workspaces/));
       await userEvent.click(await screen.findByRole("link", { name: /Workspace b/ }));
-      await waitFor(() => expect(JSON.parse(localStorage.getItem(storageKey)).workspaceId).toBe("b"));
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)).workspaceId).toBe("b"));
     },
   );
 
@@ -308,9 +305,7 @@ describe("stable app navigation", () => {
     await screen.findByText("Value first");
     await history("back");
     expect(await screen.findByText("evaluation.pdf")).toBeTruthy();
-    const unload = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(unload);
-    expect(unload.defaultPrevented).toBe(true);
+    expect(unloadPrevented()).toBe(true);
     await user.click(nav(/Workspaces/));
     await user.click(screen.getByRole("link", { name: /Workspace b/ }));
     expect(await screen.findByRole("alertdialog", { name: "Discard this evaluation?" })).toBeTruthy();
@@ -417,7 +412,7 @@ describe("stable app navigation", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Workspace unavailable" })).toBeTruthy();
     expect(globalThis.fetch.mock.calls.some(([path]) => /\/v1\/(jobs|templates)/.test(path))).toBe(false);
     expect(window.location.pathname).toBe("/workspaces/private/documents/secret");
-    expect(JSON.parse(localStorage.getItem("documentextraction.workspace.v1")).workspaceId).toBe("a");
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)).workspaceId).toBe("a");
     await userEvent.click(screen.getByRole("button", { name: "Back to Workspaces" }));
     await screen.findByRole("heading", { name: "Workspace details" });
     await waitFor(() => expect(window.location.pathname).toBe("/workspaces/a"));

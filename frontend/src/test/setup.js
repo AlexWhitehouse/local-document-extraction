@@ -59,7 +59,6 @@ afterEach(() => {
     vi.useRealTimers();
   }
 
-  vi.clearAllMocks();
   vi.restoreAllMocks();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
