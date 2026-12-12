@@ -24,7 +24,7 @@ describe("Document reconciliation React adapter", () => {
       module = value;
     };
 
-    const requests = { listDocuments: vi.fn(async () => ({ jobs: [{ job_id: "a", status: "processing" }] })) };
+    const requests = { listDocumentEntries: vi.fn(async () => ({ jobs: [{ job_id: "a", status: "processing" }] })) };
 
     const { rerender, unmount } = render(
       <StrictMode>
@@ -37,7 +37,7 @@ describe("Document reconciliation React adapter", () => {
     });
     expect(screen.getByTestId("documents").textContent).toBe("a");
     let finish;
-    requests.listDocuments.mockReturnValueOnce(
+    requests.listDocumentEntries.mockReturnValueOnce(
       new Promise((resolve) => {
         finish = resolve;
       }),

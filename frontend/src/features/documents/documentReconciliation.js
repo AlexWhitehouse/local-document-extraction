@@ -364,8 +364,6 @@ export function createDocumentReconciliation({
     const countsRequestId = ++ctx.countsRequest;
     const revision = ctx.revision;
     const { searchFilter, nextCursor } = snapshot;
-    // Grouped entries and searches page by a cursor, so a refresh rereads every page it had loaded.
-    const rereadsPages = Boolean(searchFilter || ctx.requests.listDocumentEntries);
     publish(ctx, append ? { loadingMore: true, loadMoreError: null } : { loadingMore: false });
 
     try {
@@ -381,12 +379,9 @@ export function createDocumentReconciliation({
       do {
         visited.add(cursor);
 
-        if (searchFilter)
-          data = await ctx.requests.searchDocuments({ filter: searchFilter.filter, cursor, limit: SEARCH_PAGE_SIZE });
-        else
-          data = ctx.requests.listDocumentEntries
-            ? await ctx.requests.listDocumentEntries({ cursor })
-            : await ctx.requests.listDocuments({ cursor });
+        data = searchFilter
+          ? await ctx.requests.searchDocuments({ filter: searchFilter.filter, cursor, limit: SEARCH_PAGE_SIZE })
+          : await ctx.requests.listDocumentEntries({ cursor });
 
         if (!isCurrent(ctx) || queryRevision !== ctx.queryRevision || requestId !== ctx.listRequest) return;
         const pageJobs = Array.isArray(data?.jobs) ? data.jobs : [];
@@ -402,12 +397,13 @@ export function createDocumentReconciliation({
         last = entries.at(-1);
         cursor = data?.next_cursor;
 
-        if (!rereadsPages || append || !boundary || !last || compareEntries(last, boundary) >= 0) break;
+        // Lists page by a cursor, so a refresh rereads every page it had loaded.
+        if (append || !boundary || !last || compareEntries(last, boundary) >= 0) break;
       } while (data?.has_more && cursor && !visited.has(cursor));
 
       if (!isCurrent(ctx) || queryRevision !== ctx.queryRevision || requestId !== ctx.listRequest) return;
 
-      if (rereadsPages) ctx.listBoundary = last || null;
+      ctx.listBoundary = last || null;
       const listedPackets = new Set(packets.map((packet) => packet.packet_id));
 
       for (const packet of packets) {

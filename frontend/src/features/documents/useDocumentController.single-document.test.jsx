@@ -32,7 +32,6 @@ async function setup(initialPacket = finished, initialDocuments = []) {
   let packets = [initialPacket];
 
   const requests = {
-    listDocuments: vi.fn(async () => ({ jobs: initialDocuments, total: initialDocuments.length })),
     listDocumentEntries: vi.fn(async () => ({
       jobs: initialDocuments.filter((document) => !document.parent_packet_id),
       packets,

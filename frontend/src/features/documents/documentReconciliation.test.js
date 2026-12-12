@@ -36,7 +36,7 @@ function setup(options = {}) {
   const cache = options.cache || createCompletedDocumentCache({ storage });
 
   const requests = {
-    listDocuments: vi.fn(async () => page([])),
+    listDocumentEntries: vi.fn(async () => page([])),
     getDocument: vi.fn(async (id) => job(id)),
     getFilterOptions: vi.fn(async () => ({ available_models: [] })),
     searchDocuments: vi.fn(async () => page([])),
@@ -137,7 +137,7 @@ describe("Document reconciliation", () => {
     expect(snapshot().documents.map((row) => row.job_id).sort()).toEqual(["child_3", "ordinary_07"]);
     expect(snapshot()).toMatchObject({ matchTotal: 2, matchTotalCapped: false, totalDocuments: 100 });
     expect(requests.searchDocuments).toHaveBeenCalledWith({ filter, cursor: null, limit: 50 });
-    expect(requests.listDocuments).not.toHaveBeenCalled();
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(4);
     module.setSearchFilter(null);
     await vi.waitFor(() => expect(snapshot().packets).toEqual([packet]));
     expect(snapshot().searchFilter).toBeNull();
@@ -188,7 +188,7 @@ describe("Document reconciliation", () => {
   it("loads every remaining page for a select-all and shares a page already loading", async () => {
     const { module, requests, snapshot } = setup();
     const second = deferred();
-    requests.listDocuments
+    requests.listDocumentEntries
       .mockResolvedValueOnce(page([job("a")], { total: 3, has_more: true, next_cursor: "p2" }))
       .mockReturnValueOnce(second.promise)
       .mockResolvedValueOnce(page([job("c")], { total: 3 }));
@@ -198,8 +198,8 @@ describe("Document reconciliation", () => {
     second.resolve(page([job("b")], { total: 3, has_more: true, next_cursor: "p3" }));
     await loadMore;
     await expect(all).resolves.toBe(true);
-    expect(requests.listDocuments).toHaveBeenCalledTimes(3);
-    expect(requests.listDocuments.mock.calls.map(([options]) => options.cursor)).toEqual([null, "p2", "p3"]);
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(3);
+    expect(requests.listDocumentEntries.mock.calls.map(([options]) => options.cursor)).toEqual([null, "p2", "p3"]);
     expect(snapshot().documents.map((row) => row.job_id).sort()).toEqual(["a", "b", "c"]);
     expect(snapshot().hasMore).toBe(false);
   });
@@ -207,7 +207,7 @@ describe("Document reconciliation", () => {
   it("throws a failed page from a select-all load", async () => {
     const { module, requests } = setup();
     const failure = Object.assign(new Error("Page failed"), { status: 500 });
-    requests.listDocuments
+    requests.listDocumentEntries
       .mockResolvedValueOnce(page([job("a")], { has_more: true, next_cursor: "p2" }))
       .mockRejectedValueOnce(failure);
     await module.refresh();
@@ -235,12 +235,12 @@ describe("Document reconciliation", () => {
     configure({ routeDocumentId: "linked" });
     requests.getDocument.mockResolvedValue(job("linked", { status: "completed", model_name: "original" }));
     await module.loadDetails("linked");
-    requests.listDocuments.mockResolvedValue(page([job("another")], { has_more: true, next_cursor: "next" }));
+    requests.listDocumentEntries.mockResolvedValue(page([job("another")], { has_more: true, next_cursor: "next" }));
     await module.refresh();
     expect(snapshot().selectedDocumentId).toBe("linked");
     expect(requests.getDocument).toHaveBeenCalledTimes(1);
     module.setSearchFilter({ filter: { model: "other" }, summary: "model “other”" });
-    requests.listDocuments.mockResolvedValue(page([]));
+    requests.listDocumentEntries.mockResolvedValue(page([]));
     await module.refresh();
     expect(snapshot().selectedDocument?.job_id).toBe("linked");
     expect(snapshot().documents).toEqual([]);
@@ -278,7 +278,7 @@ describe("Document reconciliation", () => {
     vi.useFakeTimers();
     const { module, snapshot, requests } = setup();
     const counts = { queued: 0, processing: 1, completed: 120, failed: 0 };
-    requests.listDocuments.mockResolvedValueOnce(
+    requests.listDocumentEntries.mockResolvedValueOnce(
       page([job("a", { status: "completed" })], {
         total: 121,
         status_counts: counts,
@@ -287,7 +287,7 @@ describe("Document reconciliation", () => {
       }),
     );
     await module.refresh();
-    requests.listDocuments.mockResolvedValueOnce(
+    requests.listDocumentEntries.mockResolvedValueOnce(
       page([job("b", { status: "completed" })], { total: 121, status_counts: counts }),
     );
     await module.refresh({ append: true });
@@ -302,17 +302,17 @@ describe("Document reconciliation", () => {
     expect(snapshot().statusCounts.completed).toBe(121);
     expect(snapshot().documents.map((row) => row.job_id)).toEqual(["a", "b", "unloaded"]);
     expect(requests.getDocumentCounts).toHaveBeenCalledTimes(1);
-    expect(requests.listDocuments).toHaveBeenCalledTimes(2);
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(2);
   });
 
   it("keeps live status changes when a stale list returns and decrements totals on deletion", async () => {
     vi.useFakeTimers();
     const { module, snapshot, requests } = setup();
     const counts = { queued: 0, processing: 1, completed: 120, failed: 0 };
-    requests.listDocuments.mockResolvedValueOnce(page([job("a")], { total: 121, status_counts: counts }));
+    requests.listDocumentEntries.mockResolvedValueOnce(page([job("a")], { total: 121, status_counts: counts }));
     await module.refresh();
     const pending = deferred();
-    requests.listDocuments.mockReturnValueOnce(pending.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(pending.promise);
     const refresh = module.refresh();
     requests.getDocumentCounts = vi.fn(async () => ({
       total: 121,
@@ -325,7 +325,7 @@ describe("Document reconciliation", () => {
     expect(snapshot().statusCounts).toEqual({ queued: 0, processing: 0, completed: 121, failed: 0 });
     requests.getDocumentCounts.mockResolvedValue({ total: 120, status_counts: { ...counts, processing: 0 } });
     await module.deleteDocuments(["a"]);
-    requests.listDocuments.mockResolvedValue(page([], { total: 120, status_counts: { ...counts, processing: 0 } }));
+    requests.listDocumentEntries.mockResolvedValue(page([], { total: 120, status_counts: { ...counts, processing: 0 } }));
     await vi.advanceTimersByTimeAsync(150);
     expect(snapshot().statusCounts.completed).toBe(120);
     expect(snapshot().totalDocuments).toBe(120);
@@ -398,10 +398,10 @@ describe("Document reconciliation", () => {
   it("merges unaffected rows while protecting live changes from an overlapping list, then coalesces a refresh", async () => {
     vi.useFakeTimers();
     const { module, requests, snapshot } = setup();
-    requests.listDocuments.mockResolvedValueOnce(page([job("a"), job("b")]));
+    requests.listDocumentEntries.mockResolvedValueOnce(page([job("a"), job("b")]));
     await module.refresh();
     const pending = deferred();
-    requests.listDocuments.mockReturnValueOnce(pending.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(pending.promise);
     const refresh = module.refresh();
     module.receiveLiveUpdates([job("a", { status: "completed", updated_at: "2026-09-01T00:00:03Z" })]);
     module.receiveLiveUpdates([job("c", { status: "queued" })]);
@@ -411,11 +411,11 @@ describe("Document reconciliation", () => {
     expect(snapshot().documents[0].status).toBe("completed");
     expect(snapshot().documents[1].model_name).toBe("model-b");
     expect(snapshot().totalDocuments).toBe(3);
-    requests.listDocuments.mockResolvedValue(page(snapshot().documents));
+    requests.listDocumentEntries.mockResolvedValue(page(snapshot().documents));
     await vi.advanceTimersByTimeAsync(150);
-    expect(requests.listDocuments).toHaveBeenCalledTimes(3);
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(1000);
-    expect(requests.listDocuments).toHaveBeenCalledTimes(3);
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(3);
   });
 
   it("reports a failed first list as an error with its cause, then clears it on Try again", async () => {
@@ -423,13 +423,13 @@ describe("Document reconciliation", () => {
     expect(snapshot().listStatus).toBe("loading");
 
     const failure = Object.assign(new Error("Server down"), { status: 500 });
-    requests.listDocuments.mockRejectedValueOnce(failure);
+    requests.listDocumentEntries.mockRejectedValueOnce(failure);
     await module.refresh();
 
     expect(snapshot()).toMatchObject({ listStatus: "error", listError: failure, documents: [] });
     expect(callbacks.onAccessDenied).not.toHaveBeenCalled();
 
-    requests.listDocuments.mockResolvedValueOnce(page([job("a")]));
+    requests.listDocumentEntries.mockResolvedValueOnce(page([job("a")]));
     await module.refresh();
 
     expect(snapshot()).toMatchObject({ listStatus: "ready", listError: null });
@@ -438,11 +438,11 @@ describe("Document reconciliation", () => {
 
   it("keeps the loaded list when a load-more page fails and reports the failure beside it", async () => {
     const { module, requests, snapshot } = setup();
-    requests.listDocuments.mockResolvedValueOnce(page([job("a")], { has_more: true, next_cursor: "page-2" }));
+    requests.listDocumentEntries.mockResolvedValueOnce(page([job("a")], { has_more: true, next_cursor: "page-2" }));
     await module.refresh();
 
     const failure = Object.assign(new Error("Page failed"), { status: 500 });
-    requests.listDocuments.mockRejectedValueOnce(failure);
+    requests.listDocumentEntries.mockRejectedValueOnce(failure);
     await module.refresh({ append: true });
 
     expect(snapshot()).toMatchObject({ listStatus: "ready", loadMoreError: failure, loadingMore: false });
@@ -451,7 +451,7 @@ describe("Document reconciliation", () => {
 
   it("still reports 403 as access denied", async () => {
     const { module, requests, callbacks, snapshot } = setup();
-    requests.listDocuments.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { status: 403 }));
+    requests.listDocumentEntries.mockRejectedValueOnce(Object.assign(new Error("Forbidden"), { status: 403 }));
     await module.refresh();
 
     expect(callbacks.onAccessDenied).toHaveBeenCalledTimes(1);
@@ -464,7 +464,7 @@ describe("Document reconciliation", () => {
     const old = deferred(),
       latest = deferred();
 
-    requests.listDocuments.mockReturnValueOnce(old.promise).mockReturnValueOnce(latest.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(old.promise).mockReturnValueOnce(latest.promise);
 
     const first = module.refresh(),
       second = module.refresh();
@@ -477,9 +477,9 @@ describe("Document reconciliation", () => {
     await first;
     expect(snapshot().documents[0].job_id).toBe("new");
     const more = deferred();
-    requests.listDocuments.mockReturnValueOnce(more.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(more.promise);
     const append = module.refresh({ append: true });
-    expect(requests.listDocuments.mock.lastCall[0].cursor).toBe("page-2");
+    expect(requests.listDocumentEntries.mock.lastCall[0].cursor).toBe("page-2");
     requests.searchDocuments.mockResolvedValueOnce(page([job("filtered", { model_name: "other" })], { total: 3 }));
     module.setSearchFilter({ filter: { model: "other" }, summary: "model “other”" });
     await Promise.resolve();
@@ -498,20 +498,20 @@ describe("Document reconciliation", () => {
   it("rejects a list that started before a search was applied", async () => {
     const { module, requests, snapshot } = setup();
     const pending = deferred();
-    requests.listDocuments.mockReturnValueOnce(pending.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(pending.promise);
     const refresh = module.refresh();
     requests.searchDocuments.mockResolvedValue(page([job("current", { model_name: "model-a" })]));
     module.setSearchFilter({ filter: { model: "model-a" }, summary: "model “model-a”" });
     pending.resolve(page([job("stale", { model_name: "model-a" })]));
     await refresh;
     await vi.waitFor(() => expect(snapshot().documents.map(({ job_id }) => job_id)).toEqual(["current"]));
-    expect(requests.listDocuments).toHaveBeenCalledTimes(1);
+    expect(requests.listDocumentEntries).toHaveBeenCalledTimes(1);
     expect(requests.searchDocuments.mock.lastCall[0]).toEqual({ filter: { model: "model-a" }, cursor: null, limit: 50 });
   });
 
   it("does not resurrect deleted Documents from pending reads or live updates and repairs selection/counts", async () => {
     const { module, requests, snapshot, cache } = setup();
-    requests.listDocuments.mockResolvedValueOnce(page([job("a"), job("b")]));
+    requests.listDocumentEntries.mockResolvedValueOnce(page([job("a"), job("b")]));
     await module.refresh();
     cache.store("workspace-a", job("a", { status: "completed", results: [{ answer: "cached" }] }));
     module.toggleSelection(["a", "b"], true);
@@ -520,7 +520,7 @@ describe("Document reconciliation", () => {
       list = deferred();
 
     requests.getDocument.mockReturnValueOnce(detail.promise);
-    requests.listDocuments.mockReturnValueOnce(list.promise);
+    requests.listDocumentEntries.mockReturnValueOnce(list.promise);
 
     const reading = module.loadDetails("a"),
       refreshing = module.refresh();
@@ -553,7 +553,7 @@ describe("Document reconciliation", () => {
     await module.ensureSelectedDetails();
     expect(requests.getDocument).toHaveBeenCalledTimes(2);
     expect(cache.get("workspace-a", "a").results).toEqual([{ answer: "42" }]);
-    requests.listDocuments.mockResolvedValue(
+    requests.listDocumentEntries.mockResolvedValue(
       page([job("a", { status: "completed", updated_at: "2026-09-01T00:00:03Z", results: [] })]),
     );
     await module.refresh();
@@ -577,7 +577,7 @@ describe("Document reconciliation", () => {
 
   it("removes a missing Document on 404 but preserves observations made after the detail request began", async () => {
     const { module, requests, snapshot } = setup();
-    requests.listDocuments.mockResolvedValue(page([job("a"), job("b")]));
+    requests.listDocumentEntries.mockResolvedValue(page([job("a"), job("b")]));
     await module.refresh();
     const missing = Object.assign(new Error("missing"), { status: 404 });
     const pending = deferred();
@@ -616,7 +616,7 @@ describe("Document reconciliation", () => {
     const { module, requests, cache, configure, snapshot } = setup();
     cache.store("workspace-a", job("a", { status: "completed", results: [{ answer: "42" }] }));
     cache.store("workspace-a", job("b", { status: "completed", results: [{ answer: "other" }] }));
-    requests.listDocuments.mockResolvedValueOnce(
+    requests.listDocumentEntries.mockResolvedValueOnce(
       page([job("a", { status: "completed", results: [] })], { has_more: true, next_cursor: "next" }),
     );
     await module.refresh();
@@ -624,7 +624,7 @@ describe("Document reconciliation", () => {
     await module.ensureSelectedDetails();
     expect(requests.getDocument).not.toHaveBeenCalled();
     expect(cache.get("workspace-a", "b")).not.toBeNull();
-    requests.listDocuments.mockResolvedValue(page([]));
+    requests.listDocumentEntries.mockResolvedValue(page([]));
     module.setSearchFilter({ filter: { model: "other" }, summary: "model “other”" });
     await vi.waitFor(() => expect(snapshot().listStatus).toBe("ready"));
     expect(cache.get("workspace-a", "b")).not.toBeNull();
@@ -645,7 +645,7 @@ describe("Document reconciliation", () => {
       deleted = deferred();
 
     requests.getDocument.mockReturnValue(detail.promise);
-    requests.listDocuments.mockReturnValue(list.promise);
+    requests.listDocumentEntries.mockReturnValue(list.promise);
     requests.getFilterOptions.mockReturnValue(models.promise);
     requests.exportDocuments.mockReturnValue(exported.promise);
     requests.deleteDocument.mockReturnValue(deleted.promise);

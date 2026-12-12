@@ -54,7 +54,6 @@ async function setup({ route = {}, getDocument, documents = [] } = {}) {
   vi.stubGlobal("WebSocket", undefined);
 
   const requests = {
-    listDocuments: vi.fn(async () => ({ jobs: documents, total: documents.length })),
     listDocumentEntries: vi.fn(async () => ({ jobs: documents, packets: [packet], total: documents.length + 2 })),
     getFilterOptions: vi.fn(async () => ({ available_models: [] })),
     getPacket: vi.fn(async () => packet),
