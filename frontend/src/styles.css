@@ -1924,13 +1924,6 @@ button.modal-close:hover:not(:disabled) {
   margin: 0;
 }
 
-.invitation-detail-card {
-  border-color: var(--tone-warning-border);
-  background:
-    linear-gradient(90deg, var(--tone-warning-bg), transparent),
-    var(--pane-glass-strong);
-}
-
 .invitation-detail-list {
   margin: 16px 0 0;
   display: grid;
@@ -1997,21 +1990,17 @@ button.modal-close:hover:not(:disabled) {
 }
 
 .job-status-stack {
-  margin-top: 12px;
   display: grid;
   gap: 14px;
 }
 
 .job-status-skeleton {
   position: relative;
-  border: 1px solid var(--rule-strong);
-  background: linear-gradient(120deg, var(--pane-glass), var(--pane-glass));
   min-height: 150px;
   display: grid;
   place-items: center;
   gap: 10px;
   overflow: hidden;
-  padding: 12px;
 }
 
 .job-status-skeleton::before {
