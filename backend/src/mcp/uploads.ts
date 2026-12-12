@@ -17,7 +17,7 @@ import type { DelegatedActor } from "./grants";
 import { actorFor } from "./grants";
 import { mcpClient, assertMcpBrowserSession } from "./management";
 import { approvalResponse } from "./approvals";
-import { findMcpSubmissionResult, registerMcpTool, type McpToolContext } from "./tools";
+import { delegatedProduct, findMcpSubmissionResult, registerMcpTool, type McpToolContext } from "./tools";
 
 type Upload = {
   id: string; grant_id: string; workspace_id: string; scope: "documents:submit" | "templates:write";
@@ -360,10 +360,6 @@ async function settleRejectedSubmission(context: McpToolContext, uploads: McpUpl
     await uploads.remove(upload).catch((error) =>
       console.warn("Could not remove MCP upload after a failed submission", { uploadId: upload.id, error }));
   }
-}
-
-function delegatedProduct(context: McpToolContext, scope: "documents:submit" | "templates:write" | "sources:read") {
-  return { ...context.product, delegation: { actor: context.actor, grants: context.authorization.grants, scope } };
 }
 
 async function sourceForm(uploads: McpUploadStore, upload: Upload): Promise<FormData> {
