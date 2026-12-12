@@ -257,13 +257,8 @@ export async function postgresRoundTrip(url: URL) {
   }
 }
 
-export async function withWorkspaceTransaction<T>(
-  pool: Pool,
-  workspaceId: string,
-  operation: (client: PoolClient) => Promise<T>,
-  options?: { synchronousCommit?: boolean },
-): Promise<T> {
-  return scopedWorkspaceTransaction(pool, workspaceId, "write", operation, options);
+export function withWorkspaceTransaction<T>(pool: Pool, workspaceId: string, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  return scopedWorkspaceTransaction(pool, workspaceId, "write", operation);
 }
 
 export function withWorkspaceCleanupTransaction<T>(
@@ -513,10 +508,6 @@ export async function openPostgresListener(
   }
 }
 
-async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
-  return transact(pool, "BEGIN", operation);
-}
-
 type PostgresParameter = string | number | boolean | bigint | null | Uint8Array | Date | readonly string[];
 
 export function postgresUtcTimestamp(expression: string) {
@@ -537,21 +528,18 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
   if ("release" in poolOrClient) return postgresQueries(() => poolOrClient);
   const connection = poolOrClient;
 
-  function activeClient() {
-    // Commit-time session and authorization checks share the product transaction's client.
-    const workspace = workspaceTransaction.getStore();
-
-    if (workspace?.pool === connection && workspace.active) return workspace.client;
-    const scope = controlTransaction.getStore();
-
-    return scope?.pool === connection && scope.active ? scope.client : undefined;
-  }
-
   const unscopedClient = () => {
     const scope = controlTransaction.getStore();
 
     return scope?.pool === connection && scope.active ? scope.client : undefined;
   };
+
+  function activeClient() {
+    // Commit-time session and authorization checks share the product transaction's client.
+    const workspace = workspaceTransaction.getStore();
+
+    return workspace?.pool === connection && workspace.active ? workspace.client : unscopedClient();
+  }
 
   function forWorkspace(workspaceId: string): PostgresDatabase {
     const binding = bindPostgresWorkspace(connection, workspaceId);
@@ -600,7 +588,7 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
   const database = postgresQueries(() => activeClient() ?? connection, async (work) => {
     if (activeClient()) return work(database);
 
-    return transaction(connection, async (client) => {
+    return transact(connection, "BEGIN", async (client) => {
       const scope = { pool: connection, client, active: true };
 
       try {
