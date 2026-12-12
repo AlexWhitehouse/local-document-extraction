@@ -611,62 +611,58 @@ export function EvaluationsPage({
       });
   };
 
-  // The candidate menu entry for "Use for extraction", with the reason when it's unavailable.
-  const extractionAction = (candidate) => {
+  const menuFor = (candidate) => {
     const extraction = extractionFor(candidate);
 
-    return (
-      extraction && {
-        label: "Use for extraction…",
-        disabled: extraction.disabled,
-        hint: extraction.reason,
-        onClick: extraction.onClick,
-      }
-    );
+    return {
+      inputs: { shared: state.mode === "templates" },
+      onInputChange: (key, value) => setInput(candidate, key, value),
+      // Shown as its own button beside the menu while the candidate fails verified fields.
+      improve:
+        enabled && failingFieldNames(state, document, candidate).length > 0
+          ? () => void improveFailingFields(candidate)
+          : null,
+      actions: [
+        { label: "Edit template", onClick: () => openEditor(candidate) },
+        enabled && { label: "Ask assistant", onClick: () => openAssistant(candidate) },
+        state.mode === "templates" && {
+          label: "Choose another template version",
+          onClick: () =>
+            setReplacement({ scope: replacementScope, candidateId: candidate.id, source: candidate.template.source }),
+        },
+        { label: "Save as new template", onClick: () => openEditor(candidate, true) },
+        {
+          label: "Accept all answers…",
+          disabled: !candidate.result,
+          hint: candidate.result ? undefined : "Run this candidate on this document first.",
+          onClick: () => void acceptAnswers.open(candidate, false),
+        },
+        batch && {
+          label: "Accept answers for every document…",
+          disabled: !Object.values(state.pairs).some((byCandidate) => shown(byCandidate[candidate.id])),
+          onClick: () => void acceptAnswers.open(candidate, true),
+        },
+        // "Use for extraction", with the reason when it's unavailable.
+        extraction && {
+          label: "Use for extraction…",
+          disabled: extraction.disabled,
+          hint: extraction.reason,
+          onClick: extraction.onClick,
+        },
+        {
+          label: "Duplicate candidate",
+          disabled: state.candidates.length >= MAX_CANDIDATES,
+          onClick: () => evaluation.duplicate(candidate.id),
+        },
+        {
+          label: "Remove candidate",
+          danger: true,
+          disabled: state.candidates.length <= 1 || busyFor(candidate.id),
+          onClick: () => removeCandidate(candidate),
+        },
+      ],
+    };
   };
-
-  const menuFor = (candidate) => ({
-    inputs: { shared: state.mode === "templates" },
-    onInputChange: (key, value) => setInput(candidate, key, value),
-    // Shown as its own button beside the menu while the candidate fails verified fields.
-    improve:
-      enabled && failingFieldNames(state, document, candidate).length > 0
-        ? () => void improveFailingFields(candidate)
-        : null,
-    actions: [
-      { label: "Edit template", onClick: () => openEditor(candidate) },
-      enabled && { label: "Ask assistant", onClick: () => openAssistant(candidate) },
-      state.mode === "templates" && {
-        label: "Choose another template version",
-        onClick: () =>
-          setReplacement({ scope: replacementScope, candidateId: candidate.id, source: candidate.template.source }),
-      },
-      { label: "Save as new template", onClick: () => openEditor(candidate, true) },
-      {
-        label: "Accept all answers…",
-        disabled: !candidate.result,
-        hint: candidate.result ? undefined : "Run this candidate on this document first.",
-        onClick: () => void acceptAnswers.open(candidate, false),
-      },
-      batch && {
-        label: "Accept answers for every document…",
-        disabled: !Object.values(state.pairs).some((byCandidate) => shown(byCandidate[candidate.id])),
-        onClick: () => void acceptAnswers.open(candidate, true),
-      },
-      extractionAction(candidate),
-      {
-        label: "Duplicate candidate",
-        disabled: state.candidates.length >= MAX_CANDIDATES,
-        onClick: () => evaluation.duplicate(candidate.id),
-      },
-      {
-        label: "Remove candidate",
-        danger: true,
-        disabled: state.candidates.length <= 1 || busyFor(candidate.id),
-        onClick: () => removeCandidate(candidate),
-      },
-    ],
-  });
 
   const runFor = (candidate, index) => ({
     label: `Run candidate ${index + 1}`,
