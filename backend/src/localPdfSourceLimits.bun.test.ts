@@ -3,8 +3,7 @@ import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, mock } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
@@ -23,8 +22,7 @@ afterEach(async () => {
 test.each(["/v1/extract", "/v1/templates/generate"])(
   "%s rejects compressed PDF expansion before durable or gateway side effects",
   async (path) => {
-    const stateDirectory = await createTestProductDirectory(join(tmpdir(), "pdf-admission-limits-"));
-    cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+    const stateDirectory = await createTestProductDirectory("pdf-admission-limits-");
 
     const workspace = workspaceFixture({
       id: "workspace_pdf_limits",
@@ -34,7 +32,6 @@ test.each(["/v1/extract", "/v1/templates/generate"])(
 
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
     const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-    cleanups.push(registry.closeAll);
     const lease = registry.acquire({ workspaceId: workspace.id })!;
 
     try {

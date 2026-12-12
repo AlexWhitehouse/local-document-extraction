@@ -4,9 +4,6 @@ import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 // @ts-expect-error The frontend adapter is JavaScript.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
 
@@ -21,14 +18,13 @@ afterEach(async () => {
 const at = (second: number) => `2026-10-02T12:00:${String(second).padStart(2, "0")}.000Z`;
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-listing-"), ["workspace"]);
+  const stateDirectory = await createTestProductDirectory("document-listing-", ["workspace"]);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = registry.acquire({ workspaceId: "workspace" })!;
   const store = lease.store;
   cleanups.push(async () => {
     lease.release();
     await registry.closeAll();
-    await rm(stateDirectory, { recursive: true, force: true });
   });
   await store.createTemplate({
     templateId: "invoice",

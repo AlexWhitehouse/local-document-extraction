@@ -4,29 +4,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-type PackageUpgradeReview = {
-  category: "parser" | "build-tool" | "spreadsheet" | "networking";
-  from: string;
-  kind: "upgrade";
-  name: string;
-  rationale: string;
-  to: string;
-};
-
-type UnchangedPackageReview = {
-  category: "authentication" | "native-binary";
-  from: string;
-  kind: "unchanged";
-  name: string;
-  rationale: string;
-  to: string;
-};
-
-const sensitivePackageReviews: Array<PackageUpgradeReview | UnchangedPackageReview> = [
+const upgrades = [
   {
     category: "parser",
     from: "6.1.200",
-    kind: "upgrade",
     name: "pdfjs-dist",
     rationale: "Malicious-PDF JavaScript execution advisory repair.",
     to: "6.2.108",
@@ -34,7 +15,6 @@ const sensitivePackageReviews: Array<PackageUpgradeReview | UnchangedPackageRevi
   {
     category: "build-tool",
     from: "5.4.21",
-    kind: "upgrade",
     name: "vite",
     rationale: "Remove the vulnerable Vite/esbuild line and align build/test tooling.",
     to: "8.2.2",
@@ -42,7 +22,6 @@ const sensitivePackageReviews: Array<PackageUpgradeReview | UnchangedPackageRevi
   {
     category: "spreadsheet",
     from: "8.3.2",
-    kind: "upgrade",
     name: "uuid",
     rationale: "Narrow override removes ExcelJS's vulnerable transitive UUID release.",
     to: "11.1.1",
@@ -50,26 +29,9 @@ const sensitivePackageReviews: Array<PackageUpgradeReview | UnchangedPackageRevi
   {
     category: "networking",
     from: "7.28.0",
-    kind: "upgrade",
     name: "undici",
     rationale: "Range-compatible production audit repair.",
     to: "7.29.0",
-  },
-  {
-    category: "authentication",
-    from: "1.6.23",
-    kind: "unchanged",
-    name: "better-auth",
-    rationale: "No authentication package version changed in this Bun/security batch.",
-    to: "1.6.23",
-  },
-  {
-    category: "native-binary",
-    from: "1.0.2",
-    kind: "unchanged",
-    name: "@napi-rs/canvas",
-    rationale: "No native package version changed; global-store smoke covers the existing optional binary.",
-    to: "1.0.2",
   },
 ];
 
@@ -137,10 +99,9 @@ export function summarizePackageDiffEvidence(evidence: PackageDiffEvidence): Pac
 
 async function generatePackageDiffEvidence(): Promise<void> {
   await Promise.all([mkdir(evidenceDirectory, { recursive: true }), mkdir(rawDirectory, { recursive: true })]);
-  const generated: Array<{ review: PackageUpgradeReview; evidence: PackageDiffEvidence; filename: string }> = [];
+  const generated: Array<{ review: typeof upgrades[number]; evidence: PackageDiffEvidence; filename: string }> = [];
 
-  for (const review of sensitivePackageReviews) {
-    if (review.kind !== "upgrade") continue;
+  for (const review of upgrades) {
     process.stdout.write(`Reviewing ${review.name} ${review.from} → ${review.to}...\n`);
 
     const child = Bun.spawn(
@@ -194,11 +155,8 @@ async function generatePackageDiffEvidence(): Promise<void> {
     "",
     "## Unchanged sensitive boundaries",
     "",
-    ...sensitivePackageReviews.flatMap((review) =>
-      review.kind === "unchanged"
-        ? [`- **${review.category}:** \`${review.name}@${review.to}\` — ${review.rationale}`]
-        : [],
-    ),
+    "- **authentication:** `better-auth@1.6.23` — No authentication package version changed in this Bun/security batch.",
+    "- **native-binary:** `@napi-rs/canvas@1.0.2` — No native package version changed; global-store smoke covers the existing optional binary.",
     "",
     "The JSON records include changed/added/deleted files, install-script and entry-point notes, new package/sensitive-module imports, executable-file changes, and normalized patches as reported by Bun 1.4 `pm diff`.",
     "",

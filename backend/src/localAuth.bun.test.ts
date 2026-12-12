@@ -8,19 +8,21 @@ import { createLocalAuth, localTrustedOrigins } from "./localAuth";
 import { createTestLocalApplication as createLocalApplication } from "./testing/localApplicationFixture";
 import type { LocalMailMessage } from "./localMailSink";
 
+const credentials = { email: "ada@example.com", password: "Strong1!" };
+
+const ada = { name: "Ada Lovelace", ...credentials };
+
+function authPost(path: string, body: Record<string, string | undefined>) {
+  return new Request(`http://127.0.0.1:8787/api/auth/${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
 test("email/password sign-up captures an Account email verification link", async () => {
   await withAuth(async ({ auth, messages }) => {
-    const response = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          name: "Ada Lovelace",
-          email: "ada@example.com",
-          password: "Strong1!",
-        }),
-      }),
-    );
+    const response = await auth.handler(authPost("sign-up/email", ada));
 
     expect(response.status).toBe(200);
     expect(messages).toEqual([
@@ -44,13 +46,7 @@ test("auth trusts configured origins without a maintainer deployment", () => {
 
 test("Better Auth records the Cloudflare connecting IP only when its header is explicitly trusted", async () => {
   await withAuth(async ({ auth, messages, database }) => {
-    await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    await auth.handler(authPost("sign-up/email", ada));
     const verificationUrl = messages[0]?.text.match(/https?:\/\/\S+/)?.[0];
     await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
 
@@ -76,17 +72,7 @@ test("the local Fetch application delegates email/password sign-up to Better Aut
   await withAuth(async ({ auth, messages }) => {
     const application = createLocalApplication({ auth });
 
-    const response = await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          name: "Ada Lovelace",
-          email: "ada@example.com",
-          password: "Strong1!",
-        }),
-      }),
-    );
+    const response = await application(authPost("sign-up/email", ada));
 
     expect(response.status).toBe(200);
     expect(messages).toHaveLength(1);
@@ -97,13 +83,7 @@ test("the local Fetch application rejects sign-up passwords that fail the Accoun
   await withAuth(async ({ auth }) => {
     const application = createLocalApplication({ auth });
 
-    const response = await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "password" }),
-      }),
-    );
+    const response = await application(authPost("sign-up/email", { name: "Ada Lovelace", email: "ada@example.com", password: "password" }));
 
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({
@@ -117,21 +97,9 @@ test("the local Fetch application rejects sign-up passwords that fail the Accoun
 
 test("unverified accounts stay blocked until their captured verification link is consumed", async () => {
   await withAuth(async ({ auth, messages }) => {
-    await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    await auth.handler(authPost("sign-up/email", ada));
 
-    const unverifiedSignIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    const unverifiedSignIn = await auth.handler(authPost("sign-in/email", credentials));
 
     expect(unverifiedSignIn.ok).toBe(false);
 
@@ -140,13 +108,7 @@ test("unverified accounts stay blocked until their captured verification link is
     const verificationResponse = await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
     expect(verificationResponse.status).toBe(302);
 
-    const verifiedSignIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    const verifiedSignIn = await auth.handler(authPost("sign-in/email", credentials));
 
     expect(verifiedSignIn.status).toBe(200);
   });
@@ -154,23 +116,11 @@ test("unverified accounts stay blocked until their captured verification link is
 
 test("Better Auth updates the signed-in user's profile name and refreshes the session", async () => {
   await withAuth(async ({ auth, messages }) => {
-    await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    await auth.handler(authPost("sign-up/email", ada));
     const verificationUrl = messages[0]?.text.match(/https?:\/\/\S+/)?.[0];
     await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
 
-    const signIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    const signIn = await auth.handler(authPost("sign-in/email", credentials));
 
     const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
 
@@ -191,31 +141,13 @@ test("Better Auth updates the signed-in user's profile name and refreshes the se
 
 test("password reset requests do not disclose account existence and captured reset links change the password", async () => {
   await withAuth(async ({ auth, messages }) => {
-    await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+    await auth.handler(authPost("sign-up/email", ada));
     const verificationUrl = messages[0]?.text.match(/https?:\/\/\S+/)?.[0];
     await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
 
-    const knownRequest = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/request-password-reset", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", redirectTo: "/reset-password" }),
-      }),
-    );
+    const knownRequest = await auth.handler(authPost("request-password-reset", { email: "ada@example.com", redirectTo: "/reset-password" }));
 
-    const unknownRequest = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/request-password-reset", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "unknown@example.com", redirectTo: "/reset-password" }),
-      }),
-    );
+    const unknownRequest = await auth.handler(authPost("request-password-reset", { email: "unknown@example.com", redirectTo: "/reset-password" }));
 
     expect(knownRequest.status).toBe(unknownRequest.status);
     await expect(knownRequest.text()).resolves.toBe(await unknownRequest.text());
@@ -226,23 +158,11 @@ test("password reset requests do not disclose account existence and captured res
 
     const token = new URL(resetUrl!).pathname.split("/").at(-1);
 
-    const resetResponse = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/reset-password", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, newPassword: "Updated1!" }),
-      }),
-    );
+    const resetResponse = await auth.handler(authPost("reset-password", { token, newPassword: "Updated1!" }));
 
     expect(resetResponse.status).toBe(200);
 
-    const updatedSignIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Updated1!" }),
-      }),
-    );
+    const updatedSignIn = await auth.handler(authPost("sign-in/email", { email: "ada@example.com", password: "Updated1!" }));
 
     expect(updatedSignIn.status).toBe(200);
   });
@@ -250,29 +170,8 @@ test("password reset requests do not disclose account existence and captured res
 
 test("configured local admin emails receive persisted Application admin sessions", async () => {
   await withAuth(async ({ auth, messages }) => {
-    await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Admin", email: "admin@example.com", password: "Strong1!" }),
-      }),
-    );
-    const verificationUrl = messages[0]?.text.match(/https?:\/\/\S+/)?.[0];
-    await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
-
-    const signIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "admin@example.com", password: "Strong1!" }),
-      }),
-    );
-
-    const session = await auth.getSession(
-      new Request("http://127.0.0.1:8787", {
-        headers: { cookie: signIn.headers.get("set-cookie")?.split(";", 1)[0]! },
-      }),
-    );
+    const cookie = await createVerifiedCookie(auth, messages, "Admin", "admin@example.com");
+    const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
 
     expect(session?.role).toBe("admin");
   });
@@ -416,13 +315,7 @@ test("Application admins can unban a local account so it can sign in again", asy
       }),
     );
 
-    const signIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "user@example.com", password: "Strong1!" }),
-      }),
-    );
+    const signIn = await auth.handler(authPost("sign-in/email", { email: "user@example.com", password: "Strong1!" }));
 
     expect(signIn.status).toBe(200);
   });
@@ -524,13 +417,7 @@ async function createVerifiedCookie(
   name: string,
   email: string,
 ): Promise<string> {
-  await auth.handler(
-    new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name, email, password: "Strong1!" }),
-    }),
-  );
+  await auth.handler(authPost("sign-up/email", { name, email, password: "Strong1!" }));
 
   const verificationUrl = messages
     .filter((message) => message.to === email)
@@ -539,13 +426,7 @@ async function createVerifiedCookie(
 
   await auth.handler(new Request(verificationUrl!, { redirect: "manual" }));
 
-  const signIn = await auth.handler(
-    new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email, password: "Strong1!" }),
-    }),
-  );
+  const signIn = await auth.handler(authPost("sign-in/email", { email, password: "Strong1!" }));
 
   return signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
 }
@@ -595,22 +476,18 @@ async function withAuth(
   }) => Promise<void>,
   settings: { trustedIpHeaders?: string[] } = {},
 ): Promise<void> {
-  const database = await createTestControlDatabase();
+  await using database = await createTestControlDatabase();
   const messages: LocalMailMessage[] = [];
 
-  try {
-    const auth = await createLocalAuth({
-      ...settings,
-      requireEmailVerification: true,
-      adminEmails: ["admin@example.com"],
-      baseURL: "http://127.0.0.1:8787",
-      pool: database.pool,
-      mailSink: { capture: async (message) => { messages.push(message); } },
-      secret: "01234567890123456789012345678901",
-    });
+  const auth = await createLocalAuth({
+    ...settings,
+    requireEmailVerification: true,
+    adminEmails: ["admin@example.com"],
+    baseURL: "http://127.0.0.1:8787",
+    pool: database.pool,
+    mailSink: { capture: async (message) => { messages.push(message); } },
+    secret: "01234567890123456789012345678901",
+  });
 
-    await work({ auth, messages, database });
-  } finally {
-    await database.close();
-  }
+  await work({ auth, messages, database });
 }

@@ -12,8 +12,6 @@ import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { readModelCallUsage } from "./consumer/modelUsage";
 import { expectBucketsMatchUploads, expectSameMetrics, readCostAccounting, sumUploadMetrics } from "./testing/costBucketAccounting";
@@ -31,7 +29,7 @@ const uploaded = "2026-09-01T10:30:00.000Z",
 const range = parseCostRange("2026-09-01", "2026-09-03", "day");
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-costs-"), ["test"]);
+  const stateDirectory = await createTestProductDirectory("workspace-costs-", ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   await store.close();
   cleanup.push(() => {

@@ -6,8 +6,6 @@ import { createLocalApplication } from "../testing/productRuntimeFixture";
 import { afterEach, expect, setSystemTime, spyOn } from "bun:test";
 import { fixtureTest as test } from "../testing/fixtureTest";
 import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { parseJson, type JsonObject } from "../../../shared/json";
@@ -30,7 +28,7 @@ const toolResult = z.object({ result: z.object({ structuredContent: z.record(z.s
 const errorResult = z.object({ error: z.object({ code: z.string() }) });
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "mcp-uploads-test-"));
+  const stateDirectory = await createTestProductDirectory("mcp-uploads-test-");
   await ensureLocalStateDirectories(stateDirectory);
   const database = testProductDatabase(stateDirectory);
   let fetchApplication: (request: Request) => Promise<Response> | Response = () => new Response(null, { status: 503 });

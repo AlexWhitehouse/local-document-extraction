@@ -7,8 +7,6 @@ import { readTextFieldsResponse, readJobAdmission } from "./testing/responseFixt
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
@@ -39,7 +37,7 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-objects-"));
+  const stateDirectory = await createTestProductDirectory("retained-source-objects-");
 
   const workspace = workspaceFixture({
     id: "workspace_a",

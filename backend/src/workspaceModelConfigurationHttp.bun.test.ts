@@ -7,9 +7,7 @@ import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { readdirSync } from "node:fs";
 import type { LocalAuth } from "./localAuth";
 
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
@@ -34,10 +32,8 @@ const draft = {
 const { credential: _credential, ...withoutCredential } = draft;
 
 async function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void } = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-http-"), ["workspace_a"]);
-  cleanups.push(() => rmSync(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("workspace-model-http-", ["workspace_a"]);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
 
   const auth: LocalAuth = {
     handler: async () => new Response(null),

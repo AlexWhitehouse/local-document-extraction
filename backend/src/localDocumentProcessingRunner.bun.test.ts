@@ -4,9 +4,6 @@ import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
@@ -120,11 +117,9 @@ test("real gateway calls retain split reassessments, automatic selection, and re
 });
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"), ["workspace_a"]);
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("document-processing-runner-", ["workspace_a"]);
   const workspaceId = "workspace_a";
   const store = await createConfiguredTestProductStore({ stateDirectory, workspaceId });
-  cleanups.push(() => store.close());
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduled: LocalQueuedExtractionJob[] = [];
   const fields = [{ id: "total", name: "Total", description: "PRIVATE FIELD GUIDANCE", data_type: "number" as const }];

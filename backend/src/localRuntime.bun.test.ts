@@ -1,25 +1,11 @@
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, mock } from "bun:test";
+import { describe, expect, mock } from "bun:test";
 import { fixtureTest as it } from "./testing/fixtureTest";
 
 import { createLocalRuntimeFetchHandler, ensureLocalStateDirectories } from "./localRuntime";
-
-const temporaryDirectories: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
-});
-
-async function createTemporaryDirectory(prefix: string): Promise<string> {
-  const directory = await createTestProductDirectory(join(tmpdir(), prefix));
-  temporaryDirectories.push(directory);
-
-  return directory;
-}
 
 describe("local Bun runtime", () => {
   it("exposes the health endpoint through the local Fetch application", async () => {
@@ -32,7 +18,7 @@ describe("local Bun runtime", () => {
   });
 
   it("creates the local state directory structure", async () => {
-    const rootDirectory = await createTemporaryDirectory("document-extraction-state-");
+    const rootDirectory = await createTestProductDirectory("document-extraction-state-");
     const stateDirectory = join(rootDirectory, ".local");
 
     await ensureLocalStateDirectories(stateDirectory);
@@ -47,7 +33,7 @@ describe("local Bun runtime", () => {
   });
 
   it("routes API Requests to the Fetch-style application handler", async () => {
-    const assetsDirectory = await createTemporaryDirectory("document-extraction-assets-");
+    const assetsDirectory = await createTestProductDirectory("document-extraction-assets-");
     const api = mock(async () => Response.json({ ok: true, service: "document-extraction-api" }));
     const fetch = createLocalRuntimeFetchHandler({ assetsDirectory, api });
 
@@ -60,7 +46,7 @@ describe("local Bun runtime", () => {
   });
 
   it("serves built assets and falls back to the SPA for non-API reads", async () => {
-    const assetsDirectory = await createTemporaryDirectory("document-extraction-assets-");
+    const assetsDirectory = await createTestProductDirectory("document-extraction-assets-");
     await writeFile(join(assetsDirectory, "index.html"), "<main>Document Extraction</main>");
     await writeFile(join(assetsDirectory, "app.js"), "console.log('ready')");
     const api = mock(async () => new Response(null, { status: 404 }));
@@ -76,7 +62,7 @@ describe("local Bun runtime", () => {
   });
 
   it("serves a lazy asset with validators, byte ranges, and equivalent bodyless HEAD metadata", async () => {
-    const assetsDirectory = await createTemporaryDirectory("document-extraction-assets-");
+    const assetsDirectory = await createTestProductDirectory("document-extraction-assets-");
     await writeFile(join(assetsDirectory, "index.html"), "<main>Document Extraction</main>");
     await writeFile(join(assetsDirectory, "app.js"), "console.log('ready')");
     const api = mock(async () => new Response(null, { status: 404 }));
@@ -144,7 +130,7 @@ describe("local Bun runtime", () => {
   });
 
   it("keeps auth and product API routing ahead of colliding built files", async () => {
-    const assetsDirectory = await createTemporaryDirectory("document-extraction-assets-");
+    const assetsDirectory = await createTestProductDirectory("document-extraction-assets-");
     await mkdir(join(assetsDirectory, "api", "auth"), { recursive: true });
     await mkdir(join(assetsDirectory, "v1"), { recursive: true });
     await writeFile(join(assetsDirectory, "api", "auth", "get-session"), "asset auth");
@@ -170,7 +156,7 @@ describe("local Bun runtime", () => {
   });
 
   it("contains encoded traversal and symlink escape attempts inside the frontend root", async () => {
-    const parentDirectory = await createTemporaryDirectory("document-extraction-containment-");
+    const parentDirectory = await createTestProductDirectory("document-extraction-containment-");
     const assetsDirectory = join(parentDirectory, "dist");
     const stateDirectory = join(parentDirectory, ".local");
     await mkdir(assetsDirectory, { recursive: true });
@@ -201,7 +187,7 @@ describe("local Bun runtime", () => {
   });
 
   it("retains the unavailable response when the frontend build is missing", async () => {
-    const assetsDirectory = join(await createTemporaryDirectory("document-extraction-assets-missing-"), "dist");
+    const assetsDirectory = join(await createTestProductDirectory("document-extraction-assets-missing-"), "dist");
 
     const handler = createLocalRuntimeFetchHandler({
       assetsDirectory,

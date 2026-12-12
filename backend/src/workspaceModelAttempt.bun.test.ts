@@ -3,8 +3,6 @@ import { createLocalWorkspaceProductStore, createTestProductDirectory } from "./
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
@@ -28,7 +26,7 @@ const message = (jobId: string) => ({
 });
 
 test("each claimed attempt checks configuration before reading Source bytes, without gateway retries or outcomes", async () => {
-  const stateDirectory = await createTestProductDirectory(`${tmpdir()}/workspace-model-attempt-`, ["workspace_a"]);
+  const stateDirectory = await createTestProductDirectory("workspace-model-attempt-", ["workspace_a"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate(template);
   let sourceReads = 0;
@@ -91,7 +89,7 @@ test("each claimed attempt checks configuration before reading Source bytes, wit
 });
 
 test("an in-flight attempt keeps its configuration snapshot when the Workspace is cleared", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-snapshot-"));
+  const stateDirectory = await createTestProductDirectory("workspace-model-snapshot-");
   const initial = await configureTestWorkspace({ stateDirectory, workspaceId, modelName: "initial/model" });
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   await store.createTemplate(template);

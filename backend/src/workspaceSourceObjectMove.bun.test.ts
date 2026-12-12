@@ -1,204 +1,37 @@
+import { bucketSettings, errorCode, fakeBucket, storageFixture, WORKSPACE_ID } from "./testing/workspaceStorageFixture";
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
-import { createLocalApplication } from "./testing/productRuntimeFixture";
-import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
-import { createLocalRetainedOriginals } from "./localRetainedOriginals";
-import { bindPostgresWorkspace } from "./postgresConnection";
-import { afterEach, expect, spyOn } from "bun:test";
+import { createLocalWorkspaceProductStoreRegistry, testProductDatabase } from "./testing/productDatabaseFixture";
+import { expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { PDFDocument } from "pdf-lib";
+import { isJsonObject, type JsonObject } from "../../shared/json";
 
-import { isJsonObject, isString, type JsonObject } from "../../shared/json";
-
-import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
-import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
-
-import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
-import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
-import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
+import { INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { createLocalSourceObjectMover, readBody } from "./localSourceObjectMover";
-import { createLocalSourceObjectMoves } from "./localSourceObjectMoves";
-import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspace } from "./localWorkspaceControl";
 import type { RunScheduledItem } from "./scheduledTaskItem";
 
-import { createS3SourceObjectStore, SourceObjectUnavailableError, type SourceObjectStore } from "./s3SourceObjectStore";
-import { startFakeS3Server } from "./testing/fakeS3Server";
-import { readJobAdmission, readObjectResponse } from "./testing/responseFixture";
-import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { configureTestWorkspace } from "./testing/workspaceModelFixture";
-import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
-import { createWorkspaceSourceObjectMoveHttp } from "./workspaceSourceObjectMoveHttp";
-import { createWorkspaceSourceStorageHttp } from "./workspaceSourceStorageHttp";
-
-const cleanups: Array<() => void | Promise<void>> = [];
-
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-
-const WORKSPACE_ID = "workspace_a";
+import { SourceObjectUnavailableError, type SourceObjectStore } from "./s3SourceObjectStore";
+import { readObjectResponse } from "./testing/responseFixture";
 
 const HOUR = 60 * 60_000;
 
-function fakeBucket() {
-  const s3 = startFakeS3Server();
-  cleanups.push(s3.stop);
-
-  return s3;
-}
-
-async function harness({
-  installationBucketEnabled = true,
-  role = "owner",
-}: { installationBucketEnabled?: boolean; role?: LocalWorkspace["role"] } = {}) {
-  const installationS3 = fakeBucket();
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-move-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const workspace = workspaceFixture({ id: WORKSPACE_ID, max_source_file_bytes: 1024 * 1024, role });
-  let workspaceExists = true;
-  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
-  await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
-
-  await withStore(registry, async (store) =>
-    await store.createTemplate({
-      templateId: "tpl_invoice",
-      name: "Invoice",
-      description: null,
-      fields: [{ id: "total", name: "Total", data_type: "number", description: "Invoice total" }],
-      createdAt: new Date().toISOString(),
-    }),
-  );
-
-  const controlDatabase = testProductDatabase(stateDirectory);
-  const evaluationStoreFor = (workspaceId: string) => createEvaluationDocumentStore(bindPostgresWorkspace(controlDatabase.pool, workspaceId));
-  const originals = createLocalRetainedOriginals({ productStoreRegistry: registry, evaluationStoreFor });
-  const manifest = createLocalSourceObjectManifest(controlDatabase);
-  const moves = createLocalSourceObjectMoves({ database: controlDatabase, manifest });
-
-  const destinations = createLocalSourceStorageDestinations({
-    database: controlDatabase,
-    vault: createWorkspaceCredentialVault({
-      purpose: "source-storage-credential",
-      unavailable: () => new SourceObjectUnavailableError("Workspace storage credentials are unavailable"),
-    }),
-  });
-
-  const installation: S3SourceStorageConfiguration = {
-    bucket: "installation",
-    region: "us-east-1",
-    endpoint: installationS3.endpoint,
-    forcePathStyle: true,
-    prefix: "document-extraction/",
-    accessKeyId: "installation-access",
-    secretAccessKey: "installation-secret",
-  };
-
-  const installationBucket = installationBucketEnabled ? installation : undefined;
-
-  const sourceStorage: LocalSourceStorageConfiguration = {
-    originalRetentionEnabled: installationBucketEnabled,
-    workspaceOverridesEnabled: true,
-  };
-
-
-  const sourceObjects = createLocalRetainedSourceObjects({
-    manifest,
-    destinations,
-    installation: installationBucket,
-    namespace: await manifest.namespace(),
-    createStore: (configuration) =>
-      createS3SourceObjectStore(configuration, { writeDeadlineMs: 2_000, readDeadlineMs: 2_000 }),
-  });
-
-  const sourceFiles = createTestSourceStorage(stateDirectory).files;
-
-  const workspaceControl = workspaceControlFixture({
-    authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
-    getAcceptedWorkspaceContext: async ({ workspaceId }) => (workspaceExists && workspaceId === WORKSPACE_ID ? workspace : null),
-    hasPendingStarterTemplateBootstrap: async () => false,
-    workspaceExists: async () => workspaceExists,
-  });
-
-  const application = createLocalApplication({
-    auth: {
-      handler: async () => new Response(null),
-      getSession: async () => ({ id: "user_a", email: "ada@example.com", name: "Ada" }),
-    },
-    workspaceControl,
-    stateDirectory,
-    productStoreRegistry: registry,
-    sourceFileStore: sourceFiles,
-    sourceStorage,
-    sourceStorageDestinations: destinations,
-    sourceStorageControl: createWorkspaceSourceStorageHttp({
-      workspaceControl,
-      destinations,
-      manifest,
-      overridesEnabled: () => true,
-      resolveAddresses: async () => ["10.0.0.5"],
-      moves: createWorkspaceSourceObjectMoveHttp({
-        moves,
-        manifest,
-        destinations,
-        sourceObjects,
-        installation: installationBucket,
-      }),
-    }),
-    sourceObjects,
-    scheduleQueuedJob: async () => {},
-  });
-
-  const storage = (path = "", init: RequestInit = {}) =>
-    application(new Request(`http://localhost/v1/workspaces/${WORKSPACE_ID}/source-storage${path}`, init));
-
-  const api = (path: string, init: RequestInit = {}) =>
-    application(
-      new Request(`http://localhost/v1${path}`, {
-        ...init,
-        headers: { ...Object.fromEntries(new Headers(init.headers)), authorization: "Bearer key-a" },
-      }),
-    );
-
+async function harness(options: { installationBucket?: boolean; role?: LocalWorkspace["role"] } = {}) {
+  const base = await storageFixture({ ...options, enableMoves: true });
+  const { registry, sourceObjects, manifest, settings: storage, moves, originals, workspaceControl } = base;
   let revision = 0;
 
   const useBucket = async (bucket: ReturnType<typeof fakeBucket>, prefix = "tenant/") => {
-    const saved = await storage("", {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        ...(revision ? { "if-match": `"source-storage-${revision}"` } : { "if-none-match": "*" }),
-      },
-      body: JSON.stringify({
-        endpoint: bucket.endpoint,
-        region: "eu-west-2",
-        bucket: "tenant-documents",
-        prefix,
-        access_key_id: "tenant-access-key",
-        secret_access_key: "tenant-secret-key",
-        confirm_unversioned_bucket: true,
-      }),
-    });
+    const saved = await base.save(bucketSettings(bucket.endpoint, { prefix }),
+      revision ? { "if-match": `"source-storage-${revision}"` } : { "if-none-match": "*" },
+    );
 
     expect(saved.status).toBe(200);
     revision += 1;
   };
 
-  /** Submits a Document and fails it, so it is settled and its original can move. */
   const submit = async ({ settle = true } = {}) => {
-    const pdf = await PDFDocument.create();
-    pdf.addPage();
-    const form = new FormData();
-    form.set("document", new File([new Uint8Array(await pdf.save())], "invoice.pdf", { type: "application/pdf" }));
-    form.set("template_id", "tpl_invoice");
-    const response = await api("/extract", { method: "POST", body: form });
-    expect(response.status).toBe(202);
-    const jobId = (await readJobAdmission(response)).job_id;
+    const jobId = await base.submit();
 
     if (settle) await fail(jobId);
 
@@ -245,41 +78,17 @@ async function harness({
 
   const summary = async () => readObjectResponse(await storage("/move"));
 
-  const cleanupAt = (at: number) =>
-    createLocalSourceObjectCleanup({
-      manifest,
-      storeFor: sourceObjects.storeFor,
-      destinations,
-      productStoreRegistry: registry,
-      evaluationStoreFor,
-      workspaceControl,
-      now: () => at,
-      random: () => 0.5,
-    });
-
   return {
-    api,
-    cleanupAt,
-    destinations,
+    ...base,
     fail,
-    installationS3,
-    manifest,
     mover,
-    moves,
     original,
-    evaluationStore: evaluationStoreFor(WORKSPACE_ID),
-    registry,
+    evaluationStore: base.evaluationStoreFor(WORKSPACE_ID),
     runMove,
-    sourceFiles,
-    sourceObjects,
-    stateDirectory,
     storage,
     submit,
     summary,
     useBucket,
-    setWorkspaceExists: (value: boolean) => {
-      workspaceExists = value;
-    },
   };
 }
 
@@ -304,12 +113,6 @@ function objectAt(value: JsonObject, key: string, index?: number): JsonObject {
   if (!isJsonObject(item)) throw new Error(`Expected an object at ${key}`);
 
   return item;
-}
-
-async function errorCode(response: Response): Promise<string | undefined> {
-  const error = (await readObjectResponse(response)).error;
-
-  return isJsonObject(error) && isString(error.code) ? error.code : undefined;
 }
 
 const start = (h: Awaited<ReturnType<typeof harness>>) =>
@@ -379,7 +182,7 @@ test("members cannot see or start moves, and a move needs a bucket to move into"
   expect(await errorCode(await member.summary().then(() => member.storage("/move")))).toBe("insufficient_workspace_role");
   expect(await errorCode(await start(member))).toBe("insufficient_workspace_role");
 
-  const withoutBucket = await harness({ installationBucketEnabled: false });
+  const withoutBucket = await harness({ installationBucket: false });
   expect(await withoutBucket.summary()).toMatchObject({
     target: null,
     unavailable_reason: "no_remote_storage",

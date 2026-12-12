@@ -11,8 +11,7 @@ import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
@@ -68,8 +67,7 @@ async function harness({
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-document-recovery-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("evaluation-document-recovery-");
 
   const workspace = workspaceFixture({
     id: WORKSPACE_ID,
@@ -81,7 +79,6 @@ async function harness({
 
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
   const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 

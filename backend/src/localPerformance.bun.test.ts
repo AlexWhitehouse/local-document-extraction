@@ -5,14 +5,13 @@ import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 import { createLocalResourceController } from "./localResourceController";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 test("indexed search preserves literal substring semantics, lifecycle updates and deletion", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-search-index-"), ["test"]);
+  const dir = await createTestProductDirectory("extraction-search-index-", ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl_test", name: "Test", description: null,
@@ -93,7 +92,7 @@ test("indexed search preserves literal substring semantics, lifecycle updates an
 });
 
 test("the diagnostic Source inventory walks the Source tree far less often than storage sampling", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-inventory-"));
+  const dir = await createTestProductDirectory("extraction-source-inventory-");
   await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
   await writeFile(join(dir, "scratch/source-cache", "first"), new Uint8Array(10));
   const queue = createLocalExtractionQueue();
@@ -126,7 +125,7 @@ test("the diagnostic Source inventory walks the Source tree far less often than 
 });
 
 test("admission samples free disk without scanning Source history", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-admission-sampling-"));
+  const dir = await createTestProductDirectory("extraction-admission-sampling-");
   await mkdir(join(dir, "scratch/source-cache"), { recursive: true });
   await writeFile(join(dir, "scratch/source-cache", "source"), new Uint8Array(123));
   const queue = createLocalExtractionQueue();
@@ -152,7 +151,7 @@ test("admission samples free disk without scanning Source history", async () => 
 });
 
 test("recovery preserves actively owned attempts while recovering abandoned work", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-active-recovery-"), ["test"]);
+  const dir = await createTestProductDirectory("extraction-active-recovery-", ["test"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory: dir, workspaceId: "test" });
   await store.createTemplate({
     templateId: "tpl", name: "Test", description: null,
@@ -191,7 +190,7 @@ test("recovery preserves actively owned attempts while recovering abandoned work
 });
 
 test("Source deletion removes only its object and is idempotent", async () => {
-  const dir = await createTestProductDirectory(join(tmpdir(), "extraction-source-deletion-"));
+  const dir = await createTestProductDirectory("extraction-source-deletion-");
   const { files } = createTestSourceStorage(dir);
   const workspaceId = "test";
   const source = { workspaceId, jobId: "job", mimeType: "image/png", bytes: new Uint8Array([1]) };

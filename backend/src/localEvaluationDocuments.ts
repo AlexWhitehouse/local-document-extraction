@@ -1,5 +1,5 @@
 import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
-import { readableFromWeb } from "./localWebStream";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import {
   isJsonObject,
   isJsonArray,
@@ -10,11 +10,8 @@ import {
   isNumber,
 } from "../../shared/json";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { relative, resolve } from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 
 import { parseExpectedAnswerSet, referenceFields, type ExpectedAnswerSet } from "./lib/evaluationReference";
 import { HttpError } from "./lib/http";
@@ -167,7 +164,10 @@ export function createLocalEvaluationDocuments({
 
       try {
         await mkdir(evaluationDirectory, { recursive: true, mode: 0o700 });
-        const size = await writeBounded(read.stream(), destinationPath, maxBytes, signal);
+
+        const size = await writeBoundedSourceStream(
+          read.stream(), destinationPath, maxBytes, signal, "Library original exceeds the processing limit",
+        );
 
         return { ok: true, mimeType: source.source_mime_type, size, name: source.source_name };
       } catch (error) {
@@ -703,26 +703,6 @@ async function publishOriginal({
       throw new SourceUnavailableError("The original could not be saved");
     },
   });
-}
-
-async function writeBounded(
-  stream: ReadableStream<Uint8Array>,
-  path: string,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<number> {
-  let size = 0;
-
-  const limit = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      size += chunk.byteLength;
-      callback(size > maxBytes ? new Error("Library original exceeds the processing limit") : null, chunk);
-    },
-  });
-
-  await pipeline(readableFromWeb(stream), limit, createWriteStream(path, { flags: "wx", mode: 0o600 }), { signal });
-
-  return size;
 }
 
 const invalidDocument = (message: string) => new HttpError(400, "invalid_evaluation_document", message);

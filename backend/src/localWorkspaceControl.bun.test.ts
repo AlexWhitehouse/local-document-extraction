@@ -4,8 +4,6 @@ import { jsonObject, jsonPath } from "./testing/jsonFixture";
 import { jsonTextFields, readObjectResponse, readTextFieldsResponse, readUserResponse } from "./testing/responseFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
@@ -22,7 +20,7 @@ const ORIGIN = "http://127.0.0.1:8787";
 const PNG = new Uint8Array([137, 80, 78, 71]);
 
 async function harness({ liveUpdateHub }: { liveUpdateHub?: LocalLiveUpdateHub } = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-control-"));
+  const stateDirectory = await createTestProductDirectory("workspace-control-");
   const database = testProductDatabase(stateDirectory);
   const verificationLinks: string[] = [];
   let mailCount = 0;
