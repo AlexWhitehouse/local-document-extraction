@@ -532,8 +532,6 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   timeoutMs: configuration.modelGatewayRequestTimeoutMs,
   retryDelayMs: extractionRetryDelayMs,
   schedule: scheduleExtraction,
-  notify: () => {},
-  observes: () => false,
   completed: () => localResourceController.recordCompletedJob(),
   outcome: localResourceController.recordGatewayOutcome,
   trackCallback: backgroundWork.track,
@@ -557,7 +555,6 @@ const localExtractionRunner = createLocalExtractionRunner({
 wakeExtraction = localExtractionRunner.wake;
 
 localResourceController.start();
-
 
 const localEvaluationDocuments = createLocalEvaluationDocuments({
   auth: localAuth.auth,
@@ -598,33 +595,30 @@ const application = createLocalApplication({
   modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
   installationStatus: machineRegistry.installationStatus,
-  diagnostics: async () => {
-    const snapshot = {
-      goProcessor: await goProcessor.diagnostics().catch(() => ({})),
-      admission: localSubmissionAdmission.snapshot(),
-      extractionQueue: localExtractionQueue.snapshot(),
-      modelPreparation: getModelPreparationSnapshot(),
-      pdfInspection: getPdfInspectionSnapshot(),
-      pdfPageOperations: getPdfPageOperationsSnapshot(),
-      liveUpdates: {
-        ...localLiveUpdateHub.diagnostics(),
-        runtimePendingWebSockets: server.pendingWebSockets,
-      },
-      productStores: localProductStoreRegistry.diagnostics(),
-      resources: localResourceController.snapshot(),
-      runtime: {
-        documentProcessor: "go",
-        bunRevision: Bun.revision,
-        bunVersion: Bun.version,
-        nodeVersion: process.versions.node,
-      },
-      sourceRetention: localSourceFileRetention.snapshot(),
-      costProjection: costProjection.snapshot(),
-      evaluationDocuments: localEvaluationDocuments.snapshot(),
-    };
-
-    return { ...snapshot, retainedObjects: await sourceObjectCleanup.snapshot() };
-  },
+  diagnostics: async () => ({
+    goProcessor: await goProcessor.diagnostics().catch(() => ({})),
+    admission: localSubmissionAdmission.snapshot(),
+    extractionQueue: localExtractionQueue.snapshot(),
+    modelPreparation: getModelPreparationSnapshot(),
+    pdfInspection: getPdfInspectionSnapshot(),
+    pdfPageOperations: getPdfPageOperationsSnapshot(),
+    liveUpdates: {
+      ...localLiveUpdateHub.diagnostics(),
+      runtimePendingWebSockets: server.pendingWebSockets,
+    },
+    productStores: localProductStoreRegistry.diagnostics(),
+    resources: localResourceController.snapshot(),
+    runtime: {
+      documentProcessor: "go",
+      bunRevision: Bun.revision,
+      bunVersion: Bun.version,
+      nodeVersion: process.versions.node,
+    },
+    sourceRetention: localSourceFileRetention.snapshot(),
+    costProjection: costProjection.snapshot(),
+    evaluationDocuments: localEvaluationDocuments.snapshot(),
+    retainedObjects: await sourceObjectCleanup.snapshot(),
+  }),
   maxSourceFileBytes,
   maxJsonRequestBytes,
   productAnalytics: localProductAnalytics,

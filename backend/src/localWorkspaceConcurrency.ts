@@ -6,19 +6,20 @@ export type LocalWorkspaceConcurrencyLimits = {
   clear(): void;
 };
 
+/** Applies while a read is pending or unavailable. */
+const UNAVAILABLE_LIMIT = 1;
+
 /**
  * The queue consults the limit on every scheduler pass. While a read is pending or unavailable,
  * the conservative limit applies. Successful reads wake the scheduler.
  */
 export function createLocalWorkspaceConcurrencyLimits({
   read,
-  unavailableLimit = 1,
   onUpdated,
 }: {
   /** The limit from Workspace product data, or null when the Workspace has no product data. */
-  read(workspaceId: string): number | null | Promise<number | null>;
-  unavailableLimit?: number;
-  onUpdated?: () => void;
+  read(workspaceId: string): Promise<number | null>;
+  onUpdated(): void;
 }): LocalWorkspaceConcurrencyLimits {
   const limits = new Map<string, number>();
   const pending = new Map<string, Promise<number | null>>();
@@ -29,35 +30,21 @@ export function createLocalWorkspaceConcurrencyLimits({
 
       if (cached !== undefined) return cached;
 
-      if (pending.has(workspaceId)) return unavailableLimit;
-      let limit: ReturnType<typeof read>;
+      if (pending.has(workspaceId)) return UNAVAILABLE_LIMIT;
+      const limit = read(workspaceId);
+      pending.set(workspaceId, limit);
+      void limit.then((value) => {
+        if (pending.get(workspaceId) !== limit) return;
+        pending.delete(workspaceId);
 
-      try {
-        limit = read(workspaceId);
-      } catch {
-        return unavailableLimit;
-      }
+        if (value === null) return;
+        limits.set(workspaceId, value);
+        onUpdated();
+      }, () => {
+        if (pending.get(workspaceId) === limit) pending.delete(workspaceId);
+      });
 
-      if (limit instanceof Promise) {
-        pending.set(workspaceId, limit);
-        void limit.then((value) => {
-          if (pending.get(workspaceId) !== limit) return;
-          pending.delete(workspaceId);
-
-          if (value === null) return;
-          limits.set(workspaceId, value);
-          onUpdated?.();
-        }, () => {
-          if (pending.get(workspaceId) === limit) pending.delete(workspaceId);
-        });
-
-        return unavailableLimit;
-      }
-
-      if (limit === null) return unavailableLimit;
-      limits.set(workspaceId, limit);
-
-      return limit;
+      return UNAVAILABLE_LIMIT;
     },
     invalidate: (workspaceId) => {
       limits.delete(workspaceId);

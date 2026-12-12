@@ -5,7 +5,6 @@ import {
   isJsonObject,
   isJsonArray,
   type JsonValue,
-  type JsonObject,
 } from "../../../shared/json";
 import type { TemplateDataType } from "../../../shared/templateVocabulary";
 import type { FieldDefinition } from "../lib/types";
@@ -85,10 +84,6 @@ function normalizeStatus(input: string): NormalizedModelField["status"] {
     : "error";
 }
 
-function isPlainObject(value: JsonValue | undefined): value is JsonObject {
-  return isJsonObject(value);
-}
-
 function normalizeByType(dataType: TemplateDataType, value: JsonValue | undefined): TypedAnswer {
   if (value === null || value === undefined) return { ok: true, value: null, normalized: null };
 
@@ -125,14 +120,14 @@ function normalizeByType(dataType: TemplateDataType, value: JsonValue | undefine
     }
 
     case "object":
-      return isPlainObject(value) ? { ok: true, value, normalized: null } : INVALID;
+      return isJsonObject(value) ? { ok: true, value, normalized: null } : INVALID;
     case "array":
       return isJsonArray(value) ? { ok: true, value, normalized: null } : INVALID;
     case "array<object>":
-      if (isJsonArray(value) && value.every(isPlainObject)) return { ok: true, value, normalized: null };
+      if (isJsonArray(value) && value.every(isJsonObject)) return { ok: true, value, normalized: null };
 
       // Table fields are requested as { columns, rows } under structured output.
-      if (isPlainObject(value) && isJsonArray(value.rows) && value.rows.every(isPlainObject)) {
+      if (isJsonObject(value) && isJsonArray(value.rows) && value.rows.every(isJsonObject)) {
         return { ok: true, value, normalized: null };
       }
 

@@ -3,7 +3,6 @@ import type { EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore"
 import type { LocalSourceObjectManifest, SourceObjectManifestEntry } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
-
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const BATCH_SIZE = 100;

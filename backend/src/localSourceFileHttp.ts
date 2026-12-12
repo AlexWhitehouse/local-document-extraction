@@ -10,7 +10,6 @@ import {
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { openRetainedSource } from "./localRetainedSourceRead";
-import { SourceObjectMissingError } from "./s3SourceObjectStore";
 
 /**
  * Streams a retained original. Workspace access is checked on every request; only the product
@@ -38,14 +37,6 @@ export async function handleRetainedSourceFileRead({
 
     if (!retained) return errorResponse(404, "source_not_retained", "The original document was not retained", noStore);
 
-    const missing = () => errorResponse(404, "source_missing", "The original document is missing from storage", noStore);
-
-    const unavailable = () =>
-      errorResponse(503, "source_unavailable", "The original document is temporarily unavailable", {
-        ...noStore,
-        "retry-after": "5",
-      });
-
     const headers = new Headers({
       ...sourceResponseHeaders(retained, workspace.id, "original-v1"),
       "content-type": retained.source_mime_type,
@@ -61,7 +52,12 @@ export async function handleRetainedSourceFileRead({
       workspaceId: workspace.id, scratchSignal: AbortSignal.any([request.signal, signal]),
     });
 
-    if (!read.ok) return read.reason === "missing" ? missing() : unavailable();
+    if (!read.ok) {
+      return read.reason === "missing"
+        ? errorResponse(404, "source_missing", "The original document is missing from storage", noStore)
+        : errorResponse(503, "source_unavailable", "The original document is temporarily unavailable", { ...noStore, "retry-after": "5" });
+    }
+
     headers.set("content-length", String(read.size));
 
     if (request.method === "HEAD") {
@@ -70,18 +66,7 @@ export async function handleRetainedSourceFileRead({
       return new Response(null, { headers });
     }
 
-    if (read.file) return new Response(read.stream(), { headers });
-
-    try {
-      return new Response(releaseWhenDone(read.stream(), read.release), { headers });
-    } catch (error) {
-      read.release();
-
-      if (error instanceof SourceObjectMissingError) return missing();
-      console.warn("Retained original could not be read from object storage", error);
-
-      return unavailable();
-    }
+    return new Response(releaseWhenDone(read.stream(), read.release), { headers });
   });
 }
 

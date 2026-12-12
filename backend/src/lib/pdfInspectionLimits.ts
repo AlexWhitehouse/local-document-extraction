@@ -1,4 +1,4 @@
-import { PDF_WORKER_WIRE } from "./pdfWorkerWire";
+import { PDF_WORKER_WIRE } from "./pdfProcessPool";
 
 /**
  * Upload inspection runs PDFium in isolated workers. Parsing is lazy: inspection

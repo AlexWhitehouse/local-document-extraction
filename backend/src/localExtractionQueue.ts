@@ -165,8 +165,6 @@ export function createLocalExtractionQueue({
   cancelTimer = (timer) => clearTimeout(timer),
   onHandlerError = (error) => console.error("Local extraction queue handler failed", error),
   getWorkspaceMaxConcurrent = () => Number.MAX_SAFE_INTEGER,
-  onWorkspaceIdle,
-  onCapacityAvailable,
   trackTransientWork,
   onProcessingCapacity,
 }: {
@@ -178,8 +176,6 @@ export function createLocalExtractionQueue({
   cancelTimer?: (timer: ReturnType<typeof setTimeout> | number | undefined) => void;
   onHandlerError?: (cause: unknown, job: LocalQueuedExtractionJob) => void;
   getWorkspaceMaxConcurrent?: (workspaceId: string) => number;
-  onWorkspaceIdle?: (workspaceId: string) => void | Promise<void>;
-  onCapacityAvailable?: () => void | Promise<void>;
   onProcessingCapacity?: () => void;
   trackTransientWork?: (work: Promise<void>) => Promise<void>;
 } = {}): LocalExtractionQueue & { processingCounts(): { active: number; inFlight: number; available: number } } {
@@ -208,7 +204,6 @@ export function createLocalExtractionQueue({
   const resumptions: Array<() => void> = [];
   const waitingLimit = Number.isSafeInteger(maxWaiting) && maxWaiting > 0 ? maxWaiting : 1_500;
   let pending = 0;
-  let overflowed = false;
   const activeByWorkspace = new Map<string, number>();
   const lastWasPacket = new Map<string, boolean>();
   let durableDeferrals = 0;
@@ -440,23 +435,6 @@ export function createLocalExtractionQueue({
 
           if (!activeByWorkspace.has(workspaceId) && !workspaceQueues.has(workspaceId))
             lastWasPacket.delete(workspaceId);
-
-          if (accepting && !activeByWorkspace.has(workspaceId) && !workspaceQueues.has(workspaceId)) {
-            void Promise.resolve()
-              .then(() => onWorkspaceIdle?.(workspaceId))
-              .catch((error) => {
-                if (!isTransient(job)) onHandlerError(error, job);
-              });
-          }
-
-          if (accepting && overflowed && pending + deferredJobs.length < Math.max(1, normalizedMaxBuffered / 2)) {
-            overflowed = false;
-            void Promise.resolve()
-              .then(() => onCapacityAvailable?.())
-              .catch((error) => {
-                if (!isTransient(job)) onHandlerError(error, job);
-              });
-          }
         });
     }
   };
@@ -550,7 +528,6 @@ export function createLocalExtractionQueue({
 
       if (pending + deferredJobs.length >= normalizedMaxBuffered) {
         durableDeferrals += 1;
-        overflowed = true;
 
         return "full";
       }

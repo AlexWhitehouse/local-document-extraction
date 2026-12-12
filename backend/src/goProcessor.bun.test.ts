@@ -34,8 +34,6 @@ const processorConfiguration = readLocalConfiguration({
   environment: { GO_PROCESSOR_BINARY: process.env.GO_PROCESSOR_TEST_BINARY },
 }).goProcessor;
 
-const goTest = test;
-
 const markupResultBytes = GO_BRIDGE.limits.resultBytes - bridgeMessages.nearLimit.resultSlackBytes;
 
 async function fixture(
@@ -156,7 +154,7 @@ async function fixture(
   };
 }
 
-goTest("automatic Template binding waits for the bulk retry Template lock before locking its Document", async () => {
+test("automatic Template binding waits for the bulk retry Template lock before locking its Document", async () => {
   const f = await fixture("success");
   const database = testProductDatabase(f.stateDirectory);
   const token = crypto.randomUUID();
@@ -171,7 +169,7 @@ goTest("automatic Template binding waits for the bulk retry Template lock before
       job: { ...queued, claim_token: token }, store: f.store, signal: AbortSignal.timeout(5_000),
     }, {
       stateDirectory: f.stateDirectory, sourceFiles: f.sourceFiles, timeoutMs: 5_000, retryDelayMs: 1,
-      schedule: () => {}, notify: () => {}, outcome: () => {},
+      schedule: () => {}, outcome: () => {},
     }, f.stateDirectory);
 
     await session("route/claim", null);
@@ -199,7 +197,7 @@ goTest("automatic Template binding waits for the bulk retry Template lock before
   }
 });
 
-goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
+test.each(["callback completion", "the deadline"])("Go callback keeps PDF pools open until %s", async (until) => {
   const backgroundWork = createLocalRuntimeBackgroundWork();
   const f = await fixture("success", false, false, { trackCallback: backgroundWork.track });
   const pages = createPdfPageOperations();
@@ -295,7 +293,7 @@ goTest.each(["callback completion", "the deadline"])("Go callback keeps PDF pool
   }
 });
 
-goTest("Go completes smart splitting, smart template selection, extraction, accounting and cleanup", async () => {
+test("Go completes smart splitting, smart template selection, extraction, accounting and cleanup", async () => {
   const f = await fixture("success");
 
   try {
@@ -324,7 +322,7 @@ goTest("Go completes smart splitting, smart template selection, extraction, acco
   } finally { await f.close(); }
 }, 30000);
 
-goTest("Go durably reschedules a throttled extraction and resumes with the persisted attempt", async () => {
+test("Go durably reschedules a throttled extraction and resumes with the persisted attempt", async () => {
   const f = await fixture("retry");
 
   try {
@@ -341,7 +339,7 @@ goTest("Go durably reschedules a throttled extraction and resumes with the persi
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go retains failed sources and does not retry deterministic gateway rejection", async () => {
+test("Go retains failed sources and does not retry deterministic gateway rejection", async () => {
   const f = await fixture("reject");
 
   try {
@@ -353,7 +351,7 @@ goTest("Go retains failed sources and does not retry deterministic gateway rejec
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go holds unmatched Documents for manual template selection", async () => {
+test("Go holds unmatched Documents for manual template selection", async () => {
   const f = await fixture("no_match");
 
   try {
@@ -363,7 +361,7 @@ goTest("Go holds unmatched Documents for manual template selection", async () =>
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go reassesses invalid split plans without losing or duplicating pages", async () => {
+test("Go reassesses invalid split plans without losing or duplicating pages", async () => {
   const f = await fixture("bad_split");
 
   try {
@@ -374,7 +372,7 @@ goTest("Go reassesses invalid split plans without losing or duplicating pages", 
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go renders a Document once across template selection and extraction", async () => {
+test("Go renders a Document once across template selection and extraction", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -402,7 +400,7 @@ goTest("Go renders a Document once across template selection and extraction", as
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go process crash preserves accepted work and restarts for durable recovery", async () => {
+test("Go process crash preserves accepted work and restarts for durable recovery", async () => {
   const f = await fixture("crash");
 
   try {
@@ -428,7 +426,7 @@ goTest("Go process crash preserves accepted work and restarts for durable recove
   } finally { await f.close(); }
 }, 20000);
 
-goTest("cleared model configuration terminally fails accepted work without spending a retry", async () => {
+test("cleared model configuration terminally fails accepted work without spending a retry", async () => {
   const f = await fixture("success");
 
   try {
@@ -441,7 +439,7 @@ goTest("cleared model configuration terminally fails accepted work without spend
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go retries an unreadable assessment response within the same durable round", async () => {
+test("Go retries an unreadable assessment response within the same durable round", async () => {
   const f = await fixture("empty_assessment");
 
   try {
@@ -452,7 +450,7 @@ goTest("Go retries an unreadable assessment response within the same durable rou
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go persists large extraction results while preserving accounting", async () => {
+test("Go persists large extraction results while preserving accounting", async () => {
   const f = await fixture("large_response");
 
   try {
@@ -462,7 +460,7 @@ goTest("Go persists large extraction results while preserving accounting", async
   } finally { await f.close(); }
 }, 15000);
 
-goTest("Go delivers a near-limit extraction result full of markup within the callback limit", async () => {
+test("Go delivers a near-limit extraction result full of markup within the callback limit", async () => {
   const f = await fixture("markup_response");
 
   try {
@@ -477,7 +475,7 @@ goTest("Go delivers a near-limit extraction result full of markup within the cal
   } finally { await f.close(); }
 }, 60000);
 
-goTest("observer failures do not turn accepted Documents into failed extractions", async () => {
+test("observer failures do not turn accepted Documents into failed extractions", async () => {
   const f = await fixture("success", false, true);
 
   try {
@@ -488,7 +486,7 @@ goTest("observer failures do not turn accepted Documents into failed extractions
   } finally { await f.close(); }
 }, 15000);
 
-goTest("split children own one-page PDFs and use isolated model context", async () => {
+test("split children own one-page PDFs and use isolated model context", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -516,7 +514,7 @@ goTest("split children own one-page PDFs and use isolated model context", async 
   } finally { await f.close(); }
 }, 30000);
 
-goTest("materialized children recover after losing the processor and its pixel cache", async () => {
+test("materialized children recover after losing the processor and its pixel cache", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -535,7 +533,7 @@ goTest("materialized children recover after losing the processor and its pixel c
   } finally { await f.close(); }
 }, 30000);
 
-goTest("native-PDF extraction materializes only the pages owned by each child", async () => {
+test("native-PDF extraction materializes only the pages owned by each child", async () => {
   const f = await fixture("success");
 
   try {
@@ -552,7 +550,7 @@ goTest("native-PDF extraction materializes only the pages owned by each child", 
   } finally { await f.close(); }
 }, 30000);
 
-goTest("invalid extraction output records usage before scheduling its existing durable retry", async () => {
+test("invalid extraction output records usage before scheduling its existing durable retry", async () => {
   const f = await fixture("invalid_result");
 
   try {
@@ -567,16 +565,16 @@ goTest("invalid extraction output records usage before scheduling its existing d
 
 // Out-of-range values fail installation configuration before the processor starts.
 test.each([
-  { model: undefined, extraction: undefined, forwarded: "96", starts: true },
-  { model: "", extraction: undefined, forwarded: "96", starts: true },
-  { model: "3", extraction: undefined, forwarded: "3", starts: true },
-  { model: "+12", extraction: undefined, forwarded: "12", starts: true },
-  { model: undefined, extraction: "", forwarded: "96", starts: true },
-  { model: undefined, extraction: "5", forwarded: "5", starts: true },
-  { model: "3", extraction: "5", forwarded: "3", starts: true, relaunch: true },
-  { model: "", extraction: "5", forwarded: "5", starts: true },
-])("Go processor starts=$starts and receives '$forwarded' with model=$model and extraction=$extraction", async ({
-  model, extraction, forwarded, starts, relaunch,
+  { model: undefined, extraction: undefined, forwarded: "96" },
+  { model: "", extraction: undefined, forwarded: "96" },
+  { model: "3", extraction: undefined, forwarded: "3" },
+  { model: "+12", extraction: undefined, forwarded: "12" },
+  { model: undefined, extraction: "", forwarded: "96" },
+  { model: undefined, extraction: "5", forwarded: "5" },
+  { model: "3", extraction: "5", forwarded: "3", relaunch: true },
+  { model: "", extraction: "5", forwarded: "5" },
+])("Go processor receives '$forwarded' with model=$model and extraction=$extraction", async ({
+  model, extraction, forwarded, relaunch,
 }) => {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-capacity-"));
   const wrapper = join(stateDirectory, "record-capacity");
@@ -604,20 +602,14 @@ exec "$(dirname "$0")/processor"
     await chmod(wrapper, 0o700);
     await symlink(resolve(processorConfiguration.binary), join(stateDirectory, "processor"));
 
-    const starting = startGoProcessor(configuration.goProcessor, {
+    processor = await startGoProcessor(configuration.goProcessor, {
       stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
-      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
     });
-
-    if (starts) {
-      processor = await starting;
-    } else {
-      await expect(starting).rejects.toThrow("Go processor exited before readiness");
-    }
 
     expect(await Bun.file(recorded).text()).toBe(forwarded);
 
-    if (relaunch && processor) {
+    if (relaunch) {
       const { pid } = await processor.diagnostics();
 
       if (!isNumber(pid)) throw new Error("Missing processor PID");
@@ -652,7 +644,7 @@ test("a processor announcing another bridge version fails startup clearly", asyn
 
     await expect(startGoProcessor({ ...processorConfiguration, binary }, {
       stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
-      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
     })).rejects.toThrow(`Go processor bridge version ${GO_BRIDGE.version + 1} does not match ${GO_BRIDGE.version}`);
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }
 });
@@ -663,12 +655,12 @@ test("a missing processor fails startup clearly without selecting another engine
   try {
     await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {
       stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
-      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
     })).rejects.toThrow("Run bun run build");
   } finally { await rm(stateDirectory, { recursive: true, force: true }); }
 });
 
-goTest("a transient Source read outage defers an acknowledged extraction without spending a model attempt", async () => {
+test("a transient Source read outage defers an acknowledged extraction without spending a model attempt", async () => {
   let now = Date.now();
   const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
   const unavailable = spyOn(f.sourceFiles, "resolveProcessingSource").mockRejectedValue(new SourceObjectUnavailableError("S3 read failed"));
@@ -697,7 +689,7 @@ goTest("a transient Source read outage defers an acknowledged extraction without
   }
 });
 
-goTest("an interrupted child upload resumes the accepted split plan", async () => {
+test("an interrupted child upload resumes the accepted split plan", async () => {
   let now = Date.now();
   const f = await fixture("success", false, false, { now: () => new Date(now).toISOString() });
   const unavailable = spyOn(f.sourceFiles, "promoteTemporary").mockRejectedValueOnce(new SourceObjectUnavailableError("S3 write failed"));
@@ -726,7 +718,7 @@ goTest("an interrupted child upload resumes the accepted split plan", async () =
   }
 });
 
-goTest("a confirmed missing working Source fails with its own code", async () => {
+test("a confirmed missing working Source fails with its own code", async () => {
   const f = await fixture("success");
 
   try {
@@ -745,7 +737,7 @@ goTest("a confirmed missing working Source fails with its own code", async () =>
   }
 });
 
-goTest("the Go processor recreates its scratch root before running a durable extraction", async () => {
+test("the Go processor recreates its scratch root before running a durable extraction", async () => {
   const f = await fixture("success", true);
 
   try {
@@ -758,7 +750,7 @@ goTest("the Go processor recreates its scratch root before running a durable ext
   }
 });
 
-goTest("RustFS packet children upload only their selected PDF pages with no warm-cache GETs", async () => {
+test("RustFS packet children upload only their selected PDF pages with no warm-cache GETs", async () => {
   const configuration = testObjectStorage();
   const namespace = crypto.randomUUID();
   let trace: { put: ReturnType<typeof spyOn>; get: ReturnType<typeof spyOn>; remove: ReturnType<typeof spyOn> } | undefined;

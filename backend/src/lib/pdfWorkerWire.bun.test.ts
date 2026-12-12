@@ -2,8 +2,7 @@ import { expect, test } from "bun:test";
 import fixture from "../../../backend-go/internal/pdf/testdata/worker_wire.json";
 import type { JsonObject } from "../../../shared/json";
 import { PDF_PAGE_OPERATION_LIMITS } from "./pdfPageOperations";
-import { createPdfFrameReader, createPdfProcessPool, exchangePdfWorker } from "./pdfProcessPool";
-import { PDF_WORKER_WIRE as wire } from "./pdfWorkerWire";
+import { createPdfFrameReader, createPdfProcessPool, exchangePdfWorker, PDF_WORKER_WIRE as wire } from "./pdfProcessPool";
 
 const bounds = { maxArtifacts: wire.artifactFrames, artifactBytes: wire.artifactBytes, totalBytes: wire.totalArtifactBytes };
 

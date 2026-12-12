@@ -6,6 +6,8 @@ import { join } from "node:path";
 import type { LocalExtractionQueueSnapshot } from "./localExtractionQueue";
 import type { LocalMemoryPressureLevel } from "./localMemoryPressure";
 
+const SAMPLE_INTERVAL_MS = 5_000;
+
 type GatewayOutcome = "failed" | "success" | "throttled" | "timeout";
 
 type LocalResourceControllerSnapshot = {
@@ -64,7 +66,6 @@ export function createLocalResourceController({
   memoryLimitRatio = 0.8,
   memoryPressureLargeSubmissionBytes = 4 * 1024 * 1024,
   now = Date.now,
-  sampleIntervalMs = 5_000,
   setPermits,
   serviceResources = { initial: { memoryBytes: 0, cpuCores: 0 }, sample: async () => ({ memoryBytes: 0, cpuCores: 0 }) },
   onServiceMemoryChanged = () => {},
@@ -82,7 +83,6 @@ export function createLocalResourceController({
   memoryLimitRatio?: number;
   memoryPressureLargeSubmissionBytes?: number;
   now?: () => number;
-  sampleIntervalMs?: number;
   setPermits: (permits: number) => void;
   serviceResources?: {
     initial: { memoryBytes: number; cpuCores: number };
@@ -105,14 +105,12 @@ export function createLocalResourceController({
     positiveInteger(maximumPermits, normalizedInitialPermits),
   );
 
-  const normalizedSampleIntervalMs = positiveInteger(sampleIntervalMs, 5_000);
-
   const normalizedLargeSubmissionBytes = positiveInteger(memoryPressureLargeSubmissionBytes, 4 * 1024 * 1024);
 
   let currentPermits = normalizedInitialPermits;
   let timer: ReturnType<typeof setInterval> | null = null;
   let sampling: Promise<void> | null = null;
-  let expectedSampleAt = now() + normalizedSampleIntervalMs;
+  let expectedSampleAt = now() + SAMPLE_INTERVAL_MS;
   let previousCpu = process.cpuUsage();
   let previousCpuSampleAt = now();
   let healthySamples = 0;
@@ -196,7 +194,7 @@ export function createLocalResourceController({
     state.serviceCpuRatio = Math.min(1, services.cpuCores / cores);
     state.cpuRatio = Math.min(1, (cpu.user + cpu.system) / elapsedMicros / cores + state.serviceCpuRatio);
     state.eventLoopLagMs = Math.max(0, sampledAt - expectedSampleAt);
-    expectedSampleAt = sampledAt + normalizedSampleIntervalMs;
+    expectedSampleAt = sampledAt + SAMPLE_INTERVAL_MS;
 
     if (state.memory.reservedForServicesBytes !== services.memoryBytes) onServiceMemoryChanged(services.memoryBytes);
     state.memory = readMemory(services.memoryBytes);
@@ -367,9 +365,9 @@ export function createLocalResourceController({
     snapshot: (): LocalResourceControllerSnapshot => structuredClone(state),
     start: () => {
       if (timer) return;
-      expectedSampleAt = now() + normalizedSampleIntervalMs;
+      expectedSampleAt = now() + SAMPLE_INTERVAL_MS;
       void sampleNow();
-      timer = setInterval(() => void sampleNow(), normalizedSampleIntervalMs);
+      timer = setInterval(() => void sampleNow(), SAMPLE_INTERVAL_MS);
     },
     stop: () => {
       if (!timer) return;

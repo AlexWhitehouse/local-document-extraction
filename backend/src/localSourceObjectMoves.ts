@@ -1,6 +1,5 @@
 import { assertLivePostgresWorkspace, lockLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
-
 import { nowIso } from "./lib/ids";
 import { type LocalSourceObjectManifest, type SourceObjectOwnerKind } from "./localSourceObjectManifest";
 import { lockScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
@@ -89,12 +88,11 @@ export type LocalSourceObjectMoves = {
   listItems(limit: number): Promise<SourceObjectMoveItem[]>;
   /** Swaps the owner reference and links the destination in one transaction. */
   promoteItem(item: SourceObjectMoveItem, replace: () => Promise<boolean>, progress: { move: MoveProgress; bytes: number }, claim?: ScheduledItemClaim): Promise<boolean>;
-  /** Drops an in-flight record, optionally handing copies to cleanup in the same transaction. */
+  /** Drops an in-flight record, handing copies to cleanup in the same transaction. */
   endItem(input: {
     item: SourceObjectMoveItem;
-    release?: Array<{ objectKey: string; notBefore?: string }>;
+    release: Array<{ objectKey: string; notBefore?: string }>;
     link?: boolean;
-    keep?: boolean;
   }, claim?: ScheduledItemClaim): Promise<boolean>;
 };
 
@@ -105,7 +103,6 @@ export function createLocalSourceObjectMoves({
   database: PostgresDatabase;
   manifest: Pick<LocalSourceObjectManifest, "prepare" | "link" | "markDeleting">;
 }): LocalSourceObjectMoves {
-
   async function forMove(moveId: string) {
     const scope = await database.get<{ workspace_id: string | null }>(
       "SELECT source_move_workspace($1) AS workspace_id", moveId,
@@ -271,7 +268,7 @@ export function createLocalSourceObjectMoves({
         throw error;
       }
     },
-    endItem: ({ item, release = [], link, keep }, claim) =>
+    endItem: ({ item, release, link }, claim) =>
       database.forWorkspace(item.workspace_id).transaction(async (database) => {
         if (!await lockItem(database, item, claim)) return false;
 
@@ -279,7 +276,7 @@ export function createLocalSourceObjectMoves({
 
         for (const entry of release) await manifest.markDeleting({ ...entry, workspaceId: item.workspace_id });
 
-        if (!keep) await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", item.new_key);
+        await database.run("DELETE FROM source_object_move_items WHERE new_key = $1", item.new_key);
 
         return true;
       }),

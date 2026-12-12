@@ -18,25 +18,21 @@ export async function startLocalRuntimeSmokeProcess({
   backendDirectory,
   env,
   timeoutMs = 10_000,
+  watch = false,
 }: {
   backendDirectory: string;
   env: Record<string, string | undefined>;
   timeoutMs?: number;
+  watch?: boolean;
 }): Promise<LocalRuntimeSmokeProcess> {
   const database = env.DOCUMENT_EXTRACTION_POSTGRES_URL ? undefined : await createTestControlDatabase(env);
   const startedAt = performance.now();
   const output: CapturedOutput = { stderr: "", stdout: "" };
   let reportedOrigin: string | null = null;
   let lastHealthResult = "not attempted";
-  let resolveOrigin!: (origin: string) => void;
-  let rejectOrigin!: (error: Error) => void;
+  const originReported = Promise.withResolvers<string>();
 
-  const originReported = new Promise<string>((resolve, reject) => {
-    resolveOrigin = resolve;
-    rejectOrigin = reject;
-  });
-
-  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, "src/server.ts"], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), "src/server.ts"], {
     cwd: backendDirectory,
     env: {
       ...testInstallationSecrets,
@@ -71,9 +67,9 @@ export async function startLocalRuntimeSmokeProcess({
         }
 
         reportedOrigin = origin.origin;
-        resolveOrigin(reportedOrigin);
+        originReported.resolve(reportedOrigin);
       } catch (error) {
-        rejectOrigin(new Error(`Invalid Local Bun Runtime ready event: ${errorMessage(error)}`));
+        originReported.reject(new Error(`Invalid Local Bun Runtime ready event: ${errorMessage(error)}`));
       }
     },
   );
@@ -101,7 +97,7 @@ export async function startLocalRuntimeSmokeProcess({
     const deadline = startedAt + timeoutMs;
 
     const origin = await Promise.race([
-      originReported,
+      originReported.promise,
       child.exited.then((exitCode) => {
         throw new Error(`child exited with code ${exitCode} before reporting readiness`);
       }),

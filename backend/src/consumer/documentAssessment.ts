@@ -36,6 +36,7 @@ import {
   withPdfOperationCapacity,
   materializePdfPages,
   PDF_PAGE_OPERATION_LIMITS,
+  PdfPageSelectionError,
   validatePdfPageSelection,
   verifyPdfBlankPages,
 } from "../lib/pdfPageOperations";
@@ -209,10 +210,7 @@ export async function assessDocumentSplit(
 
     return { status: result.status, ...plan, reason, evidence: observations };
   } catch (error) {
-    if (
-      error instanceof DocumentAssessmentValidationError ||
-      (error instanceof Error && "code" in error && error.code === "invalid_page_selection")
-    )
+    if (error instanceof DocumentAssessmentValidationError || error instanceof PdfPageSelectionError)
       return { status: "uncertain", groups: [], exclusions: [], reason: error.message, evidence: [] };
     throw error;
   }

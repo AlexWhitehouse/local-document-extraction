@@ -1,14 +1,12 @@
 import { isNumber, isJsonArray, isString, parseJson, type JsonValue } from "../../../shared/json";
 import {
   createPdfProcessPool,
-  exchangePdfWorker,
+  InvalidPdfSourceFileError,
+  PDF_WORKER_WIRE as wire,
   PdfSourceFileCapacityError,
-  PdfWorkerFailure,
-  type PdfProcessWorker,
+  PdfSourceFileLimitError,
 } from "./pdfProcessPool";
 import { PDF_INSPECTION_LIMITS } from "./pdfInspectionLimits";
-import { PDF_WORKER_WIRE as wire } from "./pdfWorkerWire";
-import { InvalidPdfSourceFileError, PdfSourceFileLimitError } from "./sourceFilePageCount";
 
 export const PDF_PAGE_OPERATION_LIMITS = Object.freeze({
   sourceBytes: wire.sourceBytes,
@@ -65,15 +63,6 @@ export function createPdfPageOperations(
   options: { timeoutMs?: number; queueTimeoutMs?: number; maxConcurrent?: number; maxQueued?: number; workerHardRssBytes?: number } = {},
 ) {
   const timeoutMs = options.timeoutMs ?? PDF_PAGE_OPERATION_LIMITS.wallTimeMs;
-  const queueTimeoutMs = options.queueTimeoutMs ?? PDF_PAGE_OPERATION_LIMITS.wallTimeMs;
-
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || !Number.isSafeInteger(queueTimeoutMs) || queueTimeoutMs < 1)
-    throw new Error("Invalid PDF operation timeout");
-  const maxConcurrent = options.maxConcurrent ?? PDF_PAGE_OPERATION_LIMITS.concurrent;
-  const maxQueued = options.maxQueued ?? PDF_PAGE_OPERATION_LIMITS.queued;
-
-  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || !Number.isSafeInteger(maxQueued) || maxQueued < 0)
-    throw new Error("Invalid PDF operation capacity");
 
   const pool = createPdfProcessPool(
     PDF_PAGE_OPERATION_LIMITS.workerIdleMs,
@@ -82,7 +71,12 @@ export function createPdfPageOperations(
       recycleRssBytes: PDF_PAGE_OPERATION_LIMITS.workerRssBytes,
       hardRssBytes: options.workerHardRssBytes ?? PDF_PAGE_OPERATION_LIMITS.workerHardRssBytes,
     },
-    { maxConcurrent, maxQueued, queueTimeoutMs, cancellationMessage: "PDF operation cancelled" },
+    {
+      maxConcurrent: options.maxConcurrent ?? PDF_PAGE_OPERATION_LIMITS.concurrent,
+      maxQueued: options.maxQueued ?? PDF_PAGE_OPERATION_LIMITS.queued,
+      queueTimeoutMs: options.queueTimeoutMs ?? PDF_PAGE_OPERATION_LIMITS.wallTimeMs,
+      cancellationMessage: "PDF operation cancelled",
+    },
   );
 
   const run = async (source: PdfInput, operation: PdfPageOperation, signal?: AbortSignal): Promise<Uint8Array[]> => {
@@ -122,86 +116,39 @@ export function createPdfPageOperations(
     // This precheck measures the operation before the sender adds source_path.
     if (new TextEncoder().encode(JSON.stringify(operation)).byteLength > PDF_PAGE_OPERATION_LIMITS.metadataBytes)
       throw new PdfSourceFileLimitError();
-    const release = await pool.acquire(0, signal);
-    let worker: PdfProcessWorker | undefined;
-    let reusable = false;
 
-    try {
-      signal?.throwIfAborted();
+    const bounds =
+      operation.operation === "materialize"
+        ? { maxArtifacts: operation.groups.length, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
+        : operation.operation === "render"
+          ? { maxArtifacts: wire.artifactFrames, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
+          : operation.operation === "blank"
+            ? { maxArtifacts: 1, totalBytes: 256 * 1024 }
+            : { maxArtifacts: 1, totalBytes: PDF_PAGE_OPERATION_LIMITS.previewBytes };
 
-      const bytes =
-        isString(source)
+    return pool.run({
+      bytes: 0,
+      signal,
+      timeoutMs: operation.operation === "render" ? Math.max(timeoutMs, PDF_PAGE_OPERATION_LIMITS.renderWallTimeMs) : timeoutMs,
+      request: operation,
+      source: async () =>
+        isString(source) || source instanceof Uint8Array
           ? source
-          : source instanceof Blob
-            ? new Uint8Array(await source.arrayBuffer())
-            : source instanceof Uint8Array
-              ? source
-              : new Uint8Array(source);
+          : new Uint8Array(source instanceof Blob ? await source.arrayBuffer() : source),
+      bounds: { ...bounds, artifactBytes: PDF_PAGE_OPERATION_LIMITS.artifactBytes },
+      accept: (artifacts) => {
+        if (operation.operation !== "render" && artifacts.length !== bounds.maxArtifacts) throw new InvalidPdfSourceFileError();
 
-      signal?.throwIfAborted();
-      worker = await pool.take();
-      const child = worker.child;
-      let timedOut = false;
-      const terminate = () => child.kill("SIGKILL");
-
-      const timer = setTimeout(
-        () => {
-          timedOut = true;
-          terminate();
-        },
-        operation.operation === "render" ? Math.max(timeoutMs, PDF_PAGE_OPERATION_LIMITS.renderWallTimeMs) : timeoutMs,
-      );
-
-      signal?.addEventListener("abort", terminate, { once: true });
-
-      try {
-        if (signal?.aborted) terminate();
-
-        const bounds =
-          operation.operation === "materialize"
-            ? { maxArtifacts: operation.groups.length, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
-            : operation.operation === "render"
-              ? { maxArtifacts: wire.artifactFrames, totalBytes: PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes }
-              : operation.operation === "blank"
-                ? { maxArtifacts: 1, totalBytes: 256 * 1024 }
-                : { maxArtifacts: 1, totalBytes: PDF_PAGE_OPERATION_LIMITS.previewBytes };
-
-        const result = await exchangePdfWorker(worker, operation, bytes, { ...bounds, artifactBytes: PDF_PAGE_OPERATION_LIMITS.artifactBytes });
-
-        if (operation.operation !== "render" && result.artifacts.length !== bounds.maxArtifacts) throw new InvalidPdfSourceFileError();
-        signal?.throwIfAborted();
-
-        if (timedOut) throw new PdfSourceFileLimitError();
-        reusable = result.reusable;
-
-        return result.artifacts;
-      } catch (error) {
-        if (signal?.aborted) throw new DOMException("PDF operation cancelled", "AbortError");
-
-        if (timedOut) throw new PdfSourceFileLimitError();
-
-        if (error instanceof PdfWorkerFailure && error.status === wire.limitStatus) throw new PdfSourceFileLimitError();
-
-        if (error instanceof PdfWorkerFailure && error.status === wire.selectionStatus)
-          throw new PdfPageSelectionError("Page selection must contain unique, in-range physical page numbers");
-
-        if (error instanceof PdfSourceFileLimitError || error instanceof PdfPageSelectionError) throw error;
-        throw new InvalidPdfSourceFileError();
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", terminate);
-      }
-    } finally {
-      await release(worker, reusable && !signal?.aborted);
-    }
+        return artifacts;
+      },
+      rejection: (status) =>
+        status === wire.selectionStatus
+          ? new PdfPageSelectionError("Page selection must contain unique, in-range physical page numbers")
+          : undefined,
+    });
   };
 
   return {
-    snapshot: () => {
-      const { active, queued } = pool.snapshot();
-
-      return { active, queued };
-    },
     diagnostics: () => {
       const { active, queued, idle, spawned } = pool.diagnostics();
 
@@ -246,9 +193,6 @@ export const renderPdfPagePreview = operations.preview;
 export const verifyPdfBlankPages = operations.blank;
 
 export const renderPdfPages = operations.render;
-
-/** The most rendered PNG bytes one Document may produce for a model request. */
-export const MAX_RENDERED_PDF_BYTES = PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes;
 
 export const getPdfPageOperationsSnapshot = operations.diagnostics;
 

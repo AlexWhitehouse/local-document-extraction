@@ -51,9 +51,8 @@ export type GoProcessingOptions = {
   timeoutMs: number;
   retryDelayMs: number;
   schedule(job: LocalQueuedExtractionJob): void | Promise<void>;
-  notify(workspaceId: string, job: LocalWorkspaceExtractionJobSummary): void;
-  /** When false, job summaries are not built for notify; completion is still reported. */
-  observes?(workspaceId: string): boolean;
+  /** Job summaries are built only for a notify observer; completion is still reported. */
+  notify?(workspaceId: string, job: LocalWorkspaceExtractionJobSummary): void;
   completed?(workspaceId: string): void;
   outcome(outcome: "success" | "failed" | "throttled" | "timeout"): void;
 };
@@ -134,7 +133,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const notify = async (id = ownerId) => {
-    if (options.observes?.(workspaceId) === false) return;
+    if (!options.notify) return;
     const summary = await store.getExtractionJobSummary(id);
 
     if (summary) {
@@ -157,12 +156,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
     const resolved = await options.sourceFiles.resolveProcessingSource(source.source_file_key, directory, workspaceId);
 
-    const path = resolved.path;
-
-    if (await Bun.file(path).exists()) {
+    if (await Bun.file(resolved.path).exists()) {
       sourceView = resolved;
 
-      return path;
+      return resolved.path;
     }
 
     const key = source.retained_object_key;
