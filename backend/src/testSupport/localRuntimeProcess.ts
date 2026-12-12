@@ -18,10 +18,12 @@ export async function startLocalRuntimeSmokeProcess({
   backendDirectory,
   env,
   timeoutMs = 10_000,
+  watch = false,
 }: {
   backendDirectory: string;
   env: Record<string, string | undefined>;
   timeoutMs?: number;
+  watch?: boolean;
 }): Promise<LocalRuntimeSmokeProcess> {
   const database = env.DOCUMENT_EXTRACTION_POSTGRES_URL ? undefined : await createTestControlDatabase(env);
   const startedAt = performance.now();
@@ -30,7 +32,7 @@ export async function startLocalRuntimeSmokeProcess({
   let lastHealthResult = "not attempted";
   const originReported = Promise.withResolvers<string>();
 
-  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, "src/server.ts"], {
+  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), "src/server.ts"], {
     cwd: backendDirectory,
     env: {
       ...testInstallationSecrets,
