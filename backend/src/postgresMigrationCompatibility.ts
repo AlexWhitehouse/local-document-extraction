@@ -24,8 +24,14 @@ export type RollingPostgresMigration = {
   replaceIndex?: IndexReplacement;
 } | { kind: "contract"; retirement: string; contractIn: string });
 
+export const hourlyCostIndexes = "cost_uploads_hour_* and cost_documents_hour_sample indexes";
+
 // Append a shape here in the release that stops reading and writing it.
-const retiredContracts: ReadonlyMap<string, string> = new Map();
+const retiredContracts: ReadonlyMap<string, string> = new Map([
+  // Forced row-level security keeps the non-leakproof `substr` key out of index conditions,
+  // so v3.1.0 hourly reads already scan without these indexes. See backend ADR 0034.
+  [hourlyCostIndexes, "v3.1.0"],
+]);
 
 function expandsSchema(sql: string) {
   // Expand statements use plain SQL, with one statement per entry.
