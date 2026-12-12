@@ -57,7 +57,7 @@ async function fixture(options: Partial<Parameters<typeof createLocalEvaluations
     credential_ciphertext: createWorkspaceCredentialVault().encrypt("workspace", "private-credential"),
   };
 
-  await lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
+  await lease.store.postgresModelConfiguration.put({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
   let active = true;
   const queue = options.queue || createLocalExtractionQueue({ maxConcurrent: 2 });
 
@@ -348,7 +348,7 @@ test("configuration snapshots survive retry; changed revision blocks future subm
 
   const result = events(response);
   await until(() => seen.length === 1);
-  await f.lease.store.putModelConfiguration({
+  await f.lease.store.postgresModelConfiguration.put({
     configuration: { ...f.configuration, model_name: "replacement" },
     expectedRevision: 1,
     updatedAt: new Date().toISOString(),

@@ -130,7 +130,7 @@ test("forced drain holds the Workspace slot while the execution is still canceli
   const cancellation = Promise.withResolvers<void>();
   const acknowledge = Promise.withResolvers<void>();
 
-  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
+  await store.postgresModelConfiguration.put({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
   await enqueueJob(store, "interrupted");
 
   const runner = createLocalExtractionRunner({
@@ -176,7 +176,7 @@ test("the local runner gives a waiting packet the next turn after a partial sequ
   const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
   const registry = createLocalWorkspaceProductStoreRegistry({ postgres: database.pool });
   const queue = createLocalExtractionQueue({ maxConcurrent: 4 });
-  await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
+  await store.postgresModelConfiguration.put({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
   await store.createDocumentPacket({
     packetId: "packet", templateId: "invoice", templateVersion: 1, templateTags: [],
     sourceFileKey: "packet.pdf", sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 2,
@@ -227,7 +227,7 @@ test("a sequential Workspace runs a Document claimed while an Evaluation enters 
   const order: string[] = [];
 
   try {
-    await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
+    await store.postgresModelConfiguration.put({ expectedRevision: null, updatedAt: submittedAt, configuration: sequentialModel });
     await enqueueJob(store, "document");
     const [claim] = await leases.claim("job", 1);
 
@@ -277,7 +277,7 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
   const configuration = { ...sequentialModel, sequential_calls: false };
 
   try {
-    const original = await store.putModelConfiguration({ expectedRevision: null, updatedAt: submittedAt, configuration });
+    const original = await store.postgresModelConfiguration.put({ expectedRevision: null, updatedAt: submittedAt, configuration });
 
     if (!original) throw new Error("Could not set the parallel model configuration");
     expect(queue.scheduleTransient({
@@ -298,7 +298,7 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
       },
     })).toBe("accepted");
     await Promise.race([entered.promise, finished.promise]);
-    expect(await store.putModelConfiguration({
+    expect(await store.postgresModelConfiguration.put({
       expectedRevision: original.revision, updatedAt: submittedAt,
       configuration: sequentialModel,
     })).not.toBeNull();

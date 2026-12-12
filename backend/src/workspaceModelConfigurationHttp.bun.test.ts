@@ -179,7 +179,7 @@ test("cached Workspace concurrency follows committed saves and clears without re
       if (!lease) return null;
 
       try {
-        return (await lease.store.getModelConfiguration())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
+        return (await lease.store.readModelConfiguration())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
       } finally {
         lease.release();
       }
@@ -251,7 +251,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
     const lease = registry.acquire({ workspaceId: "workspace_a" })!;
 
     try {
-      return (await lease.store.getModelConfiguration())!;
+      return (await lease.store.readModelConfiguration())!;
     } finally {
       lease.release();
     }

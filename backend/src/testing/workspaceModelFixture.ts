@@ -35,9 +35,9 @@ export async function configureTestWorkspace(input: TestWorkspaceModel & { state
   const store = createLocalWorkspaceProductStore(input);
 
   try {
-    const current = await store.getModelConfiguration();
+    const current = await store.readModelConfiguration();
 
-    return await store.putModelConfiguration({
+    return await store.postgresModelConfiguration.put({
       expectedRevision: current?.revision ?? null,
       configuration: testWorkspaceModelConfiguration(input),
       updatedAt: new Date().toISOString(),

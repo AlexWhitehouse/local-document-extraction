@@ -40,7 +40,7 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   const stateDirectory = await temporaryState();
   const workspaceId = "workspace_a";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  expect(await store.getModelConfiguration()).toBeNull();
+  expect(await store.readModelConfiguration()).toBeNull();
   const vault = createWorkspaceCredentialVault();
   const ciphertext = vault.encrypt(workspaceId, "dummy-secret");
   expect(ciphertext).not.toContain("dummy-secret");
@@ -49,7 +49,7 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   expect(() => vault.decrypt("workspace_b", ciphertext)).toThrow();
   const configuration = { ...draft, credential_ciphertext: ciphertext };
 
-  const first = (await store.putModelConfiguration({
+  const first = (await store.postgresModelConfiguration.put({
     configuration,
     expectedRevision: null,
     updatedAt: "2026-09-02T10:00:00Z",
@@ -57,10 +57,10 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
 
   expect(first.revision).toBe(1);
   expect(
-    await store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: first.updated_at }),
+    await store.postgresModelConfiguration.put({ configuration, expectedRevision: null, updatedAt: first.updated_at }),
   ).toBeNull();
 
-  const replacement = (await store.putModelConfiguration({
+  const replacement = (await store.postgresModelConfiguration.put({
     configuration: { ...configuration, model_name: "new/model" },
     expectedRevision: first.revision,
     updatedAt: "2026-09-02T10:01:00Z",
@@ -68,11 +68,11 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
 
   expect(replacement.created_at).toBe(first.created_at);
   expect(replacement.revision).toBeGreaterThan(first.revision);
-  expect(await store.clearModelConfiguration(first.revision)).toBe(false);
-  expect(await store.clearModelConfiguration(replacement.revision)).toBe(true);
-  expect(await store.getModelConfiguration()).toBeNull();
+  expect(await store.postgresModelConfiguration.clear(first.revision)).toBe(false);
+  expect(await store.postgresModelConfiguration.clear(replacement.revision)).toBe(true);
+  expect(await store.readModelConfiguration()).toBeNull();
 
-  const recreated = (await store.putModelConfiguration({
+  const recreated = (await store.postgresModelConfiguration.put({
     configuration,
     expectedRevision: null,
     updatedAt: first.updated_at,
@@ -81,7 +81,7 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
   expect(recreated.revision).toBeGreaterThan(replacement.revision);
   store.close();
   const reopened = createLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
-  expect(await reopened.getModelConfiguration()).toEqual(recreated);
+  expect(await reopened.readModelConfiguration()).toEqual(recreated);
   reopened.close();
   const stored = await testProductQueries({ stateDirectory, workspaceId }).get<{ credential_ciphertext: string }>("SELECT credential_ciphertext FROM workspace_model_configuration");
   expect(stored?.credential_ciphertext).not.toContain("dummy-secret");
@@ -210,7 +210,7 @@ test("task models persist across reopening, are redacted for non-managers, and c
   const vault = createWorkspaceCredentialVault();
   const configuration = { ...draft, credential_ciphertext: vault.encrypt(workspaceId, "dummy-secret") };
 
-  const inherited = (await store.putModelConfiguration({
+  const inherited = (await store.postgresModelConfiguration.put({
     configuration,
     expectedRevision: null,
     updatedAt: "2026-09-02T10:00:00Z",
@@ -221,7 +221,7 @@ test("task models persist across reopening, are redacted for non-managers, and c
   const assistant_model = { model_name: "assistant/model", supports_pdf_input: true, supports_structured_output: true };
   const classification_model = { model_name: "classify/model", supports_pdf_input: true, supports_structured_output: false };
 
-  const overridden = (await store.putModelConfiguration({
+  const overridden = (await store.postgresModelConfiguration.put({
     configuration: { ...configuration, assistant_model, classification_model },
     expectedRevision: inherited.revision,
     updatedAt: "2026-09-02T10:01:00Z",
@@ -229,13 +229,13 @@ test("task models persist across reopening, are redacted for non-managers, and c
 
   store.close();
   store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-  const reopened = (await store.getModelConfiguration())!;
+  const reopened = (await store.readModelConfiguration())!;
   expect(reopened).toEqual(overridden);
   expect(reopened).toMatchObject({ assistant_model, classification_model });
   expect(publicModelConfiguration(reopened, workspaceId, true, vault)).toMatchObject({ assistant_model, classification_model });
   expect(publicModelConfiguration(reopened, workspaceId, false, vault)).toEqual({ configured: true });
 
-  const cleared = (await store.putModelConfiguration({
+  const cleared = (await store.postgresModelConfiguration.put({
     configuration: { ...configuration, assistant_model: null, classification_model: null },
     expectedRevision: overridden.revision,
     updatedAt: "2026-09-02T10:02:00Z",

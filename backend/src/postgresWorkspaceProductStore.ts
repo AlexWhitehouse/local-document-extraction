@@ -44,9 +44,6 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     ...workspaceCosts,
     postgresModelConfiguration: modelConfiguration,
     readModelConfiguration: modelConfiguration.get,
-    getModelConfiguration: modelConfiguration.get,
-    putModelConfiguration: modelConfiguration.put,
-    clearModelConfiguration: modelConfiguration.clear,
     workspaceModelCallObserver: workspaceModelCosts.workspaceModelCallObserver,
     runMcpProductOperation: (id: string, inputHash: string, work: () => JsonObject | Promise<JsonObject>) =>
       transaction((db) => createPostgresMcpProductReceipts(db).runMcpProductOperation(id, inputHash, async () => work())),
