@@ -1,6 +1,5 @@
 import { assertLivePostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { randomBytes } from "node:crypto";
-
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import {
   assertS3EndpointTransport,
@@ -221,21 +220,10 @@ export function createLocalSourceStorageDestinations({
     previousLocationsPending: async (workspaceId, pending) =>
       (await database.forWorkspace(workspaceId).all<{ id: string }>("SELECT id FROM source_storage_destinations WHERE workspace_id = $1 AND retired_at IS NOT NULL", workspaceId))
         .filter((row) => (pending.get(row.id) ?? 0) > 0).length,
-    credentialRepairs: async (workspaceId) => {
-      const rows = await database.forWorkspace(workspaceId).all<DestinationRow>(
+    credentialRepairs: async (workspaceId) =>
+      (await database.forWorkspace(workspaceId).all<DestinationRow>(
         "SELECT * FROM source_storage_destinations WHERE credential_reentry_required ORDER BY retired_at NULLS FIRST, created_at",
-      );
-
-      const destinations: WorkspaceSourceStorageDestination[] = [];
-
-      for (const row of rows) {
-        const destination = publicDestination(row);
-
-        if (destination) destinations.push(destination);
-      }
-
-      return destinations;
-    },
+      )).flatMap((row) => publicDestination(row) ?? []),
     repairCredentials: ({ destination, credentials }) => database.forWorkspace(destination.workspaceId).transaction(async (tx) => {
       await assertLivePostgresWorkspace(tx, destination.workspaceId);
       await tx.get("SELECT pg_advisory_xact_lock(115758413, hashtext($1))", destination.workspaceId);

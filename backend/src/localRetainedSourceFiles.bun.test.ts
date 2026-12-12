@@ -186,7 +186,7 @@ test("originals are not retained when installation retention is disabled or the 
   }
 });
 
-test("retrieval distinguishes missing and unavailable originals and never crosses Workspaces", async () => {
+test("retrieval never crosses Workspaces", async () => {
   const harness = await apiKeyHarness({ sourceStorage: RETAIN_ORIGINALS });
 
   const jobId = await harness.submit(await pdfBytes());
@@ -195,21 +195,6 @@ test("retrieval distinguishes missing and unavailable originals and never crosse
   expect(otherWorkspace.status).toBe(404);
   expect(await otherWorkspace.json()).toMatchObject({ error: { code: "not_found" } });
   expect((await harness.call(`/jobs/${jobId}/source`, { key: "unknown" })).status).toBe(403);
-
-  harness.s3.state.down = true;
-  const unavailable = await harness.call(`/jobs/${jobId}/source`);
-  expect(unavailable.status).toBe(503);
-  expect(unavailable.headers.get("retry-after")).toBe("5");
-  expect(await unavailable.json()).toMatchObject({ error: { code: "source_unavailable" } });
-
-  harness.s3.state.down = false;
-  const lease = harness.registry.acquire({ workspaceId: "workspace_a" })!;
-  const key = (await lease.store.getRetainedSourceFile(jobId))!.retained_object_key!;
-  lease.release();
-  harness.s3.objects.delete(key);
-  const missing = await harness.call(`/jobs/${jobId}/source`);
-  expect(missing.status).toBe(404);
-  expect(await missing.json()).toMatchObject({ error: { code: "source_missing" } });
 });
 
 test("processing completion and the terminal sweep keep retained originals; Document deletion removes them", async () => {

@@ -1,6 +1,5 @@
 import { runUnclaimedScheduledItem, type RunScheduledItem, type ScheduledItemClaim } from "./scheduledTaskItem";
 import { createHash } from "node:crypto";
-
 import type { LocalSourceObjectManifest } from "./localSourceObjectManifest";
 import type { LocalSourceObjectMoves, SourceObjectMove, SourceObjectMoveItem } from "./localSourceObjectMoves";
 import type { HeldRetainedObjectDestination, RetainedObjectDestination } from "./localRetainedSourceObjectRouting";
@@ -163,7 +162,6 @@ export function createLocalSourceObjectMover({
     claim?: ScheduledItemClaim,
   ): Promise<Outcome> => {
     const key = original.retained_object_key;
-
     const entry = await manifest.entry(key);
 
     if (!entry || entry.workspace_id !== move.workspace_id)
