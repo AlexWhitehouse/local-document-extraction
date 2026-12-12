@@ -4,10 +4,7 @@ import { authorizeWorkspaceUser, type DelegatedProductAccess } from "./localActo
 import { workspaceSettingsErrorResponse } from "./localProductHttpAccess";
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductDataAccess } from "./localWorkspaceProductDataAccess";
-import {
-  DEFAULT_DOCUMENT_PROCESSING_SETTINGS,
-  validateDocumentProcessingSettings,
-} from "./workspaceDocumentProcessing";
+import { validateDocumentProcessingSettings } from "./workspaceDocumentProcessing";
 
 const noStore = { "cache-control": "no-store" };
 
@@ -55,7 +52,7 @@ export async function handleWorkspaceDocumentProcessingSettings(input: {
 
       const result = settings
         ? await store.putDocumentProcessingSettings(settings)
-        : (await store.getDocumentProcessingSettings()) ?? DEFAULT_DOCUMENT_PROCESSING_SETTINGS;
+        : await store.getDocumentProcessingSettings();
 
       return Response.json(result, { headers: noStore });
     });

@@ -139,17 +139,11 @@ export function createLocalLiveUpdateHub() {
   }
 
   return {
-    broadcastWorkspaceContextInvalidation: ({
-      workspaceId,
-      reason,
-      occurredAt,
-    }: {
+    broadcastWorkspaceContextInvalidation: ({ workspaceId, reason, occurredAt }: {
       workspaceId: string;
       reason: LocalWorkspaceContextInvalidationReason;
       occurredAt: string;
-    }) => {
-      return deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt });
-    },
+    }) => deliver(workspaceId, { type: "workspace_context_invalidated", reason, occurred_at: occurredAt }),
     revalidate: async (workspaceId?: string) => {
       if (workspaceId !== undefined) {
         await deliver(workspaceId, { type: "workspace_live_revalidate" });
@@ -164,8 +158,8 @@ export function createLocalLiveUpdateHub() {
     revalidateJobs: (workspaceId: string) => deliver(workspaceId, { type: "extraction_jobs_revalidate" }),
     /** Lets producers skip building events nobody can receive. */
     observes: (workspaceId: string) => Boolean(socketsByWorkspace.get(workspaceId)?.size),
-    broadcastJob: (workspaceId: string, job: LocalLiveUpdateJob) => {
-      return deliver(workspaceId, {
+    broadcastJob: (workspaceId: string, job: LocalLiveUpdateJob) =>
+      deliver(workspaceId, {
         type: "extraction_job_lifecycle",
         job: {
           job_id: job.job_id,
@@ -182,21 +176,18 @@ export function createLocalLiveUpdateHub() {
           completed_attempt: job.completed_attempt,
           last_failed_attempt: job.last_failed_attempt,
         },
-      });
-    },
+      }),
     /** A freshness hint only: it names the changed entry and never carries its content. */
     broadcastEvaluationDocument: (
       workspaceId: string,
       change: { documentId: string; revision: number | null; deleted: boolean; occurredAt: string },
-    ) => {
-      return deliver(workspaceId, {
-        type: "evaluation_document_changed",
-        document_id: change.documentId,
-        revision: change.revision,
-        deleted: change.deleted,
-        occurred_at: change.occurredAt,
-      });
-    },
+    ) => deliver(workspaceId, {
+      type: "evaluation_document_changed",
+      document_id: change.documentId,
+      revision: change.revision,
+      deleted: change.deleted,
+      occurred_at: change.occurredAt,
+    }),
     closeAll: () => {
       if (closed) return;
       closed = true;

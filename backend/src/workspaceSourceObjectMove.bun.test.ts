@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
-import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
+import { isJsonObject, isString, type JsonObject } from "../../shared/json";
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
@@ -28,7 +28,7 @@ import type { RunScheduledItem } from "./scheduledTaskItem";
 
 import { createS3SourceObjectStore, SourceObjectUnavailableError, type SourceObjectStore } from "./s3SourceObjectStore";
 import { startFakeS3Server } from "./testing/fakeS3Server";
-import { readJobAdmission } from "./testing/responseFixture";
+import { readJobAdmission, readObjectResponse } from "./testing/responseFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
@@ -243,7 +243,7 @@ async function harness({
     return summary();
   };
 
-  const summary = async () => body(await storage("/move"));
+  const summary = async () => readObjectResponse(await storage("/move"));
 
   const cleanupAt = (at: number) =>
     createLocalSourceObjectCleanup({
@@ -296,14 +296,6 @@ function withStore<T>(
   }
 }
 
-async function body(response: Response): Promise<JsonObject> {
-  const value = parseJson(await response.text());
-
-  if (!isJsonObject(value)) throw new Error("Expected a JSON object");
-
-  return value;
-}
-
 /** The object at `key` (or at `index` within the array there). */
 function objectAt(value: JsonObject, key: string, index?: number): JsonObject {
   const found = value[key];
@@ -315,7 +307,7 @@ function objectAt(value: JsonObject, key: string, index?: number): JsonObject {
 }
 
 async function errorCode(response: Response): Promise<string | undefined> {
-  const error = (await body(response)).error;
+  const error = (await readObjectResponse(response)).error;
 
   return isJsonObject(error) && isString(error.code) ? error.code : undefined;
 }
@@ -351,7 +343,7 @@ test("owners see where originals are and move them all into the Workspace's curr
 
   const started = await start(h);
   expect(started.status).toBe(202);
-  expect((await body(started)).move).toMatchObject({ status: "running", total: 2, moved: 0 });
+  expect((await readObjectResponse(started)).move).toMatchObject({ status: "running", total: 2, moved: 0 });
   expect(await errorCode(await start(h))).toBe("source_storage_move_running");
 
   const after = await h.runMove();
@@ -376,7 +368,7 @@ test("owners see where originals are and move them all into the Workspace's curr
   expect(h.installationS3.objects.has(oldKeys[0]!)).toBe(false);
   expect(first.objects.has(oldKeys[1]!)).toBe(false);
   expect((await h.manifest.countsByDestination()).get(INSTALLATION_DESTINATION_ID)).toBeUndefined();
-  expect(await body(await h.storage())).toMatchObject({ previous_locations_pending: 0 });
+  expect(await readObjectResponse(await h.storage())).toMatchObject({ previous_locations_pending: 0 });
   expect((await h.summary()).locations).toMatchObject([{ is_target: true, originals: 2 }]);
 
   // Nothing depends on the installation bucket any more, so the operator may change it.
@@ -748,7 +740,7 @@ test("a missing original fails on its own; cancelling stops the move; a location
   expect((await start(h)).status).toBe(202);
   const cancelled = await h.storage("/move", { method: "DELETE" });
   expect(cancelled.status).toBe(200);
-  expect((await body(cancelled)).move).toMatchObject({ status: "cancelled", moved: 0 });
+  expect((await readObjectResponse(cancelled)).move).toMatchObject({ status: "cancelled", moved: 0 });
   expect(await errorCode(await h.storage("/move", { method: "DELETE" }))).toBe("source_storage_move_not_running");
   await h.mover().run();
   expect((await h.original("job", another))!.retained_object_key).toStartWith("tenant/");

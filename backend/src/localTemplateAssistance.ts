@@ -32,11 +32,7 @@ import {
   createWorkspaceCredentialVault,
 } from "./workspaceModelConfiguration";
 
-const noStore = { "cache-control": "no-store" };
-
 const invalid = (message: string) => new HttpError(400, "invalid_template_assistance", message);
-
-const object = isJsonObject;
 
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(value);
@@ -54,7 +50,7 @@ function parseEvidenceCursor(raw: string) {
   }
 
   if (
-    !object(value) ||
+    !isJsonObject(value) ||
     Object.keys(value).sort().join(",") !== "createdAt,jobId" ||
     !identifier(value.jobId) ||
     !isString(value.createdAt) ||
@@ -66,7 +62,7 @@ function parseEvidenceCursor(raw: string) {
 }
 
 function validateAssistanceDraft(draft: JsonValue | undefined) {
-  if (!object(draft)) throw invalid("draft must be a Template draft object; incomplete fields are supported");
+  if (!isJsonObject(draft)) throw invalid("draft must be a Template draft object; incomplete fields are supported");
 
   if (Buffer.byteLength(JSON.stringify(draft)) > ASSISTANCE_LIMITS.draftBytes)
     throw invalid("The draft exceeds the 64 KiB assistance limit");
@@ -111,7 +107,7 @@ type SuggestionRequest = {
 
 function validateSuggestionRequest(value: JsonValue | undefined): SuggestionRequest {
   if (
-    !object(value) ||
+    !isJsonObject(value) ||
     Object.keys(value).some((key) => !["draft", "jobId", "sampleName", "evaluation"].includes(key))
   )
     throw invalid("Unsupported suggestion request properties");
@@ -158,7 +154,7 @@ function validateAssistanceRequest(raw: string): AssistanceRequest {
   }
 
   if (
-    !object(value) ||
+    !isJsonObject(value) ||
     Object.keys(value).some(
       (key) => !["draft", "action", "instructions", "base", "jobId", "useRetainedSource", "evaluation"].includes(key),
     )
@@ -174,7 +170,7 @@ function validateAssistanceRequest(raw: string): AssistanceRequest {
   const base = value.base;
 
   if (
-    !object(base) ||
+    !isJsonObject(base) ||
     Object.keys(base).sort().join(",") !==
       ["editorId", "requestId", "revision", "scopeGeneration", "templateId"].sort().join(",") ||
     !identifier(base.editorId) ||
@@ -412,36 +408,23 @@ export async function handleTemplateSuggestions({
 
         if (signal.aborted) throw new ExtractionCancelledError("Template suggestions cancelled");
 
-        return Response.json(
-          {
-            source: "model",
-            suggestions: suggestions.map((suggestion, index) => ({ id: `model-${index}`, ...suggestion })),
-          },
-          { headers: noStore },
-        );
+        return Response.json({
+          source: "model",
+          suggestions: suggestions.map((suggestion, index) => ({ id: `model-${index}`, ...suggestion })),
+        });
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
-          return errorResponse(
-            499,
-            "template_suggestions_cancelled",
-            "Suggestions were cancelled or reached their deadline.",
-            noStore,
-          );
+          return errorResponse(499, "template_suggestions_cancelled", "Suggestions were cancelled or reached their deadline.");
 
-        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
+        if (error instanceof HttpError) return httpErrorResponse(error);
 
         if (error instanceof LocalWorkspaceOperationError)
-          return errorResponse(
-            409,
-            "template_assistance_evidence_unavailable",
-            "The selected Workspace or job is being deleted.",
-            noStore,
-          );
+          return errorResponse(409, "template_assistance_evidence_unavailable", "The selected Workspace or job is being deleted.");
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
-          return errorResponse(502, "template_suggestions_failed", "The configured model could not suggest requests.", noStore);
+          return errorResponse(502, "template_suggestions_failed", "The configured model could not suggest requests.");
 
-        return errorResponse(500, "template_suggestions_failed", "Suggestions failed.", noStore);
+        return errorResponse(500, "template_suggestions_failed", "Suggestions failed.");
       } finally {
         jobOperation?.release();
       }
@@ -503,7 +486,7 @@ export async function handleTemplateAssistance({
                 "The selected job is no longer available. Retry or explicitly remove it.",
               );
 
-            return Response.json({ ...evidence, source_limitation }, { headers: noStore });
+            return Response.json({ ...evidence, source_limitation });
           }
 
           const params = new URL(request.url).searchParams;
@@ -535,7 +518,6 @@ export async function handleTemplateAssistance({
                     )
                   : null,
             },
-            { headers: noStore },
           );
         }
 
@@ -617,7 +599,6 @@ export async function handleTemplateAssistance({
             : null,
         };
 
-
         const output = await assistTemplate(
           {
             ...workspaceModelForRole(configuration, "assistant"),
@@ -653,27 +634,22 @@ export async function handleTemplateAssistance({
             "The selected evidence disappeared. Retry or explicitly remove it.",
           );
 
-        return Response.json(
-          { base: input.base, diagnostics: diagnoseTemplateDraft(input.draft), evidence: suppliedEvidence, ...output },
-          { headers: noStore },
-        );
+        return Response.json({ base: input.base, diagnostics: diagnoseTemplateDraft(input.draft), evidence: suppliedEvidence, ...output });
       } catch (error) {
         if (signal.aborted || error instanceof ExtractionCancelledError)
           return errorResponse(
             499,
             "template_assistance_cancelled",
             "Template assistance was cancelled or reached its deadline. Your draft is unchanged.",
-            noStore,
           );
 
-        if (error instanceof HttpError) return httpErrorResponse(error, noStore);
+        if (error instanceof HttpError) return httpErrorResponse(error);
 
         if (error instanceof LocalWorkspaceOperationError)
           return errorResponse(
             409,
             "template_assistance_evidence_unavailable",
             "The selected Workspace or job is being deleted. Retry or explicitly remove that evidence.",
-            noStore,
           );
 
         if (error instanceof ModelGatewayRequestError || error instanceof RetryableError)
@@ -681,15 +657,9 @@ export async function handleTemplateAssistance({
             502,
             "template_assistance_failed",
             "The configured model could not complete assistance. Check Workspace model configuration or try again; your draft is unchanged.",
-            noStore,
           );
 
-        return errorResponse(
-          500,
-          "template_assistance_failed",
-          "Template assistance failed. Retry; your draft is unchanged.",
-          noStore,
-        );
+        return errorResponse(500, "template_assistance_failed", "Template assistance failed. Retry; your draft is unchanged.");
       } finally {
         if (temporaryPath) await rm(temporaryPath, { force: true });
         jobOperation?.release();

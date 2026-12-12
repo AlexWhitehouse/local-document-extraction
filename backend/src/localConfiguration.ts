@@ -535,13 +535,6 @@ export function requireInstallationSecrets(configuration: LocalConfiguration): a
   if (!configuration.modelCredentialKey) throw new Error("Set MODEL_CREDENTIAL_KEY in your installation configuration.");
 }
 
-const S3_LOCATION_ENVIRONMENT = {
-  bucket: "DOCUMENT_EXTRACTION_S3_BUCKET",
-  region: "DOCUMENT_EXTRACTION_S3_REGION",
-  endpoint: "DOCUMENT_EXTRACTION_S3_ENDPOINT",
-  prefix: "DOCUMENT_EXTRACTION_S3_PREFIX",
-} as const;
-
 const DEFAULT_S3_SOURCE_STORAGE_PREFIX = "document-extraction/";
 
 /** Where originals live; credentials are separate so that rotating them keeps the location. */
@@ -565,7 +558,7 @@ export function parseS3SourceStorageLocation(
     /** Absent to use path-style addressing exactly when a custom endpoint is set. */
     forcePathStyle: boolean | undefined;
   },
-  name: (field: keyof typeof S3_LOCATION_ENVIRONMENT) => string,
+  name: (field: "bucket" | "region" | "endpoint" | "prefix") => string,
 ): S3SourceStorageLocation {
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(input.bucket))
     throw new Error(`${name("bucket")} must be a valid S3 bucket name.`);

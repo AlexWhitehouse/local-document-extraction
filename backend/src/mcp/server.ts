@@ -229,7 +229,7 @@ async function registerReadTools(server: McpServer, context: McpToolContext) {
     const workspace = await authorization.grants.authorize(actor, product.workspaceControl, "workspace:read");
 
     return { workspace: { id: workspace.id, name: workspace.name, role: workspace.role },
-      scopes: actor.scopes.filter(async (scope) => (await authorization.grants.active(actor.grantId, actor.workspaceId)).scopes.some((item) => item === scope)),
+      scopes: [...actor.scopes],
       url: url(`/workspaces/${workspace.id}`) };
   });
 

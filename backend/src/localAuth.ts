@@ -18,7 +18,8 @@ import { renderAccountEmailVerificationEmail, renderAccountPasswordResetEmail } 
 import type { LocalMailSink } from "./localMailSink";
 import { createLocalAuthRateLimitStorage } from "./localAuthRateLimit";
 import { LOCAL_AUTH_CLIENT_ADDRESS_HEADER, localAuthRequestHeaders } from "./localAuthClientAddress";
-import { createMcpProviderPolicy, type McpAuthorization, type McpConfiguration } from "./mcp/authorization";
+import { createMcpProviderPolicy, type McpAuthorization } from "./mcp/authorization";
+import type { McpConfiguration } from "./mcp/configuration";
 import { errorResponse, HttpError, httpErrorResponse } from "./lib/http";
 
 type LocalAuthLogger = {
@@ -56,19 +57,6 @@ export type LocalAuthSettings = {
   emailFrom?: { name: string; email: string };
 };
 
-function authPlugins(baseURL: string, mcpPlugin: ReturnType<typeof createMcpProviderPolicy>["plugin"]) {
-  return [
-    jwt({ jwt: { issuer: `${new URL(baseURL).origin}/api/auth` } }),
-    mcpPlugin,
-    admin({
-      roles: {
-        admin: defaultAc.newRole({ user: ["list", "set-role", "ban", "impersonate"], session: [] }),
-        user: userAc,
-      },
-    }),
-  ];
-}
-
 export async function createLocalAuth({
   adminEmails = [],
   baseURL,
@@ -103,23 +91,19 @@ export async function createLocalAuth({
   const configuredGoogleClientId = googleClientId?.trim();
   const configuredGoogleClientSecret = googleClientSecret?.trim();
 
-  const socialProviders =
+  const providerConfiguration =
     googleEnabled && configuredGoogleClientId && configuredGoogleClientSecret
       ? {
-          google: {
-            clientId: configuredGoogleClientId,
-            clientSecret: configuredGoogleClientSecret,
-            disableSignUp: false,
-            prompt: "select_account" as const,
+          socialProviders: {
+            google: {
+              clientId: configuredGoogleClientId,
+              clientSecret: configuredGoogleClientSecret,
+              disableSignUp: false,
+              prompt: "select_account" as const,
+            },
           },
         }
-      : undefined;
-
-  type ProviderConfiguration = { socialProviders?: typeof socialProviders };
-
-  const providerConfiguration: ProviderConfiguration = {};
-
-  if (socialProviders) providerConfiguration.socialProviders = socialProviders;
+      : {};
 
   const configuration = mcpConfiguration ?? { enabled: false, sensitiveActions: false };
   const mcpPolicy = createMcpProviderPolicy({ database, secret, baseURL, configuration, requireEmailVerification });
@@ -178,7 +162,16 @@ export async function createLocalAuth({
       },
     },
     ...providerConfiguration,
-    plugins: authPlugins(baseURL, mcpPolicy.plugin),
+    plugins: [
+      jwt({ jwt: { issuer: `${new URL(baseURL).origin}/api/auth` } }),
+      mcpPolicy.plugin,
+      admin({
+        roles: {
+          admin: defaultAc.newRole({ user: ["list", "set-role", "ban", "impersonate"], session: [] }),
+          user: userAc,
+        },
+      }),
+    ],
     hooks: {
       before: createAuthMiddleware(async (context) => {
         const { path, body } = context;
@@ -269,10 +262,10 @@ export async function createLocalAuth({
         email: session.user.email,
         name: session.user.name,
         isActive: async () =>
-          (Boolean("impersonatedBy" in session.session && session.session.impersonatedBy) || await access.qualifies(session.user.id)) && Boolean(
+          await sessionAllowed(session) && Boolean(
             await database.get(`SELECT 1 FROM "session" s JOIN "user" u ON u.id = s."userId"
           WHERE s.id = $1 AND s."userId" = $2 AND s."expiresAt" > $3
-          AND (u.banned IS NOT TRUE OR (u."banExpires" IS NOT NULL AND u."banExpires" <= $4))`, session.session.id, session.user.id, new Date().toISOString(), new Date().toISOString()),
+          AND (u.banned IS NOT TRUE OR (u."banExpires" IS NOT NULL AND u."banExpires" <= $3))`, session.session.id, session.user.id, new Date().toISOString()),
           ),
       };
 
@@ -290,7 +283,7 @@ export async function createLocalAuth({
       }
 
       request = new Request(request, { headers: localAuthRequestHeaders(request, trustedIpHeaders) });
-      const mcpRejection = await mcpPolicy?.guardAuthRequest(request);
+      const mcpRejection = await mcpPolicy.guardAuthRequest(request);
 
       if (mcpRejection) return mcpRejection;
       const session = await readSession(request.headers);
@@ -316,10 +309,7 @@ export async function createLocalAuth({
 
       return (await validateLocalAdminAction(request, session?.user)) ?? auth.handler(request);
     },
-  };
-
-  {
-    localAuth.mcp = {
+    mcp: {
       configuration,
       resource: mcpPolicy.resource,
       database,
@@ -371,8 +361,8 @@ export async function createLocalAuth({
           return httpErrorResponse(error);
         }
       }, { resource: mcpPolicy.resource, requiredScopes: ["workspace:read"] })(request),
-    };
-  }
+    },
+  };
 
   return localAuth;
 }
@@ -400,34 +390,19 @@ async function validateLocalAdminAction(
 
   const body = isJsonObject(decoded) ? decoded : null;
 
+  // Better Auth's own error shape, not the product API envelope.
+  const reject = (code: string, message: string) => Response.json({ code, message }, { status: 400 });
+
   if (path === "/api/auth/admin/set-role" && isString(body?.userId) && body.userId === sessionUser.id) {
-    return Response.json(
-      {
-        code: "local_admin_self_role_change_not_allowed",
-        message: "Application admins cannot change their own role.",
-      },
-      { status: 400 },
-    );
+    return reject("local_admin_self_role_change_not_allowed", "Application admins cannot change their own role.");
   }
 
   if (path === "/api/auth/admin/set-role" && body?.role !== "admin" && body?.role !== "user") {
-    return Response.json(
-      {
-        code: "local_application_role_not_allowed",
-        message: "Application roles must be admin or user.",
-      },
-      { status: 400 },
-    );
+    return reject("local_application_role_not_allowed", "Application roles must be admin or user.");
   }
 
   if (path === "/api/auth/admin/ban-user" && (!isString(body?.banReason) || !body.banReason.trim())) {
-    return Response.json(
-      {
-        code: "local_admin_ban_reason_required",
-        message: "A ban reason is required.",
-      },
-      { status: 400 },
-    );
+    return reject("local_admin_ban_reason_required", "A ban reason is required.");
   }
 
   return null;

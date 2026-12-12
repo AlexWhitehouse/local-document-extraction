@@ -90,9 +90,9 @@ export function createWorkspaceSourceStorageHttp({
 
     const data = {
       workspace_id: workspaceId,
-        overrides_enabled: overridesEnabled(),
-        installation_provider: "s3",
-        override: current && publicOverride(current, await credentialStatus(destinations, current)),
+      overrides_enabled: overridesEnabled(),
+      installation_provider: "s3",
+      override: current && publicOverride(current, await credentialStatus(destinations, current)),
       previous_locations_pending: await destinations.previousLocationsPending(workspaceId, await manifest.countsByDestination(workspaceId)),
     };
 
@@ -242,7 +242,8 @@ export function createWorkspaceSourceStorageHttp({
 
         return await represent(workspaceId, saved);
       } catch (error) {
-        if (error instanceof ProbeFailure) return probeFailureResponse(error);
+        if (error instanceof ProbeFailure)
+          return errorResponse(422, "source_storage_test_failed", error.message, noStore, { stage: error.stage });
 
         if (!(error instanceof HttpError)) console.error("Workspace storage request failed", error);
 
@@ -260,10 +261,6 @@ class ProbeFailure extends Error {
   constructor(readonly stage: SourceStorageProbeError["stage"]) {
     super(PROBE_FAILURES[stage]);
   }
-}
-
-function probeFailureResponse(failure: ProbeFailure): Response {
-  return errorResponse(422, "source_storage_test_failed", failure.message, noStore, { stage: failure.stage });
 }
 
 function publicOverride(destination: WorkspaceSourceStorageDestination, credential_status: "configured" | "unavailable") {
@@ -295,21 +292,22 @@ async function credentialStatus(
 
 /** The revision an `If-Match` names, or null when it is missing or stale. */
 function matchedRevision(request: Request, current: WorkspaceSourceStorageDestination | null): number | null {
-  const ifMatch = request.headers.get("if-match");
-
-  if (!ifMatch && !request.headers.get("if-none-match"))
-    throw new HttpError(428, "precondition_required", "A storage settings precondition is required.");
+  const { ifMatch } = preconditions(request);
 
   return current && ifMatch === sourceStorageETag(current.revision) ? current.revision : null;
 }
 
 function createsNew(request: Request): boolean {
+  return preconditions(request).ifNoneMatch?.trim() === "*";
+}
+
+function preconditions(request: Request) {
+  const ifMatch = request.headers.get("if-match");
   const ifNoneMatch = request.headers.get("if-none-match");
 
-  if (!ifNoneMatch && !request.headers.get("if-match"))
-    throw new HttpError(428, "precondition_required", "A storage settings precondition is required.");
+  if (!ifMatch && !ifNoneMatch) throw new HttpError(428, "precondition_required", "A storage settings precondition is required.");
 
-  return ifNoneMatch?.trim() === "*";
+  return { ifMatch, ifNoneMatch };
 }
 
 function failedCondition() {

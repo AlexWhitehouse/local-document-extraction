@@ -1,4 +1,4 @@
-import { isString, isJsonObject, isJsonArray, parseJson, type JsonValue, type JsonObject } from "./json";
+import { isString, isJsonObject as isRecord, isJsonArray, parseJson, type JsonValue } from "./json";
 import { OBJECT_SCHEMA_START, readObjectSchemaBlock, stripObjectMarkers } from "./templateMarkers";
 import {
   COLUMN_DATA_TYPES,
@@ -12,8 +12,6 @@ import {
   normalizeTemplateName,
   templateIdentity,
 } from "./templateVocabulary";
-
-export type DraftRecord = JsonObject;
 
 export type DiagnosticLocation = {
   scope: "template" | "field" | "column";
@@ -33,8 +31,6 @@ export type TemplateDiagnostic = {
   explanation: string;
   remedy: string;
 };
-
-export const isRecord = (value: JsonValue | undefined): value is DraftRecord => isJsonObject(value);
 
 type TemplateObjectMetadata = { description: string; schema: JsonValue | undefined; malformed: boolean };
 
@@ -260,10 +256,8 @@ export function diagnoseTemplateDraft(
       return;
     }
 
-    const schema = metadata.schema;
-    const columns = schema.columns;
-
-    if (!isJsonArray(columns)) return;
+    const { schema } = metadata;
+    const { columns } = metadata.schema;
 
     if (schema.data_type !== undefined && schema.data_type !== "" && schema.data_type !== field.data_type)
       push(
@@ -408,10 +402,12 @@ export function groupIssuesByLocation(issues: TemplateDiagnostic[]) {
 export function describeLocation(location: DiagnosticLocation, draft: JsonValue | undefined): string {
   if (location.scope === "template") return `Template ${location.property}`;
   const field = isRecord(draft) && isJsonArray(draft.fields) ? draft.fields[location.fieldIndex!] : undefined;
-  const label = `Field ${location.fieldIndex! + 1}${(isRecord(field) ? field.name : undefined) ? ` “${isRecord(field) ? field.name : ""}”` : ""}`;
+  const name = isRecord(field) ? field.name : undefined;
+  const label = `Field ${location.fieldIndex! + 1}${name ? ` “${name}”` : ""}`;
 
   if (location.scope === "field") return label;
   const column = templateColumns(field)[location.columnIndex!];
+  const heading = isRecord(column) ? column.heading : undefined;
 
-  return `${label} › column ${location.columnIndex! + 1}${(isRecord(column) ? column.heading : undefined) ? ` “${isRecord(column) ? column.heading : ""}”` : ""}`;
+  return `${label} › column ${location.columnIndex! + 1}${heading ? ` “${heading}”` : ""}`;
 }

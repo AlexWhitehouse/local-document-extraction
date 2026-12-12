@@ -78,14 +78,23 @@ type Submission = {
   savedDocumentId?: string;
 };
 
-/** Captured gateway settings; memory only, never serialized or sent in events. */
 type RunWithProcessingPermit = <T>(
   workspaceId: string, waitSignal: AbortSignal, capacity: LocalTransientProcessingCapacity, work: (leaseSignal?: AbortSignal) => Promise<T>,
 ) => Promise<T>;
 
+/** Captured gateway settings; memory only, never serialized or sent in events. */
 type Captured = { gateway_url: string; sequential_calls: boolean; credential: string };
 
 const invalid = () => new HttpError(400, "invalid_evaluation", "Provide one to eight valid Evaluation candidates.");
+
+const accessDenied = () => new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+
+const documentNotFound = () => new HttpError(404, "document_not_found", "Evaluation document not found.");
+
+const duplicateSubmission = () => new HttpError(409, "duplicate_submission", "This submission is already in progress.");
+
+const configurationChanged = () =>
+  new HttpError(409, "configuration_changed", "Workspace model settings changed. Start a fresh Evaluation.");
 
 /** The successful attempt's model calls, summed like Document costs; unreported calls mark it incomplete. */
 function receiptCost(receipts: ModelCallUsage[]): CostAmount | null {
@@ -328,7 +337,7 @@ export function createLocalEvaluations({
           }
         };
 
-        if (!await authorized()) throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+        if (!await authorized()) throw accessDenied();
         const workspace = (await workspaceControl.getAcceptedWorkspaceContext({ workspaceId, userId: session!.id }))!;
         // Actions and run ownership belong to one signed-in browser session; membership stays per user.
         const sessionOwner = session!.sessionId ?? session!.id;
@@ -377,12 +386,7 @@ export function createLocalEvaluations({
 
           if (!configuration) throw configurationMissing();
 
-          if (body.revision !== configuration.revision)
-            throw new HttpError(
-              409,
-              "configuration_changed",
-              "Workspace model settings changed. Start a fresh Evaluation.",
-            );
+          if (body.revision !== configuration.revision) throw configurationChanged();
           const actionId = await actions.create(actionScope, body.evaluation_id, configuration);
 
           return Response.json({ action_id: actionId }, { status: 201, headers: { "cache-control": "no-store" } });
@@ -414,8 +418,7 @@ export function createLocalEvaluations({
         if (!/^[a-zA-Z0-9_-]{1,80}$/.test(submissionHeader)) throw invalid();
         const reservation = await actions.reserve(actionScope, "submission", submissionHeader, reservationMs);
 
-        if (!reservation)
-          throw new HttpError(409, "duplicate_submission", "This submission is already in progress.");
+        if (!reservation) throw duplicateSubmission();
         finishSubmission = reservation.release;
         const saved = (request.headers.get("content-type") || "").toLowerCase().startsWith("application/json");
         const maxBytes = workspace.max_source_file_bytes ?? maxSourceFileBytes;
@@ -449,8 +452,7 @@ export function createLocalEvaluations({
 
         if (submission.id !== submissionHeader) throw invalid();
 
-        if (!await authorized() || request.signal.aborted)
-          throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+        if (!await authorized() || request.signal.aborted) throw accessDenied();
         let captured: Captured;
 
         if (submission.actionId) {
@@ -464,12 +466,7 @@ export function createLocalEvaluations({
 
           if (!configuration) throw configurationMissing();
 
-          if (submission.revision !== configuration.revision)
-            throw new HttpError(
-              409,
-              "configuration_changed",
-              "Workspace model settings changed. Start a fresh Evaluation.",
-            );
+          if (submission.revision !== configuration.revision) throw configurationChanged();
           captured = capture(configuration, workspaceId);
         }
 
@@ -491,7 +488,7 @@ export function createLocalEvaluations({
           if (!libraryDocuments)
             throw new HttpError(503, "source_unavailable", "Saved Evaluation documents are unavailable.");
 
-          if (await deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
+          if (await deleted()) throw documentNotFound();
           const destinationPath = staging.reserve();
           path = destinationPath;
           let copied: Awaited<ReturnType<EvaluationDocumentSourceAccess["copyToTemporary"]>>;
@@ -506,7 +503,7 @@ export function createLocalEvaluations({
 
           if (!copied.ok)
             throw copied.reason === "not_found"
-              ? new HttpError(404, "document_not_found", "Evaluation document not found.")
+              ? documentNotFound()
               : copied.reason === "missing"
                 ? new HttpError(404, "source_missing", "The saved original is missing.")
                 : copied.reason === "too_large"
@@ -523,10 +520,9 @@ export function createLocalEvaluations({
           validateSourceFileMetadata(copied.mimeType, copied.size, maxBytes);
           mimeType = copied.mimeType;
 
-          if (!await authorized() || request.signal.aborted)
-            throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+          if (!await authorized() || request.signal.aborted) throw accessDenied();
 
-          if (await deleted()) throw new HttpError(404, "document_not_found", "Evaluation document not found.");
+          if (await deleted()) throw documentNotFound();
         }
 
         const sourcePath = path!;
@@ -535,7 +531,7 @@ export function createLocalEvaluations({
           await countPdfSourceFilePages(sourcePath, request.signal);
         }
 
-        if (!await reservation.extend()) throw new HttpError(409, "duplicate_submission", "This submission is already in progress.");
+        if (!await reservation.extend()) throw duplicateSubmission();
 
         const sourceMimeType = mimeType!;
         const owner = randomUUID();

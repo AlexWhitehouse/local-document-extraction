@@ -111,10 +111,8 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
     }
 
     const ids = new Set<string>();
-    const names = new Set<string>();
-    output.fields = input.fields.map((item, index) => {
-      if (!isJsonObject(item)) throw new HttpError(400, "invalid_fields", `Field ${index + 1} must be an object`);
-      const field = item;
+    output.fields = input.fields.map((field, index) => {
+      if (!isJsonObject(field)) throw new HttpError(400, "invalid_fields", `Field ${index + 1} must be an object`);
       const name = normalizeTemplateName(field.name);
       const id = templateIdentity(name);
       const description = isString(field.description) ? field.description.trim() : "";
@@ -140,16 +138,12 @@ export function validateTemplatePayload(input: JsonValue | undefined, allowParti
         ? normalizeObjectMetadata(description, field.object_schema, index, dataType)
         : description;
 
+      // Equal names produce equal IDs, so this also rejects duplicate names.
       if (ids.has(id)) {
         throw new HttpError(400, "invalid_fields", `Duplicate field id: ${id}`);
       }
 
-      if (names.has(name)) {
-        throw new HttpError(400, "invalid_fields", `Duplicate field name: ${name}`);
-      }
-
       ids.add(id);
-      names.add(name);
 
       return {
         id,
@@ -246,15 +240,11 @@ function normalizeObjectMetadata(
 }
 
 function normalizeObjectSchemaInput(value: JsonValue | undefined): ObjectSchemaInput | null {
-  if (!isJsonObject(value)) {
-    return null;
-  }
-
-  const schema = value;
-  const rawColumns = isJsonArray(schema.columns) ? schema.columns : [];
+  if (!isJsonObject(value)) return null;
+  const rawColumns = isJsonArray(value.columns) ? value.columns : [];
 
   return {
-    data_type: String(schema.data_type || ""),
+    data_type: String(value.data_type || ""),
     columns: rawColumns.map((column) => {
       const item = isJsonObject(column) ? column : {};
 
@@ -312,28 +302,13 @@ function extractObjectMetadata(description: string) {
 
   if (schemaJson) {
     try {
-      const parsed = parseJson(schemaJson);
-
-      if (!isJsonObject(parsed))
-        return {
-          baseDescription: stripObjectMarkers(description),
-          objectSchema: null,
-        };
-      objectSchema = normalizeObjectSchemaInput({
-        data_type: parsed.data_type,
-        columns: parsed.columns,
-      });
+      objectSchema = normalizeObjectSchemaInput(parseJson(schemaJson));
     } catch {
-      objectSchema = null;
+      // A malformed embedded schema leaves the description without one.
     }
   }
 
-  const baseDescription = stripObjectMarkers(description);
-
-  return {
-    baseDescription,
-    objectSchema,
-  };
+  return { baseDescription: stripObjectMarkers(description), objectSchema };
 }
 
 export type ExtractSubmissionMetadata = { templateId: string | null; templateTags: string[]; pages: number[] | null };

@@ -41,15 +41,10 @@ test("processing defaults are disabled and all four settings combinations persis
       store = createPostgresWorkspaceProcessingSettingsStore(bindPostgresWorkspace(database.pool, workspaceId));
       expect(await store.getDocumentProcessingSettings()).toEqual(settings);
       const snapshot = effectiveDocumentProcessingPolicy(settings);
-      expect(snapshot).toEqual({
-        enable_smart_splitting,
-        exclude_blank_pages: enable_smart_splitting && exclude_blank_pages,
-      });
+      const effective = { enable_smart_splitting, exclude_blank_pages: enable_smart_splitting && exclude_blank_pages };
+      expect(snapshot).toEqual(effective);
       await store.putDocumentProcessingSettings({ enable_smart_splitting: false, exclude_blank_pages: false });
-      expect(snapshot).toEqual({
-        enable_smart_splitting,
-        exclude_blank_pages: enable_smart_splitting && exclude_blank_pages,
-      });
+      expect(snapshot).toEqual(effective);
     }
 
   for (const invalid of [
@@ -59,9 +54,8 @@ test("processing defaults are disabled and all four settings combinations persis
     { enable_smart_splitting: true },
     { enable_smart_splitting: "yes", exclude_blank_pages: false },
     { enable_smart_splitting: true, exclude_blank_pages: true, auto_template_selection: true },
-  ]) {
+  ])
     expect(() => validateDocumentProcessingSettings(invalid)).toThrow();
-  }
 });
 
 test("workspace members can read lazy default policy; only owners and admins can change it", async () => {

@@ -12,7 +12,6 @@ import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const noStore = { "cache-control": "no-store" };
 
-
 const FAILURE_LIMIT = 20;
 
 const FAILURE_KINDS = { job: "document", packet: "packet", evaluation_document: "library_document" } as const;

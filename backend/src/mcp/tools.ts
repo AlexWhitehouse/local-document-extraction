@@ -4,6 +4,7 @@ import type { z } from "zod";
 import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
 import { HttpError } from "../lib/http";
 import type { LocalQueuedExtractionJob } from "../localExtractionQueue";
+import type { DelegatedProductAccess } from "../localActor";
 import type { LocalLiveUpdateHub } from "../localLiveUpdateHub";
 import type { ProductServices } from "../localProductHttpAccess";
 import type { createLocalSubmissionAdmission } from "../localSubmissionAdmission";
@@ -29,7 +30,7 @@ export type McpToolContext = {
 };
 
 export type McpRuntimeServices = {
-  workspaceDeletion?: LocalWorkspaceDeletion | null;
+  workspaceDeletion: LocalWorkspaceDeletion | undefined;
   maxSourceFileBytes: number;
   modelGatewayRequestTimeoutMs: number;
   scheduleQueuedJob: (job: LocalQueuedExtractionJob) => void | Promise<void>;
@@ -37,6 +38,11 @@ export type McpRuntimeServices = {
   onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void;
   admission: Pick<ReturnType<typeof createLocalSubmissionAdmission>, "run">;
 };
+
+/** Product services that authorize every store access against this connection and scope. */
+export function delegatedProduct(context: McpToolContext, scope: McpScope): ProductServices & { delegation: DelegatedProductAccess } {
+  return { ...context.product, delegation: { actor: context.actor, grants: context.authorization.grants, scope } };
+}
 
 export async function findMcpSubmissionResult(
   store: Pick<LocalWorkspaceProductStoreHandle, "getDocumentPacket" | "getExtractionJobSummary">, operationId: string,

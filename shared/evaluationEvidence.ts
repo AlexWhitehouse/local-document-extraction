@@ -212,8 +212,10 @@ function count(value: JsonValue | undefined, label: string, minimum = 0): number
 }
 
 function accuracy(value: JsonValue | undefined, label: string): Accuracy {
-  const entry = record(value, label, ["matched", "total"]);
+  return checkedAccuracy(record(value, label, ["matched", "total"]), label);
+}
 
+function checkedAccuracy(entry: JsonObject, label: string): Accuracy {
   const matched = count(entry.matched, `${label}.matched`),
     total = count(entry.total, `${label}.total`);
 
@@ -249,10 +251,7 @@ function table(value: JsonValue | undefined): EvaluationTableEvidence {
     "extra_rows",
   ]);
 
-  const matched = count(cells.matched, "failure.cells.matched"),
-    total = count(cells.total, "failure.cells.total");
-
-  if (matched > total) fail("failure.cells.matched cannot exceed failure.cells.total");
+  const { matched, total } = checkedAccuracy(cells, "failure.cells");
 
   if (!isJsonArray(cells.mismatches) || cells.mismatches.length > EVALUATION_EVIDENCE_LIMITS.cellsPerField)
     fail(`failure.cells.mismatches must list at most ${EVALUATION_EVIDENCE_LIMITS.cellsPerField} cells`);

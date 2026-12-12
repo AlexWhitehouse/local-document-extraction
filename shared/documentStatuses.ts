@@ -3,7 +3,6 @@ export const JOB_STATUSES = ["queued", "processing", "completed", "failed", "awa
 
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
-
 export type PacketStatus =
   | "queued"
   | "processing"

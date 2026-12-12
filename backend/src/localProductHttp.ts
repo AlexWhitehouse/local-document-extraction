@@ -145,69 +145,63 @@ export async function handleTemplateRequest({
   templateId: string;
 }): Promise<Response> {
   return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
-    try {
-      if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
+    if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
 
-      if (templateId && request.method === "GET") {
-        const template = await store.getTemplate(templateId);
+    if (templateId && request.method === "GET") {
+      const template = await store.getTemplate(templateId);
 
-        if (!template) throw templateNotFound();
+      if (!template) throw templateNotFound();
 
-        return Response.json(template);
-      }
-
-      if (templateId && request.method === "PATCH") {
-        const patch = parseJsonBody(await request.text());
-        await assertAuthorized();
-
-        const updated = await updateWorkspaceTemplate(store, templateId, patch);
-
-        if (!updated) throw templateNotFound();
-        productAnalytics?.record({
-          type: "template_updated",
-          workspaceId: workspace.id,
-          templateId: updated.template_id,
-          templateVersion: updated.version,
-          status: updated.status,
-          fieldCount: (await store.getTemplate(templateId))?.fields.length ?? 0,
-        });
-
-        return Response.json(updated);
-      }
-
-      if (templateId && request.method === "DELETE") {
-        if (!await store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
-
-        return new Response(null, { status: 204 });
-      }
-
-      if (!templateId && request.method === "GET") {
-        return Response.json({ templates: await store.listTemplates() });
-      }
-
-      if (!templateId && request.method === "POST") {
-        const payload = parseJsonBody(await request.text());
-        await assertAuthorized();
-
-        const created = await createWorkspaceTemplate(store, payload);
-
-        productAnalytics?.record({
-          type: "template_created",
-          workspaceId: workspace.id,
-          templateId: created.template_id,
-          templateVersion: created.version,
-          status: created.status,
-          fieldCount: (await store.getTemplate(created.template_id))?.fields.length ?? 0,
-        });
-
-        return Response.json(created, { status: 201 });
-      }
-
-      return routeNotFound();
-    } catch (error) {
-      if (error instanceof HttpError) return httpErrorResponse(error);
-      throw error;
+      return Response.json(template);
     }
+
+    if (templateId && request.method === "PATCH") {
+      const patch = parseJsonBody(await request.text());
+      await assertAuthorized();
+
+      const updated = await updateWorkspaceTemplate(store, templateId, patch);
+
+      productAnalytics?.record({
+        type: "template_updated",
+        workspaceId: workspace.id,
+        templateId: updated.template_id,
+        templateVersion: updated.version,
+        status: updated.status,
+        fieldCount: (await store.getTemplate(templateId))?.fields.length ?? 0,
+      });
+
+      return Response.json(updated);
+    }
+
+    if (templateId && request.method === "DELETE") {
+      if (!await store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
+
+      return new Response(null, { status: 204 });
+    }
+
+    if (!templateId && request.method === "GET") {
+      return Response.json({ templates: await store.listTemplates() });
+    }
+
+    if (!templateId && request.method === "POST") {
+      const payload = parseJsonBody(await request.text());
+      await assertAuthorized();
+
+      const created = await createWorkspaceTemplate(store, payload);
+
+      productAnalytics?.record({
+        type: "template_created",
+        workspaceId: workspace.id,
+        templateId: created.template_id,
+        templateVersion: created.version,
+        status: created.status,
+        fieldCount: (await store.getTemplate(created.template_id))?.fields.length ?? 0,
+      });
+
+      return Response.json(created, { status: 201 });
+    }
+
+    return routeNotFound();
   });
 }
 
@@ -251,8 +245,6 @@ export async function handleTemplateTagRequest({
       return routeNotFound();
     } catch (error) {
       if (error instanceof TemplateTagNameConflictError) return errorResponse(409, "tag_name_conflict", error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
@@ -680,8 +672,6 @@ export async function handleDocumentDeletion({
       if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
 
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
@@ -795,8 +785,6 @@ export async function handleLocalJobRead({
       );
     } catch (error) {
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
