@@ -552,16 +552,3 @@ test("Workspace erasure releases library and job originals", async () => {
   expect(h.s3.objects.size).toBe(0);
   expect((await h.manifest.counts()).deleting).toBe(0);
 });
-
-test("the S3 destination cannot change while library objects or their cleanup depend on it", async () => {
-  const h = await harness();
-  await h.manifest.assertDestination("s3|fake|documents|document-extraction/|path");
-  const id = await h.saved();
-  expect(async () => await h.manifest.assertDestination("s3|fake|other|document-extraction/|path")).toThrow(
-    "1 retained original(s)",
-  );
-  expect((await h.call(`/${id}`, { method: "DELETE" })).status).toBe(204);
-  expect(async () => await h.manifest.assertDestination("s3|fake|other|document-extraction/|path")).toThrow("unfinished deletion");
-  await h.cleanupAt(Date.now() + LATER).run();
-  await h.manifest.assertDestination("s3|fake|other|document-extraction/|path");
-});

@@ -32,12 +32,8 @@ export type SourceObjectDestinationUsage = { originals: number; bytes: number; u
 export type LocalSourceObjectManifest = {
   /** A stable random namespace that scopes this installation's objects within the bucket prefix. */
   namespace(): Promise<string>;
-  /**
-   * Records the configured S3 destination (or none), refusing a change while objects or unfinished
-   * cleanup still depend on the recorded one. Workspaces can move their originals off it first.
-   */
-  assertDestination(destination: string | null, options?: { fixed: boolean }): Promise<void>;
-  recordedDestination(): Promise<string | null>;
+  /** Records the first configured S3 destination and refuses any later change to its location. */
+  assertDestination(destination: string | null): Promise<void>;
   prepare(input: {
     objectKey: string;
     destinationId: string;
@@ -108,9 +104,6 @@ export async function rebindManagedSourceEndpoint(database: PostgresDatabase, pr
 }
 
 export function createLocalSourceObjectManifest(database: PostgresDatabase): LocalSourceObjectManifest {
-  const pendingInstallationEntries = async (database: PostgresDatabase) =>
-    (await database.get<{ count: number }>("SELECT count FROM count_source_objects_by_destination() WHERE destination_id = $1", INSTALLATION_DESTINATION_ID))?.count ?? 0;
-
   async function forObject(objectKey: string, workspaceId?: string) {
     if (workspaceId !== undefined) return database.forWorkspace(workspaceId);
 
@@ -138,30 +131,17 @@ export function createLocalSourceObjectManifest(database: PostgresDatabase): Loc
 
           return namespace;
         }),
-    recordedDestination: async () => await recordedDestination(database),
-    assertDestination: (destination, { fixed } = { fixed: false }) =>
+    assertDestination: (destination) =>
       database
         .transaction(async (database) => {
           await database.get("SELECT pg_advisory_xact_lock(115758413, 1)");
           const recorded = await recordedDestination(database);
 
-          if (recorded === destination || (!destination && !recorded)) return;
+          if (recorded === destination) return;
 
-          if (recorded && fixed) {
+          if (recorded) {
             throw new Error(
               "The installation bucket location changed. Restore the previous endpoint, bucket, prefix and addressing style. Credentials may change.",
-            );
-          }
-
-          const pending = await pendingInstallationEntries(database);
-
-          if (recorded && pending > 0) {
-            throw new Error(
-              `S3 storage settings changed, but ${pending} retained original(s) or unfinished deletion(s) still depend on the previous destination. ` +
-                "Restore the previous endpoint, bucket, prefix and addressing style (credentials may change). " +
-                "To stop keeping new originals there, run document-extraction config set SOURCE_ORIGINAL_RETENTION_ENABLED=false. " +
-                "To leave that destination, first give each Workspace stored there its own bucket and move its originals " +
-                "(Workspaces → Original document storage), or delete the Documents stored there, then let background cleanup finish.",
             );
           }
 
