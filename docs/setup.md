@@ -397,24 +397,9 @@ Set the group's minimum capacity to two and enable one-minute `GroupInServiceIns
 
 ## Running from source
 
-Install the Bun version in [package.json](../package.json) and Go matching [backend-go/go.mod](../backend-go/go.mod). See the [Bun installation guide](https://bun.com/docs/installation). Then run:
+Follow the [source setup and run commands](../CONTRIBUTING.md#set-up). To extract documents, [configure the Workspace model](configuration.md#model-settings-are-per-workspace).
 
-```bash
-git clone https://github.com/AlexWhitehouse/local-document-extraction.git
-cd local-document-extraction
-bun install --frozen-lockfile
-cp .env.example .env          # first time only; don't overwrite it later
-bun run services
-bun run migrate
-bun run build
-bun run start
-```
-
-Open http://127.0.0.1:8787. Startup, account creation, and Template editing do not require a model or API key. Each Workspace requires a configured model before extraction.
-
-`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to use a different folder for the app and its managed services.
-
-For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
+`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Use `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. Source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to change the default `.local/` state directory.
 
 ## Backing up and restoring
 
@@ -523,12 +508,6 @@ If `pg_upgrade` fails, the previous application release and PostgreSQL cluster a
 8. Start the app.
 
 Before each update, read its release notes. Never run `git clean -xfd` in a checkout that contains `.local/` or `.env`.
-
-### Upgrading from the early source-only versions
-
-- Enable Google sign-in explicitly with `AUTH_GOOGLE_ENABLED=true`.
-- Set `BETTER_AUTH_URL` and any additional trusted origins. No maintainer address is trusted by default.
-- Invalid settings now stop startup. Examples include invalid booleans, incomplete credential pairs, and inconsistent limits. The app no longer ignores them.
 
 ## Uninstalling
 
