@@ -1,11 +1,12 @@
 import { createHash, createHmac } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
-import { isIP } from "node:net";
+import { isIP, Socket } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
 import { Client, DatabaseError, escapeIdentifier, escapeLiteral, Pool, type ClientConfig, type PoolClient } from "pg";
 
 import { HttpError } from "./lib/http";
+import { isString } from "../../shared/json";
 
 export const workerIdleTransactionTimeoutMillis = 2_000;
 
@@ -71,6 +72,65 @@ export function parsePostgresUrl(value: string): URL {
   if (!postgresHost(url) || postgresHost(url).includes(",")) throw new Error("Configure a single PostgreSQL host.");
 
   return url;
+}
+
+const SOCKET_WRITE_SLICE_BYTES = 64 * 1024;
+
+type WriteCallback = (error?: Error | null) => void;
+
+/**
+ * Bun copies a Unix socket's whole unsent buffer after each partial send. With
+ * macOS's 8 KiB socket buffer, one 32 MiB Bind message took 1.3 s and 64 MiB took
+ * 5 s. Handing the socket one slice per drain keeps large parameters linear.
+ */
+function pacedUnixSocket() {
+  const socket = new Socket();
+  const backlog: { bytes: Uint8Array; offset: number; done?: WriteCallback }[] = [];
+  let draining = false;
+
+  // Bun installs its Unix socket writer in connect(); pg first writes after this event.
+  socket.once("connect", () => {
+    const write = socket.write;
+
+    const send = () => {
+      for (let entry = backlog[0]; entry; entry = backlog[0]) {
+        const end = Math.min(entry.offset + SOCKET_WRITE_SLICE_BYTES, entry.bytes.byteLength);
+        const slice = entry.bytes.subarray(entry.offset, end);
+        const last = end === entry.bytes.byteLength;
+
+        entry.offset = end;
+
+        if (last) backlog.shift();
+
+        if (!write.call(socket, slice, undefined, last ? entry.done : undefined)) {
+          draining = true;
+          socket.once("drain", () => {
+            draining = false;
+            send();
+          });
+
+          return;
+        }
+      }
+    };
+
+    socket.write = (chunk: Uint8Array | string, encoding?: BufferEncoding | WriteCallback, callback?: WriteCallback) => {
+      const done = encoding instanceof Function ? encoding : callback;
+      const bytes = isString(chunk) ? Buffer.from(chunk, isString(encoding) ? encoding : "utf8") : chunk;
+
+      backlog.push(done ? { bytes, offset: 0, done } : { bytes, offset: 0 });
+
+      if (!draining) send();
+
+      return !draining;
+    };
+  });
+
+  socket.once("close", () => {
+    for (const { done } of backlog.splice(0)) done?.(new Error("The PostgreSQL connection closed before the query was sent."));
+  });
+
+  return socket;
 }
 
 /** One pool per runtime or test database. Call end() when its owner shuts down. */
@@ -146,6 +206,7 @@ export function createPostgresPool(
 
   const pool = new Pool({
     connectionString: connection.href, max, connectionTimeoutMillis, query_timeout: queryTimeoutMillis, Client: Connection,
+    stream: postgresHost(connection).startsWith("/") ? pacedUnixSocket : undefined,
     onConnect: expectedRole === undefined ? undefined : async (client) => {
       const result = await client.query<{ role: string; login: string; restricted: boolean }>(`
         SELECT current_user AS role, session_user AS login,
