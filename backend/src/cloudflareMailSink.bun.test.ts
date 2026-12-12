@@ -44,11 +44,12 @@ test("Cloudflare delivery uses the REST address shape and accepts queued recipie
 });
 
 test("provider failures are sanitized and not retried", async () => {
-  for (const response of [
-    new Response("private-api-token private-link", { status: 403 }),
-    Response.json({ success: false, errors: [{ message: "private-api-token" }] }),
-    Response.json({ success: true, result: { delivered: [], queued: [], permanent_bounces: [message.to] } }),
-    Response.json({ success: true, result: { delivered: [], queued: [], permanent_bounces: [] } }),
+  for (const reply of [
+    () => new Response("private-api-token private-link", { status: 403 }),
+    () => Response.json({ success: false, errors: [{ message: "private-api-token" }] }),
+    () => Response.json({ success: true, result: { delivered: [], queued: [], permanent_bounces: [message.to] } }),
+    () => Response.json({ success: true, result: { delivered: [], queued: [], permanent_bounces: [] } }),
+    () => { throw new Error("private-api-token private-link"); },
   ]) {
     let calls = 0;
 
@@ -58,7 +59,7 @@ test("provider failures are sanitized and not retried", async () => {
       fetcher: async () => {
         calls += 1;
 
-        return response;
+        return reply();
       },
     });
 
@@ -67,16 +68,6 @@ test("provider failures are sanitized and not retried", async () => {
     expect(String(error)).not.toMatch(/private-|ada@example/);
     expect(calls).toBe(1);
   }
-
-  const sink = createCloudflareMailSink({
-    accountId,
-    apiToken,
-    fetcher: async () => {
-      throw new Error("private-api-token private-link");
-    },
-  });
-
-  expect(String(await sink.capture(message).catch((error: Error) => error))).not.toContain("private-");
 });
 
 test("large messages are rejected before sending and oversized responses are cancelled", async () => {
