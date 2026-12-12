@@ -1,4 +1,5 @@
 import { textRequestBody } from "./testing/requestFixture";
+import { fetchFixture, type FetchImplementation } from "./testing/fetchFixture";
 import type { JsonObject, JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -138,35 +139,32 @@ async function fixture(options: { configured?: boolean; assistantModel?: string;
     createdAt: "2026-01-01T00:00:00.000Z",
   });
 
+  const mockFetch = (implementation: FetchImplementation) => {
+    const mock = spyOn(globalThis, "fetch").mockImplementation(fetchFixture(implementation));
+    cleanups.push(() => mock.mockRestore());
+
+    return mock;
+  };
+
   /** Replies in order; the last reply repeats. Each request body is recorded. */
   const mockGateway = (...replies: Reply[]) => {
     let index = 0;
 
-    const mock = spyOn(globalThis, "fetch").mockImplementation(
-      Object.assign(
-        async () => {
-          const reply = replies[Math.min(index, replies.length - 1)];
-          index += 1;
+    const mock = mockFetch(async () => {
+      const reply = replies[Math.min(index, replies.length - 1)];
+      index += 1;
 
-          if ("status" in reply) return new Response("upstream detail", { status: reply.status });
+      if ("status" in reply) return new Response("upstream detail", { status: reply.status });
 
-          const usage: JsonObject = { prompt_tokens: 100, completion_tokens: 20 };
-          const headers = new Headers();
+      const usage: JsonObject = { prompt_tokens: 100, completion_tokens: 20 };
+      const headers = new Headers();
 
-          if (reply.cost !== undefined) usage.cost = reply.cost;
+      if (reply.cost !== undefined) usage.cost = reply.cost;
 
-          if (reply.header) headers.set("x-litellm-response-cost", reply.header);
+      if (reply.header) headers.set("x-litellm-response-cost", reply.header);
 
-          return Response.json(
-            { id: `req_${index}`, choices: [{ message: { content: reply.content } }], usage },
-            { headers },
-          );
-        },
-        { preconnect: globalThis.fetch.preconnect },
-      ),
-    );
-
-    cleanups.push(() => mock.mockRestore());
+      return Response.json({ id: `req_${index}`, choices: [{ message: { content: reply.content } }], usage }, { headers });
+    });
 
     return {
       mock,
@@ -184,7 +182,7 @@ async function fixture(options: { configured?: boolean; assistantModel?: string;
       }),
     );
 
-  return { application, interpret, mockGateway, storeA, storeB };
+  return { application, interpret, mockFetch, mockGateway, storeA, storeB };
 }
 
 const reply = (value: JsonValue, extra: { cost?: number; header?: string } = {}): Reply => ({
@@ -349,18 +347,11 @@ test("a cancelled request is 499", async () => {
   const f = await fixture();
   const controller = new AbortController();
 
-  const mock = spyOn(globalThis, "fetch").mockImplementation(
-    Object.assign(
-      (_input: RequestInfo | URL, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
-          controller.abort();
-        }),
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
-
-  cleanups.push(() => mock.mockRestore());
+  f.mockFetch((_input, init) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      controller.abort();
+    }));
 
   const response = await f.interpret(JSON.stringify(body), {}, controller.signal);
   expect(response.status).toBe(499);
@@ -371,18 +362,11 @@ test("a model that misses the deadline is a 502 failure, not a cancellation", as
   const f = await fixture({ timeout: 50 });
 
   // The gateway ignores its abort signal and answers after the 100 ms overall deadline.
-  const mock = spyOn(globalThis, "fetch").mockImplementation(
-    Object.assign(
-      async () => {
-        await Bun.sleep(250);
+  f.mockFetch(async () => {
+    await Bun.sleep(250);
 
-        return Response.json({ choices: [{ message: { content: JSON.stringify(interpretation) } }] });
-      },
-      { preconnect: globalThis.fetch.preconnect },
-    ),
-  );
-
-  cleanups.push(() => mock.mockRestore());
+    return Response.json({ choices: [{ message: { content: JSON.stringify(interpretation) } }] });
+  });
 
   const response = await f.interpret();
   expect(response.status).toBe(502);
@@ -391,33 +375,27 @@ test("a model that misses the deadline is a 502 failure, not a cancellation", as
   });
 });
 
-test.each<[string, JsonValue]>([
-  ["a list", []],
-  ["an unknown property", { ...body, catalog: {} }],
-  ["empty text", { ...body, text: "   " }],
-  ["long text", { ...body, text: "x".repeat(1001) }],
-  ["too many segments", { ...body, segments: Array.from({ length: 61 }, () => ({ type: "plain", text: "x" })) }],
-  ["a segment without text", { ...body, segments: [{ type: "plain" }] }],
-  ["a segment with an unknown property", { ...body, segments: [{ type: "plain", text: "x", score: 1 }] }],
-  ["an impossible date", { ...body, today: "2026-02-30" }],
-  ["a missing time zone", { text: body.text, segments: [], today: body.today }],
-  ["a long time zone", { ...body, time_zone: "A".repeat(65) }],
+test.each<[string, string]>([
+  ["a body that isn't JSON", "{"],
+  ...([
+    ["a list", []],
+    ["an unknown property", { ...body, catalog: {} }],
+    ["empty text", { ...body, text: "   " }],
+    ["long text", { ...body, text: "x".repeat(1001) }],
+    ["too many segments", { ...body, segments: Array.from({ length: 61 }, () => ({ type: "plain", text: "x" })) }],
+    ["a segment without text", { ...body, segments: [{ type: "plain" }] }],
+    ["a segment with an unknown property", { ...body, segments: [{ type: "plain", text: "x", score: 1 }] }],
+    ["an impossible date", { ...body, today: "2026-02-30" }],
+    ["a missing time zone", { text: body.text, segments: [], today: body.today }],
+    ["a long time zone", { ...body, time_zone: "A".repeat(65) }],
+  ] satisfies Array<[string, JsonValue]>).map(([label, payload]): [string, string] => [label, JSON.stringify(payload)]),
 ])("rejects %s with 400 before calling the model", async (_label, payload) => {
   const f = await fixture();
   const gateway = f.mockGateway(reply(interpretation));
 
-  const response = await f.interpret(JSON.stringify(payload));
+  const response = await f.interpret(payload);
   expect(response.status).toBe(400);
   expect((await response.json()).error.code).toBe("invalid_search_interpretation_request");
-  expect(gateway.mock).not.toHaveBeenCalled();
-});
-
-test("a body that isn't JSON is 400", async () => {
-  const f = await fixture();
-  const gateway = f.mockGateway(reply(interpretation));
-
-  const response = await f.interpret("{");
-  expect(response.status).toBe(400);
   expect(gateway.mock).not.toHaveBeenCalled();
 });
 

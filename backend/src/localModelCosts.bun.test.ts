@@ -1,6 +1,5 @@
-import { withTestProductDatabase } from "./testing/productDatabaseFixture";
 import { readPostgresPacketCosts } from "./localModelCosts";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, withTestProductDatabase, type LocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";

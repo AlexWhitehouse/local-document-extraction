@@ -1,5 +1,4 @@
-import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStore as openLocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductQueries } from "./testing/productDatabaseFixture";
 import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModelConfigurationStore";
@@ -19,7 +18,7 @@ import {
 const directories: string[] = [];
 
 const temporaryState = async () => {
-  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"), ["workspace_a", "workspace_classification"]);
+  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"), ["workspace_a"]);
   directories.push(directory);
 
   return directory;
@@ -81,11 +80,11 @@ test("Workspace storage is lazy, encrypted, revision-safe across clear/recreate,
 
   expect(recreated.revision).toBeGreaterThan(replacement.revision);
   store.close();
-  const reopened = openLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
+  const reopened = createLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
   expect(await reopened.getModelConfiguration()).toEqual(recreated);
   reopened.close();
   const stored = await testProductQueries({ stateDirectory, workspaceId }).get<{ credential_ciphertext: string }>("SELECT credential_ciphertext FROM workspace_model_configuration");
-  expect(stored?.credential_ciphertext).not.toContain("secret-value");
+  expect(stored?.credential_ciphertext).not.toContain("dummy-secret");
 });
 
 test("credential failure preserves presence, redacts every representation, and permits explicit repair", () => {
@@ -119,6 +118,9 @@ test("credential failure preserves presence, redacts every representation, and p
   expect(() =>
     vault.decrypt("workspace_a", JSON.stringify({ ...JSON.parse(record.credential_ciphertext), version: 2 })),
   ).toThrow();
+  expect(() => createWorkspaceCredentialVault({ key: null }).encrypt("workspace_a", "replacement-secret")).toThrow(
+    "Workspace model credentials are unavailable",
+  );
 });
 
 test("complete structural validation trims fields and rejects unsafe URLs, partial values, and managed files", () => {
@@ -147,120 +149,33 @@ test("complete structural validation trims fields and rejects unsafe URLs, parti
   }
 });
 
-test("an optional Template assistant model is validated strictly and defaults to the extraction model", () => {
-  const assistant_model = {
-    model_name: " assistant/model ",
-    supports_pdf_input: true,
-    supports_structured_output: false,
-  };
+test("optional assistant and classification models are validated strictly and default to the extraction model", () => {
+  const taskModel = { model_name: " task/model ", supports_pdf_input: true, supports_structured_output: false };
 
-  expect(validateWorkspaceModelDraft(draft).assistant_model).toBeNull();
-  expect(validateWorkspaceModelDraft({ ...draft, assistant_model: null }).assistant_model).toBeNull();
-  expect(validateWorkspaceModelDraft({ ...draft, assistant_model }).assistant_model).toEqual({
-    ...assistant_model,
-    model_name: "assistant/model",
-  });
+  for (const role of ["assistant_model", "classification_model"] as const) {
+    expect(validateWorkspaceModelDraft(draft)[role]).toBeNull();
+    expect(validateWorkspaceModelDraft({ ...draft, [role]: null })[role]).toBeNull();
+    expect(validateWorkspaceModelDraft({ ...draft, [role]: taskModel })[role]).toEqual({ ...taskModel, model_name: "task/model" });
 
-  for (const invalid of [
-    [],
-    "assistant/model",
-    { ...assistant_model, model_name: " " },
-    { ...assistant_model, model_name: "a".repeat(257) },
-    { ...assistant_model, supports_pdf_input: undefined },
-    { ...assistant_model, gateway_url: "http://elsewhere/v1" },
-  ]) {
-    expect(() => validateWorkspaceModelDraft({ ...draft, assistant_model: invalid })).toThrow();
-  }
-});
-
-test("the assistant model persists with the configuration and replaces only the model and its capabilities", async () => {
-  const stateDirectory = await temporaryState();
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_a" });
-  const vault = createWorkspaceCredentialVault();
-
-  const configuration = {
-    ...draft,
-    sequential_calls: true,
-    credential_ciphertext: vault.encrypt("workspace_a", "dummy-secret"),
-  };
-
-  const inherited = (await store.putModelConfiguration({
-    configuration,
-    expectedRevision: null,
-    updatedAt: "2026-09-02T10:00:00Z",
-  }))!;
-
-  expect(inherited.assistant_model).toBeNull();
-  const assistant_model = { model_name: "assistant/model", supports_pdf_input: true, supports_structured_output: true };
-
-  const overridden = (await store.putModelConfiguration({
-    configuration: { ...configuration, assistant_model },
-    expectedRevision: inherited.revision,
-    updatedAt: "2026-09-02T10:01:00Z",
-  }))!;
-
-  expect(overridden.assistant_model).toEqual(assistant_model);
-  expect(publicModelConfiguration(overridden, "workspace_a", true, vault)).toMatchObject({ assistant_model });
-  expect(publicModelConfiguration(overridden, "workspace_a", false, vault)).toEqual({ configured: true });
-  expect(workspaceModelForRole(overridden, "assistant")).toMatchObject({
-    model_name: "assistant/model",
-    gateway_url: draft.gateway_url,
-    sequential_calls: true,
-    supports_pdf_input: true,
-    supports_structured_output: true,
-  });
-  expect(workspaceModelForRole(inherited, "assistant")).toMatchObject({
-    model_name: draft.model_name,
-    supports_pdf_input: false,
-    supports_structured_output: false,
-  });
-
-  const cleared = (await store.putModelConfiguration({
-    configuration: { ...configuration, assistant_model: null },
-    expectedRevision: overridden.revision,
-    updatedAt: "2026-09-02T10:02:00Z",
-  }))!;
-
-  expect(cleared.assistant_model).toBeNull();
-  store.close();
-});
-
-test("credential encryption requires an installation key", () => {
-  const vault = createWorkspaceCredentialVault({ key: null });
-  expect(() => vault.encrypt("workspace_a", "replacement-secret")).toThrow(
-    "Workspace model credentials are unavailable",
-  );
-});
-
-test("classification and splitting use one strictly validated role independently of assistant and extraction", () => {
-  const classification_model = {
-    model_name: " classify/model ",
-    supports_pdf_input: true,
-    supports_structured_output: true,
-  };
-
-  expect(validateWorkspaceModelDraft(draft).classification_model).toBeNull();
-  expect(validateWorkspaceModelDraft({ ...draft, classification_model: null }).classification_model).toBeNull();
-  expect(validateWorkspaceModelDraft({ ...draft, classification_model }).classification_model).toEqual({
-    ...classification_model,
-    model_name: "classify/model",
-  });
-
-  for (const invalid of [
-    [],
-    "classify/model",
-    {},
-    { ...classification_model, model_name: " " },
-    { ...classification_model, credential: "different-key" },
-    { ...classification_model, supports_pdf_input: "true" },
-  ]) {
-    expect(() => validateWorkspaceModelDraft({ ...draft, classification_model: invalid })).toThrow();
+    for (const invalid of [
+      [],
+      "task/model",
+      {},
+      { ...taskModel, model_name: " " },
+      { ...taskModel, model_name: "a".repeat(257) },
+      { ...taskModel, supports_pdf_input: undefined },
+      { ...taskModel, supports_pdf_input: "true" },
+      { ...taskModel, gateway_url: "http://elsewhere/v1" },
+      { ...taskModel, credential: "different-key" },
+    ]) {
+      expect(() => validateWorkspaceModelDraft({ ...draft, [role]: invalid })).toThrow();
+    }
   }
 
   const configuration = {
     ...draft,
     sequential_calls: true,
-    classification_model: { ...classification_model, model_name: "classify/model" },
+    classification_model: { model_name: "classify/model", supports_pdf_input: true, supports_structured_output: true },
     assistant_model: { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: false },
   };
 
@@ -271,56 +186,63 @@ test("classification and splitting use one strictly validated role independently
     supports_pdf_input: true,
     supports_structured_output: true,
   });
-  expect(workspaceModelForRole(configuration, "assistant").model_name).toBe("assistant/model");
-  expect(workspaceModelForRole({ ...configuration, classification_model: null }, "classification")).toMatchObject({
-    model_name: draft.model_name,
+  expect(workspaceModelForRole(configuration, "assistant")).toEqual({
+    model_name: "assistant/model",
+    gateway_url: draft.gateway_url,
+    sequential_calls: true,
     supports_pdf_input: false,
     supports_structured_output: false,
   });
+
+  for (const role of ["assistant", "classification"] as const) {
+    expect(workspaceModelForRole({ ...configuration, [`${role}_model`]: null }, role)).toMatchObject({
+      model_name: draft.model_name,
+      supports_pdf_input: false,
+      supports_structured_output: false,
+    });
+  }
 });
 
-test("classification model survives reopening and clearing restores extraction inheritance", async () => {
+test("task models persist across reopening, are redacted for non-managers, and clear back to inheritance", async () => {
   const stateDirectory = await temporaryState();
-  const workspaceId = "workspace_classification";
+  const workspaceId = "workspace_a";
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const vault = createWorkspaceCredentialVault();
+  const configuration = { ...draft, credential_ciphertext: vault.encrypt(workspaceId, "dummy-secret") };
 
-  const classification_model = {
-    model_name: "classify/model",
-    supports_pdf_input: true,
-    supports_structured_output: false,
-  };
-
-  const configuration = {
-    ...draft,
-    classification_model,
-    credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "dummy-secret"),
-  };
-
-  const saved = (await store.putModelConfiguration({
+  const inherited = (await store.putModelConfiguration({
     configuration,
     expectedRevision: null,
-    updatedAt: "2026-10-02T10:00:00Z",
+    updatedAt: "2026-09-02T10:00:00Z",
+  }))!;
+
+  expect(inherited.assistant_model).toBeNull();
+  expect(inherited.classification_model).toBeNull();
+  const assistant_model = { model_name: "assistant/model", supports_pdf_input: true, supports_structured_output: true };
+  const classification_model = { model_name: "classify/model", supports_pdf_input: true, supports_structured_output: false };
+
+  const overridden = (await store.putModelConfiguration({
+    configuration: { ...configuration, assistant_model, classification_model },
+    expectedRevision: inherited.revision,
+    updatedAt: "2026-09-02T10:01:00Z",
   }))!;
 
   store.close();
-  store = openLocalWorkspaceProductStore({ stateDirectory, workspaceId })!;
-  expect((await store.getModelConfiguration())?.classification_model).toEqual(classification_model);
-  expect(
-    publicModelConfiguration(
-      await store.getModelConfiguration(),
-      workspaceId,
-      true,
-      createWorkspaceCredentialVault(),
-    ),
-  ).toMatchObject({ classification_model });
+  store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  const reopened = (await store.getModelConfiguration())!;
+  expect(reopened).toEqual(overridden);
+  expect(reopened).toMatchObject({ assistant_model, classification_model });
+  expect(publicModelConfiguration(reopened, workspaceId, true, vault)).toMatchObject({ assistant_model, classification_model });
+  expect(publicModelConfiguration(reopened, workspaceId, false, vault)).toEqual({ configured: true });
 
-  const inherited = await store.putModelConfiguration({
-    configuration: { ...configuration, classification_model: null },
-    expectedRevision: saved.revision,
-    updatedAt: "2026-10-02T10:01:00Z",
-  });
+  const cleared = (await store.putModelConfiguration({
+    configuration: { ...configuration, assistant_model: null, classification_model: null },
+    expectedRevision: overridden.revision,
+    updatedAt: "2026-09-02T10:02:00Z",
+  }))!;
 
-  expect(inherited?.classification_model).toBeNull();
+  expect(cleared.assistant_model).toBeNull();
+  expect(cleared.classification_model).toBeNull();
   store.close();
 });
 
