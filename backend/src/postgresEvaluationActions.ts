@@ -12,6 +12,12 @@ const maxActionsPerSession = 16;
 const hasLiveRun = `EXISTS (SELECT 1 FROM evaluation_action_runs r
   WHERE (r.workspace_id, r.action_id) = (a.workspace_id, a.id) AND r.expires_at > clock_timestamp())`;
 
+async function requireLiveWorkspace(tx: PostgresDatabase, workspaceId: string) {
+  if (!await lockLivePostgresWorkspace(tx, workspaceId)) {
+    throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
+  }
+}
+
 export function createPostgresEvaluationActions(database: PostgresDatabase, idleMs = 600_000) {
   return {
     async reserve({ workspaceId, sessionId }: ActionScope, kind: "submission" | "candidate", identity: string, lifetimeMs: number) {
@@ -19,9 +25,7 @@ export function createPostgresEvaluationActions(database: PostgresDatabase, idle
       const token = randomUUID();
 
       const reserved = await scoped.transaction(async (tx) => {
-        if (!await lockLivePostgresWorkspace(tx, workspaceId)) {
-          throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
-        }
+        await requireLiveWorkspace(tx, workspaceId);
 
         return await tx.run(`
           INSERT INTO evaluation_run_reservations AS r (session_id, kind, identity, token, expires_at)
@@ -49,9 +53,7 @@ export function createPostgresEvaluationActions(database: PostgresDatabase, idle
     },
     create({ workspaceId, sessionId }: ActionScope, evaluationId: string, snapshot: Snapshot) {
       return database.forWorkspace(workspaceId).transaction(async (tx) => {
-        if (!await lockLivePostgresWorkspace(tx, workspaceId)) {
-          throw new HttpError(403, "workspace_access_denied", "Workspace access is unavailable.");
-        }
+        await requireLiveWorkspace(tx, workspaceId);
 
         await tx.run("SELECT pg_advisory_xact_lock(116758413, hashtext($1))", sessionId);
         await tx.run(`DELETE FROM evaluation_actions WHERE session_id = $1 AND id IN (

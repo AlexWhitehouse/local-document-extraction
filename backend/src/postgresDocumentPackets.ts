@@ -11,8 +11,6 @@ import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settleP
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
 import { emptyCosts } from "./workspaceCostProjection";
 
-type RetainPacketCosts = (db: PostgresDatabase, packetId: string) => Promise<void>;
-
 type ChildRow = Omit<PacketChildSlot, "pages"> & { packet_id: string; pages: string };
 
 async function readChild(db: PostgresDatabase, packetId: string, jobId: string) {
@@ -35,20 +33,10 @@ function lockPacket(db: PostgresDatabase, packetId: string) {
   return db.get<Pick<PacketRow, "id" | "status">>("SELECT id, status FROM document_packets WHERE id = $1 FOR NO KEY UPDATE", packetId);
 }
 
-async function storeAbandonedChildIntents(db: PostgresDatabase, packetId: string) {
-  await db.run(
-    `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key)
-     SELECT job_id, source_file_key, retained_object_key FROM document_packet_children
-     WHERE packet_id = $1 AND state = 'reserved' AND source_file_key IS NOT NULL
-     ON CONFLICT (workspace_id, job_id, source_file_key) DO UPDATE SET retained_key = excluded.retained_key`,
-    packetId,
-  );
-}
-
 export async function deletePostgresDocumentPacket(
   db: PostgresDatabase,
   packetId: string,
-  retainCosts: RetainPacketCosts,
+  retainCosts: (db: PostgresDatabase, packetId: string) => Promise<void>,
 ): Promise<ReturnType<DocumentProcessingStore["deleteDocumentPacket"]>> {
   if (!await lockPacket(db, packetId)) return null;
   await retainCosts(db, packetId);
@@ -208,7 +196,13 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         );
 
         if (!changed) return false;
-        await storeAbandonedChildIntents(db, input.packetId);
+        await db.run(
+          `INSERT INTO source_file_deletion_intents (job_id, source_file_key, retained_key)
+           SELECT job_id, source_file_key, retained_object_key FROM document_packet_children
+           WHERE packet_id = $1 AND state = 'reserved' AND source_file_key IS NOT NULL
+           ON CONFLICT (workspace_id, job_id, source_file_key) DO UPDATE SET retained_key = excluded.retained_key`,
+          input.packetId,
+        );
         await db.run("UPDATE document_packet_children SET state = 'deleted' WHERE packet_id = $1 AND state = 'reserved'", input.packetId);
 
         return true;

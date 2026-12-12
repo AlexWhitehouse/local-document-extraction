@@ -82,7 +82,7 @@ async function readJobResults(db: PostgresDatabase, jobId: string) {
 }
 
 export function createPostgresExtractionReadStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
+  function read<T>(work: (db: PostgresDatabase) => Promise<T>) {
     return workspace.read((client) => work(postgresDatabase(client)));
   }
 
@@ -109,16 +109,16 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
   }
 
   return {
-    getExtractionJobSummary: (jobId: string) => transaction((db) => readSummary(db, jobId)),
-    getExtractionJobSummaries: (ids: readonly string[]) => transaction((db) => readPostgresJobSummaries(db, ids)),
-    getExtractionJobResults: (jobId: string) => transaction((db) => readJobResults(db, jobId)),
-    getExtractionJob: (jobId: string) => transaction(async (db): Promise<LocalWorkspaceExtractionJob | null> => {
+    getExtractionJobSummary: (jobId: string) => read((db) => readSummary(db, jobId)),
+    getExtractionJobSummaries: (ids: readonly string[]) => read((db) => readPostgresJobSummaries(db, ids)),
+    getExtractionJobResults: (jobId: string) => read((db) => readJobResults(db, jobId)),
+    getExtractionJob: (jobId: string) => read(async (db): Promise<LocalWorkspaceExtractionJob | null> => {
       const summary = await readSummary(db, jobId);
 
       return summary ? readJob(db, summary) : null;
     }),
-    getExtractionJobCounts: () => transaction(readPostgresExtractionJobCounts),
-    listExtractionJobModels: () => transaction(async (db) => {
+    getExtractionJobCounts: () => read(readPostgresExtractionJobCounts),
+    listExtractionJobModels: () => read(async (db) => {
       const rows = await db.all<{ model_name: string }>(
         `SELECT model_name FROM jobs WHERE model_name IS NOT NULL AND trim(model_name) != ''
          GROUP BY model_name ORDER BY max(created_at) DESC, lower(model_name), model_name`,
@@ -135,7 +135,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
       search?: string;
       status?: "completed";
     } = {}) =>
-      transaction(async (db) => {
+      read(async (db) => {
         const metadata = documentMetadataParameters(input);
         const limit = input.limit !== undefined && Number.isSafeInteger(input.limit) && input.limit > 0 ? input.limit : null;
 
@@ -149,7 +149,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
         return inListedOrder(rows, await readPostgresJobSummaries(db, rows.map((row) => row.id)));
       }),
-    listDocumentEntries: (input: DocumentListQuery) => transaction((db) => listPostgresDocumentEntries(db, input)),
+    listDocumentEntries: (input: DocumentListQuery) => read((db) => listPostgresDocumentEntries(db, input)),
     getExtractionJobExports: (ids: string[]) => workspace.readSnapshot(async (client) => {
       if (!ids.length) return [];
       const db = postgresDatabase(client);
@@ -190,7 +190,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
       return exports;
     }),
-    getTemplateAssistantEvidence: (jobId: string, maximumBytes: number) => transaction(async (db) => {
+    getTemplateAssistantEvidence: (jobId: string, maximumBytes: number) => read(async (db) => {
       const summary = await readSummary(db, jobId);
 
       if (summary?.status !== "completed" || !summary.template_id || !summary.template_version) return null;
@@ -207,7 +207,7 @@ export function createPostgresExtractionReadStore(workspace: ReturnType<typeof b
 
       return { ...await readJob(db, summary), ...await readExportTemplate(db, summary.template_id, summary.template_version) };
     }),
-    hasPendingExtractionWork: () => transaction(async (db) => {
+    hasPendingExtractionWork: () => read(async (db) => {
       const row = await db.get<{ pending: boolean }>(
         `SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued', 'processing'))
          OR EXISTS(SELECT 1 FROM document_packets WHERE status IN ('queued', 'processing', 'materializing')) AS pending`,
