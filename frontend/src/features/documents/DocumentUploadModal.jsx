@@ -6,6 +6,7 @@ import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
 import { ModalDialog, ModalFooter, ModalHeader } from "../layout/ModalDialog.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Field, Select } from "../ui/Field.jsx";
+import { pluralize } from "../../lib/text";
 
 export function DocumentUploadModal({
   isOpen,
@@ -142,7 +143,7 @@ function UploadTagPicker({ tags, templates, selectedTags, disabled, onChange }) 
               <label
                 key={tag}
                 className={`upload-tag-option${isSelected ? " selected" : ""}`}
-                title={`${count} ${count === 1 ? "template" : "templates"} tagged ${tag}`}
+                title={`${pluralize(count, "template")} tagged ${tag}`}
               >
                 <input
                   type="checkbox"
@@ -168,9 +169,7 @@ function UploadTagPicker({ tags, templates, selectedTags, disabled, onChange }) 
           candidates.length ? (
             <>
               Each document is matched to one of{" "}
-              <strong>
-                {candidates.length} {candidates.length === 1 ? "template" : "templates"}
-              </strong>
+              <strong>{pluralize(candidates.length, "template")}</strong>
               : {candidates.map((template) => template.name).join(", ")}
             </>
           ) : (

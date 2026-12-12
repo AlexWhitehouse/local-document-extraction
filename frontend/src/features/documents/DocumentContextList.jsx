@@ -12,6 +12,7 @@ import { Button } from "../ui/Button.jsx";
 import { LoadMore } from "../ui/Pager.jsx";
 import { describeError } from "../../lib/describeError";
 import { DocumentIcon, PacketIcon } from "../layout/Icons.jsx";
+import { pluralize } from "../../lib/text";
 
 const NOT_TEXT_ENTRY = new Set(["checkbox", "radio", "button", "submit", "reset"]);
 
@@ -488,7 +489,7 @@ function buildListItems(packets, documents, grouped) {
             .filter(Boolean)
             .join(" · ")
         : childCount
-          ? `${childCount} ${childCount === 1 ? "document" : "documents"} · ${status}`
+          ? `${pluralize(childCount, "document")} · ${status}`
           : status,
       tone: document ? statusTone(document.status) : packetTone(packet.status, childStatuses),
     });

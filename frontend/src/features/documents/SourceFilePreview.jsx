@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Button } from "../ui/Button.jsx";
 import { StateNotice } from "../ui/States.jsx";
 import { createPreviewRequest } from "./previewRequest.js";
+import { pluralize } from "../../lib/text";
 
 // Only these types reach the viewer. A PDF iframe must never receive another type, because an
 // object URL is same-origin and would otherwise render arbitrary content inside the app.
@@ -31,7 +32,7 @@ export function SourceFilePreview({ document: job, loadOriginal }) {
 
   const typeLabel =
     job.source_mime_type === PDF_TYPE
-      ? `PDF${Number.isSafeInteger(pages) && pages > 0 ? ` · ${pages} ${pages === 1 ? "page" : "pages"}` : ""}`
+      ? `PDF${Number.isSafeInteger(pages) && pages > 0 ? ` · ${pluralize(pages, "page")}` : ""}`
       : "Image";
 
   return (

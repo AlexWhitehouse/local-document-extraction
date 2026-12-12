@@ -7,6 +7,7 @@ import { useDocumentReconciliation } from "./useDocumentReconciliation";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { validateSourceFiles } from "./sourceFileValidation.js";
 import { downloadBlob } from "../../lib/download.js";
+import { pluralize } from "../../lib/text";
 
 const LIVE_DOCUMENT_STATUSES = new Set(["queued", "processing"]);
 
@@ -262,26 +263,13 @@ export function useDocumentController({
 
     const session = uploadSessionRef.current;
     onSelectedUploadTemplateChange(uploadTemplateId.trim());
-    let lastSelection;
-    await reconciliation.submitBatch({
+    await submitUploads({
       templateId: uploadTemplateId === "automatic" ? "" : uploadTemplateId.trim(),
       templateTags: uploadTemplateId === "automatic" ? uploadTags : undefined,
       entries: pendingFiles,
-      onPacket: (packet) => {
-        lastSelection = { packetId: packet.packet_id };
-        packetController.admitted(packet);
-      },
-      onDocument: (documentId) => {
-        lastSelection = { documentId };
-      },
       onProgress: (id, queueStatus, queueError) =>
         setUploadFiles((rows) => rows.map((row) => (row.id === id ? { ...row, queueStatus, queueError } : row))),
       onComplete: (outcome) => {
-        showDocumentUploadToast(outcome);
-
-        if (lastSelection) onDocumentNavigation(lastSelection);
-        else onActivePageChange("documents");
-
         // A full success is done, so the modal closes. Partial failures stay open with the failed rows listed.
         if (outcome.failed === 0 && session === uploadSessionRef.current) closeUploadModal();
       },
@@ -293,12 +281,25 @@ export function useDocumentController({
   // cancelled, e.g. by a workspace change; or null when it couldn't start because another upload is running.
   async function uploadEntries({ entries, templateId = "", templateTags, onProgress }) {
     if (!modelReady || isUploadingDocuments || !entries.length) return null;
-    let lastSelection;
     let outcome = { interrupted: true };
-    await reconciliation.submitBatch({
+    await submitUploads({
       templateId,
       templateTags,
       entries,
+      onProgress,
+      onComplete: (result) => {
+        outcome = result;
+      },
+    });
+
+    return outcome;
+  }
+
+  // Reports a finished batch and opens the last queued document or packet.
+  async function submitUploads({ onComplete, ...batch }) {
+    let lastSelection;
+    await reconciliation.submitBatch({
+      ...batch,
       onPacket: (packet) => {
         lastSelection = { packetId: packet.packet_id };
         packetController.admitted(packet);
@@ -306,17 +307,14 @@ export function useDocumentController({
       onDocument: (documentId) => {
         lastSelection = { documentId };
       },
-      onProgress,
-      onComplete: (result) => {
-        outcome = result;
-        showDocumentUploadToast(result);
+      onComplete: (outcome) => {
+        showDocumentUploadToast(outcome);
 
         if (lastSelection) onDocumentNavigation(lastSelection);
         else onActivePageChange("documents");
+        onComplete(outcome);
       },
     });
-
-    return outcome;
   }
 
   async function resolveTemplate(documentId, templateId) {
@@ -570,8 +568,8 @@ export function useDocumentController({
     if (!target) return;
 
     const parts = [
-      documentCount ? `${documentCount} document${documentCount === 1 ? "" : "s"}` : "",
-      visiblePackets.length ? `${visiblePackets.length} packet${visiblePackets.length === 1 ? "" : "s"}` : "",
+      documentCount ? pluralize(documentCount, "document") : "",
+      visiblePackets.length ? pluralize(visiblePackets.length, "packet") : "",
     ]
       .filter(Boolean)
       .join(" and ");
