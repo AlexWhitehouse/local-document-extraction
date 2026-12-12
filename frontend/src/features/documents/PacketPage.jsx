@@ -32,6 +32,7 @@ export function PacketPage({
   documentErrorId = "",
   renderDocument,
   onSelectDocument,
+  onRetryDocument,
   showActionToast,
   ...overview
 }) {
@@ -89,7 +90,7 @@ export function PacketPage({
         <div className="packet-message is-error">
           <p role="alert">{documentError}</p>
           {children.some((child) => child.job_id === documentErrorId) ? (
-            <Button variant="secondary" onClick={() => onSelectDocument?.(documentErrorId)}>
+            <Button variant="secondary" onClick={() => onRetryDocument?.(documentErrorId)}>
               Try again
             </Button>
           ) : null}

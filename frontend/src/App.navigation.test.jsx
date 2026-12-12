@@ -350,6 +350,37 @@ describe("stable app navigation", () => {
     expect(window.location.pathname).toBe("/workspaces/a/documents/second");
   });
 
+  it("opens the owning packet by default when the newest document belongs to one", async () => {
+    const child = { ...documents[0], job_id: "packet_child", parent_packet_id: "bundle", queued_at: "2026-01-09T00:00:00Z" };
+
+    const bundle = {
+      packet_id: "bundle",
+      source_name: "bundle.pdf",
+      status: "completed",
+      selected_pages: [1, 2],
+      plan_accepted: true,
+      plan: { groups: [{ pages: [1] }, { pages: [2] }], exclusions: [] },
+      children: [child, { ...child, job_id: "packet_sibling", queued_at: "2026-01-08T00:00:00Z" }],
+      created_at: "2026-01-09T00:00:00Z",
+    };
+
+    const products = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input, options = {}) => {
+      const url = new URL(String(input), window.location.origin);
+
+      if (url.pathname === "/v1/jobs" && url.searchParams.get("group_packets"))
+        return response({ jobs: documents.slice(0, 2), packets: [bundle], total: 4, has_more: false });
+
+      if (url.pathname === "/v1/packets/bundle") return response(bundle);
+
+      if (url.pathname === "/v1/jobs/packet_child") return response(child);
+
+      return products(input, options);
+    });
+    open("/workspaces/a/documents");
+    await waitFor(() => expect(window.location.pathname).toBe("/workspaces/a/packets/bundle"));
+  });
+
   it.each(["documents/gone", "templates/gone", "packets/gone"])(
     "shows recovery for a missing %s without opening a different resource",
     async (suffix) => {
