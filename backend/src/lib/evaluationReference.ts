@@ -1,4 +1,4 @@
-import { isString, isBoolean, isJsonArray, type JsonValue, type JsonObject } from "../../../shared/json";
+import { isString, isBoolean, isJsonArray, isJsonObject as isObject, type JsonValue, type JsonObject } from "../../../shared/json";
 import {
   EXPECTED_SCALAR_TYPES,
   fieldIdentity,
@@ -51,9 +51,6 @@ const DATA_TYPES: readonly string[] = [...EXPECTED_SCALAR_TYPES, "array<object>"
 
 const invalid = (message: string) => new HttpError(400, "invalid_reference", message);
 
-const isObject = (value: JsonValue | undefined): value is JsonObject =>
-  Boolean(value) && typeof value === "object" && !isJsonArray(value);
-
 function onlyKeys(value: JsonObject, allowed: readonly string[], label: string): void {
   const unknown = Object.keys(value).find((key) => !allowed.includes(key));
 
@@ -98,7 +95,7 @@ export function parseExpectedAnswerSet(input: JsonValue | undefined): ExpectedAn
   for (const [identity, answer] of Object.entries(references)) {
     const definition = validatedDefinitions.get(identity);
 
-    if (!Object.hasOwn(definitions, identity) || !definition)
+    if (!definition)
       throw invalid(`Expected answer ${identity} has no field definition`);
     validateAnswer(identity, definition, answer);
   }

@@ -28,34 +28,3 @@ export function isJsonObject(value: JsonValue | undefined): value is JsonObject 
 export function isJsonArray(value: JsonValue | undefined): value is JsonValue[] {
   return Array.isArray(value);
 }
-
-/** Validate arbitrary external values before admitting them to a JSON contract. */
-export function isJsonValue(value: unknown): value is JsonValue {
-  const ancestors = new WeakSet<object>();
-
-  function visit(candidate: unknown): candidate is JsonValue {
-    if (candidate === null || typeof candidate === "string" || typeof candidate === "boolean") return true;
-
-    if (typeof candidate === "number") return Number.isFinite(candidate);
-
-    if (typeof candidate !== "object" || candidate === null || ancestors.has(candidate)) return false;
-
-    if (
-      !Array.isArray(candidate) &&
-      Object.getPrototypeOf(candidate) !== Object.prototype &&
-      Object.getPrototypeOf(candidate) !== null
-    )
-      return false;
-    ancestors.add(candidate);
-
-    try {
-      return Array.isArray(candidate)
-        ? candidate.every(visit)
-        : Object.values(candidate).every((entry) => entry === undefined || visit(entry));
-    } finally {
-      ancestors.delete(candidate);
-    }
-  }
-
-  return visit(value);
-}

@@ -235,34 +235,24 @@ function readStringList<T extends string>(
   return items;
 }
 
-function isSearchJobStatus(value: string): value is JobStatus {
-  return JOB_STATUSES.some((status) => status === value);
+function isOneOf<T extends string>(list: readonly T[]) {
+  return (value: string): value is T => list.some((item) => item === value);
 }
 
-function isSearchOperator(value: string): value is SearchOperator {
-  return [...STATE_OPERATORS, ...TEXT_OPERATORS, ...COMPARISON_OPERATORS, ...BOOLEAN_OPERATORS].some(
-    (operator) => operator === value,
-  );
-}
+const isSearchJobStatus = isOneOf(JOB_STATUSES);
+
+const isSearchOperator = isOneOf([...STATE_OPERATORS, ...TEXT_OPERATORS, ...COMPARISON_OPERATORS, ...BOOLEAN_OPERATORS]);
+
+const isStateOperator = isOneOf(STATE_OPERATORS);
+
+const isBooleanOperator = isOneOf(BOOLEAN_OPERATORS);
+
+const isTextOperator = isOneOf(TEXT_OPERATORS);
+
+const isComparisonOperator = isOneOf(COMPARISON_OPERATORS);
 
 function isIdentifier(value: string): value is string {
   return Boolean(value.trim()) && value.length <= IDENTIFIER_CHARACTERS;
-}
-
-function isStateOperator(op: SearchOperator): op is StateOperator {
-  return STATE_OPERATORS.some((operator) => operator === op);
-}
-
-function isBooleanOperator(op: SearchOperator): op is BooleanOperator {
-  return BOOLEAN_OPERATORS.some((operator) => operator === op);
-}
-
-function isTextOperator(op: SearchOperator): op is TextOperator {
-  return TEXT_OPERATORS.some((operator) => operator === op);
-}
-
-function isComparisonOperator(value: string): value is ComparisonOperator {
-  return COMPARISON_OPERATORS.some((operator) => operator === value);
 }
 
 function readCostAmount(value: JsonValue | undefined): number {
@@ -603,10 +593,6 @@ export type CommandInterpretation = {
   unrecognised: string[];
   notes: InterpretationNote[];
 };
-
-function isOneOf<T extends string>(list: readonly T[]) {
-  return (value: string): value is T => list.some((item) => item === value);
-}
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 

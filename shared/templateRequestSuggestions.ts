@@ -1,5 +1,5 @@
 import { isJsonArray, isJsonObject as isRecord, isString, type JsonValue } from "./json";
-import { failAssistantContract as fail } from "./templateAssistantContractError";
+import { failAssistantContract as fail } from "./templateAssistant";
 
 export const SUGGESTION_LIMITS = Object.freeze({
   suggestions: 6,
