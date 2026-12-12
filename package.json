@@ -35,9 +35,7 @@
     "test:e2e": "bun run build && bun --no-env-file scripts/testSuites.ts e2e-support --no-env-file && BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun --env-file=.env scripts/developmentConfiguration.ts)}\" bun --no-env-file x playwright test",
     "test:services": "bun --no-env-file scripts/testSuites.ts services --no-env-file",
     "test:installer": "bun scripts/testSuites.ts installer --timeout 180000",
-    "typecheck": "bun run --cwd backend typecheck && bun run typecheck:e2e && bun run typecheck:scripts",
-    "typecheck:scripts": "bun check -p scripts/tsconfig.json",
-    "typecheck:e2e": "bun check -p e2e/tsconfig.json",
+    "typecheck": "bun run --cwd backend typecheck && bun check -p e2e/tsconfig.json && bun check -p scripts/tsconfig.json",
     "build:go": "bun scripts/buildGo.ts",
     "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test --preload ./backend/src/testing/installationSecretsPreload.ts backend/src/goProcessor.bun.test.ts"
   },
