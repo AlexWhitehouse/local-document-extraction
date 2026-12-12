@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
-import { ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { ONE_PIXEL_PNG, saveModelGateway, signUp } from "./support/journeyHelpers";
 
 test("Workspace costs report processing spend and retain deleted documents through navigation and refresh", async ({
   page,
@@ -11,8 +11,7 @@ test("Workspace costs report processing spend and retain deleted documents throu
   page.on("pageerror", (error) => errors.push(error.message));
 
   try {
-    await submitSignUp(page, harness, { name: "Cost Owner", email: "cost-owner@example.test", password: "Strong1!" });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, { name: "Cost Owner", email: "cost-owner@example.test", password: "Strong1!" });
     const tour = page.getByRole("complementary", { name: "Welcome tour" });
 
     if (await tour.isVisible()) await tour.getByRole("button", { name: "Dismiss tour" }).click();

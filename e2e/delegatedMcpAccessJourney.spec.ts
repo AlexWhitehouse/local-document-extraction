@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { access } from "node:fs/promises";
 
 import { isJsonObject, isString, parseJson, type JsonObject, type JsonValue } from "../shared/json";
-import { confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, signUp, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 
 const ACCOUNT = { email: "mcp-owner@example.test", name: "MCP Owner", password: "Strong1!" };
@@ -140,8 +140,7 @@ test("an MCP client gets a document uploaded in the app, submits it and reads th
     harness = await startRuntimeHarness({ mcp: {} });
 
     const { origin } = harness;
-    await submitSignUp(page, harness, UPLOADER);
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, UPLOADER);
     await saveModelGateway(page, harness, "browser/model");
 
     const callbacks = await captureClientCallbacks(page);
@@ -277,8 +276,7 @@ test("an installation with connected apps turned off says so and offers no conne
 
   try {
     harness = await startRuntimeHarness();
-    await submitSignUp(page, harness, UPLOADER);
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, UPLOADER);
 
     await page.getByRole("button", { name: new RegExp(UPLOADER.name) }).click();
     await page.getByRole("dialog", { name: "Settings" }).getByRole("link", { name: "Manage connected apps" }).click();

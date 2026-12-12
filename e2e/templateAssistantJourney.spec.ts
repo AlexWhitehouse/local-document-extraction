@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { openTemplateJson, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, openTemplateJson, saveModelGateway, signUp, createNamedTemplate } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("review a focused VAT column proposal, then apply it once to save a new version", async ({
@@ -8,27 +8,13 @@ test("review a focused VAT column proposal, then apply it once to save a new ver
   const harness = await startRuntimeHarness();
 
   try {
-    await submitSignUp(page, harness, {
+    await signUp(page, harness, {
       name: "Template Reviewer",
       email: "template-reviewer@example.test",
       password: "Strong1!",
     });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await saveModelGateway(page, harness, "browser/template-assistant");
-    await page
-      .getByRole("navigation", { name: "Main navigation" })
-      .getByRole("link", { name: /Templates/ })
-      .click();
-    await page.getByRole("button", { name: "Create template", exact: true }).click();
-    await page.getByLabel("Template name", { exact: true }).fill("VAT invoice");
-
-    const creation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
-
-    await page.getByRole("button", { name: "Save new template", exact: true }).click();
-    const created = await creation;
-    expect(created.status()).toBe(201);
+    const created = await createNamedTemplate(page, "VAT invoice");
     const { template_id: templateId } = await created.json();
     const workspaceId = created.request().headers()["x-workspace-id"];
 
@@ -70,10 +56,7 @@ test("review a focused VAT column proposal, then apply it once to save a new ver
     await page.screenshot({ path: testInfo.outputPath("assistant-proposal-review-wide.png"), fullPage: true });
     await page.setViewportSize({ width: 1280, height: 720 });
 
-    const save = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === `/v1/templates/${templateId}` && response.request().method() === "PATCH",
-    );
+    const save = apiResponse(page, "PATCH", `/v1/templates/${templateId}`);
 
     await assistant.getByRole("button", { name: "Apply and save 1 change", exact: true }).click();
     expect((await save).status()).toBe(200);

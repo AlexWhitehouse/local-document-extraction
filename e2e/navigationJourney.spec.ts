@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
-import { submitSignUp } from "./support/journeyHelpers";
+import { signUp } from "./support/journeyHelpers";
 
 test("authorized links restore through sign-in, refresh, new tabs and browser history", async ({ page, browser }) => {
   const harness = await startRuntimeHarness();
@@ -10,8 +10,7 @@ test("authorized links restore through sign-in, refresh, new tabs and browser hi
   const loginContext = await browser.newContext();
 
   try {
-    await submitSignUp(page, harness, account);
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, account);
     const workspaces = await (await page.request.get(`${harness.origin}/v1/workspaces`)).json();
     const firstWorkspace = workspaces.workspaces[0].id;
 

@@ -1,19 +1,18 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { openTemplateJson, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, openTemplateJson, ONE_PIXEL_PNG, saveModelGateway, signUp } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("generate a template from a sample, review the draft, then explicitly save", async ({ page }, testInfo) => {
   const harness = await startRuntimeHarness();
 
   try {
-    await submitSignUp(page, harness, {
+    await signUp(page, harness, {
       name: "Template Designer",
       email: "template-designer@example.test",
       password: "Strong1!",
     });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
     await saveModelGateway(page, harness, "browser/template-generator");
     await page
       .getByRole("navigation", { name: "Main navigation" })
@@ -94,9 +93,7 @@ test("generate a template from a sample, review the draft, then explicitly save"
     expect(json.fields[1].object_schema.columns).toHaveLength(2);
     await jsonDialog.getByRole("button", { name: "Cancel", exact: true }).click();
 
-    const creation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
+    const creation = apiResponse(page, "POST", "/v1/templates");
 
     await page.getByRole("button", { name: "Save new template", exact: true }).click();
     expect((await creation).status()).toBe(201);
@@ -112,9 +109,7 @@ test("generate a template from a sample, review the draft, then explicitly save"
     await expect(dialog).toBeHidden();
     await expect(page.getByRole("button", { name: "Save new template", exact: true })).toBeVisible();
 
-    const secondCreation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
+    const secondCreation = apiResponse(page, "POST", "/v1/templates");
 
     await page.getByRole("button", { name: "Save new template", exact: true }).click();
     expect((await secondCreation).status()).toBe(201);
