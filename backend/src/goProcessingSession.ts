@@ -15,7 +15,7 @@ import {
   readRunResultContent, type ModelRequest, type ModelGatewayConfiguration,
 } from "./consumer/modelGateway";
 import {
-  CLASSIFICATION_RULES, SPLIT_RULES, classificationSchema, splitSchema, candidateMetadata, feedback,
+  CLASSIFICATION_RULES, DOCUMENT_ASSESSMENT_LIMITS, SPLIT_RULES, classificationSchema, splitSchema, candidateMetadata, feedback,
   validateDocumentClassification, validateSplitPlan, DocumentAssessmentValidationError,
   record, keys, explanation, evidence,
 } from "./consumer/documentAssessmentContract";
@@ -282,7 +282,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   const parsedAssessment = (body: JsonValue) => {
     const content = readRunResultContent(body);
 
-    if (Buffer.byteLength(content) > 64 * 1024) throw new DocumentAssessmentValidationError("Assessment exceeds the response limit");
+    if (Buffer.byteLength(content) > DOCUMENT_ASSESSMENT_LIMITS.outputBytes) throw new DocumentAssessmentValidationError("Assessment exceeds the response limit");
 
     try { return parseJson(content); } catch { throw new DocumentAssessmentValidationError("Assessment must be valid JSON without markdown fences"); }
   };
@@ -413,7 +413,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         if (!packet || !gateway) return { done: true };
 
-        if (packet.selected_pages.length > 128) throw new Error("PDF selection exceeds automatic assessment limit");
+        if (packet.selected_pages.length > DOCUMENT_ASSESSMENT_LIMITS.pages) throw new Error("PDF selection exceeds automatic assessment limit");
         const previous = packet.reason ? feedback({ reason: packet.reason, evidence: packet.evidence }) : undefined;
         const input: JsonObject = { pages: packet.selected_pages.map((page, index) => ({ attachment_page: index + 1, original_page: page })), excludeBlankPages: packet.processing_policy.enable_smart_splitting && packet.processing_policy.exclude_blank_pages };
 
