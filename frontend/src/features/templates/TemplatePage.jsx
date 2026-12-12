@@ -2,9 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { TemplateTags } from "./TemplateTags.jsx";
 import { TemplateAssistant } from "./TemplateAssistant.jsx";
-import { focusDiagnostic } from "./focusDiagnostic.js";
 import { TemplateProblems } from "./TemplateDiagnostics.jsx";
-import { issueMessage, templateIssues } from "./issueMessages.js";
+import { focusDiagnostic, issueMessage, templateIssues } from "./issues.js";
 import { TemplateFieldEditor } from "./TemplateFieldEditor.jsx";
 import { pluralize } from "../../lib/text.js";
 import { Button } from "../ui/Button.jsx";
@@ -137,7 +136,7 @@ export function TemplatePage({
             {issues.length ? (
               <span className="template-footer-problems">
                 {" "}
-                · {issues.length} problem{issues.length === 1 ? "" : "s"}
+                · {pluralize(issues.length, "problem")}
               </span>
             ) : null}
           </span>

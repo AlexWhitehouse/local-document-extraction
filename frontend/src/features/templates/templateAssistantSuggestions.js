@@ -17,7 +17,9 @@ const quoted = (names) => {
   return names.length > shown.length ? `${shown.join(", ")} and ${names.length - shown.length} more` : shown.join(", ");
 };
 
-const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+export const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+
+export const jobName = (job) => job.original_filename || job.job_id;
 
 // Evidence suggestions name fields the user chose, so long names are shortened rather than dropped.
 const evidenceSuggestion = (id, names, what, reason, request) => ({
@@ -93,7 +95,7 @@ export function suggestTemplateRequests({ draft, issues, job, evaluation }) {
       field?.data_type === "date" && named(field) && !/day|dd|mm|month|yyyy|iso.?8601/i.test(field.description || ""),
   );
 
-  const evidenceName = job ? job.original_filename || job.job_id : null;
+  const evidenceName = job ? jobName(job) : null;
   const weak = job ? weakResultFields(job.results) : [];
 
   const failing = evaluation

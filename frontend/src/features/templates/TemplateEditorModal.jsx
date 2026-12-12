@@ -1,9 +1,8 @@
 import React, { useMemo, useRef, useState } from "react";
 import "./TemplateEditorModal.css";
 import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
-import { focusDiagnostic } from "./focusDiagnostic.js";
 import { TemplateProblems } from "./TemplateDiagnostics.jsx";
-import { issueMessage, templateIssues } from "./issueMessages.js";
+import { focusDiagnostic, issueMessage, templateIssues } from "./issues.js";
 import { describeError } from "../../lib/describeError";
 import { CloseIcon } from "../layout/Icons.jsx";
 import { ModalDialog, ModalDismiss } from "../layout/ModalDialog.jsx";

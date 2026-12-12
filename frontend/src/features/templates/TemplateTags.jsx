@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { pluralize } from "../../lib/text.js";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../../../shared/templateTags.ts";
 import { describeError } from "../../lib/describeError";
 import { confirmDialog } from "../ui/confirm.jsx";
@@ -95,11 +96,9 @@ export function TemplateTags({
   }
 
   async function remove(tag) {
-    const count = tag.template_count;
-
     const confirmed = await confirmDialog({
       title: `Delete tag "${tag.name}"?`,
-      body: `It will be removed from ${count} template${count === 1 ? "" : "s"}. This can't be undone.`,
+      body: `It will be removed from ${pluralize(tag.template_count, "template")}. This can't be undone.`,
       confirmLabel: "Delete tag",
       pendingLabel: "Deleting…",
     });
@@ -227,7 +226,7 @@ export function TemplateTags({
                     <span className="template-tags-name">{tag.name}</span>
                     <span
                       className="template-tags-usage"
-                      title={`Used by ${tag.template_count} template${tag.template_count === 1 ? "" : "s"}`}
+                      title={`Used by ${pluralize(tag.template_count, "template")}`}
                     >
                       {tag.template_count}
                     </span>
@@ -313,7 +312,7 @@ export function TemplateTags({
                     title={
                       usage(tag) === undefined
                         ? "Created when this template is saved"
-                        : `Used by ${usage(tag)} template${usage(tag) === 1 ? "" : "s"}`
+                        : `Used by ${pluralize(usage(tag), "template")}`
                     }
                   >
                     {usage(tag) ?? "New"}
