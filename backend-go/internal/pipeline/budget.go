@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -16,9 +17,8 @@ type byteBudget struct {
 }
 
 type budgetWaiter struct {
-	bytes   int64
-	ready   chan struct{}
-	granted bool
+	bytes int64
+	ready chan struct{}
 }
 
 var errBudgetExceeded = errors.New("artifact exceeds byte budget")
@@ -70,14 +70,12 @@ func (b *byteBudget) enqueue(bytes int64) (*budgetWaiter, error) {
 func (b *byteBudget) abandon(waiter *budgetWaiter) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if waiter.granted {
+	select {
+	case <-waiter.ready:
 		b.used -= waiter.bytes
-	} else {
-		for i, candidate := range b.waiters {
-			if candidate == waiter {
-				b.waiters = append(b.waiters[:i], b.waiters[i+1:]...)
-				break
-			}
+	default:
+		if i := slices.Index(b.waiters, waiter); i >= 0 {
+			b.waiters = slices.Delete(b.waiters, i, i+1)
 		}
 	}
 	b.grantLocked()
@@ -99,9 +97,9 @@ func (b *byteBudget) release(bytes int64) {
 func (b *byteBudget) grantLocked() {
 	for len(b.waiters) > 0 && b.used+b.waiters[0].bytes <= b.limit {
 		waiter := b.waiters[0]
+		b.waiters[0] = nil
 		b.waiters = b.waiters[1:]
 		b.used += waiter.bytes
-		waiter.granted = true
 		close(waiter.ready)
 	}
 }

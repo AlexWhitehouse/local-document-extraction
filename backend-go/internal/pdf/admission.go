@@ -2,13 +2,13 @@ package pdf
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
 type waiter struct {
 	ready        chan struct{}
 	continuation bool
-	granted      bool
 }
 
 // Completion work must not sit behind a whole upload backlog. Two continuation
@@ -51,14 +51,12 @@ func (a *admission) acquire(ctx context.Context, continuation bool) error {
 		return nil
 	case <-ctx.Done():
 		a.mu.Lock()
-		if w.granted {
+		select {
+		case <-w.ready:
 			a.releaseLocked()
-		} else {
-			for i, candidate := range a.waiting {
-				if candidate == w {
-					a.waiting = append(a.waiting[:i], a.waiting[i+1:]...)
-					break
-				}
+		default:
+			if i := slices.Index(a.waiting, w); i >= 0 {
+				a.waiting = slices.Delete(a.waiting, i, i+1)
 			}
 		}
 		a.mu.Unlock()
@@ -80,12 +78,11 @@ func (a *admission) releaseLocked() {
 		}
 	}
 	w := a.waiting[index]
-	a.waiting = append(a.waiting[:index], a.waiting[index+1:]...)
+	a.waiting = slices.Delete(a.waiting, index, index+1)
 	if w.continuation {
 		a.continuations = min(2, a.continuations+1)
 	} else {
 		a.continuations = 0
 	}
-	w.granted = true
 	close(w.ready)
 }

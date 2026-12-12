@@ -79,10 +79,22 @@ latency. Backlog-limited acceptance rate is not an admission-only capacity claim
 
 All 22,521 accepted Documents across these two runs completed successfully.
 There were no missing Documents, unexpected model-stage counts, invalid gateway
-requests, network errors or drain failures. Expected admission backpressure did
-occur. [The complete comparison](benchmarks/COMPARISON.md) includes its counts and
-Go admission timing. Raw aggregate evidence is checked in under
-[the archived results](https://github.com/AlexWhitehouse/local-document-extraction/tree/14abab4/backend-go/benchmarks/results).
+requests, network errors or drain failures.
+
+| PDF mode / scenario | Expected admission 503s, Bun → Go | Go accepted uploads/s | Go admission p50 / p95 ms |
+| --- | ---: | ---: | ---: |
+| inline-pdf / explicit | 120 → 123 | 66.16 | 260 / 394 |
+| inline-pdf / automatic | 156 → 196 | 45.38 | 273 / 421 |
+| inline-pdf / split-explicit | 236 → 147 | 22.68 | 312 / 475 |
+| inline-pdf / split-automatic | 152 → 146 | 17.74 | 333 / 491 |
+| rendered-pages / explicit | 122 → 216 | 8.38 | 114 / 237 |
+| rendered-pages / automatic | 56 → 179 | 8.16 | 121 / 225 |
+| rendered-pages / split-explicit | 56 → 88 | 3.78 | 131 / 917 |
+| rendered-pages / split-automatic | 40 → 96 | 3.68 | 489 / 989 |
+
+The archived reports include the full run settings and aggregate evidence.
+[Bun](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/bun-saturation.json) ·
+[Go](https://github.com/AlexWhitehouse/local-document-extraction/blob/14abab4/backend-go/benchmarks/results/go-saturation.json)
 
 Throughput improves in every scenario, but latency does not uniformly improve:
 explicit and automatic inline Documents have higher lifecycle p95 in the Go run.

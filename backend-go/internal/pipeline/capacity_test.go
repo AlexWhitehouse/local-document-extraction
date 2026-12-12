@@ -80,7 +80,7 @@ func TestProviderWaitReleasesUploadCapacityAndCompletionResumes(t *testing.T) {
 	if !transport.Artifacts.tryAcquire(12) {
 		t.Fatal("reservation failed")
 	}
-	cache := &preparationCache{paths: map[string][]string{source + "[]false": {artifact}}, bytes: 12}
+	cache := &preparationCache{source: source, paths: []string{artifact}, bytes: 12}
 	done := make(chan error, 1)
 	go func() {
 		_, err := transport.Call(ctx, "workspace", ModelTask{Final: true, URL: gateway.URL, Source: source, Mime: "application/pdf", Prefix: "[", Suffix: "]"}, dir, cache, bridge)

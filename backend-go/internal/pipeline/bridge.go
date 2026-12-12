@@ -15,18 +15,29 @@ import (
 type Bridge struct {
 	URL, Token string
 	HTTP       *http.Client
-	// mu serializes permit releases; state guards the flags below.
-	mu        sync.Mutex
-	state     sync.Mutex
-	suspended bool
-	// resume asks the next adapter call to reacquire the permit before it runs.
-	resume bool
+	mu         sync.Mutex
+	permit     permitState
 }
+
+type permitState int
+
+const (
+	permitHeld permitState = iota
+	permitSuspended
+	permitResumePending
+)
 
 // Call sends a callback declared in bridge_contract.json. Results that fit the
 // declared result limit always fit the encoded request limit; a larger
 // envelope fails here instead of being rejected after a paid call.
 func (b *Bridge) Call(ctx context.Context, operation string, input, output any) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.call(ctx, operation, input, output)
+}
+
+// call holds mu so concurrent render chunks share one permit transition.
+func (b *Bridge) call(ctx context.Context, operation string, input, output any) error {
 	declared, ok := bridgeContract.operation(operation)
 	if !ok {
 		return fmt.Errorf("undeclared processor callback %s", operation)
@@ -45,9 +56,7 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 	}
 	req.Header.Set("Authorization", "Bearer "+b.Token)
 	req.Header.Set("Content-Type", "application/json")
-	b.state.Lock()
-	resume := b.resume && !declared.AfterCancellation
-	b.state.Unlock()
+	resume := b.permit == permitResumePending && !declared.AfterCancellation
 	if resume {
 		req.Header.Set(bridgeContract.ResumeHeader, "1")
 	}
@@ -59,11 +68,7 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 	if resume {
 		// The adapter reacquires the permit before running the operation, even
 		// when the operation itself then fails.
-		b.state.Lock()
-		if b.resume {
-			b.resume, b.suspended = false, false
-		}
-		b.state.Unlock()
+		b.permit = permitHeld
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, limits.ResponseBytes+1))
 	if err != nil {
@@ -80,7 +85,7 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 		}
 		return fmt.Errorf("durable adapter rejected operation %s (%d)", operation, res.StatusCode)
 	}
-	// Acknowledgements are not read, so only responses Go uses are checked.
+	// Only responses Go uses are checked against the declared schema.
 	if output == nil {
 		return nil
 	}
@@ -102,20 +107,14 @@ func (b *Bridge) finishCall(ctx context.Context, receipt any) {
 func (b *Bridge) Suspend(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.state.Lock()
-	suspended := b.suspended
-	// A pending resume has not reached the adapter yet, so nothing to release.
-	b.resume = false
-	b.state.Unlock()
-	if suspended {
+	if b.permit != permitHeld {
+		b.permit = permitSuspended
 		return nil
 	}
-	if err := b.Call(ctx, "capacity/suspend", nil, nil); err != nil {
+	if err := b.call(ctx, "capacity/suspend", nil, nil); err != nil {
 		return err
 	}
-	b.state.Lock()
-	b.suspended = true
-	b.state.Unlock()
+	b.permit = permitSuspended
 	return nil
 }
 
@@ -124,10 +123,10 @@ func (b *Bridge) Suspend(ctx context.Context) error {
 // round trip per model call. Response bodies read before that call are bounded
 // by the response byte budget, not the permit.
 func (b *Bridge) Resume(ctx context.Context) error {
-	b.state.Lock()
-	defer b.state.Unlock()
-	if b.suspended {
-		b.resume = true
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.permit == permitSuspended {
+		b.permit = permitResumePending
 	}
 	return ctx.Err()
 }
@@ -165,14 +164,14 @@ func (b *Bridge) waitForSlot(ctx context.Context, slot chan<- struct{}) error {
 // StartCall records the pending usage receipt; the adapter also releases the
 // local permit for the provider wait, saving a separate suspension round trip.
 func (b *Bridge) StartCall(ctx context.Context) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	var receipt struct {
 		ID string `json:"id"`
 	}
-	if err := b.Call(ctx, "call/start", nil, &receipt); err != nil {
+	if err := b.call(ctx, "call/start", nil, &receipt); err != nil {
 		return "", err
 	}
-	b.state.Lock()
-	b.suspended, b.resume = true, false
-	b.state.Unlock()
+	b.permit = permitSuspended
 	return receipt.ID, nil
 }

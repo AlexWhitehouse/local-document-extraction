@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"time"
 
@@ -33,13 +32,7 @@ type encodedPage struct {
 
 // Each page's encoding overlaps the next page's rasterization; at most one
 // encoded page is outstanding, and artifacts are emitted in page order.
-func render(library *pdfium.Library, memory *memoryMonitor, request renderRequest, out *bufio.Writer) error {
-	started := time.Now()
-	document, err := request.open(library)
-	if err != nil {
-		return err
-	}
-	defer document.Close()
+func render(document *pdfium.Document, memory *memoryMonitor, request renderRequest, out *bufio.Writer, started time.Time) error {
 	count := document.PageCount()
 	pages := request.Pages
 	if pages == nil {
@@ -51,7 +44,7 @@ func render(library *pdfium.Library, memory *memoryMonitor, request renderReques
 			pages[i] = i + 1
 		}
 	}
-	if err := validatePages(pages, count); err != nil {
+	if err := validatePages(pages, count, nil); err != nil {
 		return err
 	}
 	timings := pdfwire.RenderMetrics{Load: milliseconds(time.Since(started))}
@@ -65,8 +58,8 @@ func render(library *pdfium.Library, memory *memoryMonitor, request renderReques
 		}
 		return writeArtifact(out, page.png)
 	}
-	var pending chan encodedPage
-	for _, number := range pages {
+	pending := make(chan encodedPage, 1)
+	for i, number := range pages {
 		rasterStarted := time.Now()
 		raster, err := document.Render(number, renderScale, maxRenderEdge)
 		if err != nil {
@@ -74,17 +67,16 @@ func render(library *pdfium.Library, memory *memoryMonitor, request renderReques
 		}
 		timings.Raster += milliseconds(time.Since(rasterStarted))
 		timings.Pages++
-		if pending != nil {
+		if i > 0 {
 			if err := emit(<-pending); err != nil {
 				return err
 			}
 		}
-		pending = make(chan encodedPage, 1)
-		go func(raster *pdfium.Raster, done chan<- encodedPage) {
+		go func() {
 			encodeStarted := time.Now()
 			png := pdfium.EncodePNG(raster, best)
-			done <- encodedPage{png: png, elapsed: time.Since(encodeStarted)}
-		}(raster, pending)
+			pending <- encodedPage{png: png, elapsed: time.Since(encodeStarted)}
+		}()
 	}
 	if err := emit(<-pending); err != nil {
 		return err
@@ -93,33 +85,19 @@ func render(library *pdfium.Library, memory *memoryMonitor, request renderReques
 	metrics, _ := json.Marshal(timings)
 	marker := binary.BigEndian.AppendUint32(out.AvailableBuffer(), uint32(pdfwire.Contract.MetricsMarker))
 	_, _ = out.Write(binary.BigEndian.AppendUint32(marker, uint32(len(metrics))))
-	_, err = out.Write(metrics)
+	_, err := out.Write(metrics)
 	return err
 }
 
-// materialize writes one PDF per group. Like the pdf-lib materializer it
-// replaced, each group's pages are unique, in range and kept in ascending order,
-// and no page appears in two groups.
-func materialize(library *pdfium.Library, request renderRequest, out *bufio.Writer) error {
-	document, err := request.open(library)
-	if err != nil {
-		return err
-	}
-	defer document.Close()
+func materialize(document *pdfium.Document, request renderRequest, out *bufio.Writer) error {
 	count := document.PageCount()
 	if len(request.Groups) == 0 || len(request.Groups) > groupLimit {
 		return errSelection
 	}
 	used := make(map[int]bool)
 	for _, group := range request.Groups {
-		if err := validatePages(group, count); err != nil {
+		if err := validatePages(group, count, used); err != nil {
 			return err
-		}
-		for _, page := range group {
-			if used[page] {
-				return errSelection
-			}
-			used[page] = true
 		}
 	}
 	written := int64(0)
@@ -141,12 +119,7 @@ func materialize(library *pdfium.Library, request renderRequest, out *bufio.Writ
 // its page dictionary. Content is not parsed, so streams the application never
 // needs are never decoded; the process memory ceiling and the caller's deadline
 // bound whatever PDFium does decode.
-func inspect(library *pdfium.Library, request renderRequest, out *bufio.Writer) error {
-	document, err := request.open(library)
-	if err != nil {
-		return err
-	}
-	defer document.Close()
+func inspect(document *pdfium.Document, _ renderRequest, out *bufio.Writer) error {
 	count := document.PageCount()
 	if count < 1 {
 		return pdfium.ErrInvalid
@@ -155,25 +128,15 @@ func inspect(library *pdfium.Library, request renderRequest, out *bufio.Writer) 
 		return pdfium.ErrLimit
 	}
 	for page := 1; page <= count; page++ {
-		width, height, err := document.PageSize(page)
-		if err != nil {
+		if _, _, err := document.PageSize(page); err != nil {
 			return err
-		}
-		if !(width > 0 && height > 0) || math.IsInf(width, 0) || math.IsInf(height, 0) {
-			return pdfium.ErrInvalid
 		}
 	}
 	return writeArtifact(out, []byte(fmt.Sprintf(`{"pages":%d}`, count)))
 }
 
-// preview renders one page as it is sent to models.
-func preview(library *pdfium.Library, request renderRequest, out *bufio.Writer) error {
-	document, err := request.open(library)
-	if err != nil {
-		return err
-	}
-	defer document.Close()
-	if err := validatePages([]int{request.Page}, document.PageCount()); err != nil {
+func preview(document *pdfium.Document, request renderRequest, out *bufio.Writer) error {
+	if err := validatePages([]int{request.Page}, document.PageCount(), nil); err != nil {
 		return err
 	}
 	raster, err := document.Render(request.Page, renderScale, maxRenderEdge)
@@ -190,14 +153,8 @@ func preview(library *pdfium.Library, request renderRequest, out *bufio.Writer) 
 	return writeArtifact(out, png)
 }
 
-// blank returns the requested pages verified blank, as a JSON array.
-func blank(library *pdfium.Library, request renderRequest, out *bufio.Writer) error {
-	document, err := request.open(library)
-	if err != nil {
-		return err
-	}
-	defer document.Close()
-	if err := validatePages(request.Pages, document.PageCount()); err != nil {
+func blank(document *pdfium.Document, request renderRequest, out *bufio.Writer) error {
+	if err := validatePages(request.Pages, document.PageCount(), nil); err != nil {
 		return err
 	}
 	verified := []int{}
@@ -210,18 +167,17 @@ func blank(library *pdfium.Library, request renderRequest, out *bufio.Writer) er
 			verified = append(verified, page)
 		}
 	}
-	data, err := json.Marshal(verified)
-	if err != nil {
-		return err
-	}
+	data, _ := json.Marshal(verified)
 	return writeArtifact(out, data)
 }
 
-func validatePages(pages []int, count int) error {
+func validatePages(pages []int, count int, seen map[int]bool) error {
 	if count < 1 || count > pageLimit || len(pages) == 0 || len(pages) > count {
 		return errSelection
 	}
-	seen := make(map[int]bool, len(pages))
+	if seen == nil {
+		seen = make(map[int]bool, len(pages))
+	}
 	for _, page := range pages {
 		if page < 1 || page > count || seen[page] {
 			return errSelection

@@ -155,7 +155,7 @@ func (a *Allowance) take(bytes int64) bool {
 // It writes artifacts into a private task directory, within allowance when it
 // is not nil. The durable adapter promotes accepted child sources into
 // authoritative storage.
-func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any, allowance *Allowance) ([]string, error) {
+func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata map[string]any, allowance *Allowance) ([]string, error) {
 	var w *worker
 	select {
 	case w = <-p.slots:

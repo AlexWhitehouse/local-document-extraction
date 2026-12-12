@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	"document-extraction.local/backend/internal/pdfium"
 	"document-extraction.local/backend/internal/pdfwire"
@@ -22,13 +23,6 @@ type renderRequest struct {
 	Compression string  `json:"compression"`
 	// source holds inline bytes when the source frame is not empty.
 	source []byte
-}
-
-func (r renderRequest) open(library *pdfium.Library) (*pdfium.Document, error) {
-	if r.source != nil {
-		return library.OpenBytes(r.source, pdfwire.Contract.MaxSourceBytes)
-	}
-	return library.OpenFile(r.SourcePath, pdfwire.Contract.MaxSourceBytes)
 }
 
 func serve(library *pdfium.Library, memory *memoryMonitor, in *bufio.Reader, out *bufio.Writer) {
@@ -68,23 +62,7 @@ func serve(library *pdfium.Library, memory *memoryMonitor, in *bufio.Reader, out
 			return
 		}
 		request.source = source
-		var err error
-		switch request.Operation {
-		case "inspect":
-			err = inspect(library, request, out)
-		case "render":
-			err = render(library, memory, request, out)
-		case "preview":
-			err = preview(library, request, out)
-		case "blank":
-			err = blank(library, request, out)
-		case "materialize":
-			err = materialize(library, request, out)
-		default:
-			fail(out, pdfwire.Contract.StatusInvalid)
-			return
-		}
-		if err != nil {
+		if err := runOperation(library, memory, request, out); err != nil {
 			code := pdfwire.Contract.StatusInvalid
 			if errors.Is(err, pdfium.ErrLimit) {
 				code = pdfwire.Contract.StatusLimit
@@ -105,6 +83,39 @@ func serve(library *pdfium.Library, memory *memoryMonitor, in *bufio.Reader, out
 			return
 		}
 	}
+}
+
+func runOperation(library *pdfium.Library, memory *memoryMonitor, request renderRequest, out *bufio.Writer) error {
+	var operation func(*pdfium.Document, renderRequest, *bufio.Writer) error
+	switch request.Operation {
+	case "inspect":
+		operation = inspect
+	case "render":
+		started := time.Now()
+		operation = func(document *pdfium.Document, request renderRequest, out *bufio.Writer) error {
+			return render(document, memory, request, out, started)
+		}
+	case "preview":
+		operation = preview
+	case "blank":
+		operation = blank
+	case "materialize":
+		operation = materialize
+	default:
+		return pdfium.ErrInvalid
+	}
+	var document *pdfium.Document
+	var err error
+	if request.source != nil {
+		document, err = library.OpenBytes(request.source, pdfwire.Contract.MaxSourceBytes)
+	} else {
+		document, err = library.OpenFile(request.SourcePath, pdfwire.Contract.MaxSourceBytes)
+	}
+	if err != nil {
+		return err
+	}
+	defer document.Close()
+	return operation(document, request, out)
 }
 
 func fail(out *bufio.Writer, code int32) {

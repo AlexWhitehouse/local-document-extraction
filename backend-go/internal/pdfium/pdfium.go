@@ -186,18 +186,23 @@ func (l *Library) open(mapping []byte) (*Document, error) {
 
 func (d *Document) PageCount() int { return int(d.library.pageCount(d.handle)) }
 
-// PageSize reads a 1-based page's size in points from its page dictionary,
+// PageSize reads and validates a 1-based page's size from its page dictionary,
 // without parsing its content.
-func (d *Document) PageSize(number int) (width, height float64, err error) {
+func (d *Document) PageSize(number int) (float64, float64, error) {
 	var size [2]float32
-	if d.library.pageSize(d.handle, int32(number-1), unsafe.Pointer(&size[0])) == 0 {
+	if d.library.pageSize(d.handle, int32(number-1), unsafe.Pointer(&size[0])) == 0 ||
+		!validPageSize(float64(size[0]), float64(size[1])) {
 		return 0, 0, ErrInvalid
 	}
 	return float64(size[0]), float64(size[1]), nil
 }
 
-// Blank reports whether a 1-based page has no text, no annotations and renders
-// entirely white. Like the PDF.js check it replaced, any doubt means not blank.
+func validPageSize(width, height float64) bool {
+	return width > 0 && height > 0 && !math.IsInf(width, 0) && !math.IsInf(height, 0)
+}
+
+// Blank requires a white raster and no visible text or annotations. A failed
+// text probe is treated as possible content.
 func (d *Document) Blank(number int, scale float64, maxEdge int) (bool, error) {
 	l := d.library
 	page := l.loadPage(d.handle, int32(number-1))
@@ -271,7 +276,7 @@ func (d *Document) Render(number int, scale float64, maxEdge int) (*Raster, erro
 		defer l.beforeClosePage(page, d.forms)
 	}
 	width, height := float64(l.pageWidth(page)), float64(l.pageHeight(page))
-	if !(width > 0 && height > 0) || math.IsInf(width, 0) || math.IsInf(height, 0) {
+	if !validPageSize(width, height) {
 		return nil, ErrLimit
 	}
 	scale = min(scale, float64(maxEdge)/width, float64(maxEdge)/height)

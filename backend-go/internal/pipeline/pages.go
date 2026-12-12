@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"document-extraction.local/backend/internal/pdf"
@@ -25,13 +24,13 @@ type pageCache struct {
 	mu           sync.Mutex
 	directory    string
 	limit, bytes int64
-	order        *list.List
+	order        list.List
 	entries      map[string]*list.Element
-	hits, misses atomic.Uint64
+	hits, misses uint64
 }
 
 func newPageCache(directory string, limit int64) *pageCache {
-	return &pageCache{directory: directory, limit: limit, order: list.New(), entries: make(map[string]*list.Element)}
+	return &pageCache{directory: directory, limit: limit, entries: make(map[string]*list.Element)}
 }
 
 func (t *Transport) EnablePageCache(directory string, limit int64) {
@@ -45,7 +44,7 @@ func (t *Transport) PageCacheStats() map[string]any {
 	c := t.pages
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return map[string]any{"bytes": c.bytes, "limit": c.limit, "pages": len(c.entries), "hits": c.hits.Load(), "misses": c.misses.Load()}
+	return map[string]any{"bytes": c.bytes, "limit": c.limit, "pages": len(c.entries), "hits": c.hits, "misses": c.misses}
 }
 
 func handoffPageKey(source string, page int) string {
@@ -114,11 +113,11 @@ func (c *pageCache) handoff(workspace string, published map[int]string, children
 				continue
 			}
 			key := handoffPageKey(workspace+"/"+child.SourceKey, index+1)
-			page := e.Value.(cachedPage)
+			page := e.Value.(*cachedPage)
 			page.key = key
 			delete(c.entries, old)
 			c.entries[key] = e
-			c.touch(e, page)
+			c.touch(e)
 			keys = append(keys, key)
 		}
 	}
@@ -132,7 +131,7 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 	defer c.mu.Unlock()
 	for _, key := range keys {
 		if c.entries[key] == nil {
-			c.misses.Add(uint64(len(keys)))
+			c.misses += uint64(len(keys))
 			return nil, 0, nil
 		}
 	}
@@ -140,7 +139,7 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 	var bytes int64
 	for _, key := range keys {
 		element := c.entries[key]
-		page := element.Value.(cachedPage)
+		page := element.Value.(*cachedPage)
 		file, err := os.CreateTemp(directory, pdf.ArtifactPrefix)
 		if err == nil {
 			err = file.Close()
@@ -159,16 +158,16 @@ func (c *pageCache) lookup(keys []string, directory string) ([]string, int64, er
 			}
 			if _, statErr := os.Stat(page.path); os.IsNotExist(statErr) {
 				c.removeEntry(element)
-				c.misses.Add(uint64(len(keys)))
+				c.misses += uint64(len(keys))
 				return nil, 0, nil
 			}
 			return nil, 0, err
 		}
 		paths = append(paths, path)
 		bytes += page.bytes
-		c.touch(element, page)
+		c.touch(element)
 	}
-	c.hits.Add(uint64(len(keys)))
+	c.hits += uint64(len(keys))
 	return paths, bytes, nil
 }
 
@@ -183,7 +182,7 @@ func (c *pageCache) put(keys, paths []string) {
 	}
 	for i, key := range keys {
 		if element := c.entries[key]; element != nil {
-			c.touch(element, element.Value.(cachedPage))
+			c.touch(element)
 			continue
 		}
 		info, err := os.Stat(paths[i])
@@ -207,19 +206,18 @@ func (c *pageCache) put(keys, paths []string) {
 			continue
 		}
 		c.bytes += info.Size()
-		c.entries[key] = c.order.PushFront(cachedPage{key: key, path: filepath.Clean(name), bytes: info.Size(), lastUsed: time.Now()})
+		c.entries[key] = c.order.PushFront(&cachedPage{key: key, path: filepath.Clean(name), bytes: info.Size(), lastUsed: time.Now()})
 	}
 }
 
 // The caller holds c.mu when updating recency or deleting entries.
-func (c *pageCache) touch(element *list.Element, page cachedPage) {
-	page.lastUsed = time.Now()
-	element.Value = page
+func (c *pageCache) touch(element *list.Element) {
+	element.Value.(*cachedPage).lastUsed = time.Now()
 	c.order.MoveToFront(element)
 }
 
 func (c *pageCache) removeEntry(element *list.Element) bool {
-	page := element.Value.(cachedPage)
+	page := element.Value.(*cachedPage)
 	if err := os.Remove(page.path); err != nil && !os.IsNotExist(err) {
 		return false
 	}
@@ -248,7 +246,7 @@ func (t *Transport) PrunePages(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for element := c.order.Back(); element != nil; {
-		page := element.Value.(cachedPage)
+		page := element.Value.(*cachedPage)
 		if now.Sub(page.lastUsed) < time.Minute {
 			break
 		}
