@@ -49,7 +49,7 @@ func (e *GatewayFailure) Error() string { return e.Message }
 
 type Transport struct {
 	pages      *pageCache
-	Responses  *byteBudget
+	Responses  *responseBudget
 	Artifacts  *byteBudget
 	HTTP       *http.Client
 	PDF        *pdf.Pool
@@ -67,7 +67,7 @@ type workspaceTurn struct {
 }
 
 func NewTransport(pool, renderer *pdf.Pool, capacity int, artifactBytes, responseBytes int64) *Transport {
-	return &Transport{Responses: newByteBudget(responseBytes), Artifacts: newByteBudget(artifactBytes), PDF: pool, Renderer: renderer, slots: make(chan struct{}, capacity), uploads: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)*2)), sequential: make(map[string]*workspaceTurn), HTTP: &http.Client{
+	return &Transport{Responses: newResponseBudget(responseBytes), Artifacts: newByteBudget(artifactBytes), PDF: pool, Renderer: renderer, slots: make(chan struct{}, capacity), uploads: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)*2)), sequential: make(map[string]*workspaceTurn), HTTP: &http.Client{
 		Transport:     &http.Transport{ForceAttemptHTTP2: true, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 256 << 10, MaxReceiveBufferPerConnection: (4 << 20) - 1}, MaxIdleConns: capacity * 2, MaxIdleConnsPerHost: capacity, MaxConnsPerHost: capacity, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 300 * time.Second},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -101,8 +101,7 @@ func (t *Transport) turn(ctx context.Context, workspace string, b *Bridge) (func
 }
 
 func (t *Transport) releaseResponse(cache *preparationCache) {
-	t.Responses.release(cache.responseBytes)
-	cache.responseBytes = 0
+	t.Responses.refund(&cache.response, cache.response.held())
 }
 
 func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, dir string, cache *preparationCache, b *Bridge) (json.RawMessage, error) {
@@ -207,11 +206,15 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		return nil, &GatewayFailure{Message: fmt.Sprintf("Model gateway request failed with HTTP %d", response.StatusCode), Retryable: response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500, RetryAfterMS: retryAfter(response.Header.Get("Retry-After")), Status: response.StatusCode}
 	}
 	limit := task.MaximumResponseBytes
-	if limit <= 0 {
-		limit = 32 << 20
+	if limit <= 0 || limit > maxResponseBytes {
+		limit = maxResponseBytes
 	}
-	body, err = t.readResponse(ctx, b, response, limit, cache)
+	// The provider deadline also bounds waiting for response credit.
+	body, err = t.readResponse(callCtx, b, response, limit, cache)
 	if err != nil {
+		if ctx.Err() == nil && callCtx.Err() != nil {
+			return nil, &GatewayFailure{Message: "Model gateway request failed or timed out", Retryable: true}
+		}
 		return nil, err
 	}
 	projected, err := projectUsageBody(body)
@@ -223,52 +226,58 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	return body, nil
 }
 
-// Response credit starts at the known length, or one chunk when unknown, and
-// grows as bytes arrive. Unknown-length bodies no longer reserve the whole limit.
+// A known length is taken whole before reading, so that reader waits holding
+// nothing. An unknown length starts at one chunk and doubles as bytes arrive;
+// the response reserve lets one such reader finish when others hold the rest.
 const responseChunk = 1 << 20
 
 func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.Response, limit int64, cache *preparationCache) ([]byte, error) {
+	exceeded := &GatewayFailure{Message: "Model gateway response exceeds limit"}
+	// Go reports -1 when it decompresses transparently, so a non-negative
+	// length is the exact number of bytes the body yields.
+	known := response.ContentLength >= 0
+	if response.ContentLength > limit {
+		return nil, exceeded
+	}
 	held := int64(0)
 	grow := func(bytes int64) error {
-		if !t.Responses.tryAcquire(bytes) {
-			if err := b.Suspend(ctx); err != nil {
-				return err
-			}
-			if err := t.Responses.acquire(ctx, bytes); err != nil {
-				return err
-			}
-			if err := b.Resume(ctx); err != nil {
-				t.Responses.release(bytes)
-				return err
-			}
+		if bytes == 0 || t.Responses.tryGrow(&cache.response, bytes) {
+			held += bytes
+			return nil
+		}
+		if err := b.Suspend(ctx); err != nil {
+			return err
+		}
+		if err := t.Responses.grow(ctx, &cache.response, bytes); err != nil {
+			return err
 		}
 		// Keep the credit through normalization and the durable adapter commit.
 		held += bytes
-		cache.responseBytes += bytes
-		return nil
+		return b.Resume(ctx)
 	}
-	initial := min(limit+1, responseChunk)
-	if response.ContentLength >= 0 {
-		initial = min(limit+1, response.ContentLength)
+	initial := min(limit, responseChunk)
+	if known {
+		initial = response.ContentLength
 	}
 	if err := grow(initial); err != nil {
 		return nil, err
 	}
 	body := make([]byte, 0, initial)
 	for {
-		if int64(len(body)) > limit {
-			return nil, &GatewayFailure{Message: "Model gateway response exceeds limit"}
-		}
 		var n int
 		var err error
 		if int64(len(body)) < held {
 			n, err = response.Body.Read(body[len(body):held])
 			body = body[:len(body)+n]
 		} else {
-			// Probe before growing, so an exact Content-Length needs no extra credit.
+			// Probe before growing, so an exact length needs no extra credit
+			// and a byte beyond the limit is rejected without holding it.
 			var probe [1]byte
 			if n, err = response.Body.Read(probe[:]); n > 0 {
-				if growErr := grow(min(max(held, responseChunk), limit+1-held)); growErr != nil {
+				if known || held >= limit {
+					return nil, exceeded
+				}
+				if growErr := grow(min(max(held, responseChunk), limit-held)); growErr != nil {
 					return nil, growErr
 				}
 				body = append(slices.Grow(body, int(held)-len(body)), probe[0])
@@ -281,12 +290,7 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 			return nil, &GatewayFailure{Message: "Model gateway response interrupted", Retryable: true}
 		}
 	}
-	if int64(len(body)) > limit {
-		return nil, &GatewayFailure{Message: "Model gateway response exceeds limit"}
-	}
-	unused := held - int64(len(body))
-	t.Responses.release(unused)
-	cache.responseBytes -= unused
+	t.Responses.refund(&cache.response, held-int64(len(body)))
 	return body, nil
 }
 
