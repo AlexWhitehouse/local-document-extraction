@@ -1,15 +1,13 @@
 import { readLocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
 import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
 
-export { writePrivateFile } from "../backend/src/localConfigurationFile";
-
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
 import { chmod, mkdir, open, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
+import { ensurePrivateStateDirectory, hasFilesystemErrorCode } from "../backend/src/localStatePaths";
 import { isNumber } from "../shared/json";
 import { managedServiceProcess, stopManagedServices } from "./managedServiceProcesses";
 import { withInstallationFileLock } from "./installationLock";
@@ -79,7 +77,7 @@ function isRunning(value: unknown): value is Running {
     typeof value.server === "string" &&
     value.server.length > 0 &&
     (!("startedAt" in value) || (isNumber(value.startedAt) && Number.isSafeInteger(value.startedAt) && value.startedAt > 0)) &&
-    (!("origin" in value) || (isReadiness(value) && value.origin.length > 0)) &&
+    (!("origin" in value) || (typeof value.origin === "string" && value.origin.length > 0)) &&
     ("startedAt" in value || "origin" in value) &&
     isDrainTimeout(value)
   );
@@ -104,12 +102,6 @@ function isHealthyService(value: unknown): value is { ok: true; service: "docume
     value.service === "document-extraction-api"
   );
 }
-
-export function hasSystemErrorCode(cause: unknown, code: string): boolean {
-  return cause instanceof Error && "code" in cause && cause.code === code;
-}
-
-const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 export async function privateDirectory(path: string) {
   await mkdir(path, { recursive: true, mode: 0o700 });
@@ -287,7 +279,7 @@ async function startApplication(installation: Installation): Promise<Running & R
         return completed;
       }
 
-      await pause(200);
+      await Bun.sleep(200);
     }
 
     throw new Error(`Server readiness timed out. Check ${logPath}.`);
@@ -334,7 +326,7 @@ export async function stopApplication(root: string) {
   try {
     process.kill(running.pid, "SIGTERM");
   } catch (error) {
-    if (!hasSystemErrorCode(error, "ESRCH")) throw error;
+    if (!hasFilesystemErrorCode(error, "ESRCH")) throw error;
     await rm(join(root, "running.json"), { force: true });
 
     return;
@@ -351,7 +343,7 @@ export async function stopApplication(root: string) {
       return;
     }
 
-    await pause(200);
+    await Bun.sleep(200);
   }
 
   throw new Error("Graceful shutdown is still pending; inspect the server log. No forced shutdown was performed.");

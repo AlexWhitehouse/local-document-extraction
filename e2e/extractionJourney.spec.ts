@@ -3,7 +3,7 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { createBrowserEvidence } from "./support/browserEvidence";
-import { chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { openTemplateJson, chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 import { runtimeHarnessProtocol } from "./support/runtimeHarnessProtocol";
 
@@ -54,9 +54,7 @@ test("a new user completes a Document Extraction job when email verification is 
     await page.getByRole("button", { name: "Create template" }).click();
     await expect(page.getByRole("region", { name: "Template editor" })).toBeVisible();
     await expect(page.getByLabel("Template name", { exact: true })).toHaveValue("Invoice Template");
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const templateDialog = page.getByRole("dialog", { name: "Export or import JSON" });
+    const templateDialog = await openTemplateJson(page);
     await templateDialog.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(TEMPLATE));
 
     const templateCreated = page.waitForResponse(

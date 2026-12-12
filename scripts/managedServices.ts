@@ -101,15 +101,6 @@ export async function managedServiceSettings(state: string, services: ManagedSer
 
 const MiB = 1024 ** 2;
 
-export function postgresMemorySettings(memoryBytes: number) {
-  const memoryMiB = memoryBytes / MiB;
-  const sharedBuffers = Math.max(16, Math.min(256, Math.floor(memoryMiB / 32)));
-  const maxConnections = Math.max(20, Math.min(100, Math.floor(memoryMiB / 128)));
-  const workMem = Math.max(1, Math.min(8, Math.floor(memoryMiB / 16 / maxConnections)));
-
-  return { sharedBuffers, maxConnections, workMem };
-}
-
 async function initializePostgres(state: string, binaryDirectory: string, port: number) {
   const directory = postgresDirectory(state);
   const data = join(directory, "data");
@@ -143,7 +134,10 @@ export async function initializeManagedPostgresCluster(data: string, binaryDirec
   ], { env: { PATH: process.env.PATH, HOME: process.env.HOME }, stdio: "inherit" });
 
   if (result.status !== 0) throw new Error("Could not initialise managed PostgreSQL.");
-  const { sharedBuffers, maxConnections, workMem } = postgresMemorySettings(totalmem());
+  const memoryMiB = totalmem() / MiB;
+  const sharedBuffers = Math.max(16, Math.min(256, Math.floor(memoryMiB / 32)));
+  const maxConnections = Math.max(20, Math.min(100, Math.floor(memoryMiB / 128)));
+  const workMem = Math.max(1, Math.min(8, Math.floor(memoryMiB / 16 / maxConnections)));
 
   await writeFile(join(data, "postgresql.conf"), [
     "listen_addresses = ''",

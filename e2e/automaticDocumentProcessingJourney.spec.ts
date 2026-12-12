@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { openTemplateJson, chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 const template = {
@@ -67,9 +67,7 @@ test("tag routing, split review, page preview and all-blank completion work thro
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
     await navigation.getByRole("link", { name: /Templates/ }).click();
     await page.getByRole("button", { name: "Create template", exact: true }).click();
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const json = page.getByRole("dialog", { name: "Export or import JSON" });
+    const json = await openTemplateJson(page);
     await json.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(template));
 
     const createdPromise = page.waitForResponse(
@@ -230,9 +228,7 @@ test("single-page uploads and one-document split plans display as ordinary docum
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
     await navigation.getByRole("link", { name: /Templates/ }).click();
     await page.getByRole("button", { name: "Create template", exact: true }).click();
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const json = page.getByRole("dialog", { name: "Export or import JSON" });
+    const json = await openTemplateJson(page);
     await json.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(template));
 
     const createdPromise = page.waitForResponse(

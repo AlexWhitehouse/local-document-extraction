@@ -28,22 +28,22 @@ function copyPath(directory: string) {
 }
 
 async function copyObject(
-  source: InstallationObjectStore, target: MoveObjectStore, oldKey: string, newKey: string, directory: string, signal: AbortSignal,
+  source: InstallationObjectStore, target: MoveObjectStore, key: string, directory: string, signal: AbortSignal,
 ) {
-  const object = await source.open(oldKey);
+  const object = await source.open(key);
   const file = copyPath(directory);
 
   try {
     const metadata = await writeTransferObject(file, object.stream(), { size: object.size }, signal);
 
     try {
-      await uploadTransferObject(target, newKey, file, metadata, object.mimeType || "application/octet-stream", signal);
+      await uploadTransferObject(target, key, file, metadata, object.mimeType || "application/octet-stream", signal);
     } catch (error) {
-      if (!(error instanceof SourceObjectExistsError) || !await target.verifyOwnership(newKey)) {
+      if (!(error instanceof SourceObjectExistsError) || !await target.verifyOwnership(key)) {
         throw new Error("Could not verify the copied installation object.", { cause: error });
       }
 
-      await verifyTransferObject(target, newKey, metadata, signal);
+      await verifyTransferObject(target, key, metadata, signal);
     }
 
     return metadata.size;
@@ -115,7 +115,7 @@ export async function copyInstallationObjects(
       copying.throwIfAborted();
 
       try {
-        const size = await copyObject(source, target, key, key, directory, copying);
+        const size = await copyObject(source, target, key, directory, copying);
 
         copied.set(key, { ...item, size });
       } catch (error) {

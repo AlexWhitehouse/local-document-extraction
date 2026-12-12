@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { signUpAndVerify, type BrowserAccount } from "./support/journeyHelpers";
+import { inviteWorkspaceMember, signUpAndVerify, type BrowserAccount } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 
 const OWNER = { email: "invitation-owner@example.test", name: "Invitation Owner", password: "Strong1!" };
@@ -121,12 +121,7 @@ test("with invite-only sign-up, the emailed link lands in the workspace that acc
 });
 
 async function invite(page: Page, email: string) {
-  const inviteEmail = page.getByLabel("Invite email", { exact: true });
-
-  if (!(await inviteEmail.count())) await page.getByRole("button", { name: "Invite user", exact: true }).click();
-  await inviteEmail.fill(email);
-  await page.getByRole("button", { name: "Invite user", exact: true }).click();
-  await expect(page.getByText(`Invitation created for ${email}`, { exact: true })).toBeVisible();
+  await inviteWorkspaceMember(page, email);
   await expect(page.getByRole("textbox", { name: `Invite link for ${email}` })).toBeVisible();
 }
 

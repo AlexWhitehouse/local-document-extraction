@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { openTemplateJson, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("review a focused VAT column proposal, then apply it once to save a new version", async ({
@@ -84,9 +84,7 @@ test("review a focused VAT column proposal, then apply it once to save a new ver
     expect(saved.fields.slice(0, 5)).toEqual(original.fields.slice(0, 5));
     expect(saved.fields[5].description).toContain('"key":"vat_rate"');
     await assistant.getByRole("button", { name: "Close assistant", exact: true }).click();
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const jsonDialog = page.getByRole("dialog", { name: "Export or import JSON" });
+    const jsonDialog = await openTemplateJson(page);
 
     const draft = JSON.parse(
       await jsonDialog.getByRole("textbox", { name: "Template JSON", exact: true }).inputValue(),
