@@ -124,7 +124,7 @@ export function WorkspacePageHeader({
       overflowActions = [
         {
           key: "workspace-primary",
-            requiresWrite: true,
+          requiresWrite: true,
           label: isDeletingWorkspace
             ? isLeaving
               ? "Leaving…"
