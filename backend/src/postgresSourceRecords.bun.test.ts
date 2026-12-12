@@ -60,3 +60,28 @@ test("PostgreSQL Source cleanup retains the matching intent and serializes again
   expect(await sources.listRetainedTerminalSourceFiles({ failedBefore: cleanedAt })).toEqual([]);
   expect(await sources.getRetainedSourceFile(jobId)).toBeNull();
 });
+
+test("excluding one deletion intent still lists the other intents in the Workspace", async () => {
+  await using database = await createTestControlDatabase();
+  await database.seedWorkspaces("first");
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const jobs = createPostgresExtractionQueueStore(workspace);
+  const sources = createPostgresSourceRecordStore(workspace);
+  const submittedAt = "2026-01-01T00:00:00.000Z";
+  const cleanedAt = "2026-01-01T00:02:00.000Z";
+  const sourceFileKey = "source.pdf";
+
+  for (const jobId of ["failing", "healthy"]) {
+    await jobs.createQueuedExtractionJob({
+      jobId, sourceFileKey, sourceMimeType: "application/pdf", sourceName: null, sourceFilePageCount: 1,
+      sourceRetained: true, retainedObjectKey: `${jobId}-original`, submittedAt, templateId: null, templateVersion: null,
+    });
+    await jobs.failQueuedExtractionJob({ jobId, failedAt: submittedAt, errorCode: "failed", errorMessage: "Failed" });
+    expect(await sources.claimSourceFileCleanup({ jobId, sourceFileKey, cleanedAt })).toBe(true);
+    await workspace.transaction((client) => deletePostgresExtractionJob(postgresDatabase(client), { jobId }));
+  }
+
+  expect(await sources.listRetainedTerminalSourceFiles({
+    failedBefore: cleanedAt, exclude: [{ jobId: "failing", sourceFileKey }],
+  })).toEqual([{ job_id: "healthy", source_file_key: sourceFileKey, retained_object_key: "healthy-original" }]);
+});

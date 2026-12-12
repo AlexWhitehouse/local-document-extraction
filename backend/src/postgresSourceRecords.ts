@@ -115,9 +115,9 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
           WHERE excluded.job_id = ${job} AND excluded.source_file_key = ${key})`;
 
         const deleted = await db.all<LocalRetainedTerminalSourceFile>(
-          `SELECT job_id, source_file_key, retained_key AS retained_object_key FROM source_file_deletion_intents
-           WHERE ${SOURCE_CLEANUP_DUE} AND ${included("job_id", "source_file_key", 2)}
-           ORDER BY job_id, source_file_key LIMIT $1`,
+          `SELECT i.job_id, i.source_file_key, i.retained_key AS retained_object_key FROM source_file_deletion_intents i
+           WHERE ${SOURCE_CLEANUP_DUE} AND ${included("i.job_id", "i.source_file_key", 2)}
+           ORDER BY i.job_id, i.source_file_key LIMIT $1`,
           limit, excludedJobs, excludedKeys,
         );
 
