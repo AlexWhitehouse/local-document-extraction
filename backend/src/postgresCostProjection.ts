@@ -66,7 +66,41 @@ async function lockCostProjection(db: PostgresDatabase) {
   await db.run(`SELECT pg_advisory_xact_lock(${costLockKey})`);
 }
 
-async function refresh(db: PostgresDatabase, id: string) {
+/** An upload's previous and new contributions to its hourly and daily buckets. */
+type BucketDelta = { created_at: string; removed: CostMetrics | null; added: CostMetrics };
+
+type BucketChange = { removed: CostMetrics; added: CostMetrics };
+
+/**
+ * Applies many uploads' deltas with one read and one upsert. Each bucket subtracts
+ * every removed contribution and adds every new one, as applying them one at a time would.
+ */
+async function applyBucketDeltas(db: PostgresDatabase, deltas: readonly BucketDelta[]) {
+  const changes = new Map<string, BucketChange>();
+
+  for (const { created_at, removed, added } of deltas) {
+    for (const bucket of [created_at.slice(0, 10), created_at.slice(0, 13)]) {
+      const change = changes.get(bucket) ?? { removed: emptyMetrics(), added: emptyMetrics() };
+      changes.set(bucket, { removed: removed ? addMetrics(change.removed, removed) : change.removed, added: addMetrics(change.added, added) });
+    }
+  }
+
+  if (!changes.size) return;
+  const rows = await db.all<EncodedData & { bucket: string }>("SELECT bucket, data FROM cost_buckets WHERE bucket = ANY($1)", [...changes.keys()]);
+  const stored = new Map(rows.map((row) => [row.bucket, decodeCost<CostMetrics>(row)]));
+
+  const next = [...changes].map(([bucket, { removed, added }]) => ({
+    bucket, data: JSON.stringify(addMetrics(addMetrics(stored.get(bucket) ?? emptyMetrics(), removed, -1), added)),
+  }));
+
+  await db.run(
+    `INSERT INTO cost_buckets (bucket, data) SELECT bucket, data FROM jsonb_to_recordset($1::jsonb) AS b(bucket text, data text)
+     ON CONFLICT (workspace_id, bucket) DO UPDATE SET data = excluded.data`,
+    JSON.stringify(next),
+  );
+}
+
+async function refresh(db: PostgresDatabase, id: string): Promise<BucketDelta | null> {
   const old = await db.get<EncodedData & { metrics: string }>("SELECT data, metrics FROM cost_uploads WHERE id = $1", id);
   const previous = old && decodeCost<CostUpload>(old);
 
@@ -78,7 +112,7 @@ async function refresh(db: PostgresDatabase, id: string) {
   const job = packet ? null : await db.get<Job>(`${JOB} WHERE j.id = $1`, id);
 
   // The routing trigger also enqueues the parent when creating a child.
-  if (job?.parent_packet_id || (!packet && !job && !previous)) return;
+  if (job?.parent_packet_id || (!packet && !job && !previous)) return null;
   const kind = packet || previous?.kind === "packet" ? "packet" : "document";
   const storedDocuments = await readPostgresCostDocuments(db, id);
   const prior = new Map(storedDocuments.map((document) => [document.id, document]));
@@ -245,18 +279,6 @@ async function refresh(db: PostgresDatabase, id: string) {
     );
   }
 
-  for (const bucket of [created_at.slice(0, 10), created_at.slice(0, 13)]) {
-    const row = await db.get<EncodedData>("SELECT data FROM cost_buckets WHERE bucket = $1", bucket);
-    const stored = row ? decodeCost<CostMetrics>(row) : emptyMetrics();
-    const next = addMetrics(old ? addMetrics(stored, decodeCost<CostMetrics>({ data: old.metrics }), -1) : stored, metrics);
-
-    await db.run(
-      `INSERT INTO cost_buckets (bucket, data) VALUES ($1, $2)
-       ON CONFLICT (workspace_id, bucket) DO UPDATE SET data = excluded.data`,
-      bucket, JSON.stringify(next),
-    );
-  }
-
   await db.run(
     `INSERT INTO cost_uploads (id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -268,6 +290,15 @@ async function refresh(db: PostgresDatabase, id: string) {
     JSON.stringify(upload), JSON.stringify(metrics),
     [upload.name, ...documents.map((document) => `${document.name} ${document.template}`)].join(" ").toLowerCase(),
   );
+
+  return { created_at, removed: old ? decodeCost<CostMetrics>({ data: old.metrics }) : null, added: metrics };
+}
+
+/** Refreshes one upload and its buckets immediately. */
+async function refreshWithBuckets(db: PostgresDatabase, id: string) {
+  const delta = await refresh(db, id);
+
+  if (delta) await applyBucketDeltas(db, [delta]);
 }
 
 async function markDeleted(db: PostgresDatabase, table: "cost_uploads" | "cost_documents", id: string) {
@@ -280,7 +311,7 @@ export async function retainDeletedPostgresCostDocument(db: PostgresDatabase, jo
   const route = await db.get<{ parent_packet_id: string | null }>("SELECT parent_packet_id FROM document_routing WHERE job_id = $1", jobId);
   const uploadId = route?.parent_packet_id ?? jobId;
 
-  await refresh(db, uploadId);
+  await refreshWithBuckets(db, uploadId);
   await markDeleted(db, "cost_documents", jobId);
 
   if (uploadId === jobId) await markDeleted(db, "cost_uploads", uploadId);
@@ -288,7 +319,7 @@ export async function retainDeletedPostgresCostDocument(db: PostgresDatabase, jo
 
 export async function retainDeletedPostgresCostPacket(db: PostgresDatabase, packetId: string) {
   await lockCostProjection(db);
-  await refresh(db, packetId);
+  await refreshWithBuckets(db, packetId);
   await markDeleted(db, "cost_uploads", packetId);
   await db.run("UPDATE cost_documents SET data = jsonb_set(data::jsonb, '{deleted}', 'true')::text WHERE upload_id = $1", packetId);
 }
@@ -306,7 +337,9 @@ type CostProjectionBatch = {
 
 /**
  * Refreshes each dirty upload under its own savepoint. A failing upload rolls back
- * its own documents, buckets and dirty row together without undoing the others.
+ * its own documents, upload snapshot and dirty row together without undoing the others,
+ * and contributes nothing to the buckets. The successful uploads' bucket deltas are
+ * then combined and applied with two statements; if that fails, the whole batch rolls back.
  * `skip` passes over uploads at a dirty generation that already failed; a newer
  * generation is attempted again.
  */
@@ -327,16 +360,19 @@ async function projectPostgresCostUpdates(
   const rows = await db.all<DirtyUpload>(`SELECT d.id, d.generation ${pending} ORDER BY d.id LIMIT $3`, ...excluded(skip), maximum);
   const refreshed: string[] = [];
   const failed: CostProjectionBatch["failed"] = [];
+  const deltas: BucketDelta[] = [];
 
   for (const row of rows) {
     signal?.throwIfAborted();
     await db.run("SAVEPOINT cost_refresh");
 
     try {
-      await refresh(db, row.id);
+      const delta = await refresh(db, row.id);
       await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", row.id, row.generation);
       await db.run("RELEASE SAVEPOINT cost_refresh");
       refreshed.push(row.id);
+
+      if (delta) deltas.push(delta);
     } catch (error) {
       await db.run("ROLLBACK TO SAVEPOINT cost_refresh; RELEASE SAVEPOINT cost_refresh");
       failed.push({ ...row, error });
@@ -344,6 +380,8 @@ async function projectPostgresCostUpdates(
 
     if (performance.now() >= deadline) break;
   }
+
+  await applyBucketDeltas(db, deltas);
 
   const remaining = await db.get(`SELECT 1 ${pending} LIMIT 1`, ...excluded([...skip, ...failed]));
 

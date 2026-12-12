@@ -10,6 +10,7 @@
   "scripts": {
     "services": "bun --env-file=.env scripts/developmentServices.ts",
     "benchmark:global-store": "bun scripts/benchmarkGlobalStore.ts",
+    "benchmark:cost-buckets": "bun run --cwd backend benchmark:cost-buckets",
     "benchmark:bun-runtime": "bun run --cwd backend benchmark:bun-runtime",
     "benchmark:loopback-saturation": "bun --no-env-file --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" run --cwd backend benchmark:loopback-saturation",
     "build": "bun run build:go && bun run --cwd frontend build",

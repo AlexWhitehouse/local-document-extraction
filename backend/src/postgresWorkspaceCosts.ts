@@ -52,6 +52,22 @@ function partitions(range: CostRange) {
   );
 }
 
+/**
+ * Bounds of each bucket for per-bucket index walks. Forced row-level security keeps
+ * non-leakproof functions such as `substr` out of index conditions, so the hourly
+ * expression indexes cannot be used. Each walk instead uses the day index and filters
+ * by the bucket's leakproof `created_at` range.
+ */
+function partitionBounds(range: CostRange) {
+  const step = range.unit === "hour" ? 3600000 : 86400000;
+
+  return partitions(range).map((key) => {
+    const start = range.unit === "hour" ? `${key}:00:00.000Z` : `${key}T00:00:00.000Z`;
+
+    return { bucket: key, day: key.slice(0, 10), start, end: new Date(Date.parse(start) + step).toISOString() };
+  });
+}
+
 async function bucketRows(db: PostgresDatabase, range: CostRange) {
   const keys = partitions(range);
   const rows = await db.all<{ bucket: string; data: string }>("SELECT bucket, data FROM cost_buckets WHERE bucket = ANY($1)", keys);
@@ -99,15 +115,13 @@ async function readCandidates(db: PostgresDatabase, query: CostListQuery, positi
     return db.all<UploadRow>(`${select} WHERE ${conditions} ORDER BY created_at DESC, id DESC LIMIT $6`, ...parameters);
   }
 
-  const partition = query.unit === "hour" ? "substr(created_at,1,13)" : "day";
-
   return db.all<UploadRow>(
-    `SELECT candidate.* FROM unnest($8::text[]) AS bucket
+    `SELECT candidate.* FROM jsonb_to_recordset($8::jsonb) AS bucket(day text, start text, "end" text)
      CROSS JOIN LATERAL (
-       ${select} WHERE ${partition} = bucket AND ${conditions}
+       ${select} WHERE day = bucket.day AND created_at >= bucket.start AND created_at < bucket."end" AND ${conditions}
        ORDER BY ${column} DESC, id DESC LIMIT $6
      ) candidate ORDER BY candidate.value DESC, candidate.id DESC LIMIT $6`,
-    ...parameters, partitions(query),
+    ...parameters, JSON.stringify(partitionBounds(query)),
   );
 }
 
@@ -155,16 +169,21 @@ export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bi
         }
       }
 
-      const partition = range.unit === "hour" ? "substr(d.created_at,1,13)" : "d.day";
+      const sampled = partitionBounds(range).flatMap((bounds) => {
+        const quota = quotas.get(bounds.bucket);
+
+        return quota ? [{ ...bounds, quota }] : [];
+      });
 
       const rows = await db.all<{ bucket: string; data: string }>(
         `SELECT q.bucket, sample.data
-         FROM jsonb_each_text($1::jsonb) AS q(bucket, quota)
+         FROM jsonb_to_recordset($1::jsonb) AS q(bucket text, day text, start text, "end" text, quota integer)
          CROSS JOIN LATERAL (
-           SELECT d.data FROM cost_documents d WHERE ${partition} = q.bucket AND d.eligible = 1
-           ORDER BY sample_key, id LIMIT q.quota::integer
+           SELECT d.data FROM cost_documents d
+           WHERE d.day = q.day AND d.created_at >= q.start AND d.created_at < q."end" AND d.eligible = 1
+           ORDER BY d.sample_key, d.id LIMIT q.quota
          ) sample`,
-        JSON.stringify(Object.fromEntries(quotas)),
+        JSON.stringify(sampled),
       );
 
       const counts = new Map(buckets.map((bucket) => [bucket.key, bucket.fullyCostedDocuments]));
