@@ -59,9 +59,9 @@ function partitions(range: CostRange) {
 
 /**
  * Bounds of each bucket for per-bucket index walks. Forced row-level security keeps
- * non-leakproof functions such as `substr` out of index conditions, so the hourly
- * expression indexes cannot be used. Each walk instead uses the day index and filters
- * by the bucket's leakproof `created_at` range.
+ * non-leakproof functions such as `substr` out of index conditions, so hourly walks
+ * cannot use an expression on `created_at`. Each walk instead uses the day index and
+ * filters by the bucket's leakproof `created_at` range.
  */
 function partitionBounds(range: CostRange) {
   const step = range.unit === "hour" ? 3600000 : 86400000;

@@ -81,8 +81,9 @@ export async function replacePostgresJobFieldValues(db: PostgresDatabase, jobId:
     jobId,
   );
 
-  const rows = results.flatMap((row) => {
-    const indexed = indexedFieldValue(row.data_type, row.status, row.normalized_value);
+  // The indexed columns already carry the value; sending the stored result too adds another full copy.
+  const rows = results.flatMap(({ normalized_value: value, ...row }) => {
+    const indexed = indexedFieldValue(row.data_type, row.status, value);
 
     return indexed ? [{ ...row, ...indexed }] : [];
   });

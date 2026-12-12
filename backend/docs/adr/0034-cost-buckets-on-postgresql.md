@@ -85,12 +85,12 @@ Each projection batch now combines bucket deltas. Every successfully refreshed u
 
 The benchmark showed that an hourly overview took 6.7 s at p95, compared with 2 to 7 ms for the other presets. Forced row-level security evaluates the Workspace policy before any function that is not leakproof. `substr` is not leakproof, so a predicate on `substr(created_at, 1, 13)` cannot be an index condition. Before this change, each hourly sample and listing walk scanned every cost row in the Workspace. Both now walk the day index with a leakproof `created_at` range, which returns the same rows in the same order. The hourly overview p95 is now 5 ms, and the first hourly listing page is 8 ms.
 
-Neither release can use the five hourly expression indexes, `cost_uploads_hour_{total,page,kind_total,kind_page}` and `cost_documents_hour_sample`. They took about 450 MiB at benchmark scale and slow every projection write. A later contract migration can drop them. This change leaves them in place.
+Neither release can use the five hourly expression indexes, `cost_uploads_hour_{total,page,kind_total,kind_page}` and `cost_documents_hour_sample`. They took about 450 MiB at benchmark scale and slowed every projection write. Contract migration 51 drops them. Its retirement is recorded against v3.1.0: at benchmark scale, neither v3.1.0 nor this release scanned them on the application role, and the v3.1.0 hourly sample read scanned the table even with the index in place. Migration 51 therefore needs v3.1.0 or later as the supported predecessor. Fresh installations still create the indexes in the original Workspace schema migration, because historical migrations are immutable, and migration 51 then drops them.
 
 ## Migration and rollback
 
 - **Schema.** No schema change is needed. Batching and the hourly predicates are code-only.
-- **Rolling window.** A predecessor applies one upload's delta at a time, and this release applies a combined delta. Both do so under the same Workspace advisory lock and relative to the stored bucket value, so either release can follow the other. Hourly reads use existing columns and indexes.
+- **Rolling window.** A predecessor applies one upload's delta at a time, and this release applies a combined delta. Both do so under the same Workspace advisory lock and relative to the stored bucket value, so either release can follow the other. Hourly reads use existing columns and the day indexes.
 - **Rollback.** Deploy the predecessor. No data repair is needed, because both releases write identical bucket values.
 - **Removing buckets later.** Removal would take four releases:
   1. Expand with typed columns and a covering index, and write them alongside buckets.

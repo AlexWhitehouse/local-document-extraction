@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 import { betterAuth } from "better-auth";
 import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
@@ -7,6 +8,7 @@ import {
   checkPostgres, createApplicationPostgresPool, createPostgresPool, readPostgresApplicationConnectionLimit, withWorkspaceCleanupTransaction,
 } from "./postgresConnection";
 import { readCapturedPostgresMail } from "./postgresCapturedMail";
+import { GO_BRIDGE } from "./goBridgeContract";
 import { runPostgresMigrations, type PostgresMigration } from "./postgresMigrationRunner";
 import { erasePostgresWorkspaceRows } from "./postgresWorkspaceErasure";
 import { postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
@@ -141,6 +143,22 @@ test("managed PostgreSQL uses a Unix socket and supports private test schemas", 
   await fixture.pool.query("CREATE TABLE fixture (id integer)");
   const table = await fixture.pool.query("SELECT table_schema FROM information_schema.tables WHERE table_name = 'fixture'");
   expect(table.rows).toEqual([{ table_schema: expect.stringMatching(/^test_[0-9a-f]+$/) }]);
+});
+
+test("near-limit result parameters reach PostgreSQL over its Unix socket within a short query deadline", async () => {
+  // Saving a near-limit answer sends it twice in one statement: as JSON and as its normalized value.
+  const characters = 2 * GO_BRIDGE.limits.resultBytes;
+  const value = "<td>A&amp;B – é</td>".repeat(Math.ceil(characters / 20)).slice(0, characters);
+  const pool = createPostgresPool(postgresUrl, { max: 1, queryTimeoutMillis: 2_000 });
+
+  try {
+    const { rows } = await pool.query<{ digest: string }>("SELECT md5($1) AS digest", [value]);
+
+    expect(rows).toEqual([{ digest: createHash("md5").update(value).digest("hex") }]);
+    expect((await pool.query<{ ready: number }>("SELECT 1 AS ready")).rows).toEqual([{ ready: 1 }]);
+  } finally {
+    await pool.end();
+  }
 });
 
 test("the PostgreSQL pool respects the machine cap and leaves server headroom", async () => {

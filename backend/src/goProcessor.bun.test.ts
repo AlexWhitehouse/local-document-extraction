@@ -53,6 +53,7 @@ async function fixture(
   let original = new Uint8Array();
   const attachments: string[][] = [];
   let markupBytes = 0;
+  let markupAnswer = "";
 
   const gateway = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     calls++;
@@ -97,17 +98,18 @@ async function fixture(
         ? { status: "resolved", groups: mode === "bad_split" ? [[1], [1]] : [[1], [2]], exclusions: [], reason: "Two documents", evidence: ["Distinct references"] }
         : { results: [{ field_id: "reference", status: "ok", answer: mode === "large_response" ? "R".repeat(64 * 1024) : "TEST", confidence: 1, evidence: "Reference" }] };
 
-    const reply = (content: string, reasoning?: string) => JSON.stringify({
+    const reply = (content: string) => JSON.stringify({
       id: `request-${calls}`, usage: { cost: 0.01, prompt_tokens: 10, completion_tokens: 5 },
-      choices: [{ message: reasoning === undefined ? { content } : { content, reasoning_content: reasoning } }],
+      choices: [{ message: { content } }],
     });
 
     if (mode === "markup_response") {
-      // Reasoning text brings the provider body to just under the result limit.
-      const content = JSON.stringify({ results: [{ field_id: "reference", status: "ok", answer: "<b>A&B</b>", confidence: 1, evidence: "Reference" }] });
+      // The extracted answer itself brings the provider body to just under the result limit.
+      const content = (answer: string) => JSON.stringify({ results: [{ field_id: "reference", status: "ok", answer, confidence: 1, evidence: "Reference" }] });
       const { fill } = bridgeMessages.nearLimit;
-      const size = markupResultBytes - Buffer.byteLength(reply(content, ""));
-      const body = reply(content, fill.repeat(Math.ceil(size / fill.length)).slice(0, size));
+      const size = markupResultBytes - Buffer.byteLength(reply(content("")));
+      markupAnswer = fill.repeat(Math.ceil(size / fill.length)).slice(0, size);
+      const body = reply(content(markupAnswer));
       markupBytes = Buffer.byteLength(body);
 
       return new Response(body, { headers: { "content-type": "application/json" } });
@@ -130,7 +132,7 @@ async function fixture(
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
-    store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls, markupBytes: () => markupBytes,
+    store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls, markupBytes: () => markupBytes, markupAnswer: () => markupAnswer,
     submit: async (packet: boolean, automatic: boolean, run = true) => {
       const document = await PDFDocument.create();
       document.addPage([100, 100]).drawText("FIRST", { x: 5, y: 50, size: 12 });
@@ -440,7 +442,7 @@ test("Go persists large extraction results while preserving accounting", async (
   expect((await f.store.getExtractionJobSummary("document_test"))?.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1 });
 }, 15000);
 
-test("Go delivers a near-limit extraction result full of markup within the callback limit", async () => {
+test("Go delivers and saves a near-limit extraction answer full of markup", async () => {
   await using f = await fixture("markup_response");
 
   await f.submit(false, false);
@@ -448,7 +450,7 @@ test("Go delivers a near-limit extraction result full of markup within the callb
 
   expect(f.markupBytes()).toBe(markupResultBytes);
   expect(job?.status).toBe("completed");
-  expect(job?.results[0]?.answer).toBe("<b>A&B</b>");
+  expect(job?.results[0]?.answer).toBe(f.markupAnswer());
   expect((await f.store.getExtractionJobSummary("document_test"))?.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1 });
   expect(f.calls()).toBe(1);
 }, 60000);
