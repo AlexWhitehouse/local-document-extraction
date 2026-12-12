@@ -33,6 +33,9 @@ import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import { createPostgresSchemaFixture } from "./testing/postgresFixture";
 
 import { requireTestServices } from "./testing/installationObjectStorage";
+import { createWaitFor } from "./testing/waitFor";
+
+const until = createWaitFor({ timeoutMs: 8_000, intervalMs: 25, alwaysProbe: true, acceptFalsy: true });
 
 const configuration = requireTestServices();
 
@@ -64,19 +67,6 @@ test.each(["%75ser", "password", "connectionString", "passfile", "service", "ser
     expect(() => createApplicationPostgresPool(url, "fixture-secret", 1)).toThrow("Put PostgreSQL credentials in the URL authority");
   },
 );
-
-async function until<T>(read: () => Promise<T | null | false>, description: string, timeout = 8_000): Promise<T> {
-  const deadline = Date.now() + timeout;
-
-  do {
-    const value = await read();
-
-    if (value !== null && value !== false) return value;
-    await Bun.sleep(25);
-  } while (Date.now() < deadline);
-
-  throw new Error(`Timed out waiting for ${description}`);
-}
 
 const liveEnvelope = z.object({
   events: z.array(z.object({

@@ -11,6 +11,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "./testSupport/localRuntimeProcess";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({
+  attempts: 100,
+  intervalMs: 25,
+  timeoutMessage: () => "Timed out waiting for local runtime state",
+});
 
 const backendDirectory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -250,20 +257,6 @@ async function fetchJsonObject(url: string, init: RequestInit = {}, expectedStat
   expect(response.status).toBe(expectedStatus);
 
   return readObjectResponse(response);
-}
-
-async function waitFor<T>(read: () => T | Promise<T>): Promise<NonNullable<T>> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const value = await read();
-
-    if (value) {
-      return value;
-    }
-
-    await Bun.sleep(25);
-  }
-
-  throw new Error("Timed out waiting for local runtime state");
 }
 
 type LiveSocket = {

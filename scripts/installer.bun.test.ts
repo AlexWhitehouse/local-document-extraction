@@ -42,6 +42,14 @@ import { join, resolve } from "node:path";
 import { createLocalWorkspaceControl } from "../backend/src/localWorkspaceControl";
 import { createPostgresWorkspaceModelConfigurationStore } from "../backend/src/workspaceModelConfigurationStore";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
+import { createWaitFor } from "../backend/src/testing/waitFor";
+
+const waitForRotationTest = createWaitFor({
+  timeoutMs: 20_000,
+  intervalMs: 100,
+  alwaysProbe: true,
+  timeoutMessage: (description) => `Timed out waiting for ${description}.`,
+});
 
 function installerPool(configuration: string) {
   const values = parseConfigurationValues(configuration);
@@ -1882,19 +1890,6 @@ async function verifyCertificateRenewal(first: ReturnType<typeof joinPaths>, pee
   } finally {
     await database.close();
   }
-}
-
-async function waitForRotationTest<T>(probe: () => Promise<T | false>, description: string): Promise<T> {
-  const deadline = Date.now() + 20_000;
-
-  do {
-    const value = await probe();
-
-    if (value) return value;
-    await Bun.sleep(100);
-  } while (Date.now() < deadline);
-
-  throw new Error(`Timed out waiting for ${description}.`);
 }
 
 async function interruptRotation(machine: ReturnType<typeof joinPaths>, marker: string, args: string[] = []) {
