@@ -1,6 +1,6 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { readJobAdmission } from "./testing/responseFixture";
+import { readJobAdmission, readObjectResponse } from "./testing/responseFixture";
 
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
-import { isJsonObject, isString, parseJson, type JsonObject } from "../../shared/json";
+import { isJsonObject, isString, type JsonObject } from "../../shared/json";
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
@@ -281,16 +281,8 @@ function bucketSettings(endpoint: string, overrides: JsonObject = {}): JsonObjec
   };
 }
 
-async function body(response: Response): Promise<JsonObject> {
-  const value = parseJson(await response.text());
-
-  if (!isJsonObject(value)) throw new Error("Expected a JSON object");
-
-  return value;
-}
-
 async function errorCode(response: Response): Promise<string | undefined> {
-  const error = (await body(response)).error;
+  const error = (await readObjectResponse(response)).error;
 
   return isJsonObject(error) && isString(error.code) ? error.code : undefined;
 }
@@ -302,7 +294,7 @@ test("owners save a tested Workspace bucket; secrets never come back and precond
   const empty = await h.settings();
   expect(empty.status).toBe(200);
   expect(empty.headers.get("etag")).toBeNull();
-  expect(await body(empty)).toEqual({
+  expect(await readObjectResponse(empty)).toEqual({
     workspace_id: WORKSPACE_ID,
     overrides_enabled: true,
     installation_provider: "s3",
@@ -325,7 +317,7 @@ test("owners save a tested Workspace bucket; secrets never come back and precond
   const saved = await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" });
   expect(saved.status).toBe(200);
   expect(saved.headers.get("etag")).toBe('"source-storage-1"');
-  const representation = await body(saved);
+  const representation = await readObjectResponse(saved);
   expect(representation.override).toMatchObject({
     endpoint: tenant.endpoint,
     region: "eu-west-2",
@@ -344,7 +336,7 @@ test("owners save a tested Workspace bucket; secrets never come back and precond
   expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(412);
   expect((await h.settings("", { method: "DELETE", headers: { "if-match": '"source-storage-9"' } })).status).toBe(412);
   expect((await h.settings("", { method: "DELETE", headers: { "if-match": '"source-storage-1"' } })).status).toBe(204);
-  expect((await body(await h.settings())).override).toBeNull();
+  expect((await readObjectResponse(await h.settings())).override).toBeNull();
 });
 
 test("revisions never repeat, so a stale ETag cannot change a bucket saved after its history was pruned", async () => {
@@ -355,7 +347,7 @@ test("revisions never repeat, so a stale ETag cannot change a bucket saved after
   expect((await h.settings("", { method: "DELETE", headers: { "if-match": '"source-storage-1"' } })).status).toBe(204);
   // Nothing was stored there, so the next cleanup forgets the retired bucket entirely.
   await h.cleanupAt(Date.now() + LATER).run();
-  expect(await body(await h.settings())).toMatchObject({ override: null, previous_locations_pending: 0 });
+  expect(await readObjectResponse(await h.settings())).toMatchObject({ override: null, previous_locations_pending: 0 });
 
   const replacement = await h.save(bucketSettings(second.endpoint), { "if-none-match": "*" });
   expect(replacement.headers.get("etag")).toBe('"source-storage-2"');
@@ -372,7 +364,7 @@ test("members cannot read or change storage settings, and the retention summary 
   expect(await errorCode(await save())).toBe("insufficient_workspace_role");
 
   h.workspace.role = "owner";
-  const retention = async () => body(await h.api(`/workspaces/${WORKSPACE_ID}/source-retention`));
+  const retention = async () => readObjectResponse(await h.api(`/workspaces/${WORKSPACE_ID}/source-retention`));
   expect(await retention()).toMatchObject({ storage_configured: true, storage_location: "installation" });
   expect((await save()).status).toBe(200);
   expect(await retention()).toMatchObject({ storage_configured: true, storage_location: "workspace" });
@@ -408,7 +400,7 @@ test("a failed bucket test saves nothing and names the stage that failed", async
   });
 
   expect(tested.status).toBe(422);
-  expect(await body(tested)).toMatchObject({ error: { code: "source_storage_test_failed", stage: "write" } });
+  expect(await readObjectResponse(tested)).toMatchObject({ error: { code: "source_storage_test_failed", stage: "write" } });
 
   const saved = await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" });
   expect(saved.status).toBe(422);
@@ -422,7 +414,7 @@ test("a failed bucket test saves nothing and names the stage that failed", async
     body: JSON.stringify(bucketSettings(tenant.endpoint)),
   });
 
-  expect(await body(passed)).toEqual({ ok: true });
+  expect(await readObjectResponse(passed)).toEqual({ ok: true });
 });
 
 test("link-local and cloud metadata endpoints are refused before any request is signed", async () => {
@@ -508,7 +500,7 @@ test("new originals go to the Workspace bucket, and a new location leaves earlie
 
   expect(moved.status).toBe(200);
   expect(moved.headers.get("etag")).toBe('"source-storage-2"');
-  expect(await body(moved)).toMatchObject({ previous_locations_pending: 1 });
+  expect(await readObjectResponse(moved)).toMatchObject({ previous_locations_pending: 1 });
   const secondJob = await h.submit();
   expect(second.objects.has(await h.retainedKey(secondJob))).toBe(true);
 
@@ -523,7 +515,7 @@ test("new originals go to the Workspace bucket, and a new location leaves earlie
   expect((await h.api(`/jobs/${firstJob}`, { method: "DELETE" })).status).toBe(200);
   await h.cleanupAt(Date.now() + LATER).run();
   expect(first.objects.has(firstKey)).toBe(false);
-  expect(await body(await h.settings())).toMatchObject({ previous_locations_pending: 0 });
+  expect(await readObjectResponse(await h.settings())).toMatchObject({ previous_locations_pending: 0 });
 });
 
 test("an upload that starts before the bucket moves finishes in the bucket it started with", async () => {
@@ -616,7 +608,7 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
     "if-match": '"source-storage-2"',
   });
 
-  expect(await body(corrected)).toMatchObject({ override: { region: "us-west-1", revision: 3 } });
+  expect(await readObjectResponse(corrected)).toMatchObject({ override: { region: "us-west-1", revision: 3 } });
   expect(await h.destinations.current(WORKSPACE_ID)).toMatchObject({ id: destinationId, location: { region: "us-west-1" } });
   expect((await h.api(`/jobs/${jobId}/source`)).status).toBe(200);
   expect(h.createdStores.filter((store) => store.startsWith("tenant-documents:"))).toEqual([
@@ -627,7 +619,7 @@ test("rotating credentials keeps the location and rebuilds its client; unreadabl
   // A different installation key makes existing credentials unavailable.
   process.env.MODEL_CREDENTIAL_KEY = "b2".repeat(32);
   cleanups.push(() => { process.env.MODEL_CREDENTIAL_KEY = "a1".repeat(32); });
-  expect(await body(await h.settings())).toMatchObject({ override: { credential_status: "unavailable" } });
+  expect(await readObjectResponse(await h.settings())).toMatchObject({ override: { credential_status: "unavailable" } });
   expect(
     await errorCode(
       await h.save(bucketSettings(tenant.endpoint, { access_key_id: null, secret_access_key: null }), {
