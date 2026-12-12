@@ -11,7 +11,6 @@ const COMPACT_QUERY = "(max-width: 600px)";
 
 // The one page header: linked breadcrumbs, title, an optional one-line description,
 // actions, and an overflow menu for destructive or rare actions.
-// titleText is the plain-text title for the truncation tooltip when `title` is not a string.
 // breadcrumbs: [{ label, href?, onClick? }]; overflowActions: [{ key, label, onSelect, danger?, disabled?, title? }]
 // compactActions: [{ key, label, onSelect, disabled?, ...buttonProps }] are buttons above 600px and move into the
 // overflow menu at 600px and below.
@@ -20,12 +19,10 @@ export function PageHeader({
   label,
   breadcrumbs = [],
   title,
-  titleText,
   description,
   actions,
   overflowActions = [],
   compactActions = [],
-  children,
 }) {
   const drawer = useContext(ContextDrawerContext);
   const isCompact = useMediaQuery(COMPACT_QUERY);
@@ -33,7 +30,6 @@ export function PageHeader({
   const visibleCompact = compactActions.filter(Boolean);
   const inlineCompact = isCompact ? [] : visibleCompact;
   const menuItems = [...(isCompact ? visibleCompact : []), ...visibleOverflow];
-  const tooltip = titleText ?? (isString(title) ? title : undefined);
   const hasActions = Boolean(actions) || inlineCompact.length > 0 || menuItems.length > 0 || Boolean(drawer);
 
   return (
@@ -55,7 +51,7 @@ export function PageHeader({
           </ol>
         </nav>
       ) : null}
-      <h1 title={tooltip}>{title}</h1>
+      <h1 title={isString(title) ? title : undefined}>{title}</h1>
       {description ? <p className="ui-page-description">{description}</p> : null}
       {hasActions ? (
         <div className="studio-heading-actions">
@@ -78,7 +74,6 @@ export function PageHeader({
           {menuItems.length ? <ActionMenu label="More actions" icon={MoreIcon} size="md" items={menuItems} /> : null}
         </div>
       ) : null}
-      {children}
     </header>
   );
 }

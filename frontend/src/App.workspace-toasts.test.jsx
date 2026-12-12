@@ -2,48 +2,31 @@ import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { App } from "./App.jsx";
+import { COMPLETED_DOCUMENT_CACHE_STORAGE_KEY } from "./lib/completedDocumentCache";
+import {
+  WORKSPACE_STORAGE_KEY,
+  confirmInDialog,
+  deferred,
+  jsonResponse,
+  spyLocalStorage,
+} from "./test/appHarness.js";
 
-const authClientMock = {
-  refetchSession: vi.fn(),
-  signOut: vi.fn(),
-  updateUser: vi.fn(),
-};
-
-const toastMock = {
-  error: vi.fn(),
-  success: vi.fn(),
-  warning: vi.fn(),
-};
+const toastMock = { error: vi.fn(), success: vi.fn(), warning: vi.fn() };
 
 const createAuthClient = () => ({
   useSession: () => ({
-    data: {
-      user: {
-        id: "user_1",
-        name: "Ada Lovelace",
-        email: "ada@example.com",
-      },
-    },
+    data: { user: { id: "user_1", name: "Ada Lovelace", email: "ada@example.com" } },
     isPending: false,
-    refetch: authClientMock.refetchSession,
+    refetch: vi.fn(),
   }),
-  signIn: {
-    email: vi.fn(),
-    social: vi.fn(),
-  },
-  signUp: {
-    email: vi.fn(),
-  },
-  signOut: authClientMock.signOut,
-  updateUser: authClientMock.updateUser,
+  signOut: vi.fn(),
 });
 
-import { App } from "./App.jsx";
-import { COMPLETED_DOCUMENT_CACHE_STORAGE_KEY } from "./lib/completedDocumentCache";
+const renderApp = () => render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
 
 describe("Workspace action toast feedback", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
     installLocalStorage({ workspaceId: "ws_1", workspaceName: "Research Workspace" });
     globalThis.fetch = vi.fn(mockWorkspaceFetch);
   });
@@ -66,7 +49,7 @@ describe("Workspace action toast feedback", () => {
       userWorkspaceInvitations: [],
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       expect(listLink(/Research Workspace/)).toBeTruthy();
@@ -86,7 +69,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     expect(screen.queryByText(/Loading workspace context/)).toBeNull();
     expect(within(screen.getByRole("navigation", { name: "Breadcrumb" })).queryByRole("link")).toBeNull();
@@ -103,7 +86,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     expect(await screen.findByText("Workspaces couldn't be loaded.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
@@ -138,7 +121,7 @@ describe("Workspace action toast feedback", () => {
     // Flush the immediate mocked startup and 403 recovery responses before the
     // expensive accessibility query, which can exhaust waitFor on slower CI.
     await act(async () => {
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
     });
 
     expect(listLink(/Remaining Workspace/)).toBeTruthy();
@@ -177,7 +160,7 @@ describe("Workspace action toast feedback", () => {
     });
 
     window.history.replaceState(null, "", "/workspaces/ws_1");
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       expect(sockets).toHaveLength(1);
@@ -216,19 +199,17 @@ describe("Workspace action toast feedback", () => {
     expect(toastMock.success).not.toHaveBeenCalledWith("Switched to workspace: Remaining Workspace", expect.anything());
   });
 
-  it("generates a one-time visible Workspace API key for owners without persisting the secret", async () => {
+  it("generates a one-time visible Workspace API key that keeps its copy callout until copied, without persisting it", async () => {
     const user = userEvent.setup();
     const generatedKey = "generated-secret-key";
     const writeText = installClipboard();
     routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(await screen.findByRole("button", { name: "Generate API key" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("API key generated", expect.anything());
-    });
+    await expectToast("success", "API key generated");
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(writeText).not.toHaveBeenCalled();
     expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
@@ -240,6 +221,13 @@ describe("Workspace action toast feedback", () => {
     });
     expect(toastMock.success).not.toHaveBeenCalledWith(expect.stringContaining(generatedKey), expect.anything());
     expect(toastMock.error).not.toHaveBeenCalledWith(expect.stringContaining(generatedKey), expect.anything());
+
+    await user.click(screen.getByRole("button", { name: "Copy API key" }));
+
+    expect(writeText).toHaveBeenCalledWith(generatedKey);
+    expect(toastMock.success).toHaveBeenCalledWith("API key copied", expect.anything());
+    expect(screen.queryByText("This key won't be shown again. Copy it now.")).toBeNull();
+    expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
   });
 
   it("confirms and rotates an existing Workspace API key for owners", async () => {
@@ -248,7 +236,7 @@ describe("Workspace action toast feedback", () => {
     const writeText = installClipboard();
     routeApiKeyGeneration({ hasApiKey: true, apiKey: rotatedKey });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     const rotate = await screen.findByRole("button", { name: "Rotate API key" });
     const input = screen.getByRole("textbox", { name: "Workspace API key" });
@@ -259,9 +247,7 @@ describe("Workspace action toast feedback", () => {
     expect(await screen.findByRole("alertdialog", { name: "Rotate the API key?" })).toBeTruthy();
     await confirmInDialog(user, "Rotate key");
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("API key rotated", expect.anything());
-    });
+    await expectToast("success", "API key rotated");
     expect(writeText).not.toHaveBeenCalled();
     expect(input.value).toBe(rotatedKey);
     expect(screen.getByRole("button", { name: "Copy API key" })).toBeTruthy();
@@ -280,13 +266,11 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(await screen.findByRole("button", { name: "Generate API key" }));
 
-    await waitFor(() => {
-      expect(toastMock.error).toHaveBeenCalledWith("Couldn't generate API key.", expect.anything());
-    });
+    await expectToast("error", "Couldn't generate API key.");
     expect(toastMock.error).not.toHaveBeenCalledWith(expect.stringContaining("rotated"), expect.anything());
   });
 
@@ -303,7 +287,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(await screen.findByRole("button", { name: "Generate API key" }));
 
@@ -317,36 +301,12 @@ describe("Workspace action toast feedback", () => {
     expect(await screen.findByRole("button", { name: "Rotate API key" })).toBeTruthy();
   });
 
-  it("keeps the generated key and its copy callout until the key is copied", async () => {
-    const user = userEvent.setup();
-    const generatedKey = "manual-copy-secret-key";
-    const writeText = installClipboard();
-    routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
-
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
-
-    await user.click(await screen.findByRole("button", { name: "Generate API key" }));
-
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("API key generated", expect.anything());
-    });
-    expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
-    expect(screen.getByText("This key won't be shown again. Copy it now.")).toBeTruthy();
-
-    await user.click(screen.getByRole("button", { name: "Copy API key" }));
-
-    expect(writeText).toHaveBeenCalledWith(generatedKey);
-    expect(toastMock.success).toHaveBeenCalledWith("API key copied", expect.anything());
-    expect(screen.queryByText("This key won't be shown again. Copy it now.")).toBeNull();
-    expect(screen.getByDisplayValue(generatedKey)).toBeTruthy();
-  });
-
   it("clears a generated key once you leave the Workspace page", async () => {
     const user = userEvent.setup();
     const generatedKey = "generated-key";
     routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(await screen.findByRole("button", { name: "Generate API key" }));
     expect(await screen.findByDisplayValue(generatedKey)).toBeTruthy();
@@ -363,14 +323,12 @@ describe("Workspace action toast feedback", () => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
     routeApiKeyGeneration({ hasApiKey: false, apiKey: generatedKey });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(await screen.findByRole("button", { name: "Generate API key" }));
     await user.click(await screen.findByRole("button", { name: "Copy API key" }));
 
-    await waitFor(() => {
-      expect(toastMock.error).toHaveBeenCalledWith("Couldn't copy. Select the text and copy it manually.", expect.anything());
-    });
+    await expectToast("error", "Couldn't copy. Select the text and copy it manually.");
     expect(screen.getByText("This key won't be shown again. Copy it now.")).toBeTruthy();
   });
 
@@ -379,7 +337,7 @@ describe("Workspace action toast feedback", () => {
       if (url.endsWith("/workspaces")) return workspaceList(workspace({ role: "member" }));
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     expect(await screen.findByLabelText("Workspace API key")).toBeTruthy();
     expect(screen.queryByText("Generate a key to call the API.")).toBeNull();
@@ -410,13 +368,11 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Create workspace" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Workspace created: New Workspace", expect.anything());
-    });
+    await expectToast("success", "Workspace created: New Workspace");
     await waitFor(() => {
       expect(listLink(/New Workspace/).className).toContain("active");
     });
@@ -439,7 +395,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Documents/));
     expect(await screen.findByRole("heading", { name: "invoice.pdf" })).toBeTruthy();
@@ -449,9 +405,7 @@ describe("Workspace action toast feedback", () => {
     await user.type(screen.getByLabelText("Workspace name"), " Clinical Workspace ");
     await user.click(screen.getByRole("button", { name: "Save name" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Workspace renamed: Clinical Workspace", expect.anything());
-    });
+    await expectToast("success", "Workspace renamed: Clinical Workspace");
     expect(screen.getByLabelText("Workspace name").value).toBe("Clinical Workspace");
     expect(screen.getByRole("link", { name: "Documents1" })).toBeTruthy();
 
@@ -478,16 +432,14 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await screen.findAllByRole("link", { name: /Research Workspace/ });
 
     await chooseMoreAction(user, "Leave workspace");
     await confirmInDialog(user, "Leave workspace");
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Workspace left. A personal workspace was created to replace it.", expect.anything());
-    });
+    await expectToast("success", "Workspace left. A personal workspace was created to replace it.");
   });
 
   describe("accounts that can't create workspaces", () => {
@@ -498,7 +450,7 @@ describe("Workspace action toast feedback", () => {
         if (url.endsWith("/workspaces")) return restricted(workspace({ role: "member" }));
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       await screen.findAllByRole("link", { name: /Research Workspace/ });
       expect(screen.queryByRole("button", { name: "Create workspace" })).toBeNull();
@@ -510,7 +462,7 @@ describe("Workspace action toast feedback", () => {
         if (url.endsWith("/workspaces")) return restricted(workspace({ role: "member" }));
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       await screen.findAllByRole("link", { name: /Research Workspace/ });
       await user.click(screen.getByRole("button", { name: "More actions" }));
@@ -548,7 +500,7 @@ describe("Workspace action toast feedback", () => {
         }
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       await screen.findAllByRole("link", { name: /Clinical Workspace/ });
       await chooseMoreAction(user, "Leave workspace");
@@ -578,16 +530,11 @@ describe("Workspace action toast feedback", () => {
         }
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       await user.click(await screen.findByRole("button", { name: "Create workspace" }));
 
-      await waitFor(() =>
-        expect(toastMock.error).toHaveBeenCalledWith(
-          "Couldn't create workspace. Your account can't create workspaces.",
-          expect.anything(),
-        ),
-      );
+      await expectToast("error", "Couldn't create workspace. Your account can't create workspaces.");
       expect(screen.queryByRole("button", { name: "Create workspace" })).toBeNull();
     });
   });
@@ -608,7 +555,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await screen.findAllByRole("link", { name: /Research Workspace/ });
 
@@ -618,15 +565,13 @@ describe("Workspace action toast feedback", () => {
     ).toBeTruthy();
     await confirmInDialog(user, "Delete workspace");
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Workspace deleted", expect.anything());
-    });
+    await expectToast("success", "Workspace deleted");
     expect(await screen.findAllByRole("link", { name: /Remaining Workspace/ })).toBeTruthy();
   });
 
   it("stays quiet when Workspace deletion confirmation is cancelled", async () => {
     const user = userEvent.setup();
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await screen.findAllByRole("link", { name: /Research Workspace/ });
 
@@ -636,17 +581,8 @@ describe("Workspace action toast feedback", () => {
     expectNoToasts();
   });
 
-  it("does not toast for background Workspace listing and refresh", async () => {
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
-
-    await waitFor(() => {
-      expect(globalThis.fetch).toHaveBeenCalledWith("/v1/workspaces", expect.objectContaining({ method: "GET" }));
-    });
-    expectNoToasts();
-  });
-
-  it("uses the signed-in session and accepted Workspace context for product requests", async () => {
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+  it("uses the signed-in session and accepted Workspace context for product requests, without toasts", async () => {
+    renderApp();
 
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith("/v1/templates", expect.objectContaining({ method: "GET" }));
@@ -660,6 +596,7 @@ describe("Workspace action toast feedback", () => {
 
     expect(headers.get("x-workspace-id")).toBe("ws_1");
     expect(headers.has("Authorization")).toBe(false);
+    expectNoToasts();
   });
 
   it("clears visible Document data immediately when switching accepted Workspaces", async () => {
@@ -677,7 +614,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Documents/));
     expect(await screen.findByRole("heading", { name: "research.pdf" })).toBeTruthy();
@@ -710,7 +647,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     expect(await screen.findByText("Grace Hopper")).toBeTruthy();
     await user.click(await screen.findByRole("link", { name: /Clinical Workspace/ }));
@@ -733,7 +670,7 @@ describe("Workspace action toast feedback", () => {
   it("does not send product requests with a synthetic fallback Workspace ID", async () => {
     installLocalStorage({ apiKey: "imgx_live_legacy_key" });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith("/v1/workspaces", expect.objectContaining({ method: "GET" }));
@@ -753,7 +690,7 @@ describe("Workspace action toast feedback", () => {
   describe("Workspace invitations", () => {
     async function inviteTeammate(email) {
       const user = userEvent.setup();
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
       await user.click(screen.getByRole("button", { name: "Invite user" }));
 
       if (email) await user.type(screen.getByLabelText("Invite email"), email);
@@ -778,9 +715,7 @@ describe("Workspace action toast feedback", () => {
 
       await inviteTeammate("grace@example.com");
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Invitation created: grace@example.com", expect.anything());
-      });
+      await expectToast("success", "Invitation created: grace@example.com");
       // An older server returns no invite link, so there is nothing to share.
       expect(screen.queryByRole("textbox", { name: /Invite link/ })).toBeNull();
     });
@@ -799,9 +734,7 @@ describe("Workspace action toast feedback", () => {
 
       await inviteTeammate("grace@example.com");
 
-      await waitFor(() =>
-        expect(toastMock.success).toHaveBeenCalledWith("Invitation emailed to grace@example.com", expect.anything()),
-      );
+      await expectToast("success", "Invitation emailed to grace@example.com");
       const link = screen.getByRole("textbox", { name: "Invite link for grace@example.com" });
       expect(link.value).toBe(INVITE_URL);
       expect(link.readOnly).toBe(true);
@@ -844,7 +777,7 @@ describe("Workspace action toast feedback", () => {
 
       await inviteTeammate("grace@example.com");
 
-      await waitFor(() => expect(toastMock[severity]).toHaveBeenCalledWith(toastMessage, expect.anything()));
+      await expectToast(severity, toastMessage);
       expect(screen.getByText(note)).toBeTruthy();
       expect(screen.getByRole("textbox", { name: "Invite link for grace@example.com" }).value).toBe(INVITE_URL);
       expect(screen.getByLabelText("Invite email").value).toBe("");
@@ -884,7 +817,7 @@ describe("Workspace action toast feedback", () => {
         const user = userEvent.setup();
         const writeText = installClipboard();
         routeInvitationRows();
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
 
         const row = await findRow();
         expect(within(row).getByText("Pending")).toBeTruthy();
@@ -913,19 +846,14 @@ describe("Workspace action toast feedback", () => {
 
           return fetchImplementation(input, options);
         });
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
 
         const row = await findRow();
         expect(within(row).getByText("Expired")).toBeTruthy();
         expect(within(row).getByText(/Resend to renew it$/)).toBeTruthy();
         await userEvent.setup().click(within(row).getByRole("button", { name: "Resend email to grace@example.com" }));
 
-        await waitFor(() =>
-          expect(toastMock.success).toHaveBeenCalledWith(
-            "Invitation emailed again to grace@example.com. It now expires in 7 days.",
-            expect.anything(),
-          ),
-        );
+        await expectToast("success", "Invitation emailed again to grace@example.com. It now expires in 7 days.");
         expect(resendBody).toEqual({ action: "resend" });
 
         const renewedRow = await findRow();
@@ -938,7 +866,7 @@ describe("Workspace action toast feedback", () => {
 
       it("keeps Resend closed and says why when no resends are left", async () => {
         routeInvitationRows({ email_resends_remaining: 0 });
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
 
         const resend = within(await findRow()).getByRole("button", { name: "Resend email to grace@example.com" });
         expect(resend.disabled).toBe(true);
@@ -960,18 +888,13 @@ describe("Workspace action toast feedback", () => {
             { status: 429 },
           ),
         );
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
 
         await userEvent
           .setup()
           .click(within(await findRow()).getByRole("button", { name: "Resend email to grace@example.com" }));
 
-        await waitFor(() =>
-          expect(toastMock.error).toHaveBeenCalledWith(
-            "Couldn't resend the email to grace@example.com. Try again in 9 minutes.",
-            expect.anything(),
-          ),
-        );
+        await expectToast("error", "Couldn't resend the email to grace@example.com. Try again in 9 minutes.");
         const resend = within(await findRow()).getByRole("button", { name: "Resend email to grace@example.com" });
         expect(resend.disabled).toBe(true);
         expect(document.getElementById(resend.getAttribute("aria-describedby")).textContent).toMatch(/Resend from /);
@@ -984,18 +907,13 @@ describe("Workspace action toast feedback", () => {
             { status: 429 },
           ),
         );
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
 
         await userEvent
           .setup()
           .click(within(await findRow()).getByRole("button", { name: "Resend email to grace@example.com" }));
 
-        await waitFor(() =>
-          expect(toastMock.error).toHaveBeenCalledWith(
-            "Couldn't resend the email to grace@example.com. It has no resends left, so share the invite link.",
-            expect.anything(),
-          ),
-        );
+        await expectToast("error", "Couldn't resend the email to grace@example.com. It has no resends left, so share the invite link.");
         expect(within(await findRow()).getByText(/No resends left$/)).toBeTruthy();
       });
     });
@@ -1017,7 +935,7 @@ describe("Workspace action toast feedback", () => {
 
     it("rejects a malformed invite email inline on blur", async () => {
       const user = userEvent.setup();
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
       await user.click(screen.getByRole("button", { name: "Invite user" }));
 
       await user.type(screen.getByLabelText("Invite email"), "grace@example");
@@ -1025,7 +943,6 @@ describe("Workspace action toast feedback", () => {
 
       expect(screen.getByText("Enter an email address like name@example.com.")).toBeTruthy();
       expect(toastMock.error).not.toHaveBeenCalled();
-
     });
 
     it("shows a failure toast and keeps the email when creating a Workspace invitation fails", async () => {
@@ -1033,9 +950,7 @@ describe("Workspace action toast feedback", () => {
 
       await inviteTeammate("grace@example.com");
 
-      await waitFor(() =>
-        expect(toastMock.error).toHaveBeenCalledWith("Couldn't invite grace@example.com.", expect.anything()),
-      );
+      await expectToast("error", "Couldn't invite grace@example.com.");
       expect(toastMock.error.mock.calls[0][0]).not.toContain("Database");
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.getByLabelText("Invite email").value).toBe("grace@example.com");
@@ -1053,7 +968,7 @@ describe("Workspace action toast feedback", () => {
 
     async function cancelInvitation(confirmName = "Cancel invitation") {
       const user = userEvent.setup();
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
       await user.click(await screen.findByRole("button", { name: "Cancel invitation for grace@example.com" }));
       await confirmInDialog(user, confirmName);
 
@@ -1065,9 +980,7 @@ describe("Workspace action toast feedback", () => {
 
       await cancelInvitation();
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Invitation cancelled: grace@example.com", expect.anything());
-      });
+      await expectToast("success", "Invitation cancelled: grace@example.com");
     });
 
     it("stays quiet when cancelling a Workspace invitation confirmation is cancelled", async () => {
@@ -1094,106 +1007,47 @@ describe("Workspace action toast feedback", () => {
       await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     });
 
-    it("confirms accepting a Workspace invitation", async () => {
-      const user = userEvent.setup();
-      let accepted = false;
-      routeFetch((url, method) => {
-        if (url.endsWith("/invitations/inv_1/accept") && method === "POST") {
-          accepted = true;
-
-          return jsonResponse({ workspace_id: "ws_invited" });
-        }
-
-        if (url.endsWith("/invitations") && method === "GET") {
-          return jsonResponse({ invitations: accepted ? [] : [pendingUserWorkspaceInvitation()] });
-        }
-
-        if (url.endsWith("/workspaces")) {
-          return workspaceList(
-            accepted
-              ? workspace({
-                  id: "ws_invited",
-                  name: "Clinical Workspace",
-                  role: "member",
-                  created_at: "2026-01-02T00:00:00.000Z",
-                })
-              : workspace(),
-          );
-        }
-      });
-
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
-
-      await user.click(await screen.findByRole("link", { name: /Clinical Workspace/ }));
-      await user.click(await screen.findByRole("button", { name: "Accept invitation" }));
-
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Invitation accepted", expect.anything());
-      });
-    });
-
-    it("confirms declining a Workspace invitation", async () => {
-      const user = userEvent.setup();
-      let declined = false;
-      routeFetch((url, method) => {
-        if (url.endsWith("/invitations/inv_1/decline") && method === "POST") {
-          declined = true;
-
-          return jsonResponse({ declined: true });
-        }
-
-        if (url.endsWith("/invitations") && method === "GET") {
-          return jsonResponse({ invitations: declined ? [] : [pendingUserWorkspaceInvitation()] });
-        }
-      });
-
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
-
-      await user.click(await screen.findByRole("link", { name: /Clinical Workspace/ }));
-      await user.click(await screen.findByRole("button", { name: "Decline invitation" }));
-
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Invitation declined", expect.anything());
-      });
-    });
-
     it.each([
+      ["accept", "Accept invitation", 200, "success", "Invitation accepted"],
+      ["decline", "Decline invitation", 200, "success", "Invitation declined"],
       [
         "accept",
         "Accept invitation",
         409,
+        "error",
         "Couldn't accept invitation. This changed since you opened it. Reload and try again.",
       ],
-      [
-        "decline",
-        "Decline invitation",
-        403,
-        "Couldn't decline invitation. You don't have permission to do that.",
-      ],
-    ])(
-      "shows friendly failure copy when a Workspace invitation %s fails",
-      async (action, buttonName, status, message) => {
-        const user = userEvent.setup();
-        routeFetch((url, method) => {
-          if (url.endsWith(`/invitations/inv_1/${action}`) && method === "POST") {
-            return jsonResponse({ error: "policy detail" }, { status });
-          }
+      ["decline", "Decline invitation", 403, "error", "Couldn't decline invitation. You don't have permission to do that."],
+    ])("reports a Workspace invitation %s answered with HTTP %i", async (action, buttonName, status, kind, message) => {
+      const user = userEvent.setup();
+      let answered = false;
+      routeFetch((url, method) => {
+        if (url.endsWith(`/invitations/inv_1/${action}`) && method === "POST") {
+          if (status !== 200) return jsonResponse({ error: "policy detail" }, { status });
 
-          if (url.endsWith("/invitations") && method === "GET") {
-            return jsonResponse({ invitations: [pendingUserWorkspaceInvitation()] });
-          }
-        });
+          answered = true;
 
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+          return jsonResponse(action === "accept" ? { workspace_id: "ws_invited" } : { declined: true });
+        }
 
-        await user.click(await screen.findByRole("link", { name: /Clinical Workspace/ }));
-        await user.click(await screen.findByRole("button", { name: buttonName }));
+        if (url.endsWith("/invitations") && method === "GET") {
+          return jsonResponse({ invitations: answered ? [] : [pendingUserWorkspaceInvitation()] });
+        }
 
-        await waitFor(() => {
-          expect(toastMock.error).toHaveBeenCalledWith(message, expect.anything());
-        });
-      },
-    );
+        if (url.endsWith("/workspaces") && answered && action === "accept") {
+          return workspaceList(
+            workspace({ id: "ws_invited", name: "Clinical Workspace", role: "member", created_at: "2026-01-02T00:00:00.000Z" }),
+          );
+        }
+      });
+
+      renderApp();
+
+      await user.click(await screen.findByRole("link", { name: /Clinical Workspace/ }));
+      await user.click(await screen.findByRole("button", { name: buttonName }));
+
+      await expectToast(kind, message);
+    });
   });
 
   describe("Workspace member actions", () => {
@@ -1215,7 +1069,7 @@ describe("Workspace action toast feedback", () => {
         }
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       const members = within(await screen.findByRole("region", { name: "Members list" }));
       const editButtons = members.queryAllByRole("button", { name: /^Edit / });
@@ -1242,7 +1096,7 @@ describe("Workspace action toast feedback", () => {
 
     async function openMemberModal() {
       const user = userEvent.setup();
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
       await user.click(await screen.findByRole("button", { name: "Edit Grace Hopper" }));
 
       return user;
@@ -1269,9 +1123,7 @@ describe("Workspace action toast feedback", () => {
       await user.click(await screen.findByRole("button", { name: actionName }));
       await confirmInDialog(user, confirmName);
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith(message, expect.anything());
-      });
+      await expectToast("success", message);
       expect(screen.queryByRole("dialog", { name: "Manage user" })).toBeNull();
     });
 
@@ -1280,9 +1132,7 @@ describe("Workspace action toast feedback", () => {
 
       await applyMemberAction("Make admin");
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Member made admin: Grace Hopper", expect.anything());
-      });
+      await expectToast("success", "Member made admin: Grace Hopper");
     });
 
     describe("demoting an admin", () => {
@@ -1319,9 +1169,7 @@ describe("Workspace action toast feedback", () => {
 
         await confirmInDialog(user, "Make member");
 
-        await waitFor(() => {
-          expect(toastMock.success).toHaveBeenCalledWith("Admin made member: Grace Hopper", expect.anything());
-        });
+        await expectToast("success", "Admin made member: Grace Hopper");
         expect(JSON.parse(memberMutationCalls()[0][1].body)).toEqual({ action: "make_member" });
         expect(screen.queryByRole("dialog", { name: "Manage user" })).toBeNull();
       });
@@ -1426,12 +1274,7 @@ describe("Workspace action toast feedback", () => {
 
       await applyMemberAction("Make admin");
 
-      await waitFor(() => {
-        expect(toastMock.error).toHaveBeenCalledWith(
-          "Couldn't make Grace Hopper an admin. You don't have permission to do that.",
-          expect.anything(),
-        );
-      });
+      await expectToast("error", "Couldn't make Grace Hopper an admin. You don't have permission to do that.");
     });
 
     it("reports a completed member action as successful even when the background refresh fails", async () => {
@@ -1451,9 +1294,7 @@ describe("Workspace action toast feedback", () => {
 
       await applyMemberAction("Make admin");
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Member made admin: Grace Hopper", expect.anything());
-      });
+      await expectToast("success", "Member made admin: Grace Hopper");
       expect(toastMock.error).not.toHaveBeenCalled();
     });
   });
@@ -1467,21 +1308,16 @@ describe("Workspace action toast feedback", () => {
       });
     }
 
-    it("counts members with pluralised wording", async () => {
-      routeUsers([workspaceMember()]);
+    it.each([
+      [[workspaceMember()], "1 member"],
+      [[workspaceMember(), workspaceMember({ user_id: "user_3", name: "Alan Turing" })], "2 members"],
+    ])("counts members with pluralised wording (%#)", async (users, count) => {
+      routeUsers(users);
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
-      expect(await screen.findByText("1 member")).toBeTruthy();
+      expect(await screen.findByText(count)).toBeTruthy();
       expect(screen.queryByText(/Access is managed/)).toBeNull();
-    });
-
-    it("pluralises the member count for several members", async () => {
-      routeUsers([workspaceMember(), workspaceMember({ user_id: "user_3", name: "Alan Turing" })]);
-
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
-
-      expect(await screen.findByText("2 members")).toBeTruthy();
     });
 
     it("shows a retry instead of an empty member list when loading fails", async () => {
@@ -1496,7 +1332,7 @@ describe("Workspace action toast feedback", () => {
         }
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       expect(await screen.findByRole("button", { name: "Try again" })).toBeTruthy();
       expect(screen.queryByText("No members found.")).toBeNull();
@@ -1524,7 +1360,7 @@ describe("Workspace action toast feedback", () => {
         }
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       expect(await screen.findByRole("heading", { name: "Pending invitations" })).toBeTruthy();
       expect(screen.queryByText("No pending invitations.")).toBeNull();
@@ -1538,7 +1374,7 @@ describe("Workspace action toast feedback", () => {
     it("hides the Joined label when a member has no join date", async () => {
       routeUsers([workspaceMember({ created_at: null })]);
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       expect(await screen.findByText("Grace Hopper")).toBeTruthy();
       expect(screen.queryByText(/Joined/)).toBeNull();
@@ -1554,14 +1390,12 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await user.click(screen.getByRole("button", { name: "Save new template" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Template saved: Invoice Template", expect.anything());
-    });
+    await expectToast("success", "Template saved: Invoice Template");
   });
 
   it("keeps existing template save disabled until the loaded template changes", async () => {
@@ -1574,7 +1408,7 @@ describe("Workspace action toast feedback", () => {
       }),
     );
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
 
@@ -1588,15 +1422,13 @@ describe("Workspace action toast feedback", () => {
 
     await user.click(saveButton);
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Template saved: Updated Discharge Summary", expect.anything());
-    });
+    await expectToast("success", "Template saved: Updated Discharge Summary");
   });
 
   it("shows a validation toast for invalid template drafts without toasting draft-only edits", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await user.click(screen.getByRole("button", { name: "Add field" }));
@@ -1605,9 +1437,7 @@ describe("Workspace action toast feedback", () => {
 
     await user.click(screen.getByRole("button", { name: "Save new template" }));
 
-    await waitFor(() => {
-      expect(toastMock.error).toHaveBeenCalledWith("Template draft is incomplete. Fix required fields before saving.", expect.anything());
-    });
+    await expectToast("error", "Template draft is incomplete. Fix required fields before saving.");
   });
 
   it("confirms deleting a template and stays quiet when deletion is cancelled", async () => {
@@ -1620,7 +1450,7 @@ describe("Workspace action toast feedback", () => {
       }),
     );
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await screen.findByRole("button", { name: "Save changes" });
@@ -1635,15 +1465,13 @@ describe("Workspace action toast feedback", () => {
     const confirmDialogEl = await screen.findByRole("alertdialog", { name: 'Delete "Delete Me"?' });
     await user.click(within(confirmDialogEl).getByRole("button", { name: "Delete template" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Template deleted: Delete Me", expect.anything());
-    });
+    await expectToast("success", "Template deleted: Delete Me");
   });
 
   it("shows template JSON validation blockers inline without a toast", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await chooseMoreAction(user, "View JSON");
@@ -1662,7 +1490,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await chooseMoreAction(user, "View JSON");
@@ -1671,9 +1499,7 @@ describe("Workspace action toast feedback", () => {
     });
     await user.click(screen.getByRole("button", { name: "Save JSON" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Template saved: Imported Template", expect.anything());
-    });
+    await expectToast("success", "Template saved: Imported Template");
   });
 
   it("toasts template JSON clipboard copy success and failure", async () => {
@@ -1681,24 +1507,17 @@ describe("Workspace action toast feedback", () => {
     const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Denied"));
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Templates/i));
     await chooseMoreAction(user, "View JSON");
     await user.click(screen.getByRole("button", { name: "Copy template JSON" }));
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Template JSON copied", expect.anything());
-    });
+    await expectToast("success", "Template JSON copied");
 
     await user.click(screen.getByRole("button", { name: "Copy template JSON" }));
 
-    await waitFor(() => {
-      expect(toastMock.error).toHaveBeenCalledWith(
-        "Couldn't copy. Select the text and copy it manually.",
-        expect.anything(),
-      );
-    });
+    await expectToast("error", "Couldn't copy. Select the text and copy it manually.");
   });
 
   it("confirms a single document upload was queued", async () => {
@@ -1721,13 +1540,11 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    const { container } = render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    const { container } = renderApp();
 
     await uploadFiles(user, container, [new File(["invoice"], "invoice.pdf", { type: "application/pdf" })]);
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("1 document queued", expect.anything());
-    });
+    await expectToast("success", "1 document queued");
     expect(extractFormData.get("document")).toBeInstanceOf(File);
     expect(extractFormData.has("image")).toBe(false);
     expect(extractFormData.has("file")).toBe(false);
@@ -1742,7 +1559,7 @@ describe("Workspace action toast feedback", () => {
   it("describes accepted files in the upload drop zone", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(screen.getAllByRole("button", { name: "Upload documents" })[0]);
 
@@ -1772,16 +1589,14 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    const { container } = render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    const { container } = renderApp();
 
     await uploadFiles(user, container, [
       new File(["invoice"], "invoice.pdf", { type: "application/pdf" }),
       new File(["receipt"], "receipt.pdf", { type: "application/pdf" }),
     ]);
 
-    await waitFor(() => {
-      expect(toastMock.error).toHaveBeenCalledWith("1 document queued. Couldn't queue 1.", expect.anything());
-    });
+    await expectToast("error", "1 document queued. Couldn't queue 1.");
     expect(toastMock.error).toHaveBeenCalledTimes(1);
     expect(screen.getByText("receipt.pdf")).toBeTruthy();
     expect(screen.getByText("Couldn't queue this document. Try again.")).toBeTruthy();
@@ -1803,7 +1618,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       expect(timeoutSpy.mock.calls.some(([, delay]) => delay >= 5000 && delay <= 6000)).toBe(true);
@@ -1828,7 +1643,7 @@ describe("Workspace action toast feedback", () => {
       if (url.endsWith("/jobs/job_legacy_unknown_1")) return jsonResponse(legacyJob);
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith(
@@ -1854,7 +1669,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await waitFor(() => {
       const cacheWrite = window.localStorage.setItem.mock.calls.find(
@@ -1885,7 +1700,7 @@ describe("Workspace action toast feedback", () => {
       if (url.endsWith("/jobs/job_completed_1")) return new Promise(() => {});
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await userEvent.click(await screen.findByRole("link", { name: /Documents/ }));
 
@@ -1921,7 +1736,7 @@ describe("Workspace action toast feedback", () => {
       });
 
       await act(async () => {
-        render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+        renderApp();
       });
       await act(async () => {
         fireEvent.click(navLink(/Documents/));
@@ -1970,7 +1785,7 @@ describe("Workspace action toast feedback", () => {
         if (url.endsWith("/jobs/job_failed_1") && method === "DELETE") return deleteResponse;
       });
 
-      render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+      renderApp();
 
       await user.click(navLink(/Documents/));
       await chooseMoreAction(user, "Delete document");
@@ -1980,18 +1795,14 @@ describe("Workspace action toast feedback", () => {
     it("confirms deleting a document", async () => {
       await deleteOpenDocument(jsonResponse({ deleted: true, job_id: "job_failed_1" }));
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Document deleted: invoice.pdf", expect.anything());
-      });
+      await expectToast("success", "Document deleted: invoice.pdf");
       expect(screen.queryByText("job_failed_1")).toBeNull();
     });
 
     it("treats delete 404 cleanup as already removed", async () => {
       await deleteOpenDocument(jsonResponse({ error: "already gone" }, { status: 404 }));
 
-      await waitFor(() => {
-        expect(toastMock.success).toHaveBeenCalledWith("Document already deleted: invoice.pdf", expect.anything());
-      });
+      await expectToast("success", "Document already deleted: invoice.pdf");
       expect(screen.queryByText("job_failed_1")).toBeNull();
     });
 
@@ -2021,7 +1832,7 @@ describe("Workspace action toast feedback", () => {
       }
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Documents/));
     // Ticking one row brings up the selection bar; Ctrl+A in the list ticks the rest.
@@ -2032,9 +1843,7 @@ describe("Workspace action toast feedback", () => {
     expect(await screen.findByRole("alertdialog", { name: "Delete 2 selected documents?" })).toBeTruthy();
     await confirmInDialog(user, "Delete 2 documents");
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith("Deleted 2 documents", expect.anything());
-    });
+    await expectToast("success", "Deleted 2 documents");
     expect(deletedDocumentIds.sort()).toEqual(["job_failed_1", "job_failed_2"]);
     expect(screen.queryByRole("checkbox", { name: "Select document job_failed_1" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: "Select document job_failed_2" })).toBeNull();
@@ -2057,7 +1866,7 @@ describe("Workspace action toast feedback", () => {
       if (url.endsWith("/jobs/job_completed_1")) return jsonResponse(completedDocument());
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
     await user.click(navLink(/Documents/));
     await screen.findByRole("checkbox", { name: "Select document job_completed_1" });
     await user.click(screen.getByRole("button", { name: "Export", exact: true }));
@@ -2101,7 +1910,7 @@ describe("Workspace action toast feedback", () => {
     });
     const checkbox = (id) => screen.getByRole("checkbox", { name: `Select document ${id}` });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Documents/));
     await user.click(await screen.findByRole("checkbox", { name: "Select document job_completed_1" }));
@@ -2132,12 +1941,7 @@ describe("Workspace action toast feedback", () => {
       await exportResponse.promise;
     });
 
-    await waitFor(() => {
-      expect(toastMock.success).toHaveBeenCalledWith(
-        "Exported 2 documents. Skipped 1 that can't be exported.",
-        expect.anything(),
-      );
-    });
+    await expectToast("success", "Exported 2 documents. Skipped 1 that can't be exported.");
     expect(downloaded).toEqual({
       href: "blob:job-export",
       filename: "research-workspace-job-export-2026-08-16-1430.xlsx",
@@ -2160,7 +1964,7 @@ describe("Workspace action toast feedback", () => {
       if (url.endsWith("/jobs?group_packets=true") && method === "GET") return jobList(failedDocument());
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp();
 
     await user.click(navLink(/Documents/));
     await waitFor(() => {
@@ -2170,21 +1974,12 @@ describe("Workspace action toast feedback", () => {
   });
 });
 
-function installLocalStorage(initialValue, extraEntries = {}) {
-  const storage = new Map([
-    ["documentextraction.workspace.v1", JSON.stringify(initialValue)],
-    ...Object.entries(extraEntries),
-  ]);
+function installLocalStorage(preference, extraEntries = {}) {
+  spyLocalStorage({ [WORKSPACE_STORAGE_KEY]: JSON.stringify(preference), ...extraEntries });
+}
 
-  Object.defineProperty(window, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: vi.fn((key) => storage.get(key) ?? null),
-      setItem: vi.fn((key, value) => storage.set(key, String(value))),
-      removeItem: vi.fn((key) => storage.delete(key)),
-      clear: vi.fn(() => storage.clear()),
-    },
-  });
+async function expectToast(kind, message) {
+  await waitFor(() => expect(toastMock[kind]).toHaveBeenCalledWith(message, expect.anything()));
 }
 
 function lastStoredWorkspacePreference() {
@@ -2219,8 +2014,6 @@ function stubObjectUrls(url) {
   return { createObjectURL, revokeObjectURL };
 }
 
-// Confirmations render as an in-app alertdialog; the action button is scoped to the newest one,
-// so a dialog left open by an earlier test can't be matched.
 // Destructive and rare page actions sit in the "More actions" menu.
 async function chooseMoreAction(user, name) {
   await user.click(screen.getByRole("button", { name: "More actions" }));
@@ -2244,12 +2037,6 @@ function listLink(name) {
   return screen.getAllByRole("link", { name })[0];
 }
 
-async function confirmInDialog(user, buttonName) {
-  const dialog = (await screen.findAllByRole("alertdialog")).at(-1);
-
-  await user.click(within(dialog).getByRole("button", { name: buttonName }));
-}
-
 function expectNoToasts() {
   expect(toastMock.success).not.toHaveBeenCalled();
   expect(toastMock.error).not.toHaveBeenCalled();
@@ -2261,16 +2048,6 @@ async function uploadFiles(user, container, files) {
   await user.click(
     within(screen.getByRole("dialog", { name: "Upload documents" })).getByRole("button", { name: "Upload documents" }),
   );
-}
-
-function deferred() {
-  let resolve;
-
-  const promise = new Promise((next) => {
-    resolve = next;
-  });
-
-  return { promise, resolve };
 }
 
 // Handles the routes a test cares about; anything the handler leaves
@@ -2459,12 +2236,4 @@ function completedDocument(overrides = {}) {
     results: [],
     ...overrides,
   };
-}
-
-function jsonResponse(body, init = {}) {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
 }

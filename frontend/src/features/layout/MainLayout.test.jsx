@@ -5,24 +5,32 @@ import { MainLayout } from "./MainLayout.jsx";
 import { PageHeader } from "../ui/PageHeader.jsx";
 import { ContextSidebar } from "../context/ContextSidebar.jsx";
 
-function renderLayout() {
-  return render(
+function renderLayout(props = {}, children = <p>Page</p>) {
+  const onNavigate = vi.fn();
+  const onUploadDocument = vi.fn();
+
+  const view = render(
     <MainLayout
       activePage="documents"
-      counts={{ workspace: 2, templates: 3, documents: 4 }}
-      onNavigate={() => {}}
-      onUploadDocument={() => {}}
+      counts={{}}
+      onNavigate={onNavigate}
+      onUploadDocument={onUploadDocument}
       profileSlot={null}
       contextSidebar={null}
+      {...props}
     >
-      <input aria-label="Page field" />
+      {children}
     </MainLayout>,
   );
+
+  return { ...view, onNavigate, onUploadDocument };
 }
+
+const renderWithField = () => renderLayout({ counts: { workspace: 2, templates: 3, documents: 4 } }, <input aria-label="Page field" />);
 
 describe("MainLayout sidebar collapse", () => {
   it("collapses to the icon rail, keeps labelled controls, and remembers the choice", () => {
-    const { container, unmount } = renderLayout();
+    const { container, unmount } = renderWithField();
     const frame = container.querySelector(".app-frame");
     expect(frame.classList.contains("sidebar-collapsed")).toBe(false);
 
@@ -35,13 +43,15 @@ describe("MainLayout sidebar collapse", () => {
     expect(window.localStorage.getItem("studio.sidebarCollapsed")).toBe("true");
 
     unmount();
-    const { container: remounted } = renderLayout();
+    const { container: remounted } = renderWithField();
     expect(remounted.querySelector(".app-frame").classList.contains("sidebar-collapsed")).toBe(true);
   });
 
-  it("toggles with the [ shortcut, except while typing", () => {
-    const { container } = renderLayout();
+  it("toggles with the [ shortcut, except while typing, and names it in the toggle's tooltip", () => {
+    const { container } = renderWithField();
     const frame = container.querySelector(".app-frame");
+
+    expect(screen.getByRole("button", { name: "Collapse sidebar" }).getAttribute("title")).toBe("Collapse sidebar ([)");
 
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Page field" }), { key: "[" });
     expect(frame.classList.contains("sidebar-collapsed")).toBe(false);
@@ -54,29 +64,8 @@ describe("MainLayout sidebar collapse", () => {
 });
 
 describe("MainLayout upload and connectivity", () => {
-  function renderWith(props = {}) {
-    const onNavigate = vi.fn();
-    const onUploadDocument = vi.fn();
-
-    const utils = render(
-      <MainLayout
-        activePage="documents"
-        counts={{}}
-        onNavigate={onNavigate}
-        onUploadDocument={onUploadDocument}
-        profileSlot={null}
-        contextSidebar={null}
-        {...props}
-      >
-        <p>Page</p>
-      </MainLayout>,
-    );
-
-    return { ...utils, onNavigate, onUploadDocument };
-  }
-
   it("navigates to the Workspace page instead of opening the upload modal when no Model gateway is set up", () => {
-    const { onNavigate, onUploadDocument } = renderWith({ isModelSetupRequired: true });
+    const { onNavigate, onUploadDocument } = renderLayout({ isModelSetupRequired: true });
     const button = screen.getByRole("button", { name: "Upload documents" });
 
     expect(button.getAttribute("aria-disabled")).toBe("true");
@@ -89,7 +78,7 @@ describe("MainLayout upload and connectivity", () => {
   });
 
   it("opens the upload modal when the Model gateway is ready", () => {
-    const { onNavigate, onUploadDocument } = renderWith();
+    const { onNavigate, onUploadDocument } = renderLayout();
 
     fireEvent.click(screen.getByRole("button", { name: "Upload documents" }));
     expect(onUploadDocument).toHaveBeenCalledTimes(1);
@@ -97,13 +86,7 @@ describe("MainLayout upload and connectivity", () => {
   });
 
   it("updates the existing live region inside the layout and disables document uploads during maintenance", () => {
-    const args = {
-      activePage: "documents",
-      counts: {},
-      onNavigate: vi.fn(),
-      onUploadDocument: vi.fn(),
-    };
-
+    const args = { activePage: "documents", counts: {}, onNavigate: vi.fn(), onUploadDocument: vi.fn() };
     const { rerender } = render(<MainLayout {...args}><p>Existing document</p></MainLayout>);
     const status = screen.getByRole("status");
 
@@ -121,7 +104,7 @@ describe("MainLayout upload and connectivity", () => {
 
   it("shows the paused live-updates banner only for a sustained outage, until the socket reconnects", () => {
     vi.useFakeTimers();
-    const { rerender } = renderWith({ liveUpdatesPaused: true });
+    const { rerender } = renderLayout({ liveUpdatesPaused: true });
 
     // A brief reconnect stays silent.
     expect(screen.getByRole("status").textContent).toBe("");
@@ -137,30 +120,19 @@ describe("MainLayout upload and connectivity", () => {
   });
 
   it("shows an offline banner from the browser's network events and clears it when back online", () => {
-    const original = Object.getOwnPropertyDescriptor(window.navigator, "onLine");
     Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => false });
+    renderLayout();
+    expect(screen.getByRole("status").textContent).toBe("You're offline");
 
-    try {
-      renderWith();
-      expect(screen.getByRole("status").textContent).toBe("You're offline");
-
-      Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => true });
-      fireEvent(window, new Event("online"));
-      expect(screen.getByRole("status").textContent).toBe("");
-    } finally {
-      if (original) Object.defineProperty(window.navigator, "onLine", original);
-      else delete window.navigator.onLine;
-    }
+    Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => true });
+    fireEvent(window, new Event("online"));
+    expect(screen.getByRole("status").textContent).toBe("");
   });
 });
 
 describe("MainLayout icon navigation", () => {
   it("names each nav item with its label and icon", () => {
-    const { container } = render(
-      <MainLayout activePage="documents" counts={{}} onNavigate={() => {}} profileSlot={null} contextSidebar={null}>
-        <p>Page</p>
-      </MainLayout>,
-    );
+    const { container } = renderLayout();
 
     for (const label of ["Workspaces", "Templates", "Documents", "Evaluations"]) {
       const link = screen.getByRole("button", { name: new RegExp(`^${label}`) });
@@ -174,11 +146,7 @@ describe("MainLayout icon navigation", () => {
   it("shows each nav label as a right-hand tooltip in the collapsed rail, and keeps the link named", () => {
     window.localStorage.setItem("studio.sidebarCollapsed", "true");
 
-    render(
-      <MainLayout activePage="documents" counts={{}} onNavigate={() => {}} profileSlot={null} contextSidebar={null}>
-        <p>Page</p>
-      </MainLayout>,
-    );
+    renderLayout();
 
     const link = screen.getByRole("button", { name: "Templates" });
     const tooltip = link.closest(".ui-tooltip-anchor").querySelector('[role="tooltip"]');
@@ -189,25 +157,10 @@ describe("MainLayout icon navigation", () => {
   });
 
   it("marks only the active sidebar link with aria-current=page", () => {
-    render(
-      <MainLayout activePage="templates" counts={{}} onNavigate={() => {}} profileSlot={null} contextSidebar={null}>
-        <p>Page</p>
-      </MainLayout>,
-    );
+    renderLayout({ activePage: "templates" });
 
     expect(screen.getByRole("button", { name: /^Templates/ }).getAttribute("aria-current")).toBe("page");
     expect(screen.getByRole("button", { name: /^Documents/ }).getAttribute("aria-current")).toBeNull();
-  });
-
-  it("gives the collapse toggle a shortcut tooltip and a plain accessible name", () => {
-    render(
-      <MainLayout activePage="documents" counts={{}} onNavigate={() => {}} profileSlot={null} contextSidebar={null}>
-        <p>Page</p>
-      </MainLayout>,
-    );
-
-    const toggle = screen.getByRole("button", { name: "Collapse sidebar" });
-    expect(toggle.getAttribute("title")).toBe("Collapse sidebar ([)");
   });
 });
 
@@ -215,23 +168,19 @@ describe("context list drawer below 1120px", () => {
   function renderWithDrawer() {
     const onSelect = vi.fn();
 
-    render(
-      <MainLayout
-        activePage="templates"
-        counts={{}}
-        onNavigate={() => {}}
-        profileSlot={null}
-        contextListLabel="Templates"
-        contextSidebar={
+    renderLayout(
+      {
+        activePage: "templates",
+        contextListLabel: "Templates",
+        contextSidebar: (
           <ContextSidebar title="Templates">
             <button type="button" data-context-select onClick={onSelect}>
               Invoice template
             </button>
           </ContextSidebar>
-        }
-      >
-        <PageHeader title="Templates" />
-      </MainLayout>,
+        ),
+      },
+      <PageHeader title="Templates" />,
     );
 
     return { onSelect, toggle: screen.getByRole("button", { name: "Show templates list" }) };

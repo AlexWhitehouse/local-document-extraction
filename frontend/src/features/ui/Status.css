@@ -67,20 +67,6 @@
   white-space: nowrap;
 }
 
-button.ui-tag {
-  cursor: pointer;
-}
-
-button.ui-tag:hover:not(:disabled) {
-  background: var(--tone-neutral-bg-subtle);
-  color: var(--text-0);
-}
-
-button.ui-tag.is-selected {
-  border-color: var(--accent);
-  color: var(--accent-strong);
-}
-
 .ui-badge.is-busy::before {
   content: "";
   width: 5px;

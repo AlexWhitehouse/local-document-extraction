@@ -1,4 +1,4 @@
-/* THROWAWAY. Scoped to the Workspace costs study. Stage hues are the first three dark
+/* Workspace costs page. Stage hues are the first three dark
    categorical slots, validated all-pairs against --pane-main (CVD ΔE 9.4, normal 20.9). */
 .workspace-costs, .cp-tip {
   --cp-split: var(--blue);
@@ -23,8 +23,6 @@
 .cp-table :is(th, td).cp-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cp-strong { color: var(--text-0); font-weight: 500; }
 
-/* Entry point on the Workspace page */
-.studio-main button.cp-costs-action { display: inline-flex; align-items: center; gap: 6px; }
 .workspace-costs .studio-workspace-settings { grid-template-columns: minmax(0, 560px); }
 
 /* Tabs, range and page rhythm */
@@ -45,9 +43,6 @@
 .cp-section .studio-section-heading { margin-bottom: 2px; }
 .cp-restricted { display: grid; justify-items: start; gap: 6px; max-width: 460px; margin-top: 28px; padding: 18px; border: 1px solid var(--rule-strong); background: var(--pane-raised); }
 .cp-restricted strong { color: var(--text-0); font-weight: 500; }
-.cp-restricted p { margin: 0 0 8px; color: var(--text-2); font-size: var(--font-size-4); }
-
-/* Study controls */
 
 /* Controls */
 .cp-controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
@@ -107,12 +102,9 @@
 .cp-row-label { fill: var(--text-1); font: var(--font-size-3) var(--font-body); }
 .cp-band { fill: transparent; }
 .cp-band:hover, .cp-band:focus-visible { fill: var(--wash-2); }
-.cp-annotation line { stroke: var(--rule-subtle); stroke-width: 1; }
-.cp-annotation text { fill: var(--text-2); font: var(--font-size-2) var(--font-mono); }
 .cp-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .cp-dot { fill: var(--accent); stroke: var(--pane-main); stroke-width: 2; pointer-events: none; }
 .cp-partial-dot { fill: var(--text-3); }
-.cp-partial-dot-key { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--text-3); }
 .cp-iqr { fill: var(--accent); fill-opacity: .1; }
 .cp-median { stroke: var(--text-1); stroke-width: 2; stroke-linecap: round; }
 .cp-spread-dot { fill: var(--accent); fill-opacity: .85; stroke: var(--pane-main); stroke-width: 2; }
@@ -141,7 +133,6 @@
 .cp-list-name small { overflow: hidden; color: var(--text-3); font: var(--font-size-2) var(--font-mono); text-overflow: ellipsis; }
 .cp-row-chip { margin-left: 8px; }
 .cp-anatomy { display: grid; gap: 12px; min-width: 0; padding: 16px 18px; overflow-x: auto; border: 1px solid var(--rule); background: var(--pane-raised); }
-.cp-anatomy-empty { min-height: 160px; place-items: center; }
 .cp-anatomy h4 { margin: 6px 0 0; color: var(--text-2); font: 500 var(--font-size-2) var(--font-mono); letter-spacing: .12em; text-transform: uppercase; }
 .cp-anatomy-head { display: grid; gap: 4px; min-width: 0; }
 .cp-anatomy-head .studio-eyebrow { margin: 0; }

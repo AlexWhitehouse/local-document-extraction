@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   confirmLeavingUnsavedEdits,
   hasUnsavedEdits,
@@ -23,10 +23,6 @@ function unloadPrevented() {
 
   return unload.defaultPrevented;
 }
-
-afterEach(() => {
-  vi.restoreAllMocks();
-});
 
 describe("useUnsavedGuard", () => {
   it("registers only while the editor is dirty and mounted", () => {

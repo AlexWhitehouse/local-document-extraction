@@ -40,9 +40,7 @@ export function useWorkspaceController({
   hasSession,
   sessionUserId,
   sessionId = sessionUserId,
-  onActivePageChange,
   onClearWorkspaceScopedData,
-  beforeWorkspaceSelection,
   requestedWorkspaceId = "",
   requestedInvitationId = "",
   requestedInvitationEmail = "",
@@ -223,7 +221,6 @@ export function useWorkspaceController({
     clearWorkspaceInvitations,
     dismissCreatedInvitation,
     listWorkspaceInvitations,
-    refreshWorkspaceInvitations,
   } = useWorkspaceInvitations({
     workspaceId: normalizedWorkspaceId,
     captureWorkspaceScope,
@@ -343,7 +340,6 @@ export function useWorkspaceController({
       const data = await request(
         "/workspaces",
         { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ name: NEW_WORKSPACE_NAME }) },
-        true,
         false,
       );
 
@@ -418,7 +414,6 @@ export function useWorkspaceController({
       data = await requestRef.current(
         `/workspaces/${encodeURIComponent(targetWorkspaceId)}/api-key`,
         { method: "POST" },
-        true,
         false,
       );
     } catch (error) {
@@ -462,10 +457,10 @@ export function useWorkspaceController({
 
       try {
         // The Workspace request can accept invitations on first sign-in for an invite-only account.
-        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, true, false);
+        const workspaceData = await requestRef.current("/workspaces", { method: "GET" }, false);
 
         if (!isCurrent()) return null;
-        const invitationData = await requestRef.current("/invitations", { method: "GET" }, true, false);
+        const invitationData = await requestRef.current("/invitations", { method: "GET" }, false);
 
         if (!isCurrent()) return null;
         const workspaces = Array.isArray(workspaceData?.workspaces) ? workspaceData.workspaces : [];
@@ -570,7 +565,6 @@ export function useWorkspaceController({
       const data = await requestRef.current(
         `/workspaces/${encodeURIComponent(targetWorkspaceId)}/context`,
         { method: "GET", signal: scope.signal },
-        true,
         false,
       );
 
@@ -724,7 +718,6 @@ export function useWorkspaceController({
       const data = await request(
         `/invitations/${encodeURIComponent(invitation.id.trim())}/accept`,
         { method: "POST" },
-        true,
         false,
       );
 
@@ -759,7 +752,6 @@ export function useWorkspaceController({
       await request(
         `/invitations/${encodeURIComponent(invitation.id.trim())}/decline`,
         { method: "POST" },
-        true,
         false,
       );
       applyWorkspaceContextUpdate({ selectedWorkspaceInvitationId: "" });
@@ -879,50 +871,15 @@ export function useWorkspaceController({
     }
   }
 
-  // Selection stays synchronous unless a discard check has to ask first.
-  function whenSelectionAllowed(apply) {
-    const verdict = beforeWorkspaceSelection ? beforeWorkspaceSelection() : true;
-
-    if (verdict === true) {
-      apply();
-
-      return undefined;
-    }
-
-    if (verdict === false) return undefined;
-
-    return Promise.resolve(verdict).then((allowed) => {
-      if (allowed) apply();
-    });
-  }
-
+  // Selection is a route change; the app's navigation guard asks about discarding edits first.
   function selectInvitedWorkspace(workspace) {
-    if (onWorkspaceNavigation) {
-      onWorkspaceNavigation("", { invitationId: workspace.invitation_id });
-
-      return;
-    }
-
-    return whenSelectionAllowed(() => {
-      applyWorkspaceContextUpdate({ selectedWorkspaceInvitationId: String(workspace.invitation_id || "") });
-      onActivePageChange("workspace");
-    });
+    onWorkspaceNavigation?.("", { invitationId: workspace.invitation_id });
   }
 
+  // Without a router (the hook tests), selection applies at once.
   function selectAcceptedWorkspace(workspace) {
-    if (onWorkspaceNavigation) {
-      onWorkspaceNavigation(workspace.id);
-
-      return;
-    }
-
-    if (workspace.id === workspaceIdRef.current) {
-      applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace));
-
-      return;
-    }
-
-    return whenSelectionAllowed(() => applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace)));
+    if (onWorkspaceNavigation) onWorkspaceNavigation(workspace.id);
+    else applyWorkspaceContextUpdate(selectAcceptedWorkspaceContext(workspace));
   }
 
   function clearSessionWorkspaceData() {
@@ -1070,7 +1027,7 @@ export function useWorkspaceController({
       refreshSelectedWorkspaceContext,
       dismissApiKey,
       dismissCreatedInvitation,
-      refreshWorkspaceInvitations,
+      refreshWorkspaceInvitations: listWorkspaceInvitations,
     },
   };
 }

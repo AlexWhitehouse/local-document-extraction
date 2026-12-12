@@ -12,14 +12,13 @@ export const DISCARD_CHANGES = {
 
 const openDialogs = new Set();
 
-// Cancels every open confirmation, for example when the session ends.
+// Cancels every open confirmation. The shared test setup calls it between tests.
 export function dismissConfirmDialogs() {
   for (const settle of [...openDialogs]) settle(false);
 }
 
-// Imperative entry point so controllers can `await confirmDialog({...})` where they
-// previously called window.confirm. Resolves true when confirmed (and `action`, if
-// given, succeeded), false when cancelled.
+// Imperative entry point so controllers can `await confirmDialog({...})`. Resolves true
+// when confirmed (and `action`, if given, succeeded), false when cancelled.
 export function confirmDialog(options) {
   return new Promise((resolve) => {
     const host = document.createElement("div");

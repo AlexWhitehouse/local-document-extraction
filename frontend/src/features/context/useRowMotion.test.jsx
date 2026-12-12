@@ -1,6 +1,6 @@
 import React, { StrictMode } from "react";
 import { act, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useRowMotion } from "./useRowMotion";
 
 function Harness({ rows }) {
@@ -18,8 +18,6 @@ function Harness({ rows }) {
 }
 
 describe("useRowMotion", () => {
-  afterEach(() => vi.useRealTimers());
-
   it("keeps rows from the first load still, then flags arrivals and settled tones once", () => {
     vi.useFakeTimers();
 

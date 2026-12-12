@@ -3,26 +3,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
 import { useAuthProfileController } from "./useAuthProfileController.js";
 
-function renderProfile(authClient) {
-  const toast = { error: vi.fn(), success: vi.fn() };
-
+function renderController(overrides) {
   const props = {
-    toast,
-    authClient,
+    toast: { error: vi.fn(), success: vi.fn() },
     refetchSession: vi.fn(async () => {}),
     hasSession: true,
     sessionUserName: "Ada Lovelace",
     sessionUserEmail: "ada@example.com",
-    onClearWorkspaceScopedTemplates: vi.fn(),
-    onClearWorkspaceScopedDocuments: vi.fn(),
-    onClearSessionWorkspaceData: vi.fn(),
+    onSessionChanging: vi.fn(),
+    onSessionCleared: vi.fn(),
+    ...overrides,
   };
 
-  const { result } = renderHook(() => useAuthProfileController(props));
+  return { props, toast: props.toast, ...renderHook((value) => useAuthProfileController(value), { initialProps: props }) };
+}
 
-  act(() => result.current.profileMenu.onToggle());
+function renderProfile(authClient) {
+  const view = renderController({ authClient });
 
-  return { props, toast, result };
+  act(() => view.result.current.profileMenu.onToggle());
+
+  return view;
 }
 
 describe("profile menu feedback", () => {
@@ -76,27 +77,12 @@ describe("profile menu feedback", () => {
     await act(async () => result.current.profileMenu.onSignOut());
 
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't sign out.", expect.anything()));
-    expect(props.onClearSessionWorkspaceData).not.toHaveBeenCalled();
+    expect(props.onSessionCleared).not.toHaveBeenCalled();
     expect(result.current.profileMenu.isSigningOut).toBe(false);
   });
 
   describe("a session that ends", () => {
-    function renderSession() {
-      const props = {
-        toast: { error: vi.fn(), success: vi.fn() },
-        authClient,
-        refetchSession: vi.fn(async () => {}),
-        hasSession: true,
-        sessionUserName: "Ada Lovelace",
-        sessionUserEmail: "ada@example.com",
-        onSessionChanging: vi.fn(),
-        onClearWorkspaceScopedTemplates: vi.fn(),
-        onClearWorkspaceScopedDocuments: vi.fn(),
-        onClearSessionWorkspaceData: vi.fn(),
-      };
-
-      return { props, ...renderHook((value) => useAuthProfileController(value), { initialProps: props }) };
-    }
+    const renderSession = () => renderController({ authClient });
 
     it("clears session state once when it ends without signing out here", () => {
       const { props, rerender } = renderSession();
@@ -105,9 +91,7 @@ describe("profile menu feedback", () => {
       rerender({ ...props, hasSession: false, sessionUserName: "" });
 
       expect(props.onSessionChanging).toHaveBeenCalledOnce();
-      expect(props.onClearWorkspaceScopedTemplates).toHaveBeenCalledOnce();
-      expect(props.onClearWorkspaceScopedDocuments).toHaveBeenCalledOnce();
-      expect(props.onClearSessionWorkspaceData).toHaveBeenCalledOnce();
+      expect(props.onSessionCleared).toHaveBeenCalledOnce();
     });
 
     it("doesn't clear session state again after signing out", async () => {
@@ -117,7 +101,7 @@ describe("profile menu feedback", () => {
       rerender({ ...props, hasSession: false });
 
       expect(props.onSessionChanging).toHaveBeenCalledOnce();
-      expect(props.onClearSessionWorkspaceData).toHaveBeenCalledOnce();
+      expect(props.onSessionCleared).toHaveBeenCalledOnce();
     });
   });
 
@@ -144,35 +128,20 @@ describe("profile menu feedback", () => {
 });
 
 describe("auth form feedback", () => {
-  function renderAuth(authClient, initialAuthMode = "signin", authOptions = DEFAULT_RUNTIME_CONFIGURATION.auth) {
-    const toast = { error: vi.fn(), success: vi.fn() };
+  const renderAuth = (authClient, initialAuthMode = "signin", authOptions = DEFAULT_RUNTIME_CONFIGURATION.auth) =>
+    renderController({ authClient, authOptions, initialAuthMode, hasSession: false, sessionUserName: "", sessionUserEmail: "" });
 
-    const props = {
-      toast,
-      authOptions,
-      authClient,
-      refetchSession: vi.fn(async () => {}),
-      initialAuthMode,
-      hasSession: false,
-      sessionUserName: "",
-      sessionUserEmail: "",
-      onClearWorkspaceScopedTemplates: vi.fn(),
-      onClearWorkspaceScopedDocuments: vi.fn(),
-      onClearSessionWorkspaceData: vi.fn(),
-    };
-
-    const { result } = renderHook(() => useAuthProfileController(props));
-
-    return { result, toast, props };
+  // Fills fields by handler name (Email calls onEmailChange) and submits the form.
+  async function submit(result, fields = {}) {
+    for (const [field, value] of Object.entries(fields)) act(() => result.current.authScreen[`on${field}Change`](value));
+    await act(async () => result.current.authScreen.onSubmit({ preventDefault: vi.fn() }));
   }
-
-  const event = () => ({ preventDefault: vi.fn() });
 
   it("marks empty sign-in fields and toasts the first without an auth call", async () => {
     const authClient = { signIn: { email: vi.fn() } };
     const { result, toast } = renderAuth(authClient);
 
-    await act(async () => result.current.authScreen.onSubmit(event()));
+    await submit(result);
 
     expect(authClient.signIn.email).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith("Enter your email address.", expect.objectContaining({ id: "auth-form" }));
@@ -187,9 +156,7 @@ describe("auth form feedback", () => {
     const authClient = { signIn: { email: vi.fn(async () => ({ error: { message: "Invalid credentials" } })) } };
     const { result, toast } = renderAuth(authClient);
 
-    act(() => result.current.authScreen.onEmailChange("ada@example.com"));
-    act(() => result.current.authScreen.onPasswordChange("wrong"));
-    await act(async () => result.current.authScreen.onSubmit(event()));
+    await submit(result, { Email: "ada@example.com", Password: "wrong" });
 
     expect(toast.error).toHaveBeenCalledWith(
       "Sign in failed. Check your email and password and try again.",
@@ -202,11 +169,7 @@ describe("auth form feedback", () => {
     const authClient = { signUp: { email: vi.fn() } };
     const { result, toast } = renderAuth(authClient, "signup");
 
-    act(() => result.current.authScreen.onNameChange("Ada"));
-    act(() => result.current.authScreen.onEmailChange("ada@example.com"));
-    act(() => result.current.authScreen.onPasswordChange("Passw0rd!"));
-    act(() => result.current.authScreen.onConfirmPasswordChange("Other0rd!"));
-    await act(async () => result.current.authScreen.onSubmit(event()));
+    await submit(result, { Name: "Ada", Email: "ada@example.com", Password: "Passw0rd!", ConfirmPassword: "Other0rd!" });
 
     expect(authClient.signUp.email).not.toHaveBeenCalled();
     expect(toast.error).toHaveBeenCalledWith("Passwords do not match.", expect.objectContaining({ id: "auth-form" }));
@@ -217,13 +180,8 @@ describe("auth form feedback", () => {
     const inviteOnly = { emailPasswordEnabled: true, googleEnabled: false, signupEnabled: false };
     const persistent = expect.objectContaining({ duration: Infinity });
 
-    async function submitSignUp(result) {
-      act(() => result.current.authScreen.onNameChange("Ada"));
-      act(() => result.current.authScreen.onEmailChange("ada@example.com"));
-      act(() => result.current.authScreen.onPasswordChange("Passw0rd!"));
-      act(() => result.current.authScreen.onConfirmPasswordChange("Passw0rd!"));
-      await act(async () => result.current.authScreen.onSubmit(event()));
-    }
+    const submitSignUp = (result) =>
+      submit(result, { Name: "Ada", Email: "ada@example.com", Password: "Passw0rd!", ConfirmPassword: "Passw0rd!" });
 
     it("still offers sign-up and sends it", async () => {
       const authClient = { signUp: { email: vi.fn(async () => ({ data: {} })) } };
@@ -260,9 +218,7 @@ describe("auth form feedback", () => {
 
       const { result, toast } = renderAuth(authClient, "signin", inviteOnly);
 
-      act(() => result.current.authScreen.onEmailChange("ada@example.com"));
-      act(() => result.current.authScreen.onPasswordChange("Passw0rd!"));
-      await act(async () => result.current.authScreen.onSubmit(event()));
+      await submit(result, { Email: "ada@example.com", Password: "Passw0rd!" });
 
       expect(toast.error).toHaveBeenCalledWith(
         "This account doesn't have access to any workspace. Ask a workspace admin to invite you.",
@@ -274,7 +230,7 @@ describe("auth form feedback", () => {
   it("clears a field error when that field changes", async () => {
     const { result } = renderAuth({ signIn: { email: vi.fn() } });
 
-    await act(async () => result.current.authScreen.onSubmit(event()));
+    await submit(result);
     act(() => result.current.authScreen.onEmailChange("a"));
 
     expect(result.current.authScreen.fieldErrors).toEqual({ password: "Enter your password." });

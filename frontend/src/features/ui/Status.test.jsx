@@ -1,39 +1,16 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
 import { CountBadge, StatusDot, Tag } from "./Status.jsx";
 
 afterEach(cleanup);
 
 describe("Tag", () => {
-  it("is a plain chip unless it is selectable", () => {
+  it("is a plain chip", () => {
     render(<Tag>invoice</Tag>);
 
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.getByText("invoice").tagName).toBe("SPAN");
-  });
-
-  it("is a toggle button with aria-pressed when selectable", () => {
-    const onToggle = vi.fn();
-
-    const { rerender } = render(
-      <Tag selectable selected={false} onToggle={onToggle}>
-        finance
-      </Tag>,
-    );
-
-    const tag = screen.getByRole("button", { name: "finance" });
-    expect(tag.getAttribute("aria-pressed")).toBe("false");
-
-    fireEvent.click(tag);
-    expect(onToggle).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <Tag selectable selected onToggle={onToggle}>
-        finance
-      </Tag>,
-    );
-    expect(screen.getByRole("button", { name: "finance" }).getAttribute("aria-pressed")).toBe("true");
   });
 });
 

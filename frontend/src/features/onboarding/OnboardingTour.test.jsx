@@ -34,17 +34,13 @@ describe("first-use tour", () => {
     expect(screen.getByRole("complementary", { name: "Welcome tour" })).toBeTruthy();
   });
 
-  it("shows the compact tour card in one row and keeps the dismissal after a remount", () => {
-    const { rerender } = render(<OnboardingTour {...props()} />);
+  it("shows the compact tour card in one row", () => {
+    render(<OnboardingTour {...props()} />);
     const card = screen.getByRole("complementary", { name: "Welcome tour" });
 
     expect(card.textContent).not.toContain("extraction");
     expect(screen.getByRole("button", { name: "Take the tour" })).toBeTruthy();
     expect(card.querySelectorAll("button")).toHaveLength(2);
-
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss tour" }));
-    rerender(<OnboardingTour key="remount" {...props()} />);
-    expect(screen.queryByRole("complementary", { name: "Welcome tour" })).toBeNull();
   });
 
   it("supports unavailable local storage and restores interaction on Escape", () => {

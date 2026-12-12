@@ -1,9 +1,8 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useId } from "react";
+import { useCopiedTick } from "../../lib/copyWithFeedback";
 import { CheckIcon, CopyIcon } from "../layout/Icons.jsx";
 import { Button, IconButton } from "./Button.jsx";
 import { TextInput } from "./Field.jsx";
-
-const COPIED_DURATION_MS = 1500;
 
 // A read-only value joined to a Copy button, for links and addresses people pass on. A long
 // value ends in an ellipsis on screen; Copy always copies all of it. `onCopy` resolves true
@@ -20,18 +19,7 @@ export function CopyField({
 }) {
   const inputId = useId();
   const hintId = useId();
-  const [copied, setCopied] = useState(false);
-  const resetTimer = useRef(null);
-
-  useEffect(() => () => clearTimeout(resetTimer.current), []);
-
-  async function copy() {
-    if (!(await onCopy())) return;
-
-    setCopied(true);
-    clearTimeout(resetTimer.current);
-    resetTimer.current = setTimeout(() => setCopied(false), COPIED_DURATION_MS);
-  }
+  const [copied, copy] = useCopiedTick(onCopy);
 
   return (
     <div className={["ui-field", "ui-copy-field", className].filter(Boolean).join(" ")}>

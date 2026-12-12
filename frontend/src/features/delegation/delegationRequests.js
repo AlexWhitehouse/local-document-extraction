@@ -1,4 +1,5 @@
 import { isString } from "../../../../shared/json.ts";
+import { isLoopbackHost } from "./delegationFormat.js";
 
 // Requests for delegated MCP access: consent, Connected apps, approvals and uploads.
 // Every call uses the browser session cookie; none takes a Workspace header.
@@ -54,7 +55,7 @@ export function consentRedirectTarget(value, origin = window.location.origin) {
 
   if (url.origin === origin) return url.pathname === "/mcp/connect" ? url.href : null;
 
-  if (url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url.hostname))) return url.href;
+  if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) return url.href;
 
   return /^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+:$/i.test(url.protocol) ? url.href : null;
 }
@@ -69,8 +70,4 @@ export function continuationPath(route, search = "") {
   if (route.page === "mcp-upload") return `/mcp/uploads/${encodeURIComponent(route.uploadId)}`;
 
   return "/";
-}
-
-function isLoopback(hostname) {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }

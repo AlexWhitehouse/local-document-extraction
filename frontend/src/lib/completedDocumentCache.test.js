@@ -1,60 +1,19 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createCompletedDocumentCache, COMPLETED_DOCUMENT_CACHE_STORAGE_KEY } from "./completedDocumentCache";
 
 describe("Completed document cache", () => {
-  let storage;
-
-  beforeEach(() => {
-    storage = new Map();
-    Object.defineProperty(window, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: vi.fn((key) => storage.get(key) ?? null),
-        setItem: vi.fn((key, value) => storage.set(key, String(value))),
-        removeItem: vi.fn((key) => storage.delete(key)),
-      },
-    });
-  });
-
   it("stores only completed Extraction job details without source preview data", () => {
+    const setItem = vi.spyOn(window.localStorage, "setItem");
     const cache = createCompletedDocumentCache();
 
-    const completedDocument = {
-      job_id: "job_completed_1",
-      status: "completed",
-      source_name: "invoice.pdf",
-      source_preview_url: "blob:http://localhost/source-preview",
-      file: new File(["private"], "invoice.pdf"),
-      results: [
-        {
-          field_id: "total",
-          name: "Total",
-          status: "found",
-          answer: "$42.00",
-        },
-      ],
-    };
-
-    cache.store("ws_1", completedDocument);
-
-    expect(cache.get("ws_1", "job_completed_1")).toEqual({
-      job_id: "job_completed_1",
-      status: "completed",
-      source_name: "invoice.pdf",
-      results: [
-        {
-          field_id: "total",
-          name: "Total",
-          status: "found",
-          answer: "$42.00",
-        },
-      ],
-    });
-    expect(window.localStorage.setItem).toHaveBeenCalledWith(
-      COMPLETED_DOCUMENT_CACHE_STORAGE_KEY,
-      expect.not.stringContaining("source_preview_url"),
+    cache.store(
+      "ws_1",
+      completedDocument({ source_preview_url: "blob:http://localhost/source-preview", file: new File(["private"], "invoice.pdf") }),
     );
-    expect(window.localStorage.setItem).toHaveBeenCalledWith(
+
+    expect(cache.get("ws_1", "job_completed_1")).toEqual(completedDocument());
+    expect(setItem).toHaveBeenCalledWith(COMPLETED_DOCUMENT_CACHE_STORAGE_KEY, expect.not.stringContaining("source_preview_url"));
+    expect(setItem).toHaveBeenCalledWith(
       COMPLETED_DOCUMENT_CACHE_STORAGE_KEY,
       expect.not.stringContaining("blob:http://localhost/source-preview"),
     );
@@ -144,14 +103,7 @@ function completedDocument(overrides = {}) {
     job_id: "job_completed_1",
     status: "completed",
     source_name: "invoice.pdf",
-    results: [
-      {
-        field_id: "total",
-        name: "Total",
-        status: "found",
-        answer: "$42.00",
-      },
-    ],
+    results: [{ field_id: "total", name: "Total", status: "found", answer: "$42.00" }],
     ...overrides,
   };
 }

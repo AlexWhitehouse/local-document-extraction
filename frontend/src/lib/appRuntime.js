@@ -88,15 +88,15 @@ export function createAuthTransport({ onMaintenance, isMaintenanceActive }) {
 }
 
 export function createWorkspaceRequestLayer({ coreRequest, hasSession, workspaceId, onForbiddenWorkspaceAccess }) {
-  async function request(path, options = {}, authRequired = true, workspaceRequired = true) {
+  async function request(path, options = {}, workspaceRequired = true) {
     const { recoverForbiddenAccess = true, ...requestOptions } = options;
     const headers = new Headers(requestOptions.headers || {});
 
-    if (authRequired && !hasSession) {
+    if (!hasSession) {
       throw new Error("Sign in to continue");
     }
 
-    if (authRequired && workspaceRequired) {
+    if (workspaceRequired) {
       if (!workspaceId.trim()) {
         throw new Error("Workspace ID is required");
       }
@@ -110,7 +110,7 @@ export function createWorkspaceRequestLayer({ coreRequest, hasSession, workspace
         headers,
       });
     } catch (error) {
-      if (error.status === 403 && recoverForbiddenAccess && authRequired && workspaceRequired) {
+      if (error.status === 403 && recoverForbiddenAccess && workspaceRequired) {
         await onForbiddenWorkspaceAccess();
       }
 

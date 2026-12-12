@@ -1,22 +1,17 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextCopyButton } from "./ContextCopyButton.jsx";
 
 describe("ContextCopyButton", () => {
   let toast;
 
   beforeEach(() => {
-    vi.useRealTimers();
     toast = { error: vi.fn(), success: vi.fn() };
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
   });
 
   it("copies the value, reports one toast, and shows a check mark briefly", async () => {

@@ -328,11 +328,9 @@ function parseWorkspaceLiveUpdateMessage(message) {
     // Malformed messages carry nothing to apply.
   }
 
-  if (Number(envelope?.version) !== 1 || !Array.isArray(envelope.events)) {
-    return { jobs, invalidationReasons, evaluationDocuments, revalidateWorkspace, revalidateJobs };
-  }
+  const events = Number(envelope?.version) === 1 && Array.isArray(envelope.events) ? envelope.events : [];
 
-  for (const event of envelope.events) {
+  for (const event of events) {
     if (event?.type === "extraction_job_lifecycle" && event.job?.job_id) {
       jobs.push(event.job);
     } else if (

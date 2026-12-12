@@ -19,7 +19,6 @@ export function createWorkspaceRequestAdapter({ request }) {
       const result = await request(
         `/workspaces/${encodeURIComponent(normalizedId)}`,
         { method: "DELETE" },
-        true,
         false,
       );
 
@@ -35,7 +34,6 @@ export function createWorkspaceRequestAdapter({ request }) {
       const result = await request(
         `/workspaces/${encodeURIComponent(normalizedId)}/users`,
         { method: "GET", signal },
-        true,
         false,
       );
 
@@ -62,7 +60,6 @@ export function createWorkspaceRequestAdapter({ request }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: normalizedAction }),
         },
-        true,
         false,
       );
     },
@@ -72,7 +69,6 @@ export function createWorkspaceRequestAdapter({ request }) {
       const result = await request(
         `/workspaces/${encodeURIComponent(normalizedId)}/invitations`,
         { method: "GET", signal },
-        true,
         false,
       );
 
@@ -108,7 +104,6 @@ export function createWorkspaceRequestAdapter({ request }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "resend" }),
         },
-        true,
         false,
       );
 
@@ -117,7 +112,7 @@ export function createWorkspaceRequestAdapter({ request }) {
     leaveWorkspace(workspaceId) {
       const normalizedId = normalizedWorkspaceId(workspaceId);
 
-      return request(`/workspaces/${encodeURIComponent(normalizedId)}/leave`, { method: "POST" }, true, false);
+      return request(`/workspaces/${encodeURIComponent(normalizedId)}/leave`, { method: "POST" }, false);
     },
   };
 }

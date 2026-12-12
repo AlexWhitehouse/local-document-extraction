@@ -1,10 +1,11 @@
-import React, { useSyncExternalStore } from "react";
+import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { App } from "./App.jsx";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
+import { jsonResponse, sessionStore } from "./test/appHarness.js";
 
 const auth = {
   signInEmail: vi.fn(),
@@ -16,25 +17,11 @@ const auth = {
 
 const toastMock = { error: vi.fn(), success: vi.fn(), warning: vi.fn(), dismiss: vi.fn() };
 
-// useSession reads a store, so a test can start or end the session the way the server would.
-const sessionStore = { session: null, listeners: new Set() };
-
-function setSession(session) {
-  sessionStore.session = session;
-
-  for (const listener of sessionStore.listeners) listener();
-}
+const session = sessionStore();
 
 const createAuthClient = () => ({
   useSession: () => ({
-    data: useSyncExternalStore(
-      (listener) => {
-        sessionStore.listeners.add(listener);
-
-        return () => sessionStore.listeners.delete(listener);
-      },
-      () => sessionStore.session,
-    ),
+    data: session.use(),
     isPending: false,
     refetch: auth.refetch,
   }),
@@ -52,19 +39,16 @@ const ADA = { user: { id: "user_ada", name: "Ada Lovelace", email: "ada@example.
 
 const INVITATION_PATH = "/invitations/inv_1";
 
-const response = (body, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-
 // The signed-in user's workspaces and own pending invitations; everything else is empty.
 function routeWorkspaces({ workspaces, invitations = [], canCreateWorkspaces = true }) {
   globalThis.fetch = vi.fn(async (input) => {
     const path = new URL(String(input), window.location.origin).pathname;
 
-    if (path === "/v1/workspaces") return response({ workspaces, can_create_workspaces: canCreateWorkspaces });
+    if (path === "/v1/workspaces") return jsonResponse({ workspaces, can_create_workspaces: canCreateWorkspaces });
 
-    if (path === "/v1/invitations") return response({ invitations });
+    if (path === "/v1/invitations") return jsonResponse({ invitations });
 
-    return response({ invitations: [], users: [], templates: [], jobs: [], models: [], packets: [], tags: [] });
+    return jsonResponse({ invitations: [], users: [], templates: [], jobs: [], models: [], packets: [], tags: [] });
   });
 }
 
@@ -76,9 +60,15 @@ function open(path, options = {}) {
   );
 }
 
+async function createAccount(user) {
+  await user.type(screen.getByLabelText("Name"), "Grace Hopper");
+  await user.type(screen.getByLabelText("Password"), "Password1!");
+  await user.type(screen.getByLabelText("Confirm password"), "Password1!");
+  await user.click(screen.getByRole("button", { name: "Create account" }));
+}
+
 beforeEach(() => {
-  vi.clearAllMocks();
-  sessionStore.session = null;
+  session.set(null);
   vi.stubGlobal("WebSocket", undefined);
   globalThis.fetch = vi.fn(() => new Promise(() => {}));
 });
@@ -143,10 +133,7 @@ describe("opening an invite link while signed out", () => {
     auth.signUpEmail.mockResolvedValue({ data: { user: { email: "grace@example.com" } } });
     open(`${INVITATION_PATH}?email=grace%40example.com&auth=signup`);
 
-    await user.type(screen.getByLabelText("Name"), "Grace Hopper");
-    await user.type(screen.getByLabelText("Password"), "Password1!");
-    await user.type(screen.getByLabelText("Confirm password"), "Password1!");
-    await user.click(screen.getByRole("button", { name: "Create account" }));
+    await createAccount(user);
 
     expect(auth.signUpEmail).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -176,10 +163,7 @@ describe("opening an invite link while signed out", () => {
       configuration: { ...configuration, auth: { ...configuration.auth, mailDelivery: "local" } },
     });
 
-    await user.type(screen.getByLabelText("Name"), "Grace Hopper");
-    await user.type(screen.getByLabelText("Password"), "Password1!");
-    await user.type(screen.getByLabelText("Confirm password"), "Password1!");
-    await user.click(screen.getByRole("button", { name: "Create account" }));
+    await createAccount(user);
 
     expect(
       await screen.findByText(
@@ -200,7 +184,7 @@ describe("opening an invite link while signed in", () => {
   const invited = { id: "ws_invited", name: "Clinical Workspace", role: "member" };
 
   it("opens the workspace an invitation joined when it was accepted at first sign-in", async () => {
-    sessionStore.session = ADA;
+    session.set(ADA);
     routeWorkspaces({ workspaces: [invited], canCreateWorkspaces: false });
 
     open(`${INVITATION_PATH}?email=ada%40example.com`);
@@ -211,7 +195,7 @@ describe("opening an invite link while signed in", () => {
   });
 
   it("says an invitation is no longer available when it can't have been accepted at sign-in", async () => {
-    sessionStore.session = ADA;
+    session.set(ADA);
     routeWorkspaces({ workspaces: [{ id: "ws_own", name: "Own Workspace", role: "owner" }] });
 
     open(`${INVITATION_PATH}?email=ada%40example.com`);
@@ -223,9 +207,9 @@ describe("opening an invite link while signed in", () => {
 
   it("explains an invitation for another address and signs out back to it", async () => {
     const user = userEvent.setup();
-    sessionStore.session = ADA;
+    session.set(ADA);
     routeWorkspaces({ workspaces: [invited], canCreateWorkspaces: false });
-    auth.signOut.mockImplementation(async () => setSession(null));
+    auth.signOut.mockImplementation(async () => session.set(null));
 
     open(`${INVITATION_PATH}?email=grace%40example.com&auth=signin`);
 
@@ -248,7 +232,7 @@ describe("opening an invite link while signed in", () => {
   });
 
   it("shows a pending invitation for the signed-in address", async () => {
-    sessionStore.session = ADA;
+    session.set(ADA);
     routeWorkspaces({
       workspaces: [{ id: "ws_own", name: "Own Workspace", role: "owner" }],
       invitations: [

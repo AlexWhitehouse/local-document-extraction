@@ -7,13 +7,18 @@ import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
 
 const ConfigurationDisplay = ({ configuration }) => <div>Upload limit: {configuration.limits.maxSourceFileBytes}</div>;
 
+function boot(fetch, Application = ConfigurationDisplay) {
+  vi.stubGlobal("fetch", fetch);
+
+  return render(<ApplicationBootstrap Application={Application} />);
+}
+
 it("waits for server capabilities and passes the actual upload limit to the app", async () => {
   const fetch = vi
     .fn()
     .mockResolvedValue(Response.json({ ...DEFAULT_RUNTIME_CONFIGURATION, limits: { maxSourceFileBytes: 42 } }));
 
-  vi.stubGlobal("fetch", fetch);
-  render(<ApplicationBootstrap Application={ConfigurationDisplay} />);
+  boot(fetch);
   expect(await screen.findByText("Upload limit: 42")).toBeTruthy();
   expect(fetch).toHaveBeenCalledWith("/v1/config", expect.objectContaining({ cache: "no-store" }));
 });
@@ -24,21 +29,15 @@ it("keeps auth unavailable on invalid configuration and lets users retry", async
     .mockResolvedValueOnce(Response.json({ auth: { googleEnabled: true } }))
     .mockResolvedValueOnce(Response.json(DEFAULT_RUNTIME_CONFIGURATION));
 
-  vi.stubGlobal("fetch", fetch);
-  render(<ApplicationBootstrap Application={ConfigurationDisplay} />);
+  boot(fetch);
   expect(await screen.findByRole("alert")).toBeTruthy();
   expect(screen.queryByText(/Upload limit:/)).toBeNull();
   await userEvent.setup().click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("Upload limit: 10485760")).toBeTruthy();
 });
 
-
 it("passes maintenance through to the app and clears it after a configuration poll", async () => {
   vi.useFakeTimers();
-
-  const fetch = vi.fn()
-    .mockResolvedValueOnce(Response.json(DEFAULT_RUNTIME_CONFIGURATION))
-    .mockResolvedValueOnce(Response.json(DEFAULT_RUNTIME_CONFIGURATION));
 
   function TestApplication({ configuration, onMaintenance }) {
     return (
@@ -48,8 +47,9 @@ it("passes maintenance through to the app and clears it after a configuration po
     );
   }
 
-  vi.stubGlobal("fetch", fetch);
-  await act(async () => { render(<ApplicationBootstrap Application={TestApplication} />); });
+  await act(async () => {
+    boot(vi.fn(async () => Response.json(DEFAULT_RUNTIME_CONFIGURATION)), TestApplication);
+  });
   act(() => screen.getByRole("button", { name: "Maintenance off" }).click());
   expect(screen.getByRole("button", { name: "Maintenance on" })).toBeTruthy();
   expect(screen.queryByRole("status")).toBeNull();
@@ -61,8 +61,9 @@ it("explains a release mismatch without automatically retrying", async () => {
   vi.useFakeTimers();
   const fetch = vi.fn(async () => Response.json({ error: { code: "release_mismatch" } }, { status: 503 }));
 
-  vi.stubGlobal("fetch", fetch);
-  await act(async () => { render(<ApplicationBootstrap Application={ConfigurationDisplay} />); });
+  await act(async () => {
+    boot(fetch);
+  });
   expect(screen.getByRole("alert").textContent).toBe("Studio needs an update. Contact your administrator.");
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(fetch).toHaveBeenCalledOnce();
@@ -77,8 +78,9 @@ it("retries automatically when Studio is starting, respecting Retry-After", asyn
     }))
     .mockResolvedValueOnce(Response.json(DEFAULT_RUNTIME_CONFIGURATION));
 
-  vi.stubGlobal("fetch", fetch);
-  await act(async () => { render(<ApplicationBootstrap Application={ConfigurationDisplay} />); });
+  await act(async () => {
+    boot(fetch);
+  });
   expect(screen.getByRole("status").textContent).toBe("Studio is starting. Try again in a moment.");
   await act(() => vi.advanceTimersByTimeAsync(1999));
   expect(fetch).toHaveBeenCalledOnce();
