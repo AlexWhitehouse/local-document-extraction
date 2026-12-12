@@ -1,24 +1,8 @@
-import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
+import { answerDialog } from "../../lib/testing/dom.js";
+import { deferred } from "../../test/appHarness.js";
+import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController";
-
-function deferred() {
-  let resolve;
-
-  const promise = new Promise((yes) => {
-    resolve = yes;
-  });
-
-  return { promise, resolve };
-}
-
-// Confirms or cancels the in-app dialog that delete flows open.
-async function answerDialog(name) {
-  const button = await screen.findByRole("button", { name });
-  await act(async () => {
-    fireEvent.click(button);
-  });
-}
 
 const template = (id) => ({ id, name: id, fields: [{ id: "total", name: "Total", data_type: "number" }] });
 

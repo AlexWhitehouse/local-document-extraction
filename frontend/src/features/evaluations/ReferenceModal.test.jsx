@@ -1,15 +1,9 @@
+import { describedText as described } from "../../lib/testing/dom.js";
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 
 import { ReferenceModal } from "./ReferenceModal.jsx";
-
-// Field errors are linked through aria-describedby rather than announced with role="alert".
-const described = (element) =>
-  (element.getAttribute("aria-describedby") || "")
-    .split(" ")
-    .map((id) => document.getElementById(id)?.textContent || "")
-    .join(" ");
 
 const date = { name: "Date of birth", data_type: "date" };
 

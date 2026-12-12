@@ -1,15 +1,9 @@
+import { describedText as described, openCandidateMenu as openMenu } from "../../lib/testing/dom.js";
 import React from "react";
 import { act, fireEvent, render, screen, within, waitFor, cleanup } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { EvaluationsPage } from "./EvaluationsPage.jsx";
-
-// Field errors are linked through aria-describedby rather than announced with role="alert".
-const described = (element) =>
-  (element.getAttribute("aria-describedby") || "")
-    .split(" ")
-    .map((id) => document.getElementById(id)?.textContent || "")
-    .join(" ");
 
 const template = {
   name: "Invoice",
@@ -179,8 +173,6 @@ const saved = (evaluation, call = 0) => {
 
   return { [identity]: value };
 };
-
-const openMenu = (index = 1) => fireEvent.click(screen.getByRole("button", { name: `Candidate ${index} options` }));
 
 const savedTemplate = (fields = template.fields) => ({ ...template, fields, current_version: 3 });
 

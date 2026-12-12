@@ -1,3 +1,4 @@
+import { mainNavigationLink as navLink } from "./lib/testing/dom.js";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -2026,10 +2027,6 @@ async function moreActionDisabled(user, name) {
   await user.keyboard("{Escape}");
 
   return disabled;
-}
-
-function navLink(name) {
-  return within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("link", { name });
 }
 
 // The Workspace list comes before the breadcrumb in the DOM, so the first match is the list item.

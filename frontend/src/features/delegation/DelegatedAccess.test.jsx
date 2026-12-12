@@ -1,3 +1,4 @@
+import { jsonResponse as respond } from "../../test/appHarness.js";
 import React, { useSyncExternalStore } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -72,12 +73,8 @@ let toast;
 
 let navigateTo;
 
-function respond(body, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
-
 function failure(code, status) {
-  return respond({ error: { code, message: "Server message that must not be shown" } }, status);
+  return respond({ error: { code, message: "Server message that must not be shown" } }, { status });
 }
 
 // Routes are "METHOD path" keys; values are a Response factory or a function of the request.

@@ -1,3 +1,4 @@
+import { unloadPrevented } from "./testing/dom.js";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
@@ -15,13 +16,6 @@ function Editor({ dirty, label = "Editor", leaves, onDiscard }) {
   useUnsavedGuard(dirty, label, { leaves, onDiscard });
 
   return null;
-}
-
-function unloadPrevented() {
-  const unload = new Event("beforeunload", { cancelable: true });
-  window.dispatchEvent(unload);
-
-  return unload.defaultPrevented;
 }
 
 describe("useUnsavedGuard", () => {

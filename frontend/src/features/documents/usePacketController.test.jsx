@@ -1,18 +1,9 @@
+import { deferred } from "../../test/appHarness.js";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { usePacketController } from "./usePacketController.js";
 import { useState } from "react";
 import { flushSync } from "react-dom";
-
-function deferred() {
-  let resolve;
-
-  const promise = new Promise((done) => {
-    resolve = done;
-  });
-
-  return { promise, resolve };
-}
 
 const packet = { packet_id: "p1", source_name: "packet.pdf", status: "awaiting_review", plan_revision: 1 };
 

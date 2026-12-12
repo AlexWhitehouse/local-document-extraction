@@ -1,5 +1,6 @@
+import { mainNavigationLink as nav, unloadPrevented } from "./lib/testing/dom.js";
 import React from "react";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -15,7 +16,7 @@ const createAuthClient = () => ({
 const toast = { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() };
 
 import { App } from "./App.jsx";
-import { WORKSPACE_STORAGE_KEY } from "./test/appHarness.js";
+import { WORKSPACE_STORAGE_KEY, jsonResponse as response } from "./test/appHarness.js";
 
 const account = { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: "session" } };
 
@@ -42,9 +43,6 @@ const documents = ["first", "second", "older"].map((id, index) => ({
 
 let removedTemplates, removedDocuments, delayDetail;
 
-const response = (body, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-
 beforeEach(() => {
   auth.session = account;
   removedTemplates = new Set();
@@ -64,7 +62,7 @@ beforeEach(() => {
       const saved = JSON.parse(options.body);
       templates.push({ ...saved, id: "three", current_version: 1 });
 
-      return response({ template_id: "three", name: saved.name, version: 1 }, 201);
+      return response({ template_id: "three", name: saved.name, version: 1 }, { status: 201 });
     }
 
     if (path === "/v1/templates") return response({ templates: templates.filter((t) => !removedTemplates.has(t.id)) });
@@ -75,7 +73,7 @@ beforeEach(() => {
       if (delayDetail) return delayDetail(id);
       const template = templates.find((t) => t.id === id && !removedTemplates.has(id));
 
-      return template ? response(template) : response({ error: "not found" }, 404);
+      return template ? response(template) : response({ error: "not found" }, { status: 404 });
     }
 
     if (path === "/v1/jobs")
@@ -86,7 +84,7 @@ beforeEach(() => {
         next_cursor: "older",
       });
 
-    if (path.startsWith("/v1/packets/")) return response({ error: "not found" }, 404);
+    if (path.startsWith("/v1/packets/")) return response({ error: "not found" }, { status: 404 });
 
     if (path.startsWith("/v1/jobs/")) {
       const id = path.split("/").at(-1);
@@ -99,7 +97,7 @@ beforeEach(() => {
 
       const job = documents.find((d) => d.job_id === id && !removedDocuments.has(id));
 
-      return job ? response(job) : response({ error: "not found" }, 404);
+      return job ? response(job) : response({ error: "not found" }, { status: 404 });
     }
 
     return response({ invitations: [], users: [], models: [], packets: [], tags: [] });
@@ -110,15 +108,6 @@ function open(path) {
   window.history.replaceState(null, "", path);
 
   return render(<App createAuthClient={createAuthClient} notifications={toast} />);
-}
-
-const nav = (name) => within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("link", { name });
-
-function unloadPrevented() {
-  const unload = new Event("beforeunload", { cancelable: true });
-  window.dispatchEvent(unload);
-
-  return unload.defaultPrevented;
 }
 
 async function history(direction) {

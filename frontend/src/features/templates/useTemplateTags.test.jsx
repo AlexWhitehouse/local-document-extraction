@@ -1,4 +1,7 @@
-import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
+import { answerDialog } from "../../lib/testing/dom.js";
+import { templateControllerProps as propsFor } from "../../lib/testing/templates.js";
+import { deferred } from "../../test/appHarness.js";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController.js";
 
@@ -12,26 +15,6 @@ const saved = {
 };
 
 const tag = { id: "tag_invoice", name: "invoice", template_count: 1 };
-
-const propsFor = (request) => ({
-  request,
-  workspaceId: "workspace_a",
-  sessionId: "session_a",
-  hasApiAccess: true,
-  activePage: "templates",
-  showActionToast: vi.fn(),
-  onActivePageChange: vi.fn(),
-});
-
-const deferred = () => {
-  let resolve;
-
-  const promise = new Promise((yes) => {
-    resolve = yes;
-  });
-
-  return { resolve, promise };
-};
 
 const mutations = (request) =>
   request.mock.calls.filter(([, options]) => options.method === "PATCH" || options.method === "POST");
@@ -82,14 +65,6 @@ const server = () => {
     throw new Error(`Unexpected path: ${path}`);
   });
 };
-
-// Confirms or cancels the in-app dialog that delete flows open.
-async function answerDialog(name) {
-  const button = await screen.findByRole("button", { name });
-  await act(async () => {
-    fireEvent.click(button);
-  });
-}
 
 describe("Template tag draft lifetime", () => {
   it("creates associations only on Save, resets abandoned drafts, and navigates to stored tags", async () => {

@@ -1,3 +1,4 @@
+import { templateControllerProps as propsFor } from "../../lib/testing/templates.js";
 import React from "react";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -12,16 +13,6 @@ const proposal = {
 };
 
 const file = new File(["sample"], "receipt.png", { type: "image/png" });
-
-const propsFor = (request) => ({
-  request,
-  workspaceId: "workspace_a",
-  sessionId: "session_a",
-  hasApiAccess: true,
-  activePage: "templates",
-  showActionToast: vi.fn(),
-  onActivePageChange: vi.fn(),
-});
 
 const deferred = () => {
   let resolve;
