@@ -57,7 +57,6 @@ async function setup({ route = {}, getDocument, documents = [] } = {}) {
     listDocuments: vi.fn(async () => ({ jobs: documents, total: documents.length })),
     listDocumentEntries: vi.fn(async () => ({ jobs: documents, packets: [packet], total: documents.length + 2 })),
     getFilterOptions: vi.fn(async () => ({ available_models: [] })),
-    listPackets: vi.fn(async () => ({ packets: [packet] })),
     getPacket: vi.fn(async () => packet),
     getDocument: vi.fn(getDocument || (async (id) => [first, second].find((job) => job.job_id === id))),
     deleteDocument: vi.fn(async (id) => ({ deleted: true, job_id: id })),

@@ -23,9 +23,6 @@ export function DocumentContextList({
   packetError = "",
   onRetryPackets,
   onSelectPacket,
-  onLoadMorePackets,
-  hasMorePackets = false,
-  loadingPackets = false,
   selectedPacketIds = [],
   onTogglePacketSelection = () => {},
   documents,
@@ -78,10 +75,10 @@ export function DocumentContextList({
   const hasSelection = selectedIds.size > 0;
   const selectedCount = selectedDocumentCount ?? selectedIds.size;
   const areAllLoadedChecked = items.length > 0 && checkedItemCount === items.length;
-  const hasMore = Boolean(hasMoreDocuments || hasMorePackets);
 
   // Everything is selected once every row is ticked and nothing is left to load, or every match is picked by ID.
-  const isEverythingSelected = areAllLoadedChecked && (!hasMore || (isSearching && selectedCount >= matchTotal));
+  const isEverythingSelected =
+    areAllLoadedChecked && (!hasMoreDocuments || (isSearching && selectedCount >= matchTotal));
 
   const selectAllTotal = isSearching ? matchTotal : totalDocuments;
   const isSelectionLocked = isDeletingDocuments || isExportingDocuments;
@@ -393,15 +390,13 @@ export function DocumentContextList({
           <EmptyState variant="inline" message="No documents match this search." />
         ) : null}
         {isWorkspaceEmpty ? <EmptyDocumentList /> : null}
-        {hasMoreDocuments || hasMorePackets || loadMoreError ? (
+        {hasMoreDocuments || loadMoreError ? (
           <LoadMore
             label="Load more documents"
-            pending={isLoadingMoreDocuments || loadingPackets}
+            pending={isLoadingMoreDocuments}
             error={loadMoreError ? describeError(loadMoreError, "This couldn't be loaded.") : ""}
             onLoadMore={() => {
               if (hasMoreDocuments) onLoadMoreDocuments();
-
-              if (hasMorePackets) onLoadMorePackets?.();
             }}
           />
         ) : null}

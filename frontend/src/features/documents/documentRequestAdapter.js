@@ -263,9 +263,6 @@ export function createDocumentRequestAdapter({ request, cacheMaxBytes }) {
 
       return result;
     },
-    listPackets({ cursor } = {}) {
-      return documentRequest(`/packets${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`, { method: "GET" });
-    },
     getPacket(packetId) {
       return documentRequest(`/packets/${encodeURIComponent(normalizedDocumentId(packetId))}`, { method: "GET" });
     },

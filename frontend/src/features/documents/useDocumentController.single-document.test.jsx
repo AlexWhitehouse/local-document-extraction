@@ -39,7 +39,6 @@ async function setup(initialPacket = finished, initialDocuments = []) {
       total: initialDocuments.length + packets.flatMap((packet) => packet.children || []).length,
     })),
     getFilterOptions: vi.fn(async () => ({ available_models: [] })),
-    listPackets: vi.fn(async () => ({ packets })),
     getPacket: vi.fn(async (id) => packets.find((packet) => packet.packet_id === id)),
     getDocument: vi.fn(async (id) =>
       id === child.job_id ? child : initialDocuments.find((document) => document.job_id === id),

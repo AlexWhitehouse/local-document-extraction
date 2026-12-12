@@ -116,17 +116,14 @@ export function useDocumentController({
     workspaceId: normalizedWorkspaceId,
     enabled: hasApiAccess,
     onAccessDenied: revalidateAccess,
-    onJobsChanged: () => reconciliation.refresh(),
     showActionToast,
-    listing: documentRequests.listDocumentEntries
-      ? {
-          packets: snapshot.packets,
-          loading: snapshot.loadingMore,
-          refresh: reconciliation.refresh,
-          receivePackets: reconciliation.receivePackets,
-          removePackets: reconciliation.removePackets,
-        }
-      : undefined,
+    listing: {
+      packets: snapshot.packets,
+      loading: snapshot.loadingMore,
+      refresh: reconciliation.refresh,
+      receivePackets: reconciliation.receivePackets,
+      removePackets: reconciliation.removePackets,
+    },
   });
 
   const packetControllerRef = useRef(packetController);
@@ -546,8 +543,7 @@ export function useDocumentController({
 
       if (!(await reconciliation.loadAll()) || scope !== actionScopeRef.current) return;
       const current = reconciliation.getSnapshot();
-      const packets = documentRequests.listDocumentEntries ? current.packets : packetControllerRef.current.packets;
-      const listed = listedEntryIds(packets, current.documents);
+      const listed = listedEntryIds(current.packets, current.documents);
       reconciliation.toggleSelection(listed.documentIds, true);
       setSelectedPacketIds(listed.packetIds);
     } catch (error) {
@@ -848,9 +844,6 @@ export function useDocumentController({
       onSelectPacket: selectPacket,
       selectedPacketIds: checkedPackets.map((packet) => packet.packet_id),
       onTogglePacketSelection: togglePacketSelection,
-      hasMorePackets: !searchFilter && packetController.hasMore,
-      loadingPackets: packetController.loading,
-      onLoadMorePackets: () => packetController.refresh({ append: true }),
       selectedDocumentIds,
       selectedDocumentCount,
       totalDocuments,
