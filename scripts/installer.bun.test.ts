@@ -248,6 +248,7 @@ describe("macOS/Linux release installer", () => {
 
     expect(entries.has("./backend-go/internal/pdfwire/contract.json")).toBe(true);
     expect(entries.has("./backend-go/internal/pipeline/usage_receipt.json")).toBe(true);
+    expect(entries.has("./backend-go/internal/pipeline/bridge_contract.json")).toBe(true);
 
     const nativeDirectories = listing.output.trim().split("\n").filter((entry) => /^\.\/backend-go\/bin\/[^/]+\/$/.test(entry));
     expect(nativeDirectories.sort()).toEqual([

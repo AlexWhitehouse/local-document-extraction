@@ -4,7 +4,8 @@ import { hasFilesystemErrorCode } from "./localStatePaths";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, mkdtemp, rm, readdir, statfs } from "node:fs/promises";
 import { join } from "node:path";
-import { isJsonObject, parseJson, type JsonValue } from "../../shared/json";
+import { isJsonObject, parseJson } from "../../shared/json";
+import { GO_BRIDGE, goBridgeResponse, readGoBridgeCallback } from "./goBridgeContract";
 import { RetryableError } from "./consumer/modelGateway";
 import { HttpError } from "./lib/http";
 import { createGoProcessingSession, processingSourceError, type GoProcessingContext, type GoProcessingOptions } from "./goProcessingSession";
@@ -25,7 +26,7 @@ export async function startGoProcessor(
   const sessions = new Map<string, ReturnType<typeof createGoProcessingSession>>();
 
   const bridge = Bun.serve({
-    hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 34 * 1024 * 1024,
+    hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: GO_BRIDGE.limits.requestBytes,
     fetch: (request) => {
       const supplied = Buffer.from(request.headers.get("authorization") ?? "");
       const expected = Buffer.from(`Bearer ${token}`);
@@ -86,9 +87,13 @@ export async function startGoProcessor(
 
         if (done) throw new Error("Go processor exited before readiness");
         output += new TextDecoder().decode(value);
-        const address = output.match(/^GO_PROCESSOR_READY (127\.0\.0\.1:\d+)$/m)?.[1];
+        const ready = output.match(/^GO_PROCESSOR_READY (127\.0\.0\.1:\d+)(?: bridge\/(\d+))?$/m);
 
-        if (address) origin = `http://${address}`;
+        if (ready && ready[2] !== String(GO_BRIDGE.version)) {
+          throw new Error(`Go processor bridge version ${ready[2] ?? "unknown"} does not match ${GO_BRIDGE.version}. Run bun run build before starting the application.`);
+        }
+
+        if (ready) origin = `http://${ready[1]}`;
 
         if (output.length > 4096) throw new Error("Invalid Go processor readiness output");
       }
@@ -236,13 +241,13 @@ async function handleCallback(
   operation: string,
 ): Promise<Response> {
   try {
-    const body: JsonValue = parseJson(await request.text());
+    const text = await request.text();
 
-    // Go defers reacquiring its permit to the call that next needs it.
-    if (request.headers.get("x-resume-capacity") === "1") await session("capacity/resume", null);
-    const result = await session(operation, body);
+    // Go defers reacquiring its permit to the call that next needs it, and
+    // treats it as reacquired even when the operation is then rejected.
+    if (request.headers.get(GO_BRIDGE.resumeHeader) === "1") await session("capacity/resume", null);
 
-    return Response.json(result);
+    return goBridgeResponse(operation, await session(operation, readGoBridgeCallback(operation, text)));
   } catch (cause) {
     const error = cause instanceof Error ? processingSourceError(cause) ?? cause : cause;
 
@@ -252,6 +257,6 @@ async function handleCallback(
       code: error instanceof HttpError ? error.code : undefined,
       retry_after_ms: error instanceof RetryableError ? error.retryAfterMs ?? 0 : 0,
       status: error instanceof RetryableError ? error.status ?? 0 : 0,
-    }, { status: 409 });
+    }, { status: GO_BRIDGE.rejectionStatus });
   }
 }
