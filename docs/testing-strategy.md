@@ -42,9 +42,10 @@ Negative checks remain useful for security and validation rules. For example, in
 
 | Command (from the root) | What it runs |
 | --- | --- |
-| `bun run test:tooling` | CSS token policy, production dependency boundaries and Source storage setup. |
+| `bun run test:tooling` | Tests of the development scripts, such as the CSS token policy, production dependency boundaries, test suite classification and Source storage setup. |
 | `bun run test` | Tooling, backend and frontend test suites. |
 | `bun run test:services` | Managed PostgreSQL and RustFS, multi-machine coordination and installation export, restore and moves. |
+| `bun run test:installer` | Installation, upgrade and recovery of a packaged release. |
 | `bun run --cwd frontend test:coverage` | Frontend tests, failing if coverage drops below `frontend/coverage-baseline.json`. |
 | `bun run test:e2e` | Builds the frontend and runs the browser journeys (see [e2e/README.md](../e2e/README.md)). |
 | `bun run ci:quality` | Tooling tests, typecheck, lint, build and both runtime coverage suites with evidence on Ubuntu and macOS. |
@@ -61,6 +62,21 @@ The backend coverage run includes the complete suite, including the three servic
 Worker-count benchmarks and randomized backend repetition run on the weekly schedule or when the CI workflow is dispatched manually. They do not run for PRs or when the Release workflow calls CI, including manual releases.
 
 `bun run test:installer` normally packages a fresh release. To test existing release assets instead, set `INSTALLER_TEST_RELEASE_DIR` to the directory containing `install.sh`, `document-extraction.tar.gz`, and its `.sha256` file. The suite verifies the archive's revision and checksum before exercising installation and upgrades. The directory must contain assets from the current checkout.
+
+## Which suite runs a test file
+
+Suites find their test files by directory and name, so a new test file needs no list entry. [scripts/testSuites.ts](../scripts/testSuites.ts) assigns every JS and TypeScript test file to exactly one suite:
+
+| Test files | Suite | Run by |
+| --- | --- | --- |
+| `scripts/install*.bun.test.ts` | installer | `bun run test:installer` |
+| Other `scripts/*.bun.test.ts` | tooling | `bun run test:tooling` |
+| `*.test.*`, `*.spec.*`, `*_test.*` and `*_spec.*` under `backend/` | backend | `bun run --cwd backend test` and `test:evidence` |
+| `*.test.*` and `*.spec.*` under `frontend/` | frontend | `bun run --cwd frontend test` and `test:coverage` |
+| `e2e/**/*.spec.ts` | browser | Playwright in `bun run test:e2e` |
+| `e2e/**/*.bun.test.ts` | e2e support | `bun run test:e2e` |
+
+The backend suite already includes the files `bun run test:services` reruns and the real-process smoke test. They are listed by name in the same script. `bun run lint` fails when a test file matches no suite, such as one under `shared/` or in a subdirectory of `scripts/`. It also fails when a file matches two suites and would run twice, or when a named backend file no longer exists.
 
 ## Coverage floors
 
