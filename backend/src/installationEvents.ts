@@ -31,8 +31,6 @@ type EventKind = keyof EventIds;
 
 export type InstallationEvent = { [Kind in EventKind]: { kind: Kind } & EventIds[Kind] }[EventKind];
 
-export type InstallationEventPublisher = (event: InstallationEvent) => Promise<void>;
-
 export type InstallationEventSubscriber = {
   wakeWorkers?(event: InstallationEvent): void;
   event(event: InstallationEvent): void | Promise<void>;
@@ -42,8 +40,8 @@ export type InstallationEventSubscriber = {
 
 const maxDirtyWorkspaces = 256;
 
-export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">): InstallationEventPublisher {
-  return async ({ kind, ...ids }) => {
+export function postgresEventPublisher(transaction: Pick<PostgresDatabase, "run">) {
+  return async ({ kind, ...ids }: InstallationEvent) => {
     await transaction.run("SELECT pg_notify($1, $2)", eventChannels[kind], JSON.stringify(ids));
   };
 }
