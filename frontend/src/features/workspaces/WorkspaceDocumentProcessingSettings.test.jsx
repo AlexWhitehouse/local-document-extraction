@@ -18,21 +18,36 @@ function fixture(settings = disabled) {
   });
 }
 
+// Each PUT waits until the test settles it with `completeSave(settings)`.
+function slowSaves() {
+  let completeSave;
+
+  const coreRequest = vi.fn(async (_path, request) =>
+    request.method === "PUT"
+      ? await new Promise((resolve) => {
+          completeSave = resolve;
+        })
+      : disabled,
+  );
+
+  return { coreRequest, completeSave: (settings) => completeSave(settings) };
+}
+
+function renderPanel(coreRequest) {
+  function Harness() {
+    return <WorkspaceDocumentProcessingSettings controller={useWorkspaceDocumentProcessingSettings({ ...props, coreRequest })} />;
+  }
+
+  render(<Harness />);
+
+  return { splitting: screen.getByLabelText("Enable smart splitting"), blank: screen.getByLabelText("Exclude blank pages") };
+}
+
 describe("Workspace document processing settings", () => {
   it("enables blank removal only with splitting and preserves the saved preference when splitting is disabled", async () => {
     const coreRequest = fixture();
 
-    function Harness() {
-      return (
-        <WorkspaceDocumentProcessingSettings
-          controller={useWorkspaceDocumentProcessingSettings({ ...props, coreRequest })}
-        />
-      );
-    }
-
-    render(<Harness />);
-    const splitting = screen.getByLabelText("Enable smart splitting");
-    const blank = screen.getByLabelText("Exclude blank pages");
+    const { splitting, blank } = renderPanel(coreRequest);
     await waitFor(() => expect(splitting.disabled).toBe(false));
     expect(splitting.checked).toBe(false);
     expect(blank.disabled).toBe(true);
@@ -66,27 +81,8 @@ describe("Workspace document processing settings", () => {
   });
 
   it("shows the optimistic policy while keeping dependent changes unavailable until it is saved", async () => {
-    let completeSave;
-
-    const coreRequest = vi.fn(async (_path, request) =>
-      request.method === "PUT"
-        ? await new Promise((resolve) => {
-            completeSave = resolve;
-          })
-        : disabled,
-    );
-
-    function Harness() {
-      return (
-        <WorkspaceDocumentProcessingSettings
-          controller={useWorkspaceDocumentProcessingSettings({ ...props, coreRequest })}
-        />
-      );
-    }
-
-    render(<Harness />);
-    const splitting = screen.getByLabelText("Enable smart splitting");
-    const blank = screen.getByLabelText("Exclude blank pages");
+    const { coreRequest, completeSave } = slowSaves();
+    const { splitting, blank } = renderPanel(coreRequest);
     await waitFor(() => expect(splitting.disabled).toBe(false));
 
     fireEvent.click(splitting);
@@ -110,16 +106,7 @@ describe("Workspace document processing settings", () => {
   });
 
   it("ignores a save response after switching Workspace and suppresses simultaneous writes", async () => {
-    let completeSave;
-
-    const coreRequest = vi.fn(async (_path, request) =>
-      request.method === "PUT"
-        ? await new Promise((resolve) => {
-            completeSave = resolve;
-          })
-        : disabled,
-    );
-
+    const { coreRequest, completeSave } = slowSaves();
     const { result, rerender } = renderHook(
       (scope) => useWorkspaceDocumentProcessingSettings({ ...scope, coreRequest }),
       { initialProps: props },
@@ -150,13 +137,8 @@ describe("Workspace document processing settings", () => {
     );
 
     await waitFor(() => expect(result.current.settings).not.toBeNull());
-    let rejectSave;
-    coreRequest.mockImplementationOnce(
-      () =>
-        new Promise((_, reject) => {
-          rejectSave = reject;
-        }),
-    );
+    const save = Promise.withResolvers();
+    coreRequest.mockImplementationOnce(() => save.promise);
     let pending;
     act(() => {
       pending = result.current.update("enable_smart_splitting", true);
@@ -164,7 +146,7 @@ describe("Workspace document processing settings", () => {
     // The new value shows while the save is in flight.
     expect(result.current.settings.enable_smart_splitting).toBe(true);
     await act(async () => {
-      rejectSave(new Error("offline"));
+      save.reject(new Error("offline"));
       await pending;
     });
     expect(showActionToast).toHaveBeenCalledWith("workspace.documentProcessing", "failure");
