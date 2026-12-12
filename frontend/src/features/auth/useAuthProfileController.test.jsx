@@ -11,9 +11,7 @@ function renderController(overrides) {
     sessionUserName: "Ada Lovelace",
     sessionUserEmail: "ada@example.com",
     onSessionChanging: vi.fn(),
-    onClearWorkspaceScopedTemplates: vi.fn(),
-    onClearWorkspaceScopedDocuments: vi.fn(),
-    onClearSessionWorkspaceData: vi.fn(),
+    onSessionCleared: vi.fn(),
     ...overrides,
   };
 
@@ -79,7 +77,7 @@ describe("profile menu feedback", () => {
     await act(async () => result.current.profileMenu.onSignOut());
 
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't sign out.", expect.anything()));
-    expect(props.onClearSessionWorkspaceData).not.toHaveBeenCalled();
+    expect(props.onSessionCleared).not.toHaveBeenCalled();
     expect(result.current.profileMenu.isSigningOut).toBe(false);
   });
 
@@ -93,9 +91,7 @@ describe("profile menu feedback", () => {
       rerender({ ...props, hasSession: false, sessionUserName: "" });
 
       expect(props.onSessionChanging).toHaveBeenCalledOnce();
-      expect(props.onClearWorkspaceScopedTemplates).toHaveBeenCalledOnce();
-      expect(props.onClearWorkspaceScopedDocuments).toHaveBeenCalledOnce();
-      expect(props.onClearSessionWorkspaceData).toHaveBeenCalledOnce();
+      expect(props.onSessionCleared).toHaveBeenCalledOnce();
     });
 
     it("doesn't clear session state again after signing out", async () => {
@@ -105,7 +101,7 @@ describe("profile menu feedback", () => {
       rerender({ ...props, hasSession: false });
 
       expect(props.onSessionChanging).toHaveBeenCalledOnce();
-      expect(props.onClearSessionWorkspaceData).toHaveBeenCalledOnce();
+      expect(props.onSessionCleared).toHaveBeenCalledOnce();
     });
   });
 

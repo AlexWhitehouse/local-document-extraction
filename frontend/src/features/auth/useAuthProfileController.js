@@ -37,9 +37,7 @@ export function useAuthProfileController({
   hasSession,
   sessionUserName,
   sessionUserEmail,
-  onClearWorkspaceScopedTemplates,
-  onClearWorkspaceScopedDocuments,
-  onClearSessionWorkspaceData,
+  onSessionCleared,
   onSessionChanging,
   confirmSignOut,
   continuationURL = "",
@@ -162,7 +160,7 @@ export function useAuthProfileController({
 
   clearEndedSessionRef.current = () => {
     onSessionChanging?.();
-    clearSessionState();
+    onSessionCleared?.();
   };
 
   useEffect(() => {
@@ -393,17 +391,11 @@ export function useAuthProfileController({
     setFieldErrors((previous) => withFieldError(previous, field, ""));
   }
 
-  function clearSessionState() {
-    onClearWorkspaceScopedTemplates();
-    onClearWorkspaceScopedDocuments();
-    onClearSessionWorkspaceData();
-  }
-
   async function signOut() {
     try {
       onSessionChanging?.();
       await authClient.signOut();
-      clearSessionState();
+      onSessionCleared?.();
       // Already cleared, so the session ending next isn't treated as ending elsewhere.
       hadSessionRef.current = false;
       await refetchSession();

@@ -602,11 +602,11 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     hasSession,
     sessionUserName,
     sessionUserEmail,
-    onClearWorkspaceScopedTemplates: templateController.actions.clearWorkspaceScopedTemplates,
-    onClearWorkspaceScopedDocuments: clearWorkspaceScopedDocuments,
     // The next account signs in at /, not at a Workspace route that belonged to the last one,
     // unless it signs out to open an invite link with the right address.
-    onClearSessionWorkspaceData: () => {
+    onSessionCleared: () => {
+      templateController.actions.clearWorkspaceScopedTemplates();
+      clearWorkspaceScopedDocuments();
       workspaceController.actions.clearSessionWorkspaceData();
       navigate(signOutReturnPathRef.current || "/", { replace: true, force: true });
     },
@@ -1171,11 +1171,6 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
     hasSession: false,
     sessionUserName: "",
     sessionUserEmail: "",
-    busy,
-    setBusy,
-    onClearWorkspaceScopedTemplates: () => {},
-    onClearWorkspaceScopedDocuments: () => {},
-    onClearSessionWorkspaceData: () => {},
   });
 
   if (!authOptions.emailPasswordEnabled || isRequestingNewLink) {
