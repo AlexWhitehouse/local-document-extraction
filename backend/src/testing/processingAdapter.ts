@@ -7,24 +7,31 @@ import { createLocalExtractionRunner as createRunner, type TestRunnerOptions } f
 import { createGoProcessingSession, type GoProcessingOptions } from "../goProcessingSession";
 import { createTestSourceStorage } from "./installationSourceFilesFixture";
 import type { LocalSourceFileStore } from "../sourceFileStore";
-import { classifyDocument, assessDocumentSplit } from "../consumer/documentAssessment";
+import type { AssessmentCandidate, AssessmentFeedback, DocumentClassification, DocumentSplitAssessment } from "../consumer/documentAssessmentContract";
 import { materializePdfPageGroups } from "../lib/pdfPageOperations";
-import { runExtraction, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
+import { runExtraction, runViaModelGateway, RetryableError, type ModelGatewayConfiguration } from "../consumer/modelGateway";
 import type { ModelFieldResult } from "../consumer/modelResultNormalizer";
 import type { FieldDefinition } from "../lib/types";
 import { HttpError } from "../lib/http";
-import { isJsonObject, isString, parseJson, type JsonValue } from "../../../shared/json";
+import { isJsonObject, isNumber, isString, parseJson, type JsonValue } from "../../../shared/json";
 
-type Completion = Awaited<ReturnType<typeof classifyDocument>> | Awaited<ReturnType<typeof assessDocumentSplit>> | { results: ModelFieldResult[] };
+type Completion = DocumentClassification | DocumentSplitAssessment | { results: ModelFieldResult[] };
+
+type ClassifyStub = (
+  environment: ModelGatewayConfiguration,
+  input: { source: Blob; candidates: AssessmentCandidate[]; previous?: AssessmentFeedback },
+) => Promise<DocumentClassification>;
 
 type Failure = { message: string; retryable: boolean; code?: string; retry_after_ms?: number; status?: number };
 
 /** Drives the authoritative adapter with controlled model/PDF responses. Actual
- * Go execution and transport are covered by goProcessor.bun.test.ts and Go tests. */
+ * Go execution and transport are covered by goProcessor.bun.test.ts and Go tests.
+ * Without a classify or split stub, the adapter's prepared request goes to the
+ * configured gateway with a text placeholder for the Source, as Go would send it. */
 export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "execute"> & {
   extract?: (input: { fields: FieldDefinition[]; signal: AbortSignal; sourceBytes: ArrayBuffer; sourceMimeType: string }) => Promise<ModelFieldResult[]>;
-  classify?: typeof classifyDocument;
-  splitDocument?: typeof assessDocumentSplit;
+  classify?: ClassifyStub;
+  splitDocument?: () => Promise<DocumentSplitAssessment>;
   materializePages?: typeof materializePdfPageGroups;
   sourceFileStore?: LocalSourceFileStore;
   sourceObjects?: GoProcessingOptions["sourceObjects"];
@@ -86,7 +93,8 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
         }
 
         if (!isString(task.prefix) || !isString(task.suffix) || !isString(task.source) || !isString(task.mime)) throw new Error("Invalid task descriptor");
-        const request = parseJson(`${task.prefix}{"type":"text","text":"source"}${task.suffix}`);
+        const body = `${task.prefix}{"type":"text","text":"source"}${task.suffix}`;
+        const request = parseJson(body);
 
         if (!isJsonObject(request) || !isString(request.model)) throw new Error("Invalid model request");
 
@@ -104,7 +112,7 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
 
         const metadata = (await context.store.getProcessingSource(context.job.job_id))!;
         const source = await sourceFiles.open(metadata.source_file_key, context.job.workspace_id) ?? Bun.file(task.source);
-        let result: Completion;
+        let completion: JsonValue;
 
         for (let retry = 0; ; retry++) {
           try {
@@ -122,19 +130,18 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
               );
 
               const sourceBytes = await source.arrayBuffer();
-              result = { results: input.extract ? await input.extract({ fields, signal: context.signal, sourceBytes, sourceMimeType: task.mime }) : await runExtraction(environment, fields, sourceBytes, task.mime, context.signal) };
-            } else if (stage === "route") {
+              completion = envelope({ results: input.extract ? await input.extract({ fields, signal: context.signal, sourceBytes, sourceMimeType: task.mime }) : await runExtraction(environment, fields, sourceBytes, task.mime, context.signal) });
+            } else if (stage === "route" && input.classify) {
               const routing = (await context.store.getDocumentRouting(context.job.job_id))!;
-              result = await (input.classify ?? classifyDocument)(environment, {
-                source, mimeType: task.mime, candidates: routing.candidates.map(({ id, name, description }) => ({ id, name, description: description ?? "" })),
-                previous: routing.selection_reason ? { reason: routing.selection_reason, evidence: routing.evidence } : undefined,
-              }, context.signal);
+              const candidates = routing.candidates.map(({ id, name, description }) => ({ id, name, description: description ?? "" }));
+              const assessment: Parameters<ClassifyStub>[1] = { source, candidates };
+
+              if (routing.selection_reason) assessment.previous = { reason: routing.selection_reason, evidence: routing.evidence };
+              completion = envelope(await input.classify(environment, assessment));
+            } else if (stage === "split" && input.splitDocument) {
+              completion = envelope(await input.splitDocument());
             } else {
-              const packet = (await context.store.getDocumentPacket(context.job.job_id))!;
-              result = await (input.splitDocument ?? assessDocumentSplit)(environment, {
-                source, selectedPages: packet.selected_pages, excludeBlankPages: packet.processing_policy.exclude_blank_pages,
-                previous: packet.reason ? { reason: packet.reason, evidence: packet.evidence } : undefined,
-              }, context.signal);
+              completion = await runViaModelGateway(environment, body, context.signal, isNumber(task.maximum_response_bytes) ? task.maximum_response_bytes : undefined);
             }
 
             break;
@@ -143,7 +150,7 @@ export function createLocalExtractionRunner(input: Omit<TestRunnerOptions, "exec
           }
         }
 
-        await session(`${stage}/complete`, envelope(result));
+        await session(`${stage}/complete`, completion);
 
         if (stage === "extract") return;
       }
