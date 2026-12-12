@@ -9,6 +9,7 @@ import {
 import { parseJson, type JsonValue, type JsonObject } from "../../../shared/json";
 import type { EvaluationEvidence } from "../../../shared/evaluationEvidence";
 import {
+  ASSISTANT_LIMITS,
   ASSISTANT_OUTPUT_CONTRACT,
   validateAssistantOutput,
   type EvidenceContext,
@@ -27,7 +28,8 @@ export const ASSISTANCE_LIMITS = {
   draftBytes: 64 * 1024,
   instructionsBytes: 4 * 1024,
   evidenceBytes: 128 * 1024,
-  outputBytes: 64 * 1024,
+  // The shared contract rejects a larger assistant response, so the model call stops there.
+  outputBytes: ASSISTANT_LIMITS.responseBytes,
   attempts: 3,
 } as const;
 
