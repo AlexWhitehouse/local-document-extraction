@@ -1,3 +1,4 @@
+import { createRunnerInvoice, queueRunnerJob } from "./testing/runnerJobFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
@@ -18,30 +19,8 @@ test("runner startup recovers queued jobs across local Workspace product stores"
   for (const workspaceId of workspaces) {
     const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
-    await store.createTemplate({
-      templateId: "tpl_invoice",
-      name: "Invoice",
-      description: "Extract invoice details.",
-      fields: [
-        {
-          id: "invoice_number",
-          name: "Invoice Number",
-          description: "Unique invoice identifier.",
-          data_type: "string",
-        },
-      ],
-      createdAt: "2026-07-09T12:00:00.000Z",
-    });
-    await store.createQueuedExtractionJob({
-      jobId: `job_${workspaceId}`,
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      sourceFileKey: `workspaces/${workspaceId}/jobs/job_${workspaceId}/source.png`,
-      sourceMimeType: "image/png",
-      sourceName: "invoice.png",
-      sourceFilePageCount: null,
-      submittedAt: "2026-07-09T12:01:00.000Z",
-    });
+    await createRunnerInvoice(store, "number");
+    await queueRunnerJob(store, workspaceId, `job_${workspaceId}`);
   }
 
   const runner = createLocalExtractionRunner({
@@ -67,32 +46,10 @@ test("runner startup requeues stale processing work and stops jobs that exhaust 
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
-  await store.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [
-      {
-        id: "invoice_number",
-        name: "Invoice Number",
-        description: "Unique invoice identifier.",
-        data_type: "string",
-      },
-    ],
-    createdAt: "2026-07-09T12:00:00.000Z",
-  });
+  await createRunnerInvoice(store, "number");
 
   for (const jobId of ["job_stale", "job_exhausted"]) {
-    await store.createQueuedExtractionJob({
-      jobId,
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      sourceFileKey: `workspaces/${workspaceId}/jobs/${jobId}/source.png`,
-      sourceMimeType: "image/png",
-      sourceName: "invoice.png",
-      sourceFilePageCount: null,
-      submittedAt: "2026-07-09T12:01:00.000Z",
-    });
+    await queueRunnerJob(store, workspaceId, jobId);
     await store.claimExtractionJobForProcessing({
       jobId,
       attempt: 1,
@@ -136,35 +93,13 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
   const workspaceId = "workspace_research";
   const store = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
-  await store.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [
-      {
-        id: "invoice_number",
-        name: "Invoice Number",
-        description: "Unique invoice identifier.",
-        data_type: "string",
-      },
-    ],
-    createdAt: "2026-07-09T12:00:00.000Z",
-  });
+  await createRunnerInvoice(store, "number");
 
   for (const [jobId, requeuedAt, retryDelayMs] of [
     ["job_deferred_first", "2026-07-09T12:03:00.000Z", 60_000],
     ["job_deferred_second", "2026-07-09T12:04:00.000Z", 120_000],
   ] as const) {
-    await store.createQueuedExtractionJob({
-      jobId,
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      sourceFileKey: `workspaces/${workspaceId}/jobs/${jobId}/source.png`,
-      sourceMimeType: "image/png",
-      sourceName: "invoice.png",
-      sourceFilePageCount: null,
-      submittedAt: "2026-07-09T12:01:00.000Z",
-    });
+    await queueRunnerJob(store, workspaceId, jobId);
     await store.claimExtractionJobForProcessing({
       jobId,
       attempt: 1,
@@ -180,16 +115,7 @@ test("recovery selects ready queued jobs ahead of older deferred retries", async
     });
   }
 
-  await store.createQueuedExtractionJob({
-    jobId: "job_ready",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey: `workspaces/${workspaceId}/jobs/job_ready/source.png`,
-    sourceMimeType: "image/png",
-    sourceName: "invoice.png",
-    sourceFilePageCount: null,
-    submittedAt: "2026-07-09T12:05:00.000Z",
-  });
+  await queueRunnerJob(store, workspaceId, "job_ready", { submittedAt: "2026-07-09T12:05:00.000Z" });
 
   const recovered = await store.recoverExtractionJobs({
     limit: 2,
@@ -208,38 +134,9 @@ test("runner retries transient model failures within bounds and protects termina
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ job_id: string; attempt: number }> = [];
 
-  await store.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [
-      {
-        id: "invoice_number",
-        name: "Invoice Number",
-        description: "Unique invoice identifier.",
-        data_type: "string",
-      },
-    ],
-    createdAt: "2026-07-09T12:00:00.000Z",
-  });
+  await createRunnerInvoice(store, "number");
 
-  const sourceFileKey = await sourceFiles.write({
-    workspaceId,
-    jobId: "job_retry",
-    mimeType: "image/png",
-    bytes: new Uint8Array([137, 80, 78, 71]),
-  });
-
-  await store.createQueuedExtractionJob({
-    jobId: "job_retry",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey,
-    sourceMimeType: "image/png",
-    sourceName: "invoice.png",
-    sourceFilePageCount: null,
-    submittedAt: "2026-07-09T12:01:00.000Z",
-  });
+  const { job } = await queueRunnerJob(store, workspaceId, "job_retry", { sourceFiles });
   await configureTestWorkspace({
     stateDirectory,
     workspaceId,
@@ -266,14 +163,7 @@ test("runner retries transient model failures within bounds and protects termina
     stateDirectory,
   });
 
-  const firstAttempt = {
-    job_id: "job_retry",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-09T12:01:00.000Z",
-    attempt: 1,
-  };
+  const firstAttempt = { ...job, attempt: 1 };
 
   await runner.run(firstAttempt);
   expect(await store.getExtractionJob("job_retry")).toMatchObject({
@@ -305,38 +195,13 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduledJobs: Array<{ attempt: number; not_before?: string }> = [];
 
-  await store.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [
-      {
-        id: "invoice_number",
-        name: "Invoice Number",
-        description: "Unique invoice identifier.",
-        data_type: "string",
-      },
-    ],
-    createdAt: "2026-07-10T20:00:00.000Z",
-  });
+  await createRunnerInvoice(store, "number", "2026-07-10T20:00:00.000Z");
 
-  const sourceFileKey = await sourceFiles.write({
-    workspaceId,
-    jobId: "job_retry_delay",
-    mimeType: "image/png",
-    bytes: new Uint8Array([137, 80, 78, 71]),
-  });
-
-  await store.createQueuedExtractionJob({
-    jobId: "job_retry_delay",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey,
-    sourceMimeType: "image/png",
-    sourceName: "invoice.png",
-    sourceFilePageCount: null,
+  const { job } = await queueRunnerJob(store, workspaceId, "job_retry_delay", {
+    sourceFiles,
     submittedAt: "2026-07-10T20:00:00.000Z",
   });
+
   let modelCalls = 0;
 
   const runner = createLocalExtractionRunner({
@@ -359,14 +224,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
   });
 
   const beforeRetry = Date.now();
-  await runner.run({
-    job_id: "job_retry_delay",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-10T20:00:00.000Z",
-    attempt: 1,
-  });
+  await runner.run({ ...job, attempt: 1 });
 
   expect(scheduledJobs).toHaveLength(1);
   const [retry] = scheduledJobs;
@@ -376,14 +234,7 @@ test("runner schedules a retry no earlier than the configured retry delay", asyn
   expect(Date.parse(retry.not_before)).toBeGreaterThanOrEqual(beforeRetry + 15 * 60_000);
   expect(Date.parse(retry.not_before)).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
 
-  await runner.run({
-    job_id: "job_retry_delay",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-10T20:01:00.000Z",
-    attempt: 2,
-  });
+  await runner.run({ ...job, enqueued_at: "2026-07-10T20:01:00.000Z", attempt: 2 });
   expect(modelCalls).toBe(1);
 
   scheduledJobs.length = 0;

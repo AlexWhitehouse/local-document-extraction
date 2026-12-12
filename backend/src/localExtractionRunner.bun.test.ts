@@ -1,3 +1,4 @@
+import { createRunnerInvoice, queueRunnerJob } from "./testing/runnerJobFixture";
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { expect } from "bun:test";
@@ -17,31 +18,9 @@ test("the local extraction runner completes a queued job with normalized results
   const productStore = await createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
-  await productStore.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [{ id: "total_amount", name: "Total Amount", description: "Invoice total.", data_type: "number" }],
-    createdAt: "2026-07-09T12:00:00.000Z",
-  });
+  await createRunnerInvoice(productStore, "total");
 
-  const sourceFileKey = await sourceFiles.write({
-    workspaceId,
-    jobId: "job_invoice",
-    mimeType: "image/png",
-    bytes: new Uint8Array([137, 80, 78, 71]),
-  });
-
-  await productStore.createQueuedExtractionJob({
-    jobId: "job_invoice",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey,
-    sourceMimeType: "image/png",
-    sourceName: "invoice.png",
-    sourceFilePageCount: null,
-    submittedAt: "2026-07-09T12:01:00.000Z",
-  });
+  const { job, sourceFileKey } = await queueRunnerJob(productStore, workspaceId, "job_invoice", { sourceFiles });
 
   const runner = createLocalExtractionRunner({
     extract: async () => [
@@ -51,13 +30,7 @@ test("the local extraction runner completes a queued job with normalized results
     stateDirectory,
   });
 
-  await runner.run({
-    job_id: "job_invoice",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-09T12:01:00.000Z",
-  });
+  await runner.run(job);
 
   expect(await productStore.getExtractionJob("job_invoice")).toMatchObject({
     job_id: "job_invoice",
@@ -99,22 +72,10 @@ test("the local extraction runner resolves current model settings for each extra
     createdAt: "2026-07-09T12:00:00.000Z",
   });
 
-  const sourceFileKey = await sourceFiles.write({
-    workspaceId,
-    jobId: "job_dynamic",
-    mimeType: "image/png",
-    bytes: new Uint8Array([137, 80, 78, 71]),
-  });
-
-  await productStore.createQueuedExtractionJob({
-    jobId: "job_dynamic",
+  const { job } = await queueRunnerJob(productStore, workspaceId, "job_dynamic", {
+    sourceFiles,
     templateId: "tpl_dynamic",
-    templateVersion: 1,
-    sourceFileKey,
-    sourceMimeType: "image/png",
     sourceName: "dynamic.png",
-    sourceFilePageCount: null,
-    submittedAt: "2026-07-09T12:01:00.000Z",
   });
 
   const runner = createLocalExtractionRunner({
@@ -133,13 +94,7 @@ test("the local extraction runner resolves current model settings for each extra
     modelName: "updated/model",
     gatewayUrl: "http://127.0.0.1:11434/v1",
   });
-  await runner.run({
-    job_id: "job_dynamic",
-    workspace_id: workspaceId,
-    template_id: "tpl_dynamic",
-    template_version: 1,
-    enqueued_at: "2026-07-09T12:01:00.000Z",
-  });
+  await runner.run(job);
 
   expect(analyticsEvents).toEqual([
     expect.objectContaining({
@@ -174,39 +129,15 @@ test("the local extraction runner records durable failures for missing Source fi
     record: (event) => analyticsEvents.push(event),
   };
 
-  await productStore.createTemplate({
-    templateId: "tpl_invoice",
-    name: "Invoice",
-    description: "Extract invoice details.",
-    fields: [{ id: "total_amount", name: "Total Amount", description: "Invoice total.", data_type: "number" }],
-    createdAt: "2026-07-09T12:00:00.000Z",
-  });
-  await productStore.createQueuedExtractionJob({
-    jobId: "job_missing_source",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey: sourceFiles.newJobKey({ workspaceId, jobId: "job_missing_source", extension: "png" }),
-    sourceMimeType: "image/png",
+  await createRunnerInvoice(productStore, "total");
+
+  const { job: missingJob } = await queueRunnerJob(productStore, workspaceId, "job_missing_source", {
+    missingKey: sourceFiles.newJobKey({ workspaceId, jobId: "job_missing_source", extension: "png" }),
     sourceName: "missing.png",
-    sourceFilePageCount: null,
-    submittedAt: "2026-07-09T12:01:00.000Z",
   });
 
-  const modelSourceFileKey = await sourceFiles.write({
-    workspaceId,
-    jobId: "job_model_failure",
-    mimeType: "image/png",
-    bytes: new Uint8Array([137, 80, 78, 71]),
-  });
-
-  await productStore.createQueuedExtractionJob({
-    jobId: "job_model_failure",
-    templateId: "tpl_invoice",
-    templateVersion: 1,
-    sourceFileKey: modelSourceFileKey,
-    sourceMimeType: "image/png",
-    sourceName: "invoice.png",
-    sourceFilePageCount: null,
+  const { job, sourceFileKey: modelSourceFileKey } = await queueRunnerJob(productStore, workspaceId, "job_model_failure", {
+    sourceFiles,
     submittedAt: "2026-07-09T12:02:00.000Z",
   });
 
@@ -226,20 +157,8 @@ test("the local extraction runner records durable failures for missing Source fi
     stateDirectory,
   });
 
-  await runner.run({
-    job_id: "job_missing_source",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-09T12:01:00.000Z",
-  });
-  await runner.run({
-    job_id: "job_model_failure",
-    workspace_id: workspaceId,
-    template_id: "tpl_invoice",
-    template_version: 1,
-    enqueued_at: "2026-07-09T12:02:00.000Z",
-  });
+  await runner.run(missingJob);
+  await runner.run(job);
 
   expect(await productStore.getExtractionJob("job_missing_source")).toMatchObject({
     status: "failed",
@@ -279,31 +198,9 @@ test("a Source file cleanup failure leaves completed results intact", async () =
   console.error = () => {};
 
   try {
-    await productStore.createTemplate({
-      templateId: "tpl_invoice",
-      name: "Invoice",
-      description: "Extract invoice details.",
-      fields: [{ id: "total_amount", name: "Total Amount", description: "Invoice total.", data_type: "number" }],
-      createdAt: "2026-07-09T12:00:00.000Z",
-    });
+    await createRunnerInvoice(productStore, "total");
 
-    const sourceFileKey = await sourceFiles.write({
-      workspaceId,
-      jobId: "job_cleanup_failure",
-      mimeType: "image/png",
-      bytes: new Uint8Array([137, 80, 78, 71]),
-    });
-
-    await productStore.createQueuedExtractionJob({
-      jobId: "job_cleanup_failure",
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      sourceFileKey,
-      sourceMimeType: "image/png",
-      sourceName: "invoice.png",
-      sourceFilePageCount: null,
-      submittedAt: "2026-07-09T12:01:00.000Z",
-    });
+    const { job, sourceFileKey } = await queueRunnerJob(productStore, workspaceId, "job_cleanup_failure", { sourceFiles });
 
     const runner = createLocalExtractionRunner({
       extract: async () => [{ field_id: "total_amount", status: "ok", answer: 12.5 }],
@@ -316,13 +213,7 @@ test("a Source file cleanup failure leaves completed results intact", async () =
       stateDirectory,
     });
 
-    await runner.run({
-      job_id: "job_cleanup_failure",
-      workspace_id: workspaceId,
-      template_id: "tpl_invoice",
-      template_version: 1,
-      enqueued_at: "2026-07-09T12:01:00.000Z",
-    });
+    await runner.run(job);
 
     expect(await productStore.getExtractionJob("job_cleanup_failure")).toMatchObject({
       status: "completed",
@@ -331,6 +222,5 @@ test("a Source file cleanup failure leaves completed results intact", async () =
     expect(await sourceFiles.read(sourceFileKey, workspaceId)).not.toBeNull();
   } finally {
     console.error = originalConsoleError;
-    productStore.close();
   }
 });
