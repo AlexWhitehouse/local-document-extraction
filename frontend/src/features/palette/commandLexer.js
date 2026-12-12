@@ -1,6 +1,6 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { isCostPhrase } from "./commandConditions.js";
-import { lexiconFor, lookupPhrase, lookupWithPrefix, templateNameKey, workspaceIndex } from "./commandLexicon.js";
+import { lexiconFor, lookupPhrase, lookupWithPrefix, segmentTemplate, workspaceIndex } from "./commandLexicon.js";
 import { escapeRegExp, matchAt, phraseKey, significantWords } from "./commandText.js";
 import {
   ACTION_BY_VERB,
@@ -220,7 +220,9 @@ export function lexCommand(text, catalog, options = {}) {
       context.afterCost =
         best.type === "field" ? isCostPhrase(best.text) : best.type === "condition" && context.afterCost;
       context.listing = LISTED_TYPES.has(best.type) ? "after_item" : null;
-      noteNamedTemplate(context, best);
+      const named = segmentTemplate(best, lexicon);
+
+      if (named) context.named.add(named);
 
       if (best.type === "action") context.action = ACTION_BY_VERB.get(phraseKey(best.text)) ?? null;
 
@@ -256,26 +258,6 @@ export function lexCommand(text, catalog, options = {}) {
   if (index < text.length) push("plain", text.length);
 
   return segments;
-}
-
-/**
- * @param {LexContext} context
- * @param {{ type: SegmentType, text: string }} segment
- */
-function noteNamedTemplate(context, segment) {
-  const key = phraseKey(segment.text);
-
-  if (segment.type === "subject") {
-    const template = context.lexicon.subjects.get(key)?.template;
-
-    if (template) context.named.add(template.id);
-  }
-
-  if (segment.type === "template") {
-    const template = context.lexicon.templateNames.get(templateNameKey(key));
-
-    if (template) context.named.add(template.id);
-  }
 }
 
 /**

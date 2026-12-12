@@ -1,5 +1,6 @@
 import { groupMembers, isConditionGroup, isCostTerm, SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
-import { segmentTemplate, templateName } from "./commandEntities.js";
+import { templateName } from "./commandEntities.js";
+import { segmentTemplate } from "./commandLexicon.js";
 import { clip, significantWords, truncate } from "./commandText.js";
 
 /**

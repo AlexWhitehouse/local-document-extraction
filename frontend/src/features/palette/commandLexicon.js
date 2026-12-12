@@ -382,3 +382,19 @@ export function workspaceIndex(workspaces) {
 export function templateNameKey(key) {
   return key.replace(/^the /, "").replace(/ templates?$/, "");
 }
+
+/**
+ * The ID of the Template a subject or Template phrase names, if any.
+ * @param {{ type: string, text: string }} segment
+ * @param {Lexicon} lexicon
+ * @returns {string|null}
+ */
+export function segmentTemplate(segment, lexicon) {
+  const key = phraseKey(segment.text);
+
+  if (segment.type === "subject") return lexicon.subjects.get(key)?.template?.id ?? null;
+
+  if (segment.type === "template") return lexicon.templateNames.get(templateNameKey(key))?.id ?? null;
+
+  return null;
+}

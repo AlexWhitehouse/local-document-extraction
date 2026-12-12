@@ -1,4 +1,4 @@
-import { templateNameKey } from "./commandLexicon.js";
+import { segmentTemplate, templateNameKey } from "./commandLexicon.js";
 import { phraseKey, truncate } from "./commandText.js";
 
 /**
@@ -48,11 +48,7 @@ export function readSubjects(state) {
     }
 
     if (segment.type === "template") {
-      const name = phraseKey(segment.text)
-        .replace(/^the /, "")
-        .replace(/ templates?$/, "");
-
-      const template = state.lexicon.templateNames.get(name);
+      const template = state.lexicon.templateNames.get(templateNameKey(phraseKey(segment.text)));
 
       subjects.templateSegment = true;
       subjects.kind ??= "templates";
@@ -241,22 +237,6 @@ export function resolveKnownValue(state, value, index, op) {
   }
 
   return chosen;
-}
-
-/**
- * The Template a subject or Template phrase names, if any.
- * @param {Segment} segment
- * @param {Lexicon} lexicon
- * @returns {string|null}
- */
-export function segmentTemplate(segment, lexicon) {
-  const key = phraseKey(segment.text);
-
-  if (segment.type === "subject") return lexicon.subjects.get(key)?.template?.id ?? null;
-
-  if (segment.type === "template") return lexicon.templateNames.get(templateNameKey(key))?.id ?? null;
-
-  return null;
 }
 
 /**
