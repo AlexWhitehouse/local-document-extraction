@@ -7,6 +7,15 @@ function bareWord(word) {
   return word.toLowerCase().replace(/[^\p{L}\p{N}@.'-]/gu, "");
 }
 
+function UnusedPill({ text }) {
+  return (
+    <span className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
+      {text}
+      <span className="sr-only"> (not used)</span>
+    </span>
+  );
+}
+
 // One typed pill per phrase; connecting words stay plain. While the request is interpreted
 // the pills shimmer; afterwards each shows what it matched after a divider.
 export function PalettePills({ segments, labels = [], unused = [], pending = false }) {
@@ -25,14 +34,7 @@ export function PalettePills({ segments, labels = [], unused = [], pending = fal
 
             if (!word.trim()) return " ";
 
-            if (!pending && unusedWords.has(bareWord(word))) {
-              return (
-                <span key={position} className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
-                  {word}
-                  <span className="sr-only"> (not used)</span>
-                </span>
-              );
-            }
+            if (!pending && unusedWords.has(bareWord(word))) return <UnusedPill key={position} text={word} />;
 
             return (
               <span key={position} className="palette-plain">
@@ -45,14 +47,7 @@ export function PalettePills({ segments, labels = [], unused = [], pending = fal
     }
 
     // A recognised phrase that couldn't be applied is shown as unused too.
-    if (!pending && unusedPhrases.has(segment.text.trim().toLowerCase())) {
-      return (
-        <span key={key} className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
-          {segment.text}
-          <span className="sr-only"> (not used)</span>
-        </span>
-      );
-    }
+    if (!pending && unusedPhrases.has(segment.text.trim().toLowerCase())) return <UnusedPill key={key} text={segment.text} />;
 
     const typeLabel = PILL_TYPE_LABELS[segment.type] || "Phrase";
     const label = pending ? null : labels[index];
