@@ -102,6 +102,7 @@ export function useWorkspaceController({
   const contextRefreshRequestRef = useRef(0);
   const foregroundWorkspaceListRequestRef = useRef(null);
   const backgroundWorkspaceListRequestRef = useRef(null);
+  const workspaceScopeRef = useRef(null);
 
   if (contextScopeRef.current !== contextScope) {
     contextScopeRef.current = contextScope;
@@ -146,6 +147,43 @@ export function useWorkspaceController({
   workspaceRequestsRef.current = workspaceRequests;
   workspaceIdRef.current = workspaceId;
 
+  // A scope is one visit to the selected Workspace in one session. Leaving it aborts its reads,
+  // and returning starts a new scope, so A's reads from before a switch to B never apply to A again.
+  const captureWorkspaceScope = useCallback(() => {
+    const targetWorkspaceId = hasSessionRef.current ? workspaceIdRef.current.trim() : "";
+    const targetSessionId = routeRef.current.sessionId;
+    const current = workspaceScopeRef.current;
+
+    if (current?.workspaceId === targetWorkspaceId && current.sessionId === targetSessionId) return current;
+    current?.abort();
+
+    const controller = new AbortController();
+
+    // Mutations can't be cancelled, so their results apply whenever the same Workspace is selected again.
+    const isWorkspaceCurrent = () =>
+      hasSessionRef.current &&
+      routeRef.current.sessionId === targetSessionId &&
+      workspaceIdRef.current.trim() === targetWorkspaceId;
+
+    const scope = {
+      workspaceId: targetWorkspaceId,
+      sessionId: targetSessionId,
+      signal: controller.signal,
+      abort: () => controller.abort(),
+      isCurrent: () => workspaceScopeRef.current === scope && isWorkspaceCurrent(),
+      isWorkspaceCurrent,
+    };
+
+    workspaceScopeRef.current = scope;
+
+    return scope;
+  }, []);
+
+  const retireWorkspaceScope = useCallback(() => {
+    workspaceScopeRef.current?.abort();
+    workspaceScopeRef.current = null;
+  }, []);
+
   const {
     availableWorkspaces,
     selectedWorkspaceName,
@@ -188,8 +226,7 @@ export function useWorkspaceController({
     refreshWorkspaceInvitations,
   } = useWorkspaceInvitations({
     workspaceId: normalizedWorkspaceId,
-    workspaceIdRef,
-    hasSessionRef,
+    captureWorkspaceScope,
     canManageWorkspaceInvitations: memberPermissions.canManage,
     workspaceRequestsRef,
     request,
@@ -199,12 +236,6 @@ export function useWorkspaceController({
 
   const isWorkspaceNameDirty = Boolean(normalizedWorkspaceId) && workspaceNameDraft.trim() !== workspaceName.trim();
   const dismissApiKey = useCallback(() => setApiKey(""), []);
-
-  function isCurrentWorkspaceScope(targetWorkspaceId, generation) {
-    return (
-      generation === contextGenerationRef.current && hasSessionRef.current && targetWorkspaceId === workspaceIdRef.current
-    );
-  }
 
   const currentActionTarget = workspaceUserActionTarget && workspaceUsers.find((user) => user.user_id === workspaceUserActionTarget.user_id);
 
@@ -221,6 +252,7 @@ export function useWorkspaceController({
 
   function clearWorkspaceScopedData({ isSwitchingAcceptedWorkspace = false, sessionEnded = false } = {}) {
     contextGenerationRef.current += 1;
+    retireWorkspaceScope();
     dismissApiKey();
     onClearWorkspaceScopedData?.({ sessionEnded });
     workspaceUsersRequestRef.current += 1;
@@ -341,9 +373,9 @@ export function useWorkspaceController({
       return;
     }
 
-    const generation = contextGenerationRef.current;
+    const scope = captureWorkspaceScope();
     const wasRotation = selectedWorkspaceHasApiKey;
-    const issueKey = () => runIssueApiKey(normalizedWorkspaceId, generation);
+    const issueKey = () => runIssueApiKey(scope);
 
     if (wasRotation) {
       // Rotation is confirmed first; a failed request stays inline in the dialog.
@@ -362,7 +394,7 @@ export function useWorkspaceController({
       try {
         if (!(await issueKey())) return;
       } catch (error) {
-        if (isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+        if (scope.isCurrent()) {
           showActionToast("workspace.apiKey.generate", "failure", { error });
         }
 
@@ -370,13 +402,15 @@ export function useWorkspaceController({
       }
     }
 
-    if (isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+    if (scope.isCurrent()) {
       showActionToast(wasRotation ? "workspace.apiKey.rotate" : "workspace.apiKey.generate", "success");
     }
   }
 
-  async function issueWorkspaceApiKey(targetWorkspaceId, generation) {
-    if (!isCurrentWorkspaceScope(targetWorkspaceId, generation)) return false;
+  // A key is shown once, so it is dropped unless the visit that asked for it is still open.
+  async function issueWorkspaceApiKey(scope) {
+    if (!scope.isCurrent()) return false;
+    const targetWorkspaceId = scope.workspaceId;
 
     let data;
 
@@ -388,12 +422,12 @@ export function useWorkspaceController({
         false,
       );
     } catch (error) {
-      if (isCurrentWorkspaceScope(targetWorkspaceId, generation)) throw error;
+      if (scope.isCurrent()) throw error;
 
       return false;
     }
 
-    if (!isCurrentWorkspaceScope(targetWorkspaceId, generation)) return false;
+    if (!scope.isCurrent()) return false;
     setApiKey(data.api_key || "");
     setUserWorkspaces((prev) =>
       prev.map((workspace) =>
@@ -522,23 +556,20 @@ export function useWorkspaceController({
   }
 
   async function refreshSelectedWorkspaceContext() {
-    const targetWorkspaceId = workspaceIdRef.current.trim();
+    const scope = captureWorkspaceScope();
+    const targetWorkspaceId = scope.workspaceId;
 
-    if (!hasSessionRef.current || !targetWorkspaceId) {
+    if (!targetWorkspaceId) {
       return null;
     }
 
-    const generation = contextGenerationRef.current;
     const requestId = ++contextRefreshRequestRef.current;
-
-    const isCurrent = () =>
-      requestId === contextRefreshRequestRef.current &&
-      isCurrentWorkspaceScope(targetWorkspaceId, generation);
+    const isCurrent = () => requestId === contextRefreshRequestRef.current && scope.isCurrent();
 
     try {
       const data = await requestRef.current(
         `/workspaces/${encodeURIComponent(targetWorkspaceId)}/context`,
-        { method: "GET" },
+        { method: "GET", signal: scope.signal },
         true,
         false,
       );
@@ -594,11 +625,14 @@ export function useWorkspaceController({
     }
   }
 
+  // Lists the selected Workspace's users. Only the latest read in the current scope applies.
   const listWorkspaceUsers = useCallback(
-    async (targetWorkspaceId) => {
+    async () => {
+      const scope = captureWorkspaceScope();
       const requestId = ++workspaceUsersRequestRef.current;
+      const isCurrent = () => workspaceUsersRequestRef.current === requestId && scope.isCurrent();
 
-      if (!hasSessionRef.current || !targetWorkspaceId || !canListWorkspaceUsers) {
+      if (!scope.workspaceId || !canListWorkspaceUsers) {
         setWorkspaceUsers([]);
         setWorkspaceUsersStatus("idle");
         setWorkspaceUsersError(null);
@@ -610,21 +644,21 @@ export function useWorkspaceController({
       setWorkspaceUsersError(null);
 
       try {
-        const users = await workspaceRequestsRef.current.listWorkspaceUsers(targetWorkspaceId);
+        const users = await workspaceRequestsRef.current.listWorkspaceUsers(scope.workspaceId, { signal: scope.signal });
 
-        if (workspaceUsersRequestRef.current !== requestId) return;
+        if (!isCurrent()) return;
 
         setWorkspaceUsers(users);
         setWorkspaceUsersStatus("ready");
       } catch (error) {
-        if (workspaceUsersRequestRef.current !== requestId) return;
+        if (!isCurrent()) return;
 
         setWorkspaceUsers([]);
         setWorkspaceUsersError(error);
         setWorkspaceUsersStatus("error");
       }
     },
-    [canListWorkspaceUsers],
+    [canListWorkspaceUsers, captureWorkspaceScope],
   );
 
   // Resolves to true when the member action succeeded, so the modal knows whether to close.
@@ -646,6 +680,7 @@ export function useWorkspaceController({
       String(targetWorkspaceUser?.name || "").trim() || String(targetWorkspaceUser?.email || "").trim() || targetUserId;
 
     const actionToast = WORKSPACE_MEMBER_ACTION_TOASTS[action] || "workspaceMember.remove";
+    const scope = captureWorkspaceScope();
 
     try {
       await workspaceRequests.applyWorkspaceMemberAction({
@@ -655,7 +690,10 @@ export function useWorkspaceController({
       });
       showActionToast(actionToast, "success", { targetName: targetDisplay });
       // Lists refresh after the success toast. A failed refresh must not report the action as failed.
-      void Promise.allSettled([listWorkspaces(), listWorkspaceUsers(normalizedWorkspaceId)]);
+      const refreshes = [listWorkspaces()];
+
+      if (scope.isWorkspaceCurrent()) refreshes.push(listWorkspaceUsers());
+      void Promise.allSettled(refreshes);
 
       return true;
     } catch (error) {
@@ -740,7 +778,7 @@ export function useWorkspaceController({
     }
 
     const nextName = workspaceNameDraft.trim();
-    const generation = contextGenerationRef.current;
+    const scope = captureWorkspaceScope();
     setIsSavingWorkspace(true);
 
     try {
@@ -751,7 +789,7 @@ export function useWorkspaceController({
       });
       const refreshedWorkspace = await listWorkspaces();
 
-      if (refreshedWorkspace && isCurrentWorkspaceScope(normalizedWorkspaceId, generation)) {
+      if (refreshedWorkspace && scope.isCurrent()) {
         setWorkspaceNames((current) =>
           current.draft === workspaceNameDraft && current.saved === nextName ? { ...current, draft: nextName } : current,
         );
@@ -909,7 +947,8 @@ export function useWorkspaceController({
 
   useLayoutEffect(() => () => {
     contextGenerationRef.current += 1;
-  }, []);
+    retireWorkspaceScope();
+  }, [retireWorkspaceScope]);
 
   useEffect(() => {
     if (!hasSession) {
@@ -937,6 +976,7 @@ export function useWorkspaceController({
     void listWorkspaces().catch(() => {});
   }, [hasSession, sessionId, listWorkspaces, requestedWorkspaceId, requestedInvitationId]);
 
+  // A new session starts a new scope, so its lists load again even for the same Workspace.
   useEffect(() => {
     const targetWorkspaceId = workspaceId.trim();
 
@@ -948,9 +988,9 @@ export function useWorkspaceController({
       return;
     }
 
-    void listWorkspaceUsers(targetWorkspaceId);
-    void listWorkspaceInvitations(targetWorkspaceId);
-  }, [clearInvitationRows, hasSession, listWorkspaceInvitations, listWorkspaceUsers, workspaceId]);
+    void listWorkspaceUsers();
+    void listWorkspaceInvitations();
+  }, [clearInvitationRows, hasSession, listWorkspaceInvitations, listWorkspaceUsers, sessionId, workspaceId]);
 
   return {
     context: {
@@ -1005,7 +1045,7 @@ export function useWorkspaceController({
       hasApiAccess,
       workspaceUsersStatus,
       workspaceUsersError,
-      onRetryWorkspaceUsers: () => listWorkspaceUsers(normalizedWorkspaceId),
+      onRetryWorkspaceUsers: listWorkspaceUsers,
       workspaceUsers,
       canShowWorkspaceUserAction: (user) => getWorkspaceUserActions(user).length > 0,
       onSelectWorkspaceUserActionTarget: setWorkspaceUserActionTarget,
