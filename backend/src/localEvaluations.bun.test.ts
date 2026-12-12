@@ -1,120 +1,18 @@
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
-import type { JsonObject } from "../../shared/json";
-import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect } from "bun:test";
+import { candidates, evaluationFixture as fixture, fields } from "./testing/evaluationFixture";
+import { createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { createLocalEvaluations } from "./localEvaluations";
 import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalRuntimeBackgroundWork } from "./localRuntimeShutdown";
-
-import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 import { parseExtractionContent, RetryableError } from "./consumer/modelGateway";
 import { createWaitFor } from "./testing/waitFor";
 
 const until = createWaitFor({ attempts: 500, intervalMs: 2, syncProbe: true, timeoutMessage: () => "Timed out" });
-
-const cleanups: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
-
-const fields = [{ id: "total", name: "Total", description: "Invoice total", data_type: "number" as const }];
-
-async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
-  const stateDirectory = await createTestProductDirectory("evaluation-test-", ["workspace"]);
-  const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  const lease = productStoreRegistry.acquire({ workspaceId: "workspace" })!;
-
-  const configuration = {
-    model_name: "model",
-    gateway_url: "http://localhost:1234",
-    sequential_calls: false,
-    supports_pdf_input: false,
-    supports_structured_output: false,
-    credential_ciphertext: createWorkspaceCredentialVault().encrypt("workspace", "private-credential"),
-  };
-
-  await lease.store.postgresModelConfiguration.put({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
-  let active = true;
-  const queue = options.queue || createLocalExtractionQueue({ maxConcurrent: 2 });
-
-  const service = createLocalEvaluations({
-    actions: createPostgresEvaluationActions(testProductDatabase(stateDirectory)),
-    stateDirectory,
-    productStoreRegistry,
-    queue,
-    maxSourceFileBytes: 10000,
-    auth: {
-      getSession: async () => ({ id: "user", email: "user@example.test", name: "User", isActive: async () => active }),
-      handler: async () => new Response(),
-    },
-    workspaceControl: workspaceControlFixture({
-      getAcceptedWorkspaceContext: async ({ workspaceId }) =>
-        workspaceId === "workspace" ? workspaceFixture({ id: "workspace" }) : null,
-    }),
-    extract: async () => [{ field_id: "total", status: "ok", answer: 12 }],
-    retryDelayMs: 0,
-    ...options,
-  });
-
-  cleanups.push(async () => {
-    service.close();
-    await queue.close();
-    lease.release();
-    await productStoreRegistry.closeAll();
-    rmSync(stateDirectory, { force: true, recursive: true });
-  });
-
-  const submit = (overrides: JsonObject = {}, extraHeaders = {}, signal?: AbortSignal) => {
-    const body = {
-      id: crypto.randomUUID(),
-      evaluationId: "evaluation",
-      revision: 1,
-      mode: "models",
-      candidates: [0, 1].map((index) => ({
-        id: "candidate" + index,
-        revision: 0,
-        model: "model",
-        pdf: false,
-        structured: false,
-        fields,
-      })),
-      ...overrides,
-    };
-
-    const form = new FormData();
-    form.append("document", new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }), "sample.png");
-    form.append("evaluation", JSON.stringify(body));
-
-    return service.handle(
-      new Request("http://localhost/v1/evaluations/run", {
-        method: "POST",
-        body: form,
-        headers: { "x-workspace-id": "workspace", "x-evaluation-submission": body.id, ...extraHeaders },
-        signal,
-      }),
-    );
-  };
-
-  return {
-    service,
-    submit,
-    lease,
-    queue,
-    configuration,
-    stateDirectory,
-    revoke: () => {
-      active = false;
-    },
-    files: () => readdirSync(join(stateDirectory, "scratch", "active", "evaluations")),
-  };
-}
 
 const events = async (response: Response) =>
   (await response.text())
@@ -124,23 +22,15 @@ const events = async (response: Response) =>
     .map((line) => JSON.parse(line));
 
 test("a fenced extraction response completes an Evaluation without retries", async () => {
-  let calls = 0;
-
-  const f = await fixture({
+  await using f = await fixture({
     extract: async () => {
-      calls++;
-
       return parseExtractionContent('```json\n{"results":[{"field_id":"total","status":"ok","answer":12}]}\n```');
     },
   });
 
-  const updates = await events(
-    await f.submit({
-      candidates: [{ id: "c", revision: 0, model: "model", pdf: false, structured: false, fields }],
-    }),
-  );
+  const updates = await events(await f.submit({ candidates: candidates(1) }));
 
-  expect(calls).toBe(1);
+  expect(f.calls()).toBe(1);
   expect(updates.find((event) => event.type === "success")).toMatchObject({
     attempt: 1,
     result: { raw: [{ field_id: "total", status: "ok", answer: 12 }] },
@@ -152,23 +42,15 @@ test("a fenced extraction response completes an Evaluation without retries", asy
 test.each(["{broken}", "{}", '{"results":[null]}'])(
   "malformed extraction response %s reports a parsing failure after the retry limit",
   async (content) => {
-    let calls = 0;
-
-    const f = await fixture({
+    await using f = await fixture({
       extract: async () => {
-        calls++;
-
         return parseExtractionContent(`\`\`\`json\n${content}\n\`\`\``);
       },
     });
 
-    const updates = await events(
-      await f.submit({
-        candidates: [{ id: "c", revision: 0, model: "model", pdf: false, structured: false, fields }],
-      }),
-    );
+    const updates = await events(await f.submit({ candidates: candidates(1) }));
 
-    expect(calls).toBe(3);
+    expect(f.calls()).toBe(3);
     expect(updates.find((event) => event.type === "failure")).toMatchObject({
       attempt: 3,
       message: "The model response could not be parsed as valid extraction JSON. Try again or choose another model.",
@@ -179,17 +61,13 @@ test.each(["{broken}", "{}", '{"results":[null]}'])(
 );
 
 test("unexpected extraction errors keep a generic Evaluation failure message", async () => {
-  const f = await fixture({
+  await using f = await fixture({
     extract: async () => {
       throw new Error("private-upstream-response");
     },
   });
 
-  const updates = await events(
-    await f.submit({
-      candidates: [{ id: "c", revision: 0, model: "model", pdf: false, structured: false, fields }],
-    }),
-  );
+  const updates = await events(await f.submit({ candidates: candidates(1) }));
 
   expect(updates.find((event) => event.type === "failure")).toMatchObject({
     attempt: 1,
@@ -199,15 +77,13 @@ test("unexpected extraction errors keep a generic Evaluation failure message", a
 });
 
 test("eight candidates share one Source and scheduler with Documents without persisted jobs", async () => {
-  let calls = 0,
-    peak = 0,
+  let peak = 0,
     active = 0;
 
   const gate = Promise.withResolvers<void>();
 
-  const f = await fixture({
+  await using f = await fixture({
     extract: async (_env, _fields, source) => {
-      calls++;
       active++;
       peak = Math.max(peak, active);
       expect(source instanceof Blob).toBe(true);
@@ -224,18 +100,11 @@ test("eight candidates share one Source and scheduler with Documents without per
   });
 
   const response = await f.submit({
-    candidates: Array.from({ length: 8 }, (_, index) => ({
-      id: "c" + index,
-      revision: 0,
-      model: "model",
-      pdf: false,
-      structured: false,
-      fields,
-    })),
+    candidates: candidates(8),
   });
 
   const result = events(response);
-  await until(() => calls === 2);
+  await until(() => f.calls() === 2);
   expect(f.files()).toHaveLength(1);
   await f.queue.schedule({
     job_id: "document",
@@ -249,7 +118,7 @@ test("eight candidates share one Source and scheduler with Documents without per
   await f.queue.waitForIdle();
   expect(updates.filter((e) => e.type === "success")).toHaveLength(8);
   expect(updates.at(-2)).toMatchObject({ type: "cleanup", status: "complete" });
-  expect(calls).toBe(8);
+  expect(f.calls()).toBe(8);
   expect(peak).toBe(2);
   expect(documents).toBe(1);
   expect(f.files()).toEqual([]);
@@ -257,7 +126,7 @@ test("eight candidates share one Source and scheduler with Documents without per
 });
 
 test("session-only setup hides secrets and rejects keys, foreign origins and Workspaces", async () => {
-  const f = await fixture();
+  await using f = await fixture();
 
   const setup = await f.service.handle(
     new Request("http://localhost/v1/evaluations/setup", { headers: { "x-workspace-id": "workspace" } }),
@@ -296,7 +165,7 @@ test("queue overflow rejects individual candidates and retry readmission settles
     return admission;
   };
 
-  const f = await fixture({ queue });
+  await using f = await fixture({ queue });
   const response = await f.submit();
   const result = events(response);
   await until(() => queue.snapshot().pending === 1 && rejected);
@@ -312,7 +181,7 @@ test("configuration snapshots survive retry; changed revision blocks future subm
   const gate = Promise.withResolvers<void>();
   const seen: string[] = [];
 
-  const f = await fixture({
+  await using f = await fixture({
     extract: async (env) => {
       seen.push(env.model_name);
 
@@ -357,7 +226,7 @@ test("success reports the successful attempt's model call cost without persistin
     cached_input_tokens: null,
   });
 
-  const f = await fixture({
+  await using f = await fixture({
     extract: async (env) => {
       const observer = env.modelCallObserver!;
       attempts++;
@@ -374,15 +243,13 @@ test("success reports the successful attempt's model call cost without persistin
     },
   });
 
-  const updates = await events(
-    await f.submit({ candidates: [{ id: "c", revision: 0, model: "model", pdf: false, structured: false, fields }] }),
-  );
+  const updates = await events(await f.submit({ candidates: candidates(1) }));
 
   const cost = updates.find((e) => e.type === "success").result.cost;
   expect(cost.amount).toBeCloseTo(0.003);
   expect(cost).toMatchObject({ complete: true, reported_calls: 2, unreported_calls: 0 });
 
-  const unreported = await fixture({
+  await using unreported = await fixture({
     extract: async (env) => {
       const observer = env.modelCallObserver!;
       await observer.finished(await observer.started(), receipt(null));
@@ -396,17 +263,12 @@ test("success reports the successful attempt's model call cost without persistin
 });
 
 test("revoked queued work never reaches the gateway or sends results", async () => {
-  let calls = 0;
   const queue = createLocalExtractionQueue();
   queue.setMaxConcurrent(0);
 
-  const f = await fixture({
+  await using f = await fixture({
     queue,
-    extract: async () => {
-      calls++;
-
-      return [];
-    },
+    extract: async () => [],
   });
 
   const response = await f.submit();
@@ -415,7 +277,7 @@ test("revoked queued work never reaches the gateway or sends results", async () 
   f.revoke();
   queue.setMaxConcurrent(2);
   const updates = await result;
-  expect(calls).toBe(0);
+  expect(f.calls()).toBe(0);
   expect(updates.some((e) => e.type === "success")).toBe(false);
   await until(() => f.files().length === 0);
 });
@@ -423,7 +285,7 @@ test("revoked queued work never reaches the gateway or sends results", async () 
 test("failed deletion preserves success and recovery removes only orphan uploads", async () => {
   let allowRemoval = false;
 
-  const f = await fixture({
+  await using f = await fixture({
     remove: async (path) => {
       if (!allowRemoval) throw new Error("busy");
       await rm(path, { force: true });
@@ -442,11 +304,9 @@ test("failed deletion preserves success and recovery removes only orphan uploads
 
 test("duplicate submission is rejected before a second upload and does not release the original reservation", async () => {
   const gate = Promise.withResolvers<void>();
-  let calls = 0;
 
-  const f = await fixture({
+  await using f = await fixture({
     extract: async () => {
-      calls++;
       await gate.promise;
 
       return [];
@@ -460,7 +320,7 @@ test("duplicate submission is rejected before a second upload and does not relea
   expect(f.files()).toHaveLength(1);
   gate.resolve();
   await result;
-  expect(calls).toBe(2);
+  expect(f.calls()).toBe(2);
 });
 
 test("an expired Evaluation reservation can be replaced and the old owner cannot release it", async () => {
@@ -486,14 +346,12 @@ test("an expired Evaluation reservation can be replaced and the old owner cannot
 
 test("real Bun streamed fetch disconnect discards queued candidates and cleans after active work", async () => {
   const gate = Promise.withResolvers<void>();
-  let calls = 0;
   const backgroundWork = createLocalRuntimeBackgroundWork();
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, trackTransientWork: backgroundWork.track });
 
-  const f = await fixture({
+  await using f = await fixture({
     queue,
     extract: async () => {
-      calls++;
       await gate.promise;
 
       return [];
@@ -513,14 +371,7 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
         evaluationId: "evaluation",
         revision: 1,
         mode: "models",
-        candidates: [0, 1].map((i) => ({
-          id: "c" + i,
-          revision: 0,
-          model: "model",
-          pdf: false,
-          structured: false,
-          fields,
-        })),
+        candidates: candidates(),
       }),
     );
 
@@ -532,7 +383,7 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
     });
 
     await response.body!.getReader().read();
-    await until(() => calls === 1);
+    await until(() => f.calls() === 1);
     controller.abort();
     await until(() => queue.snapshot().pending === 0);
     expect(backgroundWork.activeCount()).toBe(1);
@@ -540,7 +391,7 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
     await queue.waitForIdle();
     expect(backgroundWork.activeCount()).toBe(0);
     await until(() => f.files().length === 0);
-    expect(calls).toBe(1);
+    expect(f.calls()).toBe(1);
   } finally {
     gate.resolve();
     await server.stop(true);
@@ -550,12 +401,10 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
 test("retry readmission failure is terminal and does not leak the shared Source", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 1 });
   const gate = Promise.withResolvers<void>();
-  let calls = 0;
 
-  const f = await fixture({
+  await using f = await fixture({
     queue,
     extract: async () => {
-      calls++;
       await gate.promise;
       throw new RetryableError("temporary");
     },
@@ -566,7 +415,7 @@ test("retry readmission failure is terminal and does not leak the shared Source"
   });
 
   const result = events(response);
-  await until(() => calls === 1);
+  await until(() => f.calls() === 1);
   queue.subscribe(() => {});
   await queue.schedule({
     job_id: "waiting",
@@ -578,13 +427,13 @@ test("retry readmission failure is terminal and does not leak the shared Source"
   gate.resolve();
   const updates = await result;
   expect(updates.some((e) => e.admission === "full" && e.attempt === 2)).toBe(true);
-  expect(calls).toBe(1);
+  expect(f.calls()).toBe(1);
   expect(f.files()).toEqual([]);
   expect(queue.snapshot().durableDeferrals).toBe(0);
 });
 
 test("historical reads preserve field versions and expose current descriptive metadata", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   await f.lease.store.createTemplate({
     templateId: "invoice",
     name: "Old name",
@@ -623,11 +472,8 @@ test("historical reads preserve field versions and expose current descriptive me
 });
 
 test("candidate inputs cannot change the controlled comparison or send arbitrary gateway destinations", async () => {
-  let calls = 0;
-
-  const f = await fixture({
+  await using f = await fixture({
     extract: async (env) => {
-      calls++;
       expect(env.gateway_url).toBe("http://localhost:1234");
       expect(env.credential).toBe("private-credential");
 
@@ -649,7 +495,7 @@ test("candidate inputs cannot change the controlled comparison or send arbitrary
   );
 
   expect(updates.some((e) => e.type === "success")).toBe(true);
-  expect(calls).toBe(1);
+  expect(f.calls()).toBe(1);
   expect(f.files()).toEqual([]);
 });
 
@@ -657,7 +503,7 @@ test("a queued Evaluation keeps its local original until all candidates finish",
   const queue = createLocalExtractionQueue({ maxConcurrent: 1 });
   queue.setMaxConcurrent(0);
 
-  const f = await fixture({
+  await using f = await fixture({
     queue,
     extract: async (_configuration, _fields, source) => {
       const bytes = source instanceof Blob ? await source.arrayBuffer() : source;
