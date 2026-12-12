@@ -1,5 +1,6 @@
 import { segmentTemplate, templateNameKey } from "./commandLexicon.js";
-import { phraseKey, truncate } from "./commandText.js";
+import { noteChoice } from "./commandState.js";
+import { phraseKey } from "./commandText.js";
 
 /**
  * Entity resolution: decides which catalogue Template or field a phrase means when the lexicon offers
@@ -76,15 +77,11 @@ function noteTemplateOrField(state, template, key) {
   if (!fields.length) return;
   const places = [...new Set(fields.map((candidate) => candidate.template.name))].join(" and ");
 
-  state.incomplete = true;
-  state.notes.push({
-    kind: "ambiguous_field",
-    text: truncate(`“${template.name}” is a template and a field on ${places}. Using the template.`, 300),
-    alternatives: fields.slice(0, 5).map((candidate) => ({
-      template_id: candidate.template.id,
-      field_id: candidate.field.field_id,
-    })),
-  });
+  noteChoice(
+    state,
+    `“${template.name}” is a template and a field on ${places}. Using the template.`,
+    fields.map((candidate) => ({ template_id: candidate.template.id, field_id: candidate.field.field_id })),
+  );
 }
 
 /**
@@ -135,23 +132,15 @@ export function resolveField(state, label, index) {
   if (!named.length && state.hints.length) {
     const names = state.hints.map((id) => templateName(state.lexicon, id)).join(" or ");
 
-    state.incomplete = true;
-    state.notes.push({
-      kind: "unrecognised",
-      text: truncate(`“${chosen.field.name}” isn't on ${names}. Using ${chosen.template.name}.`, 300),
-    });
+    noteChoice(state, `“${chosen.field.name}” isn't on ${names}. Using ${chosen.template.name}.`);
   } else if (others.length) {
     const names = [...new Set(pool.map((candidate) => candidate.template.name))].join(" and ");
 
-    state.incomplete = true;
-    state.notes.push({
-      kind: "ambiguous_field",
-      text: truncate(`“${chosen.field.name}” is on ${names}. Using ${chosen.template.name}.`, 300),
-      alternatives: others.slice(0, 5).map((candidate) => ({
-        template_id: candidate.template.id,
-        field_id: candidate.field.field_id,
-      })),
-    });
+    noteChoice(
+      state,
+      `“${chosen.field.name}” is on ${names}. Using ${chosen.template.name}.`,
+      others.map((candidate) => ({ template_id: candidate.template.id, field_id: candidate.field.field_id })),
+    );
   }
 
   return chosen;
@@ -195,11 +184,7 @@ export function resolveKnownValue(state, value, index, op) {
   // A condition limits the search to its Template, so "documents excluding Acme" would quietly leave out
   // every other Template's documents.
   if (op === "is_not" && !state.hints.length) {
-    state.incomplete = true;
-    state.notes.push({
-      kind: "unrecognised",
-      text: truncate(`Only ${chosen.template.name} documents can leave out “${chosen.value}”, so others aren't included.`, 300),
-    });
+    noteChoice(state, `Only ${chosen.template.name} documents can leave out “${chosen.value}”, so others aren't included.`);
   }
 
   /** @type {Array<{ template_id: string, field_id: string }>} */
@@ -225,15 +210,11 @@ export function resolveKnownValue(state, value, index, op) {
       return match ? place(match) : item.field_id;
     });
 
-    state.incomplete = true;
-    state.notes.push({
-      kind: "ambiguous_field",
-      text: truncate(
-        `“${chosen.value}” appears in ${[place(chosen), ...others].join(" and ")}. Using ${place(chosen)}.`,
-        300,
-      ),
-      alternatives: alternatives.slice(0, 5),
-    });
+    noteChoice(
+      state,
+      `“${chosen.value}” appears in ${[place(chosen), ...others].join(" and ")}. Using ${place(chosen)}.`,
+      alternatives,
+    );
   }
 
   return chosen;
