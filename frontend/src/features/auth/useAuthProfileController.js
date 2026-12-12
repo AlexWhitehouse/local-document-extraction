@@ -67,13 +67,7 @@ export function useAuthProfileController({
     setAppliedInvitationLinkKey(invitationLinkKey);
 
     if (invitationLink && invitationLinkKey) {
-      setAuthMode(getInvitationAuthMode(invitationLink, authOptions));
-      setAuthPassword("");
-      setAuthConfirmPassword("");
-      setAuthPasswordTouched(false);
-      setSignUpSubmitAttempted(false);
-      setFieldErrors({});
-      setVerificationEmail("");
+      switchAuthMode(getInvitationAuthMode(invitationLink, authOptions));
 
       if (invitationLink.email) setAuthEmail(invitationLink.email);
     }
@@ -186,10 +180,6 @@ export function useAuthProfileController({
     notify("auth.form", "failure", { message, id: AUTH_FORM_TOAST_ID });
   }
 
-  function clearSubmitErrors() {
-    setFieldErrors({});
-  }
-
   const [isSigningIn, runSignIn] = useAsyncAction(signIn);
   const [isCreatingAccount, runSignUp] = useAsyncAction(signUp);
   const [isSendingResetLink, runRequestAccountPasswordReset] = useAsyncAction(requestAccountPasswordReset);
@@ -207,7 +197,7 @@ export function useAuthProfileController({
       return;
     }
 
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.signIn.email({
@@ -243,7 +233,7 @@ export function useAuthProfileController({
       return;
     }
 
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.signUp.email({
@@ -314,7 +304,7 @@ export function useAuthProfileController({
     }
 
     const requestedEmail = authEmail.trim();
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.requestPasswordReset({
@@ -343,19 +333,7 @@ export function useAuthProfileController({
 
     if (!authOptions.emailPasswordEnabled) return;
 
-    if (authMode === "reset-request") {
-      await runRequestAccountPasswordReset();
-
-      return;
-    }
-
-    if (authMode === "signin") {
-      await runSignIn();
-
-      return;
-    }
-
-    await runSignUp();
+    await (authMode === "reset-request" ? runRequestAccountPasswordReset : authMode === "signin" ? runSignIn : runSignUp)();
   }
 
   function switchAuthMode(nextMode) {
@@ -365,7 +343,7 @@ export function useAuthProfileController({
     setAuthConfirmPassword("");
     setAuthPasswordTouched(false);
     setSignUpSubmitAttempted(false);
-    clearSubmitErrors();
+    setFieldErrors({});
   }
 
   // Blur checks only fields the user has filled in; empty required fields wait for submit.
