@@ -25,7 +25,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
 
   const modelCosts = createPostgresModelCostStore(workspace);
   const workspaceModelCosts = createWorkspaceModelCostStore(workspace);
-  const workspaceCosts = createPostgresWorkspaceCostStore(workspace, workspaceModelCosts.readSearchCosts);
+  const workspaceCosts = createPostgresWorkspaceCostStore(workspace);
   const modelConfiguration = createPostgresWorkspaceModelConfigurationStore(workspace);
 
   return {

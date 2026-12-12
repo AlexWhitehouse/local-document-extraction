@@ -1,7 +1,7 @@
 import { costAmount, type CostAmount } from "../../shared/processingCosts";
 import type { ModelCallObserver } from "./consumer/modelUsage";
 import { newId } from "./lib/ids";
-import { postgresDatabase, type bindPostgresWorkspace } from "./postgresConnection";
+import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 type WorkspaceModelCostSummary = { calls: number; costs: CostAmount };
 
@@ -39,21 +39,26 @@ export function createWorkspaceModelCostStore(workspace: ReturnType<typeof bindP
         },
       };
     },
-    async readSearchCosts(range: Range, previous: Range | null) {
-      const [current, prior] = await workspace.read((client) => postgresDatabase(client).all<CostRow>(
-        `SELECT COUNT(cost.id)::integer AS calls, COALESCE(SUM(cost.amount), 0) AS amount,
-                COUNT(cost.amount)::integer AS reported
-         FROM (VALUES (0, $1::text, $2::text), (1, $3::text, $4::text)) AS bounds(position, start_at, end_at)
-         LEFT JOIN workspace_model_costs cost ON cost.purpose = 'search'
-           AND cost.started_at >= bounds.start_at AND cost.started_at < bounds.end_at
-         WHERE bounds.start_at IS NOT NULL
-         GROUP BY bounds.position ORDER BY bounds.position`,
-        range.start, range.end, previous?.start ?? null, previous?.end ?? null,
-      ));
-
-      if (!current) throw new Error("Search cost totals are missing");
-
-      return { searches: searchCosts(current), previous_searches: prior ? searchCosts(prior) : null };
-    },
   };
+}
+
+/**
+ * Search spend is read from its receipts, not from the Document cost projection,
+ * so it is current as of the caller's snapshot and never waits for projection.
+ */
+export async function readPostgresSearchCosts(db: PostgresDatabase, range: Range, previous: Range | null) {
+  const [current, prior] = await db.all<CostRow>(
+    `SELECT COUNT(cost.id)::integer AS calls, COALESCE(SUM(cost.amount), 0) AS amount,
+            COUNT(cost.amount)::integer AS reported
+     FROM (VALUES (0, $1::text, $2::text), (1, $3::text, $4::text)) AS bounds(position, start_at, end_at)
+     LEFT JOIN workspace_model_costs cost ON cost.purpose = 'search'
+       AND cost.started_at >= bounds.start_at AND cost.started_at < bounds.end_at
+     WHERE bounds.start_at IS NOT NULL
+     GROUP BY bounds.position ORDER BY bounds.position`,
+    range.start, range.end, previous?.start ?? null, previous?.end ?? null,
+  );
+
+  if (!current) throw new Error("Search cost totals are missing");
+
+  return { searches: searchCosts(current), previous_searches: prior ? searchCosts(prior) : null };
 }

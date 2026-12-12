@@ -9,7 +9,6 @@ import { createPostgresExtractionQueueStore } from "./postgresExtractionQueue";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
-import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
 test("PostgreSQL packet materialization retains accepted children and settles when the last child finishes", async () => {
@@ -135,7 +134,7 @@ test("PostgreSQL packet materialization retains accepted children and settles wh
   expect(await packets.getDocumentPacket(packetId)).toBeNull();
   expect(await reads.getExtractionJob(first.job_id)).toBeNull();
 
-  const projections = createPostgresWorkspaceCostStore(workspace, createWorkspaceModelCostStore(workspace).readSearchCosts);
+  const projections = createPostgresWorkspaceCostStore(workspace);
   expect(await projections.getCostUpload(packetId)).toMatchObject({ deleted: true, documentCount: 2 });
 
   while (await projections.processCostUpdates()) {
