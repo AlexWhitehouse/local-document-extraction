@@ -34,6 +34,15 @@ export function singlePacketDocument(packet) {
     : null;
 }
 
+/** The packet a document was split from, or empty for a document of its own. */
+export function owningPacketId(job, packets) {
+  return (
+    job.parent_packet_id ||
+    packets.find((packet) => packet.children?.some((child) => child.job_id === job.job_id))?.packet_id ||
+    ""
+  );
+}
+
 /**
  * The IDs behind the Documents list's rows: documents of their own and packets. A packet's
  * documents are covered by its row.

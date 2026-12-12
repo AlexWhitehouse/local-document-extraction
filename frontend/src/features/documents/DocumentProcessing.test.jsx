@@ -281,7 +281,7 @@ describe("Automatic document processing UI", () => {
   it.each(["", "child_1"])(
     "shows failed child retrieval and retries that child from the %s tab",
     async (activeDocumentId) => {
-      const onSelectDocument = vi.fn();
+      const onRetryDocument = vi.fn();
 
       const children = [
         { job_id: "child_1", status: "completed", source_pages: [1, 2] },
@@ -292,7 +292,7 @@ describe("Automatic document processing UI", () => {
         packet: { ...packet, status: "completed", children },
         activeDocumentId,
         activeDocument: { job_id: activeDocumentId },
-        onSelectDocument,
+        onRetryDocument,
         renderDocument: (job) => <p>Results for {job.job_id}</p>,
       };
 
@@ -309,7 +309,7 @@ describe("Automatic document processing UI", () => {
       if (activeDocumentId) expect(screen.getByText("Results for child_1")).toBeTruthy();
       else expect(screen.getByRole("region", { name: "Documents in this packet" })).toBeTruthy();
       await userEvent.click(screen.getByRole("button", { name: "Try again" }));
-      expect(onSelectDocument).toHaveBeenCalledWith("child_2");
+      expect(onRetryDocument).toHaveBeenCalledWith("child_2");
       rerender(<PacketPage {...props} pendingDocumentId="child_2" />);
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();

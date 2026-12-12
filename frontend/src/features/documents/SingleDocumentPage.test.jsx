@@ -102,15 +102,15 @@ describe("Single documents produced by smart splitting", () => {
 
   it("replaces a failed details load with an error and retries the same document", () => {
     const packet = singleDocumentPacket([1, 2]);
-    const onSelectDocument = vi.fn();
-    const packetPage = { packet, onSelectDocument, documentError: "Could not load document results" };
+    const onRetryDocument = vi.fn();
+    const packetPage = { packet, onRetryDocument, documentError: "Could not load document results" };
     const { rerender } = render(<DocumentPage selectedPacketId={packet.packet_id} packetPage={packetPage} />);
     expectSingleDocument();
     expect(screen.getByRole("alert").textContent).toBe("Could not load document results");
     expect(screen.queryByText("Loading document results…")).toBeNull();
     expect(screen.queryByText("No result rows available yet.")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(onSelectDocument).toHaveBeenCalledWith("job_single");
+    expect(onRetryDocument).toHaveBeenCalledWith("job_single");
 
     rerender(<DocumentPage selectedPacketId={packet.packet_id} packetPage={{ ...packetPage, documentError: "" }} />);
     expect(screen.getByText("Loading document results…")).toBeTruthy();

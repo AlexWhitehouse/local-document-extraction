@@ -526,6 +526,8 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     [navigationGuard],
   );
 
+  const defaultPacketId = documentController.navigation.defaultSelection?.packetId || "";
+  const defaultDocumentId = documentController.navigation.defaultSelection?.documentId || "";
   useEffect(() => {
     if (!hasSession || !hasApiAccess || isWorkspaceInvitationSelected) return;
 
@@ -545,14 +547,10 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
       if (templateId) navigate(appPath({ workspaceId, page: "templates", templateId }), { replace: true, force: true });
     }
 
-    if (
-      activePage === "documents" &&
-      !route.documentId &&
-      !route.packetId &&
-      documentController.documentPage.selectedDocument?.job_id
-    ) {
+    // A packet's document opens inside its packet, which keeps its tabs and packet-wide actions.
+    if (activePage === "documents" && !route.documentId && !route.packetId && (defaultPacketId || defaultDocumentId)) {
       navigateDocument(
-        { documentId: documentController.documentPage.selectedDocument.job_id },
+        defaultPacketId ? { packetId: defaultPacketId } : { documentId: defaultDocumentId },
         { replace: true, force: true },
       );
     }
@@ -570,7 +568,8 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     templateController.toolbar.selectedTemplateId,
     templateController.navigation.hasUnsavedChanges,
     templateController.navigation.isDraft,
-    documentController.documentPage.selectedDocument?.job_id,
+    defaultPacketId,
+    defaultDocumentId,
     navigate,
     navigateDocument,
   ]);
