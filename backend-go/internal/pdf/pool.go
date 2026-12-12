@@ -135,15 +135,27 @@ func (p *Pool) releaser() func() {
 	}
 }
 
+// Allowance bounds the artifact bytes that several operations write together,
+// such as the chunks of one rendered document. Callers reserve its bytes
+// before admission, so an admitted operation never waits for artifact credit.
+type Allowance struct{ remaining atomic.Int64 }
+
+func NewAllowance(bytes int64) *Allowance {
+	a := &Allowance{}
+	a.remaining.Store(bytes)
+	return a
+}
+
+// take claims bytes before they reach disk. Once exceeded, it stays exceeded.
+func (a *Allowance) take(bytes int64) bool {
+	return a == nil || a.remaining.Add(-bytes) >= 0
+}
+
 // RunAdmitted runs one operation inside a slot obtained from Admit or TryAdmit.
-// It writes artifacts into a private task directory. The durable adapter
-// promotes accepted child sources into authoritative storage.
-func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any, reserve func() error) ([]string, error) {
-	if reserve != nil {
-		if err := reserve(); err != nil {
-			return nil, err
-		}
-	}
+// It writes artifacts into a private task directory, within allowance when it
+// is not nil. The durable adapter promotes accepted child sources into
+// authoritative storage.
+func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any, allowance *Allowance) ([]string, error) {
 	var w *worker
 	select {
 	case w = <-p.slots:
@@ -200,8 +212,12 @@ func (p *Pool) RunAdmitted(ctx context.Context, source, dir string, metadata any
 	if err := w.writeRequest(source, metadata); err != nil {
 		return nil, err
 	}
-	paths, good, err := p.readArtifacts(ctx, w.out, dir)
+	paths, good, err := p.readArtifacts(ctx, w.out, dir, allowance)
 	if err != nil {
+		// The watchdog kills the worker on cancellation; report why.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	if !good {

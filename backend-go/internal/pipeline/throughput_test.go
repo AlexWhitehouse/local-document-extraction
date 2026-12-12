@@ -141,8 +141,8 @@ func TestUnknownLengthResponseGrowsCreditInsteadOfReservingTheLimit(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != answer || cache.responseBytes != int64(len(answer)) || transport.Responses.Used() != int64(len(answer)) {
-		t.Fatalf("credit %d used %d for %d bytes", cache.responseBytes, transport.Responses.Used(), len(answer))
+	if string(body) != answer || cache.response.held() != int64(len(answer)) || transport.Responses.Used() != int64(len(answer)) {
+		t.Fatalf("credit %d used %d for %d bytes", cache.response.held(), transport.Responses.Used(), len(answer))
 	}
 	transport.releaseResponse(cache)
 	if transport.Responses.Used() != 0 {

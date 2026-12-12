@@ -15,12 +15,12 @@ import (
 )
 
 type preparationCache struct {
-	receipt       map[string]any
-	sharedKeys    []string
-	published     map[int]string
-	responseBytes int64
-	paths         map[string][]string
-	bytes         int64
+	receipt    map[string]any
+	sharedKeys []string
+	published  map[int]string
+	response   responseLease
+	paths      map[string][]string
+	bytes      int64
 }
 
 // Cache only the current representation. Before reserving a different one,
@@ -49,7 +49,9 @@ func (t *Transport) clearPreparation(dir string, cache *preparationCache) error 
 
 // PDF pools already own their CPU/RSS allowance. A document waiting for a pool
 // slot releases its local permit; a document that gets one at once keeps it.
-func runPDF(ctx context.Context, b *Bridge, pool *pdf.Pool, source, dir string, metadata any, continuation bool, reserve func() error) ([]string, error) {
+// Callers reserve artifact credit first: an operation holding a slot never
+// waits for credit, so credit holders always reach a slot and finish.
+func runPDF(ctx context.Context, b *Bridge, pool *pdf.Pool, source, dir string, metadata any, continuation bool, allowance *pdf.Allowance) ([]string, error) {
 	var release func()
 	err := b.Wait(ctx, func() bool {
 		var ok bool
@@ -64,7 +66,7 @@ func runPDF(ctx context.Context, b *Bridge, pool *pdf.Pool, source, dir string, 
 		return nil, err
 	}
 	defer release()
-	return pool.RunAdmitted(ctx, source, dir, metadata, reserve)
+	return pool.RunAdmitted(ctx, source, dir, metadata, allowance)
 }
 
 func (t *Transport) reserveArtifacts(ctx context.Context, b *Bridge, cache *preparationCache, bytes int64) error {
@@ -107,56 +109,45 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 	if err != nil {
 		return nil, err
 	}
+	// A subset can occupy 32 MiB and rendered pages at most 64 MiB, across all
+	// chunks. The whole reservation precedes PDF admission and stays held
+	// between chunks and through a compression retry.
+	reservation := int64(0)
+	if len(task.Pages) > 0 && !task.Render {
+		reservation = pdfwire.Contract.MaxArtifactBytes
+	}
+	if task.Render {
+		reservation = pdfwire.Contract.MaxTotalArtifactBytes
+	}
+	if reservation > 0 {
+		if err = t.reserveArtifacts(ctx, b, cache, reservation); err != nil {
+			return nil, err
+		}
+	}
+	// Page keys exist only for rendering, so the reservation covers linked pages.
 	if t.pages != nil && len(keys) > 0 && t.pages.contains(keys) {
 		var reused []string
 		var actual int64
-		// Reserve before linking cache artifacts. Waiting releases local capacity.
-		if err = t.reserveArtifacts(ctx, b, cache, pdfwire.Contract.MaxTotalArtifactBytes); err != nil {
-			return nil, err
-		}
 		reused, actual, err = t.pages.lookup(keys, dir)
 		if err != nil {
 			return nil, err
 		}
 		if reused != nil {
-			if actual > pdfwire.Contract.MaxTotalArtifactBytes {
+			if actual > reservation {
 				return nil, pdf.ErrArtifactLimit
 			}
-			t.refundArtifacts(cache, pdfwire.Contract.MaxTotalArtifactBytes-actual)
+			t.refundArtifacts(cache, reservation-actual)
 			cache.paths[key] = reused
 			if task.Continuation {
 				cache.sharedKeys = keys
 			}
 			return partsFor(reused, mime)
 		}
-		t.refundArtifacts(cache, pdfwire.Contract.MaxTotalArtifactBytes)
-	}
-	// A subset can occupy 32 MiB and rendered pages at most 64 MiB.
-	reservation := int64(0)
-	if len(task.Pages) > 0 && !task.Render {
-		reservation += pdfwire.Contract.MaxArtifactBytes
-	}
-	if task.Render {
-		reservation += pdfwire.Contract.MaxTotalArtifactBytes
-	}
-	var reserveMu sync.Mutex
-	reserved := false
-	reserve := func() error {
-		reserveMu.Lock()
-		defer reserveMu.Unlock()
-		if reserved {
-			return nil
-		}
-		if err := t.reserveArtifacts(ctx, b, cache, reservation); err != nil {
-			return err
-		}
-		reserved = true
-		return nil
 	}
 	generated := []string{}
 	source := task.Source
 	if len(task.Pages) > 0 && !task.Render {
-		selected, err := runPDF(ctx, b, t.PDF, source, dir, map[string]any{"operation": "materialize", "groups": [][]int{task.Pages}}, task.Continuation, reserve)
+		selected, err := runPDF(ctx, b, t.PDF, source, dir, map[string]any{"operation": "materialize", "groups": [][]int{task.Pages}}, task.Continuation, pdf.NewAllowance(reservation))
 		if err != nil {
 			return nil, err
 		}
@@ -168,11 +159,11 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 	}
 	paths = []string{source}
 	if task.Render {
-		rendered, err := t.render(ctx, b, source, dir, task, false, reserve)
+		rendered, err := t.render(ctx, b, source, dir, task, false, reservation)
 		if errors.Is(err, pdf.ErrArtifactLimit) && ctx.Err() == nil {
 			// Maximum DEFLATE effort keeps pages within the payload limit when
-			// fast compression alone does not.
-			rendered, err = t.render(ctx, b, source, dir, task, true, reserve)
+			// fast compression alone does not, for one chunk or all together.
+			rendered, err = t.render(ctx, b, source, dir, task, true, reservation)
 		}
 		if err != nil {
 			return nil, err
@@ -203,7 +194,9 @@ func (t *Transport) prepare(ctx context.Context, task ModelTask, dir string, cac
 	return partsFor(paths, mime)
 }
 
-func (t *Transport) render(ctx context.Context, b *Bridge, source, dir string, task ModelTask, best bool, reserve func() error) ([]string, error) {
+// render writes every chunk within one allowance, so chunks that fit alone but
+// overflow together fail with ErrArtifactLimit before exceeding the reservation.
+func (t *Transport) render(ctx context.Context, b *Bridge, source, dir string, task ModelTask, best bool, reservation int64) ([]string, error) {
 	pages := task.Pages
 	if len(pages) == 0 && task.PageCount > renderChunkPages {
 		pages = make([]int, task.PageCount)
@@ -218,6 +211,7 @@ func (t *Transport) render(ctx context.Context, b *Bridge, source, dir string, t
 			chunks = append(chunks, pages[start:min(start+renderChunkPages, len(pages))])
 		}
 	}
+	allowance := pdf.NewAllowance(reservation)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make([][]string, len(chunks))
@@ -234,7 +228,7 @@ func (t *Transport) render(ctx context.Context, b *Bridge, source, dir string, t
 			if best {
 				metadata["compression"] = "best"
 			}
-			results[i], errs[i] = runPDF(ctx, b, t.Renderer, source, dir, metadata, task.Continuation, reserve)
+			results[i], errs[i] = runPDF(ctx, b, t.Renderer, source, dir, metadata, task.Continuation, allowance)
 			if errs[i] != nil {
 				cancel()
 			}

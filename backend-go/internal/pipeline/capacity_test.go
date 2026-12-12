@@ -123,7 +123,7 @@ func TestProviderWaitReleasesUploadCapacityAndCompletionResumes(t *testing.T) {
 	if !suspended.Load() {
 		t.Fatal("permit reacquired by a separate round trip")
 	}
-	if cache.responseBytes == 0 || transport.Responses.Used() != cache.responseBytes {
+	if cache.response.held() == 0 || transport.Responses.Used() != cache.response.held() {
 		t.Fatal("response credit released before normalization")
 	}
 	completed := make(chan error, 1)
