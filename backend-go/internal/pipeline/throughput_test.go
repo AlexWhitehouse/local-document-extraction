@@ -105,7 +105,7 @@ func TestFreeResourcesNeedNoCapacityRoundTrips(t *testing.T) {
 	}
 	transport := NewTransport(nil, nil, 4, 1<<30, 64<<20)
 	bridge := &Bridge{URL: bridgeServer.URL, HTTP: bridgeServer.Client()}
-	cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+	cache := &preparationCache{}
 	if _, err := transport.Call(context.Background(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", Sequential: true}, dir, cache, bridge); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestUnknownLengthResponseGrowsCreditInsteadOfReservingTheLimit(t *testing.T
 	// An 8 MiB allowance could never hold the old 32 MiB unknown-length reservation.
 	transport := NewTransport(nil, nil, 4, 1<<30, 8<<20)
 	bridge := &Bridge{URL: bridgeServer.URL, HTTP: bridgeServer.Client()}
-	cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+	cache := &preparationCache{}
 	body, err := transport.Call(context.Background(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: 32 << 20}, dir, cache, bridge)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +166,7 @@ func TestOversizedResponseIsRejectedAtTheLimit(t *testing.T) {
 	}
 	transport := NewTransport(nil, nil, 4, 1<<30, 64<<20)
 	bridge := &Bridge{URL: bridgeServer.URL, HTTP: bridgeServer.Client()}
-	cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+	cache := &preparationCache{}
 	_, err := transport.Call(context.Background(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: 1024}, dir, cache, bridge)
 	if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
 		t.Fatalf("expected limit failure, got %v", err)
@@ -226,7 +226,7 @@ func TestLongDocumentsRenderInOrderedParallelChunks(t *testing.T) {
 	const pages = 21
 	source := writePages(t, pages)
 	dir := t.TempDir()
-	cache := &preparationCache{paths: map[string][]string{}}
+	cache := &preparationCache{}
 	parts, err := transport.prepare(context.Background(), ModelTask{Source: source, Render: true, PageCount: pages}, dir, cache, bridge)
 	if err != nil {
 		t.Fatal(err)

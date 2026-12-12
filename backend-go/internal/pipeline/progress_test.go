@@ -152,7 +152,7 @@ func writeSource(tb testing.TB) string {
 // prepareAndUpload renders one document, then frees its artifacts as an upload would.
 func prepareAndUpload(ctx context.Context, transport *Transport, server *httptest.Server, task ModelTask, dir string) error {
 	bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-	cache := &preparationCache{paths: map[string][]string{}}
+	cache := &preparationCache{}
 	defer func() { transport.refundArtifacts(cache, cache.bytes) }()
 	if _, err := transport.prepare(ctx, task, dir, cache, bridge); err != nil {
 		return err
@@ -226,7 +226,7 @@ func BenchmarkResponseRead(b *testing.B) {
 				for range readers {
 					wg.Go(func() {
 						bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-						cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+						cache := &preparationCache{}
 						defer transport.releaseResponse(cache)
 						if _, err := transport.Call(context.Background(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf"}, b.TempDir(), cache, bridge); err != nil {
 							b.Error(err)
@@ -303,7 +303,7 @@ func renderOnce(t *testing.T, transport *Transport, pages int) ([]sourcePart, *p
 	t.Helper()
 	server := quietBridge(t)
 	bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-	cache := &preparationCache{paths: map[string][]string{}}
+	cache := &preparationCache{}
 	dir := t.TempDir()
 	parts, err := transport.prepare(t.Context(), ModelTask{Source: writeSource(t), Render: true, PageCount: pages}, dir, cache, bridge)
 	return parts, cache, dir, err
@@ -409,7 +409,7 @@ func TestCanceledPreparationRefundsArtifactCredit(t *testing.T) {
 			defer unblock()
 			server := quietBridge(t)
 			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-			cache := &preparationCache{paths: map[string][]string{}}
+			cache := &preparationCache{}
 			dir := t.TempDir()
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
@@ -469,7 +469,7 @@ func TestFourChunkedReadersFinishAgainstASharedBudget(t *testing.T) {
 	for range readers {
 		go func() {
 			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-			cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+			cache := &preparationCache{}
 			// Release as the engine does once normalization commits the result.
 			defer transport.releaseResponse(cache)
 			_, err := transport.Call(ctx, "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: 32 << 20}, t.TempDir(), cache, bridge)
@@ -512,7 +512,7 @@ func TestResponseCreditWaitEndsAtTheProviderDeadline(t *testing.T) {
 				t.Fatalf("reserve not owned: %v", err)
 			}
 			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-			cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+			cache := &preparationCache{}
 			started := time.Now()
 			_, err := transport.Call(t.Context(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", TimeoutMS: 200}, t.TempDir(), cache, bridge)
 			var failure *GatewayFailure
@@ -557,7 +557,7 @@ func TestResponsesExactlyAtTheLimit(t *testing.T) {
 			source := writeSource(t)
 			transport := NewTransport(nil, nil, 2, 1<<30, 64<<20)
 			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-			cache := &preparationCache{paths: map[string][]string{source + "[]false": {source}}}
+			cache := &preparationCache{}
 			body, err := transport.Call(t.Context(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: limit}, t.TempDir(), cache, bridge)
 			if c.ok && (err != nil || len(body) != limit || cache.response.held() != limit) {
 				t.Fatalf("exact limit refused: %v, held %d", err, cache.response.held())

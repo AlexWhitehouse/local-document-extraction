@@ -23,7 +23,7 @@ func TestPacketHandoffUsesRenderedPagesWithoutCallingRenderer(t *testing.T) {
 	transport.pages.handoff("workspace", published, []childPageHandoff{{SourceKey: "child", Pages: []int{1, 3}}})
 	transport.releaseSharedPages(&preparationCache{published: published})
 	task := ModelTask{CacheID: "workspace/child", PageCount: 2, Render: true, Continuation: true}
-	cache := &preparationCache{paths: make(map[string][]string)}
+	cache := &preparationCache{}
 	dir := t.TempDir()
 	parts, err := transport.prepare(context.Background(), task, dir, cache, &Bridge{})
 	if err != nil || len(parts) != 2 || transport.pages.hits.Load() != 2 {
@@ -31,7 +31,7 @@ func TestPacketHandoffUsesRenderedPagesWithoutCallingRenderer(t *testing.T) {
 	}
 	transport.releaseSharedPages(cache)
 	for i, content := range []string{"one", "three"} {
-		got, err := os.ReadFile(cache.paths[task.Source+"[]true"][i])
+		got, err := os.ReadFile(cache.paths[i])
 		if err != nil || string(got) != content {
 			t.Fatalf("page %d: %q %v", i+1, got, err)
 		}

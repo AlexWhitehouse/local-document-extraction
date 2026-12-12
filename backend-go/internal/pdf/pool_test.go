@@ -47,7 +47,7 @@ func TestWarmWorkerSurvivesCompletedOperationCancellation(t *testing.T) {
 	defer pool.Close()
 	for i := 0; i < 40; i++ {
 		ctx, cancel := context.WithCancel(context.Background())
-		paths, err := runPDFTestOperation(t, ctx, pool, source, t.TempDir(), map[string]string{"operation": "render"})
+		paths, err := runPDFTestOperation(t, ctx, pool, source, t.TempDir(), map[string]any{"operation": "render"})
 		cancel()
 		if err != nil {
 			t.Fatalf("operation %d: %v", i, err)
