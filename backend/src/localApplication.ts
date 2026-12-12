@@ -144,7 +144,7 @@ export function createLocalApplication({
 
   const mcpApplication = product && auth?.mcp && mcpOperationLeases ? createMcpApplication({ product, authorization: auth.mcp, staging: product.sourceFileStore.staging, leases: mcpOperationLeases, runtime: {
     maxSourceFileBytes, modelGatewayRequestTimeoutMs, scheduleQueuedJob, liveUpdateHub, onWorkspaceModelConfigurationChanged,
-    workspaceDeletion: workspaceDeletion ?? null, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
+    workspaceDeletion, admission: submissionAdmission ?? createLocalSubmissionAdmission(),
   } }) : null;
 
   const handle: FetchApplication = async (request, readOnly = false) => {

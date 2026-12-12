@@ -82,6 +82,11 @@ const SUMMARY_COLUMNS = `id, name, source_name, source_mime_type, source_byte_si
 
 const DOCUMENT_COLUMNS = `${SUMMARY_COLUMNS}, reference_json`;
 
+const RECEIPT_BY_OPERATION = `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
+  WHERE operation_id = $1`;
+
+const DOCUMENT_BY_ID = `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`;
+
 const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS owner_id, retained_object_key,
     source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
@@ -89,7 +94,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
   const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) =>
     workspace.transaction((client) => work(postgresDatabase(client)), options);
 
-  const read = <T>(work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
+  const read = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
     workspace.read((client) => work(postgresDatabase(client)));
 
   return {
@@ -103,10 +108,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
         );
 
         if (!reserved) {
-          const receipt = await database.get<LocalEvaluationDocumentSaveReceipt>(
-            `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
-             WHERE operation_id = $1`, operationId,
-          );
+          const receipt = await database.get<LocalEvaluationDocumentSaveReceipt>(RECEIPT_BY_OPERATION, operationId);
 
           if (!receipt) throw new Error("The Evaluation document save receipt is missing");
 
@@ -142,9 +144,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
 
         if (updated) return { status: "updated" as const, document: updated };
 
-        const current = await database.get<LocalEvaluationDocument>(
-          `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`, input.documentId,
-        );
+        const current = await database.get<LocalEvaluationDocument>(DOCUMENT_BY_ID, input.documentId);
 
         return current ? { status: "conflict" as const, document: current } : { status: "not_found" as const };
       }),
@@ -163,9 +163,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
          RETURNING document_id, source_file_key, retained_object_key`, documentId, deletedAt,
       )),
     getEvaluationDocument: (documentId: string) =>
-      read((database) => database.get<LocalEvaluationDocument>(
-        `SELECT ${DOCUMENT_COLUMNS} FROM evaluation_documents WHERE id = $1`, documentId,
-      )),
+      read((database) => database.get<LocalEvaluationDocument>(DOCUMENT_BY_ID, documentId)),
     getEvaluationDocumentSource: (documentId: string) =>
       read((database) => database.get<LocalEvaluationDocumentSource>(
         `SELECT id, source_file_key, retained_object_key, source_mime_type, source_name,
@@ -173,10 +171,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
          FROM evaluation_documents WHERE id = $1`, documentId,
       )),
     getEvaluationDocumentSaveReceipt: (operationId: string) =>
-      read((database) => database.get<LocalEvaluationDocumentSaveReceipt>(
-        `SELECT operation_id, digest, document_id, outcome FROM evaluation_document_save_receipts
-         WHERE operation_id = $1`, operationId,
-      )),
+      read((database) => database.get<LocalEvaluationDocumentSaveReceipt>(RECEIPT_BY_OPERATION, operationId)),
     listEvaluationDocuments: ({ cursor, search, limit }: ListDocuments) => {
       const term = search?.trim().toLowerCase();
       const pattern = term ? `%${term.replace(/[\\%_]/g, "\\$&")}%` : null;

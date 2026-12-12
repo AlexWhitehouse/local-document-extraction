@@ -30,7 +30,7 @@ export type McpToolContext = {
 };
 
 export type McpRuntimeServices = {
-  workspaceDeletion?: LocalWorkspaceDeletion | null;
+  workspaceDeletion: LocalWorkspaceDeletion | undefined;
   maxSourceFileBytes: number;
   modelGatewayRequestTimeoutMs: number;
   scheduleQueuedJob: (job: LocalQueuedExtractionJob) => void | Promise<void>;
