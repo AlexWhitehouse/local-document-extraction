@@ -7,7 +7,7 @@ import { createInstallationSourceFiles } from "./installationSourceFiles";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceDeletion } from "./localWorkspaceDeletion";
 import { ABANDONED_SOURCE_PUBLICATION_SECONDS, protectInstallationSourcePublication } from "./postgresSourcePublications";
-import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
 import { createMcpUploadStore } from "./mcp/uploads";
 import { SourceObjectExistsError, SourceObjectMissingError } from "./s3SourceObjectStore";
 import { SOURCE_ACTIVE_DIRECTORY, SOURCE_CACHE_DIRECTORY } from "./sourceScratchCache";
@@ -44,12 +44,7 @@ test("Workspace erasure waits for working and staging publications from another 
   try {
     await Promise.race([publishing.promise, uploads.then(() => { throw new Error("Uploads finished before the publication gate"); })]);
     expect(await database.admin.all("SELECT id FROM source_object_publications WHERE workspace_id = $1", workspaceId)).toHaveLength(2);
-    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId });
-    await workspaceControl.revokeWorkspaceForDeletion({ workspaceId });
-    const lease = { claimToken: crypto.randomUUID() };
-    await database.admin.run(`UPDATE workspace_deletion_intents
-      SET cleanup_phase = 'working_objects', claim_token = $2, lease_expires_at = clock_timestamp() + interval '30 seconds'
-      WHERE workspace_id = $1`, workspaceId, lease.claimToken);
+    const lease = await leaseWorkingObjectErasure(database, workspaceControl, workspaceId);
 
     expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(false);
     expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
@@ -86,7 +81,7 @@ test("a lost PUT acknowledgement leaves a durable publication", async () => {
 
 test("Workspace erasure settles publications abandoned past their deadline and waits for recent ones", async () => {
   await using database = await createTestControlDatabase();
-  const f = await fixture();
+  await using f = await fixture();
   const { workspaceId, sources } = f;
   await database.seedWorkspaces(workspaceId);
   const workspaceControl = createLocalWorkspaceControl(database);
@@ -103,48 +98,49 @@ test("Workspace erasure settles publications abandoned past their deadline and w
     "SELECT object_key FROM source_object_publications WHERE workspace_id = $1", workspaceId,
   );
 
-  try {
-    await reserve("abandoned", ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
-    await reserve("recent", 30);
-    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId });
-    await workspaceControl.revokeWorkspaceForDeletion({ workspaceId });
-    const lease = { claimToken: crypto.randomUUID() };
-    await database.admin.run(`UPDATE workspace_deletion_intents
-      SET cleanup_phase = 'working_objects', claim_token = $2, lease_expires_at = clock_timestamp() + interval '30 seconds'
-      WHERE workspace_id = $1`, workspaceId, lease.claimToken);
+  await reserve("abandoned", ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
+  await reserve("recent", 30);
+  const lease = await leaseWorkingObjectErasure(database, workspaceControl, workspaceId);
 
-    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(false);
-    expect(await reservations()).toEqual([{ object_key: "recent" }]);
+  expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(false);
+  expect(await reservations()).toEqual([{ object_key: "recent" }]);
 
-    await database.admin.run(`UPDATE source_object_publications
-      SET started_at = clock_timestamp() - make_interval(secs => $2) WHERE workspace_id = $1`,
-    workspaceId, ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
-    expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(true);
-    expect(await reservations()).toEqual([]);
-    expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
-      .toEqual({ cleanup_phase: "database" });
-  } finally {
-    await f.cleanup();
-  }
+  await database.admin.run(`UPDATE source_object_publications
+    SET started_at = clock_timestamp() - make_interval(secs => $2) WHERE workspace_id = $1`,
+  workspaceId, ABANDONED_SOURCE_PUBLICATION_SECONDS + 60);
+  expect(await deletion.eraseRevokedWorkspace(workspaceId, lease)).toBe(true);
+  expect(await reservations()).toEqual([]);
+  expect(await database.admin.get("SELECT cleanup_phase FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId))
+    .toEqual({ cleanup_phase: "database" });
 });
 
 test("working and staged Sources require the caller's Workspace before reading or deleting", async () => {
-  const f = await fixture();
+  await using f = await fixture();
 
-  try {
-    const key = await f.write("protected-job", new Uint8Array([42]));
-    const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "upload", file: new Blob(["staged"]), mimeType: "image/png" });
-    await expect(f.sources.read(key, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
-    await expect(f.sources.delete(key, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
-    await expect(f.sources.resolveProcessingSource(key, f.active, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
-    await expect(f.sources.staging.open(staged, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
-    await expect(f.sources.staging.delete(staged, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
-    expect(await f.sources.read(key, f.workspaceId)).toEqual(new Uint8Array([42]));
-    expect(await (await f.sources.staging.open(staged, f.workspaceId))?.text()).toBe("staged");
-  } finally {
-    await f.cleanup();
-  }
+  const key = await f.write("protected-job", new Uint8Array([42]));
+  const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "upload", file: new Blob(["staged"]), mimeType: "image/png" });
+  await expect(f.sources.read(key, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
+  await expect(f.sources.delete(key, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
+  await expect(f.sources.resolveProcessingSource(key, f.active, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
+  await expect(f.sources.staging.open(staged, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
+  await expect(f.sources.staging.delete(staged, "different-workspace")).rejects.toBeInstanceOf(SourceObjectMissingError);
+  expect(await f.sources.read(key, f.workspaceId)).toEqual(new Uint8Array([42]));
+  expect(await (await f.sources.staging.open(staged, f.workspaceId))?.text()).toBe("staged");
 });
+
+/** Revoke the Workspace and hold its deletion lease at the working-object phase. */
+async function leaseWorkingObjectErasure(
+  database: TestControlDatabase, workspaceControl: ReturnType<typeof createLocalWorkspaceControl>, workspaceId: string,
+) {
+  await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId });
+  await workspaceControl.revokeWorkspaceForDeletion({ workspaceId });
+  const lease = { claimToken: crypto.randomUUID() };
+  await database.admin.run(`UPDATE workspace_deletion_intents
+    SET cleanup_phase = 'working_objects', claim_token = $2, lease_expires_at = clock_timestamp() + interval '30 seconds'
+    WHERE workspace_id = $1`, workspaceId, lease.claimToken);
+
+  return lease;
+}
 
 async function fixture(cacheBytes?: number, protectPublication?: Parameters<typeof createInstallationSourceFiles>[0]["protectPublication"]) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "installation-source-files-"));
@@ -159,14 +155,17 @@ async function fixture(cacheBytes?: number, protectPublication?: Parameters<type
     stateDirectory, namespace, sources, workspaceId, active,
     cache: join(stateDirectory, SOURCE_CACHE_DIRECTORY),
     write: (jobId: string, bytes: Uint8Array) => sources.write({ workspaceId, jobId, mimeType: "image/png", bytes }),
-    async cleanup() {
-      try {
-        await sources.eraseWorkspace(workspaceId);
-      } finally {
-        await rm(stateDirectory, { force: true, recursive: true });
-      }
-    },
+    cleanup,
+    [Symbol.asyncDispose]: cleanup,
   };
+
+  async function cleanup() {
+    try {
+      await sources.eraseWorkspace(workspaceId);
+    } finally {
+      await rm(stateDirectory, { force: true, recursive: true });
+    }
+  }
 }
 
 test("the scratch cache evicts the least recently used file and refetches after removal during processing", async () => {
@@ -211,106 +210,97 @@ test("the scratch cache evicts the least recently used file and refetches after 
 });
 
 test("a second process with empty scratch can resolve a job and a staged MCP Source", async () => {
-  const f = await fixture();
+  await using f = await fixture();
   await using control = await createTestControlDatabase();
   await control.seedWorkspaces(f.workspaceId);
 
-  try {
-    const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
-    const uploads = createMcpUploadStore(control, f.sources.staging);
-    const upload = await uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
-    expect(await uploads.claim(f.workspaceId, upload.id)).toBe(true);
-    const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "mcp-upload", file: new Blob(["MCP"]), mimeType: "application/pdf" });
-    expect(await uploads.save(f.workspaceId, upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
-    const readerDirectory = join(f.stateDirectory, "other-machine");
+  const key = await f.write("cross-process", new Uint8Array([1, 2, 3]));
+  const uploads = createMcpUploadStore(control, f.sources.staging);
+  const upload = await uploads.create({ kind: "delegated", userId: "user", clientId: "client", grantId: "grant", workspaceId: f.workspaceId, scopes: ["documents:submit"] }, "documents:submit");
+  expect(await uploads.claim(f.workspaceId, upload.id)).toBe(true);
+  const staged = await f.sources.staging.put({ workspaceId: f.workspaceId, purpose: "mcp-upload", file: new Blob(["MCP"]), mimeType: "application/pdf" });
+  expect(await uploads.save(f.workspaceId, upload.id, { name: "upload.pdf", mimeType: "application/pdf", size: 3 }, staged)).toBe(true);
+  const readerDirectory = join(f.stateDirectory, "other-machine");
 
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
-      import { createPostgresPool, postgresDatabase } from "./postgresConnection";
-      import { mkdir } from "node:fs/promises";
-      import { join } from "node:path";
-      import { createInstallationSourceFiles } from "./installationSourceFiles";
-      import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { createMcpUploadStore } from "./mcp/uploads";
-      import { testObjectStorage } from "./testing/installationObjectStorage";
-      const [namespace, stateDirectory, key, uploadId, workspaceId] = process.argv.slice(1);
-      const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
-      const pool = createPostgresPool(new URL(process.env.TEST_SOURCE_CONTROL_URL));
-      const uploads = createMcpUploadStore(postgresDatabase(pool), sources.staging);
-      const active = join(stateDirectory, "scratch", "active");
-      await mkdir(active, { recursive: true });
-      const { path } = await sources.resolveProcessingSource(key, active, workspaceId);
-      const job = Array.from(await Bun.file(path).bytes());
-      const row = await uploads.get(workspaceId, uploadId);
-      const upload = await (await uploads.open(row)).text();
-      await pool.end();
-      process.stdout.write(JSON.stringify({ job, upload }));
-    `, f.namespace, readerDirectory, key, upload.id, f.workspaceId], { env: { ...process.env, TEST_SOURCE_CONTROL_URL: control.url.href }, cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", `
+    import { createPostgresPool, postgresDatabase } from "./postgresConnection";
+    import { mkdir } from "node:fs/promises";
+    import { join } from "node:path";
+    import { createInstallationSourceFiles } from "./installationSourceFiles";
+    import { createMcpUploadStore } from "./mcp/uploads";
+    import { testObjectStorage } from "./testing/installationObjectStorage";
+    const [namespace, stateDirectory, key, uploadId, workspaceId] = process.argv.slice(1);
+    const sources = createInstallationSourceFiles({ namespace, stateDirectory, configuration: testObjectStorage() });
+    const pool = createPostgresPool(new URL(process.env.TEST_SOURCE_CONTROL_URL));
+    const uploads = createMcpUploadStore(postgresDatabase(pool), sources.staging);
+    const active = join(stateDirectory, "scratch", "active");
+    await mkdir(active, { recursive: true });
+    const { path } = await sources.resolveProcessingSource(key, active, workspaceId);
+    const job = Array.from(await Bun.file(path).bytes());
+    const row = await uploads.get(workspaceId, uploadId);
+    const upload = await (await uploads.open(row)).text();
+    await pool.end();
+    process.stdout.write(JSON.stringify({ job, upload }));
+  `, f.namespace, readerDirectory, key, upload.id, f.workspaceId], { env: { ...process.env, TEST_SOURCE_CONTROL_URL: control.url.href }, cwd: import.meta.dir, stdout: "pipe", stderr: "pipe" });
 
-    const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-    expect(code, errors).toBe(0);
-    expect(JSON.parse(output)).toEqual({ job: [1, 2, 3], upload: "MCP" });
+  const [code, output, errors] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  expect(code, errors).toBe(0);
+  expect(JSON.parse(output)).toEqual({ job: [1, 2, 3], upload: "MCP" });
 
-    await f.sources.eraseWorkspace(f.workspaceId);
-    expect(await f.sources.read(key, f.workspaceId)).toBeNull();
-    expect(await f.sources.staging.open(staged, f.workspaceId)).toBeNull();
-  } finally {
-    await f.cleanup();
-  }
+  await f.sources.eraseWorkspace(f.workspaceId);
+  expect(await f.sources.read(key, f.workspaceId)).toBeNull();
+  expect(await f.sources.staging.open(staged, f.workspaceId)).toBeNull();
 }, 15_000);
 
 test("existing packed and legacy page views remain readable, and installation keys cannot be overwritten", async () => {
-  const f = await fixture();
+  await using f = await fixture();
 
-  try {
-    const pdf = await PDFDocument.create();
-    pdf.addPage([200, 400]);
-    pdf.addPage([300, 400]);
-    const bytes = await pdf.save();
-    const parent = await f.sources.write({ workspaceId: f.workspaceId, jobId: "packet", mimeType: "application/pdf", bytes });
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 400]);
+  pdf.addPage([300, 400]);
+  const bytes = await pdf.save();
+  const parent = await f.sources.write({ workspaceId: f.workspaceId, jobId: "packet", mimeType: "application/pdf", bytes });
 
-    await expect(f.sources.write({
-      workspaceId: f.workspaceId, jobId: "packet", mimeType: "application/pdf", bytes: new Uint8Array([0]), destinationKey: parent,
-    })).rejects.toBeInstanceOf(SourceObjectExistsError);
-    expect(await f.sources.read(parent, f.workspaceId)).toEqual(bytes);
-    const view = f.sources.newJobKey!({ workspaceId: f.workspaceId, jobId: "child", extension: "pdfview" });
-    const physical = `${testObjectStorage().prefix}${f.namespace}/${view}`;
-    await f.sources.objects.put({
-      key: physical,
-      file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [2] }), "\n", Uint8Array.from(bytes)]),
-      mimeType: "application/octet-stream",
-    });
-    const keys: string[] = [];
+  await expect(f.sources.write({
+    workspaceId: f.workspaceId, jobId: "packet", mimeType: "application/pdf", bytes: new Uint8Array([0]), destinationKey: parent,
+  })).rejects.toBeInstanceOf(SourceObjectExistsError);
+  expect(await f.sources.read(parent, f.workspaceId)).toEqual(bytes);
+  const view = f.sources.newJobKey!({ workspaceId: f.workspaceId, jobId: "child", extension: "pdfview" });
+  const physical = `${testObjectStorage().prefix}${f.namespace}/${view}`;
+  await f.sources.objects.put({
+    key: physical,
+    file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [2] }), "\n", Uint8Array.from(bytes)]),
+    mimeType: "application/octet-stream",
+  });
+  const keys: string[] = [];
 
-    for await (const item of f.sources.objects.list(physical.slice(0, physical.lastIndexOf("/") + 1))) keys.push(item.key);
-    expect(keys).toEqual([physical]);
-    await f.sources.delete(parent, f.workspaceId);
-    const selected = await f.sources.read(view, f.workspaceId);
+  for await (const item of f.sources.objects.list(physical.slice(0, physical.lastIndexOf("/") + 1))) keys.push(item.key);
+  expect(keys).toEqual([physical]);
+  await f.sources.delete(parent, f.workspaceId);
+  const selected = await f.sources.read(view, f.workspaceId);
 
-    if (!selected) throw new Error("View missing after parent deletion");
-    const document = await PDFDocument.load(selected);
-    expect(document.getPages().map((page) => page.getWidth())).toEqual([300]);
-    expect(await readdir(f.cache)).toHaveLength(1);
-    await rm(f.cache, { force: true, recursive: true });
-    expect(await f.sources.read(view, f.workspaceId)).not.toBeNull();
-    expect(await readdir(f.cache)).toHaveLength(1);
+  if (!selected) throw new Error("View missing after parent deletion");
+  const document = await PDFDocument.load(selected);
+  expect(document.getPages().map((page) => page.getWidth())).toEqual([300]);
+  expect(await readdir(f.cache)).toHaveLength(1);
+  await rm(f.cache, { force: true, recursive: true });
+  expect(await f.sources.read(view, f.workspaceId)).not.toBeNull();
+  expect(await readdir(f.cache)).toHaveLength(1);
 
-    const legacy = view.replace(/source\.pdfview$/, "source.view");
-    const backing = legacy.replace(/source\.view$/, "source.backing");
-    const prefix = physical.slice(0, -view.length);
-    await f.sources.objects.put({ key: prefix + backing, file: new Blob([Uint8Array.from(bytes)]), mimeType: "application/pdf" });
-    await f.sources.objects.put({ key: prefix + legacy, file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [1] })]), mimeType: "application/json" });
-    const legacyPdf = await f.sources.read(legacy, f.workspaceId);
+  const legacy = view.replace(/source\.pdfview$/, "source.view");
+  const backing = legacy.replace(/source\.view$/, "source.backing");
+  const prefix = physical.slice(0, -view.length);
+  await f.sources.objects.put({ key: prefix + backing, file: new Blob([Uint8Array.from(bytes)]), mimeType: "application/pdf" });
+  await f.sources.objects.put({ key: prefix + legacy, file: new Blob([JSON.stringify({ version: 1, identity: parent, pages: [1] })]), mimeType: "application/json" });
+  const legacyPdf = await f.sources.read(legacy, f.workspaceId);
 
-    if (!legacyPdf) throw new Error("Legacy view missing");
-    expect((await PDFDocument.load(legacyPdf)).getPages().map((page) => page.getWidth())).toEqual([200]);
-    await f.sources.delete(view, f.workspaceId);
-    await f.sources.delete(legacy, f.workspaceId);
-    expect(await f.sources.read(view, f.workspaceId)).toBeNull();
-    expect(await f.sources.read(legacy, f.workspaceId)).toBeNull();
-    expect(await f.sources.read(backing, f.workspaceId)).toBeNull();
-  } finally {
-    await f.cleanup();
-  }
+  if (!legacyPdf) throw new Error("Legacy view missing");
+  expect((await PDFDocument.load(legacyPdf)).getPages().map((page) => page.getWidth())).toEqual([200]);
+  await f.sources.delete(view, f.workspaceId);
+  await f.sources.delete(legacy, f.workspaceId);
+  expect(await f.sources.read(view, f.workspaceId)).toBeNull();
+  expect(await f.sources.read(legacy, f.workspaceId)).toBeNull();
+  expect(await f.sources.read(backing, f.workspaceId)).toBeNull();
 }, 15_000);
 
 test("staging sweeps both prefixes without listing working objects", async () => {
