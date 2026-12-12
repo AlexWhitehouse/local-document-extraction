@@ -86,7 +86,6 @@
   min-width: 0;
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 4px;
   /* Long requests scroll inside the bar rather than pushing it past the card. */
   max-height: 136px;

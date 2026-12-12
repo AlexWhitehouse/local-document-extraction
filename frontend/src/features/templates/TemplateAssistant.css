@@ -141,7 +141,7 @@ button.template-assistant-suggestion.selected { border-color: var(--tone-success
 .template-assistant-diff tbody th, .template-assistant-diff td { padding: 5px 6px; border-bottom: 1px solid var(--rule); vertical-align: top; text-align: left; overflow-wrap: anywhere; line-height: 1.45; }
 .template-assistant-diff tbody th { padding-left: 0; font-weight: 500; color: var(--text-1); }
 .template-assistant-diff tbody th span { display: block; }
-.template-assistant-diff tbody th em { display: block; font-style: normal; color: var(--text-3); font: var(--font-size-1) var(--font-mono); margin-top: 1px; }
+.template-assistant-diff tbody th em { display: block; color: var(--text-3); font: var(--font-size-1) var(--font-mono); margin-top: 1px; }
 .template-assistant-diff del { text-decoration: none; color: var(--tone-danger-text); background: var(--tone-danger-bg-subtle); padding: 0 2px; }
 .template-assistant-diff ins { text-decoration: none; color: var(--tone-success-text); background: var(--tone-success-bg); padding: 0 2px; }
 .template-assistant-diff-row.remove td.after .template-assistant-empty { color: var(--tone-danger-text); }

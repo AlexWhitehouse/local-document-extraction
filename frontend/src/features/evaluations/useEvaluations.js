@@ -10,12 +10,10 @@ import { applyReferenceInverse, referenceInverse } from "./referenceUndo.js";
 import { describeError } from "../../lib/describeError";
 import { insertAt } from "../../lib/lists";
 
-const id = () => crypto.randomUUID();
-
 export const MAX_CANDIDATES = 8;
 
 const empty = () => ({
-  id: id(),
+  id: crypto.randomUUID(),
   mode: "models",
   documents: [],
   setup: null,
@@ -32,7 +30,7 @@ const empty = () => ({
 });
 
 const makeCandidate = (template, setup) => ({
-  id: id(),
+  id: crypto.randomUUID(),
   revision: 0,
   template: structuredClone(template),
   model: setup.model,
@@ -41,7 +39,7 @@ const makeCandidate = (template, setup) => ({
 });
 
 const uploadDocument = (file) => ({
-  key: id(),
+  key: crypto.randomUUID(),
   kind: "upload",
   file,
   name: file.name,
@@ -51,7 +49,7 @@ const uploadDocument = (file) => ({
 });
 
 const savedDocument = ({ document, reference }) => ({
-  key: id(),
+  key: crypto.randomUUID(),
   kind: "saved",
   entry: document,
   name: document.name,
@@ -814,7 +812,7 @@ export function useEvaluations({
         current = generation.current;
 
       if (!document || document.kind !== "upload" || document.save === "saving") return false;
-      const operationId = (!fresh && document.saveOperationId) || id();
+      const operationId = (!fresh && document.saveOperationId) || crypto.randomUUID();
       patchDocument(docKey, { save: "saving", saveOperationId: operationId, saveError: "", saveConflict: false });
 
       try {

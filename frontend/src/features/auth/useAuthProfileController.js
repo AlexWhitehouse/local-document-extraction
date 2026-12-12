@@ -2,6 +2,7 @@ import { unmetAccountPasswordRequirements } from "../../../../shared/accountPass
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isString } from "../../../../shared/json.ts";
 import { describeError } from "../../lib/describeError";
+import { EMAIL_PATTERN } from "../../lib/email.js";
 import { createNotifier, defaultToast } from "../../lib/notify";
 import { useAsyncAction } from "../ui/useAsyncAction";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
@@ -13,8 +14,6 @@ import {
 } from "./signInAccess";
 
 const PROFILE_SAVE_ERROR = "Couldn't save profile. Try again.";
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Validation toasts share one id, so a newer problem replaces the last instead of stacking.
 const AUTH_FORM_TOAST_ID = "auth-form";

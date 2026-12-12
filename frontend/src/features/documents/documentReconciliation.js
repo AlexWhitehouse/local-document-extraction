@@ -1,5 +1,6 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { createCompletedDocumentCache } from "../../lib/completedDocumentCache";
+import { normalizeId } from "../../lib/text.js";
 import { createDocumentUploadRunner } from "./documentUploadRunner";
 
 const LIVE_STATUSES = new Set(["queued", "processing"]);
@@ -8,8 +9,6 @@ const TERMINAL_STATUSES = new Set(["completed", "failed"]);
 
 // Search pages match the palette's result pages; ID pages are the search route's largest.
 const SEARCH_PAGE_SIZE = 50;
-
-const normalizeId = (value) => String(value || "").trim();
 
 const sortDocuments = (a, b) =>
   Date.parse(b.created_at || b.queued_at || "") - Date.parse(a.created_at || a.queued_at || "");

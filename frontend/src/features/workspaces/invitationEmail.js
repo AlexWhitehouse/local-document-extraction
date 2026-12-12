@@ -1,6 +1,5 @@
 import { isNumber, isString } from "../../../../shared/json.ts";
-
-const INVITE_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+import { EMAIL_PATTERN } from "../../lib/email.js";
 
 // Returns the message for the first problem with an invite email, or "" when it is usable.
 export function validateInviteEmail(value) {
@@ -8,7 +7,7 @@ export function validateInviteEmail(value) {
 
   if (!email) return "Enter an email address.";
 
-  return INVITE_EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
+  return EMAIL_PATTERN.test(email) ? "" : "Enter an email address like name@example.com.";
 }
 
 // What a pending invitation's row can offer for its email at `now`. `resendBlockedUntil` is the

@@ -2,7 +2,7 @@ import { DEFAULT_MAX_SOURCE_FILE_BYTES } from "../../../../shared/sourceFileType
 import React, { useId } from "react";
 import "./DocumentProcessing.css";
 import { DocumentUploadPanel } from "./DocumentUploadPanel.jsx";
-import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
+import { closeWithUnsavedChanges } from "../../lib/unsavedChanges.js";
 import { ModalDialog, ModalFooter, ModalHeader } from "../layout/ModalDialog.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Field, Select } from "../ui/Field.jsx";
@@ -39,9 +39,7 @@ export function DocumentUploadModal({
   const submitBlocked = !isUploadingDocuments && (!selectedTemplateId || !sourceFiles.length);
 
   // Cancel asks before discarding picked files; the upload itself is never aborted.
-  async function requestClose() {
-    if (!isDirty || (await confirmDialog(DISCARD_CHANGES))) onClose();
-  }
+  const requestClose = () => closeWithUnsavedChanges(isDirty, onClose);
 
   return (
     <ModalDialog labelledBy={titleId} isDirty={isDirty} onClose={onClose}>

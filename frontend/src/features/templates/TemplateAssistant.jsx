@@ -4,7 +4,7 @@ import React, { useMemo, useRef } from "react";
 import { identityImpacts, previewRows } from "../../../../shared/templateAssistant.ts";
 import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { getDataTypeLabel } from "./templateFields.js";
-import { pluralize } from "../../lib/text.js";
+import { pluralize, truncate } from "../../lib/text.js";
 import { CloseIcon, EditIcon, MagicIcon } from "../layout/Icons.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
 import { ScrollArea } from "../layout/ScrollArea.jsx";
@@ -17,7 +17,7 @@ import { Pager } from "../ui/Pager.jsx";
 import { Segmented } from "../ui/Tabs.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { weakResultFields } from "../documents/templateImprovement.js";
-import { clip, jobName } from "./templateAssistantSuggestions.js";
+import { jobName } from "./templateAssistantSuggestions.js";
 
 const OBSERVATION_LISTS = [
   {
@@ -304,7 +304,7 @@ function ComposeView({ assistant, draft, issues, draftStatus, allowJobs }) {
           </li>
           <li>
             <strong>Your request</strong>{" "}
-            {instructions.trim() ? `“${clip(instructions.trim(), 80)}”` : "Review the draft"}
+            {instructions.trim() ? `“${truncate(instructions.trim(), 80)}”` : "Review the draft"}
           </li>
           {job ? (
             <li>
@@ -422,7 +422,7 @@ function SuggestionCards({ suggestions, selected, onSend, onEdit }) {
                   </button>
                   <IconButton
                     size="sm"
-                    label={`Edit “${clip(suggestion.label, 40)}” before sending`}
+                    label={`Edit “${truncate(suggestion.label, 40)}” before sending`}
                     icon={EditIcon}
                     onClick={() => onEdit(suggestion.request)}
                   />

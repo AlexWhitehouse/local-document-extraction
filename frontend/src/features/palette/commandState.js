@@ -1,4 +1,4 @@
-import { truncate } from "./commandText.js";
+import { truncate } from "../../lib/text.js";
 
 /**
  * What one reading of a command has found so far. The interpretation stages share it: each reads the
