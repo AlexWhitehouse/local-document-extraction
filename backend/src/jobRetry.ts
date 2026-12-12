@@ -54,14 +54,6 @@ function evaluateRetry(job: RetryCandidate | null): { job: EligibleRetry } | { r
   return { job: { ...job, template_id, current_version } };
 }
 
-
-/**
- * Moves failed jobs back to the queue on their Template's current version. The attempt counter
- * restarts, so the next claim is attempt 1 and recovery grants the full retry budget again.
- * A job needs its original: the local working copy, or a retained remote copy that processing restores.
- * A packet that failed only because of its children returns to extraction, so the child's
- * completion settles it again. Call inside one write transaction.
- */
 async function lockRetryRows(db: PostgresDatabase, jobIds: readonly string[]) {
   await lockWorkspaceTemplateWrites(db);
   // Acquire packet locks before job locks, in the same order as recovery and completion.
@@ -74,6 +66,13 @@ async function lockRetryRows(db: PostgresDatabase, jobIds: readonly string[]) {
   await db.run("SELECT id FROM jobs WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE", jobIds);
 }
 
+/**
+ * Moves failed jobs back to the queue on their Template's current version. The attempt counter
+ * restarts, so the next claim is attempt 1 and recovery grants the full retry budget again.
+ * A job needs its original: the local working copy, or a retained remote copy that processing restores.
+ * A packet that failed only because of its children returns to extraction, so the child's
+ * completion settles it again.
+ */
 export function createPostgresJobRetryStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   return {
     retryFailedExtractionJobs: ({ jobIds, retriedAt }: { jobIds: readonly string[]; retriedAt: string }) =>

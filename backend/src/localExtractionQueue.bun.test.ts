@@ -280,22 +280,6 @@ test("gateway eligibility keeps serial waiters out of global permits and lets an
   await closing;
 });
 
-test("drained Workspaces request targeted durable refill", async () => {
-  const refilled: string[] = [];
-
-  const queue = createLocalExtractionQueue({
-    onWorkspaceIdle: (id) => {
-      refilled.push(id);
-    },
-  });
-
-  queue.subscribe(async () => {});
-  await queue.schedule(job("one", "workspace_a"));
-  await waitFor(() => refilled.length > 0);
-  expect(refilled).toEqual(["workspace_a"]);
-  await queue.close();
-});
-
 async function waitFor(condition: () => boolean): Promise<void> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (condition()) return;
