@@ -8,28 +8,18 @@ const workspaces = [
   { id: "workspace_b", name: "Workspace B", role: "owner" },
 ];
 
-function deferred() {
-  let resolve, reject;
+// Runs `action` inside act() and returns its still-pending promise.
+function start(action) {
+  let pending;
 
-  const promise = new Promise((yes, no) => {
-    resolve = yes;
-    reject = no;
+  act(() => {
+    pending = action();
   });
 
-  return { promise, resolve, reject };
+  return pending;
 }
 
-function setup(contextRequest, issueRequest, availableWorkspaces = workspaces) {
-  const coreRequest = vi.fn(async (path) => {
-    if (path.endsWith("/context")) return contextRequest.promise;
-
-    if (path.endsWith("/api-key")) return issueRequest.promise;
-
-    if (path === "/workspaces") return { workspaces: availableWorkspaces };
-
-    return { invitations: [], users: [] };
-  });
-
+function renderController(coreRequest, extraProps = {}) {
   const props = {
     coreRequest,
     hasSession: true,
@@ -38,22 +28,32 @@ function setup(contextRequest, issueRequest, availableWorkspaces = workspaces) {
     showActionToast: vi.fn(),
     onActivePageChange: vi.fn(),
     onClearWorkspaceScopedData: vi.fn(),
+    ...extraProps,
   };
 
   return { ...renderHook((value) => useWorkspaceController(value), { initialProps: props }), props, coreRequest };
 }
 
-describe("workspace refresh scope", () => {
-  beforeEach(() => window.localStorage.clear());
+function setup(contextRequest, issueRequest, availableWorkspaces = workspaces) {
+  return renderController(
+    vi.fn(async (path) => {
+      if (path.endsWith("/context")) return contextRequest.promise;
 
+      if (path.endsWith("/api-key")) return issueRequest.promise;
+
+      if (path === "/workspaces") return { workspaces: availableWorkspaces };
+
+      return { invitations: [], users: [] };
+    }),
+  );
+}
+
+describe("workspace refresh scope", () => {
   it("preserves a name draft edited while Workspace metadata is loading", async () => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result } = setup(pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let refresh;
-    act(() => {
-      refresh = result.current.actions.refreshSelectedWorkspaceContext();
-    });
+    const refresh = start(() => result.current.actions.refreshSelectedWorkspaceContext());
     act(() => result.current.acceptedPage.onWorkspaceNameChange("Unsaved name"));
     await act(async () => {
       pending.resolve({ workspace: { ...workspaces[0], name: "Server name" } });
@@ -80,13 +80,10 @@ describe("workspace refresh scope", () => {
   });
 
   it.each(["success", "forbidden"])("ignores a delayed %s after switching away and back", async (outcome) => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, coreRequest } = setup(pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let refresh;
-    act(() => {
-      refresh = result.current.actions.refreshSelectedWorkspaceContext();
-    });
+    const refresh = start(() => result.current.actions.refreshSelectedWorkspaceContext());
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[0]));
     const callsBeforeResponse = coreRequest.mock.calls.length;
@@ -100,13 +97,10 @@ describe("workspace refresh scope", () => {
   });
 
   it("does not restore context after logout", async () => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, rerender, props } = setup(pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let refresh;
-    act(() => {
-      refresh = result.current.actions.refreshSelectedWorkspaceContext();
-    });
+    const refresh = start(() => result.current.actions.refreshSelectedWorkspaceContext());
     act(() => result.current.actions.clearSessionWorkspaceData());
     rerender({ ...props, hasSession: false, sessionId: "", sessionUserId: "" });
     await act(async () => {
@@ -118,13 +112,10 @@ describe("workspace refresh scope", () => {
   });
 
   it("discards a refresh from a previous session even for the same user and workspace", async () => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, rerender, props } = setup(pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let refresh;
-    act(() => {
-      refresh = result.current.actions.refreshSelectedWorkspaceContext();
-    });
+    const refresh = start(() => result.current.actions.refreshSelectedWorkspaceContext());
     rerender({ ...props, sessionId: "session_2" });
     await waitFor(() => expect(result.current.context.isWorkspaceContextLoading).toBe(false));
     await act(async () => {
@@ -135,7 +126,7 @@ describe("workspace refresh scope", () => {
   });
 
   it("discards a delayed refresh when the Workspace controller unmounts after route canonicalization", async () => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, rerender, props, unmount } = setup(pending);
     await waitFor(() => expect(result.current.context.hasApiAccess).toBe(true));
     rerender({ ...props, requestedWorkspaceId: "workspace_a" });
@@ -150,8 +141,6 @@ describe("workspace refresh scope", () => {
 
 describe("one-time Workspace API keys", () => {
   const issuedKey = { workspace_id: "workspace_a", api_key: "one-time-key" };
-
-  beforeEach(() => window.localStorage.clear());
 
   it("keeps an issued key across a same-Workspace metadata refresh", async () => {
     const { result } = setup(
@@ -186,13 +175,10 @@ describe("one-time Workspace API keys", () => {
   });
 
   it.each(["success", "failure"])("ignores a delayed issuance %s after switching Workspace", async (outcome) => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, props } = setup(null, pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let issuance;
-    act(() => {
-      issuance = result.current.acceptedPage.onRefreshApiKey();
-    });
+    const issuance = start(() => result.current.acceptedPage.onRefreshApiKey());
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
     await act(async () => {
       if (outcome === "success") pending.resolve(issuedKey);
@@ -206,13 +192,10 @@ describe("one-time Workspace API keys", () => {
   });
 
   it("ignores delayed issuance from a previous session in the same Workspace", async () => {
-    const pending = deferred();
+    const pending = Promise.withResolvers();
     const { result, rerender, props } = setup(null, pending);
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
-    let issuance;
-    act(() => {
-      issuance = result.current.acceptedPage.onRefreshApiKey();
-    });
+    const issuance = start(() => result.current.acceptedPage.onRefreshApiKey());
     rerender({ ...props, sessionId: "session_2" });
     await waitFor(() => expect(result.current.context.hasApiAccess).toBe(true));
     await act(async () => {
@@ -244,26 +227,11 @@ describe("one-time Workspace API keys", () => {
 });
 
 describe("workspace creation permission", () => {
-  beforeEach(() => window.localStorage.clear());
-
-  function renderWith(workspaceList) {
-    const coreRequest = vi.fn(async (path) => (path === "/workspaces" ? workspaceList : { invitations: [], users: [] }));
-
-    const props = {
-      coreRequest,
-      hasSession: true,
-      sessionUserId: "user_1",
-      sessionId: "session_1",
-      showActionToast: vi.fn(),
-      onActivePageChange: vi.fn(),
-      onClearWorkspaceScopedData: vi.fn(),
-    };
-
-    return renderHook((value) => useWorkspaceController(value), { initialProps: props });
-  }
+  const renderWith = (workspaceList) =>
+    renderController(vi.fn(async (path) => (path === "/workspaces" ? workspaceList : { invitations: [], users: [] })));
 
   it("keeps a foreground create's forced navigation while background access recovery runs", async () => {
-    const foreground = deferred();
+    const foreground = Promise.withResolvers();
     const onWorkspaceNavigation = vi.fn();
     const created = { id: "workspace_new", name: "New workspace", role: "owner" };
 
@@ -275,17 +243,7 @@ describe("workspace creation permission", () => {
       return { invitations: [], users: [] };
     });
 
-    const { result } = renderHook(() => useWorkspaceController({
-      coreRequest,
-      hasSession: true,
-      sessionUserId: "user_1",
-      sessionId: "session_1",
-      requestedWorkspaceId: "workspace_a",
-      showActionToast: vi.fn(),
-      onActivePageChange: vi.fn(),
-      onClearWorkspaceScopedData: vi.fn(),
-      onWorkspaceNavigation,
-    }));
+    const { result } = renderController(coreRequest, { requestedWorkspaceId: "workspace_a", onWorkspaceNavigation });
 
     await waitFor(() => expect(result.current.context.workspaceId).toBe("workspace_a"));
     coreRequest.mockImplementation(async (path, options) => {
@@ -330,8 +288,6 @@ describe("workspace creation permission", () => {
 });
 
 describe("invite links", () => {
-  beforeEach(() => window.localStorage.clear());
-
   function renderInvitationRoute({ email, sessionUserEmail = "ada@example.com", canCreateWorkspaces }) {
     const onWorkspaceNavigation = vi.fn();
 
@@ -341,21 +297,12 @@ describe("invite links", () => {
         : { invitations: [], users: [] },
     );
 
-    const { result } = renderHook(() =>
-      useWorkspaceController({
-        coreRequest,
-        hasSession: true,
-        sessionUserId: "user_1",
-        sessionId: "session_1",
-        sessionUserEmail,
-        requestedInvitationId: "inv_1",
-        requestedInvitationEmail: email,
-        onWorkspaceNavigation,
-        showActionToast: vi.fn(),
-        onActivePageChange: vi.fn(),
-        onClearWorkspaceScopedData: vi.fn(),
-      }),
-    );
+    const { result } = renderController(coreRequest, {
+      sessionUserEmail,
+      requestedInvitationId: "inv_1",
+      requestedInvitationEmail: email,
+      onWorkspaceNavigation,
+    });
 
     return { result, onWorkspaceNavigation };
   }
@@ -381,8 +328,6 @@ describe("invite links", () => {
 });
 
 describe("invitation emails", () => {
-  beforeEach(() => window.localStorage.clear());
-
   const pending = {
     id: "inv_1",
     email: "grace@example.com",
@@ -397,33 +342,21 @@ describe("invitation emails", () => {
   };
 
   function renderOwner(handle, availableWorkspaces = [workspaces[0]]) {
-    const showActionToast = vi.fn();
+    const view = renderController(
+      vi.fn(async (path, options = {}) => {
+        const handled = await handle?.(path, options);
 
-    const coreRequest = vi.fn(async (path, options = {}) => {
-      const handled = await handle?.(path, options);
+        if (handled !== undefined) return handled;
 
-      if (handled !== undefined) return handled;
+        if (path === "/workspaces") return { workspaces: availableWorkspaces };
 
-      if (path === "/workspaces") return { workspaces: availableWorkspaces };
+        if (path === "/workspaces/workspace_a/invitations") return { invitations: [pending] };
 
-      if (path === "/workspaces/workspace_a/invitations") return { invitations: [pending] };
-
-      return { invitations: [], users: [] };
-    });
-
-    const view = renderHook(() =>
-      useWorkspaceController({
-        coreRequest,
-        hasSession: true,
-        sessionUserId: "user_1",
-        sessionId: "session_1",
-        showActionToast,
-        onActivePageChange: vi.fn(),
-        onClearWorkspaceScopedData: vi.fn(),
+        return { invitations: [], users: [] };
       }),
     );
 
-    return { ...view, coreRequest, showActionToast };
+    return { ...view, showActionToast: view.props.showActionToast };
   }
 
   it("keeps a new invitation's link and its email outcome until dismissed", async () => {
@@ -504,7 +437,7 @@ describe("invitation emails", () => {
     coreRequest.mock.calls.filter(([path, options]) => path === `/workspaces/${workspaceId}/${kind}` && options.method === "GET");
 
   it.each(["success", "failure"])("ignores a delayed invitation list %s after switching Workspace", async (outcome) => {
-    const response = deferred();
+    const response = Promise.withResolvers();
     const secondInvitation = { ...pending, id: "inv_2", email: "lin@example.com" };
 
     const { result, coreRequest } = renderOwner((path) => {
@@ -537,7 +470,7 @@ describe("invitation emails", () => {
       const [, , workspaceId, kind] = path.split("/");
 
       if (!reads[workspaceId] || !["users", "invitations"].includes(kind)) return undefined;
-      const response = deferred();
+      const response = Promise.withResolvers();
 
       reads[workspaceId].push({ kind, response });
 
@@ -580,7 +513,7 @@ describe("invitation emails", () => {
 
     const { result } = renderOwner((path, options) => {
       if (path !== "/workspaces/workspace_a/invitations" || options.method !== "GET") return undefined;
-      const response = deferred();
+      const response = Promise.withResolvers();
 
       reads.push(response);
 
@@ -596,7 +529,7 @@ describe("invitation emails", () => {
   });
 
   it("keeps a delayed invitation create out of the Workspace selected meanwhile", async () => {
-    const response = deferred();
+    const response = Promise.withResolvers();
     const refreshed = { ...pending, expired: false };
     const otherRow = { ...pending, id: "inv_2", email: "lin@example.com" };
 
@@ -610,10 +543,7 @@ describe("invitation emails", () => {
 
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([refreshed]));
     act(() => result.current.acceptedPage.onInviteEmailChange(pending.email));
-    let creating;
-    act(() => {
-      creating = result.current.acceptedPage.onInviteUser();
-    });
+    const creating = start(() => result.current.acceptedPage.onInviteUser());
     expect(result.current.acceptedPage.isInvitingUser).toBe(true);
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([otherRow]));
@@ -640,7 +570,7 @@ describe("invitation emails", () => {
   });
 
   it("shows a delayed invitation link once its Workspace is selected again", async () => {
-    const response = deferred();
+    const response = Promise.withResolvers();
     const refreshed = { ...pending, expired: false };
 
     const { result, coreRequest } = renderOwner((path, options) => {
@@ -651,10 +581,7 @@ describe("invitation emails", () => {
 
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([refreshed]));
     act(() => result.current.acceptedPage.onInviteEmailChange(pending.email));
-    let creating;
-    act(() => {
-      creating = result.current.acceptedPage.onInviteUser();
-    });
+    const creating = start(() => result.current.acceptedPage.onInviteUser());
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[0]));
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([refreshed]));
@@ -677,7 +604,7 @@ describe("invitation emails", () => {
   });
 
   it.each([false, true])("applies a delayed resend only when the Workspace ID matches (returned: %s)", async (returned) => {
-    const response = deferred();
+    const response = Promise.withResolvers();
     const otherRow = { ...pending, email: "lin@example.com" };
 
     const { result, showActionToast } = renderOwner((path) => {
@@ -687,10 +614,7 @@ describe("invitation emails", () => {
     }, workspaces);
 
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([pending]));
-    let resending;
-    act(() => {
-      resending = result.current.acceptedPage.onResendWorkspaceInvitation(pending);
-    });
+    const resending = start(() => result.current.acceptedPage.onResendWorkspaceInvitation(pending));
     act(() => result.current.sidebar.onSelectAcceptedWorkspace(workspaces[1]));
     await waitFor(() => expect(result.current.acceptedPage.workspaceInvitations).toEqual([otherRow]));
     // The pending resend belongs to the Workspace that started it.
