@@ -65,10 +65,27 @@ const postgresConnectionSyntax = [
   "MemberExpression[object.name='Bun'][property.name=/^(SQL|sql|postgres)$/]",
 ].map((selector) => ({ selector, message: "Open PostgreSQL connections through postgresConnection.ts." }));
 
+const postgresConnectionModule = ["**/postgresConnection", "**/postgresConnection.ts", "**/postgresConnection.js"];
+
 const rawPostgresPool = {
-  group: ["**/postgresConnection", "**/postgresConnection.ts", "**/postgresConnection.js"],
+  group: postgresConnectionModule,
   importNames: ["createPostgresPool"],
-  message: "Use a restricted application pool or a specific maintenance operation from postgresConnection.ts.",
+  message: "Use a restricted application pool or a specific PostgreSQL maintenance operation.",
+};
+
+// Owner-role sessions bypass row-level security, so only the PostgreSQL infrastructure modules open them.
+const postgresInfrastructureModules = [
+  "backend/src/postgresCapturedMail.ts",
+  "backend/src/postgresInstallationRecovery.ts",
+  "backend/src/postgresMigrationRunner.ts",
+  "backend/src/postgresProvisioning.ts",
+  "backend/src/postgresWorkspaceErasure.ts",
+];
+
+const postgresMaintenanceSessions = {
+  group: postgresConnectionModule,
+  importNames: ["withPostgresMaintenanceSession", "withPostgresMaintenanceTransaction", "withPostgresMaintenanceDatabase"],
+  message: "Call a specific maintenance operation from a PostgreSQL infrastructure module.",
 };
 
 const s3Imports = [
@@ -81,8 +98,8 @@ const bunS3Globals = {
   message: "Create and use S3 clients through s3Client.ts.",
 };
 
-function backendLibraryImports(paths, workbooks = false, postgresDriverOwner = false) {
-  const patterns = postgresDriverOwner ? [] : [rawPostgresPool, {
+function backendLibraryImports(paths, workbooks = false, postgresDriverOwner = false, postgresInfrastructure = false) {
+  const patterns = postgresDriverOwner ? [] : [rawPostgresPool, ...postgresInfrastructure ? [] : [postgresMaintenanceSessions], {
     group: ["pg/**", "postgres/**"],
     message: "Open PostgreSQL connections through postgresConnection.ts.",
   }];
@@ -166,6 +183,10 @@ export default tseslint.config(
   {
     files: ["backend/src/postgresConnection.ts"],
     rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports(s3Imports, true, true) },
+  },
+  {
+    files: postgresInfrastructureModules,
+    rules: { "@typescript-eslint/no-restricted-imports": backendLibraryImports([...postgresDriverImports, ...s3Imports], true, false, true) },
   },
   {
     files: ["backend/src/s3Client.ts"],

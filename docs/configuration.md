@@ -30,7 +30,7 @@ To validate settings without starting the app, run the launcher’s `doctor` com
 
 ## Installation data and secrets
 
-The runtime uses a restricted PostgreSQL role and a shared pool sized to the maximum processing permits plus eight connections for HTTP and background work. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through `postgresConnection.ts`. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
+The runtime uses a restricted PostgreSQL role and a shared pool sized to the maximum processing permits plus eight connections for HTTP and background work. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through sessions that `postgresConnection.ts` opens. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
 
 | Setting | Meaning |
 | --- | --- |

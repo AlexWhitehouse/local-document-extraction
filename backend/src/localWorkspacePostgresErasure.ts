@@ -1,4 +1,4 @@
-import { erasePostgresWorkspaceMcpGrants, erasePostgresWorkspaceRows, type PostgresWorkspaceDeletionLease } from "./postgresConnection";
+import { erasePostgresWorkspaceMcpGrants, erasePostgresWorkspaceRows, type PostgresWorkspaceDeletionLease } from "./postgresWorkspaceErasure";
 import { installationPostgresMigrations } from "./localPostgresMigrations";
 
 const tables = installationPostgresMigrations({}).flatMap(({ workspaceTables }) => {

@@ -15,7 +15,8 @@ import { writePrivateFile } from "../backend/src/localConfigurationFile";
 import { managedServicePidFile, readManagedServiceProcess } from "../backend/src/localManagedServiceResources";
 import { managedServiceProcess, preparePostgresLocks, stopManagedServices, withManagedServicesLock } from "./managedServiceProcesses";
 import { spawnRecordedProcess } from "./recordedProcess";
-import { checkPostgres, createPostgresMaintenanceDatabase, postgresRoundTrip, provisionManagedPostgres } from "../backend/src/postgresConnection";
+import { checkPostgres, createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
+import { provisionManagedPostgres } from "../backend/src/postgresProvisioning";
 import { installManagedBinaries, SERVICE_ASSET_MANIFEST } from "./managedServiceAssets";
 import { checkS3Bucket, checkS3BucketPolicy, ensureS3Bucket } from "../backend/src/s3Client";
 

@@ -1,6 +1,7 @@
 import { listRecoveryWorkspaces } from "./testing/extractionRunnerFixture";
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace, listPostgresSourceCleanupWorkspaces, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { listPostgresSourceCleanupWorkspaces } from "./postgresWorkspaceErasure";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresSourceRecordStore } from "./postgresSourceRecords";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";

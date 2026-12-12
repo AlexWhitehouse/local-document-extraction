@@ -51,7 +51,12 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import {
+  bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit,
+} from "./postgresConnection";
+import { recoverAbandonedInstallationMaintenance } from "./postgresInstallationRecovery";
+import { assertInstallationRestoreReady } from "./postgresMigrationRunner";
+import { listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces } from "./postgresWorkspaceErasure";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";

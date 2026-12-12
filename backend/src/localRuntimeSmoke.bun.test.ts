@@ -1,5 +1,6 @@
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { readCapturedPostgresMail, withWorkspaceTransaction } from "./postgresConnection";
+import { withWorkspaceTransaction } from "./postgresConnection";
+import { readCapturedPostgresMail } from "./postgresCapturedMail";
 import type { JsonObject } from "../../shared/json";
 import { jsonArray, jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";

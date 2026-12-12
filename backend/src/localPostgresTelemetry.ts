@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import type { CapturedLocalMail } from "./localMailSink";
-import { bindPostgresWorkspace, lockLivePostgresWorkspace, postgresDatabase, type PostgresMigration } from "./postgresConnection";
+import { bindPostgresWorkspace, lockLivePostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import type { PostgresMigration } from "./postgresMigrationRunner";
 
 export const postgresTelemetryMigration = {
   version: 2,

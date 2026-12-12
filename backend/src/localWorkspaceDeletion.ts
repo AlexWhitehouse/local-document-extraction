@@ -5,10 +5,10 @@ import type { LocalSourceStorageDestinations } from "./localSourceStorageDestina
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
+import { bindPostgresWorkspace, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
 import {
-  bindPostgresWorkspace, lockPostgresWorkspaceDeletionLease, postgresDatabase,
-  type PostgresDatabase, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
-} from "./postgresConnection";
+  lockPostgresWorkspaceDeletionLease, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
+} from "./postgresWorkspaceErasure";
 import { nowIso } from "./lib/ids";
 import { ABANDONED_SOURCE_PUBLICATION_SECONDS } from "./postgresSourcePublications";
 

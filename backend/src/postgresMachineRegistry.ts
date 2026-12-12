@@ -1,4 +1,5 @@
-import { assertInstallationRestoreReady, lockPostgresMachineRegistration, type PostgresDatabase } from "./postgresConnection";
+import type { PostgresDatabase } from "./postgresConnection";
+import { assertInstallationRestoreReady, lockPostgresMachineRegistration } from "./postgresMigrationRunner";
 
 type Machine = {
   id: string;
