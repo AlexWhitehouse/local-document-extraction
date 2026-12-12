@@ -29,10 +29,15 @@ describe("Template field editor", () => {
 
     render(<TemplateFieldHarness />);
 
+    expect(screen.queryByText(/^Total Field Limit /)).toBeNull();
+    expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
+
     await user.selectOptions(screen.getByLabelText("Type"), "array<object>");
     expect(screen.queryByRole("dialog", { name: "Table columns" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
+    expect(screen.getByRole("table", { name: "Table columns" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Add column" }));
+    expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
 
     const columnCard = screen.getByText("Column 1").closest(".object-column-card");
     await user.type(within(columnCard).getByLabelText("Column name"), "Dose #1");

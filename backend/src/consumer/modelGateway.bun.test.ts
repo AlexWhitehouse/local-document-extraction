@@ -264,8 +264,22 @@ describe("runExtraction", () => {
           },
         ],
       });
+      const imagePart = jsonPath(request.body, "messages", 1, "content", 1);
+      expect(imagePart).toEqual({ type: "image_url", image_url: { url: jsonPath(imagePart, "image_url", "url") } });
     },
   );
+
+  it("uses JSON Schema output for Gemma 4 when the image is attached directly", async () => {
+    const env = createEnv({ model_name: "google/gemma-4-e4b" });
+    const fetchMock = stubGatewayResponse(successfulGatewayPayload());
+
+    await runExtraction(env, fields, new Uint8Array([1, 2, 3]).buffer, "image/png");
+
+    expect(readGatewayRequest(fetchMock).body).toMatchObject({
+      model: "google/gemma-4-e4b",
+      response_format: { type: "json_schema", json_schema: { name: "extraction_results", strict: true, schema: { required: ["results"] } } },
+    });
+  });
 
   it("builds Qwen JSON Schema answer types from the requested Template fields", async () => {
     const env = createEnv({ model_name: "qwen/qwen3.6-27b" });
