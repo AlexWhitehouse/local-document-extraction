@@ -8,7 +8,6 @@ export function Popover({
   onClose,
   trigger,
   label,
-  align = "end",
   className,
   panelClassName,
   role = "dialog",
@@ -77,7 +76,7 @@ export function Popover({
       {open ? (
         <div
           id={panelId}
-          className={["ui-popover", `ui-popover-${align}`, panelClassName].filter(Boolean).join(" ")}
+          className={["ui-popover", panelClassName].filter(Boolean).join(" ")}
           role={role}
           aria-label={label}
         >

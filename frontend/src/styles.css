@@ -712,20 +712,6 @@ button.danger:hover:not(:disabled) {
 }
 
 /* List rows: no card chrome, a rule between rows, a 2px marker for state. */
-.context-item {
-  width: 100%;
-  min-width: 0;
-  text-align: left;
-  border: 0;
-  border-bottom: 1px solid var(--rule);
-  background: transparent;
-  color: var(--text-1);
-  display: grid;
-  gap: 2px;
-  padding: 7px 12px;
-  height: auto;
-}
-
 .context-item-card {
   width: 100%;
   min-width: 0;
@@ -898,14 +884,12 @@ input[type="checkbox"]:disabled {
   display: block;
 }
 
-.context-item strong,
 .context-item-main strong {
   font-size: var(--font-size-4);
   font-weight: 500;
   line-height: 1.25;
 }
 
-.context-item span,
 .context-item-main span {
   font: var(--font-size-2) var(--font-mono);
   color: var(--text-3);
@@ -922,10 +906,6 @@ input[type="checkbox"]:disabled {
   white-space: nowrap;
 }
 
-.context-item:hover:not(:disabled) {
-  background: var(--row-hover);
-}
-
 .context-item-card:has(.context-item-main:hover:not(:disabled)) {
   background: var(--row-hover);
 }
@@ -939,12 +919,10 @@ input[type="checkbox"]:disabled {
   color: var(--accent-strong);
 }
 
-.context-item.active,
 .context-item-card.active {
   background: var(--row-selected);
 }
 
-.context-item.active,
 .context-item-card.active:not(.context-item-document) {
   box-shadow: inset 2px 0 0 0 var(--accent);
 }
@@ -972,11 +950,6 @@ input[type="checkbox"]:disabled {
 .context-item-workspace .workspace-invited-meta,
 .context-item-workspace .context-item-main .workspace-invited-meta {
   color: var(--tone-warning-text);
-}
-
-.context-item.active:hover:not(:disabled) {
-  background: var(--tone-success-bg);
-  color: var(--text-selected);
 }
 
 .context-item-card.active:has(.context-item-main:hover:not(:disabled)) {
@@ -1645,10 +1618,6 @@ input[type="checkbox"]:disabled {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes settings-spin {
-  to { transform: rotate(360deg); }
-}
-
 .main-content {
   display: grid;
   align-content: start;
@@ -1694,10 +1663,6 @@ input[type="checkbox"]:disabled {
   max-width: 54ch;
   color: var(--text-2);
   font-size: var(--font-size-4);
-}
-
-.auth-status-strip {
-  margin-top: 0;
 }
 
 .auth-card > .panel {
@@ -1819,7 +1784,6 @@ input[type="checkbox"]:disabled {
 }
 
 .workspace-head h2,
-.workspace-head h3,
 .panel h2 {
   margin: 0;
   font-family: var(--font-body);
@@ -2010,72 +1974,12 @@ button.modal-close:hover:not(:disabled) {
   opacity: 0.62;
 }
 
-.status-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.status-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  padding: 3px 6px;
-  font: var(--font-size-2)/1 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0;
-  border: 1px solid var(--rule-strong);
-  background: transparent;
-  color: var(--text-1);
-}
-
-.status-chip.good {
-  border-color: var(--tone-success-border);
-  background: var(--tone-success-bg);
-  color: var(--tone-success-text);
-}
-
-.status-chip.warn,
-.status-chip.pending {
-  border-color: var(--tone-warning-border);
-  background: var(--tone-warning-bg);
-  color: var(--tone-warning-text);
-}
-
-.status-chip.bad {
-  border-color: var(--tone-danger-border);
-  background: var(--tone-danger-bg);
-  color: var(--tone-danger-text);
-}
-
-.status-chip.busy {
-  border-color: var(--tone-info-border);
-  background: var(--tone-info-bg);
-  color: var(--tone-info-text);
-}
-
-.field-nav-item {
-  width: 100%;
-  height: auto;
-  min-height: 42px;
-  text-align: left;
-  border: 1px solid var(--rule-subtle);
-  background: var(--pane-raised);
-  color: var(--text-1);
-  display: grid;
-  gap: 4px;
-  padding: 8px;
-}
-
 .field-nav-item:hover:not(:disabled) {
-  background: var(--pane-elevated);
   border-color: var(--rule-strong);
 }
 
 .field-nav-item.active {
   border-color: var(--tone-success-border);
-  background: var(--tone-success-bg);
 }
 
 .field-nav-item.active:hover:not(:disabled) {
@@ -2086,8 +1990,6 @@ button.modal-close:hover:not(:disabled) {
 
 .field-nav-label span {
   margin: 0;
-  color: var(--text-3);
-  font-size: var(--font-size-4);
 }
 
 .field-nav,
@@ -2236,25 +2138,10 @@ button.modal-close:hover:not(:disabled) {
   box-shadow: none;
 }
 
-.field-editor {
-  margin-top: 12px;
-  border: 1px solid var(--rule-strong);
-  background: var(--pane-glass);
-  padding: 12px;
-}
-
-.field-studio {
-  display: grid;
-  gap: 10px;
-  grid-template-columns: minmax(260px, 0.65fr) minmax(0, 1.35fr);
-}
-
 .field-nav {
   display: grid;
   align-content: start;
   grid-auto-rows: max-content;
-  gap: 12px;
-  padding-right: 4px;
 }
 
 .field-nav-top {
@@ -2262,12 +2149,6 @@ button.modal-close:hover:not(:disabled) {
   align-items: center;
   gap: 10px;
   justify-content: space-between;
-}
-
-.field-nav-label {
-  display: grid;
-  gap: 6px;
-  min-width: 0;
 }
 
 .field-nav-label strong,
@@ -2281,33 +2162,7 @@ button.modal-close:hover:not(:disabled) {
   background: var(--pane-elevated);
 }
 
-.field-detail {
-  padding: 10px;
-}
-
-.field-detail-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  margin-bottom: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--rule-subtle);
-}
-
-.field-detail-head h4 {
-  margin: 0;
-  font-size: var(--font-size-6);
-}
-
 .object-schema-launch {
-  margin-top: 14px;
-  padding: 10px 12px;
-  border: 1px solid var(--rule-strong);
-  background:
-    linear-gradient(90deg, var(--tone-success-bg-subtle), transparent 38%),
-    var(--pane-veil);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2589,42 +2444,12 @@ td {
   letter-spacing: -0.01em;
 }
 
-.template-json-modal-head p {
-  margin: 4px 0 0;
-  color: var(--text-2);
-  font-size: var(--font-size-4);
-}
-
-.template-json-modal .template-json-copy-button {
-  flex: 0 0 auto;
-  width: var(--control-h-sm);
-  height: var(--control-h-sm);
-  padding: 0;
-  background: transparent;
-  color: var(--text-2);
-  border: 0;
-}
-
-.template-json-modal .template-json-copy-button:hover:not(:disabled) {
-  background: var(--row-hover);
-  color: var(--text-0);
-}
-
-.template-json-copy-button svg {
-  display: block;
-}
-
-/* Label on its own row; the textarea takes the rest of the modal height. */
+/* The label is a hairline strip on its own row; the textarea runs edge to edge below it. */
 .template-json-label {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   flex: 1;
   min-height: 160px;
-  gap: 8px;
-}
-
-/* The textarea runs edge to edge; the label is a hairline strip above it. */
-.template-json-label {
   gap: 0;
 }
 
