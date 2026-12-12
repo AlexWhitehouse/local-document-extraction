@@ -31,7 +31,8 @@ import {
   improvementRequest,
   shownRecord,
 } from "./candidateImprovement.js";
-import { MAX_CANDIDATES, documentRunnable, pairBusy } from "./useEvaluations.js";
+import { MAX_CANDIDATES } from "./useEvaluations.js";
+import { documentRunnable, pairBusy } from "./evaluationRunState.js";
 import { documentCompatibility, unverifiedFields } from "./evaluationScoring.js";
 import { documentDirty, saveUnavailableMessage } from "./evaluationLibrary.js";
 import "./evaluations.css";
@@ -177,7 +178,7 @@ export function EvaluationsPage({
 
   // Only the open document's details are decrypted.
   useEffect(() => {
-    if (evaluation.hydrate) evaluation.hydrate(visibleKey ? visibleKey.split("|") : []);
+    evaluation.hydrate(visibleKey ? visibleKey.split("|") : []);
   }, [visibleKey, evaluation]);
   const runnable = state.documents.filter(documentRunnable);
   const busyFor = (candidateId) => Object.values(state.pairs).some((byCandidate) => pairBusy(byCandidate[candidateId]));
@@ -205,9 +206,7 @@ export function EvaluationsPage({
       const response = signal ? await api(path, { signal }) : await api(path);
       const template = await response.json();
 
-      const tested = Number(fieldVersion || template.current_version);
-
-      return { ...template, source: { id, version: tested } };
+      return { ...template, source: { id, version: Number(fieldVersion || template.current_version) } };
     },
     [api],
   );
@@ -292,11 +291,8 @@ export function EvaluationsPage({
       }, editor.documentKey);
       notify("evaluation.templateSave", "success", { targetName: payload.name });
       await onTemplateSaved?.();
-    } else if (editor.documentKey) {
-      const next = { ...payload };
-
-      evaluation.editLibraryTemplate(next, editor.documentKey);
-    } else applyToCandidate(editor.candidateId, payload);
+    } else if (editor.documentKey) evaluation.editLibraryTemplate(payload, editor.documentKey);
+    else applyToCandidate(editor.candidateId, payload);
   };
 
   // A model comparison shares one template, so its edits reach every candidate.
@@ -429,12 +425,12 @@ export function EvaluationsPage({
   const assistantOpen = Boolean(assistantCandidate && assistant.panel.isOpen);
 
   // Applied edits are tested on a copy, or saved to the candidate's template (comparing models, the shared one).
-  const finishAssistant = async (action) => {
+  const finishAssistant = async (test) => {
     if (!assistantResult || !assistantCandidate || savingAssistant) return;
     const owner = lifetime.current;
     const payload = validateTemplateJsonPayload(assistantResult);
 
-    if (action === testChanges) {
+    if (test) {
       try {
         testChanges(assistantCandidate.id, payload);
       } catch (error) {
@@ -481,11 +477,11 @@ export function EvaluationsPage({
                 pending={savingAssistant}
                 pendingLabel="Saving…"
                 requiresWrite
-                onClick={() => void finishAssistant(applyToCandidate)}
+                onClick={() => void finishAssistant(false)}
               >
                 Apply and save
               </Button>
-              <Button disabled={Boolean(testLimit) || savingAssistant} requiresWrite onClick={() => void finishAssistant(testChanges)}>
+              <Button disabled={Boolean(testLimit) || savingAssistant} requiresWrite onClick={() => void finishAssistant(true)}>
                 Test changes
               </Button>
             </>
@@ -495,7 +491,7 @@ export function EvaluationsPage({
           notice:
             "Ready. Every candidate shares this template, so saving the changes to it applies them to all of them. Run again to test.",
           actions: (
-            <Button pending={savingAssistant} pendingLabel="Saving…" requiresWrite onClick={() => void finishAssistant(applyToCandidate)}>
+            <Button pending={savingAssistant} pendingLabel="Saving…" requiresWrite onClick={() => void finishAssistant(false)}>
               Apply and save
             </Button>
           ),
@@ -691,6 +687,12 @@ export function EvaluationsPage({
     state.candidates.some((c) => !c.model.trim());
 
   const addCandidate = () => evaluation.duplicate(state.candidates.at(-1).id);
+
+  const closeUpload = () => {
+    setUploadOpen(false);
+    setLocalError("");
+  };
+
   const open = (kind, extra = {}) => setDialog({ kind, ...extra });
   const dialogDocument = dialog?.key && state.documents.find((d) => d.key === dialog.key);
   const dialogFields = dialog?.fields || fields;
@@ -1008,19 +1010,10 @@ export function EvaluationsPage({
         </>
       )}
       {uploadOpen && (
-        <ModalDialog
-          label="Upload evaluation document"
-          onClose={() => {
-            setUploadOpen(false);
-            setLocalError("");
-          }}
-        >
+        <ModalDialog label="Upload evaluation document" onClose={closeUpload}>
           <div className="evaluation-heading">
             <h2>Upload documents</h2>
-            <IconButton size="sm" label="Close" icon={CloseIcon} className="modal-close" onClick={() => {
-                setUploadOpen(false);
-                setLocalError("");
-              }} />
+            <IconButton size="sm" label="Close" icon={CloseIcon} className="modal-close" onClick={closeUpload} />
           </div>
           <DocumentUploadPanel
             label="Document"

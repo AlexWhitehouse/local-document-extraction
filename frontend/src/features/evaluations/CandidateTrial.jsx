@@ -6,7 +6,7 @@ import { DataTable } from "../ui/DataTable.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { ErrorState, LoadingState } from "../ui/States.jsx";
 import { percent } from "./evaluationFormat.js";
-import { pairBusy } from "./useEvaluations.js";
+import { pairBusy } from "./evaluationRunState.js";
 import { compareCandidates, shownRecord } from "./candidateImprovement.js";
 
 const VERDICTS = {
