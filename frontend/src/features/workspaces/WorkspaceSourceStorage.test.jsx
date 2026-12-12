@@ -1,6 +1,6 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WorkspaceSourceStorage } from "./WorkspaceSourceStorage.jsx";
 import {
   sourceStorageSaveFailure,
@@ -646,10 +646,6 @@ const runningMove = (extra = {}) => ({
 const movingSection = () => screen.findByRole("heading", { name: "Where originals are stored" });
 
 describe("Moving originals to the current location", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
   it("stays hidden when every original is already in the current location", async () => {
     const api = storageApi(storageRecord());
     renderPanel(api);

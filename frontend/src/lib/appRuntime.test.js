@@ -1,12 +1,8 @@
 import { createDocumentRequestAdapter } from "../features/documents/documentRequestAdapter.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createAppRuntimeCore, createAuthTransport, createWorkspaceRequestLayer } from "./appRuntime.js";
 
 describe("app runtime requests", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
-
   it("sends authenticated Workspace requests with session credentials", async () => {
     const core = createAppRuntimeCore({
       apiBase: "/v1/",
@@ -83,6 +79,7 @@ describe("app runtime requests", () => {
     expect(result).toMatchObject({ data: null, notModified: true, status: 304 });
     expect(result.headers.get("etag")).toBe('W/"job-v1-tag"');
   });
+
   it("lets Document reconciliation own forbidden-access effects", async () => {
     const onForbiddenWorkspaceAccess = vi.fn();
 

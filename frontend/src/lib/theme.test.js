@@ -1,14 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { applyTheme, readThemePreference, resolveTheme } from "./theme.js";
 
 function mockSystemTheme(isLight) {
   vi.stubGlobal("matchMedia", (query) => ({ matches: isLight && query === "(prefers-color-scheme: light)" }));
 }
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  window.localStorage.removeItem("studio.theme");
-});
 
 describe("theme preference", () => {
   it("defaults to dark when nothing valid is stored", () => {
@@ -46,6 +41,7 @@ describe("theme preference without storage", () => {
     });
 
     expect(readThemePreference()).toBe("dark");
+    // The shared cleanup reads localStorage before restoring spies.
     vi.restoreAllMocks();
   });
 });

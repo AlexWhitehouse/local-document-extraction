@@ -1,7 +1,7 @@
 import React, { useSyncExternalStore } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App.jsx";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
 
@@ -126,7 +126,6 @@ function requestsTo(method, pathname) {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks();
   routes = {};
   toast = { success: vi.fn(), error: vi.fn() };
   navigateTo = vi.fn();
@@ -137,10 +136,6 @@ beforeEach(() => {
   authCalls.signInSocial.mockResolvedValue({ data: {}, error: null });
   authCalls.signOut.mockResolvedValue({ data: {}, error: null });
   installFetch();
-});
-
-afterEach(() => {
-  window.history.replaceState({}, "", "/");
 });
 
 describe("MCP connect: sign-in continuation", () => {
