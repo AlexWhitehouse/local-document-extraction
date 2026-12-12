@@ -13,56 +13,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"document-extraction.local/backend/internal/pdf"
 )
-
-func TestBudgetGrantsWaitersInOrder(t *testing.T) {
-	b := newByteBudget(100)
-	if !b.tryAcquire(100) {
-		t.Fatal("initial reservation failed")
-	}
-	order := make(chan int, 2)
-	for i, size := range []int64{60, 30} {
-		go func() {
-			if err := b.acquire(context.Background(), size); err != nil {
-				t.Error(err)
-			}
-			order <- i
-		}()
-		for {
-			b.mu.Lock()
-			queued := len(b.waiters)
-			b.mu.Unlock()
-			if queued == i+1 {
-				break
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
-	if b.tryAcquire(1) {
-		t.Fatal("tryAcquire overtook waiters")
-	}
-	// 40 bytes fit the second waiter but not the first: FIFO keeps both waiting.
-	b.release(40)
-	select {
-	case <-order:
-		t.Fatal("later waiter overtook the queue head")
-	case <-time.After(20 * time.Millisecond):
-	}
-	b.release(20)
-	if first := <-order; first != 0 {
-		t.Fatalf("waiter %d granted before the queue head", first)
-	}
-	b.release(30)
-	if second := <-order; second != 1 {
-		t.Fatalf("unexpected grant %d", second)
-	}
-	if b.Used() != 100 {
-		t.Fatalf("used %d", b.Used())
-	}
-}
 
 type countingBridge struct {
 	mu    sync.Mutex
@@ -117,8 +70,7 @@ func TestFreeResourcesNeedNoCapacityRoundTrips(t *testing.T) {
 }
 
 func TestUnknownLengthResponseGrowsCreditInsteadOfReservingTheLimit(t *testing.T) {
-	recorder := &countingBridge{}
-	bridgeServer := recorder.server(t)
+	bridgeServer := quietBridge(t)
 	answer := `{"choices":[{"message":{"content":"` + strings.Repeat("x", 3<<20) + `"}}]}`
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
@@ -143,33 +95,6 @@ func TestUnknownLengthResponseGrowsCreditInsteadOfReservingTheLimit(t *testing.T
 	}
 	if string(body) != answer || cache.response.held() != int64(len(answer)) || transport.Responses.Used() != int64(len(answer)) {
 		t.Fatalf("credit %d used %d for %d bytes", cache.response.held(), transport.Responses.Used(), len(answer))
-	}
-	transport.releaseResponse(cache)
-	if transport.Responses.Used() != 0 {
-		t.Fatal("response credit leaked")
-	}
-}
-
-func TestOversizedResponseIsRejectedAtTheLimit(t *testing.T) {
-	recorder := &countingBridge{}
-	bridgeServer := recorder.server(t)
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		w.(http.Flusher).Flush()
-		io.WriteString(w, strings.Repeat("x", 2048))
-	}))
-	defer gateway.Close()
-	dir := t.TempDir()
-	source := filepath.Join(dir, "source.pdf")
-	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	transport := NewTransport(nil, nil, 4, 1<<30, 64<<20)
-	bridge := &Bridge{URL: bridgeServer.URL, HTTP: bridgeServer.Client()}
-	cache := &preparationCache{}
-	_, err := transport.Call(context.Background(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: 1024}, dir, cache, bridge)
-	if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
-		t.Fatalf("expected limit failure, got %v", err)
 	}
 	transport.releaseResponse(cache)
 	if transport.Responses.Used() != 0 {

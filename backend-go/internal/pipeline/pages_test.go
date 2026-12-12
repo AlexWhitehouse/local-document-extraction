@@ -26,7 +26,7 @@ func TestPacketHandoffUsesRenderedPagesWithoutCallingRenderer(t *testing.T) {
 	cache := &preparationCache{}
 	dir := t.TempDir()
 	parts, err := transport.prepare(context.Background(), task, dir, cache, &Bridge{})
-	if err != nil || len(parts) != 2 || transport.pages.hits.Load() != 2 {
+	if err != nil || len(parts) != 2 || transport.pages.hits != 2 {
 		t.Fatalf("handoff: %v %v", parts, err)
 	}
 	transport.releaseSharedPages(cache)

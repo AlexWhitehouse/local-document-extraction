@@ -299,80 +299,57 @@ func TestOneRendererFinishesTwoChunkedDocumentsSharingTheBudget(t *testing.T) {
 	}
 }
 
-func renderOnce(t *testing.T, transport *Transport, pages int) ([]sourcePart, *preparationCache, string, error) {
-	t.Helper()
-	server := quietBridge(t)
-	bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
-	cache := &preparationCache{}
-	dir := t.TempDir()
-	parts, err := transport.prepare(t.Context(), ModelTask{Source: writeSource(t), Render: true, PageCount: pages}, dir, cache, bridge)
-	return parts, cache, dir, err
-}
-
-func assertPartSizes(t *testing.T, parts []sourcePart, count int, size int64) {
-	t.Helper()
-	if len(parts) != count {
-		t.Fatalf("rendered %d pages, want %d", len(parts), count)
-	}
-	for _, part := range parts {
-		info, err := os.Stat(part.path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.Size() != size {
-			t.Fatalf("page has %d bytes, want %d", info.Size(), size)
-		}
-	}
-}
-
-// M1: three chunks of 24 MiB each fit the per-operation limit but not 64 MiB together.
-func TestChunksThatOverflowTogetherRetryWithBestCompression(t *testing.T) {
-	renderer := fakeRenderer(t, 3, fakeWorkerConfig{Fast: 3 << 20, Best: 2 << 20})
-	transport := NewTransport(nil, renderer, 2, 64<<20, 64<<20)
-	parts, cache, dir, err := renderOnce(t, transport, 24)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertPartSizes(t, parts, 24, 2<<20)
-	if cache.bytes != 48<<20 || transport.Artifacts.Used() != 48<<20 {
-		t.Fatalf("held %d, budget used %d", cache.bytes, transport.Artifacts.Used())
-	}
-	if err := transport.clearPreparation(dir, cache); err != nil {
-		t.Fatal(err)
-	}
-	if transport.Artifacts.Used() != 0 || artifactFiles(t, dir) != 0 {
-		t.Fatal("artifacts leaked")
-	}
-}
-
-func TestArtifactsExactlyAtTheLimitNeedNoRetry(t *testing.T) {
-	renderer := fakeRenderer(t, 2, fakeWorkerConfig{Fast: 4 << 20, Best: 1})
-	transport := NewTransport(nil, renderer, 2, 64<<20, 64<<20)
-	parts, cache, dir, err := renderOnce(t, transport, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertPartSizes(t, parts, 16, 4<<20)
-	if ops := renderer.Operations.Load(); ops != 2 || transport.Artifacts.Used() != 64<<20 {
-		t.Fatalf("%d operations, budget used %d", ops, transport.Artifacts.Used())
-	}
-	if err := transport.clearPreparation(dir, cache); err != nil {
-		t.Fatal(err)
-	}
-	if transport.Artifacts.Used() != 0 {
-		t.Fatal("artifact credit leaked")
-	}
-}
-
-func TestArtifactOverflowAfterRetryRefundsEverything(t *testing.T) {
-	renderer := fakeRenderer(t, 3, fakeWorkerConfig{Fast: 3 << 20, Best: 3 << 20})
-	transport := NewTransport(nil, renderer, 2, 64<<20, 64<<20)
-	_, cache, dir, err := renderOnce(t, transport, 24)
-	if !errors.Is(err, pdf.ErrArtifactLimit) {
-		t.Fatalf("expected artifact limit, got %v", err)
-	}
-	if cache.bytes != 0 || transport.Artifacts.Used() != 0 || artifactFiles(t, dir) != 0 {
-		t.Fatalf("held %d, budget used %d after overflow", cache.bytes, transport.Artifacts.Used())
+func TestRenderArtifactLimits(t *testing.T) {
+	for _, c := range []struct {
+		name                                        string
+		pages, fast, best, wantSize, wantOperations int
+	}{
+		// Each 24 MiB chunk fits alone. Only the smaller encoding fits in aggregate.
+		{"aggregate overflow retries with best compression", 24, 3 << 20, 2 << 20, 2 << 20, 0},
+		{"exact limit needs no retry", 16, 4 << 20, 1, 4 << 20, 2},
+		{"aggregate overflow after retry", 24, 3 << 20, 3 << 20, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			renderer := fakeRenderer(t, c.pages/8, fakeWorkerConfig{Fast: c.fast, Best: c.best})
+			transport := NewTransport(nil, renderer, 2, 64<<20, 64<<20)
+			server := quietBridge(t)
+			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
+			cache := &preparationCache{}
+			dir := t.TempDir()
+			task := ModelTask{Source: writeSource(t), Render: true, PageCount: c.pages}
+			parts, err := transport.prepare(t.Context(), task, dir, cache, bridge)
+			if c.wantSize == 0 {
+				if !errors.Is(err, pdf.ErrArtifactLimit) {
+					t.Fatalf("expected artifact limit, got %v", err)
+				}
+			} else {
+				if err != nil || len(parts) != c.pages {
+					t.Fatalf("rendered %d pages, want %d: %v", len(parts), c.pages, err)
+				}
+				for _, part := range parts {
+					info, err := os.Stat(part.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.Size() != int64(c.wantSize) {
+						t.Fatalf("page has %d bytes, want %d", info.Size(), c.wantSize)
+					}
+				}
+				wantBytes := int64(c.pages * c.wantSize)
+				if cache.bytes != wantBytes || transport.Artifacts.Used() != wantBytes {
+					t.Fatalf("held %d, budget used %d, want %d", cache.bytes, transport.Artifacts.Used(), wantBytes)
+				}
+				if c.wantOperations > 0 && renderer.Operations.Load() != uint64(c.wantOperations) {
+					t.Fatalf("completed %d operations, want %d", renderer.Operations.Load(), c.wantOperations)
+				}
+				if err := transport.clearPreparation(dir, cache); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cache.bytes != 0 || transport.Artifacts.Used() != 0 || artifactFiles(t, dir) != 0 {
+				t.Fatal("artifacts leaked")
+			}
+		})
 	}
 }
 
@@ -449,7 +426,7 @@ func chunkedGateway(t *testing.T, size int, arrived func()) *httptest.Server {
 	return gateway
 }
 
-// H2: four unknown-length 17 MiB bodies against 64 MiB. Without a reserve, all
+// Four unknown-length 17 MiB bodies share 64 MiB. Without a reserve, all
 // four can hold 16 MiB and wait for more that nobody releases.
 func TestFourChunkedReadersFinishAgainstASharedBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -539,8 +516,7 @@ func TestResponsesExactlyAtTheLimit(t *testing.T) {
 	for _, c := range []struct {
 		chunked bool
 		size    int
-		ok      bool
-	}{{true, limit, true}, {false, limit, true}, {true, limit + 1, false}, {false, limit + 1, false}} {
+	}{{true, limit}, {false, limit}, {true, limit + 1}, {false, limit + 1}} {
 		t.Run(fmt.Sprintf("chunked=%v/size=%d", c.chunked, c.size), func(t *testing.T) {
 			answer := strings.Repeat(" ", c.size-2) + "{}"
 			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -559,10 +535,10 @@ func TestResponsesExactlyAtTheLimit(t *testing.T) {
 			bridge := &Bridge{URL: server.URL, HTTP: server.Client()}
 			cache := &preparationCache{}
 			body, err := transport.Call(t.Context(), "workspace", ModelTask{URL: gateway.URL, Source: source, Mime: "application/pdf", MaximumResponseBytes: limit}, t.TempDir(), cache, bridge)
-			if c.ok && (err != nil || len(body) != limit || cache.response.held() != limit) {
+			if c.size == limit && (err != nil || len(body) != limit || cache.response.held() != limit) {
 				t.Fatalf("exact limit refused: %v, held %d", err, cache.response.held())
 			}
-			if !c.ok && (err == nil || !strings.Contains(err.Error(), "exceeds limit") || cache.response.held() > limit) {
+			if c.size > limit && (err == nil || !strings.Contains(err.Error(), "exceeds limit") || cache.response.held() > limit) {
 				t.Fatalf("oversize accepted: %v, held %d", err, cache.response.held())
 			}
 			transport.releaseResponse(cache)

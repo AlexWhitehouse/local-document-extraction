@@ -131,7 +131,6 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	if err != nil {
 		return nil, err
 	}
-	var body json.RawMessage
 	var accounting any = struct{}{}
 	headers := map[string]string{}
 	successful := false
@@ -203,14 +202,19 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		return nil, &GatewayFailure{Message: "Model gateway request failed or timed out", Retryable: true}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &GatewayFailure{Message: fmt.Sprintf("Model gateway request failed with HTTP %d", response.StatusCode), Retryable: response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500, RetryAfterMS: retryAfter(response.Header.Get("Retry-After")), Status: response.StatusCode}
+		return nil, &GatewayFailure{
+			Message:      fmt.Sprintf("Model gateway request failed with HTTP %d", response.StatusCode),
+			Retryable:    response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500,
+			RetryAfterMS: retryAfterAt(response.Header.Get("Retry-After"), time.Now()),
+			Status:       response.StatusCode,
+		}
 	}
 	limit := task.MaximumResponseBytes
 	if limit <= 0 || limit > maxResponseBytes {
 		limit = maxResponseBytes
 	}
 	// The provider deadline also bounds waiting for response credit.
-	body, err = t.readResponse(callCtx, b, response, limit, cache)
+	body, err := t.readResponse(callCtx, b, response, limit, cache)
 	if err != nil {
 		if ctx.Err() == nil && callCtx.Err() != nil {
 			return nil, &GatewayFailure{Message: "Model gateway request failed or timed out", Retryable: true}
@@ -239,10 +243,8 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 	if response.ContentLength > limit {
 		return nil, exceeded
 	}
-	held := int64(0)
 	grow := func(bytes int64) error {
 		if bytes == 0 || t.Responses.tryGrow(&cache.response, bytes) {
-			held += bytes
 			return nil
 		}
 		if err := b.Suspend(ctx); err != nil {
@@ -252,7 +254,6 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 			return err
 		}
 		// Keep the credit through normalization and the durable adapter commit.
-		held += bytes
 		return b.Resume(ctx)
 	}
 	initial := min(limit, responseChunk)
@@ -264,6 +265,7 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 	}
 	body := make([]byte, 0, initial)
 	for {
+		held := cache.response.held()
 		var n int
 		var err error
 		if int64(len(body)) < held {
@@ -280,7 +282,7 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 				if growErr := grow(min(max(held, responseChunk), limit-held)); growErr != nil {
 					return nil, growErr
 				}
-				body = append(slices.Grow(body, int(held)-len(body)), probe[0])
+				body = append(slices.Grow(body, int(cache.response.held())-len(body)), probe[0])
 			}
 		}
 		if err == io.EOF {
@@ -290,12 +292,8 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 			return nil, &GatewayFailure{Message: "Model gateway response interrupted", Retryable: true}
 		}
 	}
-	t.Responses.refund(&cache.response, held-int64(len(body)))
+	t.Responses.refund(&cache.response, cache.response.held()-int64(len(body)))
 	return body, nil
-}
-
-func retryAfter(value string) int64 {
-	return retryAfterAt(value, time.Now())
 }
 
 // retryAfterAt reads RFC 9110 delay-seconds (digits only, at most a year) or an HTTP-date.

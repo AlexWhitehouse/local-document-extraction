@@ -14,6 +14,12 @@ type sourcePart struct {
 }
 
 func partsFor(paths []string, mime string) ([]sourcePart, error) {
+	prefix := `{"type":"image_url","image_url":{"url":"data:` + mime + `;base64,`
+	suffix := `"}}`
+	if mime == "application/pdf" {
+		prefix = `{"type":"file","file":{"file_data":"data:application/pdf;base64,`
+		suffix = `","format":"application/pdf"}}`
+	}
 	parts := make([]sourcePart, 0, len(paths))
 	for _, path := range paths {
 		info, err := os.Stat(path)
@@ -22,12 +28,6 @@ func partsFor(paths []string, mime string) ([]sourcePart, error) {
 		}
 		if !info.Mode().IsRegular() {
 			return nil, errors.New("source is not a regular file")
-		}
-		prefix := `{"type":"image_url","image_url":{"url":"data:` + mime + `;base64,`
-		suffix := `"}}`
-		if mime == "application/pdf" {
-			prefix = `{"type":"file","file":{"file_data":"data:application/pdf;base64,`
-			suffix = `","format":"application/pdf"}}`
 		}
 		parts = append(parts, sourcePart{path, prefix, suffix, info.Size()})
 	}
