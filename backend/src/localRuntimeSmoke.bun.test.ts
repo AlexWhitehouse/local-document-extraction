@@ -5,8 +5,6 @@ import type { JsonObject } from "../../shared/json";
 import { jsonArray, jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { expect, test } from "bun:test";
-import { createConnection } from "node:net";
-import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -274,106 +272,20 @@ type LiveSocket = {
   onMessage: (message: string) => void;
 };
 
-async function openAuthenticatedLiveSocket({
-  cookie,
-  port,
-  workspaceId,
-}: {
-  cookie: string;
-  port: number;
-  workspaceId: string;
-}): Promise<LiveSocket> {
-  const socket = createConnection({ host: "127.0.0.1", port });
-  let handshake = "";
-  let frameBuffer = Buffer.alloc(0);
-  let settled = false;
-  let resolveClosed!: () => void;
+async function openAuthenticatedLiveSocket({ cookie, port, workspaceId }: { cookie: string; port: number; workspaceId: string }): Promise<LiveSocket> {
+  // SAFETY: Bun's WebSocket accepts request headers (bun-types/globals.d.ts); lib.dom shadows that overload.
+  const BunWebSocket = WebSocket as typeof WebSocket & { new (url: string, options: Bun.WebSocketOptions): WebSocket };
+  const socket = new BunWebSocket(`ws://127.0.0.1:${port}/v1/workspaces/${workspaceId}/live`, { headers: { cookie } });
+  const closed = Promise.withResolvers<void>();
 
-  const liveSocket: LiveSocket = {
-    close: () => socket.end(),
-    closed: new Promise<void>((resolve) => {
-      resolveClosed = resolve;
-    }),
-    onMessage: () => {},
-  };
+  const liveSocket: LiveSocket = { close: () => socket.close(), closed: closed.promise, onMessage: () => {} };
 
-  socket.once("close", () => resolveClosed());
-
-  await new Promise<void>((resolvePromise, reject) => {
-    socket.on("connect", () => {
-      socket.write(
-        [
-          `GET /v1/workspaces/${workspaceId}/live HTTP/1.1`,
-          `Host: 127.0.0.1:${port}`,
-          "Connection: Upgrade",
-          "Upgrade: websocket",
-          "Sec-WebSocket-Version: 13",
-          `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
-          `Cookie: ${cookie}`,
-          "",
-          "",
-        ].join("\r\n"),
-      );
-    });
-    socket.on("data", (chunk) => {
-      const bytes = Buffer.from(chunk);
-
-      if (!settled) {
-        handshake += bytes.toString("utf8");
-        const boundary = handshake.indexOf("\r\n\r\n");
-
-        if (boundary < 0) {
-          return;
-        }
-
-        const header = handshake.slice(0, boundary);
-
-        if (!header.startsWith("HTTP/1.1 101")) {
-          reject(new Error(`Live update upgrade failed: ${header.split("\r\n")[0]}`));
-
-          return;
-        }
-
-        settled = true;
-        frameBuffer = Buffer.from(handshake.slice(boundary + 4), "utf8");
-        resolvePromise();
-      } else {
-        frameBuffer = Buffer.concat([frameBuffer, bytes]);
-      }
-
-      const consumed = drainWebSocketFrames(frameBuffer, (message) => {
-        liveSocket.onMessage(message);
-      });
-
-      frameBuffer = frameBuffer.subarray(consumed);
-    });
-    socket.on("error", reject);
+  socket.onclose = () => closed.resolve();
+  socket.onmessage = (event) => liveSocket.onMessage(String(event.data));
+  await new Promise<void>((resolve, reject) => {
+    socket.onopen = () => resolve();
+    socket.onerror = () => reject(new Error("Live update upgrade failed"));
   });
 
   return liveSocket;
-}
-
-function drainWebSocketFrames(buffer: Buffer, onMessage: (message: string) => void): number {
-  let offset = 0;
-
-  while (buffer.byteLength - offset >= 2) {
-    const lengthMarker = buffer[offset + 1]! & 0x7f;
-    const lengthBytes = lengthMarker === 126 ? 2 : 0;
-
-    if (lengthMarker === 127 || buffer.byteLength - offset < lengthBytes + 2) {
-      return offset;
-    }
-
-    const length = lengthMarker === 126 ? buffer.readUInt16BE(offset + 2) : lengthMarker;
-    const payloadStart = offset + 2 + lengthBytes;
-
-    if (buffer.byteLength - payloadStart < length) {
-      return offset;
-    }
-
-    onMessage(buffer.subarray(payloadStart, payloadStart + length).toString("utf8"));
-    offset = payloadStart + length;
-  }
-
-  return offset;
 }

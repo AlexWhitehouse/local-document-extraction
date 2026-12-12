@@ -51,6 +51,7 @@ export async function startGoProcessor(
   const launch = async () => {
     await mkdir(temporaryRoot, { recursive: true, mode: 0o700 });
     const cacheDirectory = await mkdtemp(join(temporaryRoot, `go-processing-${process.pid}-pages-`));
+
     const child = Bun.spawn([binary], {
       env: {
         GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS,
