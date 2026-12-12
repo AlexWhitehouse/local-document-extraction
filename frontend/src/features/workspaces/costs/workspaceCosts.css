@@ -1,4 +1,4 @@
-/* THROWAWAY. Scoped to the Workspace costs study. Stage hues are the first three dark
+/* Workspace costs page. Stage hues are the first three dark
    categorical slots, validated all-pairs against --pane-main (CVD ΔE 9.4, normal 20.9). */
 .workspace-costs, .cp-tip {
   --cp-split: var(--blue);
@@ -23,7 +23,6 @@
 .cp-table :is(th, td).cp-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cp-strong { color: var(--text-0); font-weight: 500; }
 
-/* Entry point on the Workspace page */
 .workspace-costs .studio-workspace-settings { grid-template-columns: minmax(0, 560px); }
 
 /* Tabs, range and page rhythm */
@@ -44,8 +43,6 @@
 .cp-section .studio-section-heading { margin-bottom: 2px; }
 .cp-restricted { display: grid; justify-items: start; gap: 6px; max-width: 460px; margin-top: 28px; padding: 18px; border: 1px solid var(--rule-strong); background: var(--pane-raised); }
 .cp-restricted strong { color: var(--text-0); font-weight: 500; }
-
-/* Study controls */
 
 /* Controls */
 .cp-controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
