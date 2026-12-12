@@ -130,7 +130,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("GO_PROCESSOR_READY %s\n", listener.Addr())
+	fmt.Printf("GO_PROCESSOR_READY %s bridge/%d\n", listener.Addr(), pipeline.BridgeVersion)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			log.Print(err)

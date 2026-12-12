@@ -98,6 +98,7 @@ for (const required of [
   "backend-go/go.mod",
   "backend-go/internal/pdfwire/contract.json",
   "backend-go/internal/pipeline/usage_receipt.json",
+  "backend-go/internal/pipeline/bridge_contract.json",
   ...goBinaries.map(({ commandDirectory }) => `backend-go/${commandDirectory}/main.go`),
   "scripts/buildGo.ts",
   "scripts/goBinaries.ts",

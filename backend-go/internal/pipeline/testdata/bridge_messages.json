@@ -1,0 +1,105 @@
+{
+  "description": "Callbacks Go sends to Bun and Bun's replies, classified with bridge_contract.json. Receivers ignore undeclared fields. The near-limit result is its prefix, the fill repeated and its suffix, totalling resultBytes less resultSlackBytes.",
+  "requests": [
+    { "name": "claim the next stage", "operation": "next", "body": null, "outcome": "accepted" },
+    { "name": "release the local permit", "operation": "capacity/suspend", "body": null, "outcome": "accepted" },
+    { "name": "start a paid call", "operation": "call/start", "body": null, "outcome": "accepted" },
+    {
+      "name": "settle a receipt without a result",
+      "operation": "call/finish",
+      "body": { "id": "receipt", "body": {}, "headers": { "x-request-id": "request-id" } },
+      "outcome": "accepted"
+    },
+    {
+      "name": "extraction result with its usage receipt",
+      "operation": "extract/complete-with-usage",
+      "body": {
+        "result": { "id": "body-id", "usage": { "cost": 0.01 }, "choices": [{ "message": { "content": "{\"results\":[]}" } }] },
+        "receipt": { "id": "receipt", "body": { "id": "body-id", "usage": { "cost": 0.01 } }, "headers": {} }
+      },
+      "outcome": "accepted"
+    },
+    {
+      "name": "empty provider result reaches the stage for its retryable rejection",
+      "operation": "route/complete-with-usage",
+      "body": { "result": null, "receipt": { "id": "receipt", "body": {}, "headers": {} } },
+      "outcome": "accepted"
+    },
+    { "name": "materialized children", "operation": "materialize/complete", "body": { "artifacts": ["artifact-1", "artifact-2"] }, "outcome": "accepted" },
+    {
+      "name": "retryable stage failure",
+      "operation": "failure",
+      "body": { "stage": "extract", "failure": { "message": "Model gateway request failed with HTTP 429", "retryable": true, "retry_after_ms": 1000, "status": 429 } },
+      "outcome": "accepted"
+    },
+    {
+      "name": "additive fields from a newer release",
+      "operation": "failure",
+      "body": {
+        "stage": "",
+        "attempt": 2,
+        "failure": { "message": "Source file is missing from storage", "retryable": false, "retry_after_ms": 0, "status": 0, "code": "missing_source_file", "trace": "private" }
+      },
+      "outcome": "accepted"
+    },
+    { "name": "body where none is declared", "operation": "next", "body": {}, "outcome": "invalid" },
+    { "name": "receipt without an identity", "operation": "call/finish", "body": { "body": {}, "headers": {} }, "outcome": "invalid" },
+    {
+      "name": "usage receipt with a numeric identity",
+      "operation": "split/complete-with-usage",
+      "body": { "result": {}, "receipt": { "id": 1, "body": {}, "headers": {} } },
+      "outcome": "invalid"
+    },
+    { "name": "usage variant without its result", "operation": "extract/complete-with-usage", "body": { "receipt": { "id": "receipt", "body": {}, "headers": {} } }, "outcome": "invalid" },
+    { "name": "artifacts as a string", "operation": "materialize/complete", "body": { "artifacts": "artifact-1" }, "outcome": "invalid" },
+    {
+      "name": "failure with a textual status",
+      "operation": "failure",
+      "body": { "stage": "route", "failure": { "message": "Failed", "retryable": false, "retry_after_ms": 0, "status": "429" } },
+      "outcome": "invalid"
+    },
+    {
+      "name": "failure with a null optional code",
+      "operation": "failure",
+      "body": { "stage": "route", "failure": { "message": "Failed", "retryable": false, "retry_after_ms": 0, "status": 0, "code": null } },
+      "outcome": "invalid"
+    },
+    { "name": "model completion without its usage receipt", "operation": "extract/complete", "body": {}, "outcome": "unknown" },
+    { "name": "usage variant of an operation without usage", "operation": "call/start-with-usage", "body": null, "outcome": "unknown" },
+    { "name": "claim that Bun runs inside next", "operation": "route/claim", "body": null, "outcome": "unknown" },
+    { "name": "capacity resume that travels as a header", "operation": "capacity/resume", "body": null, "outcome": "unknown" },
+    { "name": "operation from another release", "operation": "export/start", "body": null, "outcome": "unknown" }
+  ],
+  "responses": [
+    {
+      "name": "stage with its claim",
+      "operation": "next",
+      "status": 200,
+      "body": { "stage": "extract", "task": { "url": "http://127.0.0.1:9000/v1/chat/completions", "mime": "application/pdf", "pages": [1], "source_hint": "pdf" } },
+      "outcome": "accepted"
+    },
+    { "name": "settled run", "operation": "next", "status": 200, "body": { "stage": "done" }, "outcome": "accepted" },
+    { "name": "receipt identity", "operation": "call/start", "status": 200, "body": { "id": "receipt" }, "outcome": "accepted" },
+    { "name": "acknowledgement", "operation": "extract/complete-with-usage", "status": 200, "body": {}, "outcome": "accepted" },
+    {
+      "name": "rejection",
+      "operation": "failure",
+      "status": 409,
+      "body": { "message": "Processing lease expired or was transferred", "retryable": false, "code": "processing_lease_lost", "retry_after_ms": 0, "status": 0 },
+      "outcome": "accepted"
+    },
+    { "name": "stage missing", "operation": "next", "status": 200, "body": { "task": {} }, "outcome": "invalid" },
+    { "name": "claim as an array", "operation": "next", "status": 200, "body": { "stage": "extract", "task": [] }, "outcome": "invalid" },
+    { "name": "receipt identity missing", "operation": "call/start", "status": 200, "body": {}, "outcome": "invalid" },
+    { "name": "acknowledgement as an array", "operation": "materialize/complete", "status": 200, "body": [], "outcome": "invalid" },
+    { "name": "rejection without a retry decision", "operation": "next", "status": 409, "body": { "message": "Failed" }, "outcome": "invalid" }
+  ],
+  "nearLimit": {
+    "operation": "extract/complete-with-usage",
+    "resultPrefix": "{\"choices\":[{\"message\":{\"content\":\"",
+    "fill": "<>&",
+    "resultSuffix": "\"}}]}",
+    "resultSlackBytes": 4096,
+    "receipt": { "id": "receipt", "body": { "id": "body-id", "usage": { "cost": 0.01 } }, "headers": { "x-request-id": "request-id" } }
+  }
+}

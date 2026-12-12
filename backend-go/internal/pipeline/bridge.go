@@ -23,10 +23,21 @@ type Bridge struct {
 	resume bool
 }
 
+// Call sends a callback declared in bridge_contract.json. Results that fit the
+// declared result limit always fit the encoded request limit; a larger
+// envelope fails here instead of being rejected after a paid call.
 func (b *Bridge) Call(ctx context.Context, operation string, input, output any) error {
-	data, err := json.Marshal(input)
+	declared, ok := bridgeContract.operation(operation)
+	if !ok {
+		return fmt.Errorf("undeclared processor callback %s", operation)
+	}
+	data, err := encodeBridgeMessage(input)
 	if err != nil {
 		return err
+	}
+	limits := bridgeContract.Limits
+	if int64(len(data)) > limits.RequestBytes {
+		return &GatewayFailure{Message: "Processor callback exceeds its encoded size limit", Code: "processor_callback_too_large"}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.URL+"/"+operation, bytes.NewReader(data))
 	if err != nil {
@@ -35,10 +46,10 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 	req.Header.Set("Authorization", "Bearer "+b.Token)
 	req.Header.Set("Content-Type", "application/json")
 	b.state.Lock()
-	resume := b.resume && operation != "call/finish"
+	resume := b.resume && !declared.AfterCancellation
 	b.state.Unlock()
 	if resume {
-		req.Header.Set("X-Resume-Capacity", "1")
+		req.Header.Set(bridgeContract.ResumeHeader, "1")
 	}
 	res, err := b.HTTP.Do(req)
 	if err != nil {
@@ -54,21 +65,29 @@ func (b *Bridge) Call(ctx context.Context, operation string, input, output any) 
 		}
 		b.state.Unlock()
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, 2<<20))
+	body, err := io.ReadAll(io.LimitReader(res.Body, limits.ResponseBytes+1))
 	if err != nil {
 		return err
 	}
+	if int64(len(body)) > limits.ResponseBytes {
+		return fmt.Errorf("durable adapter response to %s exceeds its size limit", operation)
+	}
 	if res.StatusCode != 200 {
 		var failure GatewayFailure
-		if json.Unmarshal(body, &failure) == nil && failure.Message != "" {
+		if res.StatusCode == bridgeContract.Rejection.Status && bridgeContract.decodes(bridgeContract.Rejection.Body, body) &&
+			json.Unmarshal(body, &failure) == nil && failure.Message != "" {
 			return &failure
 		}
 		return fmt.Errorf("durable adapter rejected operation %s (%d)", operation, res.StatusCode)
 	}
-	if output != nil {
-		return json.Unmarshal(body, output)
+	// Acknowledgements are not read, so only responses Go uses are checked.
+	if output == nil {
+		return nil
 	}
-	return nil
+	if !bridgeContract.decodes(declared.Response, body) {
+		return fmt.Errorf("durable adapter returned an invalid response to %s", operation)
+	}
+	return json.Unmarshal(body, output)
 }
 
 func (b *Bridge) finishCall(ctx context.Context, receipt any) {
