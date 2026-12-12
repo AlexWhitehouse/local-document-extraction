@@ -38,4 +38,17 @@
 | UI and user feedback | The shell composes auth, Workspace, Documents, Templates, Evaluations, admin, delegation, palette and onboarding. UI primitives own modal focus and inert state, controls, notifications and tokens. | Scoped Vitest suites, CSS token lint and the UI consistency journey |
 | Build, release and developer tools | The root Bun workspace orchestrates Go builds, the Vite SPA, lint and tests. Scripts package the pinned PDFium library, binaries, assets and installer. CI runs platform and browser checks separately. | Root typecheck, lint, test and build, Playwright, Go race/vet, installer and package evidence |
 
+## Decision records
+
+System decisions live in `docs/adr/` and backend decisions in `backend/docs/adr/`. The two series number separately, and both contain 0004 to 0006. A bare number refers to a record in the same directory. Across directories, write ROOT-0005 or BACKEND-0005. Superseded records keep their numbers and carry a scoped status note. The table lists records that the move to PostgreSQL, PDFium and later reviews revised in part.
+
+| Record | Still current | Superseded parts |
+| --- | --- | --- |
+| BACKEND-0005, 0009, 0011, 0013 | Decisions that do not depend on SQLite or local Source files | Databases, SQLite scheduling and the Source manifest location, by [ROOT-0005](docs/adr/0005-shared-postgresql-and-object-storage.md) |
+| [BACKEND-0012](backend/docs/adr/0012-bounded-pdf-page-inspection.md) | None | The pdf-lib inspector, by [BACKEND-0025](backend/docs/adr/0025-pdfium-as-the-only-pdf-engine.md) |
+| [BACKEND-0018](backend/docs/adr/0018-workspace-cost-dashboard.md) | Cost attribution, access, deletion snapshots, totals and sampling | SQLite storage, scheduling, backfill and search, by ROOT-0005, [BACKEND-0034](backend/docs/adr/0034-cost-buckets-on-postgresql.md) and [BACKEND-0036](backend/docs/adr/0036-fair-maintenance-sweeps.md) |
+| BACKEND-0019, 0021 | Bun's durable authority and the Go execution boundary | Opt-in rollout and prototypes, by BACKEND-0022. Budget ordering, by [BACKEND-0035](backend/docs/adr/0035-resource-ordering-in-go-processing.md) |
+| [BACKEND-0022](backend/docs/adr/0022-go-as-the-standard-document-processor.md) | Go as the only background processor | SQLite transactions, by ROOT-0005. PDF.js rendering, by BACKEND-0025 |
+| [BACKEND-0026](backend/docs/adr/0026-persisted-packet-completion-and-targeted-reconciliation.md) | Persisted packet completion and batched hydration | SQLite stores, scheduler, reconciliation and telemetry, by ROOT-0005 |
+
 The file and Go package dependency graph includes test and tool imports. Its guide also lists process, HTTP and filesystem dependencies that source imports cannot express. [Generate and inspect the graph](docs/dependency-graph.md) · [Runtime dependency decision](docs/adr/0001-runtime-dependency-direction.md) · [Testing strategy](docs/testing-strategy.md) · [UI guidelines](docs/agents/ui-guidelines.md)

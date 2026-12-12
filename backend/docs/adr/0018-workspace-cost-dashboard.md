@@ -1,5 +1,12 @@
 # Workspace cost dashboard
 
+Status: accounting rules current; storage and scheduling partly superseded.
+
+- **Current.** Scope, UTC attribution by original upload, range limits, owner/admin access, deletion snapshots, Template name resolution, totals, averages, unknown versus zero cost, comparisons, sampling and the 50-upload list page still apply.
+- **Storage.** Under [ROOT-0005](../../../docs/adr/0005-shared-postgresql-and-object-storage.md), receipts, upload and Document snapshots and buckets are Workspace-scoped PostgreSQL tables, not SQLite. Triggers mark dirty uploads in the original transaction. [BACKEND-0034](0034-cost-buckets-on-postgresql.md) keeps the hourly and daily buckets after measuring SQL aggregation, combines bucket writes per batch, and walks hourly ranges through the day index.
+- **Scheduling.** [BACKEND-0036](0036-fair-maintenance-sweeps.md) replaces the shared 50 ms scheduler and store-closure rules with a leased sweep. It gives each Workspace one batch, uses a savepoint per upload and backs off failures. The overview reads one snapshot and reports `pendingUploads`.
+- **Historical only.** PostgreSQL has no rowid backfill or repair walk; `historyBuilding` is always false. Cost search uses `pg_trgm` indexes with a literal `LIKE`, so the posting-list caps, 200-candidate limit and search continuations below do not apply.
+
 The dashboard covers document processing only: Smart split, automatic Template selection and Extraction, including retries. Costs belong to the original upload's UTC date, including child Documents created later and subsequent calls. All models contributing to a Document remain together. Gateway-reported USD costs remain authoritative; unknown costs are neither estimated nor treated as free.
 
 Support 100,000 Documents per month and queries spanning up to 366 days. Retain full history, selectable in bounded windows; the range limit is not a retention limit. Hourly queries span at most 24 whole UTC hours. Presets include the current UTC hour/day. The dashboard requires an accepted owner/admin user session on every endpoint. API keys and ordinary members cannot read dashboard endpoints; existing Document/packet API cost visibility remains unchanged.

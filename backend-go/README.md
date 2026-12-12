@@ -72,8 +72,10 @@ flowchart LR
   20-second deadline. A selection of every page in order sends the original file
   without a copy. Rendering remains cancellable for the whole Document.
 * PDF admission alternates two continuation/child turns with one new-parent turn,
-  preserving FIFO within each class. Artifact space is reserved when work enters
-  the pool, not while it waits behind other PDFs.
+  preserving FIFO within each class. Artifact space is reserved before work enters
+  the pool and covers every chunk of a document, so work holding a PDF slot never
+  waits for artifact credit. See
+  [ADR-0035](../backend/docs/adr/0035-resource-ordering-in-go-processing.md).
 * Split children own durable page views backed by independent immutable Sources in the
   installation bucket. A native-PDF model or Source download materializes the view
   when needed. Retained children publish derived PDFs to their retained-original destination.
@@ -120,7 +122,7 @@ flowchart LR
 | `GO_PDF_WORKER_DOCUMENTS` | 128 | PDFium worker operation recycling threshold; the RSS threshold still applies. |
 | `GO_PDF_WORKER_BINARY` | `document-extraction-pdf` beside the processor | Override the PDFium worker binary. |
 | `PDFIUM_LIBRARY` | `libpdfium` beside the renderer | Override the PDFium shared library. |
-| `GO_RESPONSE_BUFFER_MIB` | 1/16 of host RAM, 64–512 MiB | Response-body allowance held through validation and commit. |
+| `GO_RESPONSE_BUFFER_MIB` | 1/16 of host RAM, 64–512 MiB | Response-body allowance held through validation and commit. Half of it, at most 32 MiB, is reserved for one response of unknown length at a time. |
 | `GO_PREPARED_ARTIFACT_MIB` | Quarter of free disk, 96–4096 MiB | Global prepared-artifact byte allowance. |
 | `GO_PDF_PREPARATION_WORKERS` | 4 | Concurrent PDF materialization processes. |
 
@@ -154,8 +156,11 @@ separate round trip. The permit is reacquired by the completion call itself, whi
 waits for it before validation; the response body is read beforehand under the
 response byte allowance. One `next` adapter call claims each stage; the extraction claim
 and its model record share one commit.
-Response bodies share a byte allowance through validation and commit. Unknown
-lengths reserve the response limit; known lengths reserve their bounded size.
+Response bodies share a byte allowance through validation and commit. A known
+Content-Length is reserved whole before reading. An unknown length starts at 1 MiB
+and doubles as bytes arrive. Ordinary credit stops short of a reserve that one
+growing body at a time may own, so that body can always finish. Waits for credit
+end at the provider call's deadline.
 HTTP/2 is negotiated where supported, with bounded receive windows.
 Response processing takes priority over new admissions, including during shutdown
 and resource pressure. A waiting response does not buffer its full body in RAM.
