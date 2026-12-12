@@ -11,19 +11,20 @@ import type { LocalWorkspaceControl } from "../localWorkspaceControl";
 import { createLocalWorkspaceProductOperations, type LocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
 import { createLocalWorkspaceProductDataAccess, LocalWorkspaceProductDataAccessError } from "../localWorkspaceProductDataAccess";
 
-export type LocalExtractionRunner = {
+type LocalExtractionRunner = {
   /**
    * Re-admit durable work. With a Workspace ID, recover that Workspace. Without one, the first
    * call in a process and then an infrequent safety-net pass sweep every Workspace; other passes
    * visit only Workspaces that may have pending work.
    */
   recover(workspaceId?: string): Promise<void>;
-  noteWorkspaceEnqueued(workspaceId: string): void;
   run(job: LocalQueuedExtractionJob, capacity?: LocalProcessingCapacity): Promise<void>;
 };
 
 // Later than any stored timestamp, so every unowned processing row counts as stale.
 const FIXTURE_STALE_PROCESSING_BEFORE = "9999-12-31T23:59:59.999Z";
+
+const recoveryBatchSize = 1000;
 
 /** Owns Workspace leases and recovery. The Go processor owns stage execution. */
 export function createLocalExtractionRunner({
@@ -34,7 +35,6 @@ export function createLocalExtractionRunner({
   now = nowIso,
   pendingWorkspaceIds = new Set<string>(),
   productStoreRegistry,
-  recoveryBatchSize = 1000,
   scheduleJob = async () => {},
   staleProcessingAfterMs = 5 * 60 * 1000,
   workspaceControl,
@@ -46,14 +46,9 @@ export function createLocalExtractionRunner({
   listRecoveryWorkspaces: () => Promise<string[]>;
   maxAttempts?: number;
   now?: () => string;
-  /**
-   * Workspaces that may have queued, retrying or processing work. Whoever admits work to the
-   * queue adds its Workspace; recovery removes a Workspace once it has none. A restart loses
-   * nothing because the first recovery in a process sweeps every Workspace.
-   */
+  /** Workspaces that may have pending work. Recovery removes a Workspace once it has none. */
   pendingWorkspaceIds?: Set<string>;
   productStoreRegistry: LocalWorkspaceProductStoreRegistry;
-  recoveryBatchSize?: number;
   scheduleJob?: (job: LocalQueuedExtractionJob) => void | Promise<void>;
   /** Periodic passes re-queue processing rows unchanged for this long. Startup re-queues them all. */
   staleProcessingAfterMs?: number;
@@ -65,10 +60,6 @@ export function createLocalExtractionRunner({
     operations: workspaceProductOperations ?? createLocalWorkspaceProductOperations(),
   });
 
-  const normalizedRecoveryBatchSize =
-    Number.isSafeInteger(recoveryBatchSize) && recoveryBatchSize > 0 ? recoveryBatchSize : 1000;
-
-  const admissions = new Map<string, symbol>();
   const recoveries = new Map<string, Promise<void>>();
   const activeJobs = new Map<string, Set<string>>();
 
@@ -101,7 +92,6 @@ export function createLocalExtractionRunner({
     for (const workspaceId of workspaceIds) {
       if (!await workspaceExists(workspaceControl, workspaceId)) {
         pendingWorkspaceIds.delete(workspaceId);
-        admissions.delete(workspaceId);
         continue;
       }
 
@@ -120,25 +110,20 @@ export function createLocalExtractionRunner({
 
       try {
         recovered = await productStoreLease.store.recoverExtractionJobs({
-          limit: normalizedRecoveryBatchSize,
+          limit: recoveryBatchSize,
           maxAttempts,
           recoveredAt,
           staleProcessingBefore,
           isJobActive: (jobId) => activeJobs.get(workspaceId)?.has(jobId) ?? false,
         });
         packets = await productStoreLease.store.recoverDocumentPackets({
-          limit: normalizedRecoveryBatchSize,
+          limit: recoveryBatchSize,
           staleProcessingBefore,
           isJobActive: (packetId) => activeJobs.get(workspaceId)?.has(packetId) ?? false,
         });
 
-        const admission = admissions.get(workspaceId);
-
         if (await productStoreLease.store.hasPendingExtractionWork()) pendingWorkspaceIds.add(workspaceId);
-        else if (!activeJobs.has(workspaceId) && admission === admissions.get(workspaceId)) {
-          pendingWorkspaceIds.delete(workspaceId);
-          admissions.delete(workspaceId);
-        }
+        else if (!activeJobs.has(workspaceId)) pendingWorkspaceIds.delete(workspaceId);
       } finally {
         productStoreLease.release();
       }
@@ -164,10 +149,6 @@ export function createLocalExtractionRunner({
   };
 
   return {
-    noteWorkspaceEnqueued: (workspaceId) => {
-      admissions.set(workspaceId, Symbol());
-      pendingWorkspaceIds.add(workspaceId);
-    },
     recover: (workspaceId) => {
       const key = workspaceId ?? "*";
       const existing = recoveries.get(key);
