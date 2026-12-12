@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createPostgresModelCostStore } from "./localModelCosts";
+import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
 import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
 import { processPostgresCostUpdates, retainDeletedPostgresCostDocument } from "./postgresCostProjection";
@@ -7,6 +8,7 @@ import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from 
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
+import { testInstallationSecrets } from "./testing/installationSecrets";
 import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
 test("PostgreSQL projects Workspace Costs and retains deleted upload history", async () => {
@@ -252,4 +254,72 @@ test("a cost overview reads one snapshot while a projection refresh and a search
     updating: false, pendingUploads: 0, totals: { costs: { total: { amount: 0.75 } } },
     samples: [{ id: jobId, costs: { total: { amount: 0.75 } } }], searches: { calls: 1, costs: { amount: 0.05 } },
   });
+});
+
+test("migration 51 drops the hourly cost expression indexes and hourly reads stay correct", async () => {
+  await using database = await createTestControlDatabase();
+  const { admin } = database;
+  await database.seedWorkspaces("first");
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const jobs = createPostgresExtractionQueueStore(workspace);
+  const calls = createPostgresModelCostStore(workspace);
+  const costs = createPostgresWorkspaceCostStore(workspace);
+  const range = { start: "2026-01-01T00:00:00.000Z", end: "2026-01-01T02:00:00.000Z", unit: "hour" } as const;
+
+  const hourlyIndexes = {
+    cost_uploads_hour_total: "cost_uploads (workspace_id, substr(created_at,1,13),total_sort DESC,id DESC)",
+    cost_uploads_hour_page: "cost_uploads (workspace_id, substr(created_at,1,13),page_sort DESC,id DESC)",
+    cost_uploads_hour_kind_total: "cost_uploads (workspace_id, substr(created_at,1,13),is_multi,total_sort DESC,id DESC)",
+    cost_uploads_hour_kind_page: "cost_uploads (workspace_id, substr(created_at,1,13),is_multi,page_sort DESC,id DESC)",
+    cost_documents_hour_sample: "cost_documents (workspace_id, substr(created_at,1,13),eligible,sample_key,id)",
+  };
+
+  const costIndexes = async () => (await admin.all<{ name: string }>(
+    `SELECT indexname AS name FROM pg_indexes
+     WHERE schemaname = current_schema() AND tablename IN ('cost_uploads', 'cost_documents')`,
+  )).map(({ name }) => name);
+
+  await createPostgresWorkspaceTemplateStore(workspace).createTemplate({
+    templateId: "invoice", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: range.start,
+  });
+
+  for (const [jobId, submittedAt, cost] of [
+    ["cheap", "2026-01-01T00:10:00.000Z", 0.1],
+    ["dear", "2026-01-01T00:50:00.000Z", 0.3],
+    ["later", "2026-01-01T01:00:00.000Z", 0.2],
+  ] as const) {
+    await jobs.createQueuedExtractionJob({
+      jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: `${jobId}.pdf`, sourceMimeType: "application/pdf",
+      sourceName: `${jobId}.pdf`, sourceFilePageCount: 1, submittedAt,
+    });
+    const claim = { jobId, attempt: 1, claimedAt: submittedAt };
+    await jobs.claimExtractionJobForProcessing(claim);
+    const observer = calls.modelCallObserver({ ownerId: jobId, stage: "extraction", model: "model", configurationRevision: 1, now: () => submittedAt });
+    await observer.finished(await observer.started(), {
+      cost, currency: "USD", cost_source: "usage.cost", request_id: null, input_tokens: null, output_tokens: null, cached_input_tokens: null,
+    });
+    await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
+  }
+
+  expect(await costs.processCostUpdates()).toBe(false);
+
+  // Restore the schema and migration ledger of an installation that v3.1.0 migrated.
+  for (const [name, definition] of Object.entries(hourlyIndexes)) await admin.run(`CREATE INDEX ${name} ON ${definition}`);
+  await admin.run("DELETE FROM installation_schema_migrations WHERE version = 51");
+  expect(await costIndexes()).toEqual(expect.arrayContaining(Object.keys(hourlyIndexes)));
+
+  await migratePostgresInstallation(database.url, database.secret, { MODEL_CREDENTIAL_KEY: testInstallationSecrets.MODEL_CREDENTIAL_KEY });
+  const remaining = await costIndexes();
+  expect(remaining.filter((name) => name in hourlyIndexes)).toEqual([]);
+  expect(remaining).toEqual(expect.arrayContaining(["cost_uploads_total", "cost_uploads_kind_page", "cost_documents_sample"]));
+
+  const overview = await costs.getCostOverview(range);
+  expect(overview.buckets.map((bucket) => [bucket.key, bucket.documents, bucket.costs.total.amount])).toEqual([
+    ["2026-01-01T00", 2, 0.4], ["2026-01-01T01", 1, 0.2],
+  ]);
+  expect(overview.samples.map((sample) => sample.id).sort()).toEqual(["cheap", "dear", "later"]);
+  expect((await costs.listCostUploads({ ...range, sort: "total", kind: "all", search: "" })).items.map((item) => item.id))
+    .toEqual(["dear", "later", "cheap"]);
+  expect((await costs.listCostUploads({ ...range, start: "2026-01-01T01:00:00.000Z", sort: "perPage", kind: "single", search: "" }))
+    .items.map((item) => item.id)).toEqual(["later"]);
 });

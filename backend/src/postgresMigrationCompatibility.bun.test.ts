@@ -78,3 +78,14 @@ test("a contract must follow the recorded retirement and keep its supported pred
     retirements, release: "v4.2.0 (b)", previousRelease: "v4.1.0 (a)",
   })).not.toThrow();
 });
+
+test("the hourly cost index contract keeps v3.1.0 as the oldest supported predecessor", () => {
+  const contract = postgresRollingMigrations({}).find(({ version }) => version === 51);
+
+  if (contract?.kind !== "contract") throw new Error("Migration 51 must be a contract.");
+
+  expect(() => checkRollingMigration(contract, { release: "v3.2.0 (b)", previousRelease: "v3.1.0 (a)" })).not.toThrow();
+  expect(() => checkRollingMigration(contract, { release: "v3.2.0 (b)" })).not.toThrow();
+  expect(() => checkRollingMigration(contract, { release: "v3.2.0 (b)", previousRelease: "v3.0.0 (a)" })).toThrow("cannot contract");
+  expect(() => checkRollingMigration(contract, { release: "v3.1.0 (a)" })).toThrow("cannot contract");
+});
