@@ -28,13 +28,11 @@ The default file limit is 10 MiB. The app shows the current limit.
 
 By default, each upload creates a job. Its state changes from `queued` to `processing`, then to `completed` or `failed`. Open a completed document to inspect extracted fields and evidence. Select multiple documents to export an Excel workbook.
 
-For automatic template selection, add tags and useful descriptions to templates. Then select **Automatic — select by tags** in the upload modal.
-
-Owners and admins can enable **Smart splitting** below **Model gateway** on the Workspace page. Splitting identifies separate documents within PDFs. A PDF resolved as one document opens directly in its results. Multiple documents appear in a packet. See [Document extraction](../usage/document-extraction.md) for the full procedure.
+See [Document extraction](../usage/document-extraction.md) for automatic template selection, Smart splitting, and held-document review.
 
 ## Good to know
 
 - Verify important values. AI models can make errors.
 - The app sends documents and field instructions to the configured model gateway. Select a local model if the data must remain on your machine. For remote processing, select a provider with a suitable data policy.
-- Originals remain available if retention was enabled for the upload. Otherwise, the app removes successful working files. Sources needed for split or template review remain until resolution. Extracted results remain until deletion.
+- [Original retention](../usage/document-extraction.md#results-originals-and-deletion) determines whether a completed document keeps its source.
 - You can edit templates as documents change. Existing jobs retain their original template version.

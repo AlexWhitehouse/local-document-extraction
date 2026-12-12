@@ -1,7 +1,5 @@
 # Releasing
 
-This guide describes release qualification and publication.
-
 A release is qualified only after every required check passes **for its exact commit and pinned Bun version**. A script or CI job alone is not evidence of success. The [qualification log](releases/qualification-log.md) records previous results.
 
 ## 1. Qualify the candidate
@@ -54,7 +52,7 @@ Release artifacts are named `release-assets-<run attempt>` so a rerun cannot ove
 - [ ] Verify asset names and checksums.
 - [ ] Run the exact README installation command against the published release in an isolated installation.
 - [ ] Run `document-extraction update vX.Y.Z` from the previous release.
-- [ ] If possible, repeat installation on new macOS and Linux machines. No release has completed this check yet.
+- [ ] If possible, repeat installation on new macOS and Linux machines.
 
 Record completed and omitted tests in the [qualification log](releases/qualification-log.md).
 
@@ -64,15 +62,3 @@ Record completed and omitted tests in the [qualification log](releases/qualifica
 - Checksums establish that a download matches its published checksum file. They do not protect against a compromised repository, workflow, or maintainer account.
 - Published files remain associated with their tagged commit. Later README and documentation corrections go to `main`.
 - Never commit `.scratch/` content. This includes local PRDs, issues, research, and generated CI output. CI shares reports as workflow artifacts.
-
-## One-time steps already done
-
-These checks occurred before the repository became public. They do not require repetition for each release:
-
-- Added the MIT license and matching README, contribution guidance, and package metadata.
-- Scanned Git history and the working tree with Gitleaks. Recorded reviewed false positives in `.gitleaksignore`.
-- Kept the existing commit history. Cleanup changed current files, not historical commits or authors.
-- Verified that tracked files exclude `.env`, `config.env`, local state, backups, CI reports, personal documents, and deployment-specific settings.
-- Reviewed dependency licenses and the production security audit.
-- Made the repository public and enabled [GitHub private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-for-a-repository). Added its link to `SECURITY.md`.
-- Tested fork installation with `--repo OWNER/REPO` and controlled release files.

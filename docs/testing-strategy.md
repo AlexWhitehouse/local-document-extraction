@@ -12,22 +12,6 @@ Select the broadest level that clearly verifies the behavior:
 
 Use real databases, files, routes, and sign-in where possible. Replace external dependencies only when they cannot run reliably in a test. Examples include the model gateway, clock, and operating-system memory-pressure signals.
 
-## What the browser journeys cover
-
-| Journey | Spec | Backed up by |
-| --- | --- | --- |
-| Sign up, verify, edit profile, set up / replace / clear the Workspace model, sign out, reset password, sign in | `accountRecoveryJourney.spec.ts` | Auth and model-settings HTTP tests |
-| Create a Workspace, rename it, rotate its API key, invite people, change roles, leave, delete | `workspaceCollaborationJourney.spec.ts` | Workspace permission and storage tests |
-| Edit a template, upload, extract, see live updates, export, delete documents and templates | `extractionJourney.spec.ts` | Job queue, storage, and recovery tests |
-| Generate a template from a sample, review it, save it | `templateGenerationJourney.spec.ts` | Template generation HTTP tests |
-| Request a focused Template edit, review its output key, apply once, then save explicitly | `templateAssistantJourney.spec.ts` | Assistant HTTP, shared contract, diagnostics, and request lifetime tests |
-| Create, assign, rename, detach, and delete shared Template tags while preserving field versions | `templateTagsJourney.spec.ts` | Tag HTTP, persistence, multipart validation, and draft lifetime tests |
-| Set up, run, and score a model Evaluation | `evaluationJourney.spec.ts` | Evaluation execution and scoring unit tests |
-| Save a verified document to the Evaluation library, reuse it in a Batch Evaluation and update its saved answers | `evaluationLibraryJourney.spec.ts` | Library persistence, recovery and batch runner tests; saved answer sets, result cache and controller unit tests |
-| Verify date formats and table cell statuses, then save and reuse expected answers | `evaluationExpectedAnswers.spec.ts` | Reference editor, scoring, saved answer set and backend reference validation tests |
-| Follow the optional onboarding tour | `onboardingTour.spec.ts` | Onboarding component tests |
-| Search users, change roles, ban, and impersonate as an Application admin | `applicationAdminJourney.spec.ts` | Admin permission tests |
-
 ## Tests to avoid
 
 - Tests of source text, `package.json` script text, or exact CSS when visible behavior can be verified instead.
@@ -53,15 +37,24 @@ Negative checks remain useful for security and validation rules. For example, in
 
 Before running backend tests, start development PostgreSQL and RustFS with `bun run services` and build the Go binaries with `bun run build:go`. Use `BACKEND_TEST_SERVICES_CONFIG_FILE` to select an existing services configuration. A linked worktree can reuse the main checkout’s default configuration. Missing services fail the integration tests.
 
-The [backend README](../backend/README.md#tests) lists backend commands for quiet output, changed-file tests, and repeated tests that detect intermittent failures.
+Run these backend commands from the root after starting services and building Go:
+
+| Command | Purpose |
+| --- | --- |
+| `bun run --cwd backend test:agent [file] [-t name]` | Show failures and summary |
+| `bun run --cwd backend test:target <filter>` | Stop on the first matching failure |
+| `bun run --cwd backend test:bun:changed` | Select changes since `HEAD` or `BUN_CHANGED_BASE`, excluding smoke |
+| `bun run --cwd backend test:bun:flake` | Repeat in randomized order, excluding smoke and services suites |
+| `bun run --cwd backend test:evidence` | Run the complete suite and write CI evidence |
+| `bun run check:agent` | Build Go, then run typecheck, lint and backend and frontend tests concurrently |
+
+For individual journey specs and output paths, see [Browser tests](../e2e/README.md).
 
 CI runs quality checks, browser journeys, Go race checks, and release packaging concurrently. Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
 
-The backend coverage run includes the complete suite, including the three services suites and the real-process smoke test. Its JUnit report must contain zero skipped tests. Frontend coverage also executes the complete frontend suite. Neither needs an additional ordinary test run in CI. GitHub Actions runs tooling tests, typecheck, lint, build, and both coverage suites as separate steps: once dependencies are installed, each runs even if an earlier check failed, unless the job is cancelled. Every failed check still fails the job. Artifact uploads run after successful or failed evidence generation and skip suites that never started. The local `ci:quality` command stops at the first failure.
+The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default. [CI workflow](../.github/workflows/ci.yml)
 
-Worker-count benchmarks and randomized backend repetition run on the weekly schedule or when the CI workflow is dispatched manually. They do not run for PRs or when the Release workflow calls CI, including manual releases.
-
-`bun run test:installer` normally packages a fresh release. To test existing release assets instead, set `INSTALLER_TEST_RELEASE_DIR` to the directory containing `install.sh`, `document-extraction.tar.gz`, and its `.sha256` file. The suite verifies the archive's revision and checksum before exercising installation and upgrades. The directory must contain assets from the current checkout.
+`bun run test:installer` packages a fresh release by default. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. The suite checks the archive checksum and checkout revision.
 
 ## Which suite runs a test file
 

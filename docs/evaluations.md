@@ -51,7 +51,7 @@ Open a candidate’s **⋯** menu to change settings, inspect run details, or ed
 - Template editing uses the same editor as the Templates page.
 - You can edit candidates during a run. Each run uses its initial settings. Edited candidates show that another run is necessary.
 
-In a model comparison, Workspace owners and admins can select **Use for extraction…** on the **Best** candidate or in any model candidate’s menu. See [Use a model for extraction](#use-a-model-for-extraction).
+Workspace owners and admins can [promote a tested model to Extraction](#use-a-model-for-extraction).
 
 **Save as new Template** opens the candidate’s template in the editor. Select **Save** to create a new template. This action keeps the original template unchanged and excludes expected answers and results.
 

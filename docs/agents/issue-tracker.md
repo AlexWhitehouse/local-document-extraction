@@ -9,7 +9,7 @@ Issues and PRDs are GitHub issues in `AlexWhitehouse/local-document-extraction`.
 - File a PRD as one issue with the PRD as its body. File each implementation issue separately. Link it to the PRD with `Part of #<number>` at the top of its body.
 - Record dependencies with a `Blocked by: #<number>` line in the issue body, or `Blocked by: none`.
 - Add comments and conversation history with `gh issue comment <number>`.
-- Never include secrets, `.env` values, `LITELLM_KEY`, local state or customer document content in an issue.
+- Never include secrets, `.env` values, local state or customer document content in an issue.
 
 ## When a skill says "publish to the issue tracker"
 
