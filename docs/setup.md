@@ -47,7 +47,7 @@ A new installation asks these questions:
 
 Press Enter to accept each default. Google and Cloudflare default to off. The installer hides secrets as you type. It saves answers only after all questions are complete. Ctrl+C cancels without saving answers.
 
-The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and verifies a conditional write, read and delete of a temporary S3 object before it saves remote settings. During setup, `migrate` provisions the shared PostgreSQL schema. PostgreSQL stores accounts, Workspace access, installation settings, captured mail, analytics and Workspace product data, including Templates, extraction jobs, results and the Evaluation library. Working Sources and staged uploads use the installation bucket.
+Setup validates the remote service connections and migrates PostgreSQL. See [service requirements](configuration.md#installation-data-and-secrets) and [storage boundaries](adr/0005-shared-postgresql-and-object-storage.md).
 
 To change machine settings later, edit `config.env`. Use `document-extraction config set NAME=value` for installation-wide settings. Use `storage configure` to change original document storage policy on running machines. [Configuration](configuration.md)
 
@@ -94,7 +94,6 @@ Additional installation information:
 - **Checksums.** `--sha256` verifies that the archive matches a trusted hash. A hash from the same compromised source as the archive does not prove safety.
 - **Forks.** `--repo` changes the application download source. Workspace model settings still determine where documents are sent.
 - **Unattended installs.** Set the PostgreSQL URL or the S3 settings to use a remote service and let the installer provision the other service locally. Prefer [environment variables](configuration.md#installation-data-and-secrets) over command-line credentials. A prepared `config.env` in the configuration directory takes the place of the setup questions.
-- **What the installer does.** It downloads the release, installs dependencies, and builds the web app. It validates settings and prepares the data folder. It then starts the app and waits for a response. Failure at any step produces an installation error.
 
 ## Everyday commands
 
@@ -501,11 +500,9 @@ If `pg_upgrade` fails, the previous application release and PostgreSQL cluster a
 1. Stop the app.
 2. Make a backup outside the checkout.
 3. Check out the required tag or commit.
-4. Run `bun install --frozen-lockfile`.
-5. Run `bun backend/src/checkConfiguration.ts`.
-6. Run `bun run migrate`.
-7. Run `bun run build`.
-8. Start the app.
+4. Reinstall frozen dependencies.
+5. [Validate the source configuration](configuration.md#how-settings-work).
+6. Run `bun run migrate` and `bun run build`, then start the app.
 
 Before each update, read its release notes. Never run `git clean -xfd` in a checkout that contains `.local/` or `.env`.
 

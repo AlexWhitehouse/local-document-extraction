@@ -2,16 +2,6 @@
 
 Connected apps act as a signed-in user in one explicitly selected Workspace. They do not receive a Workspace API key or Application admin authority. This feature is off by default.
 
-## Qualification status
-
-The installation owner confirmed successful use of **ChatGPT web** at `https://extract.t3m.uk` on **2026-10-11**. This is a user-reported compatibility check; an exact client build and a scenario-by-scenario checklist were not recorded. **Claude Desktop remains unqualified.** MCP stays opt-in, with sensitive actions controlled separately.
-
-The implementation uses Bun 1.4.3, Better Auth / `@better-auth/mcp` / `@better-auth/oauth-provider` 1.7.7, `@modelcontextprotocol/server` 2.3.1, and Zod 4.6.5. Better Auth was already at 1.7.7 before this feature. OAuth and application tables migrate additively; existing accounts are not recreated.
-
-Local qualification on 2026-10-11 passed the OAuth/security suite, both modern JSON and stateless legacy protocol requests, and three browser journeys covering consent/verification, approval/revocation, upload through extraction, and the disabled installation. The migration command also completed twice against the same fresh SQLite state.
-
-The SDK serves the current per-request protocol and its stateless legacy fallback. Legacy requests may receive request-scoped SSE; modern requests normally receive JSON. There is no persistent MCP session, resumable event stream, task API or subscription API. GET and DELETE on `/mcp` return 405. A client must accept both `application/json` and `text/event-stream`.
-
 ## Enable an installation
 
 1. Put the single Bun process behind an operator-managed HTTPS reverse proxy. Hosted clients cannot reach the installation's loopback address. There is no managed relay or hosted conversion.

@@ -7,16 +7,9 @@ interfaces and their shared fixtures, see
 
 ## Run and verify
 
-Source development requires the Go version in `go.mod` and the repository's
-pinned Bun runtime. Release archives include the processor, PDF worker and
-pinned PDFium library for macOS arm64 and glibc Linux x64 and arm64.
-`bun run build:go` verifies the PDFium download's SHA-256.
-
-```sh
-bun run build
-bun run start
-bun run test:go
-```
+See [source development](../CONTRIBUTING.md) for prerequisites and starting both runtimes.
+`bun run build:go` builds the processor and PDF worker and verifies the PDFium download's SHA-256.
+`bun run test:go` runs Go race tests and vet, then the Bun integration tests for the processor.
 
 The Bun supervisor starts `document-extraction` on private loopback with a
 capability token and restarts it after process loss. The Go tests cover
@@ -68,7 +61,6 @@ extraction limit. HTTP/2 uses bounded receive windows when negotiated.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `GO_PROCESSOR_BINARY` | `backend-go/bin/document-extraction` | Override the processor binary path. |
-| `GO_MODEL_CONCURRENCY` | `EXTRACTION_MAX_CONCURRENCY`, or 96 | Maximum concurrent model HTTP calls, from 1 to 4096. The Bun installation configuration resolves this value before launching the processor. |
 | `GO_PDF_WORKERS` | CPUs, capped by one quarter of RAM at 384 MiB/worker | Concurrent rendering processes. |
 | `GO_PDF_WORKER_DOCUMENTS` | 128 | PDFium worker operation recycling threshold; the RSS threshold still applies. |
 | `GO_PDF_WORKER_BINARY` | `document-extraction-pdf` beside the processor | Override the PDFium worker binary. |
@@ -77,45 +69,16 @@ extraction limit. HTTP/2 uses bounded receive windows when negotiated.
 | `GO_PREPARED_ARTIFACT_MIB` | Quarter of free disk, 96–4096 MiB | Global prepared-artifact byte allowance. |
 | `GO_PDF_PREPARATION_WORKERS` | 4 | Concurrent PDF materialization processes. |
 
-Bun sets defaults from host resources. Standalone Go defaults to
+See [upload and extraction settings](../docs/configuration.md#uploads-and-extraction) for model concurrency and local permits. Bun sets defaults from host resources. Standalone Go defaults to
 512 MiB of response credit and 1024 MiB of artifact credit. Bun's local
 preparation limit is configured separately through
 `MODEL_PREPARATION_MAX_BYTES`.
 
 ## Benchmarks
 
-`bun run benchmark:loopback-saturation` runs HTTP uploads, the real PDF path,
-a simulated provider and durable completion checks. The
-[backend documentation](../backend/README.md#benchmarks) lists its controls.
-Reports preserve results from the
+See [performance checks](../docs/performance.md#benchmarks) for the current
+loopback workload and profiling commands. Historical comparisons cover the
 [Bun-to-Go migration](BENCHMARKS.md),
-[stage and resource-ordering work](STAGE-BENCHMARKS.md),
+[stage capacity and PDF encoding](STAGE-BENCHMARKS.md),
 [Source views](SOURCE-VIEW-BENCHMARKS.md) and
 [rendering overlap](OPTIMIZATION-BENCHMARKS.md).
-
-## PDFium rendering verification
-
-Matched runs on one six-vCPU, 11.4 GiB host compare `main` (PDF.js with the fast
-encoder and overlap) with PDFium rendering and the reduced adapter round trips.
-Both use the same harness, `rendered-pages` mode, 96 local/model permits, six
-renderers, 24 submitters, backlog 192, a 40-second window with a ten-second warm-up
-and a zero-delay simulated provider. `LOOPBACK_BENCH_FIXTURE=scan` replaces each
-vector page with a 200 DPI grayscale JPEG, as a scanner produces.
-
-| Fixture and scenario | PDF.js Documents/s | PDFium Documents/s | Change |
-| --- | ---: | ---: | ---: |
-| Vector, explicit Template | 17.60 | 44.90 | 2.6× |
-| Vector, split + automatic Template | 27.93 | 56.43 | 2.0× |
-| Scanned, explicit Template | 2.42 | 16.88 | 7.0× |
-| Scanned, split + automatic Template | 2.13 | 26.46 | 12.4× |
-
-Every accepted Document completed, with no network errors or unexpected
-observations. Peak process-tree RSS fell from 2.3 GiB to 1.4–1.6 GiB. These are
-single runs on a shared host, not confidence intervals; the four-fold scan gains are
-well outside run-to-run variation, the vector gains less so. Rendered pixels differ
-from PDF.js: check extraction accuracy on a representative corpus before relying on
-these numbers in production.
-
-`bun backend-go/benchmarks/profile-pdf.ts <fixture.pdf>` profiles one warm renderer.
-On the same host it measured 27 pages/s for the vector benchmark page, 13 for the
-scanned page, 61 for JBIG2 and 42 for a large page, against 2.4–9.5 for PDF.js.
