@@ -79,3 +79,87 @@ test("a recurring task cancels after failed renewals and another machine repeats
     await first.stop();
   }
 });
+
+test("a productive pass runs again promptly and an idle pass waits for the interval", async () => {
+  const release = "scheduled-repeat-test";
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin: db } = database;
+  const machineId = crypto.randomUUID();
+  const name = "productive-sweep";
+  const productivePasses = 3;
+  const finished = Promise.withResolvers<void>();
+  let runs = 0;
+  await createPostgresMachineRegistry(db).register({ id: machineId, release, address: "localhost" });
+
+  // Neither the poll nor the interval elapses during the test, so only the outcome can repeat the task.
+  const scheduler = await startLocalScheduledTasks({
+    db, machineId, leaseMs: 30_000, renewalMs: 10_000, pollMs: 60_000,
+    tasks: [{ name, intervalMs: 60_000, async run() {
+      runs += 1;
+
+      if (runs > productivePasses) finished.resolve();
+
+      return { moreWork: runs <= productivePasses };
+    } }],
+  });
+
+  try {
+    const started = performance.now();
+    await scheduler.wake(name);
+    await finished.promise;
+    expect(performance.now() - started).toBeLessThan(5_000);
+    await Bun.sleep(300);
+    expect(runs).toBe(productivePasses + 1);
+
+    const settled = await db.get<{ delay_ms: number }>(
+      "SELECT (EXTRACT(epoch FROM next_run_at - clock_timestamp()) * 1000)::double precision AS delay_ms FROM scheduled_tasks WHERE name = $1", name,
+    );
+
+    expect(settled?.delay_ms).toBeGreaterThan(50_000);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("a pass that loses its lease cannot reschedule itself as productive", async () => {
+  const release = "scheduled-expired-repeat-test";
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { admin: db } = database;
+  const machineId = crypto.randomUUID();
+  const name = "expired-sweep";
+  const returned = Promise.withResolvers<void>();
+  let runs = 0;
+  await createPostgresMachineRegistry(db).register({ id: machineId, release, address: "localhost" });
+  await db.run(`
+    CREATE FUNCTION reject_scheduled_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.claim_token = OLD.claim_token AND NEW.claim_expires_at > OLD.claim_expires_at THEN
+        RAISE EXCEPTION 'Fixture renewal failed';
+      END IF;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER reject_scheduled_renewal BEFORE UPDATE ON scheduled_tasks
+      FOR EACH ROW EXECUTE FUNCTION reject_scheduled_renewal();
+  `);
+
+  const scheduler = await startLocalScheduledTasks({
+    db, machineId, leaseMs: 600, renewalMs: 100, pollMs: 60_000,
+    tasks: [{ name, intervalMs: 60_000, async run(_runItem, signal) {
+      runs += 1;
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      queueMicrotask(returned.resolve);
+
+      return { moreWork: true };
+    } }],
+  });
+
+  try {
+    await scheduler.wake(name);
+    await returned.promise;
+    await Bun.sleep(300);
+    expect(runs).toBe(1);
+    expect(await db.get("SELECT last_finished_at FROM scheduled_tasks WHERE name = $1", name)).toEqual({ last_finished_at: null });
+  } finally {
+    await scheduler.stop();
+  }
+});

@@ -100,14 +100,25 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
         input.jobId, input.sourceFileKey,
       ) > 0),
     linkSubmittedSourceObject: (objectKey: string) => transaction((db) => linkPreparedSourceObject(db, objectKey)),
-    listRetainedTerminalSourceFiles: (input: { failedBefore: string; limit?: number }) =>
+    /** `exclude` lets a sweep advance past Sources it already attempted or is backing off. */
+    listRetainedTerminalSourceFiles: (input: {
+      failedBefore: string; limit?: number; exclude?: ReadonlyArray<{ jobId: string; sourceFileKey: string }>;
+    }) =>
       read(async (db) => {
         const limit = input.limit ?? 1_000;
+        const exclude = input.exclude ?? [];
+        const excludedJobs = exclude.map(({ jobId }) => jobId);
+        const excludedKeys = exclude.map(({ sourceFileKey }) => sourceFileKey);
+
+        const included = (job: string, key: string, first: number) => `NOT EXISTS (
+          SELECT 1 FROM unnest($${first}::text[], $${first + 1}::text[]) AS excluded(job_id, source_file_key)
+          WHERE excluded.job_id = ${job} AND excluded.source_file_key = ${key})`;
 
         const deleted = await db.all<LocalRetainedTerminalSourceFile>(
           `SELECT job_id, source_file_key, retained_key AS retained_object_key FROM source_file_deletion_intents
-           WHERE ${SOURCE_CLEANUP_DUE} ORDER BY job_id, source_file_key LIMIT $1`,
-          limit,
+           WHERE ${SOURCE_CLEANUP_DUE} AND ${included("job_id", "source_file_key", 2)}
+           ORDER BY job_id, source_file_key LIMIT $1`,
+          limit, excludedJobs, excludedKeys,
         );
 
         if (deleted.length === limit) return deleted;
@@ -118,8 +129,8 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
            WHERE s.deleted_at IS NULL AND (
              (s.retained = 0 AND (j.status = 'completed' OR (j.status = 'failed' AND j.updated_at <= $1)))
              OR (s.retained_key IS NOT NULL AND j.status IN ('completed', 'failed'))
-           ) ORDER BY j.updated_at, j.id LIMIT $2`,
-          input.failedBefore, limit - deleted.length,
+           ) AND ${included("j.id", "s.key", 3)} ORDER BY j.updated_at, j.id LIMIT $2`,
+          input.failedBefore, limit - deleted.length, excludedJobs, excludedKeys,
         );
 
         const packets = await db.all<LocalRetainedTerminalSourceFile>(
@@ -127,8 +138,9 @@ export function createPostgresSourceRecordStore(workspace: ReturnType<typeof bin
            JOIN document_packets p ON (p.workspace_id, p.id) = (s.workspace_id, s.job_id)
            WHERE s.deleted_at IS NULL AND p.status IN ('processing_children', 'completed', 'failed')
              AND ((s.retained = 0 AND (p.status <> 'failed' OR p.updated_at <= $1)) OR s.retained_key IS NOT NULL)
+             AND ${included("p.id", "s.key", 3)}
            ORDER BY p.updated_at LIMIT $2`,
-          input.failedBefore, limit - deleted.length - terminal.length,
+          input.failedBefore, limit - deleted.length - terminal.length, excludedJobs, excludedKeys,
         );
 
         return [...deleted, ...terminal, ...packets];

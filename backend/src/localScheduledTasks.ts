@@ -1,4 +1,4 @@
-import type { RunScheduledItem } from "./scheduledTaskItem";
+import type { RunScheduledItem, ScheduledTaskOutcome } from "./scheduledTaskItem";
 import type { PostgresDatabase } from "./postgresConnection";
 
 type Task = {
@@ -6,7 +6,7 @@ type Task = {
   /** Configured tasks have no default row and advance their own next_run_at. */
   intervalMs: number | null;
   available?(): Promise<boolean>;
-  run(item: RunScheduledItem, signal: AbortSignal): Promise<void>;
+  run(item: RunScheduledItem, signal: AbortSignal): Promise<ScheduledTaskOutcome | void>;
 };
 
 type TaskClaim = { name: string; claim_token: string; remaining_ms: number };
@@ -46,6 +46,7 @@ export async function startLocalScheduledTasks({
   let polling: Promise<void> | undefined;
   let renewing: Promise<void> | undefined;
   let wakeup: ReturnType<typeof setTimeout> | undefined;
+  let pollRequested = false;
 
   async function settle(claim: TaskClaim, delay: number | null, succeeded: boolean) {
     await db.run(
@@ -148,12 +149,21 @@ export async function startLocalScheduledTasks({
 
       armWatchdog();
 
+      let repeat = false;
+
       const work = Promise.resolve().then(() => {
         abort.signal.throwIfAborted();
 
         return task.run(itemRunner(claim, abort.signal), abort.signal);
       })
-        .then(() => settle(claim, abort.signal.aborted ? null : task.intervalMs, task.intervalMs !== null && !abort.signal.aborted))
+        .then(async (outcome) => {
+          const completed = task.intervalMs !== null && !abort.signal.aborted;
+
+          // A productive pass with work left becomes due now and is claimed again
+          // through the lease, so other machines and tasks still interleave.
+          repeat = completed && outcome?.moreWork === true;
+          await settle(claim, abort.signal.aborted ? null : repeat ? 0 : task.intervalMs, completed);
+        })
         .catch(async (error) => {
           if (!abort.signal.aborted) console.warn(`Scheduled task ${claim.name} failed`, error);
           await settle(claim, abort.signal.aborted || task.intervalMs === null ? null : Math.min(task.intervalMs, 30_000), false);
@@ -162,6 +172,8 @@ export async function startLocalScheduledTasks({
         .finally(() => {
           clearTimeout(watchdog);
           active.delete(claim.name);
+
+          if (repeat) requestPoll();
         });
 
       active.set(claim.name, {
@@ -184,9 +196,21 @@ export async function startLocalScheduledTasks({
     wakeup = setTimeout(() => {
       polling = poll().catch((error) => console.warn("Scheduled task claim failed", error)).finally(() => {
         polling = undefined;
-        arm(pollMs * (0.75 + Math.random() * 0.5));
+        const requested = pollRequested;
+        pollRequested = false;
+        arm(requested ? 0 : pollMs * (0.75 + Math.random() * 0.5));
       });
     }, delay);
+  }
+
+  function requestPoll() {
+    if (stopped) return;
+
+    if (polling) pollRequested = true;
+    else {
+      clearTimeout(wakeup);
+      arm(0);
+    }
   }
 
   const renewal = setInterval(() => {

@@ -4,7 +4,7 @@ import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments, read
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { addMetrics, emptyMetrics } from "./workspaceCostProjection";
 import type { CostListQuery } from "./workspaceCostQueries";
-import type { createWorkspaceModelCostStore } from "./workspaceModelCosts";
+import { readPostgresSearchCosts } from "./workspaceModelCosts";
 
 type Position = { id: string; value: number | string };
 
@@ -64,13 +64,22 @@ async function bucketRows(db: PostgresDatabase, range: CostRange) {
   });
 }
 
+/**
+ * Projected figures lag behind receipts and Documents by the uploads still waiting
+ * in `cost_dirty`. `pendingUploads` reports that lag; `updating` is true while any wait.
+ */
 async function projectionState(db: PostgresDatabase) {
-  const row = await db.get<{ earliest: string | null; updating: boolean }>(
+  const row = await db.get<{ earliest: string | null; pending: number }>(
     `SELECT (SELECT created_at FROM cost_uploads ORDER BY created_at, id LIMIT 1) AS earliest,
-      EXISTS(SELECT 1 FROM cost_dirty) AS updating`,
+      (SELECT COUNT(*)::integer FROM cost_dirty) AS pending`,
   );
 
-  return { earliest: row?.earliest ?? null, updating: row?.updating ?? false, historyBuilding: false, generatedAt: new Date().toISOString() };
+  const pendingUploads = row?.pending ?? 0;
+
+  return {
+    earliest: row?.earliest ?? null, updating: pendingUploads > 0, pendingUploads, historyBuilding: false,
+    generatedAt: new Date().toISOString(),
+  };
 }
 
 async function readCandidates(db: PostgresDatabase, query: CostListQuery, position: Position | null, limit: number) {
@@ -102,10 +111,7 @@ async function readCandidates(db: PostgresDatabase, query: CostListQuery, positi
   );
 }
 
-export function createPostgresWorkspaceCostStore(
-  workspace: ReturnType<typeof bindPostgresWorkspace>,
-  readSearchCosts: ReturnType<typeof createWorkspaceModelCostStore>["readSearchCosts"],
-) {
+export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
@@ -113,10 +119,16 @@ export function createPostgresWorkspaceCostStore(
   const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
     workspace.read((client) => work(postgresDatabase(client)));
 
+  const readSnapshot = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.readSnapshot((client) => work(postgresDatabase(client)));
+
   return {
     processCostUpdates: (maximum?: number, budgetMs?: number) =>
       transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
-    getCostOverview: (range: CostRange) => read(async (db) => {
+    // Metadata, buckets, quotas, samples and search receipts share one snapshot, so a
+    // concurrent refresh is either wholly visible or not at all. Search spend comes from
+    // receipts and is never part of `totals`; projected totals may still lag by `pendingUploads`.
+    getCostOverview: (range: CostRange) => readSnapshot(async (db) => {
       const metadata = await projectionState(db);
       const buckets = await bucketRows(db, range);
       const totals = buckets.reduce((sum, bucket) => addMetrics(sum, bucket), emptyMetrics());
@@ -162,16 +174,10 @@ export function createPostgresWorkspaceCostStore(
         weight: (counts.get(row.bucket) ?? 0) / (quotas.get(row.bucket) ?? 1),
       }));
 
-      return { ...metadata, range, totals, previous, buckets, samples,
-        sampled: samples.length < totals.fullyCostedDocuments };
-    }).then(async (overview) => {
-      const previous = overview.previous ? {
-        ...range,
-        start: new Date(2 * Date.parse(range.start) - Date.parse(range.end)).toISOString(),
-        end: range.start,
-      } : null;
+      const searchCosts = await readPostgresSearchCosts(db, range, previous ? previousRange : null);
 
-      return { ...overview, ...await readSearchCosts(range, previous) };
+      return { ...metadata, range, totals, previous, buckets, samples,
+        sampled: samples.length < totals.fullyCostedDocuments, ...searchCosts };
     }),
     listCostUploads: (query: CostListQuery) => read(async (db) => {
       const position = readCursor(query);
