@@ -1,37 +1,15 @@
+import { createProductAuth, createSignedInUser } from "./testing/localAuthTestClient";
 import { testProductQueries } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
-import { createLocalAuth } from "./localAuth";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
-import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("Workspace deletion drains admitted product work and rejects new product HTTP requests", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-operation-coordination-"));
-  const database = testProductDatabase(stateDirectory);
-  const verificationLinks: string[] = [];
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: {
-      capture: async (message) => {
-        const link = message.text.match(/https?:\/\/\S+/)?.[0];
-
-        if (link) verificationLinks.push(link);
-      },
-    },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, auth, verificationLinks, workspaceControl } = await createProductAuth("document-extraction-operation-coordination-");
   const originalAssertWorkspaceDeletion = workspaceControl.assertWorkspaceDeletion;
   let deletionPolicyChecked: () => void = () => {};
 
@@ -76,33 +54,17 @@ test("Workspace deletion drains admitted product work and rejects new product HT
   });
 
   try {
-    await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
-    await application(new Request(verificationLinks[0]!, { redirect: "manual" }));
-
-    const signIn = await application(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
-
-    const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
-    const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
+    const { cookie, session } = await createSignedInUser({
+      application, auth, verificationLinks, name: "Ada Lovelace", email: "ada@example.com",
+    });
 
     const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
-      userId: session!.id,
-      userName: session!.name,
+      userId: session.id,
+      userName: session.name,
     }))[0]!;
 
     await configureTestWorkspace({ stateDirectory, workspaceId: deletedWorkspace.id });
-    await workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
+    await workspaceControl.createWorkspace({ userId: session.id, name: "Remaining Workspace" });
     const headers = { cookie, "x-workspace-id": deletedWorkspace.id };
     const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
     await productStore.createTemplate({
@@ -169,7 +131,6 @@ test("Workspace deletion drains admitted product work and rejects new product HT
     expect(s3.objects.size).toBe(0);
   } finally {
     releaseSourceWrite();
-    await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 

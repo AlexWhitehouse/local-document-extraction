@@ -4,7 +4,6 @@ import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceCo
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations, type EvaluationDocumentSourceAccess } from "./localEvaluations";
 import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -24,16 +23,6 @@ afterEach(async () => {
 });
 
 const fields = [{ id: "total", name: "Total", description: "Invoice total", data_type: "number" as const }];
-
-const deferred = () => {
-  let resolve!: () => void;
-
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-
-  return { promise, resolve };
-};
 
 const candidates = (count = 2, revision = 0) =>
   Array.from({ length: count }, (_, index) => ({
@@ -109,7 +98,7 @@ async function fixture(
   { actionIdleMs, ...options }: Partial<Parameters<typeof createLocalEvaluations>[0]> & { actionIdleMs?: number } = {},
   { sequentialQueue = false } = {},
 ) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-batch-test-"));
+  const stateDirectory = await createTestProductDirectory("evaluation-batch-test-");
   const database = testProductDatabase(stateDirectory);
   await database.admin.run(`INSERT INTO "user" (id, name, email, "emailVerified") VALUES ('user', 'User', 'user@example.test', true)`);
   await database.admin.run(`INSERT INTO workspaces (id, name, created_at, created_by_user_id) VALUES ('workspace', 'Workspace', '', 'user')`);
@@ -270,7 +259,7 @@ test("setup exposes the shared queue's document concurrency as staging pace", as
 });
 
 test("a saved document runs from a private working copy that is removed when its pairs settle", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   const sources: number[][] = [];
 
   const f = await fixture({
@@ -346,7 +335,7 @@ test("deletion while the working copy is prepared rejects the request and remove
     },
   });
 
-  const hold = deferred();
+  const hold = Promise.withResolvers<void>();
   f.docs.holdCopies(hold.promise);
   const pending = f.saved();
   await Bun.sleep(10);
@@ -432,7 +421,7 @@ test("deletion during a retry delay stops further attempts", async () => {
 });
 
 test("a call already dispatched when the entry is deleted still delivers its success", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   let calls = 0;
 
   const f = await fixture({
@@ -459,7 +448,7 @@ test("a call already dispatched when the entry is deleted still delivers its suc
 });
 
 test("pair ownership separates document instances and survives edits and lost streams", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   let calls = 0;
 
   const f = await fixture({
@@ -550,7 +539,7 @@ test("unknown, foreign-evaluation and released actions expire explicitly", async
 });
 
 test("an open operation keeps its action alive past the idle release", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
 
   const f = await fixture({
     actionIdleMs: 20,

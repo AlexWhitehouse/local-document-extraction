@@ -7,9 +7,6 @@ import { bindPostgresWorkspace } from "./postgresConnection";
 import { afterEach, expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, type JsonObject } from "../../shared/json";
@@ -57,12 +54,10 @@ async function harness({
   role = "owner",
 }: { installationBucketEnabled?: boolean; role?: LocalWorkspace["role"] } = {}) {
   const installationS3 = fakeBucket();
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-move-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("workspace-source-move-");
   const workspace = workspaceFixture({ id: WORKSPACE_ID, max_source_file_bytes: 1024 * 1024, role });
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
 
   await withStore(registry, async (store) =>
@@ -105,7 +100,6 @@ async function harness({
     originalRetentionEnabled: installationBucketEnabled,
     workspaceOverridesEnabled: true,
   };
-
 
   const sourceObjects = createLocalRetainedSourceObjects({
     manifest,

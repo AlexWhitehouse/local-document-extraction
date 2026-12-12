@@ -3,28 +3,15 @@ import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, crea
 import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const cleanup: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-});
 
 const at = (minute: number) => `2026-10-02T12:${String(minute).padStart(2, "0")}:00.000Z`;
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"), ["workspace"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-job-retry-", ["workspace"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
 
-  cleanup.push(async () => {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  });
   await store.createTemplate({
     templateId: "invoice",
     name: "Invoice",

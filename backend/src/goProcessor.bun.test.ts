@@ -8,7 +8,6 @@ import { createPdfSourceFilePageCounter } from "./lib/sourceFilePageCount";
 import { expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { chmod, rm, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
@@ -45,7 +44,7 @@ async function fixture(
       createSourceFiles?: (stateDirectory: string) => LocalSourceFileStore;
     } = {},
 ) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-test-"), ["workspace_go"]);
+  const stateDirectory = await createTestProductDirectory("go-processor-test-", ["workspace_go"]);
   const workspaceId = "workspace_go";
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const sourceFiles = createSourceFiles(stateDirectory);
@@ -576,7 +575,7 @@ test.each([
 ])("Go processor receives '$forwarded' with model=$model and extraction=$extraction", async ({
   model, extraction, forwarded, relaunch,
 }) => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "go-processor-capacity-"));
+  const stateDirectory = await createTestProductDirectory("go-processor-capacity-");
   const wrapper = join(stateDirectory, "record-capacity");
   const recorded = join(stateDirectory, "scratch", "active", "go", "model-concurrency");
 
@@ -635,7 +634,7 @@ exec "$(dirname "$0")/processor"
 });
 
 test("a processor announcing another bridge version fails startup clearly", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "stale-go-processor-"));
+  const stateDirectory = await createTestProductDirectory("stale-go-processor-");
   const binary = join(stateDirectory, "stale-processor");
 
   try {
@@ -650,7 +649,7 @@ test("a processor announcing another bridge version fails startup clearly", asyn
 });
 
 test("a missing processor fails startup clearly without selecting another engine", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "missing-go-processor-"));
+  const stateDirectory = await createTestProductDirectory("missing-go-processor-");
 
   try {
     await expect(startGoProcessor({ ...processorConfiguration, binary: join(stateDirectory, "missing-binary") }, {

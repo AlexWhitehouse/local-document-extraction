@@ -1,14 +1,11 @@
-import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createWorkspaceRequestAdapter } from "../../frontend/src/features/workspaces/workspaceRequestAdapter.js";
 
-import { createLocalAuth } from "./localAuth";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { installationPostgresMigrations } from "./localPostgresMigrations";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
@@ -23,28 +20,10 @@ import { createMcpOperationStore } from "./mcp/operations";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase, withWorkspaceTransaction } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
-import { createFetchRequest } from "./testing/localAuthTestClient";
+import { createProductAuth, createSignedInUser, createFetchRequest } from "./testing/localAuthTestClient";
 
 test("Workspace erasure through the adapter rejects a Template POST authorized on another runtime and leaves no rows", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-workspace-delete-"));
-  const database = testProductDatabase(stateDirectory);
-  const verificationLinks: string[] = [];
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: {
-      capture: async (message) => {
-        const link = message.text.match(/https?:\/\/\S+/)?.[0];
-
-        if (link) verificationLinks.push(link);
-      },
-    },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, auth, verificationLinks, workspaceControl, database } = await createProductAuth("document-extraction-workspace-delete-");
   const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
 
   const productAnalytics = createLocalProductAnalytics({
@@ -70,26 +49,11 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
     workspaceDeletion,
   });
 
-  await application(
-    new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-    }),
-  );
-  await application(new Request(verificationLinks[0]!, { redirect: "manual" }));
+  const { cookie, session } = await createSignedInUser({
+    application, auth, verificationLinks, name: "Ada Lovelace", email: "ada@example.com",
+  });
 
-  const signIn = await application(
-    new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
-    }),
-  );
-
-  const cookie = signIn.headers.get("set-cookie")?.split(";", 1)[0]!;
-  const session = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie } }));
-  const doomedWorkspace = (await workspaceControl.listAcceptedWorkspaces({ userId: session!.id }))[0]!;
+  const doomedWorkspace = (await workspaceControl.listAcceptedWorkspaces({ userId: session.id }))[0]!;
   const adapter = createWorkspaceRequestAdapter({ request: createFetchRequest(application, cookie) });
 
   await expect(adapter.deleteWorkspace(doomedWorkspace.id)).rejects.toMatchObject({
@@ -97,18 +61,18 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
     status: 409,
   });
 
-  const remaining = await workspaceControl.createWorkspace({ userId: session!.id, name: "Remaining Workspace" });
-  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session!.id })).api_key;
+  const remaining = await workspaceControl.createWorkspace({ userId: session.id, name: "Remaining Workspace" });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: doomedWorkspace.id, userId: session.id })).api_key;
 
   const invitation = await workspaceControl.createInvitation({
     workspaceId: doomedWorkspace.id,
-    inviterUserId: session!.id,
+    inviterUserId: session.id,
     email: "grace@example.com",
   });
 
   await workspaceControl.recordInvitationEmailAttempt({
     id: "retained_attempt", workspace_id: doomedWorkspace.id, invitation_id: invitation.id,
-    actor_user_id: session!.id, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString(),
+    actor_user_id: session.id, trigger: "create", outcome: "captured", attempted_at: new Date().toISOString(),
   });
   const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: doomedWorkspace.id });
   await productStore.createTemplate({
@@ -136,7 +100,7 @@ test("Workspace erasure through the adapter rejects a Template POST authorized o
     fieldCount: 1,
   });
   await productAnalytics.flush();
-  const userId = session!.id;
+  const userId = session.id;
   const workspaceId = doomedWorkspace.id;
   await database.admin.run(`INSERT INTO mcp_grants
     (id, user_id, client_id, client_name, workspace_id, scopes_json, query_hash, created_at, expires_at)

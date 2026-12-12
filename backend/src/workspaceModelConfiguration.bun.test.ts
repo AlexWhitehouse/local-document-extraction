@@ -5,8 +5,6 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 import {
   workspaceModelForRole,
@@ -18,7 +16,7 @@ import {
 const directories: string[] = [];
 
 const temporaryState = async () => {
-  const directory = await createTestProductDirectory(join(tmpdir(), "workspace-model-test-"), ["workspace_a"]);
+  const directory = await createTestProductDirectory("workspace-model-test-", ["workspace_a"]);
   directories.push(directory);
 
   return directory;

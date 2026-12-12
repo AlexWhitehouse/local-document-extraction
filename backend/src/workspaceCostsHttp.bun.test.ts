@@ -4,8 +4,6 @@ import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./te
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import type { LocalAuth } from "./localAuth";
 
@@ -18,7 +16,7 @@ afterEach(() => {
 const dates = "start=2026-01-01&end=2027-01-01&unit=day";
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "costs-http-"));
+  const stateDirectory = await createTestProductDirectory("costs-http-");
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.push(() => {
     registry.closeAll();

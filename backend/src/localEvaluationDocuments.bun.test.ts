@@ -1,7 +1,7 @@
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { createLocalSourceObjectCleanup } from "./localSourceObjectCleanup";
-import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { createLocalWorkspaceProductStoreRegistry } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
 import { bindPostgresWorkspace } from "./postgresConnection";
@@ -10,21 +10,18 @@ import { jsonArray, jsonText } from "./testing/jsonFixture";
 import { isNumber, isString, type JsonValue } from "../../shared/json";
 import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
 
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
-import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalEvaluationDocuments } from "./localEvaluationDocuments";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
-import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
-import { createSignedInUser } from "./testing/localAuthTestClient";
+import { createProductAuth, createSignedInUser } from "./testing/localAuthTestClient";
 
 function evaluationDocument(value: JsonValue | undefined) {
   const document = jsonTextFields(value, "id", "name");
@@ -40,12 +37,6 @@ async function readDocumentResponse(response: Response) {
 
   return { ...payload, document: evaluationDocument(payload.document), reference: payload.reference };
 }
-
-const cleanups: Array<() => void | Promise<void>> = [];
-
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
 
 const ORIGIN = "http://127.0.0.1:8787";
 
@@ -72,28 +63,8 @@ type Change = {
 };
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-documents-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = testProductDatabase(stateDirectory);
-  const verificationLinks: string[] = [];
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: ORIGIN,
-    pool: database.pool,
-    mailSink: {
-      capture: async (message) => {
-        const link = message.text.match(/https?:\/\/\S+/)?.[0];
-
-        if (link) verificationLinks.push(link);
-      },
-    },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, auth, verificationLinks, workspaceControl, database } = await createProductAuth("evaluation-documents-");
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(productStoreRegistry.closeAll);
   const operations = createLocalWorkspaceProductOperations();
   const { files: sourceFileStore, configuration, s3 } = createTestSourceStorage(stateDirectory);
   const manifest = createLocalSourceObjectManifest(database);

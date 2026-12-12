@@ -7,30 +7,19 @@ import { readObjectResponse, readJobAdmission } from "./testing/responseFixture"
 
 import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
-import { createLocalAuth } from "./localAuth";
 import type { LocalSourceStorageConfiguration } from "./localConfiguration";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
-import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
-import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
+import { createProductAuth, createSignedInUser, createFetchRequest } from "./testing/localAuthTestClient";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
 const RETAIN_ORIGINALS: LocalSourceStorageConfiguration = { originalRetentionEnabled: true, workspaceOverridesEnabled: false };
-
-const cleanups: Array<() => void | Promise<void>> = [];
-
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
 
 type Workspace = ReturnType<typeof workspaceFixture>;
 
@@ -41,8 +30,7 @@ async function apiKeyHarness({
   sourceStorage?: LocalSourceStorageConfiguration;
   sourceRetentionDisabled?: boolean;
 } = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-files-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("retained-source-files-");
 
   const workspaces = new Map<string, Workspace>(
     Object.entries({
@@ -62,7 +50,6 @@ async function apiKeyHarness({
   );
 
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
 
   for (const workspace of workspaces.values()) {
     await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
@@ -239,26 +226,7 @@ test("processing completion and the terminal sweep keep retained originals; Docu
 });
 
 test("Workspace owners and admins control source retention through the session-only settings route", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-settings-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
-  const database = testProductDatabase(stateDirectory);
-  const verificationLinks: string[] = [];
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: {
-      capture: async (message) => {
-        const link = message.text.match(/https?:\/\/\S+/)?.[0];
-
-        if (link) verificationLinks.push(link);
-      },
-    },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, auth, verificationLinks, workspaceControl } = await createProductAuth("retained-source-settings-");
 
   const build = (sourceStorage?: LocalSourceStorageConfiguration) =>
     createLocalApplication({

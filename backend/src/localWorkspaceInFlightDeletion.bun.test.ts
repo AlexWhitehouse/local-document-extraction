@@ -2,8 +2,6 @@ import { createTestProductDirectory, testProductDatabase, testProductQueries } f
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalProductAnalytics, LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
@@ -14,7 +12,7 @@ import { createConfiguredTestProductStore as createLocalWorkspaceProductStore } 
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 
 test("Workspace deletion aborts and drains in-flight extraction before hard erasure", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-in-flight-delete-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-in-flight-delete-");
   const database = testProductDatabase(stateDirectory);
   const userId = "owner";
   const workspaceControl = createLocalWorkspaceControl(database);

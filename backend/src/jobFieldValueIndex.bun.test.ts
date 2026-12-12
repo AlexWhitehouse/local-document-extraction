@@ -3,10 +3,6 @@ import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, crea
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import type { JsonValue } from "../../shared/json";
 import { indexedFieldValue, readPostgresSearchCatalog } from "./jobFieldValueIndex";
 import type { FieldDefinition } from "./lib/types";
@@ -67,17 +63,12 @@ async function seedCompletedJob(
 }
 
 async function withWorkspaceStore(run: (store: LocalWorkspaceProductStore, databasePath: TestProductLocation) => void | Promise<void>) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-field-index-"), ["workspace"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-field-index-", ["workspace"]);
   const databasePath = { stateDirectory, workspaceId: "workspace" };
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
 
-  try {
-    await store.createTemplate({ templateId: "tpl", name: "Invoices", description: null, fields: FIELDS, createdAt: "2026-03-01T00:00:00.000Z" });
-    await run(store, databasePath);
-  } finally {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  await store.createTemplate({ templateId: "tpl", name: "Invoices", description: null, fields: FIELDS, createdAt: "2026-03-01T00:00:00.000Z" });
+  await run(store, databasePath);
 }
 
 async function indexRows(databasePath: TestProductLocation): Promise<IndexRow[]> {

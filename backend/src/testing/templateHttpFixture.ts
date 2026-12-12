@@ -1,7 +1,6 @@
 import { createTestSourceStorage } from "./installationSourceFilesFixture";
 import { onFixtureTestFinished } from "./fixtureTest";
 import { readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestLocalApplication as createLocalApplication } from "./localApplicationFixture";
 import type { LocalAuth } from "../localAuth";
@@ -29,7 +28,7 @@ export async function createTemplateHttpFixture(options: {
   workspaceControl?: Pick<LocalWorkspaceControl, "hasPendingStarterTemplateBootstrap">;
 }) {
   const cleanup = new AsyncDisposableStack();
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-http-"));
+  const stateDirectory = await createTestProductDirectory("template-http-");
   onFixtureTestFinished(() => cleanup.disposeAsync());
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   cleanup.defer(registry.closeAll);

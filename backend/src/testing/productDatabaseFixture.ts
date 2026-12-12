@@ -1,4 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { onFixtureTestFinished } from "./fixtureTest";
 import { createLocalWorkspaceProductStoreRegistry as createRegistry } from "../localWorkspaceProductStoreRegistry";
@@ -25,7 +27,7 @@ export function registerTestProductDatabase(stateDirectory: string, database: Te
 export async function createTestProductDirectory(prefix: string, workspaceIds: readonly string[] = []) {
   const cleanup = new AsyncDisposableStack();
   onFixtureTestFinished(() => cleanup.disposeAsync());
-  const stateDirectory = await mkdtemp(prefix);
+  const stateDirectory = await mkdtemp(join(tmpdir(), prefix));
   cleanup.defer(() => rm(stateDirectory, { recursive: true, force: true }));
   const database = cleanup.use(await createTestControlDatabase());
   cleanup.defer(registerTestProductDatabase(stateDirectory, database));

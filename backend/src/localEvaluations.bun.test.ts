@@ -5,7 +5,6 @@ import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { readdirSync, rmSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLocalEvaluations } from "./localEvaluations";
 import { createPostgresEvaluationActions } from "./postgresEvaluationActions";
@@ -27,18 +26,8 @@ afterEach(async () => {
 
 const fields = [{ id: "total", name: "Total", description: "Invoice total", data_type: "number" as const }];
 
-const deferred = () => {
-  let resolve!: () => void;
-
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-
-  return { promise, resolve };
-};
-
 async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"), ["workspace"]);
+  const stateDirectory = await createTestProductDirectory("evaluation-test-", ["workspace"]);
   const productStoreRegistry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = productStoreRegistry.acquire({ workspaceId: "workspace" })!;
 
@@ -214,7 +203,7 @@ test("eight candidates share one Source and scheduler with Documents without per
     peak = 0,
     active = 0;
 
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
 
   const f = await fixture({
     extract: async (_env, _fields, source) => {
@@ -320,7 +309,7 @@ test("queue overflow rejects individual candidates and retry readmission settles
 });
 
 test("configuration snapshots survive retry; changed revision blocks future submissions", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   const seen: string[] = [];
 
   const f = await fixture({
@@ -452,7 +441,7 @@ test("failed deletion preserves success and recovery removes only orphan uploads
 });
 
 test("duplicate submission is rejected before a second upload and does not release the original reservation", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   let calls = 0;
 
   const f = await fixture({
@@ -475,7 +464,7 @@ test("duplicate submission is rejected before a second upload and does not relea
 });
 
 test("an expired Evaluation reservation can be replaced and the old owner cannot release it", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-reservations-"), ["workspace"]);
+  const stateDirectory = await createTestProductDirectory("evaluation-reservations-", ["workspace"]);
   const database = testProductDatabase(stateDirectory);
   const first = createPostgresEvaluationActions(database);
   const second = createPostgresEvaluationActions(database);
@@ -496,7 +485,7 @@ test("an expired Evaluation reservation can be replaced and the old owner cannot
 });
 
 test("real Bun streamed fetch disconnect discards queued candidates and cleans after active work", async () => {
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   let calls = 0;
   const backgroundWork = createLocalRuntimeBackgroundWork();
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, trackTransientWork: backgroundWork.track });
@@ -560,7 +549,7 @@ test("real Bun streamed fetch disconnect discards queued candidates and cleans a
 
 test("retry readmission failure is terminal and does not leak the shared Source", async () => {
   const queue = createLocalExtractionQueue({ maxConcurrent: 1, maxBuffered: 1 });
-  const gate = deferred();
+  const gate = Promise.withResolvers<void>();
   let calls = 0;
 
   const f = await fixture({

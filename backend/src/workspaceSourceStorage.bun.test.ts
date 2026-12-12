@@ -5,8 +5,6 @@ import { readJobAdmission, readObjectResponse } from "./testing/responseFixture"
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { isJsonObject, isString, type JsonObject } from "../../shared/json";
@@ -57,7 +55,7 @@ async function harness({
   probe?: (configuration: S3SourceStorageConfiguration) => Promise<void>;
 } = {}) {
   const installationS3 = fakeBucket();
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-source-storage-"));
+  const stateDirectory = await createTestProductDirectory("workspace-source-storage-");
 
   const workspace = workspaceFixture({
     id: WORKSPACE_ID,
