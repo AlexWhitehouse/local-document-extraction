@@ -221,7 +221,6 @@ export function useWorkspaceController({
     clearWorkspaceInvitations,
     dismissCreatedInvitation,
     listWorkspaceInvitations,
-    refreshWorkspaceInvitations,
   } = useWorkspaceInvitations({
     workspaceId: normalizedWorkspaceId,
     captureWorkspaceScope,
@@ -1033,7 +1032,7 @@ export function useWorkspaceController({
       refreshSelectedWorkspaceContext,
       dismissApiKey,
       dismissCreatedInvitation,
-      refreshWorkspaceInvitations,
+      refreshWorkspaceInvitations: listWorkspaceInvitations,
     },
   };
 }
