@@ -18,12 +18,6 @@ export function decodeCost<T extends CostUpload | CostDocument | CostMetrics>(ro
   return JSON.parse(row.data) as T;
 }
 
-export async function readPostgresCostUpload(db: PostgresDatabase, id: string) {
-  const row = await db.get<EncodedData>("SELECT data FROM cost_uploads WHERE id = $1", id);
-
-  return row ? decodeCost<CostUpload>(row) : null;
-}
-
 export async function readPostgresCostDocuments(db: PostgresDatabase, id: string) {
   const rows = await db.all<EncodedData>("SELECT data FROM cost_documents WHERE upload_id = $1 ORDER BY id", id);
 
@@ -58,7 +52,6 @@ const JOB = `SELECT j.id,j.source_name,j.source_mime_type,j.created_at,j.status,
   t.name AS template_name,s.page_count,r.source_pages,r.parent_packet_id FROM jobs j
   LEFT JOIN templates t ON (t.workspace_id,t.id)=(j.workspace_id,j.template_id) LEFT JOIN source_files s ON (s.workspace_id,s.job_id)=(j.workspace_id,j.id)
   LEFT JOIN document_routing r ON (r.workspace_id,r.job_id)=(j.workspace_id,j.id)`;
-
 
 const costLockKey = "hashtextextended(current_setting('app.workspace_id'), 11402)";
 
@@ -413,11 +406,10 @@ export type CostProjectionSweepSnapshot = {
  * stop later uploads or Workspaces. When some batch made progress and left work,
  * the sweep asks to run again promptly instead of waiting for its interval.
  */
-export function createPostgresCostProjectionSweep({
-  now = Date.now, batchSize = 50, batchBudgetMs = 250, retryBaseMs = 5_000, retryMaxMs = 5 * 60_000,
-}: { now?: () => number; batchSize?: number; batchBudgetMs?: number; retryBaseMs?: number; retryMaxMs?: number } = {}) {
-  const uploads = createMaintenanceBackoff<DirtyUpload>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
-  const workspaces = createMaintenanceBackoff<string>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
+export function createPostgresCostProjectionSweep({ now = Date.now, batchBudgetMs = 250 }: { now?: () => number; batchBudgetMs?: number } = {}) {
+  const retry = { baseMs: 5_000, maxMs: 5 * 60_000, now };
+  const uploads = createMaintenanceBackoff<DirtyUpload>(retry);
+  const workspaces = createMaintenanceBackoff<string>(retry);
   const counters: Omit<CostProjectionSweepSnapshot, "backingOff"> = { runs: 0, refreshed: 0, failures: 0, lastFailureAt: null };
 
   function countFailure() {
@@ -452,7 +444,7 @@ export function createPostgresCostProjectionSweep({
           const db = postgresDatabase(client);
 
           if (!await lockScheduledItem(db, id, claim)) return;
-          batch = await projectPostgresCostUpdates(db, { maximum: batchSize, budgetMs: batchBudgetMs, skip: uploads.waiting(id), signal });
+          batch = await projectPostgresCostUpdates(db, { maximum: 50, budgetMs: batchBudgetMs, skip: uploads.waiting(id), signal });
           signal.throwIfAborted();
         }));
 
