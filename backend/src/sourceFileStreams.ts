@@ -5,13 +5,14 @@ import { readableFromWeb } from "./localWebStream";
 
 export async function writeBoundedSourceStream(
   stream: ReadableStream<Uint8Array>, path: string, maxBytes: number, signal?: AbortSignal,
+  limitMessage = "Source exceeds its allowed byte size",
 ): Promise<number> {
   let size = 0;
 
   const limit = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       size += chunk.byteLength;
-      callback(size > maxBytes ? new Error("Source exceeds its allowed byte size") : null, chunk);
+      callback(size > maxBytes ? new Error(limitMessage) : null, chunk);
     },
   });
 

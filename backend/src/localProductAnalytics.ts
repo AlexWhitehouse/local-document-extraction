@@ -1,70 +1,31 @@
-type WorkspaceProductAnalyticsEventBase = {
-  workspaceId: string;
+type JobEvent = {
+  templateId: string;
+  templateVersion: number;
+  extractionJobId: string;
+  attempt: number;
+  sourceMimeType: string;
 };
 
-export type LocalWorkspaceProductAnalyticsEvent =
-  | (WorkspaceProductAnalyticsEventBase & { type: "workspace_invitation_email_sent" | "workspace_invitation_email_failed" | "workspace_invitation_email_rate_limited"; trigger: "create" | "resend"; provider: "local" | "cloudflare" })
-  | (WorkspaceProductAnalyticsEventBase & {
+export type LocalWorkspaceProductAnalyticsEvent = { workspaceId: string } & (
+  | {
+      type: "workspace_invitation_email_sent" | "workspace_invitation_email_failed" | "workspace_invitation_email_rate_limited";
+      trigger: "create" | "resend";
+      provider: "local" | "cloudflare";
+    }
+  | {
       type: "template_created" | "template_updated";
       templateId: string;
       templateVersion: number;
       status: string;
       fieldCount: number;
-    })
-  | (WorkspaceProductAnalyticsEventBase & {
-      type: "document_submitted";
-      templateId: string;
-      templateVersion: number;
-      extractionJobId: string;
-      status: "queued";
-      attempt: number;
-      sourceMimeType: string;
-      sourceByteSize: number;
-    })
-  | (WorkspaceProductAnalyticsEventBase & {
-      type: "extraction_completed";
-      templateId: string;
-      templateVersion: number;
-      extractionJobId: string;
-      status: "completed";
-      attempt: number;
-      sourceMimeType: string;
-      sourceByteSize: number;
-      modelName: string;
-      fieldCount: number;
-    })
-  | (WorkspaceProductAnalyticsEventBase & {
-      type: "extraction_failed";
-      templateId: string;
-      templateVersion: number;
-      extractionJobId: string;
-      status: "failed";
-      attempt: number;
-      sourceMimeType: string;
-      errorCode: string;
-      fieldCount: number;
-    });
+    }
+  | (JobEvent & { type: "document_submitted"; status: "queued"; sourceByteSize: number })
+  | (JobEvent & { type: "extraction_completed"; status: "completed"; sourceByteSize: number; modelName: string; fieldCount: number })
+  | (JobEvent & { type: "extraction_failed"; status: "failed"; errorCode: string; fieldCount: number })
+);
 
 type LocalProductAnalyticsLogger = {
   warn(message: string, cause: unknown): void;
-};
-
-type SerializedAnalyticsEvent = {
-  occurred_at: string;
-  type: string;
-  workspace_id: string;
-  trigger?: string;
-  provider?: string;
-  template_id?: string;
-  template_version?: number;
-  status?: string;
-  field_count?: number;
-  extraction_job_id?: string;
-  attempt?: number;
-  source_mime_type?: string;
-  source_byte_size?: number;
-  model_name?: string;
-  error_code?: string;
 };
 
 export type LocalProductAnalytics = {
@@ -168,39 +129,28 @@ export function createLocalProductAnalytics({
   };
 }
 
-function serializeEvent(event: LocalWorkspaceProductAnalyticsEvent, occurredAt: Date): SerializedAnalyticsEvent {
-  if ("trigger" in event) return { occurred_at: occurredAt.toISOString(), type: event.type, workspace_id: event.workspaceId, trigger: event.trigger, provider: event.provider };
+function serializeEvent(event: LocalWorkspaceProductAnalyticsEvent, occurredAt: Date) {
+  const base = { occurred_at: occurredAt.toISOString(), type: event.type, workspace_id: event.workspaceId };
 
-  const record: SerializedAnalyticsEvent = {
-    occurred_at: occurredAt.toISOString(),
-    type: event.type,
-    workspace_id: event.workspaceId,
+  if ("trigger" in event) return { ...base, trigger: event.trigger, provider: event.provider };
+
+  const template = {
+    ...base,
     template_id: event.templateId,
     template_version: event.templateVersion,
     status: event.status,
+    field_count: "fieldCount" in event ? event.fieldCount : undefined,
   };
 
-  if ("fieldCount" in event) {
-    record.field_count = event.fieldCount;
-  }
+  if (!("extractionJobId" in event)) return template;
 
-  if ("extractionJobId" in event) {
-    record.extraction_job_id = event.extractionJobId;
-    record.attempt = event.attempt;
-    record.source_mime_type = event.sourceMimeType;
-  }
-
-  if ("sourceByteSize" in event) {
-    record.source_byte_size = event.sourceByteSize;
-  }
-
-  if ("modelName" in event) {
-    record.model_name = event.modelName;
-  }
-
-  if ("errorCode" in event) {
-    record.error_code = event.errorCode;
-  }
-
-  return record;
+  return {
+    ...template,
+    extraction_job_id: event.extractionJobId,
+    attempt: event.attempt,
+    source_mime_type: event.sourceMimeType,
+    source_byte_size: "sourceByteSize" in event ? event.sourceByteSize : undefined,
+    model_name: "modelName" in event ? event.modelName : undefined,
+    error_code: "errorCode" in event ? event.errorCode : undefined,
+  };
 }
