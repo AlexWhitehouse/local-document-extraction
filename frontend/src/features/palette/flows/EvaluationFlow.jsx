@@ -101,6 +101,17 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
 
   if (phase === "waiting") return <FlowThinking label="Setting up the evaluation…" />;
 
+  const openButton = (
+    <Button
+      onClick={() => {
+        openEvaluations();
+        finish();
+      }}
+    >
+      Open evaluations
+    </Button>
+  );
+
   if (evaluation?.state?.candidates?.length)
     return (
       <FlowStep
@@ -110,14 +121,7 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
             <Button variant="secondary" onClick={onBack}>
               Back
             </Button>
-            <Button
-              onClick={() => {
-                openEvaluations();
-                finish();
-              }}
-            >
-              Open evaluations
-            </Button>
+            {openButton}
           </>
         }
       >
@@ -149,14 +153,7 @@ export function EvaluationFlow({ interpretation, context, onFinish, onBack, regi
               Set up evaluation
             </Button>
           ) : (
-            <Button
-              onClick={() => {
-                openEvaluations();
-                finish();
-              }}
-            >
-              Open evaluations
-            </Button>
+            openButton
           )}
         </>
       }
