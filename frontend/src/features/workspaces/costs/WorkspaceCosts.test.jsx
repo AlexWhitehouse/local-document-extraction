@@ -305,31 +305,26 @@ it("exports the selected range from the header as a summary and detailed workboo
 
   const names = [];
 
-  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () {
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () {
     names.push(this.download);
   });
 
-  try {
-    render(<WorkspaceCosts {...props} tab="documents" request={request} notify={notify} />);
-    fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    await waitFor(() => expect(notify).toHaveBeenCalledWith("costs.export", "success", { label: "Last 30 days" }));
+  render(<WorkspaceCosts {...props} tab="documents" request={request} notify={notify} />);
+  fireEvent.click(screen.getByRole("button", { name: "Export" }));
+  await waitFor(() => expect(notify).toHaveBeenCalledWith("costs.export", "success", { label: "Last 30 days" }));
 
-    const exportUrl = new URL(request.mock.calls.find(([path]) => path.includes("/export?"))[0], "http://localhost");
-    expect(exportUrl.pathname).toBe("/workspaces/workspace_a/costs/export");
-    expect(Date.parse(exportUrl.searchParams.get("end")) - Date.parse(exportUrl.searchParams.get("start"))).toBe(
-      30 * 86400000,
-    );
-    expect(names[0]).toMatch(/^costs-\d{4}-\d{2}-\d{2}-to-\d{4}-\d{2}-\d{2}\.xlsx$/);
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:costs");
-    const text = new TextDecoder().decode(await createObjectURL.mock.calls[0][0].arrayBuffer());
+  const exportUrl = new URL(request.mock.calls.find(([path]) => path.includes("/export?"))[0], "http://localhost");
+  expect(exportUrl.pathname).toBe("/workspaces/workspace_a/costs/export");
+  expect(Date.parse(exportUrl.searchParams.get("end")) - Date.parse(exportUrl.searchParams.get("start"))).toBe(
+    30 * 86400000,
+  );
+  expect(names[0]).toMatch(/^costs-\d{4}-\d{2}-\d{2}-to-\d{4}-\d{2}-\d{2}\.xlsx$/);
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:costs");
+  const text = new TextDecoder().decode(await createObjectURL.mock.calls[0][0].arrayBuffer());
 
-    for (const sheet of ["Summary", "Daily", "By template", "Documents"]) expect(text).toContain(`<sheet name="${sheet}"`);
-    expect(text).toContain("Bundle &amp; co.pdf");
-    expect(text).toContain("Pages not in a document");
-  } finally {
-    click.mockRestore();
-    vi.unstubAllGlobals();
-  }
+  for (const sheet of ["Summary", "Daily", "By template", "Documents"]) expect(text).toContain(`<sheet name="${sheet}"`);
+  expect(text).toContain("Bundle &amp; co.pdf");
+  expect(text).toContain("Pages not in a document");
 });
 
 it("reports a failed export without downloading", async () => {
@@ -522,7 +517,7 @@ it("reconciles packet split shares, deleted children, and unallocated original p
 it("refreshes only visible pages and clears previously loaded costs after access is revoked", async () => {
   vi.useFakeTimers();
   let visibility = "visible";
-  const visible = vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
 
   const request = vi
     .fn()
@@ -530,27 +525,20 @@ it("refreshes only visible pages and clears previously loaded costs after access
     .mockRejectedValue(Object.assign(new Error("forbidden"), { status: 403 }));
 
   const hook = renderHook(() => useCostResource(request, "/costs"));
-
-  try {
-    await act(async () => {});
-    expect(hook.result.current.data).toEqual(overview);
-    visibility = "hidden";
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(60000);
-    });
-    expect(request).toHaveBeenCalledTimes(1);
-    visibility = "visible";
-    await act(async () => {
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(hook.result.current.data).toBeNull();
-    expect(hook.result.current.error).toContain("signed-in Workspace owners and admins");
-  } finally {
-    hook.unmount();
-    visible.mockRestore();
-    vi.useRealTimers();
-  }
+  await act(async () => {});
+  expect(hook.result.current.data).toEqual(overview);
+  visibility = "hidden";
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60000);
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+  visibility = "visible";
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(hook.result.current.data).toBeNull();
+  expect(hook.result.current.error).toContain("signed-in Workspace owners and admins");
 });
 
 it("shows search spend for the range apart from document spend, and nothing when there were no searches", () => {
