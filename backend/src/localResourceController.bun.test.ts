@@ -5,6 +5,14 @@ import { join } from "node:path";
 
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { createLocalResourceController } from "./localResourceController";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({
+  attempts: 100,
+  intervalMs: 1,
+  syncProbe: true,
+  timeoutMessage: () => "Timed out waiting for memory-pressure queue state",
+});
 
 test("the resource controller exposes storage/process telemetry and backs off on gateway throttling", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-resources-"));
@@ -184,13 +192,4 @@ function queuedJob(jobId: string, workspaceId: string) {
     template_version: 1,
     enqueued_at: "2026-08-20T12:00:00.000Z",
   };
-}
-
-async function waitFor(condition: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (condition()) return;
-    await Bun.sleep(1);
-  }
-
-  throw new Error("Timed out waiting for memory-pressure queue state");
 }

@@ -1,4 +1,5 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
+import { truncate } from "../../lib/text.js";
 import { chooseAction, readArgs } from "./commandArgs.js";
 import { readSubjects, templatesScopeConditions } from "./commandEntities.js";
 import { buildFilter, groupTerms } from "./commandFilter.js";
@@ -6,7 +7,7 @@ import { askLooksLikeQuestion, lexCommand } from "./commandLexer.js";
 import { lexiconFor } from "./commandLexicon.js";
 import { createInterpretState } from "./commandState.js";
 import { readFilterSegments } from "./commandTerms.js";
-import { notUsedNote, phraseKey, significantWords, truncate } from "./commandText.js";
+import { notUsedNote, phraseKey, significantWords } from "./commandText.js";
 import { FILTER_ACTIONS } from "./commandVocabulary.js";
 import { utcToday } from "./paletteCalendar.js";
 

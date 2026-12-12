@@ -7,6 +7,13 @@ import { join } from "node:path";
 import { HttpError } from "./lib/http";
 import { parseLocalMultipartSubmission } from "./localMultipartSubmission";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({
+  timeoutMs: 1500,
+  intervalMs: 5,
+  timeoutMessage: () => "Multipart parser did not write partial Source data",
+});
 
 test("multipart submission streams the document to a promotable temporary file", async () => {
   const stateDirectory = await mkdtemp(join(tmpdir(), "document-extraction-multipart-"));
@@ -198,19 +205,16 @@ test.each(["before parsing", "during directory initialization", "after a partial
 
 async function waitForPartialSourceFile(stateDirectory: string): Promise<void> {
   const directory = join(stateDirectory, "scratch", "active", "submissions");
-  const deadline = Date.now() + 1500;
 
-  while (Date.now() < deadline) {
+  await waitFor(async () => {
     const files = await readdir(directory).catch(() => []);
 
     for (const file of files) {
-      if ((await stat(join(directory, file))).size > 0) return;
+      if ((await stat(join(directory, file))).size > 0) return true;
     }
 
-    await Bun.sleep(5);
-  }
-
-  throw new Error("Multipart parser did not write partial Source data");
+    return false;
+  });
 }
 
 async function withinDeadline<T>(promise: Promise<T>): Promise<T> {

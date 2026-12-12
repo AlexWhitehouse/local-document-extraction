@@ -2,8 +2,6 @@ import { describeError } from "../../lib/describeError";
 import { validateTemplateJsonPayload } from "../templates/templateFields.js";
 import { documentRunnable, markUnavailable, pairBusy, resultCacheError, SOURCE_FAILURES } from "./evaluationRunState.js";
 
-const id = () => crypto.randomUUID();
-
 const emptyStaging = () => ({ queue: [], open: 0, paused: false });
 
 export function createEvaluationRunCoordinator({ readState, updateState, request, deleteRetiredAction }) {
@@ -130,7 +128,7 @@ export function createEvaluationRunCoordinator({ readState, updateState, request
     const { raw, values, fields, ...meta } = event.result || {};
 
     const docKey = operation.document.key,
-      recordId = id(),
+      recordId = crypto.randomUUID(),
       { cache, isCurrent } = operation;
 
     const result = {
@@ -246,7 +244,7 @@ export function createEvaluationRunCoordinator({ readState, updateState, request
 
     const controller = new AbortController();
     requests.add(controller);
-    let submissionId = id();
+    let submissionId = crypto.randomUUID();
 
     try {
       let actionId = await action.ready;
@@ -272,7 +270,7 @@ export function createEvaluationRunCoordinator({ readState, updateState, request
           }
 
           actionId = await action.ready;
-          submissionId = id();
+          submissionId = crypto.randomUUID();
           apply(() => ({ submissionId }));
         }
       }
@@ -406,7 +404,7 @@ export function createEvaluationRunCoordinator({ readState, updateState, request
 
       if (idle.length)
         operations.push({
-          owner: id(),
+          owner: crypto.randomUUID(),
           cache,
           isCurrent,
           evaluation: { id: before.id, revision: before.setup.revision, mode: before.mode },

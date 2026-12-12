@@ -1,3 +1,4 @@
+import { liveMessage } from "../../lib/testing/liveUpdates.js";
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useWorkspaceLiveUpdates } from "./useWorkspaceLiveUpdates";
@@ -5,10 +6,6 @@ import { useWorkspaceLiveUpdates } from "./useWorkspaceLiveUpdates";
 const workspaceAccess = { type: "workspace_context_invalidated", reason: "workspace_access", occurred_at: "2026-05-06T12:02:00.000Z" };
 
 const revalidateWorkspace = { type: "workspace_live_revalidate" };
-
-function liveMessage(...events) {
-  return { data: JSON.stringify({ version: 1, events }) };
-}
 
 function installWebSocketStub() {
   class WebSocketStub {

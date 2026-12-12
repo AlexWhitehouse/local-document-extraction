@@ -1,17 +1,12 @@
+import { answerDialogAfterUpdates as answerDialog } from "../../lib/testing/dom.js";
+import { liveMessage } from "../../lib/testing/liveUpdates.js";
 import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { useDocumentController } from "./useDocumentController";
 import { useWorkspaceLiveUpdates } from "../workspaces/useWorkspaceLiveUpdates.js";
 import { createDocumentRequestAdapter } from "./documentRequestAdapter";
 import { DocumentContextList } from "./DocumentContextList.jsx";
-
-// Answers the confirmation dialog that a delete opened.
-async function answerDialog(name) {
-  await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name }));
-  await act(async () => {});
-}
 
 describe("Workspace live updates with Document reconciliation", () => {
   beforeEach(() => vi.spyOn(Math, "random").mockReturnValue(0));
@@ -1227,10 +1222,6 @@ function lifecycle(job) {
 
 function invalidation(reason, occurredAt = "2026-05-06T12:02:00.000Z") {
   return { type: "workspace_context_invalidated", reason, occurred_at: occurredAt };
-}
-
-function liveMessage(...events) {
-  return { data: JSON.stringify({ version: 1, events }) };
 }
 
 function renderController(props = {}) {

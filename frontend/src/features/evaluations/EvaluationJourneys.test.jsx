@@ -1,11 +1,11 @@
 import { createAppRuntimeCore, createWorkspaceRequestLayer } from "../../lib/appRuntime.js";
+import { createTestResultCache } from "../../lib/testing/evaluations.js";
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { EvaluationsPage } from "./EvaluationsPage.jsx";
 import { useEvaluations } from "./useEvaluations.js";
-import { createResultCache } from "./resultCache.js";
-import { FakeKeyRange, createFakeIndexedDB } from "../../test/fakeIndexedDB.js";
+import { createFakeIndexedDB } from "../../test/fakeIndexedDB.js";
 
 const fields = [
   { id: "total", name: "Total", description: "Amount payable", data_type: "number" },
@@ -98,7 +98,7 @@ beforeEach(() => {
   );
 });
 
-const createCache = () => createResultCache({ indexedDB: database, keyRange: FakeKeyRange });
+const createCache = () => createTestResultCache(database);
 
 const { request: coreRequest } = createAppRuntimeCore({ apiBase: "/v1" });
 

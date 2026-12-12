@@ -1,4 +1,5 @@
-import { act, fireEvent, renderHook, screen } from "@testing-library/react";
+import { answerDialogAfterUpdates as answerDialog } from "../../lib/testing/dom.js";
+import { act, renderHook, screen } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { useDocumentController } from "./useDocumentController.js";
@@ -94,13 +95,6 @@ async function setup(initialPacket = finished, initialDocuments = []) {
       packets = [packet];
     },
   };
-}
-
-// Answers the confirmation dialog that a delete opened.
-async function answerDialog(name) {
-  await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name }));
-  await act(async () => {});
 }
 
 describe("Single-document smart split actions", () => {

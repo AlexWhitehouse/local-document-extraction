@@ -1,3 +1,4 @@
+import { openCandidateMenu as openMenu } from "../../lib/testing/dom.js";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -128,8 +129,6 @@ function setup({
 
   return { evaluation, toast, undo, rerender: () => rerender(page()) };
 }
-
-const openMenu = (index) => fireEvent.click(screen.getByRole("button", { name: `Candidate ${index} options` }));
 
 it("accepts all answers from a candidate, keeps a differing verified answer unless overwritten, and offers undo", () => {
   const { evaluation, toast, undo } = setup();

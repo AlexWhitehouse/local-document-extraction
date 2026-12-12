@@ -7,6 +7,14 @@ import { canonicalInstallationPath } from "./installationDirectories";
 import { runningInstallation, stopApplication, withManagementLock, type Installation } from "./manageInstallation";
 import { pendingMachineJoinDirectory } from "./pendingMachineJoin";
 import { processStatus } from "./recordedProcess";
+import { createWaitFor } from "../backend/src/testing/waitFor";
+
+const waitFor = createWaitFor({
+  timeoutMs: 5_000,
+  intervalMs: 20,
+  now: () => performance.now(),
+  timeoutMessage: () => "Timed out waiting for the installer fixture.",
+});
 
 async function fixture(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), "installer-operations-"));
@@ -16,17 +24,6 @@ async function fixture(run: (directory: string) => Promise<void>) {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-}
-
-async function waitFor(check: () => Promise<boolean> | boolean) {
-  const deadline = performance.now() + 5_000;
-
-  while (performance.now() < deadline) {
-    if (await check()) return;
-    await Bun.sleep(20);
-  }
-
-  throw new Error("Timed out waiting for the installer fixture.");
 }
 
 async function launcherFixture(directory: string) {

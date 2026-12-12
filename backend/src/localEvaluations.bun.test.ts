@@ -15,6 +15,9 @@ import { createLocalRuntimeBackgroundWork } from "./localRuntimeShutdown";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 import { parseExtractionContent, RetryableError } from "./consumer/modelGateway";
+import { createWaitFor } from "./testing/waitFor";
+
+const until = createWaitFor({ attempts: 500, intervalMs: 2, syncProbe: true, timeoutMessage: () => "Timed out" });
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -33,15 +36,6 @@ const deferred = () => {
 
   return { promise, resolve };
 };
-
-async function until(predicate: () => boolean) {
-  for (let i = 0; i < 500; i++) {
-    if (predicate()) return;
-    await Bun.sleep(2);
-  }
-
-  throw new Error("Timed out");
-}
 
 async function fixture(options: Partial<Parameters<typeof createLocalEvaluations>[0]> = {}) {
   const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-test-"), ["workspace"]);

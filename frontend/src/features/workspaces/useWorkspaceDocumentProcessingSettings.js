@@ -1,7 +1,6 @@
 import { isBoolean } from "../../../../shared/json.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
-
-const initial = (scope) => ({ scope, settings: null, loading: false, saving: false, error: "" });
+import { initialWorkspaceSettings } from "../../lib/workspaceSettings.js";
 
 /** Workspace policy is authoritative for every upload; each accepted request captures its own copy. */
 export function useWorkspaceDocumentProcessingSettings({
@@ -14,7 +13,7 @@ export function useWorkspaceDocumentProcessingSettings({
 }) {
   const scope = enabled && workspaceId && sessionUserId ? `${sessionUserId}:${workspaceId}:${role}` : "";
   const canManage = role === "owner" || role === "admin";
-  const [state, setState] = useState(() => initial(scope));
+  const [state, setState] = useState(() => initialWorkspaceSettings(scope));
   const activeScope = useRef(scope);
   const current = useRef(state);
   const operation = useRef(0);
@@ -28,21 +27,21 @@ export function useWorkspaceDocumentProcessingSettings({
   const reload = useCallback(async () => {
     if (!scope || pendingMutation.current) return;
     const token = ++operation.current;
-    setState((previous) => ({ ...(previous.scope === scope ? previous : initial(scope)), loading: true, error: "" }));
+    setState((previous) => ({ ...(previous.scope === scope ? previous : initialWorkspaceSettings(scope)), loading: true, error: "" }));
 
     try {
       const settings = await coreRequest(path, { method: "GET", cache: "no-store" });
 
-      if (activeScope.current === scope && token === operation.current) setState({ ...initial(scope), settings });
+      if (activeScope.current === scope && token === operation.current) setState({ ...initialWorkspaceSettings(scope), settings });
     } catch {
       if (activeScope.current === scope && token === operation.current)
-        setState({ ...initial(scope), error: "Couldn't load document processing settings." });
+        setState({ ...initialWorkspaceSettings(scope), error: "Couldn't load document processing settings." });
     }
   }, [coreRequest, path, scope]);
 
   useEffect(() => {
     pendingMutation.current = false;
-    setState(initial(scope));
+    setState(initialWorkspaceSettings(scope));
     void reload();
 
     return () => {
@@ -72,7 +71,7 @@ export function useWorkspaceDocumentProcessingSettings({
       });
 
       if (activeScope.current === scope && token === operation.current) {
-        setState({ ...initial(scope), settings: saved });
+        setState({ ...initialWorkspaceSettings(scope), settings: saved });
         notify.current?.("workspace.documentProcessing", "success", { setting, enabled: saved?.[field] === true });
       }
     } catch {
@@ -85,5 +84,5 @@ export function useWorkspaceDocumentProcessingSettings({
     }
   };
 
-  return { ...(state.scope === scope ? state : initial(scope)), canManage, reload, update };
+  return { ...(state.scope === scope ? state : initialWorkspaceSettings(scope)), canManage, reload, update };
 }

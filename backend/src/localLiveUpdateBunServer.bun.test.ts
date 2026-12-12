@@ -4,6 +4,14 @@ import { expect, test } from "bun:test";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
 import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({
+  attempts: 100,
+  intervalMs: 2,
+  syncProbe: true,
+  timeoutMessage: () => "Timed out waiting for live update socket cleanup",
+});
 
 test("the Bun server keeps a bounded receive-only Workspace socket and delivers lifecycle messages", async () => {
   const hub = createLocalLiveUpdateHub();
@@ -108,13 +116,4 @@ function closed(socket: WebSocket): Promise<number> {
     socket.onclose = (event) => resolve(event.code);
     socket.onerror = () => reject(new Error("Live update WebSocket failed before close"));
   });
-}
-
-async function waitFor(condition: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (condition()) return;
-    await Bun.sleep(2);
-  }
-
-  throw new Error("Timed out waiting for live update socket cleanup");
 }

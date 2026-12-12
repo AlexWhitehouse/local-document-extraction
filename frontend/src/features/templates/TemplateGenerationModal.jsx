@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { DocumentUploadPanel } from "../documents/DocumentUploadPanel.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
-import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
+import { closeWithUnsavedChanges } from "../../lib/unsavedChanges.js";
 import { Button } from "../ui/Button.jsx";
 import { CheckboxField, Field, Textarea } from "../ui/Field.jsx";
 
@@ -31,9 +31,7 @@ export function TemplateGenerationModal({
   // The sample and instructions are a draft, so closing asks first.
   const isDirty = Boolean(file) || Boolean(instructions?.trim());
 
-  const requestClose = async () => {
-    if (!isDirty || (await confirmDialog({ ...DISCARD_CHANGES }))) onClose();
-  };
+  const requestClose = () => closeWithUnsavedChanges(isDirty, onClose);
 
   function selectFiles(files) {
     if (files.length > 1) {

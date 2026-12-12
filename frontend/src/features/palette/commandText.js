@@ -1,3 +1,4 @@
+import { truncate } from "../../lib/text.js";
 import { STOP_WORDS } from "./commandVocabulary.js";
 
 /** Small text helpers shared by every stage of reading a command. */
@@ -64,14 +65,6 @@ export function significantWords(text, keepOr = false) {
  */
 export function clip(text, length) {
   return text.trim().slice(0, length).trim();
-}
-
-/**
- * @param {string} text
- * @param {number} length
- */
-export function truncate(text, length) {
-  return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 }
 
 const NOT_USED = "Not used: ";

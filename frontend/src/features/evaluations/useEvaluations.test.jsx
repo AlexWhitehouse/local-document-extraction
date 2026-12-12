@@ -1,6 +1,7 @@
 import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAppRuntimeCore, createWorkspaceRequestLayer } from "../../lib/appRuntime.js";
+import { createTestResultCache } from "../../lib/testing/evaluations.js";
 import { useEvaluations } from "./useEvaluations.js";
 import { createResultCache } from "./resultCache.js";
 import { FakeKeyRange, createFakeIndexedDB } from "../../test/fakeIndexedDB.js";
@@ -25,7 +26,7 @@ const props = {
   sessionId: "session",
   enabled: true,
   active: true,
-  createCache: () => createResultCache({ indexedDB: database, keyRange: FakeKeyRange }),
+  createCache: () => createTestResultCache(database),
 };
 
 const onUnauthorized = vi.fn();
@@ -590,7 +591,7 @@ it("undo after removing a candidate whose result can't be read restores the cand
   let failReads = false;
 
   const createCache = () => {
-    const cache = createResultCache({ indexedDB: database, keyRange: FakeKeyRange });
+    const cache = createTestResultCache(database);
 
     return { ...cache, load: (...args) => (failReads ? Promise.reject(new Error("corrupt")) : cache.load(...args)) };
   };
