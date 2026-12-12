@@ -267,9 +267,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
 
   const workspaceContext = workspaceController.context;
 
-  const { workspaceId, hasWorkspaceApiAccess, isWorkspaceInvitationSelected } = workspaceContext;
-
-  const hasApiAccess = workspaceContext.hasApiAccess;
+  const { workspaceId, hasApiAccess, hasWorkspaceApiAccess, isWorkspaceInvitationSelected } = workspaceContext;
 
   const { recoverForbiddenWorkspaceAccess, refreshSelectedWorkspaceContext } = workspaceController.actions;
 
@@ -286,43 +284,21 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
     return { request, documents: createDocumentRequestAdapter({ request }) };
   }, [coreRequest, hasSession, recoverForbiddenWorkspaceAccess, workspaceId]);
 
-  const workspaceModel = useWorkspaceModelConfiguration({
+  const workspaceSettings = {
     coreRequest,
     showActionToast,
     workspaceId,
     sessionUserId,
     role: workspaceContext.selectedWorkspaceRole,
     enabled: hasApiAccess && !isWorkspaceInvitationSelected,
-  });
+  };
 
-  const workspaceDocumentProcessing = useWorkspaceDocumentProcessingSettings({
-    coreRequest,
-    showActionToast,
-    workspaceId,
-    sessionUserId,
-    role: workspaceContext.selectedWorkspaceRole,
-    enabled: hasApiAccess && !isWorkspaceInvitationSelected,
-  });
-
-  const workspaceSourceRetention = useWorkspaceSourceRetention({
-    coreRequest,
-    showActionToast,
-    workspaceId,
-    sessionUserId,
-    role: workspaceContext.selectedWorkspaceRole,
-    enabled: hasApiAccess && !isWorkspaceInvitationSelected,
-  });
+  const workspaceModel = useWorkspaceModelConfiguration(workspaceSettings);
+  const workspaceDocumentProcessing = useWorkspaceDocumentProcessingSettings(workspaceSettings);
+  const workspaceSourceRetention = useWorkspaceSourceRetention(workspaceSettings);
 
   // Saving or removing a bucket changes where originals go, so the retention status reloads.
-  const workspaceSourceStorage = useWorkspaceSourceStorage({
-    coreRequest,
-    showActionToast,
-    workspaceId,
-    sessionUserId,
-    role: workspaceContext.selectedWorkspaceRole,
-    enabled: hasApiAccess && !isWorkspaceInvitationSelected,
-    onChanged: workspaceSourceRetention.reload,
-  });
+  const workspaceSourceStorage = useWorkspaceSourceStorage({ ...workspaceSettings, onChanged: workspaceSourceRetention.reload });
 
   const templateController = useTemplateController({
     maxSourceFileBytes,
@@ -668,13 +644,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
   }
 
   function handleSidebarNavigation(pageId) {
-    if (pageId === "admin" && !isApplicationAdmin) {
-      setActivePage("workspace");
-
-      return;
-    }
-
-    setActivePage(pageId);
+    setActivePage(pageId === "admin" && !isApplicationAdmin ? "workspace" : pageId);
   }
 
   if (isSessionPending) {
@@ -863,6 +833,8 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
           : withWorkspace({ label: visiblePage === "documents" ? PAGE_TITLES.documents : "Overview" });
 
   // The browser tab title: "{item} · {page} · {workspace} — Studio".
+  const contextListLabel = CONTEXT_SIDEBAR_TITLES[visiblePage === "costs" ? "workspace" : visiblePage] || "";
+
   const documentTitle = routeState
     ? { page: routeState.title }
     : {
@@ -952,7 +924,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
             />
           )
         }
-        contextListLabel={CONTEXT_SIDEBAR_TITLES[visiblePage === "costs" ? "workspace" : visiblePage] || ""}
+        contextListLabel={contextListLabel}
         contextSidebar={
           visiblePage === "evaluations" || visiblePage === "connected-apps" || showingInstallation ? null : visiblePage === "documents" &&
             hasApiAccess ? (
@@ -964,7 +936,7 @@ function AuthenticatedApp({ configuration, navigation, createAuthClient, toast, 
             />
           ) : (
             <ContextSidebar
-              title={CONTEXT_SIDEBAR_TITLES[visiblePage === "costs" ? "workspace" : visiblePage]}
+              title={contextListLabel}
               footer={visiblePage === "admin" ? <AdminContextFooter admin={adminController} /> : null}
             >
               {visiblePage === "admin" ? (
@@ -1273,14 +1245,7 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
     }
 
     return (
-      <>
-          <div className="auth-shell">
-          <section className="auth-card">
-            <div className="auth-header">
-              <p className="eyebrow">Document Extraction</p>
-              <h1>Studio</h1>
-            </div>
-            <ConnectivityBanner message={maintenance ? "Password reset is paused during maintenance." : ""} />
+      <ResetPasswordShell>
             <form className="panel auth-panel" onSubmit={submitNewPassword}>
               <h2>Set new password</h2>
               <div className="row auth-form-grid">
@@ -1332,23 +1297,14 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
                 Set new password
               </Button>
             </form>
-          </section>
-        </div>
-      </>
+      </ResetPasswordShell>
     );
   }
 
   const isTokenError = resetState.error === "token";
 
   return (
-    <>
-      <div className="auth-shell">
-        <section className="auth-card">
-          <div className="auth-header">
-            <p className="eyebrow">Document Extraction</p>
-            <h1>Studio</h1>
-          </div>
-          <ConnectivityBanner message={maintenance ? "Password reset is paused during maintenance." : ""} />
+    <ResetPasswordShell>
           <div className="panel auth-verification-prompt" role="status">
             <h2>{isTokenError ? "Reset link has expired or is invalid" : "Reset link is missing or invalid"}</h2>
             <p>
@@ -1360,9 +1316,24 @@ function AccountPasswordResetRoute({ resetState, onResetComplete, authOptions, c
               Request a new reset link
             </Button>
           </div>
-        </section>
-      </div>
-    </>
+    </ResetPasswordShell>
+  );
+}
+
+function ResetPasswordShell({ children }) {
+  const maintenance = useMaintenance();
+
+  return (
+    <div className="auth-shell">
+      <section className="auth-card">
+        <div className="auth-header">
+          <p className="eyebrow">Document Extraction</p>
+          <h1>Studio</h1>
+        </div>
+        <ConnectivityBanner message={maintenance ? "Password reset is paused during maintenance." : ""} />
+        {children}
+      </section>
+    </div>
   );
 }
 
