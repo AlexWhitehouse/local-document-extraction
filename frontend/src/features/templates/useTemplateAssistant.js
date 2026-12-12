@@ -18,6 +18,8 @@ const SUGGESTION_DELAY_MS = 400;
 // One mode: the request asks for a change or a question, and an empty request asks for a review.
 const ACTION = "edit";
 
+const CLOSED_PICKER = { isOpen: false, jobs: [], cursors: [null], page: 0, nextCursor: null, loading: false, error: "" };
+
 // Include extraction guidance; the assistant's request text is separate and never triggers a refetch.
 const suggestionContext = (draft) => [
   draft?.name,
@@ -67,15 +69,7 @@ export function useTemplateAssistant({
   const [stale, setStale] = useState(false);
   const [applied, setApplied] = useState(false);
 
-  const [picker, setPicker] = useState({
-    isOpen: false,
-    jobs: [],
-    cursors: [null],
-    page: 0,
-    nextCursor: null,
-    loading: false,
-    error: "",
-  });
+  const [picker, setPicker] = useState(CLOSED_PICKER);
 
   const editorId = useRef(null);
 
@@ -130,7 +124,7 @@ export function useTemplateAssistant({
     setError("");
     setStale(false);
     setApplied(false);
-    setPicker({ isOpen: false, jobs: [], cursors: [null], page: 0, nextCursor: null, loading: false, error: "" });
+    setPicker(CLOSED_PICKER);
   }, []);
 
   useEffect(() => {
@@ -189,22 +183,31 @@ export function useTemplateAssistant({
     if (jobId) void preselectJob(jobId, useOriginal);
   }
 
-  async function preselectJob(jobId, useOriginal) {
+  // Starts an evidence request in place of the previous one; isLive() holds while its result may still be shown.
+  function startEvidenceRequest() {
     const state = lifetime.current;
     state.evidenceController?.abort();
     const controller = new AbortController();
     state.evidenceController = controller;
     const generation = state.generation;
 
-    try {
-      const detail = await getTemplateAssistantEvidence(request, jobId, controller.signal);
+    return {
+      signal: controller.signal,
+      isLive: () => state.open && !controller.signal.aborted && generation === state.generation,
+    };
+  }
 
-      if (!state.open || controller.signal.aborted || generation !== state.generation) return;
+  async function preselectJob(jobId, useOriginal) {
+    const { signal, isLive } = startEvidenceRequest();
+
+    try {
+      const detail = await getTemplateAssistantEvidence(request, jobId, signal);
+
+      if (!isLive()) return;
       setJob(detail);
       setRetainedSource(Boolean(useOriginal && detail.source_available));
     } catch (failure) {
-      if (state.open && !controller.signal.aborted && generation === state.generation)
-        showActionToast?.("assistant.evidence", "failure", { error: failure });
+      if (isLive()) showActionToast?.("assistant.evidence", "failure", { error: failure });
     }
   }
 
@@ -443,20 +446,16 @@ export function useTemplateAssistant({
   }
 
   async function loadEvidencePage(cursor = null, page = 0, cursors = [null]) {
-    const state = lifetime.current;
-    state.evidenceController?.abort();
-    const controller = new AbortController();
-    state.evidenceController = controller;
-    const generation = state.generation;
+    const { signal, isLive } = startEvidenceRequest();
     setPicker((previous) => ({ ...previous, isOpen: true, loading: true, error: "" }));
 
     try {
       const data = await request(
         `/templates/assist/evidence?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
-        { method: "GET", signal: controller.signal },
+        { method: "GET", signal },
       );
 
-      if (!state.open || controller.signal.aborted || generation !== state.generation) return;
+      if (!isLive()) return;
       setPicker({
         isOpen: true,
         jobs: data.jobs || [],
@@ -467,7 +466,7 @@ export function useTemplateAssistant({
         error: "",
       });
     } catch (failure) {
-      if (state.open && !controller.signal.aborted && generation === state.generation)
+      if (isLive())
         setPicker((previous) => ({
           ...previous,
           loading: false,
@@ -477,24 +476,20 @@ export function useTemplateAssistant({
   }
 
   async function chooseJob(jobId) {
-    const state = lifetime.current;
-    state.evidenceController?.abort();
-    const controller = new AbortController();
-    state.evidenceController = controller;
-    const generation = state.generation;
+    const { signal, isLive } = startEvidenceRequest();
     setPicker((previous) => ({ ...previous, loading: true, error: "" }));
 
     try {
-      const detail = await getTemplateAssistantEvidence(request, jobId, controller.signal);
+      const detail = await getTemplateAssistantEvidence(request, jobId, signal);
 
-      if (!state.open || controller.signal.aborted || generation !== state.generation) return;
+      if (!isLive()) return;
       revise(() => {
         setJob(detail);
         setRetainedSource(false);
       });
       setPicker((previous) => ({ ...previous, isOpen: false, loading: false }));
     } catch (failure) {
-      if (state.open && !controller.signal.aborted && generation === state.generation)
+      if (isLive())
         setPicker((previous) => ({
           ...previous,
           loading: false,
