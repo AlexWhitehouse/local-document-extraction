@@ -39,10 +39,10 @@ export async function handleWorkspaceModelConfiguration(input: {
   /** Runs after a committed save or clear, before clients are told to reload. */
   onModelConfigurationChanged?: (workspaceId: string) => void;
 }): Promise<Response> {
-  const { request, workspaceId, auth, workspaceControl } = input;
+  const { request, workspaceId } = input;
 
   try {
-    const { workspace, assertAuthorized } = await authorizeWorkspaceUser({ ...input, auth, workspaceControl });
+    const { workspace, assertAuthorized } = await authorizeWorkspaceUser(input);
     const canManage = workspace.role === "owner" || workspace.role === "admin";
 
     if ((input.test || request.method !== "GET") && !canManage)

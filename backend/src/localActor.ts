@@ -55,11 +55,9 @@ export async function authorizeWorkspaceUser(input: {
     if (!("role" in current) || current.role !== workspace.role) {
       throw new HttpError(403, "workspace_role_changed", "Your workspace role changed. Try the request again.");
     }
-
-    return current;
   };
 
-  return { workspace, userId: actor.kind === "browser" ? actor.session.id : input.delegation!.actor.userId, assertAuthorized };
+  return { workspace, assertAuthorized };
 }
 
 /**
