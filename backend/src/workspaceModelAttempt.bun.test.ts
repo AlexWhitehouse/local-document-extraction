@@ -107,7 +107,7 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
       sourceFileStore: {
         ...files,
         resolveProcessingSource: async (...args) => {
-          expect(await store.clearModelConfiguration(initial!.revision)).toBe(true);
+          expect(await store.postgresModelConfiguration.clear(initial!.revision)).toBe(true);
 
           return files.resolveProcessingSource(...args);
         },
@@ -116,7 +116,7 @@ test("an in-flight attempt keeps its configuration snapshot when the Workspace i
     });
 
     await runner.run(message("job"));
-    expect(await store.getModelConfiguration()).toBeNull();
+    expect(await store.readModelConfiguration()).toBeNull();
     expect(await store.getExtractionJob("job")).toMatchObject({
       status: "completed",
       model_name: "initial/model",

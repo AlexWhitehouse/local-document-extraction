@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import type { CapturedLocalMail } from "./localMailSink";
-import { bindPostgresWorkspace, lockLivePostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, lockLivePostgresWorkspace } from "./postgresConnection";
 import type { PostgresMigration } from "./postgresMigrationRunner";
 
 export const postgresTelemetryMigration = {
@@ -46,14 +46,14 @@ export const postgresTelemetryMigration = {
 export function createLocalPostgresTelemetry(pool: Pool) {
   return {
     async captureMail(mail: CapturedLocalMail, workspaceId?: string) {
-      const values = [crypto.randomUUID(), mail.occurred_at, mail.to, mail.subject, mail.action_url, JSON.stringify(mail)];
+      const values = [crypto.randomUUID(), mail.occurred_at, mail.to, mail.subject, mail.action_url ?? null, JSON.stringify(mail)];
 
       if (workspaceId) {
-        await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (client) => {
-          if (!await lockLivePostgresWorkspace(postgresDatabase(client), workspaceId)) return;
-          await client.query(
+        await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (db) => {
+          if (!await lockLivePostgresWorkspace(db, workspaceId)) return;
+          await db.run(
             "INSERT INTO workspace_mail (id, occurred_at, recipient, subject, action_url, message) VALUES ($1, $2, $3, $4, $5, $6)",
-            values,
+            ...values,
           );
         });
       } else {
@@ -64,13 +64,13 @@ export function createLocalPostgresTelemetry(pool: Pool) {
       }
     },
     async appendAnalytics(workspaceId: string, lines: string[]) {
-      await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (client) => {
-        if (!await lockLivePostgresWorkspace(postgresDatabase(client), workspaceId)) return;
-        await client.query(`
+      await bindPostgresWorkspace(pool, workspaceId).cleanupTransaction(async (db) => {
+        if (!await lockLivePostgresWorkspace(db, workspaceId)) return;
+        await db.run(`
           INSERT INTO product_analytics (occurred_at, event)
           SELECT (event->>'occurred_at')::timestamptz, event
           FROM unnest($1::jsonb[]) AS event
-        `, [lines]);
+        `, lines);
       }, { synchronousCommit: false });
     },
   };

@@ -5,7 +5,7 @@ import type { LocalSourceStorageDestinations } from "./localSourceStorageDestina
 import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { LocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import type { LocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
-import { bindPostgresWorkspace, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import {
   lockPostgresWorkspaceDeletionLease, type PostgresWorkspaceCleanupPhase, type PostgresWorkspaceDeletionLease,
 } from "./postgresWorkspaceErasure";
@@ -66,9 +66,7 @@ export function createLocalWorkspaceDeletion({
     const scoped = bindPostgresWorkspace(pool, workspaceId);
 
     const withLease = <T>(work: (db: PostgresDatabase, phase: PostgresWorkspaceCleanupPhase) => Promise<T>, options?: { erasesSources: boolean }) =>
-      scoped.cleanupTransaction(async (client) => {
-        const tx = postgresDatabase(client);
-
+      scoped.cleanupTransaction(async (tx) => {
         return work(tx, await lockPostgresWorkspaceDeletionLease(tx, workspaceId, lease, options));
       });
 

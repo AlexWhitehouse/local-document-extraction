@@ -259,7 +259,7 @@ test("Workspace reads skip the write lock and cleanup can run with an active del
 
   await database.admin.transaction(async (tx) => {
     await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
-    const readOnly = await workspace.read((client) => postgresDatabase(client).get("SHOW transaction_read_only"));
+    const readOnly = await workspace.read((db) => db.get("SHOW transaction_read_only"));
     expect(readOnly).toEqual({ transaction_read_only: "on" });
   });
 
@@ -267,6 +267,6 @@ test("Workspace reads skip the write lock and cleanup can run with an active del
   await control.recordWorkspaceDeletionIntent({ workspaceId });
   await expect(withWorkspaceTransaction(database.pool, workspaceId, (client) => client.query("SELECT 1")))
     .rejects.toMatchObject({ code: "workspace_deleting" });
-  await expect(workspace.cleanupTransaction((client) => postgresDatabase(client).run("DELETE FROM workspace_deletion_intents")))
+  await expect(workspace.cleanupTransaction((db) => db.run("DELETE FROM workspace_deletion_intents")))
     .resolves.toBe(1);
 });

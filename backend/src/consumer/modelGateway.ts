@@ -10,7 +10,7 @@ import type { WorkspaceGatewayModel } from "../workspaceModelConfiguration";
 import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
 import { PDF_PAGE_OPERATION_LIMITS, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
-import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
+import { PdfSourceFileLimitError } from "../lib/pdfProcessPool";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
 import { getModelPreparationBudget } from "./modelPreparationBudget";
@@ -78,37 +78,12 @@ export async function withPreparedModelSource<T>(
   additionalContextCharacters = 0,
 ): Promise<T> {
   const sourceSize = source instanceof Blob ? source.size : source.byteLength;
-
-  return withPreparedModelSourceFactory(
-    configuration,
-    sourceSize,
-    sourceMimeType,
-    signal,
-    async () => source,
-    work,
-    additionalContextCharacters,
-  );
-}
-
-/** Source derivatives are created only after shared memory and sequencing admission. */
-export async function withPreparedModelSourceFactory<T>(
-  configuration: ModelGatewayConfiguration,
-  sourceSize: number,
-  sourceMimeType: string,
-  signal: AbortSignal | undefined,
-  prepareSource: () => Promise<ArrayBuffer | Blob>,
-  work: (parts: ModelContentPart[], onPrepared: (characters: number) => void) => Promise<T>,
-  additionalContextCharacters = 0,
-): Promise<T> {
-  if (!Number.isSafeInteger(sourceSize) || sourceSize < 0)
-    throw new ModelGatewayRequestError("Invalid model source size");
   const rendered = sourceMimeType === "application/pdf" && !configuration.supports_pdf_input;
 
-  const reservationFor = (size: number) =>
-    Math.max(1024 * 1024, rendered ? PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes * 3 + size + 16 * 1024 * 1024 : size * 4) +
+  const reservation =
+    Math.max(1024 * 1024, rendered ? PDF_PAGE_OPERATION_LIMITS.totalArtifactBytes * 3 + sourceSize + 16 * 1024 * 1024 : sourceSize * 4) +
     additionalContextCharacters * 6;
 
-  const reservation = reservationFor(sourceSize);
   const budget = getModelPreparationBudget();
 
   if (reservation > budget.maxBytes)
@@ -121,23 +96,12 @@ export async function withPreparedModelSourceFactory<T>(
         reservation,
         async (lease) => {
           if (signal?.aborted) throw new ExtractionCancelledError("Model preparation cancelled");
-          const source = await prepareSource();
-          const actualSize = source instanceof Blob ? source.size : source.byteLength;
-
-          if (actualSize > sourceSize)
-            throw new ModelGatewayRequestError("Prepared source exceeds its model preparation reservation");
-
-          // A derivative reserves its worst-case output while it is built. Once its
-          // actual size is known, free that unused allowance before model preparation.
-          const actualReservation = reservationFor(actualSize);
-
-          lease.shrinkTo(actualReservation);
           const sourceBytes = source instanceof Blob ? await source.arrayBuffer() : source;
           const parts = await prepareSourceContent(sourceBytes, sourceMimeType, rendered, signal);
 
           return work(parts, (characters) => {
-            const retainedBytes = actualSize + characters * 6 + 16 * 1024 * 1024;
-            lease.shrinkTo(Math.min(actualReservation, retainedBytes));
+            const retainedBytes = sourceSize + characters * 6 + 16 * 1024 * 1024;
+            lease.shrinkTo(Math.min(reservation, retainedBytes));
           });
         },
         signal,

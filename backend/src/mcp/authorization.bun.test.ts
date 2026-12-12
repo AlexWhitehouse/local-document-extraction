@@ -16,7 +16,7 @@ import { createMcpOperationStore } from "./operations";
 import { createMcpUploadStore } from "./uploads";
 import { actorFor, createMcpGrantStore } from "./grants";
 import { actorCanReadCosts } from "../localActor";
-import { bindPostgresWorkspace, postgresDatabase } from "../postgresConnection";
+import { bindPostgresWorkspace } from "../postgresConnection";
 import { lockWorkspaceTemplateWrites, STARTER_INVOICE_FIELDS } from "../workspaceTemplates";
 import { createLocalAuth } from "../localAuth";
 import { createLocalApplication } from "../localApplication";
@@ -418,8 +418,7 @@ test.each(["template", "tag"] as const)("destructive approval rechecks the %s af
     const approvalId = z.string().parse(proposal.request_id);
     const approval = Promise.withResolvers<Response>();
 
-    await bindPostgresWorkspace(app.database.pool, workspaceId).transaction(async (client) => {
-      const db = postgresDatabase(client);
+    await bindPostgresWorkspace(app.database.pool, workspaceId).transaction(async (db) => {
       await lockWorkspaceTemplateWrites(db);
       approval.resolve(app.request(`/v1/mcp/approvals/${approvalId}`, { decision: "approve" }, app.cookie));
       const deadline = performance.now() + 2_000;

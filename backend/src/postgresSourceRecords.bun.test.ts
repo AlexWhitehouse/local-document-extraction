@@ -1,6 +1,6 @@
 import { listRecoveryWorkspaces } from "./testing/extractionRunnerFixture";
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace } from "./postgresConnection";
 import { listPostgresSourceCleanupWorkspaces } from "./postgresWorkspaceErasure";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresSourceRecordStore } from "./postgresSourceRecords";
@@ -49,7 +49,7 @@ test("PostgreSQL Source cleanup retains the matching intent and serializes again
   await sources.releaseSourceFileCleanup(claim);
   expect(await sources.getRetainedSourceFile(jobId)).toMatchObject({ retained_object_key: "retained" });
   expect(await sources.claimSourceFileCleanup(claim)).toBe(true);
-  await workspace.transaction((client) => deletePostgresExtractionJob(postgresDatabase(client), { jobId }));
+  await workspace.transaction((db) => deletePostgresExtractionJob(db, { jobId }));
 
   // A successful working-file unlink cannot acknowledge an intent for a retained object.
   expect(await sources.markSourceFileCleaned({ ...claim, retainedObjectKey: null })).toBe(false);

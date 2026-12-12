@@ -1,5 +1,5 @@
 import type { LocalRetainedOriginal } from "./localWorkspaceProductStore";
-import { postgresDatabase, type bindPostgresWorkspace } from "./postgresConnection";
+import type { bindPostgresWorkspace } from "./postgresConnection";
 
 /** A Saved Evaluation document: Workspace-owned, independent of any Extraction job. */
 type LocalEvaluationDocument = {
@@ -91,11 +91,7 @@ const RETAINED_ORIGINAL_COLUMNS = `'evaluation_document' AS owner_kind, id AS ow
     source_mime_type AS mime_type, COALESCE(source_name, name) AS name, true AS settled`;
 
 export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  const transaction = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>, options?: { joinWorkspaceTransaction?: boolean }) =>
-    workspace.transaction((client) => work(postgresDatabase(client)), options);
-
-  const read = <T>(work: (database: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   return {
     /** A concurrent retry waits for the winning save's receipt, then returns it without inserting an entry. */
@@ -190,7 +186,7 @@ export function createEvaluationDocumentStore(workspace: ReturnType<typeof bindP
          ORDER BY created_at, document_id LIMIT $1`, limit,
       )),
     async completeEvaluationDocumentDeletionIntent(documentId: string) {
-      await workspace.cleanupTransaction((client) => postgresDatabase(client).run(
+      await workspace.cleanupTransaction((db) => db.run(
         "DELETE FROM evaluation_document_deletion_intents WHERE document_id = $1", documentId,
       ));
     },

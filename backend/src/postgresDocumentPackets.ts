@@ -2,14 +2,129 @@ import { readPostgresPacketCosts } from "./localModelCosts";
 import { DocumentAssessmentValidationError, validateSplitPlan } from "./consumer/documentAssessmentContract";
 import { newId } from "./lib/ids";
 import {
-  decodeColumn, decodePacket, isPageList, isStringList, type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketRow,
+  decodeColumn, isInteger, isModelSnapshot, isPageList, isStringList,
+  type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketExclusion,
 } from "./localDocumentProcessingStore";
 import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { linkPreparedSourceObject, prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
-import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
 import { readPostgresJobSummaries } from "./postgresExtractionReads";
 import { emptyCosts } from "./workspaceCostProjection";
+import type { DocumentProcessingJobs } from "./documentProcessingJobs";
+import type { WorkspaceDocumentProcessingSettings } from "./workspaceDocumentProcessing";
+import type { ProcessingCosts } from "../../shared/processingCosts";
+import { isBoolean, isJsonArray, isJsonObject, isString, type JsonValue } from "../../shared/json";
+
+type PacketRow = Pick<
+  DocumentPacket,
+  | "status"
+  | "source_name"
+  | "source_mime_type"
+  | "source_file_page_count"
+  | "source_file_key"
+  | "template_id"
+  | "template_version"
+  | "plan_revision"
+  | "reason"
+  | "assessment_rounds"
+  | "error_code"
+  | "error_message"
+  | "outcome"
+  | "created_at"
+  | "updated_at"
+> & {
+  id: string;
+  template_tags: string;
+  selected_pages: string;
+  processing_policy: string;
+  plan_accepted: number;
+  groups_json: string;
+  exclusions_json: string;
+  evidence: string;
+  configuration_snapshot: string | null;
+};
+
+function isPageGroups(value: JsonValue): value is number[][] {
+  return isJsonArray(value) && value.every(isPageList);
+}
+
+function isProcessingPolicy(value: JsonValue): value is WorkspaceDocumentProcessingSettings {
+  return isJsonObject(value) && isBoolean(value.enable_smart_splitting) && isBoolean(value.exclude_blank_pages);
+}
+
+function isPacketExclusions(value: JsonValue): value is PacketExclusion[] {
+  return (
+    isJsonArray(value) &&
+    value.every(
+      (exclusion) =>
+        isJsonObject(exclusion) &&
+        isInteger(exclusion.page) &&
+        isString(exclusion.reason) &&
+        (exclusion.verified_blank === undefined || isBoolean(exclusion.verified_blank)),
+    )
+  );
+}
+
+function decodePacket(
+  row: PacketRow,
+  slots: PacketChildSlot[],
+  summaries: ReturnType<DocumentProcessingJobs["getExtractionJobSummaries"]>,
+  retained: boolean,
+  costs: ProcessingCosts,
+): DocumentPacket {
+  const status = row.status;
+
+  return {
+    packet_id: row.id,
+    status,
+    stage:
+      status === "awaiting_review"
+        ? "review"
+        : status === "materializing"
+          ? "materialization"
+          : status === "processing_children"
+            ? "extraction"
+            : ["completed", "failed"].includes(status)
+              ? "finished"
+              : "analysis",
+    source_file_key: row.source_file_key,
+    source_name: row.source_name,
+    source_mime_type: row.source_mime_type,
+    source_file_page_count: row.source_file_page_count,
+    source_retained: retained,
+    template_id: row.template_id,
+    template_version: row.template_version,
+    template_tags: decodeColumn(row.template_tags, "document_packets.template_tags", isStringList),
+    selected_pages: decodeColumn(row.selected_pages, "document_packets.selected_pages", isPageList),
+    processing_policy: decodeColumn(row.processing_policy, "document_packets.processing_policy", isProcessingPolicy),
+    plan_revision: row.plan_revision,
+    plan_accepted: Boolean(row.plan_accepted),
+    plan: {
+      groups: decodeColumn(row.groups_json, "document_packets.groups_json", isPageGroups).map((pages) => ({ pages })),
+      exclusions: decodeColumn(row.exclusions_json, "document_packets.exclusions_json", isPacketExclusions),
+    },
+    children: slots.flatMap((slot) => {
+      const job = summaries.get(slot.job_id);
+
+      return job ? [job] : [];
+    }),
+    child_slots: slots,
+    costs,
+    reason: row.reason,
+    evidence: decodeColumn(row.evidence, "document_packets.evidence", isStringList),
+    assessment_rounds: row.assessment_rounds,
+    configuration_snapshot:
+      row.configuration_snapshot === null
+        ? null
+        : decodeColumn(row.configuration_snapshot, "document_packets.configuration_snapshot", isModelSnapshot),
+    error_code: row.error_code,
+    error_message: row.error_message,
+    outcome: row.outcome,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
 
 type ChildRow = Omit<PacketChildSlot, "pages"> & { packet_id: string; pages: string };
 
@@ -115,12 +230,7 @@ export async function readPostgresDocumentPackets(db: PostgresDatabase, ids: rea
 }
 
 export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   async function readPacket(db: PostgresDatabase, id: string) {
     return (await readPostgresDocumentPackets(db, [id])).get(id) ?? null;
@@ -181,11 +291,11 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
       }),
     recordPacketAssessment: (input: Parameters<DocumentProcessingStore["recordPacketAssessment"]>[0]) =>
       transaction(async (db) => await db.run(
-        `UPDATE document_packets SET reason = $3, evidence = $4, round_pending = false, groups_json = COALESCE($5, groups_json),
-           exclusions_json = COALESCE($6, exclusions_json), updated_at = $7
+        `UPDATE document_packets SET reason = $3, evidence = $4, round_pending = false, groups_json = $5,
+           exclusions_json = $6, updated_at = $7
          WHERE id = $1 AND assessment_rounds = $2 AND status = 'processing'`,
         input.packetId, input.round, input.reason.slice(0, 2000), JSON.stringify(input.evidence),
-        input.groups ? JSON.stringify(input.groups) : null, input.exclusions ? JSON.stringify(input.exclusions) : null, input.updatedAt,
+        JSON.stringify(input.groups), JSON.stringify(input.exclusions), input.updatedAt,
       ) > 0),
     failDocumentPacket: (input: Parameters<DocumentProcessingStore["failDocumentPacket"]>[0]) =>
       transaction(async (db) => {
@@ -341,8 +451,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         return queued;
       }),
     hasCommittedPacketChildSource: (input: { packetId: string; jobId: string; sourceFileKey: string }) =>
-      workspace.cleanupTransaction(async (client) => {
-        const db = postgresDatabase(client);
+      workspace.cleanupTransaction(async (db) => {
         // A lost COMMIT reply can leave the publisher's transaction in flight on its connection.
         await lockPacket(db, input.packetId);
 

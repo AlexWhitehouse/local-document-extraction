@@ -371,8 +371,6 @@ test("owners see where originals are and move them all into the Workspace's curr
   expect(await readObjectResponse(await h.storage())).toMatchObject({ previous_locations_pending: 0 });
   expect((await h.summary()).locations).toMatchObject([{ is_target: true, originals: 2 }]);
 
-  // Nothing depends on the installation bucket any more, so the operator may change it.
-  expect(async () => await h.manifest.assertDestination(null)).not.toThrow();
   expect(await errorCode(await start(h))).toBe("source_storage_move_nothing_to_move");
 });
 

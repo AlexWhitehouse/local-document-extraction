@@ -1994,7 +1994,7 @@ async function verifyCertificateRotation(
         templateId: template, name: template, description: template, tags: [], createdAt: timestamp,
         fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
       });
-      await store.putModelConfiguration({
+      await store.postgresModelConfiguration.put({
         expectedRevision: null,
         updatedAt: timestamp,
         configuration: {

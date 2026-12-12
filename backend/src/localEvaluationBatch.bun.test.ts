@@ -126,7 +126,7 @@ async function fixture(
     credential_ciphertext: vault.encrypt("workspace", "private-credential"),
   };
 
-  await lease.store.putModelConfiguration({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
+  await lease.store.postgresModelConfiguration.put({ configuration, expectedRevision: null, updatedAt: new Date().toISOString() });
 
   let sequential = configuration.sequential_calls;
 
@@ -226,7 +226,7 @@ async function fixture(
     );
 
   const changeConfiguration = async (changes: JsonObject, expectedRevision = 1) => {
-    const saved = await lease.store.putModelConfiguration({
+    const saved = await lease.store.postgresModelConfiguration.put({
       configuration: { ...configuration, ...changes },
       expectedRevision,
       updatedAt: new Date().toISOString(),

@@ -96,8 +96,8 @@ test("real gateway calls retain split reassessments, automatic selection, and re
   cleanups.push(() => {
     gateway.stop(true);
   });
-  const configuration = (await f.store.getModelConfiguration())!;
-  await f.store.putModelConfiguration({
+  const configuration = (await f.store.readModelConfiguration())!;
+  await f.store.postgresModelConfiguration.put({
     expectedRevision: configuration.revision,
     configuration: { ...configuration, gateway_url: gateway.url.toString() },
     updatedAt: at,
@@ -229,8 +229,8 @@ test("automatic jobs filter tags with any-match and classify using only metadata
   await f.template("tpl_invoice");
   await f.template("tpl_finance", ["finance"]);
   await f.template("tpl_receipt", ["receipt"]);
-  const configuration = (await f.store.getModelConfiguration())!;
-  await f.store.putModelConfiguration({
+  const configuration = (await f.store.readModelConfiguration())!;
+  await f.store.postgresModelConfiguration.put({
     expectedRevision: configuration.revision,
     configuration: {
       ...configuration,
@@ -796,8 +796,8 @@ test("each classification round snapshots the current role without resetting pri
         models.push(environment.model_name);
 
         if (models.length === 1) {
-          const configuration = (await f.store.getModelConfiguration())!;
-          await f.store.putModelConfiguration({
+          const configuration = (await f.store.readModelConfiguration())!;
+          await f.store.postgresModelConfiguration.put({
             expectedRevision: configuration.revision,
             configuration: {
               ...configuration,

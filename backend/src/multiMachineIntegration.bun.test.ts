@@ -292,7 +292,7 @@ async function fixture({
       fields: [{ id: "reference", name: "Reference", description: "Reference", data_type: "string" }],
       createdAt: new Date().toISOString(),
     });
-    await store.putModelConfiguration({
+    await store.postgresModelConfiguration.put({
       expectedRevision: null,
       updatedAt: new Date().toISOString(),
       configuration: {

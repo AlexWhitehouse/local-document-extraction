@@ -635,29 +635,46 @@ describe("model gateway configuration", () => {
   });
 });
 
-it("releases unused derivative capacity before the model call and releases the remainder on failure", async () => {
-  const { withPreparedModelSourceFactory } = await import("./modelGateway");
+it("shrinks the source reservation once the request is prepared and releases the remainder on failure", async () => {
+  const { withPreparedModelSource } = await import("./modelGateway");
   const { getModelPreparationSnapshot } = await import("./modelPreparationBudget");
 
   const baseline = getModelPreparationSnapshot().reservedBytes;
-  const upperBound = 32 * 1024 * 1024;
+  const sourceSize = 32 * 1024 * 1024;
   await expect(
-    withPreparedModelSourceFactory(
+    withPreparedModelSource(
       createEnv({ supports_pdf_input: true }),
-      upperBound,
+      new Blob([new Uint8Array(sourceSize)], { type: "application/pdf" }),
       "application/pdf",
       undefined,
-      async () => {
-        expect(getModelPreparationSnapshot().reservedBytes - baseline).toBe(upperBound * 4);
-
-        return new Blob([new Uint8Array(1024)], { type: "application/pdf" });
-      },
       async (_parts, prepared) => {
-        expect(getModelPreparationSnapshot().reservedBytes - baseline).toBeLessThan(upperBound);
+        expect(getModelPreparationSnapshot().reservedBytes - baseline).toBe(sourceSize * 4);
         prepared(2048);
+        expect(getModelPreparationSnapshot().reservedBytes - baseline).toBe(sourceSize + 2048 * 6 + 16 * 1024 * 1024);
         throw new Error("simulated transport failure");
       },
     ),
   ).rejects.toThrow("simulated transport failure");
   expect(getModelPreparationSnapshot().reservedBytes).toBe(baseline);
+});
+
+it("waits for shared memory admission and cancellation skips the model work", async () => {
+  const { withPreparedModelSource } = await import("./modelGateway");
+  const { getModelPreparationBudget, getModelPreparationSnapshot } = await import("./modelPreparationBudget");
+
+  const before = getModelPreparationSnapshot();
+  const controller = new AbortController();
+  let calls = 0;
+  await getModelPreparationBudget().run(before.maxBytes, async () => {
+    const pending = withPreparedModelSource(createEnv(), new Blob(["x"]), "image/png", controller.signal, async () => {
+      calls++;
+    });
+
+    await Bun.sleep(1);
+    expect(calls).toBe(0);
+    controller.abort();
+    await expect(pending).rejects.toThrow("cancelled");
+  });
+  expect(calls).toBe(0);
+  expect(getModelPreparationSnapshot().reservedBytes).toBe(before.reservedBytes);
 });

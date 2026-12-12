@@ -1,7 +1,7 @@
 import { COST_STAGE_IDS, type ProcessingCostStage } from "../../shared/processingCosts";
 import type { JobStatus } from "../../shared/documentStatuses";
 import { readPostgresSearchCatalog, readPostgresSearchFields } from "./jobFieldValueIndex";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 import {
   conditionLeaves,
@@ -458,9 +458,9 @@ async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): 
 
 export function createPostgresJobSearchStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   return {
-    getSearchFields: () => workspace.read(async (client) => ({ templates: await readPostgresSearchFields(postgresDatabase(client)) })),
-    getSearchCatalog: () => workspace.read((client) => readPostgresSearchCatalog(postgresDatabase(client))),
+    getSearchFields: () => workspace.read(async (db) => ({ templates: await readPostgresSearchFields(db) })),
+    getSearchCatalog: () => workspace.read((db) => readPostgresSearchCatalog(db)),
     searchExtractionJobs: (input: JobSearchInput) =>
-      workspace.read((client) => searchPostgresJobs(postgresDatabase(client), input)),
+      workspace.read((db) => searchPostgresJobs(db, input)),
   };
 }

@@ -45,8 +45,7 @@ import { createLocalExtractionQueue, type LocalQueuedExtractionJob } from "./loc
 import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
-import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
+import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY, upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
@@ -418,7 +417,7 @@ function withManagedObjectTrust(candidate: S3SourceStorageConfiguration) {
 }
 
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
-await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
+await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage));
 
 // Routing is needed whenever any bucket can hold originals: the installation's, or one a Workspace saved
 // earlier and whose objects are still readable even after Workspace storage is turned off.

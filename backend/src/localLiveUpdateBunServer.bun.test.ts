@@ -2,7 +2,7 @@ import { workspaceFixture } from "./testing/workspaceControlFixture";
 import { expect, test } from "bun:test";
 
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
+import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdateUpgrade";
 import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { createWaitFor } from "./testing/waitFor";
 

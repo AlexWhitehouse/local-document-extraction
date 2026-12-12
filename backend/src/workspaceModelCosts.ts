@@ -1,7 +1,7 @@
 import { costAmount, type CostAmount } from "../../shared/processingCosts";
 import type { ModelCallObserver } from "./consumer/modelUsage";
 import { newId } from "./lib/ids";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 type WorkspaceModelCostSummary = { calls: number; costs: CostAmount };
 
@@ -19,7 +19,7 @@ export function createWorkspaceModelCostStore(workspace: ReturnType<typeof bindP
       return {
         async started() {
           const id = newId("wcall");
-          await workspace.transaction((client) => postgresDatabase(client).run(
+          await workspace.transaction((db) => db.run(
             `INSERT INTO workspace_model_costs (id, purpose, model, configuration_revision, started_at)
              VALUES ($1, 'search', $2, $3, $4)`,
             id, input.model, input.configurationRevision, input.now(),
@@ -29,7 +29,7 @@ export function createWorkspaceModelCostStore(workspace: ReturnType<typeof bindP
         },
         async finished(id, usage) {
           // A replay cannot add spend or overwrite the original receipt.
-          await workspace.transaction((client) => postgresDatabase(client).run(
+          await workspace.transaction((db) => db.run(
             `UPDATE workspace_model_costs SET amount = $1, currency = $2, cost_source = $3, request_id = $4,
              input_tokens = $5, output_tokens = $6, cached_input_tokens = $7, finished_at = $8
              WHERE id = $9 AND finished_at IS NULL`,

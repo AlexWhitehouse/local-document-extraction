@@ -555,12 +555,19 @@ test("authenticated local Document submission queues the selected Template and n
 
     const runner = createLocalExtractionRunner({
       extract: async () => [{ field_id: "invoice_number", status: "ok", answer: "INV-001" }],
-      onJobLifecycleChange: liveUpdateHub.broadcastJob,
       productAnalytics,
       stateDirectory,
     });
 
     await runner.run(scheduledJobs[0]!);
+    // The installation job event handler broadcasts the stored summary.
+    const completedStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
+
+    try {
+      await liveUpdateHub.broadcastJob(workspace.id, (await completedStore.getExtractionJobSummary(queued.job_id))!);
+    } finally {
+      completedStore.close();
+    }
 
     const completedDetail = await application(
       new Request(`http://127.0.0.1:8787/v1/jobs/${queued.job_id}`, { headers }),
@@ -577,7 +584,7 @@ test("authenticated local Document submission queues the selected Template and n
 
         return jsonPath(envelope, "events", 0, "job", "status");
       }),
-    ).toEqual(["queued", "processing", "completed"]);
+    ).toEqual(["queued", "completed"]);
     expect(lifecycleMessages.join("\n")).not.toContain("invoice.png");
     expect(lifecycleMessages.join("\n")).not.toContain("INV-001");
     expect(analyticsEvents).toEqual([

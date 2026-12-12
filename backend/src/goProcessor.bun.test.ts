@@ -117,7 +117,7 @@ async function fixture(
     return new Response(reply(mode === "invalid_result" ? "invalid JSON" : JSON.stringify(result)), { headers: { "content-type": "application/json" } });
   } });
 
-  await store.putModelConfiguration({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
+  await store.postgresModelConfiguration.put({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
     gateway_url: `http://127.0.0.1:${gateway.port}/v1`, model_name: "test/qwen3.5", credential_ciphertext: createWorkspaceCredentialVault().encrypt(workspaceId, "test-only"),
     sequential_calls: false, supports_pdf_input: !rendered, supports_structured_output: true,
   } });
@@ -127,7 +127,7 @@ async function fixture(
     if (brokenObservers) throw new Error("Simulated observer failure");
   };
 
-  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, notify: observe, outcome: observe, ...bridgeOptions });
+  const processor = await startGoProcessor(processorConfiguration, { stateDirectory, sourceFiles, timeoutMs: 5000, retryDelayMs: 1, schedule: (job) => { scheduled.push(job); }, outcome: observe, ...bridgeOptions });
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
@@ -431,7 +431,7 @@ test("cleared model configuration terminally fails accepted work without spendin
 
   try {
     const queued = await f.submit(false, false, false);
-    await f.store.clearModelConfiguration((await f.store.getModelConfiguration())!.revision);
+    await f.store.postgresModelConfiguration.clear((await f.store.readModelConfiguration())!.revision);
     await f.runner.run(queued);
     expect(await f.store.getExtractionJobSummary("document_test")).toMatchObject({ status: "failed", error_code: "workspace_model_not_configured", current_attempt: 1 });
     expect(f.scheduled).toHaveLength(0);

@@ -1,4 +1,4 @@
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 
 export type JobRetrySkipReason =
@@ -76,8 +76,7 @@ async function lockRetryRows(db: PostgresDatabase, jobIds: readonly string[]) {
 export function createPostgresJobRetryStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   return {
     retryFailedExtractionJobs: ({ jobIds, retriedAt }: { jobIds: readonly string[]; retriedAt: string }) =>
-      workspace.transaction(async (client) => {
-        const db = postgresDatabase(client);
+      workspace.transaction(async (db) => {
         const result: JobRetryResult = { retried: [], skipped: [], reopened_packet_ids: [] };
 
         if (!jobIds.length) return result;

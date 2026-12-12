@@ -112,16 +112,9 @@ test("individual job reads use validators and hydrate results only for changed c
         jobId: "job_poll",
         attempt: 1,
         claimedAt: "2026-08-16T12:02:00.000Z",
+        model: { modelName: "prototype/model", route: "prototype", configurationRevision: 1 },
       }),
     ).not.toBeNull();
-    expect(
-      await lease.store.recordExtractionJobModel({
-        jobId: "job_poll",
-        attempt: 1,
-        modelName: "prototype/model",
-        route: "prototype",
-      }),
-    ).toBe(true);
     expect(
       await lease.store.completeExtractionJob({
         jobId: "job_poll",

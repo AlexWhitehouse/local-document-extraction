@@ -10,7 +10,7 @@ import {
 } from "../../shared/processingCosts";
 import type { ModelCallObserver } from "./consumer/modelUsage";
 import { newId } from "./lib/ids";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 function summary(costs: StageCosts): ProcessingCosts {
   return { currency: "USD", ...costs, total: totalStageCost(costs) };
@@ -136,12 +136,7 @@ type ModelCostObserverInput = {
 };
 
 export function createPostgresModelCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   return {
     modelCallObserver(input: ModelCostObserverInput): ModelCallObserver {

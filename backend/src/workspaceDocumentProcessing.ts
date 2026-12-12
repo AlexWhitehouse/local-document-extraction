@@ -1,7 +1,7 @@
 import { isJsonObject, type JsonValue, isBoolean } from "../../shared/json";
 import { HttpError } from "./lib/http";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 export type WorkspaceDocumentProcessingSettings = {
   enable_smart_splitting: boolean;
@@ -46,11 +46,7 @@ function assertProcessingSettingsMatch(
 }
 
 export function createPostgresWorkspaceProcessingSettingsStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  const transaction = <T>(work: (database: PostgresDatabase) => Promise<T>) =>
-    workspace.transaction((client) => work(postgresDatabase(client)));
-
-  const read = <T>(work: (database: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   async function readSettings(database: PostgresDatabase, lock: boolean): Promise<WorkspaceDocumentProcessingSettings> {
     const row = await database.get<{ enable_smart_splitting: number; exclude_blank_pages: number }>(

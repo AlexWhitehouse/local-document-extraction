@@ -338,11 +338,10 @@ export function createInstallationSourceFiles({
 
       return file && new Uint8Array(await file.arrayBuffer());
     },
-    async write({ workspaceId, jobId, mimeType, bytes, localPath, destinationKey }) {
+    async write({ workspaceId, jobId, mimeType, bytes, destinationKey }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
       assertWorkspaceKey(key, workspaceId);
-      const file = localPath ? Bun.file(localPath) : new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)]);
-      await writeSource(key, file, mimeType, localPath);
+      await writeSource(key, new Blob([bytes instanceof ArrayBuffer ? bytes : Uint8Array.from(bytes)]), mimeType);
 
       return key;
     },

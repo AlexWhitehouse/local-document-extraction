@@ -1,12 +1,8 @@
 import { createHash } from "node:crypto";
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { errorResponse, HttpError, ifNoneMatchIncludes } from "./lib/http";
-import {
-  countPdfSourceFilePages,
-  InvalidPdfSourceFileError,
-  PdfSourceFileCapacityError,
-  PdfSourceFileLimitError,
-} from "./lib/sourceFilePageCount";
+import { countPdfSourceFilePages } from "./lib/sourceFilePageCount";
+import { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./lib/pdfProcessPool";
 import { withAuthorizedProductStore, type ProductServices } from "./localProductHttpAccess";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import { openRetainedSource } from "./localRetainedSourceRead";
