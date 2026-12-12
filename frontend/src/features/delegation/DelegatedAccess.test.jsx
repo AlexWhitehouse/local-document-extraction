@@ -202,8 +202,11 @@ describe("MCP connect: sign-in continuation", () => {
 });
 
 describe("MCP connect: consent", () => {
-  it("sends the signed query unchanged, requires a workspace and grants only the chosen access", async () => {
+  beforeEach(() => {
     routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
+  });
+
+  it("sends the signed query unchanged, requires a workspace and grants only the chosen access", async () => {
     routes["POST /v1/mcp/consent"] = () => respond({ redirect_uri: "https://claude.ai/callback?code=abc&state=xyz" });
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
@@ -241,7 +244,6 @@ describe("MCP connect: consent", () => {
   });
 
   it("denies without creating a grant and follows the client's error redirect", async () => {
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     routes["POST /v1/mcp/consent"] = () => respond({ redirect_uri: "https://claude.ai/callback?error=access_denied" });
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
@@ -255,8 +257,7 @@ describe("MCP connect: consent", () => {
   it.each(["javascript:alert(1)", "data:text/html,hi", `${window.location.origin}/workspaces/ws_a`, "http://evil.example/cb"])(
     "refuses an unsafe redirect %s",
     async (redirect) => {
-      routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
-      routes["POST /v1/mcp/consent"] = () => respond({ redirect_uri: redirect });
+        routes["POST /v1/mcp/consent"] = () => respond({ redirect_uri: redirect });
       const user = userEvent.setup();
       renderAt(`/mcp/connect?${SIGNED_QUERY}&returnTo=${encodeURIComponent("https://evil.example")}`);
 
@@ -277,7 +278,6 @@ describe("MCP connect: consent", () => {
   });
 
   it("switches to the expired state when the request expires before the decision", async () => {
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     routes["POST /v1/mcp/consent"] = () => failure("mcp_authorization_expired", 400);
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
@@ -305,7 +305,6 @@ describe("MCP connect: consent", () => {
 
   it("blocks both decisions from an impersonated session", async () => {
     sessionStore.value = session("user_1", "session_1", { impersonatedBy: "admin_1" });
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
 
@@ -361,7 +360,6 @@ describe("MCP connect: consent", () => {
   );
 
   it("says how long access lasts and updates it when the app stays connected", async () => {
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
 
@@ -390,7 +388,6 @@ describe("MCP connect: consent", () => {
 
   it("drops a decision that finishes after the account changed", async () => {
     let finish;
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     routes["POST /v1/mcp/consent"] = () => new Promise((resolve) => (finish = resolve));
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
@@ -409,7 +406,6 @@ describe("MCP connect: consent", () => {
   });
 
   it("signs out without sending the signed request", async () => {
-    routes["GET /v1/mcp/consent"] = () => respond(CONSENT);
     const user = userEvent.setup();
     renderAt(`/mcp/connect?${SIGNED_QUERY}`);
 
@@ -456,8 +452,11 @@ describe("Connected apps", () => {
     ],
   };
 
-  it("opens from the profile menu without leaving the session", async () => {
+  beforeEach(() => {
     routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
+  });
+
+  it("opens from the profile menu without leaving the session", async () => {
     const user = userEvent.setup();
     renderAt("/workspaces/ws_a");
 
@@ -470,7 +469,6 @@ describe("Connected apps", () => {
   });
 
   it("lists active connections with identity, workspace access and capabilities", async () => {
-    routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
     renderAt("/connected-apps");
 
     const table = await screen.findByRole("table", { name: "Connected apps" });
@@ -489,7 +487,6 @@ describe("Connected apps", () => {
   });
 
   it("copies the connection address from its labelled control", async () => {
-    routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
     const user = userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, "writeText");
 
@@ -525,7 +522,6 @@ describe("Connected apps", () => {
   });
 
   it("treats an already disconnected app as disconnected", async () => {
-    routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
     routes["DELETE /v1/mcp/connections/grant_1"] = () => failure("mcp_connection_not_found", 404);
     const user = userEvent.setup();
     renderAt("/connected-apps");
@@ -537,7 +533,6 @@ describe("Connected apps", () => {
   });
 
   it("keeps a failed disconnect inside the dialog", async () => {
-    routes["GET /v1/mcp/connections"] = () => respond(CONNECTIONS);
     routes["DELETE /v1/mcp/connections/grant_1"] = () => failure("internal", 500);
     const user = userEvent.setup();
     renderAt("/connected-apps");
@@ -610,8 +605,11 @@ describe("Approval requests", () => {
     status: "pending",
   };
 
-  it("shows the exact action and approves it once, revealing a rotated key only here", async () => {
+  beforeEach(() => {
     routes["GET /v1/mcp/approvals/ap_1"] = () => respond(APPROVAL);
+  });
+
+  it("shows the exact action and approves it once, revealing a rotated key only here", async () => {
     routes["POST /v1/mcp/approvals/ap_1"] = () =>
       respond({ ...APPROVAL, status: "completed", result: { api_key: "wk_new_secret" } });
     const user = userEvent.setup();
@@ -649,7 +647,6 @@ describe("Approval requests", () => {
   });
 
   it("denies a request", async () => {
-    routes["GET /v1/mcp/approvals/ap_1"] = () => respond(APPROVAL);
     routes["POST /v1/mcp/approvals/ap_1"] = () => respond({ ...APPROVAL, status: "denied" });
     const user = userEvent.setup();
     renderAt("/mcp/approvals/ap_1");
@@ -693,7 +690,6 @@ describe("Approval requests", () => {
 
   it("blocks both decisions from an impersonated session", async () => {
     sessionStore.value = session("user_1", "session_1", { impersonatedBy: "admin_1" });
-    routes["GET /v1/mcp/approvals/ap_1"] = () => respond(APPROVAL);
     renderAt("/mcp/approvals/ap_1");
 
     expect((await screen.findByRole("button", { name: "Approve" })).disabled).toBe(true);
@@ -766,12 +762,15 @@ describe("Upload links", () => {
     max_source_file_bytes: 1024,
   };
 
+  beforeEach(() => {
+    routes["GET /v1/mcp/uploads/up_1"] = () => respond(UPLOAD);
+  });
+
   function fileInput() {
     return screen.getByLabelText("Choose a document");
   }
 
   it("rejects an unsupported or oversized file before uploading", async () => {
-    routes["GET /v1/mcp/uploads/up_1"] = () => respond(UPLOAD);
     const user = userEvent.setup({ applyAccept: false });
     renderAt("/mcp/uploads/up_1");
 
@@ -788,7 +787,6 @@ describe("Upload links", () => {
   });
 
   it("uploads one document as multipart and shows the next step", async () => {
-    routes["GET /v1/mcp/uploads/up_1"] = () => respond(UPLOAD);
     routes["POST /v1/mcp/uploads/up_1"] = () => respond({ id: "up_1", status: "uploaded", source_ref: "src_1" });
     const user = userEvent.setup();
     renderAt("/mcp/uploads/up_1");
@@ -838,7 +836,6 @@ describe("Upload links", () => {
 
   it("keeps an impersonated session from uploading", async () => {
     sessionStore.value = session("user_1", "session_1", { impersonatedBy: "admin_1" });
-    routes["GET /v1/mcp/uploads/up_1"] = () => respond(UPLOAD);
     const user = userEvent.setup();
     renderAt("/mcp/uploads/up_1");
 
