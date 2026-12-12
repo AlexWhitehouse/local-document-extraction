@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { SEARCH_LIMITS, validateCommandInterpretation } from "../../../../shared/documentSearch.ts";
+import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { useMaintenance } from "../../lib/maintenance";
 import { describeError } from "../../lib/describeError";
 import { pluralize } from "../../lib/text";
@@ -8,7 +8,8 @@ import { ModalDialog } from "../layout/ModalDialog.jsx";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { Skeleton } from "../ui/States.jsx";
-import { askLooksLikeQuestion, interpretLocally, lexCommand, mergeInterpretations } from "./commandParser.js";
+import { acceptModelReading } from "./commandMerge.js";
+import { readCommand } from "./commandParser.js";
 import { describeFilter } from "./describeFilter.js";
 import { FLOW_REGISTRY } from "./flows/index.js";
 import { PalettePills, PillLegend } from "./PalettePills.jsx";
@@ -206,15 +207,6 @@ function matchingTemplates(templates, interpretation) {
   );
 }
 
-// The parser's reading wins for what it recognised; a merge the catalogue rejects falls back to the model's.
-function mergedInterpretation(local, answered, segments, catalog) {
-  try {
-    return validateCommandInterpretation(mergeInterpretations(local, answered, segments), catalog);
-  } catch {
-    return answered;
-  }
-}
-
 /**
  * The command palette: a centred spotlight over the dimmed page. Typing shows instant local
  * matches; Enter turns the sentence into pills, interprets it (locally when it can, otherwise with
@@ -276,12 +268,9 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
   // run without the model.
   const preview = useMemo(() => {
     if (!trimmed) return null;
-    const segments = lexCommand(trimmed, catalog, { workspaces });
+    const { askFirst, local } = readCommand(trimmed, catalog, { today: context.today, workspaces });
 
-    return {
-      askFirst: askLooksLikeQuestion(trimmed, segments),
-      complete: interpretLocally(segments, catalog, { today: context.today, workspaces }).complete,
-    };
+    return { askFirst, complete: local.complete };
   }, [trimmed, catalog, context.today, workspaces]);
 
   // Documents whose name matches, debounced; the other groups don't wait for it.
@@ -591,8 +580,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
       if (run !== runRef.current || closingRef.current) return;
     }
 
-    const segments = lexCommand(value, activeCatalog, { workspaces });
-    const local = interpretLocally(segments, activeCatalog, { today: context.today, workspaces });
+    const { segments, local, needsModel } = readCommand(value, activeCatalog, { today: context.today, workspaces });
     const base = { text: value, segments, localResolved: local.resolved, error: null, noModel: false };
 
     backRef.current = null;
@@ -602,7 +590,8 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
     setMode("pills");
     setHighlight(0);
 
-    if (local.complete || activeCatalog.interpretation?.available !== true) {
+    // With no model available, the local reading runs as it stands; a failed model call below falls back to it too.
+    if (!needsModel) {
       setAsk({
         ...base,
         interpretation: local.interpretation,
@@ -628,8 +617,7 @@ export function CommandPalette({ context, closing: closeRequested = false, onReq
         signal: controller.signal,
       });
 
-      const answered = validateCommandInterpretation(answer, activeCatalog);
-      const checked = mergedInterpretation(local.interpretation, answered, segments, activeCatalog);
+      const checked = acceptModelReading(local.interpretation, answer, segments, activeCatalog);
 
       if (run !== runRef.current) return;
 

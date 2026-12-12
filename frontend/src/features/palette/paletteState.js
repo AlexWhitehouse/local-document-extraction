@@ -9,7 +9,8 @@ import {
   usesCost,
 } from "../../../../shared/documentSearch.ts";
 import { isJsonArray, isJsonObject, isString } from "../../../../shared/json.ts";
-import { isCostPhrase, PROCESSING_COST_LABEL } from "./commandParser.js";
+import { isCostPhrase } from "./commandConditions.js";
+import { PROCESSING_COST_LABEL } from "./commandVocabulary.js";
 
 // Pure helpers and small hooks shared by the command palette shell, its results and its bulk flows.
 
