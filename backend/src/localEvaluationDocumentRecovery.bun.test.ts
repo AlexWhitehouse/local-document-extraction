@@ -1,7 +1,8 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase, testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalApplication, createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
 import { createEvaluationDocumentStore, type EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
-import { bindPostgresWorkspace, erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces } from "./postgresConnection";
+import { bindPostgresWorkspace } from "./postgresConnection";
+import { erasePostgresWorkspaceRows, listEvaluationCleanupWorkspaces } from "./postgresWorkspaceErasure";
 import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { type JsonValue, isNumber } from "../../shared/json";

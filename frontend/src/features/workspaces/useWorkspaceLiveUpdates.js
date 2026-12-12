@@ -72,7 +72,9 @@ export function useWorkspaceLiveUpdates({
       accessRetryTimer: null,
       accessRetryAttempts: 0,
       accessCheckNeeded: false,
+      // Refreshes held back while access is unconfirmed. Each kind is kept and replayed on its own.
       documentsNeedRefresh: false,
+      evaluationLibraryNeedsRevalidation: false,
       socketOpen: false,
     };
 
@@ -129,6 +131,19 @@ export function useWorkspaceLiveUpdates({
     }
   }, []);
 
+  // Replays what arrived during an access check once access is confirmed.
+  const replayHeldRefreshes = useCallback((lifetime) => {
+    if (lifetime.evaluationLibraryNeedsRevalidation) {
+      lifetime.evaluationLibraryNeedsRevalidation = false;
+      callbacks.current?.onEvaluationLibraryRevalidation?.();
+    }
+
+    if (lifetime.documentsNeedRefresh) {
+      lifetime.documentsNeedRefresh = false;
+      refreshDocuments(lifetime);
+    }
+  }, [refreshDocuments]);
+
   const revalidateAccess = useCallback(function checkAccess() {
     const lifetime = lifetimeRef.current;
     const current = callbacks.current;
@@ -143,8 +158,11 @@ export function useWorkspaceLiveUpdates({
     lifetime.accessCheckNeeded = false;
 
     async function run() {
+      let confirmed = false;
+
       try {
         await current.onWorkspaceAccessRevalidation();
+        confirmed = true;
 
         if (lifetime.socketOpen) lifetime.accessRetryAttempts = 0;
       } catch {
@@ -154,10 +172,8 @@ export function useWorkspaceLiveUpdates({
       if (lifetimeRef.current !== lifetime) return;
       lifetime.accessRevalidationPending = false;
 
-      if (lifetime.documentsNeedRefresh) {
-        lifetime.documentsNeedRefresh = false;
-        refreshDocuments(lifetime);
-      }
+      // A failed check keeps them held for the retry.
+      if (confirmed) replayHeldRefreshes(lifetime);
 
       const delay = retryDelay(ACCESS_REVALIDATION_RETRY_MS, lifetime.accessRetryAttempts++);
 
@@ -169,7 +185,7 @@ export function useWorkspaceLiveUpdates({
     }
 
     void run();
-  }, [refreshDocuments]);
+  }, [replayHeldRefreshes]);
 
   // Poll slowly until the socket can deliver updates again, including when WebSocket is unavailable.
   useEffect(() => {
@@ -205,6 +221,9 @@ export function useWorkspaceLiveUpdates({
         lifetime.revalidateAfterReconnect = false;
         refreshDocuments(lifetime);
       }
+
+      // The server accepted the socket, which confirms access unless a check is still running.
+      if (!lifetime.accessRevalidationPending) replayHeldRefreshes(lifetime);
     };
 
     const scheduleReconnect = (event) => {
@@ -242,6 +261,8 @@ export function useWorkspaceLiveUpdates({
       if (lifetime.accessRevalidationPending || lifetime.accessCheckNeeded) {
         if (revalidateWorkspace || revalidateJobs || jobs.length) lifetime.documentsNeedRefresh = true;
 
+        if (revalidateWorkspace) lifetime.evaluationLibraryNeedsRevalidation = true;
+
         return;
       }
 
@@ -259,7 +280,7 @@ export function useWorkspaceLiveUpdates({
       active = false;
       socket.close();
     };
-  }, [scope, waitingToReconnect, revalidateAccess, scheduleCapacityRefresh, refreshDocuments]);
+  }, [scope, waitingToReconnect, revalidateAccess, scheduleCapacityRefresh, refreshDocuments, replayHeldRefreshes]);
 
   return {
     subscribeToDocuments,

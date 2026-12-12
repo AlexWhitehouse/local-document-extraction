@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "resumeHeader": "x-resume-capacity",
+  "limits": {
+    "requestBytes": 35651584,
+    "responseBytes": 2097152,
+    "resultBytes": 33554432,
+    "assessmentResultBytes": 196608
+  },
+  "usage": {
+    "suffix": "-with-usage",
+    "request": { "result": "json", "receipt": "#receipt" }
+  },
+  "rejection": { "status": 409, "body": "#failure" },
+  "schemas": {
+    "receipt": { "id": "string", "body": "object", "headers": "object" },
+    "failure": { "message": "string", "retryable": "boolean", "retry_after_ms": "number", "status": "number", "code": "string?" }
+  },
+  "operations": {
+    "next": { "request": "null", "response": { "stage": "string", "task": "object?" } },
+    "capacity/suspend": { "request": "null", "response": {} },
+    "call/start": { "request": "null", "response": { "id": "string" } },
+    "call/finish": { "request": "#receipt", "response": {}, "afterCancellation": true },
+    "route/complete": { "request": "json", "response": {}, "usage": true },
+    "split/complete": { "request": "json", "response": {}, "usage": true },
+    "extract/complete": { "request": "json", "response": {}, "usage": true },
+    "materialize/complete": { "request": { "artifacts": "array" }, "response": {} },
+    "failure": { "request": { "stage": "string", "failure": "#failure" }, "response": {} }
+  }
+}

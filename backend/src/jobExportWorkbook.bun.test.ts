@@ -294,7 +294,147 @@ describe("job export workbook", () => {
     expect(values["Malformed Object — Count"]).toBe("1");
     expect(values["Malformed Array"]).toBe('["1"]');
   });
+
+  it("keeps a dotted key and the matching nested path in distinct columns", async () => {
+    const worksheet = await exportHeaders([field("meta", "Meta", "object", 0)], [[{ "a.b": 1, a: { b: 2 } }]]);
+
+    const extractionHeadings = headings(worksheet).slice(12);
+
+    expect(extractionHeadings).toEqual(["Meta — A — B", "Meta — A.b"]);
+    expect(records(worksheet)[0]).toMatchObject({ "Meta — A — B": 2, "Meta — A.b": 1 });
+  });
+
+  it("names the source path when readable headings coincide", async () => {
+    const worksheet = await exportHeaders(
+      [field("meta", "Meta", "object", 0)],
+      [[{ first_name: "Ada", firstName: "Grace", "a — b": "flat", a: { b: "nested" } }]],
+    );
+
+    expect(headings(worksheet).slice(12)).toEqual([
+      "Meta — A — B (a › b)",
+      "Meta — A — B (a — b)",
+      "Meta — First Name (first_name)",
+      "Meta — First Name (firstName)",
+    ]);
+    expect(records(worksheet)[0]).toMatchObject({
+      "Meta — A — B (a › b)": "nested",
+      "Meta — A — B (a — b)": "flat",
+      "Meta — First Name (first_name)": "Ada",
+      "Meta — First Name (firstName)": "Grace",
+    });
+  });
+
+  it("keeps malformed nested values visible without duplicating expanded objects", async () => {
+    const worksheet = await exportHeaders(
+      [field("meta", "Meta", "object", 0)],
+      [[{ a: { b: 1 } }], [{ a: "text" }], [{ a: [1, { b: 2 }] }], [{ a: { b: {} } }], [{ a: null }]],
+    );
+
+    expect(headings(worksheet).slice(12)).toEqual(["Meta — A", "Meta — A — B"]);
+    expect(records(worksheet).map((row) => [row["Meta — A"], row["Meta — A — B"]])).toEqual([
+      [null, 1],
+      ["text", null],
+      ['[1,{"b":2}]', null],
+      [null, "{}"],
+      [null, null],
+    ]);
+  });
+
+  it("preserves invalid values for scalar and object fields", async () => {
+    const worksheet = await exportHeaders(
+      [field("name", "Name", "string", 0), field("supplier", "Supplier", "object", 1)],
+      [
+        [{ first: "Ada" }, "Acme Ltd"],
+        ["Grace", ["Acme", "Ltd"]],
+        ["Linus", { city: "Leeds" }],
+      ],
+    );
+
+    expect(headings(worksheet).slice(12)).toEqual(["Name", "Supplier", "Supplier — City"]);
+    expect(records(worksheet).map((row) => [row.Name, row.Supplier, row["Supplier — City"]])).toEqual([
+      ['{"first":"Ada"}', "Acme Ltd", null],
+      ["Grace", '["Acme","Ltd"]', null],
+      ["Linus", null, "Leeds"],
+    ]);
+  });
+
+  it("reads only own members for constructor and toString columns", async () => {
+    const description = tableDescription([
+      { key: "constructor", heading: "Constructor", data_type: "string" },
+      { key: "toString", heading: "To String", data_type: "string" },
+    ]);
+
+    const exported = await buildJobExportWorkbook({
+      jobs: [
+        job({
+          fields: [field("meta", "Meta", "object", 0), field("rows", "Rows", "array<object>", 1, description)],
+          job_id: "job_missing",
+          results: [
+            result("meta", "Meta", "object", "ok", { other: "x" }),
+            result("rows", "Rows", "array<object>", "ok", [{ other: "x" }]),
+          ],
+        }),
+        job({
+          fields: [field("meta", "Meta", "object", 0), field("rows", "Rows", "array<object>", 1, description)],
+          job_id: "job_supplied",
+          created_at: "2026-08-16T09:00:00.000Z",
+          results: [
+            result("meta", "Meta", "object", "ok", { constructor: "Explicit", toString: "Text" }),
+            result("rows", "Rows", "array<object>", "ok", [{ constructor: "Explicit", toString: "Text" }]),
+          ],
+        }),
+      ],
+      workspaceName: "Prototype Workspace",
+    });
+
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(exported.bytes).buffer);
+    const headerRows = records(workbook.getWorksheet("Invoice — Headers")!);
+    const tableRows = records(workbook.getWorksheet("Invoice — Rows")!);
+
+    expect(headerRows.map((row) => [row["Job ID"], row["Meta — Constructor"], row["Meta — To String"]])).toEqual([
+      ["job_missing", null, null],
+      ["job_supplied", "Explicit", "Text"],
+    ]);
+    expect(tableRows.map((row) => [row["Job ID"], row.Constructor, row["To String"]])).toEqual([
+      ["job_missing", null, null],
+      ["job_supplied", "Explicit", "Text"],
+    ]);
+  });
 });
+
+async function exportHeaders(
+  fields: WorkbookJob["fields"],
+  answers: Array<Array<WorkbookJob["results"][number]["answer"]>>,
+): Promise<ExcelJS.Worksheet> {
+  const exported = await buildJobExportWorkbook({
+    jobs: answers.map((jobAnswers, jobIndex) =>
+      job({
+        fields,
+        job_id: `job_${jobIndex}`,
+        // Newest first in the export, so later answers get earlier timestamps to keep input order.
+        created_at: new Date(Date.UTC(2026, 7, 16, 10) - jobIndex * 60_000).toISOString(),
+        results: jobAnswers.map((answer, fieldIndex) => {
+          const definition = fields[fieldIndex]!;
+
+          return result(definition.id, definition.name, definition.data_type, "ok", answer);
+        }),
+      }),
+    ),
+    workspaceName: "Paths",
+  });
+
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(Uint8Array.from(exported.bytes).buffer);
+
+  return workbook.worksheets[0]!;
+}
+
+function headings(worksheet: ExcelJS.Worksheet): string[] {
+  return Array.from({ length: worksheet.getRow(1).cellCount }, (_, index) =>
+    String(worksheet.getCell(1, index + 1).value),
+  );
+}
 
 function field(
   id: string,

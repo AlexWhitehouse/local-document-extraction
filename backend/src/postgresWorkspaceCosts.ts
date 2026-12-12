@@ -4,7 +4,7 @@ import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments, read
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { addMetrics, emptyMetrics } from "./workspaceCostProjection";
 import type { CostListQuery } from "./workspaceCostQueries";
-import type { createWorkspaceModelCostStore } from "./workspaceModelCosts";
+import { readPostgresSearchCosts } from "./workspaceModelCosts";
 
 type Position = { id: string; value: number | string };
 
@@ -52,6 +52,22 @@ function partitions(range: CostRange) {
   );
 }
 
+/**
+ * Bounds of each bucket for per-bucket index walks. Forced row-level security keeps
+ * non-leakproof functions such as `substr` out of index conditions, so the hourly
+ * expression indexes cannot be used. Each walk instead uses the day index and filters
+ * by the bucket's leakproof `created_at` range.
+ */
+function partitionBounds(range: CostRange) {
+  const step = range.unit === "hour" ? 3600000 : 86400000;
+
+  return partitions(range).map((key) => {
+    const start = range.unit === "hour" ? `${key}:00:00.000Z` : `${key}T00:00:00.000Z`;
+
+    return { bucket: key, day: key.slice(0, 10), start, end: new Date(Date.parse(start) + step).toISOString() };
+  });
+}
+
 async function bucketRows(db: PostgresDatabase, range: CostRange) {
   const keys = partitions(range);
   const rows = await db.all<{ bucket: string; data: string }>("SELECT bucket, data FROM cost_buckets WHERE bucket = ANY($1)", keys);
@@ -64,13 +80,22 @@ async function bucketRows(db: PostgresDatabase, range: CostRange) {
   });
 }
 
+/**
+ * Projected figures lag behind receipts and Documents by the uploads still waiting
+ * in `cost_dirty`. `pendingUploads` reports that lag; `updating` is true while any wait.
+ */
 async function projectionState(db: PostgresDatabase) {
-  const row = await db.get<{ earliest: string | null; updating: boolean }>(
+  const row = await db.get<{ earliest: string | null; pending: number }>(
     `SELECT (SELECT created_at FROM cost_uploads ORDER BY created_at, id LIMIT 1) AS earliest,
-      EXISTS(SELECT 1 FROM cost_dirty) AS updating`,
+      (SELECT COUNT(*)::integer FROM cost_dirty) AS pending`,
   );
 
-  return { earliest: row?.earliest ?? null, updating: row?.updating ?? false, historyBuilding: false, generatedAt: new Date().toISOString() };
+  const pendingUploads = row?.pending ?? 0;
+
+  return {
+    earliest: row?.earliest ?? null, updating: pendingUploads > 0, pendingUploads, historyBuilding: false,
+    generatedAt: new Date().toISOString(),
+  };
 }
 
 async function readCandidates(db: PostgresDatabase, query: CostListQuery, position: Position | null, limit: number) {
@@ -90,22 +115,17 @@ async function readCandidates(db: PostgresDatabase, query: CostListQuery, positi
     return db.all<UploadRow>(`${select} WHERE ${conditions} ORDER BY created_at DESC, id DESC LIMIT $6`, ...parameters);
   }
 
-  const partition = query.unit === "hour" ? "substr(created_at,1,13)" : "day";
-
   return db.all<UploadRow>(
-    `SELECT candidate.* FROM unnest($8::text[]) AS bucket
+    `SELECT candidate.* FROM jsonb_to_recordset($8::jsonb) AS bucket(day text, start text, "end" text)
      CROSS JOIN LATERAL (
-       ${select} WHERE ${partition} = bucket AND ${conditions}
+       ${select} WHERE day = bucket.day AND created_at >= bucket.start AND created_at < bucket."end" AND ${conditions}
        ORDER BY ${column} DESC, id DESC LIMIT $6
      ) candidate ORDER BY candidate.value DESC, candidate.id DESC LIMIT $6`,
-    ...parameters, partitions(query),
+    ...parameters, JSON.stringify(partitionBounds(query)),
   );
 }
 
-export function createPostgresWorkspaceCostStore(
-  workspace: ReturnType<typeof bindPostgresWorkspace>,
-  readSearchCosts: ReturnType<typeof createWorkspaceModelCostStore>["readSearchCosts"],
-) {
+export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
     return workspace.transaction((client) => work(postgresDatabase(client)));
   }
@@ -113,10 +133,16 @@ export function createPostgresWorkspaceCostStore(
   const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
     workspace.read((client) => work(postgresDatabase(client)));
 
+  const readSnapshot = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
+    workspace.readSnapshot((client) => work(postgresDatabase(client)));
+
   return {
     processCostUpdates: (maximum?: number, budgetMs?: number) =>
       transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
-    getCostOverview: (range: CostRange) => read(async (db) => {
+    // Metadata, buckets, quotas, samples and search receipts share one snapshot, so a
+    // concurrent refresh is either wholly visible or not at all. Search spend comes from
+    // receipts and is never part of `totals`; projected totals may still lag by `pendingUploads`.
+    getCostOverview: (range: CostRange) => readSnapshot(async (db) => {
       const metadata = await projectionState(db);
       const buckets = await bucketRows(db, range);
       const totals = buckets.reduce((sum, bucket) => addMetrics(sum, bucket), emptyMetrics());
@@ -143,16 +169,21 @@ export function createPostgresWorkspaceCostStore(
         }
       }
 
-      const partition = range.unit === "hour" ? "substr(d.created_at,1,13)" : "d.day";
+      const sampled = partitionBounds(range).flatMap((bounds) => {
+        const quota = quotas.get(bounds.bucket);
+
+        return quota ? [{ ...bounds, quota }] : [];
+      });
 
       const rows = await db.all<{ bucket: string; data: string }>(
         `SELECT q.bucket, sample.data
-         FROM jsonb_each_text($1::jsonb) AS q(bucket, quota)
+         FROM jsonb_to_recordset($1::jsonb) AS q(bucket text, day text, start text, "end" text, quota integer)
          CROSS JOIN LATERAL (
-           SELECT d.data FROM cost_documents d WHERE ${partition} = q.bucket AND d.eligible = 1
-           ORDER BY sample_key, id LIMIT q.quota::integer
+           SELECT d.data FROM cost_documents d
+           WHERE d.day = q.day AND d.created_at >= q.start AND d.created_at < q."end" AND d.eligible = 1
+           ORDER BY d.sample_key, d.id LIMIT q.quota
          ) sample`,
-        JSON.stringify(Object.fromEntries(quotas)),
+        JSON.stringify(sampled),
       );
 
       const counts = new Map(buckets.map((bucket) => [bucket.key, bucket.fullyCostedDocuments]));
@@ -162,16 +193,10 @@ export function createPostgresWorkspaceCostStore(
         weight: (counts.get(row.bucket) ?? 0) / (quotas.get(row.bucket) ?? 1),
       }));
 
-      return { ...metadata, range, totals, previous, buckets, samples,
-        sampled: samples.length < totals.fullyCostedDocuments };
-    }).then(async (overview) => {
-      const previous = overview.previous ? {
-        ...range,
-        start: new Date(2 * Date.parse(range.start) - Date.parse(range.end)).toISOString(),
-        end: range.start,
-      } : null;
+      const searchCosts = await readPostgresSearchCosts(db, range, previous ? previousRange : null);
 
-      return { ...overview, ...await readSearchCosts(range, previous) };
+      return { ...metadata, range, totals, previous, buckets, samples,
+        sampled: samples.length < totals.fullyCostedDocuments, ...searchCosts };
     }),
     listCostUploads: (query: CostListQuery) => read(async (db) => {
       const position = readCursor(query);

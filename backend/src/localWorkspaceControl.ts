@@ -1,4 +1,5 @@
-import { lockPostgresWorkspaceDeletionLease, type PostgresDatabase, type PostgresWorkspaceDeletionLease } from "./postgresConnection";
+import type { PostgresDatabase } from "./postgresConnection";
+import { lockPostgresWorkspaceDeletionLease, type PostgresWorkspaceDeletionLease } from "./postgresWorkspaceErasure";
 import { createHash } from "node:crypto";
 
 import { evaluateWorkspaceMemberAction, type WorkspaceMemberAction, type WorkspaceRole } from "../../shared/workspaceMemberPolicy";

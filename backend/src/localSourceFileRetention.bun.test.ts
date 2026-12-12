@@ -1,7 +1,7 @@
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -185,9 +185,10 @@ test("interrupted working Source publications are reconciled by exact key after 
   const startedAt = Date.parse("2026-01-01T00:00:00.000Z");
   const objects = new Set(["committed"]);
   let failDelete = true;
+  let clock = startedAt;
 
   const retention = createLocalSourceFileRetention({
-    now: () => startedAt,
+    now: () => clock,
     productStoreRegistry: registry,
     sourceFileStore: {
       async delete(key) {
@@ -225,6 +226,11 @@ test("interrupted working Source publications are reconciled by exact key after 
     await retention.run();
     expect(objects.has("interrupted")).toBe(true);
     failDelete = false;
+    // The failed cleanup waits for its retry time.
+    await retention.run();
+    expect(objects.has("interrupted")).toBe(true);
+    expect(retention.snapshot().backingOff).toBe(1);
+    clock += 60_000;
     await retention.run();
     expect([...objects]).toEqual(["committed"]);
     expect(retention.snapshot().failures).toBe(1);
@@ -233,5 +239,68 @@ test("interrupted working Source publications are reconciled by exact key after 
     lease.release();
     registry.closeAll();
     await rm(stateDirectory, { recursive: true, force: true });
+  }
+});
+
+test("a failing first page cannot starve a later Workspace, and failed Sources wait for their retry time", async () => {
+  const workspaces = ["retention_a", "retention_b"];
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "source-retention-fairness-"), workspaces);
+  const queries = (workspaceId: string) => testProductQueries({ stateDirectory, workspaceId });
+  const attempts = new Map<string, number>();
+  const warnings = spyOn(console, "warn").mockImplementation(() => {});
+  const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
+  let failing = true;
+  let clock = Date.parse("2026-01-12T00:00:00.000Z");
+
+  for (const [workspaceId, count] of [["retention_a", 600], ["retention_b", 2]] as const) {
+    await queries(workspaceId).run(
+      `WITH sources AS (
+         INSERT INTO source_files (key, job_id, mime_type, page_count, created_at)
+         SELECT 'key-' || i, 'job-' || lpad(i::text, 4, '0'), 'application/pdf', 1, '2026-01-01T00:00:00.000Z'
+         FROM generate_series(1, $1) i RETURNING key, job_id
+       )
+       INSERT INTO jobs (id, status, source_file_key, source_mime_type, created_at, updated_at)
+       SELECT job_id, 'completed', key, 'application/pdf', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z' FROM sources`,
+      count,
+    );
+  }
+
+  const retention = createLocalSourceFileRetention({
+    now: () => clock,
+    productStoreRegistry: registry,
+    stateDirectory,
+    sourceFileStore: {
+      async delete(key, workspaceId) {
+        const id = `${workspaceId}/${key}`;
+        attempts.set(id, (attempts.get(id) ?? 0) + 1);
+
+        if (failing && workspaceId === "retention_a") throw new Error("storage unavailable");
+      },
+    },
+  });
+
+  const cleaned = (workspaceId: string) =>
+    queries(workspaceId).get("SELECT COUNT(*)::integer AS count FROM source_files WHERE deleted_at IS NOT NULL");
+
+  try {
+    // More than one full page fails in the first Workspace. Each Source is attempted once.
+    await retention.run();
+    expect(await cleaned("retention_b")).toEqual({ count: 2 });
+    expect(await cleaned("retention_a")).toEqual({ count: 0 });
+    expect(attempts.size).toBe(602);
+    expect(Math.max(...attempts.values())).toBe(1);
+    expect(retention.snapshot()).toMatchObject({ deleted: 2, failures: 600, backingOff: 600 });
+
+    await retention.run();
+    expect(retention.snapshot().failures).toBe(600);
+
+    failing = false;
+    clock += 60_000;
+    await retention.run();
+    expect(await cleaned("retention_a")).toEqual({ count: 600 });
+    expect(retention.snapshot()).toMatchObject({ deleted: 602, failures: 600, backingOff: 0 });
+  } finally {
+    warnings.mockRestore();
+    registry.closeAll();
   }
 });

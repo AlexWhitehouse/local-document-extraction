@@ -1,5 +1,5 @@
 import { eventChannels } from "./installationEvents";
-import type { PostgresMigration } from "./postgresConnection";
+import type { PostgresMigration } from "./postgresMigrationRunner";
 
 export const postgresEventsMigration: PostgresMigration = {
   version: 11,

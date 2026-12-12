@@ -7,6 +7,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValue, type JsonObject } from "../../shared/json";
 import { nowIso, newId } from "./lib/ids";
 import { HttpError } from "./lib/http";
+import { GO_BRIDGE, goBridgeRunsAfterCancellation } from "./goBridgeContract";
 import { SourceObjectMissingError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import {
@@ -259,7 +260,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       render,
       sequential: gateway.sequential_calls,
       timeout_ms: options.timeoutMs,
-      maximum_response_bytes: job.kind === "packet" || !claimed ? 192 * 1024 : 32 * 1024 * 1024,
+      maximum_response_bytes: job.kind === "packet" || !claimed ? GO_BRIDGE.limits.assessmentResultBytes : GO_BRIDGE.limits.resultBytes,
     };
   };
 
@@ -302,7 +303,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   const execute = async (operation: string, body: JsonValue): Promise<JsonObject> => {
-    if (operation !== "call/finish") signal.throwIfAborted();
+    if (!goBridgeRunsAfterCancellation(operation)) signal.throwIfAborted();
     const payload = isJsonObject(body) ? body : {};
     const updatedAt = now();
 
@@ -778,7 +779,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   };
 
   return async (operation: string, body: JsonValue): Promise<JsonObject> => {
-    if (!operation.endsWith("-with-usage")) return execute(operation, body);
+    if (!operation.endsWith(GO_BRIDGE.usageSuffix)) return execute(operation, body);
 
     if (!isJsonObject(body) || !isJsonObject(body.receipt) || !isString(body.receipt.id)) throw new Error("Invalid completion receipt");
     const id = body.receipt.id;
@@ -787,7 +788,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     if (!receiptObserver || pendingUsage) throw new Error("Unknown or overlapping completion receipt");
     pendingUsage = { id, observer: receiptObserver, usage: decodeReceiptUsage(body.receipt) };
 
-    try { return await execute(operation.replace("-with-usage", ""), body.result ?? null); }
+    try { return await execute(operation.slice(0, -GO_BRIDGE.usageSuffix.length), body.result ?? null); }
     finally {
       // Usage and valid results share one commit. Invalid results still account
       // for the paid attempt; accounting failure must never trigger a new call.

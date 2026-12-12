@@ -20,6 +20,7 @@ import { createLocalSourceObjectManifest, INSTALLATION_DESTINATION_ID } from "./
 import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
 
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
+import { snapshotObjectReferences } from "../../scripts/installationObjects";
 import { startFakeS3Server } from "./testing/fakeS3Server";
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 
@@ -432,6 +433,39 @@ test("Workspace deletion releases every remote original without waiting on objec
   await harness.cleanupAt(Date.now() + LATER).run();
   expect(harness.s3.objects.size).toBe(0);
   expect((await harness.manifest.counts()).deleting).toBe(0);
+});
+
+test("a backup snapshot never lists originals that deletion has released, even within the late-write grace", async () => {
+  const harness = await s3Harness();
+  const { job_id: deletedJob } = await readJobAdmission(await harness.submit(await pdfBytes()));
+  const { job_id: keptJob } = await readJobAdmission(await harness.submit(await pdfBytes()));
+  const deletedKey = (await harness.retained(deletedJob))!.retained_object_key!;
+  const keptKey = (await harness.retained(keptJob))!.retained_object_key!;
+  const { admin } = testProductDatabase(harness.stateDirectory);
+  const prefix = "document-extraction/" + await harness.manifest.namespace() + "/";
+  const snapshot = async () => [...await snapshotObjectReferences(admin, prefix)].sort();
+
+  expect(await snapshot()).toEqual([deletedKey, keptKey].sort());
+
+  // Cleanup deletes the object at once but keeps the entry while a late write could still land.
+  expect((await harness.call(`/jobs/${deletedJob}`, { method: "DELETE" })).status).toBe(200);
+  await harness.cleanupAt(Date.now()).run();
+  expect(harness.s3.objects.has(deletedKey)).toBe(false);
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 1, deleting: 1 });
+  expect(await snapshot()).toEqual([keptKey]);
+
+  // A Workspace deletion intent excludes retained originals as it excludes working Sources.
+  await admin.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2)", harness.workspace.id, new Date().toISOString());
+  expect(await snapshot()).toEqual([]);
+  await harness.manifest.markWorkspaceDeleting({ workspaceId: harness.workspace.id });
+  harness.setWorkspaceExists(false);
+  await harness.cleanupAt(Date.now()).run();
+  expect(harness.s3.objects.has(keptKey)).toBe(false);
+  expect(await harness.retained(keptJob)).toMatchObject({ retained_object_key: keptKey });
+  expect(await harness.manifest.counts()).toEqual({ preparing: 0, linked: 0, deleting: 2 });
+  // Product rows still name both objects, yet neither entry is eligible once it is deleting.
+  await admin.run("DELETE FROM workspace_deletion_intents WHERE workspace_id = $1", harness.workspace.id);
+  expect(await snapshot()).toEqual([]);
 });
 
 test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", async () => {

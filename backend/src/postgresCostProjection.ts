@@ -5,7 +5,8 @@ import { fullyCosted, type CostDocument, type CostMetrics, type CostUpload } fro
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import { HttpError } from "./lib/http";
 import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
-import { lockScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
+import { createMaintenanceBackoff } from "./maintenanceBackoff";
+import { lockScheduledItem, type RunScheduledItem, type ScheduledTaskOutcome } from "./scheduledTaskItem";
 import { addMetrics, emptyCosts, emptyMetrics } from "./workspaceCostProjection";
 
 type EncodedData = { data: string };
@@ -65,7 +66,41 @@ async function lockCostProjection(db: PostgresDatabase) {
   await db.run(`SELECT pg_advisory_xact_lock(${costLockKey})`);
 }
 
-async function refresh(db: PostgresDatabase, id: string) {
+/** An upload's previous and new contributions to its hourly and daily buckets. */
+type BucketDelta = { created_at: string; removed: CostMetrics | null; added: CostMetrics };
+
+type BucketChange = { removed: CostMetrics; added: CostMetrics };
+
+/**
+ * Applies many uploads' deltas with one read and one upsert. Each bucket subtracts
+ * every removed contribution and adds every new one, as applying them one at a time would.
+ */
+async function applyBucketDeltas(db: PostgresDatabase, deltas: readonly BucketDelta[]) {
+  const changes = new Map<string, BucketChange>();
+
+  for (const { created_at, removed, added } of deltas) {
+    for (const bucket of [created_at.slice(0, 10), created_at.slice(0, 13)]) {
+      const change = changes.get(bucket) ?? { removed: emptyMetrics(), added: emptyMetrics() };
+      changes.set(bucket, { removed: removed ? addMetrics(change.removed, removed) : change.removed, added: addMetrics(change.added, added) });
+    }
+  }
+
+  if (!changes.size) return;
+  const rows = await db.all<EncodedData & { bucket: string }>("SELECT bucket, data FROM cost_buckets WHERE bucket = ANY($1)", [...changes.keys()]);
+  const stored = new Map(rows.map((row) => [row.bucket, decodeCost<CostMetrics>(row)]));
+
+  const next = [...changes].map(([bucket, { removed, added }]) => ({
+    bucket, data: JSON.stringify(addMetrics(addMetrics(stored.get(bucket) ?? emptyMetrics(), removed, -1), added)),
+  }));
+
+  await db.run(
+    `INSERT INTO cost_buckets (bucket, data) SELECT bucket, data FROM jsonb_to_recordset($1::jsonb) AS b(bucket text, data text)
+     ON CONFLICT (workspace_id, bucket) DO UPDATE SET data = excluded.data`,
+    JSON.stringify(next),
+  );
+}
+
+async function refresh(db: PostgresDatabase, id: string): Promise<BucketDelta | null> {
   const old = await db.get<EncodedData & { metrics: string }>("SELECT data, metrics FROM cost_uploads WHERE id = $1", id);
   const previous = old && decodeCost<CostUpload>(old);
 
@@ -77,7 +112,7 @@ async function refresh(db: PostgresDatabase, id: string) {
   const job = packet ? null : await db.get<Job>(`${JOB} WHERE j.id = $1`, id);
 
   // The routing trigger also enqueues the parent when creating a child.
-  if (job?.parent_packet_id || (!packet && !job && !previous)) return;
+  if (job?.parent_packet_id || (!packet && !job && !previous)) return null;
   const kind = packet || previous?.kind === "packet" ? "packet" : "document";
   const storedDocuments = await readPostgresCostDocuments(db, id);
   const prior = new Map(storedDocuments.map((document) => [document.id, document]));
@@ -244,18 +279,6 @@ async function refresh(db: PostgresDatabase, id: string) {
     );
   }
 
-  for (const bucket of [created_at.slice(0, 10), created_at.slice(0, 13)]) {
-    const row = await db.get<EncodedData>("SELECT data FROM cost_buckets WHERE bucket = $1", bucket);
-    const stored = row ? decodeCost<CostMetrics>(row) : emptyMetrics();
-    const next = addMetrics(old ? addMetrics(stored, decodeCost<CostMetrics>({ data: old.metrics }), -1) : stored, metrics);
-
-    await db.run(
-      `INSERT INTO cost_buckets (bucket, data) VALUES ($1, $2)
-       ON CONFLICT (workspace_id, bucket) DO UPDATE SET data = excluded.data`,
-      bucket, JSON.stringify(next),
-    );
-  }
-
   await db.run(
     `INSERT INTO cost_uploads (id, day, created_at, is_multi, total_sort, page_sort, data, metrics, search_text)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -267,6 +290,15 @@ async function refresh(db: PostgresDatabase, id: string) {
     JSON.stringify(upload), JSON.stringify(metrics),
     [upload.name, ...documents.map((document) => `${document.name} ${document.template}`)].join(" ").toLowerCase(),
   );
+
+  return { created_at, removed: old ? decodeCost<CostMetrics>({ data: old.metrics }) : null, added: metrics };
+}
+
+/** Refreshes one upload and its buckets immediately. */
+async function refreshWithBuckets(db: PostgresDatabase, id: string) {
+  const delta = await refresh(db, id);
+
+  if (delta) await applyBucketDeltas(db, [delta]);
 }
 
 async function markDeleted(db: PostgresDatabase, table: "cost_uploads" | "cost_documents", id: string) {
@@ -279,7 +311,7 @@ export async function retainDeletedPostgresCostDocument(db: PostgresDatabase, jo
   const route = await db.get<{ parent_packet_id: string | null }>("SELECT parent_packet_id FROM document_routing WHERE job_id = $1", jobId);
   const uploadId = route?.parent_packet_id ?? jobId;
 
-  await refresh(db, uploadId);
+  await refreshWithBuckets(db, uploadId);
   await markDeleted(db, "cost_documents", jobId);
 
   if (uploadId === jobId) await markDeleted(db, "cost_uploads", uploadId);
@@ -287,54 +319,177 @@ export async function retainDeletedPostgresCostDocument(db: PostgresDatabase, jo
 
 export async function retainDeletedPostgresCostPacket(db: PostgresDatabase, packetId: string) {
   await lockCostProjection(db);
-  await refresh(db, packetId);
+  await refreshWithBuckets(db, packetId);
   await markDeleted(db, "cost_uploads", packetId);
   await db.run("UPDATE cost_documents SET data = jsonb_set(data::jsonb, '{deleted}', 'true')::text WHERE upload_id = $1", packetId);
 }
 
-export async function processPostgresCostUpdates(db: PostgresDatabase, maximum = 50, budgetMs = 8) {
+type DirtyUpload = { id: string; generation: string };
+
+type CostProjectionBatch = {
+  /** Another transaction holds this Workspace's projection lock, so nothing was attempted. */
+  contended: boolean;
+  refreshed: string[];
+  failed: Array<DirtyUpload & { error: unknown }>;
+  /** Dirty uploads remain apart from those this caller skipped or that failed. */
+  remaining: boolean;
+};
+
+/**
+ * Refreshes each dirty upload under its own savepoint. A failing upload rolls back
+ * its own documents, upload snapshot and dirty row together without undoing the others,
+ * and contributes nothing to the buckets. The successful uploads' bucket deltas are
+ * then combined and applied with two statements; if that fails, the whole batch rolls back.
+ * `skip` passes over uploads at a dirty generation that already failed; a newer
+ * generation is attempted again.
+ */
+async function projectPostgresCostUpdates(
+  db: PostgresDatabase,
+  { maximum, budgetMs, skip = [], signal }: { maximum: number; budgetMs: number; skip?: readonly DirtyUpload[]; signal?: AbortSignal },
+): Promise<CostProjectionBatch> {
   const locked = await db.get<{ acquired: boolean }>(`SELECT pg_try_advisory_xact_lock(${costLockKey}) AS acquired`);
 
-  if (!locked?.acquired) return true;
+  if (!locked?.acquired) return { contended: true, refreshed: [], failed: [], remaining: true };
   const deadline = performance.now() + budgetMs;
-  const rows = await db.all<{ id: string; generation: string }>("SELECT id, generation FROM cost_dirty ORDER BY id LIMIT $1", maximum);
 
-  for (const { id, generation } of rows) {
-    await refresh(db, id);
-    await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", id, generation);
+  const pending = `FROM cost_dirty d WHERE NOT EXISTS (
+    SELECT 1 FROM unnest($1::text[], $2::bigint[]) AS skipped(id, generation)
+    WHERE skipped.id = d.id AND skipped.generation = d.generation)`;
+
+  const excluded = (uploads: readonly DirtyUpload[]) => [uploads.map(({ id }) => id), uploads.map(({ generation }) => generation)];
+  const rows = await db.all<DirtyUpload>(`SELECT d.id, d.generation ${pending} ORDER BY d.id LIMIT $3`, ...excluded(skip), maximum);
+  const refreshed: string[] = [];
+  const failed: CostProjectionBatch["failed"] = [];
+  const deltas: BucketDelta[] = [];
+
+  for (const row of rows) {
+    signal?.throwIfAborted();
+    await db.run("SAVEPOINT cost_refresh");
+
+    try {
+      const delta = await refresh(db, row.id);
+      await db.run("DELETE FROM cost_dirty WHERE id = $1 AND generation = $2", row.id, row.generation);
+      await db.run("RELEASE SAVEPOINT cost_refresh");
+      refreshed.push(row.id);
+
+      if (delta) deltas.push(delta);
+    } catch (error) {
+      await db.run("ROLLBACK TO SAVEPOINT cost_refresh; RELEASE SAVEPOINT cost_refresh");
+      failed.push({ ...row, error });
+    }
 
     if (performance.now() >= deadline) break;
   }
 
-  return Boolean(await db.get("SELECT 1 FROM cost_dirty LIMIT 1"));
+  await applyBucketDeltas(db, deltas);
+
+  const remaining = await db.get(`SELECT 1 ${pending} LIMIT 1`, ...excluded([...skip, ...failed]));
+
+  return { contended: false, refreshed, failed, remaining: Boolean(remaining) };
 }
 
-export async function sweepPostgresCostUpdates(
-  installation: PostgresDatabase,
-  workspaceFor: (id: string) => ReturnType<typeof bindPostgresWorkspace>,
-  runItem: RunScheduledItem,
-  signal: AbortSignal,
-) {
-  const workspaces = await installation.all<{ workspace_id: string }>(`
-    SELECT DISTINCT d.workspace_id FROM cost_dirty d JOIN workspaces w ON w.id = d.workspace_id
-    WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents deleting WHERE deleting.workspace_id = d.workspace_id)
-    ORDER BY d.workspace_id`);
+/** Refreshes a batch and reports whether work remains. Any failed upload fails the whole batch. */
+export async function processPostgresCostUpdates(db: PostgresDatabase, maximum = 50, budgetMs = 8) {
+  const batch = await projectPostgresCostUpdates(db, { maximum, budgetMs });
+  const [failure] = batch.failed;
 
-  for (const { workspace_id: id } of workspaces) {
-    signal.throwIfAborted();
+  if (failure) throw failure.error;
 
-    try {
-      await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
-        const db = postgresDatabase(client);
+  return batch.remaining;
+}
 
-        if (!await lockScheduledItem(db, id, claim)) return;
-        await processPostgresCostUpdates(db, 50, 250);
-        signal.throwIfAborted();
-      }));
-    } catch (error) {
-      if (!(error instanceof HttpError) || (error.code !== "workspace_deleting" && error.code !== "not_found")) throw error;
-    }
+export type CostProjectionSweepSnapshot = {
+  runs: number;
+  refreshed: number;
+  failures: number;
+  /** Uploads and Workspaces skipped until their retry time after a failure. */
+  backingOff: number;
+  lastFailureAt: string | null;
+};
+
+/**
+ * Each sweep gives every dirty Workspace one bounded batch. A failing upload or
+ * Workspace is logged, counted and skipped with exponential backoff, so it cannot
+ * stop later uploads or Workspaces. When some batch made progress and left work,
+ * the sweep asks to run again promptly instead of waiting for its interval.
+ */
+export function createPostgresCostProjectionSweep({
+  now = Date.now, batchSize = 50, batchBudgetMs = 250, retryBaseMs = 5_000, retryMaxMs = 5 * 60_000,
+}: { now?: () => number; batchSize?: number; batchBudgetMs?: number; retryBaseMs?: number; retryMaxMs?: number } = {}) {
+  const uploads = createMaintenanceBackoff<DirtyUpload>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
+  const workspaces = createMaintenanceBackoff<string>({ baseMs: retryBaseMs, maxMs: retryMaxMs, now });
+  const counters: Omit<CostProjectionSweepSnapshot, "backingOff"> = { runs: 0, refreshed: 0, failures: 0, lastFailureAt: null };
+
+  function countFailure() {
+    counters.failures += 1;
+    counters.lastFailureAt = new Date(now()).toISOString();
   }
+
+  async function sweep(
+    installation: PostgresDatabase,
+    workspaceFor: (id: string) => ReturnType<typeof bindPostgresWorkspace>,
+    runItem: RunScheduledItem,
+    signal: AbortSignal,
+  ): Promise<ScheduledTaskOutcome> {
+    counters.runs += 1;
+
+    const dirty = await installation.all<{ workspace_id: string }>(`
+      SELECT DISTINCT d.workspace_id FROM cost_dirty d JOIN workspaces w ON w.id = d.workspace_id
+      WHERE NOT EXISTS (SELECT 1 FROM workspace_deletion_intents deleting WHERE deleting.workspace_id = d.workspace_id)
+      ORDER BY d.workspace_id`);
+
+    const waiting = new Set(workspaces.waiting(""));
+    let moreWork = false;
+
+    for (const { workspace_id: id } of dirty) {
+      signal.throwIfAborted();
+
+      if (waiting.has(id)) continue;
+      let batch: CostProjectionBatch | undefined;
+
+      try {
+        const ran = await runItem(id, (claim) => workspaceFor(id).transaction(async (client) => {
+          const db = postgresDatabase(client);
+
+          if (!await lockScheduledItem(db, id, claim)) return;
+          batch = await projectPostgresCostUpdates(db, { maximum: batchSize, budgetMs: batchBudgetMs, skip: uploads.waiting(id), signal });
+          signal.throwIfAborted();
+        }));
+
+        workspaces.succeeded("", id);
+
+        // Contention for the item or projection lock is not progress.
+        if (!ran || !batch || batch.contended) continue;
+      } catch (error) {
+        if (signal.aborted) throw error;
+
+        if (error instanceof HttpError && (error.code === "workspace_deleting" || error.code === "not_found")) continue;
+        workspaces.failed("", id, id);
+        countFailure();
+        console.warn(`Cost projection failed for Workspace ${id}`, error);
+        continue;
+      }
+
+      counters.refreshed += batch.refreshed.length;
+
+      for (const upload of batch.refreshed) uploads.succeeded(id, upload);
+
+      for (const { error, ...upload } of batch.failed) {
+        uploads.failed(id, upload.id, upload);
+        countFailure();
+        console.warn(`Cost projection could not refresh upload ${upload.id} in Workspace ${id}`, error);
+      }
+
+      if (batch.refreshed.length && batch.remaining) moreWork = true;
+    }
+
+    return { moreWork };
+  }
+
+  return {
+    run: sweep,
+    snapshot: (): CostProjectionSweepSnapshot => ({ ...counters, backingOff: uploads.waitingCount() + workspaces.waitingCount() }),
+  };
 }
 
 function readExcludedPages(encoded: string): number[] {

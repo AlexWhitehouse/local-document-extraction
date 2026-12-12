@@ -15,7 +15,7 @@ import { createPostgresWorkspaceModelConfigurationStore } from "./workspaceModel
 import type { RunScheduledItem } from "./scheduledTaskItem";
 import { startLocalDeletionWorker } from "./localDeletionWorker";
 import { createPostgresDeletionJobs } from "./postgresDeletionJobs";
-import { sweepPostgresCostUpdates } from "./postgresCostProjection";
+import { createPostgresCostProjectionSweep } from "./postgresCostProjection";
 import { createPostgresMachineRegistry, type MachineReadiness } from "./postgresMachineRegistry";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
@@ -51,7 +51,12 @@ import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
 import { erasePostgresWorkspaceData } from "./localWorkspacePostgresErasure";
-import { assertInstallationRestoreReady, bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit, recoverAbandonedInstallationMaintenance } from "./postgresConnection";
+import {
+  bindPostgresWorkspace, createApplicationPostgresPool, createPostgresMaintenanceDatabase, postgresDatabase, postgresMachineUrl, readPostgresApplicationConnectionLimit,
+} from "./postgresConnection";
+import { recoverAbandonedInstallationMaintenance } from "./postgresInstallationRecovery";
+import { assertInstallationRestoreReady } from "./postgresMigrationRunner";
+import { listEvaluationCleanupWorkspaces, listPostgresSourceCleanupWorkspaces } from "./postgresWorkspaceErasure";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
 import { createManagedServiceResourceSampler } from "./localManagedServiceResources";
 import { createLocalResourceController } from "./localResourceController";
@@ -481,6 +486,8 @@ const localSourceFileRetention = createLocalSourceFileRetention({
   workspaceControl: localAuth.workspaceControl,
 });
 
+const costProjection = createPostgresCostProjectionSweep();
+
 const localWorkspaceDeletion = createLocalWorkspaceDeletion({
   durable: { pool: applicationPostgres, wake: () => deletionWorker.wake() },
   eraseWorkspaceData: async (workspaceId, lease) => {
@@ -612,6 +619,7 @@ const application = createLocalApplication({
         nodeVersion: process.versions.node,
       },
       sourceRetention: localSourceFileRetention.snapshot(),
+      costProjection: costProjection.snapshot(),
       evaluationDocuments: localEvaluationDocuments.snapshot(),
     };
 
@@ -641,7 +649,7 @@ const managesNetworkPostgres = managedNetworkAddress && configuration.managedSer
 
 const recurringTasks = [
   { name: "cost-projection", intervalMs: 3_000, run: (runItem: RunScheduledItem, signal: AbortSignal) =>
-    sweepPostgresCostUpdates(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
+    costProjection.run(maintenancePostgres.db, (id) => bindPostgresWorkspace(applicationPostgres, id), runItem, signal) },
   ...(managesNetworkPostgres ? [{
     name: "managed-postgres-access",
     intervalMs: 1_000,

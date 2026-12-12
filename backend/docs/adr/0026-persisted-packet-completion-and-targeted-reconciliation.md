@@ -2,6 +2,13 @@
 
 Status: implemented. Revises ADR-0009 (reconciliation and search) and ADR-0016 (packet completion).
 
+Partly superseded by [ROOT-0005](../../../docs/adr/0005-shared-postgresql-and-object-storage.md), which moved Workspace product data from SQLite to shared PostgreSQL.
+
+- **Current.** Packet completion is written in the completing transaction under `finishedPacketStatus`, and packet reads never write. A grouped page still hydrates with a fixed number of queries, now inside one read-only snapshot. The grouped cursor order is unchanged.
+- **Historical.** SQLite schema versions, `json_each(?)` and the statement cache, the `packet_search` table and the store-opening rules describe the SQLite stores. PostgreSQL binds ID lists as arrays, searches packets through `pg_trgm` indexes and applies versioned migrations ([ROOT-0006](../../../docs/adr/0006-expand-and-contract-migrations.md)).
+- **Scheduler and reconciliation.** These sections describe the SQLite runner. PostgreSQL now holds the backlog. The runner claims jobs and packets in due order through shared leases (`backend/src/postgresProcessingLeases.ts`), reclaims expired leases, and serialises sequential Workspaces through a slot row. The in-memory concurrency cache, per-Workspace FIFOs, reconciliation set and 15-minute safety sweep no longer exist.
+- **Storage telemetry.** The 15-minute walk now covers only the local Source cache under scratch. Sources live in object storage, and there are no database files or SQLite sidecars to measure.
+
 Grouped listing, packet reads, the scheduler and reconciliation did work proportional to page size, packet size or Workspace count. Some reads also wrote. SQLite remains the source of truth for every decision below.
 
 ## Packet completion is written, not derived on read

@@ -18,6 +18,8 @@ const unresolved = new Set<string>();
 
 const checkOnly = process.argv.includes("--check");
 
+const exportReport = process.argv.includes("--exports");
+
 const dependencies = new Map<string, Set<string>>();
 
 const violations = new Set<string>();
@@ -30,6 +32,12 @@ const importedNames = new Map<string, Set<string>>();
 
 /** `export * from` edges, so names imported through a barrel reach the module that declares them. */
 const starReExports = new Map<string, Set<string>>();
+
+/** For the export report: the modules that reference each name of each file. */
+const importers = new Map<string, Map<string, Set<string>>>();
+
+/** For the export report: barrel -> source -> source name -> names the barrel re-exports it as. */
+const namedReExports = new Map<string, Map<string, Map<string, Set<string>>>>();
 
 /** Protocol entry points compose features (ADR 0001); only their composition parent imports them. */
 const compositionParents = new Map([
@@ -109,8 +117,15 @@ function scanFile(file: string): void {
       const to = relative(root, resolved.resolvedFileName);
       const used = importedNames.get(to) ?? new Set<string>();
 
-      for (const name of names) used.add(name);
+      const byName = importers.get(to) ?? new Map<string, Set<string>>();
+
+      for (const name of names) {
+        used.add(name);
+        byName.set(name, (byName.get(name) ?? new Set()).add(from));
+      }
+
       importedNames.set(to, used);
+      importers.set(to, byName);
       addEdge(from, to, kind);
 
       return to;
@@ -148,6 +163,14 @@ function scanFile(file: string): void {
 
         if (target && !clause) starReExports.set(from, (starReExports.get(from) ?? new Set()).add(target));
 
+        if (target && clause) {
+          const aliases: [string, string][] = ts.isNamedExports(clause)
+            ? named.map((element) => [(element.propertyName ?? element.name).text, element.name.text])
+            : [["*", clause.name.text]];
+
+          for (const [source, alias] of aliases) recordReExport(from, target, source, alias);
+        }
+
         // A production barrel hides which module owns a name; import it from that module.
         if (checkOnly && target && !clause && productionLayer(from))
           violations.add(`Barrel re-export: ${from} -> ${target}`);
@@ -173,7 +196,16 @@ function scanFile(file: string): void {
   nodes.add(from);
   visit(source);
 
-  if (checkOnly && productionLayer(from)) exportedNames.set(from, declaredExports(source));
+  if ((checkOnly || exportReport) && productionLayer(from)) exportedNames.set(from, declaredExports(source));
+}
+
+function recordReExport(barrel: string, target: string, source: string, alias: string): void {
+  const byTarget = namedReExports.get(barrel) ?? new Map<string, Map<string, Set<string>>>();
+  const bySource = byTarget.get(target) ?? new Map<string, Set<string>>();
+
+  bySource.set(source, (bySource.get(source) ?? new Set()).add(alias));
+  byTarget.set(target, bySource);
+  namedReExports.set(barrel, byTarget);
 }
 
 function rootName(name: ts.EntityName): string {
@@ -279,6 +311,68 @@ function propagateStarReExports(): void {
   }
 }
 
+type ImporterKind = "production" | "test" | "tooling";
+
+function importerKind(path: string): ImporterKind {
+  if (productionLayer(path)) return "production";
+
+  return /^e2e\/|[._](test|spec)\.[cm]?[jt]sx?$|(^|\/)(test|testSupport|testing)\//.test(path) ? "test" : "tooling";
+}
+
+/**
+ * The kinds of module that reach `name` in `file`. A re-export counts the modules that import the
+ * name from the barrel, through any number of barrels, rather than the barrel itself.
+ */
+function exportImporterKinds(file: string, name: string, seen = new Set<string>()): Set<ImporterKind> {
+  const kinds = new Set<ImporterKind>();
+  const key = `${file}\0${name}`;
+
+  if (seen.has(key)) return kinds;
+  seen.add(key);
+  const byName = importers.get(file);
+
+  for (const from of new Set([...(byName?.get(name) ?? []), ...(byName?.get("*") ?? [])])) {
+    const forwarded = namedReExports.get(from)?.get(file);
+    const aliases = [...(forwarded?.get(name) ?? []), ...(forwarded?.get("*") ?? [])];
+
+    if (!aliases.length) kinds.add(importerKind(from));
+
+    for (const alias of aliases) for (const kind of exportImporterKinds(from, alias, seen)) kinds.add(kind);
+  }
+
+  for (const [barrel, sources] of starReExports) {
+    if (!sources.has(file) || name === "default" || exportedNames.get(barrel)?.has(name)) continue;
+
+    for (const kind of exportImporterKinds(barrel, name, seen)) kinds.add(kind);
+  }
+
+  return kinds;
+}
+
+/** Report only: which production value exports only tests, only tooling or nothing imports. */
+function printExportReport(): void {
+  const categories = new Map<string, string[]>([["production", []], ["test-only", []], ["tooling-only", []], ["unused", []]]);
+
+  for (const [file, names] of exportedNames) {
+    for (const [name, line] of names) {
+      const kinds = exportImporterKinds(file, name);
+
+      const category = kinds.has("production") ? "production"
+        : kinds.has("tooling") ? "tooling-only"
+          : kinds.has("test") ? "test-only"
+            : "unused";
+
+      categories.get(category)?.push(`${file}:${line} ${name}`);
+    }
+  }
+
+  for (const [category, exports] of categories) {
+    if (category !== "production") for (const entry of exports.sort()) console.log(`${category} ${entry}`);
+  }
+
+  console.log(`Exports: ${[...categories].map(([category, exports]) => `${exports.length} ${category}`).join(", ")}.`);
+}
+
 function scanGo(): void {
   const cwd = resolve(root, "backend-go");
   const format = '{{.ImportPath}}|{{join .Imports " "}}|{{join .TestImports " "}}|{{join .XTestImports " "}}';
@@ -315,6 +409,11 @@ for (const path of sourcePaths) {
 }
 
 for (const file of files) scanFile(file);
+
+if (exportReport) {
+  printExportReport();
+  process.exit(0);
+}
 
 if (checkOnly) {
   const visited = new Set<string>();

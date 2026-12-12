@@ -86,7 +86,7 @@ function EmptyWorkspace({ canUploadDocuments, onUploadDocument, onOpenWorkspace 
 }
 
 function SinglePacketDocument({ packetPage, ...detail }) {
-  const { packet, activeDocument, error, documentError, onSelectDocument } = packetPage;
+  const { packet, activeDocument, error, documentError, onRetryDocument } = packetPage;
   const child = singlePacketDocument(packet);
   const hasDetails = child && activeDocument?.job_id === child.job_id;
   const exclusions = packet.plan?.exclusions || [];
@@ -104,7 +104,7 @@ function SinglePacketDocument({ packetPage, ...detail }) {
           selectedDocument={hasDetails ? activeDocument : child}
           loadingDocumentDetailsId={hasDetails ? detail.loadingDocumentDetailsId : child.job_id}
           documentError={hasDetails ? "" : documentError}
-          onRetryDocument={() => onSelectDocument?.(child.job_id)}
+          onRetryDocument={() => onRetryDocument?.(child.job_id)}
         />
       ) : (
         <section className="studio-document-page document-layout-results" aria-label="Document results">

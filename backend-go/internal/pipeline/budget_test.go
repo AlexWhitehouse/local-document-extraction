@@ -39,3 +39,83 @@ func TestArtifactBudgetRefundCancellationAndOversize(t *testing.T) {
 		t.Fatal("oversize accepted")
 	}
 }
+
+// Four growing readers fill the ordinary credit and all ask for more. The
+// reserve lets one of them finish; each release lets another continue.
+func TestResponseReserveLetsAGrowingReaderFinish(t *testing.T) {
+	r := newResponseBudget(64 << 20)
+	leases := make([]*responseLease, 4)
+	for i := range leases {
+		leases[i] = &responseLease{}
+		if !r.tryGrow(leases[i], 8<<20) {
+			t.Fatal("ordinary credit refused")
+		}
+	}
+	if r.tryGrow(&responseLease{}, 1) {
+		t.Fatal("ordinary grant entered the reserve")
+	}
+	grown := make(chan *responseLease, len(leases))
+	for _, lease := range leases {
+		go func() {
+			if err := r.grow(context.Background(), lease, 16<<20); err != nil {
+				t.Error(err)
+			}
+			grown <- lease
+		}()
+	}
+	for i := range leases {
+		var finished *responseLease
+		select {
+		case finished = <-grown:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no growing reader could finish")
+		}
+		if i == 0 {
+			if finished.reserved != 16<<20 {
+				t.Fatalf("first grant did not come from the reserve: %+v", *finished)
+			}
+			select {
+			case <-grown:
+				t.Fatal("a second reader grew without released credit")
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		r.refund(finished, finished.held())
+	}
+	if r.Used() != 0 || r.ordinary.queued() != 0 || len(r.owner) != 0 {
+		t.Fatal("response credit leaked")
+	}
+}
+
+func TestResponseBudgetExactLimitsAndOversize(t *testing.T) {
+	r := newResponseBudget(64 << 20)
+	first, second := &responseLease{}, &responseLease{}
+	if !r.tryGrow(first, 32<<20) {
+		t.Fatal("exact ordinary limit refused")
+	}
+	if err := r.grow(context.Background(), second, 32<<20); err != nil || second.reserved != 32<<20 {
+		t.Fatalf("exact reserve refused: %v", err)
+	}
+	if r.Used() != 64<<20 {
+		t.Fatalf("used %d", r.Used())
+	}
+	if err := r.grow(context.Background(), &responseLease{}, 32<<20+1); err == nil {
+		t.Fatal("request larger than both regions accepted")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	third := &responseLease{}
+	if err := r.grow(ctx, third, 1); err != context.DeadlineExceeded || third.held() != 0 {
+		t.Fatalf("full budget granted: %v", err)
+	}
+	// Partial refunds return the reserve first and keep ownership until it is empty.
+	r.refund(second, 16<<20)
+	if second.reserved != 16<<20 || len(r.owner) != 1 {
+		t.Fatal("reserve ownership lost early")
+	}
+	r.refund(second, second.held())
+	r.refund(first, first.held())
+	if r.Used() != 0 || r.ordinary.queued() != 0 || len(r.owner) != 0 {
+		t.Fatal("response credit leaked")
+	}
+}

@@ -10,7 +10,8 @@ import { postgresControlMigration, postgresInvitationEmailQuotaMigration, postgr
 import { installationPublicUrlMigration, installationSettingsMigration, migrateInstallationProviderSettings } from "./localInstallationSettings";
 import { postgresTelemetryMigration } from "./localPostgresTelemetry";
 import { postgresRollingMigrations } from "./postgresRollingMigrations";
-import { restrictPostgresInstallationSettings, runPostgresMigrations, type PostgresDatabase, type PostgresMigration } from "./postgresConnection";
+import type { PostgresDatabase } from "./postgresConnection";
+import { restrictPostgresInstallationSettings, runPostgresMigrations, type PostgresMigration } from "./postgresMigrationRunner";
 import { postgresCostGenerationMigration, postgresSourceLifecycleMigration, postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 
 export function migratePostgresInstallation(

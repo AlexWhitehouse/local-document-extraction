@@ -5,6 +5,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "benchmark:cost-buckets": "bun benchmarks/costBuckets.bench.ts",
     "benchmark:bun-runtime": "bun benchmarks/bunRuntimeComparison.ts",
     "benchmark:model-payload-base64": "bun benchmarks/modelPayloadBase64.bench.ts",
     "benchmark:memory-pressure": "bun benchmarks/memoryPressureBackpressure.bench.ts",

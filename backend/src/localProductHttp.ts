@@ -729,45 +729,24 @@ export async function handleLocalJobRead({
         });
 
         if (groupPackets) {
-          const candidates = await productStore.listDocumentEntries({ search, ...filters, cursor, limit: jobPageSize + 1 });
-          const entries = candidates.slice(0, jobPageSize);
-          const last = entries.at(-1);
-          const hasMore = candidates.length > jobPageSize;
-
-          // Hydrate the whole page with a fixed number of queries rather than per entry.
-          const summaries = await productStore.getExtractionJobSummaries(
-            entries.flatMap((entry) => (entry.kind === "document" ? [entry.id] : [])),
-          );
-
-          const packets = await productStore.getDocumentPackets(
-            entries.flatMap((entry) => (entry.kind === "packet" ? [entry.id] : [])),
-          );
+          const page = await productStore.readDocumentPage({ search, ...filters, cursor, pageSize: jobPageSize });
 
           return Response.json(
             {
-              jobs: entries.flatMap((entry) => {
-                const summary = entry.kind === "document" ? summaries.get(entry.id) : undefined;
-
-                return summary ? [{ ...summary, results: [] }] : [];
-              }),
-              packets: entries.flatMap((entry) => {
-                const packet = entry.kind === "packet" ? packets.get(entry.id) : undefined;
-
-                return packet ? [publicDocumentPacket(packet)] : [];
-              }),
-              ...await productStore.getExtractionJobCounts(),
-              next_cursor:
-                hasMore && last
-                  ? encodeJobCursor({
-                      createdAt: last.created_at,
-                      jobId: last.entry_id,
-                      filters,
-                      search,
-                      groupPackets,
-                      secret: jobCursorSecret,
-                    })
-                  : null,
-              has_more: hasMore,
+              jobs: page.jobs.map((summary) => ({ ...summary, results: [] })),
+              packets: page.packets.map(publicDocumentPacket),
+              ...page.counts,
+              next_cursor: page.next
+                ? encodeJobCursor({
+                    createdAt: page.next.createdAt,
+                    jobId: page.next.entryId,
+                    filters,
+                    search,
+                    groupPackets,
+                    secret: jobCursorSecret,
+                  })
+                : null,
+              has_more: page.next !== null,
             },
             { headers: { "cache-control": "private, no-store" } },
           );

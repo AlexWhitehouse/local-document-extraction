@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { readModelCallUsage } from "./consumer/modelUsage";
+import { expectBucketsMatchUploads, expectSameMetrics, readCostAccounting, sumUploadMetrics } from "./testing/costBucketAccounting";
 import { parseCostRange } from "../../shared/workspaceCosts";
 
 const cleanup: Array<() => void> = [];
@@ -541,6 +542,80 @@ test("summary transactions roll back together and resume after a failed update",
   await f.reopen();
   await drain(f.store);
   expect((await f.store.getCostOverview(range)).totals.costs.total.amount).toBe(0.5);
+});
+
+test("buckets equal SQL re-aggregation of upload snapshots across deletion, late receipts, UTC boundaries, packets and unknown costs", async () => {
+  const f = await fixture();
+  const db = testProductQueries(f.path);
+  await job(f.store, "earlier", "2026-08-30T00:00:00.000Z");
+  await charge(f.store, "earlier", 0.05);
+  await finish(f.store, "earlier");
+
+  for (const [id, at, amounts] of [
+    ["zero", uploaded, [0]], ["unknown", uploaded, [null]], ["partial", uploaded, [0.2, null]], ["retried", uploaded, [0.1, 0.15]],
+    ["before-midnight", "2026-09-01T23:59:59.999Z", [0.07]], ["after-midnight", "2026-09-02T00:00:00.000Z", [0.09]],
+  ] as const) {
+    await job(f.store, id, at);
+
+    for (const amount of amounts) await charge(f.store, id, amount);
+    await finish(f.store, id);
+  }
+
+  await packet(f.store);
+  await charge(f.store, "packet", 0.4, "split");
+
+  const planned = (await f.store.acceptDocumentPacketPlan({
+    packetId: "packet", revision: 1, expectedRound: 1, groups: [[2, 3], [5]],
+    exclusions: [{ page: 8, reason: "Blank", verified_blank: true }], updatedAt: later,
+  }))!;
+
+  for (const slot of planned.child_slots) {
+    await f.store.materializePacketChild({
+      packetId: "packet", jobId: slot.job_id, sourceFileKey: `${slot.job_id}/source.pdf`, sourceFilePageCount: slot.pages.length, updatedAt: later,
+    });
+    await charge(f.store, slot.job_id, 0.2);
+    await finish(f.store, slot.job_id);
+  }
+
+  await drain(f.store);
+  await expectBucketsMatchUploads(db);
+
+  // Deleted history stays in its buckets, and a receipt finishing after deletion still lands there.
+  const pending = f.store.modelCallObserver({ ownerId: "retried", stage: "extraction", model: "model", configurationRevision: 1, now: () => later });
+  const late = await pending.started();
+  await f.store.deleteExtractionJob({ jobId: "retried" });
+  await f.store.deleteExtractionJob({ jobId: planned.child_slots[0]!.job_id });
+  await pending.finished(late, readModelCallUsage({ usage: { cost: 0.3 } }));
+  await drain(f.store);
+  expect(await expectBucketsMatchUploads(db)).toBe(7);
+
+  const { uploads } = await readCostAccounting(db);
+
+  for (const window of [range, parseCostRange("2026-09-01T23:00:00.000Z", "2026-09-02T01:00:00.000Z", "hour")]) {
+    const overview = await f.store.getCostOverview(window);
+    const duration = Date.parse(window.end) - Date.parse(window.start);
+    const previousStart = new Date(Date.parse(window.start) - duration).toISOString();
+    expectSameMetrics(overview.totals, sumUploadMetrics(uploads, window.start, window.end), `${window.start} totals`);
+
+    for (const bucket of overview.buckets) {
+      const end = new Date(Date.parse(bucket.start) + (window.unit === "hour" ? 3_600_000 : 86_400_000)).toISOString();
+      expectSameMetrics(bucket, sumUploadMetrics(uploads, bucket.start, end), bucket.key);
+    }
+
+    // History reaches back past both prior windows, so each overview compares against one.
+    expectSameMetrics(overview.previous!, sumUploadMetrics(uploads, previousStart, window.start), `${window.start} previous`);
+    expect(overview.samples.reduce((sum, sample) => sum + sample.weight, 0)).toBeCloseTo(overview.totals.fullyCostedDocuments, 12);
+  }
+
+  // UTC attribution: the last millisecond of a day and the first of the next fall in different hours and days.
+  const hours = parseCostRange("2026-09-01T23:00:00.000Z", "2026-09-02T01:00:00.000Z", "hour");
+  const hourly = await f.store.getCostOverview(hours);
+  expect(hourly.buckets.map((bucket) => [bucket.key, bucket.documents, bucket.costs.total.amount])).toEqual([
+    ["2026-09-01T23", 1, 0.07], ["2026-09-02T00", 1, 0.09],
+  ]);
+  expect(hourly.samples.map((sample) => sample.id)).toEqual(["before-midnight", "after-midnight"]);
+  expect((await f.store.listCostUploads({ ...hours, sort: "total", kind: "all", search: "" })).items.map((item) => item.id))
+    .toEqual(["after-midnight", "before-midnight"]);
 });
 
 test("range validation enforces complete UTC buckets and twelve-month bounded queries", () => {

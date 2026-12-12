@@ -72,7 +72,7 @@ test("the Workspace member-list adapter uses the real session-only HTTP interfac
     });
     const memberAdapter = createWorkspaceRequestAdapter({ request: createFetchRequest(application, member.cookie) });
 
-    await expect(memberAdapter.listWorkspaceUsers(workspace.id)).resolves.toEqual([
+    await expect(memberAdapter.listWorkspaceUsers(workspace.id, { signal: new AbortController().signal })).resolves.toEqual([
       expect.objectContaining({
         user_id: owner.session.id,
         name: "Ada Lovelace",
@@ -91,7 +91,7 @@ test("the Workspace member-list adapter uses the real session-only HTTP interfac
       request: createFetchRequest(application, stranger.cookie),
     });
 
-    await expect(strangerAdapter.listWorkspaceUsers(workspace.id)).rejects.toMatchObject({
+    await expect(strangerAdapter.listWorkspaceUsers(workspace.id, { signal: new AbortController().signal })).rejects.toMatchObject({
       code: "forbidden",
       status: 403,
     });

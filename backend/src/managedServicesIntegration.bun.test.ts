@@ -3,7 +3,12 @@ import { betterAuth } from "better-auth";
 import { readInstallationConfiguration, setInstallationSettings } from "./localInstallationSettings";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createLocalPostgresTelemetry, postgresTelemetryMigration } from "./localPostgresTelemetry";
-import { checkPostgres, createApplicationPostgresPool, createPostgresPool, erasePostgresWorkspaceRows, readCapturedPostgresMail, readPostgresApplicationConnectionLimit, runPostgresMigrations, withWorkspaceCleanupTransaction, type PostgresMigration } from "./postgresConnection";
+import {
+  checkPostgres, createApplicationPostgresPool, createPostgresPool, readPostgresApplicationConnectionLimit, withWorkspaceCleanupTransaction,
+} from "./postgresConnection";
+import { readCapturedPostgresMail } from "./postgresCapturedMail";
+import { runPostgresMigrations, type PostgresMigration } from "./postgresMigrationRunner";
+import { erasePostgresWorkspaceRows } from "./postgresWorkspaceErasure";
 import { postgresWorkspaceControlIsolationMigration } from "./postgresControlMigration";
 import { postgresWorkspaceProductMigration } from "./postgresWorkspaceProductMigration";
 import { checkS3BucketPolicy } from "./s3Client";

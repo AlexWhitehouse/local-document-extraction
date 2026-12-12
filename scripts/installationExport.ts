@@ -9,7 +9,8 @@ import { pipeline } from "node:stream/promises";
 import { setTimeout as wait } from "node:timers/promises";
 import { isJsonObject, isNumber, isString, parseJson } from "../shared/json";
 import { readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { assertInstallationRestoreReady, lockInstallationMigration, openPostgresExportSnapshot, type PostgresDatabase, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { openPostgresExportSnapshot, type PostgresDatabase, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { assertInstallationRestoreReady, lockInstallationMigration } from "../backend/src/postgresMigrationRunner";
 import { holdInstallationObjectCleanup, installationObjectCleanupIsBusy } from "../backend/src/postgresInstallationObjects";
 import { SourceObjectExistsError, SourceObjectMissingError, sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { readInstallationArchive, writeInstallationArchive } from "./installationArchive";
@@ -156,12 +157,12 @@ export async function exportInstallationDataUnderLock(
         yield { name: databaseEntry, content: dumpInstallationPostgres(binaries, database, opened.snapshot, cancellation) };
       }
 
-      // The archive has consumed pg_dump. Keep only the cleanup hold during S3 reads.
+      // The archive has consumed pg_dump. Keep only the cleanup hold during S3 reads, one object at a time.
+      // Each stream fails unless it delivers the stored size, so a short read never completes the archive.
       for (const key of keys) {
         cancellation.throwIfAborted();
-        const object = await openSnapshotObject(store, key);
 
-        yield { name: objectDirectory + key, content: object.stream() };
+        yield { name: objectDirectory + key, content: await openSnapshotObject(store, key, cancellation) };
       }
     }
 
@@ -226,7 +227,7 @@ export async function withPreparedInstallationExport<T>(
       if (!key.startsWith("workspaces/") && !isInstallationStagingKey(key)) throw new Error("Unknown installation export entry.");
 
       const objectPath = join(directory, String(objects.length));
-      const result = await writeTransferObject(objectPath, content);
+      const result = await writeTransferObject(objectPath, content, {});
 
       objects.push({ key: name.slice(objectDirectory.length), path: objectPath, ...result });
     });

@@ -1,12 +1,13 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { copyWithFeedback } from "../../lib/copyWithFeedback";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { readResendRetryAfter } from "./workspaceRequestAdapter";
 
+// Results, errors and pending states belong to the Workspace that started the request, so a
+// response that arrives after a switch never changes another Workspace's view.
 export function useWorkspaceInvitations({
   workspaceId,
-  workspaceIdRef,
-  hasSessionRef,
+  captureWorkspaceScope,
   canManageWorkspaceInvitations,
   workspaceRequestsRef,
   request,
@@ -15,13 +16,16 @@ export function useWorkspaceInvitations({
 }) {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState("member");
-  const [isInvitingUser, setIsInvitingUser] = useState(false);
+  const [invitingWorkspaceId, setInvitingWorkspaceId] = useState("");
   // The invitation just created, so its link stays on screen to share: { email, inviteUrl, delivery }.
   const [createdInvitation, setCreatedInvitation] = useState(null);
-  const [resendingInvitationId, setResendingInvitationId] = useState("");
+  const [resending, setResending] = useState({ workspaceId: "", invitationId: "" });
   const [workspaceInvitations, setWorkspaceInvitations] = useState([]);
   const [workspaceInvitationsStatus, setWorkspaceInvitationsStatus] = useState("loading");
   const [workspaceInvitationsError, setWorkspaceInvitationsError] = useState(null);
+  const listRequestRef = useRef(0);
+  const isInvitingUser = Boolean(workspaceId) && invitingWorkspaceId === workspaceId;
+  const resendingInvitationId = workspaceId && resending.workspaceId === workspaceId ? resending.invitationId : "";
 
   const dismissCreatedInvitation = useCallback(() => setCreatedInvitation(null), []);
   const clearInvitationRows = useCallback(() => setWorkspaceInvitations([]), []);
@@ -37,9 +41,14 @@ export function useWorkspaceInvitations({
     dismissCreatedInvitation();
   }
 
+  // Lists the selected Workspace's invitations. Only the latest read in the current scope applies.
   const listWorkspaceInvitations = useCallback(
-    async (targetWorkspaceId) => {
-      if (!hasSessionRef.current || !targetWorkspaceId || !canManageWorkspaceInvitations) {
+    async () => {
+      const scope = captureWorkspaceScope();
+      const requestId = ++listRequestRef.current;
+      const isCurrent = () => listRequestRef.current === requestId && scope.isCurrent();
+
+      if (!scope.workspaceId || !canManageWorkspaceInvitations) {
         clearInvitationList();
 
         return;
@@ -49,23 +58,32 @@ export function useWorkspaceInvitations({
       setWorkspaceInvitationsError(null);
 
       try {
-        // List results settle even if selection changes while the request is pending.
-        setWorkspaceInvitations(await workspaceRequestsRef.current.listWorkspaceInvitations(targetWorkspaceId));
+        const invitations = await workspaceRequestsRef.current.listWorkspaceInvitations(scope.workspaceId, {
+          signal: scope.signal,
+        });
+
+        if (!isCurrent()) return;
+        setWorkspaceInvitations(invitations);
         setWorkspaceInvitationsStatus("ready");
       } catch (error) {
+        if (!isCurrent()) return;
         setWorkspaceInvitations([]);
         setWorkspaceInvitationsError(error);
         setWorkspaceInvitationsStatus("error");
       }
     },
-    [canManageWorkspaceInvitations, clearInvitationList, hasSessionRef, workspaceRequestsRef],
+    [canManageWorkspaceInvitations, captureWorkspaceScope, clearInvitationList, workspaceRequestsRef],
   );
 
-  const refreshWorkspaceInvitations = () => listWorkspaceInvitations(workspaceId);
+  const refreshWorkspaceInvitations = () => listWorkspaceInvitations();
   const workspaceRequests = workspaceRequestsRef.current;
 
+  // The toast names the invitee, so it still reports the outcome after a switch. The link,
+  // the cleared form and the list refresh wait for the inviting Workspace.
   async function inviteUser() {
-    if (!workspaceId) {
+    const scope = captureWorkspaceScope();
+
+    if (!scope.workspaceId) {
       return;
     }
 
@@ -74,11 +92,11 @@ export function useWorkspaceInvitations({
 
     if (!email) return;
 
-    setIsInvitingUser(true);
+    setInvitingWorkspaceId(scope.workspaceId);
 
     try {
       const { invitation, delivery } = await workspaceRequests.createWorkspaceInvitation({
-        workspaceId,
+        workspaceId: scope.workspaceId,
         email,
         role: inviteRole,
       });
@@ -87,13 +105,16 @@ export function useWorkspaceInvitations({
       const inviteUrl = String(invitation.invite_url || "");
 
       notifyInvitationDelivery("workspaceInvitation.create", delivery, invitedEmail);
-      setCreatedInvitation(inviteUrl ? { email: invitedEmail, inviteUrl, delivery } : null);
-      setInviteEmail("");
-      void listWorkspaceInvitations(workspaceId);
+
+      if (scope.isWorkspaceCurrent()) {
+        setCreatedInvitation(inviteUrl ? { email: invitedEmail, inviteUrl, delivery } : null);
+        setInviteEmail("");
+        void listWorkspaceInvitations();
+      }
     } catch (error) {
       showActionToast("workspaceInvitation.create", "failure", { targetEmail: email, error });
     } finally {
-      setIsInvitingUser(false);
+      setInvitingWorkspaceId((current) => (current === scope.workspaceId ? "" : current));
     }
   }
 
@@ -120,14 +141,14 @@ export function useWorkspaceInvitations({
     }
 
     const email = String(invitation.email || "").trim();
-    const targetWorkspaceId = workspaceId;
-    const isCurrent = () => workspaceIdRef.current.trim() === targetWorkspaceId;
+    const scope = captureWorkspaceScope();
+    const isCurrent = scope.isWorkspaceCurrent;
 
-    setResendingInvitationId(invitationId);
+    setResending({ workspaceId: scope.workspaceId, invitationId });
 
     try {
       const { invitation: refreshed, delivery } = await workspaceRequests.resendWorkspaceInvitation({
-        workspaceId: targetWorkspaceId,
+        workspaceId: scope.workspaceId,
         invitationId,
       });
 
@@ -139,7 +160,7 @@ export function useWorkspaceInvitations({
         showActionToast("workspaceInvitation.resend", "failure", { targetEmail: email, error });
 
         // The invitation was cancelled, accepted or replaced elsewhere; show the current list.
-        if (isCurrent() && (error.status === 404 || error.status === 409)) void listWorkspaceInvitations(targetWorkspaceId);
+        if (isCurrent() && (error.status === 404 || error.status === 409)) void listWorkspaceInvitations();
 
         return;
       }
@@ -162,7 +183,7 @@ export function useWorkspaceInvitations({
 
       showActionToast("workspaceInvitation.resend", "failure", failure);
     } finally {
-      setResendingInvitationId("");
+      setResending((current) => (current.workspaceId === scope.workspaceId ? { workspaceId: "", invitationId: "" } : current));
     }
   }
 
@@ -174,6 +195,7 @@ export function useWorkspaceInvitations({
     }
 
     const invitationEmail = String(invitation.email || "this invitation").trim();
+    const scope = captureWorkspaceScope();
 
     const cancelled = await confirmDialog({
       title: `Cancel the invitation for ${invitationEmail}?`,
@@ -183,7 +205,7 @@ export function useWorkspaceInvitations({
       pendingLabel: "Cancelling…",
       action: () =>
         request(
-          `/workspaces/${encodeURIComponent(workspaceId)}/invitations/${encodeURIComponent(invitationId)}`,
+          `/workspaces/${encodeURIComponent(scope.workspaceId)}/invitations/${encodeURIComponent(invitationId)}`,
           { method: "DELETE" },
           true,
           false,
@@ -194,9 +216,12 @@ export function useWorkspaceInvitations({
       return;
     }
 
-    await listWorkspaceInvitations(workspaceId);
-    // A cancelled invitation's link no longer works, so it stops being offered for sharing.
-    setCreatedInvitation((current) => (current?.email === invitation.email ? null : current));
+    if (scope.isWorkspaceCurrent()) {
+      // A cancelled invitation's link no longer works, so it stops being offered for sharing.
+      setCreatedInvitation((current) => (current?.email === invitation.email ? null : current));
+      await listWorkspaceInvitations();
+    }
+
     showActionToast("workspaceInvitation.cancel", "success", { targetEmail: invitationEmail });
   }
 

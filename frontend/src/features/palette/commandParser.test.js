@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { validateCommandInterpretation } from "../../../../shared/documentSearch.ts";
-import { askLooksLikeQuestion, interpretLocally, lexCommand, mergeInterpretations } from "./commandParser";
+import { mergeInterpretations } from "./commandMerge.js";
+import { askLooksLikeQuestion, lexCommand } from "./commandLexer.js";
+import { interpretLocally } from "./commandParser.js";
 import { describeFilter } from "./describeFilter.js";
 import { resolveRelativeDate } from "./paletteCalendar.js";
 

@@ -54,8 +54,12 @@ verified by decoded pixels, with native encoding as a payload-limit fallback.
 See [stage benchmarks](../../../backend-go/STAGE-BENCHMARKS.md).
 
 PDF admission now gives continuation/child work two turns for each new-parent turn,
-with FIFO inside each class. Output reservations start at PDF admission, so queued
-work does not consume worst-case artifact space. Model response bodies retain byte
-credits through validation and durable commit; HTTP/2 receive windows are also
-bounded. These limits protect useful throughput during response bursts rather
-than treating every in-flight Document as an equally expensive active worker.
+with FIFO inside each class. Output reservations precede PDF admission and cover
+every chunk of a document, so work holding a PDF slot never waits for artifact
+space; queued work holds its worst-case reservation instead. Model response bodies
+retain byte credits through validation and durable commit. Known lengths are
+reserved whole; unknown lengths grow, and a reserve lets one growing body finish
+when others hold the rest. HTTP/2 receive windows are also bounded. These limits
+protect useful throughput during response bursts rather than treating every
+in-flight Document as an equally expensive active worker. The resource order and
+reserve sizes are recorded in [ADR-0035](0035-resource-ordering-in-go-processing.md).

@@ -2,7 +2,8 @@ import { postgresEventPublisher } from "./installationEvents";
 import type { Pool } from "pg";
 import { isJsonObject, isString, parseJson } from "../../shared/json";
 import { machineConfigurationEnvironment, readLocalConfiguration, readModelCredentialKey, readPostgresConfiguration } from "./localConfiguration";
-import { createApplicationPostgresPool, postgresDatabase, withPostgresInstallationSettingsWrite, type PostgresDatabase, type PostgresMigration } from "./postgresConnection";
+import { createApplicationPostgresPool, postgresDatabase, withPostgresInstallationSettingsWrite, type PostgresDatabase } from "./postgresConnection";
+import type { PostgresMigration } from "./postgresMigrationRunner";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 const providerSecretNames = ["GOOGLE_CLIENT_SECRET", "CLOUDFLARE_EMAIL_API_TOKEN"];

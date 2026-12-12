@@ -1,7 +1,8 @@
 import { installationMachineId } from "../backend/src/installationRelocation";
 import { parseConfigurationValues, renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
-import { createPostgresMaintenanceDatabase, resetPostgresApplicationPassword, verifyKitlessRecovery, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { createPostgresMaintenanceDatabase, withPostgresDataOperation } from "../backend/src/postgresConnection";
+import { resetPostgresApplicationPassword, verifyKitlessRecovery } from "../backend/src/postgresInstallationRecovery";
 import { readInstallationRestoreState, writeInstallationRestoreState } from "../backend/src/installationRestoreState";
 import { checkS3Bucket } from "../backend/src/s3Client";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";

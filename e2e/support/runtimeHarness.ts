@@ -8,7 +8,7 @@ import { AsyncCleanupStack, startLocalRuntimeSmokeProcess } from "../../backend/
 import { sanitizeConsoleText } from "./browserEvidence";
 import { runtimeHarnessProtocol, type RuntimeHarnessReady } from "./runtimeHarnessProtocol";
 import { migratePostgresInstallation } from "../../backend/src/localPostgresMigrations";
-import { readCapturedPostgresMail } from "../../backend/src/postgresConnection";
+import { readCapturedPostgresMail } from "../../backend/src/postgresCapturedMail";
 import { createS3SourceObjectStore } from "../../backend/src/s3SourceObjectStore";
 import { readTestServiceConfiguration } from "../../backend/src/testing/installationObjectStorage";
 import { createPostgresSchemaFixture } from "../../backend/src/testing/postgresFixture";

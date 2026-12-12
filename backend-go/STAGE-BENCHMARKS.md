@@ -69,8 +69,11 @@ response limiter itself increased throughput: the few-percent difference from
   bodies are read only after acquiring local capacity, applying TCP backpressure
   to bursts of large responses.
 * Response buffers share a byte allowance held until result validation and commit,
-  not merely until the HTTP response arrives. Unknown lengths reserve their full
-  permitted size; actual sizes refund unused bytes. The default is 1/16 of RAM,
+  not merely until the HTTP response arrives. In these runs unknown lengths reserved
+  their full permitted size and actual sizes refunded unused bytes. Unknown lengths
+  now grow from 1 MiB, known lengths are reserved whole, and a reserve of half the
+  allowance (at most 32 MiB) lets one growing body finish
+  ([ADR-0035](../backend/docs/adr/0035-resource-ordering-in-go-processing.md)). The default is 1/16 of RAM,
   capped at 512 MiB (minimum 64 MiB). HTTP/2 receive windows are bounded to
   256 KiB/stream and just under 4 MiB/connection. TLS/HTTP2 streaming is tested;
   throughput runs still use plain loopback HTTP.
@@ -80,8 +83,11 @@ response limiter itself increased throughput: the few-percent difference from
   than remote latency. Renderer defaults scale with CPU and memory. Existing
   adaptive local admission and explicit configuration overrides remain available.
 * PDF admission gives two continuation/child turns for each new-parent turn,
-  preserving FIFO within each class. Reservations happen only after this admission;
-  queued PDFs do not hoard worst-case output space.
+  preserving FIFO within each class. In these runs reservations happened only after
+  this admission, so queued PDFs did not hold worst-case output space. Reservations
+  now precede admission and cover every chunk: reserving after admission let a slot
+  holder wait for credit held by a document that was waiting for that slot
+  ([ADR-0035](../backend/docs/adr/0035-resource-ordering-in-go-processing.md)).
 * Prepared PDF artifacts reserve worst-case disk bytes before preparation, refund
   the difference after measuring output, and release bytes after deletion. A new
   representation evicts the old one before reservation, avoiding a budget deadlock.

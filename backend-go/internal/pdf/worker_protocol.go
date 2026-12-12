@@ -47,7 +47,7 @@ func (w *worker) writeRequest(source string, metadata any) error {
 	return err
 }
 
-func (p *Pool) readArtifacts(ctx context.Context, in io.Reader, dir string) ([]string, bool, error) {
+func (p *Pool) readArtifacts(ctx context.Context, in io.Reader, dir string, allowance *Allowance) ([]string, bool, error) {
 	var paths []string
 	complete := false
 	defer func() {
@@ -88,7 +88,7 @@ func (p *Pool) readArtifacts(ctx context.Context, in io.Reader, dir string) ([]s
 			return paths, int16(flag[0]) == pdfwire.Contract.KeepAlive, nil
 		}
 		total += size
-		if size > pdfwire.Contract.MaxArtifactBytes || total > pdfwire.Contract.MaxTotalArtifactBytes || len(paths) >= pdfwire.Contract.MaxArtifactFrames {
+		if size > pdfwire.Contract.MaxArtifactBytes || total > pdfwire.Contract.MaxTotalArtifactBytes || len(paths) >= pdfwire.Contract.MaxArtifactFrames || !allowance.take(size) {
 			return nil, false, ErrArtifactLimit
 		}
 		out, err := os.CreateTemp(dir, ArtifactPrefix)

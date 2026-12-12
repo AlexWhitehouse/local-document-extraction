@@ -13,6 +13,8 @@ import { join, resolve } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import { startGoProcessor } from "./goProcessor";
+import { GO_BRIDGE } from "./goBridgeContract";
+import bridgeMessages from "../../backend-go/internal/pipeline/testdata/bridge_messages.json";
 import { createGoProcessingSession } from "./goProcessingSession";
 import { lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
@@ -34,8 +36,10 @@ const processorConfiguration = readLocalConfiguration({
 
 const goTest = test;
 
+const markupResultBytes = GO_BRIDGE.limits.resultBytes - bridgeMessages.nearLimit.resultSlackBytes;
+
 async function fixture(
-  mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "invalid_result",
+  mode: "success" | "retry" | "reject" | "no_match" | "bad_split" | "crash" | "empty_assessment" | "large_response" | "markup_response" | "invalid_result",
   rendered = false,
   brokenObservers = false,
   { createSourceFiles = (stateDirectory) => createTestSourceStorage(stateDirectory).files, ...bridgeOptions }:
@@ -51,6 +55,7 @@ async function fixture(
   let calls = 0;
   let original = new Uint8Array();
   const attachments: string[][] = [];
+  let markupBytes = 0;
 
   const gateway = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     calls++;
@@ -95,7 +100,23 @@ async function fixture(
         ? { status: "resolved", groups: mode === "bad_split" ? [[1], [1]] : [[1], [2]], exclusions: [], reason: "Two documents", evidence: ["Distinct references"] }
         : { results: [{ field_id: "reference", status: "ok", answer: mode === "large_response" ? "R".repeat(64 * 1024) : "TEST", confidence: 1, evidence: "Reference" }] };
 
-    return Response.json({ id: `request-${calls}`, usage: { cost: 0.01, prompt_tokens: 10, completion_tokens: 5 }, choices: [{ message: { content: mode === "invalid_result" ? "invalid JSON" : JSON.stringify(result) } }] });
+    const reply = (content: string, reasoning?: string) => JSON.stringify({
+      id: `request-${calls}`, usage: { cost: 0.01, prompt_tokens: 10, completion_tokens: 5 },
+      choices: [{ message: reasoning === undefined ? { content } : { content, reasoning_content: reasoning } }],
+    });
+
+    if (mode === "markup_response") {
+      // Reasoning text brings the provider body to just under the result limit.
+      const content = JSON.stringify({ results: [{ field_id: "reference", status: "ok", answer: "<b>A&B</b>", confidence: 1, evidence: "Reference" }] });
+      const { fill } = bridgeMessages.nearLimit;
+      const size = markupResultBytes - Buffer.byteLength(reply(content, ""));
+      const body = reply(content, fill.repeat(Math.ceil(size / fill.length)).slice(0, size));
+      markupBytes = Buffer.byteLength(body);
+
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    }
+
+    return new Response(reply(mode === "invalid_result" ? "invalid JSON" : JSON.stringify(result)), { headers: { "content-type": "application/json" } });
   } });
 
   await store.putModelConfiguration({ expectedRevision: null, updatedAt: new Date().toISOString(), configuration: {
@@ -112,7 +133,7 @@ async function fixture(
   const runner = createLocalExtractionRunner({ stateDirectory, execute: processor.run, staleProcessingAfterMs: 0, now: bridgeOptions.now, scheduleJob: (job) => { scheduled.push(job); } });
 
   return {
-    store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls,
+    store, sourceFiles, scheduled, runner, stateDirectory, workspaceId, processor, attachments, original: () => original, calls: () => calls, markupBytes: () => markupBytes,
     submit: async (packet: boolean, automatic: boolean, run = true) => {
       const document = await PDFDocument.create();
       document.addPage([100, 100]).drawText("FIRST", { x: 5, y: 50, size: 12 });
@@ -441,6 +462,21 @@ goTest("Go persists large extraction results while preserving accounting", async
   } finally { await f.close(); }
 }, 15000);
 
+goTest("Go delivers a near-limit extraction result full of markup within the callback limit", async () => {
+  const f = await fixture("markup_response");
+
+  try {
+    await f.submit(false, false);
+    const job = await f.store.getExtractionJob("document_test");
+
+    expect(f.markupBytes()).toBe(markupResultBytes);
+    expect(job?.status).toBe("completed");
+    expect(job?.results[0]?.answer).toBe("<b>A&B</b>");
+    expect((await f.store.getExtractionJobSummary("document_test"))?.costs?.total).toMatchObject({ amount: 0.01, reported_calls: 1 });
+    expect(f.calls()).toBe(1);
+  } finally { await f.close(); }
+}, 60000);
+
 goTest("observer failures do not turn accepted Documents into failed extractions", async () => {
   const f = await fixture("success", false, true);
 
@@ -604,6 +640,21 @@ exec "$(dirname "$0")/processor"
     await processor?.close();
     await rm(stateDirectory, { recursive: true, force: true });
   }
+});
+
+test("a processor announcing another bridge version fails startup clearly", async () => {
+  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "stale-go-processor-"));
+  const binary = join(stateDirectory, "stale-processor");
+
+  try {
+    await Bun.write(binary, `#!/bin/sh\nprintf 'GO_PROCESSOR_READY 127.0.0.1:1 bridge/${GO_BRIDGE.version + 1}\\n'\nexec sleep 30\n`);
+    await chmod(binary, 0o700);
+
+    await expect(startGoProcessor({ ...processorConfiguration, binary }, {
+      stateDirectory, sourceFiles: createTestSourceStorage(stateDirectory).files,
+      timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, notify: () => {}, outcome: () => {},
+    })).rejects.toThrow(`Go processor bridge version ${GO_BRIDGE.version + 1} does not match ${GO_BRIDGE.version}`);
+  } finally { await rm(stateDirectory, { recursive: true, force: true }); }
 });
 
 test("a missing processor fails startup clearly without selecting another engine", async () => {

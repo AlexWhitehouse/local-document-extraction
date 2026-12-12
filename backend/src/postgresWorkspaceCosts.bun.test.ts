@@ -7,7 +7,6 @@ import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from 
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
 import { createPostgresWorkspaceCostStore } from "./postgresWorkspaceCosts";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
-import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import { createPostgresWorkspaceTemplateStore, STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
 test("PostgreSQL projects Workspace Costs and retains deleted upload history", async () => {
@@ -17,7 +16,7 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
   const templates = createPostgresWorkspaceTemplateStore(workspace);
   const jobs = createPostgresExtractionQueueStore(workspace);
   const reads = createPostgresExtractionReadStore(workspace);
-  const costs = createPostgresWorkspaceCostStore(workspace, createWorkspaceModelCostStore(workspace).readSearchCosts);
+  const costs = createPostgresWorkspaceCostStore(workspace);
   const calls = createPostgresModelCostStore(workspace);
   const templateId = "invoice";
   const jobId = "job";
@@ -177,4 +176,80 @@ test("Cost projection preserves a refresh requested after the dirty row was sele
 
   expect(pending).toBe(true);
   expect(await workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client)))).toBe(false);
+});
+
+test("a cost overview reads one snapshot while a projection refresh and a search receipt commit between its queries", async () => {
+  await using database = await createTestControlDatabase();
+  const { admin } = database;
+  await database.seedWorkspaces("first");
+  const workspace = bindPostgresWorkspace(database.pool, "first");
+  const jobs = createPostgresExtractionQueueStore(workspace);
+  const costs = createPostgresWorkspaceCostStore(workspace);
+  const calls = createPostgresModelCostStore(workspace);
+  const jobId = "job";
+  const submittedAt = "2026-01-01T00:00:00.000Z";
+  const range = { start: submittedAt, end: "2026-01-01T02:00:00.000Z", unit: "hour" } as const;
+
+  async function charge(cost: number) {
+    const observer = calls.modelCallObserver({
+      ownerId: jobId, stage: "extraction", model: "model", configurationRevision: 1, now: () => submittedAt,
+    });
+
+    await observer.finished(await observer.started(), {
+      cost, currency: "USD", cost_source: "usage.cost", request_id: null,
+      input_tokens: null, output_tokens: null, cached_input_tokens: null,
+    });
+  }
+
+  await createPostgresWorkspaceTemplateStore(workspace).createTemplate({
+    templateId: "invoice", name: "Invoice", description: null, fields: STARTER_INVOICE_FIELDS, createdAt: submittedAt,
+  });
+  await jobs.createQueuedExtractionJob({
+    jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: "source.pdf", sourceMimeType: "application/pdf",
+    sourceName: "source.pdf", sourceFilePageCount: 1, submittedAt,
+  });
+  const claim = { jobId, attempt: 1, claimedAt: submittedAt };
+  await jobs.claimExtractionJobForProcessing(claim);
+  await charge(0.5);
+  await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
+  expect(await costs.processCostUpdates()).toBe(false);
+  await charge(0.25);
+
+  const before = {
+    updating: true, pendingUploads: 1, totals: { costs: { total: { amount: 0.5 } } },
+    samples: [{ id: jobId, costs: { total: { amount: 0.5 } } }], searches: { calls: 0 },
+  };
+
+  expect(await costs.getCostOverview(range)).toMatchObject(before);
+  let reading: ReturnType<typeof costs.getCostOverview> | undefined;
+
+  try {
+    await admin.transaction(async (tx) => {
+      await tx.run("SET LOCAL app.workspace_id = 'first'");
+      // The overview reads samples after its metadata and buckets. Hold it there while the refresh commits.
+      await tx.run("LOCK TABLE cost_documents IN ACCESS EXCLUSIVE MODE");
+      reading = costs.getCostOverview(range);
+      const deadline = performance.now() + 1_500;
+
+      while (!await tx.get("SELECT 1 FROM pg_locks WHERE relation = 'cost_documents'::regclass AND NOT granted")) {
+        if (performance.now() >= deadline) throw new Error("The overview did not reach the sample read");
+        await Bun.sleep(10);
+      }
+
+      expect(await processPostgresCostUpdates(tx)).toBe(false);
+      await tx.run(
+        `INSERT INTO workspace_model_costs (id, purpose, model, configuration_revision, started_at, amount, currency, finished_at)
+         VALUES ('search', 'search', 'model', 1, $1, 0.05, 'USD', $1)`,
+        submittedAt,
+      );
+    });
+    expect(await reading).toMatchObject(before);
+  } finally {
+    await reading?.catch(() => {});
+  }
+
+  expect(await costs.getCostOverview(range)).toMatchObject({
+    updating: false, pendingUploads: 0, totals: { costs: { total: { amount: 0.75 } } },
+    samples: [{ id: jobId, costs: { total: { amount: 0.75 } } }], searches: { calls: 1, costs: { amount: 0.05 } },
+  });
 });

@@ -4,7 +4,7 @@ import { createLocalSourceFileRetention as createRetention } from "../localSourc
 import { createTestSourceStorage } from "./installationSourceFilesFixture";
 import { createLocalWorkspaceDeletion as createDeletion } from "../localWorkspaceDeletion";
 import { createLocalWorkspaceProductOperations } from "../localWorkspaceProductOperations";
-import { erasePostgresWorkspaceRows, listPostgresSourceCleanupWorkspaces } from "../postgresConnection";
+import { erasePostgresWorkspaceRows, listPostgresSourceCleanupWorkspaces } from "../postgresWorkspaceErasure";
 import { postgresWorkspaceProductMigration } from "../postgresWorkspaceProductMigration";
 import { createLocalWorkspaceProductStoreRegistry, testProductDatabase } from "./productDatabaseFixture";
 

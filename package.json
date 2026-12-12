@@ -10,6 +10,7 @@
   "scripts": {
     "services": "bun --env-file=.env scripts/developmentServices.ts",
     "benchmark:global-store": "bun scripts/benchmarkGlobalStore.ts",
+    "benchmark:cost-buckets": "bun run --cwd backend benchmark:cost-buckets",
     "benchmark:bun-runtime": "bun run --cwd backend benchmark:bun-runtime",
     "benchmark:loopback-saturation": "bun --no-env-file --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" run --cwd backend benchmark:loopback-saturation",
     "build": "bun run build:go && bun run --cwd frontend build",
@@ -24,17 +25,18 @@
     "package:release": "bun scripts/packageRelease.ts",
     "prototype:throughput": "bun backend/benchmarks/throughput.ts",
     "start": "bun --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" --env-file=.env backend/src/server.ts",
-    "lint": "bun run lint:eslint && bun run lint:anti-slop && bun run lint:css && bun run lint:architecture && bun run lint:docs",
+    "lint": "bun run lint:eslint && bun run lint:anti-slop && bun run lint:css && bun run lint:architecture && bun run lint:docs && bun run lint:tests",
     "lint:eslint": "bunx eslint .",
     "lint:anti-slop": "bun --bun oxlint --deny-warnings .",
     "lint:architecture": "bun scripts/generateDependencyGraph.ts --check",
     "lint:css": "bun scripts/checkCssTokens.ts",
     "lint:docs": "bun scripts/checkDocumentationPaths.ts",
-    "test:tooling": "bun test scripts/checkCssTokens.bun.test.ts scripts/generateDependencyGraph.bun.test.ts scripts/sourceStorageSetup.bun.test.ts scripts/checkDocumentationPaths.bun.test.ts",
+    "lint:tests": "bun scripts/testSuites.ts --check",
+    "test:tooling": "bun scripts/testSuites.ts tooling",
     "test": "bun run test:tooling && bun run build:go && bun run --cwd backend test && bun run --cwd frontend test",
-    "test:e2e": "bun run build && bun --no-env-file test e2e/support/browserEvidence.bun.test.ts && BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun --env-file=.env scripts/developmentConfiguration.ts)}\" bun --no-env-file x playwright test",
-    "test:services": "bun --no-env-file test backend/src/managedServicesIntegration.bun.test.ts backend/src/multiMachineIntegration.bun.test.ts backend/src/installationTransfer.bun.test.ts",
-    "test:installer": "bun test scripts/installer.bun.test.ts scripts/installerConfiguration.bun.test.ts scripts/installationDirectories.bun.test.ts scripts/installationArchive.bun.test.ts scripts/installerOperations.bun.test.ts --timeout 180000",
+    "test:e2e": "bun run build && bun --no-env-file scripts/testSuites.ts e2e-support --no-env-file && BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun --env-file=.env scripts/developmentConfiguration.ts)}\" bun --no-env-file x playwright test",
+    "test:services": "bun --no-env-file scripts/testSuites.ts services --no-env-file",
+    "test:installer": "bun scripts/testSuites.ts installer --timeout 180000",
     "typecheck": "bun run --cwd backend typecheck && bun run typecheck:e2e && bun run typecheck:scripts",
     "typecheck:scripts": "bun check -p scripts/tsconfig.json",
     "typecheck:e2e": "bun check -p e2e/tsconfig.json",
@@ -42,6 +44,8 @@
     "test:go": "bun run build:go && cd backend-go && go test -race -count=1 ./... && go vet ./... && cd .. && bun test --preload ./backend/src/testing/installationSecretsPreload.ts backend/src/goProcessor.bun.test.ts"
   },
   "overrides": {
+    "glob": "14.0.9",
+    "unzipper": "0.12.5",
     "uuid": "11.1.1"
   },
   "devDependencies": {

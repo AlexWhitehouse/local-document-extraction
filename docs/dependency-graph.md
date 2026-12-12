@@ -31,6 +31,23 @@ Every runtime export from production code must have an importer in another modul
 
 When the check reports an unused export, remove `export` if the module still uses the value, or delete it.
 
+## Export report
+
+`bun scripts/generateDependencyGraph.ts --exports` lists the production value exports that no production module imports. It is a report for review and always exits 0. Each line gives the category, file, line and name, and the last line counts every category.
+
+| Category | Importers |
+| --- | --- |
+| `production` | At least one production module in `shared/`, `backend/src/` or `frontend/src/`. Only the count is printed. |
+| `test-only` | Only tests and test support: `*.test.*` and `*.spec.*` files, `test/`, `testing/` and `testSupport/` directories, and `e2e/`. |
+| `tooling-only` | At least one script, benchmark, lint tool or root configuration, and possibly tests. The installer and operations CLI in `scripts/` count as tooling, so this category includes code an installation runs. |
+| `unused` | No importer. The architecture check fails on these unless a re-export reaches them, as described below. |
+
+A re-export counts the modules that import the name from the barrel rather than the barrel itself. This applies to named and renamed re-exports, `export *` and `export * as`, through any number of barrels. A production barrel that only tests import from therefore leaves its source export `test-only`. A re-export nobody imports leaves the source export `unused` in the report even though the architecture check accepts it, because the check counts the re-export as an import.
+
+The report sees module exports only. A method of an object that an exported factory returns belongs to that export. For example, `processCostUpdates` in the store that `createPostgresWorkspaceCostStore` returns ([postgresWorkspaceCosts.ts](../backend/src/postgresWorkspaceCosts.ts)) is called only by tests, but the factory is imported by production code, so the report shows it as `production`. The same applies to class members and to names a namespace import or dynamic import reaches, which count for every export of the target.
+
+A `test-only` export is often a deliberate seam, such as a parser, limit or pure helper a test pins directly. The report does not change what the architecture check accepts.
+
 ## Boundaries outside the import graph
 
 | Boundary | Where to inspect it |
@@ -38,7 +55,7 @@ When the check reports an unused export, remove `export` if the module still use
 | Browser → Bun | The SPA uses `/api/auth/*` and `/v1/*` over HTTP, including a WebSocket under `/v1/workspaces/*/live`. Vite proxies these in development. It also proxies the exact `/mcp` protocol endpoint and OAuth discovery routes. [Vite config](../frontend/vite.config.js), [Bun server](../backend/src/server.ts), [context map](../CONTEXT-MAP.md) |
 | Bun → built SPA | The Bun runtime reads `frontend/dist` by default and provides an `index.html` fallback for SPA routes. [Runtime handler](../backend/src/localRuntime.ts), [runtime configuration](../backend/src/localConfiguration.ts) |
 | Bun ↔ Go processor | Bun spawns `document-extraction` and sends authenticated `/run` requests over loopback HTTP. Go calls back into a private Bun listener for claims, product state and result commits. [Bun supervisor](../backend/src/goProcessor.ts), [Go entry point](../backend-go/cmd/document-extraction/main.go), [Go bridge](../backend-go/internal/pipeline/engine.go) |
-| Bun → PostgreSQL | The Bun app uses a restricted login for Better Auth, control data, installation settings, mail, analytics and migrated Workspace stores. The connection owner runs migrations, reads captured mail, discovers Evaluation cleanup work and erases Workspace data. Managed PostgreSQL uses a Unix socket. [Connection owner](../backend/src/postgresConnection.ts), [shared services ADR](adr/0005-shared-postgresql-and-object-storage.md) |
+| Bun → PostgreSQL | The Bun app uses a restricted login for Better Auth, control data, installation settings, mail, analytics and migrated Workspace stores. Owner-role sessions from the connection owner run migrations, read captured mail, discover cleanup work and erase Workspace data. Managed PostgreSQL uses a Unix socket. [Connection owner](../backend/src/postgresConnection.ts), [migration runner](../backend/src/postgresMigrationRunner.ts), [Workspace erasure](../backend/src/postgresWorkspaceErasure.ts), [shared services ADR](adr/0005-shared-postgresql-and-object-storage.md) |
 | Bun and Go → PDF worker → PDFium | Both runtimes launch `document-extraction-pdf` and use a framed protocol over stdin and stdout. The worker loads the PDFium shared library through purego. [Bun pool](../backend/src/lib/pdfProcessPool.ts), [Go pool](../backend-go/internal/pdf/pool.go), [PDFium loader](../backend-go/internal/pdfium/pdfium.go) |
 | Bun and Go → model gateway | Both runtimes make model HTTP requests. [Bun model transport](../backend/src/consumer/modelGateway.ts), [Go model transport](../backend-go/internal/pipeline/transport.go) |
 | Bun → S3, Go → scratch files | Bun owns S3 requests for working Sources, staging, PDF views and retained originals. It fetches job inputs into machine-local scratch for the Go processor. [S3 owner](../backend/src/s3Client.ts), [installation Source files](../backend/src/installationSourceFiles.ts) |
