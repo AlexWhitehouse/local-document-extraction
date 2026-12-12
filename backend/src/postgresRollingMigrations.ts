@@ -1,7 +1,7 @@
 import { readSourceStorageConfiguration } from "./localConfiguration";
 import { eventChannels } from "./installationEvents";
 import { postgresUtcTimestamp } from "./postgresConnection";
-import { firstRollingMigrationVersion, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
+import { firstRollingMigrationVersion, hourlyCostIndexes, type RollingPostgresMigration } from "./postgresMigrationCompatibility";
 
 export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): readonly RollingPostgresMigration[] {
   return [{
@@ -287,6 +287,20 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
     statements: [
       "ALTER TABLE installation_runtime ADD COLUMN legacy_staging_release text",
       "UPDATE installation_runtime SET legacy_staging_release = schema_release",
+    ],
+  }, {
+    version: 51,
+    kind: "contract",
+    retirement: hourlyCostIndexes,
+    // Any release after the v3.1.0 retirement may drop them.
+    contractIn: "v3.1.1",
+    // The runner applies migrations in one transaction, so these drops cannot be concurrent.
+    statements: [
+      "DROP INDEX IF EXISTS cost_uploads_hour_total",
+      "DROP INDEX IF EXISTS cost_uploads_hour_page",
+      "DROP INDEX IF EXISTS cost_uploads_hour_kind_total",
+      "DROP INDEX IF EXISTS cost_uploads_hour_kind_page",
+      "DROP INDEX IF EXISTS cost_documents_hour_sample",
     ],
   }];
 }
