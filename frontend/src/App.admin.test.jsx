@@ -2,6 +2,8 @@ import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { App } from "./App.jsx";
+import { WORKSPACE_STORAGE_KEY, confirmInDialog, deferred, jsonResponse, spyLocalStorage } from "./test/appHarness.js";
 
 let currentSession;
 
@@ -22,13 +24,6 @@ const createAuthClient = () => ({
     isPending: false,
     refetch: authClientMock.refetchSession,
   }),
-  signIn: {
-    email: vi.fn(),
-    social: vi.fn(),
-  },
-  signUp: {
-    email: vi.fn(),
-  },
   signOut: authClientMock.signOut,
   admin: {
     listUsers: authClientMock.listUsers,
@@ -40,9 +35,9 @@ const createAuthClient = () => ({
   },
 });
 
-import { App } from "./App.jsx";
-
 const toast = { error: vi.fn(), success: vi.fn() };
+
+const renderApp = () => render(<App createAuthClient={createAuthClient} notifications={toast} />);
 
 function accountList() {
   return within(screen.getByRole("region", { name: "Account list" }));
@@ -80,19 +75,13 @@ async function clickUserAction(user, email, actionName) {
   await user.click(await userActionItem(user, actionName));
 }
 
-// Confirmations render as an in-app alertdialog; the action button is scoped to it.
-async function confirmInDialog(user, buttonName) {
-  const dialog = await screen.findByRole("alertdialog");
-
-  await user.click(within(dialog).getByRole("button", { name: buttonName }));
-}
-
 describe("Application admin page gate", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
-    installLocalStorage();
+    spyLocalStorage({
+      [WORKSPACE_STORAGE_KEY]: JSON.stringify({ workspaceId: "ws_1", workspaceName: "Research Workspace" }),
+    });
     globalThis.fetch = vi.fn(mockWorkspaceFetch);
-    currentSession = sessionForRole("user");
+    currentSession = sessionForRole("admin");
     authClientMock.listUsers.mockResolvedValue({
       data: { users: [], total: 0, limit: 25, offset: 0 },
       error: null,
@@ -100,7 +89,8 @@ describe("Application admin page gate", () => {
   });
 
   it("does not show the Admin sidebar item to a regular user", async () => {
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    currentSession = sessionForRole("user");
+    renderApp();
 
     expect(await screen.findByRole("link", { name: /Workspaces/ })).toBeTruthy();
     expect(screen.queryByRole("link", { name: /Admin/ })).toBeNull();
@@ -109,8 +99,6 @@ describe("Application admin page gate", () => {
   });
 
   it("opens the read-only Installation view and retries load errors", async () => {
-    currentSession = sessionForRole("admin");
-
     const installation = vi.fn()
       .mockImplementationOnce(() => Response.json({ error: { code: "unexpected_error" } }, { status: 500 }))
       .mockImplementationOnce(() => Response.json({
@@ -127,7 +115,7 @@ describe("Application admin page gate", () => {
     window.history.replaceState(null, "", "/admin");
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     await user.click(screen.getByRole("tab", { name: "Installation" }));
     expect(window.location.pathname).toBe("/admin/installation");
     expect(screen.getByRole("heading", { name: "Installation" })).toBeTruthy();
@@ -146,20 +134,23 @@ describe("Application admin page gate", () => {
   });
 
   it("does not request installation state when a regular user opens a direct link", async () => {
+    currentSession = sessionForRole("user");
     window.history.replaceState(null, "", "/admin/installation");
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     expect(await screen.findByRole("heading", { name: "Page unavailable" })).toBeTruthy();
     expect(screen.queryByRole("tab", { name: "Installation" })).toBeNull();
     expect(globalThis.fetch).not.toHaveBeenCalledWith("/v1/admin/installation", expect.anything());
   });
 
   it("pauses signed-in writes immediately after a maintenance response and keeps navigation usable", async () => {
+    currentSession = sessionForRole("user");
+
     const request = vi.fn((url, options) => options?.method === "PATCH"
       ? Promise.resolve(Response.json({ error: { code: "maintenance" } }, { status: 503 }))
       : mockWorkspaceFetch(url));
 
     globalThis.fetch = request;
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     const user = userEvent.setup();
     const name = await screen.findByRole("textbox", { name: "Workspace name" });
 
@@ -175,9 +166,7 @@ describe("Application admin page gate", () => {
   });
 
   it("shows Application admins an Admin sidebar item with no count badge", async () => {
-    currentSession = sessionForRole("admin");
-
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
 
     const adminButton = await screen.findByRole("link", { name: /^Admin$/ });
     expect(adminButton).toBeTruthy();
@@ -186,9 +175,8 @@ describe("Application admin page gate", () => {
 
   it("shows Page unavailable without admin content when an open Admin page loses its admin role", async () => {
     const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
 
-    const { rerender } = render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    const { rerender } = renderApp();
 
     await user.click(await screen.findByRole("link", { name: /^Admin$/ }));
     expect(await screen.findByRole("heading", { name: "Admin" })).toBeTruthy();
@@ -204,8 +192,6 @@ describe("Application admin page gate", () => {
   });
 
   it("lists Application admin users through Better Auth without exposing internal user IDs", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(
       // Midday UTC keeps the rendered local date stable across test time zones.
       adminUser({ id: "user_internal_1", createdAt: "2026-01-02T12:04:05.000Z" }),
@@ -218,7 +204,7 @@ describe("Application admin page gate", () => {
       }),
     );
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
 
     expect(await screen.findByText("Total users 2")).toBeTruthy();
     const list = accountList();
@@ -248,10 +234,7 @@ describe("Application admin page gate", () => {
   });
 
   it("searches users as the admin types by the selected field and clears back to the first unfiltered page", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
-
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await screen.findByText("Total users 0");
 
     expect(screen.getByLabelText("Search by").value).toBe("email");
@@ -279,14 +262,12 @@ describe("Application admin page gate", () => {
   });
 
   it("pages through Application admin users with a fixed page size", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     authClientMock.listUsers.mockResolvedValue({
       data: { users: [], total: 30, limit: 25, offset: 0 },
       error: null,
     });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await screen.findByText("Total users 30");
 
     await user.click(screen.getByRole("button", { name: "Next page" }));
@@ -303,14 +284,12 @@ describe("Application admin page gate", () => {
   });
 
   it("shows Application admin list loading errors inline", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     authClientMock.listUsers.mockResolvedValue({
       data: null,
       error: { message: "Admin list unavailable" },
     });
 
-    await openAdminPage(user);
+    await openAdminPage();
 
     const inlineError = await screen.findByRole("alert");
     expect(within(inlineError).getByText("Couldn't load users.")).toBeTruthy();
@@ -318,12 +297,10 @@ describe("Application admin page gate", () => {
   });
 
   it("removes another admin after stronger confirmation but prevents self-demotion", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(currentAdmin(), adminUser());
     authClientMock.setRole.mockResolvedValue({ data: {}, error: null });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
 
     await selectAccount(user, "ada@example.com");
     expect(accountDetails().getByText("Your account")).toBeTruthy();
@@ -345,15 +322,13 @@ describe("Application admin page gate", () => {
   });
 
   it("shows a failure Action toast without reloading when a role change fails", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(alan());
     authClientMock.setRole.mockResolvedValue({
       data: null,
       error: { message: "Role update denied" },
     });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Make admin");
     await confirmInDialog(user, "Change role");
 
@@ -371,11 +346,9 @@ describe("Application admin page gate", () => {
   });
 
   it("shows inline validation and does not call Better Auth when a ban reason is missing", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(alan());
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Ban user");
     await user.click(within(screen.getByRole("dialog", { name: "Ban alan@example.com" })).getByRole("button", { name: "Ban user" }));
 
@@ -385,11 +358,9 @@ describe("Application admin page gate", () => {
   });
 
   it("prevents self-ban but allows banning another Application admin through explicit confirmation", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(currentAdmin(), adminUser());
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
 
     await selectAccount(user, "ada@example.com");
     expect(await userActionItem(user, "Ban user")).toBeNull();
@@ -400,11 +371,9 @@ describe("Application admin page gate", () => {
   });
 
   it("asks before discarding a typed ban reason and keeps the dialog on Keep editing", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(alan());
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Ban user");
     await user.type(screen.getByLabelText("Reason"), "Compromised account");
     await user.keyboard("{Escape}");
@@ -424,8 +393,6 @@ describe("Application admin page gate", () => {
   });
 
   it("shows failure Action toasts without reloading when ban and unban operations fail", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(
       alan(),
       adminUser({ id: "user_banned_1", role: "user", banned: true, banReason: "Compromised credentials" }),
@@ -433,30 +400,24 @@ describe("Application admin page gate", () => {
     authClientMock.banUser.mockResolvedValue({ data: null, error: { message: "Ban denied" } });
     authClientMock.unbanUser.mockResolvedValue({ data: null, error: { message: "Unban denied" } });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Ban user");
     await user.type(screen.getByLabelText("Reason"), "Compromised account");
     await user.click(within(screen.getByRole("dialog", { name: "Ban alan@example.com" })).getByRole("button", { name: "Ban user" }));
 
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith("Couldn't ban user.", expect.anything());
-    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't ban user.", expect.anything()));
     expect(screen.getByRole("dialog", { name: "Ban alan@example.com" })).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await clickUserAction(user, "grace@example.com", "Unban user");
     await user.click(within(screen.getByRole("dialog", { name: "Unban grace@example.com" })).getByRole("button", { name: "Unban user" }));
 
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith("Couldn't unban user.", expect.anything());
-    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't unban user.", expect.anything()));
     expect(screen.getByRole("dialog", { name: "Unban grace@example.com" })).toBeTruthy();
     expect(authClientMock.listUsers).toHaveBeenCalledTimes(1);
   });
 
   it("only offers impersonation for active regular users other than the current admin", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(
       currentAdmin(),
       adminUser(),
@@ -471,7 +432,7 @@ describe("Application admin page gate", () => {
       alan(),
     );
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
 
     await screen.findByText("Total users 4");
     await selectAccount(user, "ada@example.com");
@@ -485,8 +446,6 @@ describe("Application admin page gate", () => {
   });
 
   it("clears session-scoped UI state, refetches the session, and moves to Workspace after impersonation", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(alan());
     authClientMock.impersonateUser.mockResolvedValue({ data: {}, error: null });
     authClientMock.refetchSession.mockImplementation(() => {
@@ -495,7 +454,7 @@ describe("Application admin page gate", () => {
       return Promise.resolve();
     });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Impersonate user");
     await confirmInDialog(user, "Impersonate alan@example.com");
 
@@ -513,21 +472,17 @@ describe("Application admin page gate", () => {
   });
 
   it("shows recoverable failure feedback without losing admin list state when impersonation fails", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     listUsersReturns(alan());
     authClientMock.impersonateUser.mockResolvedValue({
       data: null,
       error: { message: "Impersonation denied" },
     });
 
-    await openAdminPage(user);
+    const user = await openAdminPage();
     await clickUserAction(user, "alan@example.com", "Impersonate user");
     await confirmInDialog(user, "Impersonate alan@example.com");
 
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith("Couldn't start impersonation.", expect.anything());
-    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't start impersonation.", expect.anything()));
     expect(accountDetails().getByRole("heading", { name: "Alan Turing" })).toBeTruthy();
     expect(accountList().getByText("alan@example.com")).toBeTruthy();
     expect(authClientMock.refetchSession).not.toHaveBeenCalled();
@@ -538,7 +493,7 @@ describe("Application admin page gate", () => {
   it("shows an impersonation indicator naming the impersonated user without exposing the original admin ID", async () => {
     currentSession = impersonatedSession();
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
 
     const indicator = await screen.findByRole("status", { name: "Impersonation mode" });
     expect(within(indicator).getByText("Viewing as alan@example.com")).toBeTruthy();
@@ -551,7 +506,7 @@ describe("Application admin page gate", () => {
     const stopRequest = deferred();
     authClientMock.stopImpersonating.mockReturnValue(stopRequest.promise);
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
 
     const stopButton = await screen.findByRole("button", { name: "Stop impersonating" });
     await user.click(stopButton);
@@ -576,7 +531,7 @@ describe("Application admin page gate", () => {
       return Promise.resolve();
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     await user.click(await screen.findByRole("button", { name: "Stop impersonating" }));
 
     await waitFor(() => {
@@ -598,12 +553,10 @@ describe("Application admin page gate", () => {
       error: { message: "Stop denied" },
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     await user.click(await screen.findByRole("button", { name: "Stop impersonating" }));
 
-    await waitFor(() => {
-      expect(toast.error).toHaveBeenCalledWith("Couldn't stop impersonation.", expect.anything());
-    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn't stop impersonation.", expect.anything()));
     expect(screen.getByRole("status", { name: "Impersonation mode" })).toBeTruthy();
     expect(screen.getByText("Viewing as alan@example.com")).toBeTruthy();
     expect(authClientMock.refetchSession).not.toHaveBeenCalled();
@@ -611,13 +564,11 @@ describe("Application admin page gate", () => {
   });
 
   it("keeps the Application admin page available while Workspace context is loading", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     globalThis.fetch = vi.fn((input) =>
       String(input).endsWith("/workspaces") ? new Promise(() => {}) : mockWorkspaceFetch(input),
     );
 
-    await openAdminPage(user);
+    await openAdminPage();
 
     expect(await screen.findByRole("heading", { name: "Admin" })).toBeTruthy();
     expect(await screen.findByText("Total users 0")).toBeTruthy();
@@ -625,14 +576,13 @@ describe("Application admin page gate", () => {
 
   it("keeps the Application admin page available during Workspace resolution error", async () => {
     const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
     globalThis.fetch = vi.fn((input) =>
       String(input).endsWith("/workspaces")
         ? Promise.resolve(jsonResponse({ error: "failed" }, { status: 500 }))
         : mockWorkspaceFetch(input),
     );
 
-    render(<App createAuthClient={createAuthClient} notifications={toast} />);
+    renderApp();
     expect(await screen.findByText("Workspaces couldn't be loaded.")).toBeTruthy();
     await user.click(await screen.findByRole("link", { name: /^Admin$/ }));
 
@@ -641,13 +591,9 @@ describe("Application admin page gate", () => {
   });
 
   it("shows account-management context without Workspace or out-of-scope account controls", async () => {
-    const user = userEvent.setup();
-    currentSession = sessionForRole("admin");
-
-    await openAdminPage(user);
+    await openAdminPage();
 
     expect(await screen.findByRole("heading", { name: "Admin" })).toBeTruthy();
-    expect(screen.getByRole("heading", { name: "Admin" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "Account list" })).toBeTruthy();
     expect(screen.queryByRole("banner", { name: "Workspace overview" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Create workspace" })).toBeNull();
@@ -659,9 +605,12 @@ describe("Application admin page gate", () => {
   });
 });
 
-async function openAdminPage(user) {
-  render(<App createAuthClient={createAuthClient} notifications={toast} />);
+async function openAdminPage() {
+  const user = userEvent.setup();
+  renderApp();
   await user.click(await screen.findByRole("link", { name: /^Admin$/ }));
+
+  return user;
 }
 
 function listUsersQuery(overrides = {}) {
@@ -729,32 +678,6 @@ function impersonatedSession() {
   };
 }
 
-function deferred() {
-  let resolve;
-
-  const promise = new Promise((promiseResolve) => {
-    resolve = promiseResolve;
-  });
-
-  return { promise, resolve };
-}
-
-function installLocalStorage() {
-  const storage = new Map([
-    ["documentextraction.workspace.v1", JSON.stringify({ workspaceId: "ws_1", workspaceName: "Research Workspace" })],
-  ]);
-
-  Object.defineProperty(window, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: vi.fn((key) => storage.get(key) ?? null),
-      setItem: vi.fn((key, value) => storage.set(key, String(value))),
-      removeItem: vi.fn((key) => storage.delete(key)),
-      clear: vi.fn(() => storage.clear()),
-    },
-  });
-}
-
 function mockWorkspaceFetch(input) {
   const url = String(input);
 
@@ -777,10 +700,3 @@ function mockWorkspaceFetch(input) {
   return Promise.resolve(jsonResponse({}));
 }
 
-function jsonResponse(body, init = {}) {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
-}
