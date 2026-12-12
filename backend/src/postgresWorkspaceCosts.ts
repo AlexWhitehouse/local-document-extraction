@@ -3,8 +3,14 @@ import { costRangeDays, type CostDocument, type CostMetrics, type CostRange, typ
 import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments } from "./postgresCostProjection";
 import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { addMetrics, emptyMetrics } from "./workspaceCostProjection";
-import type { CostListQuery } from "./workspaceCostQueries";
 import { readPostgresSearchCosts } from "./workspaceModelCosts";
+
+type CostListQuery = CostRange & {
+  sort: "recent" | "total" | "perPage";
+  kind: "all" | "multi" | "single";
+  search: string;
+  cursor?: string | null;
+};
 
 type Position = { id: string; value: number | string };
 

@@ -1,7 +1,8 @@
-import type { DocumentListQuery } from "./localDocumentListing";
 import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { readPostgresDocumentPackets } from "./postgresDocumentPackets";
-import { listPostgresDocumentEntries, readPostgresExtractionJobCounts, readPostgresJobSummaries } from "./postgresExtractionReads";
+import {
+  listPostgresDocumentEntries, readPostgresExtractionJobCounts, readPostgresJobSummaries, type DocumentListQuery,
+} from "./postgresExtractionReads";
 
 type DocumentPageQuery = Omit<DocumentListQuery, "limit"> & { pageSize: number };
 

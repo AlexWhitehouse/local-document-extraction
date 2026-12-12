@@ -45,8 +45,7 @@ import { createLocalExtractionQueue, type LocalQueuedExtractionJob } from "./loc
 import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
-import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
+import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY, upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";

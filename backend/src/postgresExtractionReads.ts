@@ -1,5 +1,4 @@
 import { JOB_STATUSES, type JobStatus } from "../../shared/documentStatuses";
-import type { DocumentListQuery } from "./localDocumentListing";
 import type { PositionedField } from "./workspaceTemplates";
 import { readPostgresDocumentCosts } from "./localModelCosts";
 import type { LocalWorkspaceExtractionJobSummary } from "./documentProcessingJobs";
@@ -8,6 +7,15 @@ import type { LocalWorkspaceExtractionJob, LocalWorkspaceExtractionJobExport, Lo
 import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { parseJson, type JsonValue } from "../../shared/json";
 import { readPostgresRoutings } from "./postgresDocumentRouting";
+
+export type DocumentListQuery = {
+  cursor?: { createdAt: string; jobId: string } | null;
+  dateFrom?: string;
+  dateTo?: string;
+  model?: string;
+  search?: string;
+  limit: number;
+};
 
 function parseStoredAnswer(answerJson: string | null): JsonValue {
   if (answerJson === null) return null;

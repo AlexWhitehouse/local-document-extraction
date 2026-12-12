@@ -3,6 +3,14 @@ import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import { localRequestOriginFailure } from "./localRequestOrigin";
 import { bearerApiKey, errorResponse } from "./lib/http";
 
+export const LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY = {
+  backpressureLimit: 64 * 1024,
+  closeOnBackpressureLimit: true,
+  idleTimeout: 300,
+  maxPayloadLength: 64,
+  sendPings: true,
+} as const;
+
 type LocalLiveUpdateUpgradeServer = {
   upgrade(request: Request, options: { data: { workspaceId: string; isAuthorized: () => Promise<boolean> } }): boolean;
 };
