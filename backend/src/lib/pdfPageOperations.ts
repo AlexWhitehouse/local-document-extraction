@@ -145,6 +145,7 @@ export function createPdfPageOperations(
         status === wire.selectionStatus
           ? new PdfPageSelectionError("Page selection must contain unique, in-range physical page numbers")
           : undefined,
+      rawSetupErrors: true,
     });
   };
 

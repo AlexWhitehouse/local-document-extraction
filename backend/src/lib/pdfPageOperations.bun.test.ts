@@ -88,6 +88,23 @@ describe("isolated PDF page operations", () => {
     expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
   });
 
+  it("reports an unavailable worker as an operation failure, not an invalid PDF", async () => {
+    const binary = process.env.GO_PDF_WORKER_BINARY;
+    process.env.GO_PDF_WORKER_BINARY = "/nonexistent/document-extraction-pdf";
+
+    try {
+      const operations = createPdfPageOperations();
+      const failure = await operations.materialize(await fixture(), [[1]]).catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).not.toMatchObject({ code: "invalid_pdf_source_file" });
+      expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
+    } finally {
+      if (binary === undefined) delete process.env.GO_PDF_WORKER_BINARY;
+      else process.env.GO_PDF_WORKER_BINARY = binary;
+    }
+  });
+
   it("bounds its queue and removes cancelled waiters before dispatch", async () => {
     const source = await fixture();
     const operations = createPdfPageOperations({ maxConcurrent: 1, maxQueued: 4 });

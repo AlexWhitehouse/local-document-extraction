@@ -210,9 +210,11 @@ export function createPdfProcessPool(
     /**
      * One admitted exchange under a deadline. The source is read only after admission. Worker
      * limits and the deadline become PdfSourceFileLimitError; `rejection` may name other
-     * worker statuses, and anything else is an unreadable PDF.
+     * worker statuses, and anything else is an unreadable PDF. With `rawSetupErrors`, failures
+     * before the exchange (cancellation, reading the source, starting a worker) propagate
+     * unchanged, so an unavailable worker is not reported as a bad document.
      */
-    async run<T>({ bytes, signal, timeoutMs, request, source, bounds, accept, rejection }: {
+    async run<T>({ bytes, signal, timeoutMs, request, source, bounds, accept, rejection, rawSetupErrors = false }: {
       bytes: number;
       signal?: AbortSignal;
       timeoutMs: number;
@@ -221,6 +223,7 @@ export function createPdfProcessPool(
       bounds: { maxArtifacts: number; artifactBytes: number; totalBytes: number };
       accept: (artifacts: Uint8Array[]) => T;
       rejection?: (status: number) => Error | undefined;
+      rawSetupErrors?: boolean;
     }): Promise<T> {
       const releaseWorker = await acquire(bytes, signal);
       let worker: PdfProcessWorker | undefined;
@@ -232,11 +235,14 @@ export function createPdfProcessPool(
         worker?.child.kill("SIGKILL");
       };
 
+      let settingUp = true;
+
       try {
         signal?.throwIfAborted();
         const input = await source();
         signal?.throwIfAborted();
         worker = await take();
+        settingUp = false;
         timer = setTimeout(() => {
           timedOut = true;
           terminate();
@@ -252,6 +258,8 @@ export function createPdfProcessPool(
 
         return value;
       } catch (error) {
+        if (settingUp && rawSetupErrors) throw error;
+
         if (signal?.aborted) throw new DOMException(cancellationMessage, "AbortError");
 
         if (timedOut || (error instanceof PdfWorkerFailure && error.status === PDF_WORKER_WIRE.limitStatus)) throw new PdfSourceFileLimitError();
