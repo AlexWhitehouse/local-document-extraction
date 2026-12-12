@@ -13,11 +13,7 @@ import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
 import { validateSplitPlan, DocumentAssessmentValidationError } from "./consumer/documentAssessmentContract";
 import { renderPdfPagePreview, verifyPdfBlankPages, PdfPageSelectionError } from "./lib/pdfPageOperations";
 import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes } from "./lib/http";
-import {
-  PdfSourceFileCapacityError,
-  PdfSourceFileLimitError,
-  InvalidPdfSourceFileError,
-} from "./lib/sourceFilePageCount";
+import { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./lib/pdfProcessPool";
 import { nowIso } from "./lib/ids";
 import { isPostgresLockUnavailable } from "./postgresConnection";
 

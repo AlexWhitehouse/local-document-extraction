@@ -10,11 +10,7 @@ import { buildTextJobExport, readJobExportFormat } from "./jobExportFormats";
 import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes, routeNotFound } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { materializePdfPages, PdfPageSelectionError, validatePdfPageSelection } from "./lib/pdfPageOperations";
-import {
-  InvalidPdfSourceFileError,
-  PdfSourceFileCapacityError,
-  PdfSourceFileLimitError,
-} from "./lib/sourceFilePageCount";
+import { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./lib/pdfProcessPool";
 import { parseJsonBody } from "./lib/validation";
 import { commitDelegatedProductMutation } from "./localActor";
 import { assertKnownDocumentRequestBodyLength } from "./localDocumentBodyLimit";

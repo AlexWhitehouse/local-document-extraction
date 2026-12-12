@@ -10,7 +10,7 @@ import type { WorkspaceGatewayModel } from "../workspaceModelConfiguration";
 import type { FieldDefinition } from "../lib/types";
 import type { ModelFieldResult } from "./modelResultNormalizer";
 import { PDF_PAGE_OPERATION_LIMITS, renderPdfPages, withPdfOperationCapacity } from "../lib/pdfPageOperations";
-import { PdfSourceFileLimitError } from "../lib/sourceFilePageCount";
+import { PdfSourceFileLimitError } from "../lib/pdfProcessPool";
 import { readObjectSchemaBlock } from "../../../shared/templateMarkers";
 import { isTemplateColumnDataType, type TemplateColumnDataType } from "../../../shared/templateVocabulary";
 import { getModelPreparationBudget } from "./modelPreparationBudget";

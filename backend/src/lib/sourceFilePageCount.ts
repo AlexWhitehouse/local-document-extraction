@@ -3,8 +3,6 @@ import { isString, isNumber, isJsonObject, parseJson } from "../../../shared/jso
 import { createPdfProcessPool, InvalidPdfSourceFileError, PdfSourceFileLimitError } from "./pdfProcessPool";
 import { PDF_INSPECTION_LIMITS as limits } from "./pdfInspectionLimits";
 
-export { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./pdfProcessPool";
-
 /** Isolated, recycled PDFium workers keep hostile uploads outside the API process. */
 export function createPdfSourceFilePageCounter({
   maxConcurrent = limits.concurrent,
