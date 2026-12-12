@@ -94,10 +94,7 @@ describe("isolated PDF page operations", () => {
 
     try {
       const operations = createPdfPageOperations();
-      const failure = await operations.materialize(await fixture(), [[1]]).catch((error: unknown) => error);
-
-      expect(failure).toBeInstanceOf(Error);
-      expect(failure).not.toMatchObject({ code: "invalid_pdf_source_file" });
+      await expect(operations.materialize(await fixture(), [[1]])).rejects.toMatchObject({ code: "ENOENT" });
       expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
     } finally {
       if (binary === undefined) delete process.env.GO_PDF_WORKER_BINARY;
