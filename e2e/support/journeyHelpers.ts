@@ -94,3 +94,21 @@ export async function chooseMoreAction(page: Page, label: string | RegExp): Prom
   await page.getByRole("button", { name: "More actions", exact: true }).click();
   await page.getByRole("menuitem", { name: label, exact: true }).click();
 }
+
+export async function openTemplateJson(page: Page) {
+  await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "View JSON" }).click();
+
+  return page.getByRole("dialog", { name: "Export or import JSON" });
+}
+
+export async function inviteWorkspaceMember(page: Page, email: string): Promise<void> {
+  const invite = page.getByRole("button", { name: "Invite user", exact: true });
+  const address = page.getByLabel("Invite email", { exact: true });
+
+  if (!(await address.count())) await invite.click();
+  await expect(address).toBeVisible();
+  await address.fill(email);
+  await invite.click();
+  await expect(page.getByText(`Invitation created for ${email}`, { exact: true })).toBeVisible();
+}

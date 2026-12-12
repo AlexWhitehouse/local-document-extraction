@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { openTemplateJson, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("generate a template from a sample, review the draft, then explicitly save", async ({ page }, testInfo) => {
@@ -89,9 +89,7 @@ test("generate a template from a sample, review the draft, then explicitly save"
     expect(await readdir(join(active, "submissions"))).toEqual([]);
     await page.locator(".ui-page-header").scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("template-field-actions.png"), fullPage: true });
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const jsonDialog = page.getByRole("dialog", { name: "Export or import JSON" });
+    const jsonDialog = await openTemplateJson(page);
     const json = JSON.parse(await jsonDialog.getByRole("textbox", { name: "Template JSON", exact: true }).inputValue());
     expect(json.fields[1].object_schema.columns).toHaveLength(2);
     await jsonDialog.getByRole("button", { name: "Cancel", exact: true }).click();

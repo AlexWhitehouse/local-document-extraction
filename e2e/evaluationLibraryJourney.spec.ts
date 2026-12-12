@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { createBrowserEvidence } from "./support/browserEvidence";
-import { ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { openTemplateJson, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 
 const ACCOUNT = {
@@ -42,9 +42,7 @@ test("a user saves a verified document to the library and reuses it in a Batch E
     const navigation = page.getByRole("navigation", { name: "Main navigation" });
     await navigation.getByRole("link", { name: /Templates/ }).click();
     await page.getByRole("button", { name: "Create template" }).click();
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const templateDialog = page.getByRole("dialog", { name: "Export or import JSON" });
+    const templateDialog = await openTemplateJson(page);
     await templateDialog.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(TEMPLATE));
 
     const creation = page.waitForResponse(
