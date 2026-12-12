@@ -7,11 +7,7 @@ POST /v1/extract
 Authorization: Bearer <workspace_api_key>
 ```
 
-Send one multipart `document` with `template_id` or a nonempty `template_tags` JSON array. An explicit Template takes priority. Without an ID, the model assesses templates matching any supplied tag. It uses their names and descriptions. Unknown tags match nothing and do not expand the scope. Optional PDF-only `pages` selects physical page numbers.
-
-With Workspace Smart splitting disabled, submission returns `202 Accepted` and `job_id`. This is the default. With splitting enabled, a PDF uploaded with more than one page returns `packet_id` and a polling location, even if `pages` selects only one page. A one-page PDF upload skips splitting and blank-page checks and returns `job_id`. Each resulting logical document receives its own job. Acceptance confirms processing admission; extraction is not yet complete.
-
-The Workspace also controls blank-page exclusion, which requires Smart splitting. Both settings default to No. Requests cannot override them. See [Document submission](overview.md#document-submission) and [Document packets and review](overview.md#document-packets-and-review).
+Submit one multipart `document` with a `template_id` or nonempty `template_tags`. PDF submissions may include original page numbers in `pages`. Follow the [submission contract](overview.md#document-submission) for validation, Workspace settings and job versus packet responses.
 
 ## Get results and handle review holds
 

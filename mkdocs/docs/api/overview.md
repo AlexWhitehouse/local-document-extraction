@@ -15,7 +15,7 @@ http://127.0.0.1:8787
 Behind a reverse proxy, use the deployment’s public URL. All listed endpoints start with `/v1`.
 
 - Send JSON bodies with `Content-Type: application/json`. File submissions use `multipart/form-data`; let your HTTP client supply the boundary.
-- Responses use JSON unless specified otherwise. Responses with `204` or `304` have no body. Exports contain Excel workbooks. Source reads contain document binaries. Page previews contain PNG images.
+- Responses use JSON unless specified otherwise. Responses with `204` or `304` have no body. Exports contain Excel, CSV or JSON files according to the requested format. Source reads contain document binaries. Page previews contain PNG images.
 - Resource IDs are opaque strings. URL-encode IDs in paths and query values.
 - Resource timestamps are UTC ISO 8601 strings. Extracted fields with `data_type: "date"` use `DD/MM/YYYY` instead.
 - Optional values can be `null`. Completion does not guarantee successful extraction of every field. Inspect each result’s `status`.
@@ -377,11 +377,11 @@ Supported MIME types are `application/pdf`, `image/png`, `image/jpeg`, and `imag
 
 An oversized source or body normally returns `400 source_file_too_large`. A proxy or runtime hard limit can reject much larger requests before they reach the application.
 
-PDF inspection separately limits decoded data, parser complexity, and processing time. Fixed limits are 32 MiB per PDF, 16 MiB per decoded stream, and 32 MiB of cumulative decoder allocations. Exceeding these limits returns `400 pdf_source_file_limit_exceeded`. A malformed PDF returns `400 invalid_pdf_source_file`. Full inspection capacity returns `503 pdf_validation_capacity_unavailable`.
+PDFium inspection runs in a separate process and limits PDFs to 32 MiB, 10,000 pages and five seconds of inspection time. Excessive input or worker memory returns `400 pdf_source_file_limit_exceeded`. A malformed PDF returns `400 invalid_pdf_source_file`. Full inspection capacity returns `503 pdf_validation_capacity_unavailable`.
 
 These validations apply to Document submission and Template generation. They occur before job storage or Model gateway calls.
 
-With Smart splitting disabled, or for image uploads, success returns `202 Accepted`:
+When submission creates a job, success returns `202 Accepted`:
 
 ```http
 Location: /v1/jobs/job_example
@@ -946,8 +946,7 @@ Use both HTTP status and `error.code` in application logic. Treat `message` as h
 | `400` | `source_file_too_large` | Reduce the file/request size or ask the operator about limits. |
 | `400` | `submission_aborted` | The upload was interrupted. |
 | `400` | `invalid_job_filters`, `invalid_cursor` | Correct filters or restart pagination. |
-| `400` | `invalid_search_filter`, `invalid_job_retry`, `invalid_job_export` | Correct the search filter, retry list or export format. |
-| `400` | `invalid_job_export` | Supply a non-empty array of job IDs. |
+| `400` | `invalid_search_filter`, `invalid_job_retry`, `invalid_job_export` | Correct the search filter, retry list, export format or job ID list. |
 | `401` | `unauthorized` | Supply authentication. |
 | `403` | `forbidden` | Check the API key or Workspace access. Searching by cost needs a Workspace owner or admin. |
 | `404` | `not_found`, `template_not_found`, `tag_not_found` | Check the resource ID and route; submission requires an active template. |

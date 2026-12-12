@@ -16,9 +16,7 @@ Create requests use JSON with `name`, `fields`, and optional `description` and `
 
 `tags` is an array of names, such as `["invoice", "finance"]`. Saving creates unknown Workspace tags and replaces the template’s associations. Omit `tags` during an update to preserve associations. Send `[]` to clear them.
 
-The app converts names to lowercase, trims whitespace, collapses repeated whitespace, and removes duplicates. Names must be nonempty and can include spaces and punctuation. Control characters are prohibited. Supply at most 50 names, each with at most 64 characters after normalization. Template reads return sorted `tags`. Tag-only updates do not create field versions.
-
-The [tag management endpoints](overview.md#manage-template-tags) list, rename, and delete shared tags. Removing a template association does not delete the shared tag.
+Template reads return sorted tags. Tag-only updates preserve field versions. See [tag normalization and limits](overview.md#template-request-schema) and [shared tag management](overview.md#manage-template-tags).
 
 `POST /v1/templates/generate` accepts a sample `document` and optional `instructions` as multipart form data. It requires a configured Workspace model. The response contains an **unsaved** template proposal. Review it, then save it with `POST /v1/templates`.
 

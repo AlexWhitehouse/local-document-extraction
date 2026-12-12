@@ -15,7 +15,7 @@ The key identifies its Workspace. Requests do not need another Workspace identif
 
 An API key permits template and tag management, template generation, document submission, and processing-setting reads. It also permits job and packet reads, deletion, and result export.
 
-Manage [accounts, members, invitations, and model settings](../usage/accounts-and-workspaces.md) in the browser. Open **Templates → Assistant** for [draft assistance](../usage/templates.md#explain-problems-and-propose-focused-edits). Open **Documents** to [review held work](../usage/document-extraction.md#progress-and-review).
+Manage [accounts, members, invitations, and model settings](../usage/accounts-and-workspaces.md) in the browser. Open **Templates → Assistant** for [draft assistance](../usage/templates.md#ask-the-template-assistant). Open **Documents** to [review held work](../usage/document-extraction.md#progress-and-review).
 
 The model gateway credential is separate. The app uses that credential to call your AI model.
 

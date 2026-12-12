@@ -8,7 +8,7 @@
 
 **Document:** One logical document. It can be an uploaded PDF or image, or a page group identified within a PDF.
 
-**Document packet:** A PDF accepted with Smart splitting enabled. It owns the original file, split plan, and zero or more child extraction jobs. The frontend presents an accepted one-document packet as an ordinary document. The API preserves its packet identity.
+**Document packet:** A PDF uploaded with more than one page and accepted with Smart splitting enabled. It owns the original file, split plan, and zero or more child extraction jobs. The frontend presents an accepted one-document packet as an ordinary document. The API preserves its packet identity.
 
 **Smart splitting:** A Workspace setting that identifies logical documents within a PDF before field extraction. It can optionally exclude verified blank pages.
 
