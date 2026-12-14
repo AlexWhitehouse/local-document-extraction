@@ -1,48 +1,44 @@
 # Workspace API specification
 
-Use the Workspace API to define templates, submit PDFs and images, and retrieve structured data. Scripts, applications, and automated workflows can use these operations. Processing is asynchronous. Submission returns a job ID or, for multi-page PDF uploads with Smart splitting enabled, a packet ID. Poll the returned location, then read completed jobs for results.
+Use the Workspace HTTP API to manage templates, submit PDFs and images, search extracted data, and download results from scripts or backend services.
 
-This reference covers Workspace API-key endpoints. For browser procedures, see [Accounts and Workspaces](../usage/accounts-and-workspaces.md), [Templates](../usage/templates.md), and [Document extraction](../usage/document-extraction.md).
+Extraction is asynchronous: `POST /v1/extract` returns a **job ID** (or a **packet ID** for multi-page PDFs when Smart splitting is turned on). Poll the returned `Location` header, then read completed jobs for their extracted fields.
+
+This reference covers endpoints authenticated with a Workspace API key. For browser workflows, see [Accounts and Workspaces](../usage/accounts-and-workspaces.md), [Templates](../usage/templates.md), and [Document extraction](../usage/document-extraction.md).
 
 ## Base URL and conventions
 
-The default local base URL is:
+Local default:
 
 ```text
 http://127.0.0.1:8787
 ```
 
-Behind a reverse proxy, use the deployment’s public URL. All listed endpoints start with `/v1`.
+Behind a reverse proxy, use your public URL. Every endpoint starts with `/v1`.
 
-- Send JSON bodies with `Content-Type: application/json`. File submissions use `multipart/form-data`; let your HTTP client supply the boundary.
-- Responses use JSON unless specified otherwise. Responses with `204` or `304` have no body. Exports contain Excel, CSV or JSON files according to the requested format. Source reads contain document binaries. Page previews contain PNG images.
-- Resource IDs are opaque strings. URL-encode IDs in paths and query values.
-- Resource timestamps are UTC ISO 8601 strings. Extracted fields with `data_type: "date"` use `DD/MM/YYYY` instead.
-- Optional values can be `null`. Completion does not guarantee successful extraction of every field. Inspect each result’s `status`.
+- **Content types:** Send JSON with `Content-Type: application/json`, and file uploads with `multipart/form-data` (let your HTTP client generate the boundary).
+- **Responses:** JSON unless noted (`204`/`304` have no body; exports return `.xlsx`/`.csv`/`.json`; source reads return raw binaries; page previews return PNGs).
+- **IDs & timestamps:** Resource IDs are opaque strings — URL-encode them in paths and queries. Resource timestamps are UTC ISO 8601; extracted `date` fields use `DD/MM/YYYY`.
+- **Nulls & per-field status:** Optional values may be `null`. A `completed` job doesn't guarantee every field succeeded — check each field's `status`.
 
 ## Authentication and setup
 
 1. Create an account and Workspace in the browser.
-2. As an owner or admin, open **Workspaces → Model gateway → Set up**. Enter the gateway URL, model name, and gateway credential.
-3. Generate a Workspace API key in the app. Copy it immediately; the app shows the raw key once.
+2. As an owner or admin, set up **Workspaces → Model gateway** (gateway URL, model name, and provider key).
+3. Generate a **Workspace API key** in the Workspace page and copy it right away (shown once).
 
-Authenticate every template, job, and packet request with:
+Send it on every request:
 
 ```http
 Authorization: Bearer <workspace_api_key>
 ```
 
-The key identifies its Workspace. Store it on your server or in your script’s secret configuration. Rotation invalidates the previous key. The Workspace API key authenticates incoming requests. The separate model gateway credential authenticates outgoing model calls.
+The key scopes all requests to its Workspace, and rotating it immediately revokes the old key. (Your Workspace API key is for incoming API calls; the model gateway credential is separate and used for outgoing model calls.)
 
-API keys permit template and shared-tag management, document submission, template generation, result reads, and processing-setting reads. They also permit job and packet deletion and result export within the Workspace.
+API keys cover templates, shared tags, template generation, document submission, reading processing settings, polling/searching/retrying/deleting jobs and packets, and exporting results. Account, membership, invitation, and model settings stay in the browser — as do **Templates → Assistant** and reviewing held work in **Documents**.
 
-Manage accounts, membership, invitations, and model settings on the app’s **Workspaces** and account pages. Use **Templates → Assistant** for draft assistance. Use **Documents** to review held work.
-
-Missing authentication returns `401 unauthorized`. A supplied but invalid API key returns `403 forbidden`. Resources in another Workspace are not accessible with your key.
-
-Template creation, reads, updates, and deletion do not require a model gateway. Existing result reads also work without a gateway. Extraction and template generation require usable Workspace model settings. Missing settings return `409 workspace_model_not_configured`. An unreadable saved credential returns `503 workspace_model_configuration_unavailable`.
-
-Template generation uses the Template assistant model. This role inherits the extraction model unless an owner or admin selects another model.
+- Missing key → `401 unauthorized`; invalid key → `403 forbidden`. Resources in other Workspaces aren't accessible.
+- Template CRUD and reading past results work even without a configured model. Extraction and template generation require a working model gateway (`409 workspace_model_not_configured` if missing; `503 workspace_model_configuration_unavailable` if the saved key can't be decrypted). Template generation uses the **Template assistant** model role (inherits Extraction by default).
 
 ## Endpoint index
 

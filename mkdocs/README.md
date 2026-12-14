@@ -1,12 +1,12 @@
 # Documentation site
 
-This folder contains the [MkDocs Material](https://squidfunk.github.io/mkdocs-material/) site for app users and API clients. Pages are in `docs/`. `mkdocs.yml` defines navigation.
+This folder holds the [MkDocs Material](https://squidfunk.github.io/mkdocs-material/) user and API docs (`docs/` for Markdown pages, `mkdocs.yml` for navigation).
 
-To preview the site locally, run these Python commands:
+Preview locally:
 
 ```bash
 pip install -r mkdocs/requirements.txt
 mkdocs serve -f mkdocs/mkdocs.yml
 ```
 
-The pages use Markdown and can also be read on GitHub. Start with the [API specification](docs/api/overview.md).
+All pages are plain Markdown and readable directly on GitHub too — start with the [Workspace API specification](docs/api/overview.md).

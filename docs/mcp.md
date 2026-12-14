@@ -1,100 +1,99 @@
 # Connected apps through MCP
 
-Connected apps act as a signed-in user in one explicitly selected Workspace. They do not receive a Workspace API key or Application admin authority. This feature is off by default.
+Connected apps (such as ChatGPT or Claude Desktop) act as a signed-in user inside **one explicitly chosen Workspace** via OAuth-backed MCP. They never get a Workspace API key or Application admin rights.
 
-## Enable an installation
+This feature is **off by default**.
 
-1. Expose the installation through an operator-managed HTTPS reverse proxy. Hosted clients cannot reach the installation's loopback address. There is no managed relay or hosted conversion.
-2. Set `BETTER_AUTH_URL` to the canonical public origin, such as `https://documents.example.com`.
-3. Set `MCP_ENABLED=true`. Leave `MCP_SENSITIVE_ACTIONS_ENABLED=false` until ordinary reads and submissions have been qualified.
-4. Forward `/mcp`, `/.well-known/*`, `/api/auth/*`, `/v1/*`, application assets and the existing live-update WebSocket. Preserve the public Host and bearer Authorization headers. Disable proxy caching for authenticated responses. Allow JSON and request-scoped SSE, uploads up to the installation limit, and requests lasting up to six minutes.
-5. Restart and use `https://documents.example.com/mcp` as the connection address. Clients register their callbacks automatically; no operator callback list is required.
+## Enabling MCP on your installation
 
-The registration endpoint is public. Workspace consent requires sign-in.
+1. Put the app behind an **HTTPS reverse proxy** (hosted MCP clients can't reach `127.0.0.1`; there is no built-in tunnel or relay).
+2. Set `BETTER_AUTH_URL` to your canonical public HTTPS origin (e.g. `https://documents.example.com`).
+3. Set `MCP_ENABLED=true`. Keep `MCP_SENSITIVE_ACTIONS_ENABLED=false` until you've tested normal reads and uploads.
+4. Configure your proxy to forward `/mcp`, `/.well-known/*`, `/api/auth/*`, `/v1/*`, frontend assets, and WebSockets:
+   - Preserve `Host` and `Authorization` headers; disable caching on authenticated responses.
+   - Allow JSON and request-scoped SSE, uploads up to your file limit, and request timeouts up to **6 minutes**.
+5. Restart the app and connect your client to `https://documents.example.com/mcp`. Clients register dynamically — no manual callback allowlist required.
 
-Only explicitly configured trusted proxy IP headers affect auth rate limiting. The proxy must overwrite those headers. Forwarding headers cannot change the canonical resource, issuer or accepted Origin. HTTP on loopback is available for development; binding the process to a non-loopback interface does not make a loopback URL reachable from a hosted client.
+### OAuth & registration details
 
-Discovery endpoints are `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server/api/auth`. The issuer is the canonical origin plus `/api/auth`; authorization, token and registration endpoints are under `/api/auth/oauth2/`. Check the returned metadata rather than constructing OAuth endpoints in clients. Metadata must be JSON, never the SPA.
+- **Discovery:** `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-authorization-server/api/auth` (must return JSON, not the SPA). Issuer is `<BETTER_AUTH_URL>/api/auth`, with OAuth endpoints under `/api/auth/oauth2/`.
+- **Flow:** Authorization Code + PKCE (and refresh tokens) only. No client-credentials grants and no remote client metadata fetches (CIMD).
+- **Dynamic Client Registration (DCR):** Public and rate-limited (max 1,000 clients per installation; idle registrations >24h old are pruned automatically). Accepts 1–8 exact HTTPS callback URIs per client (`http://localhost`, `127.0.0.1`, or `[::1]` allowed for `application_type: "native"`). No wildcards, fragments, credentials, or whitespace.
+- **Unverified client metadata:** Client names and websites supplied during DCR are **unverified** — even if they claim to be Claude or ChatGPT. Always verify the callback URL shown on the consent screen.
 
-Only authorization-code with PKCE and refresh are enabled. Dynamic client registration accepts one to eight HTTPS callbacks per client, with HTTP permitted only for `localhost`, `127.0.0.1` and `[::1]`. Clients using loopback callbacks must register with `application_type: "native"`; web clients use HTTPS on a non-loopback host. Callbacks cannot contain credentials, fragments, wildcards, whitespace or control characters. Authorization must use an exact callback registered to that client; changing a callback requires a new registration. Registration is rate-limited and capped at 1,000 clients per installation. Request-triggered maintenance removes up to 200 clients older than 24 hours per minute when no grant, token or consent references them. This reclaims abandoned registrations but does not prevent a sustained registration flood; operators can also limit registration at the reverse proxy. Client-credentials grants and remote client metadata downloads (CIMD) are not supported. No arbitrary URLs are fetched for registration or file import. Client-supplied names and websites are **unverified**, including names that claim to be Claude or ChatGPT.
+## Connecting, approving, and disconnecting
 
-## Connect, approve and disconnect
+When a client connects, you sign in (password or Google) and pick **one Workspace** and the requested scopes (`workspace:read` is always required; signed requests expire after 10 minutes). Each authorization creates its own independent grant — reconnecting never expands an existing grant, and switching Workspaces in the browser doesn't affect connected apps.
 
-The app resumes the signed authorization request through password sign-in, sign-up, email verification and configured Google sign-in. The signed request expires after ten minutes; restart from the client if it expires. Check the callback destination shown on the consent page; the client name and declared website are unverified registration metadata. Select one accepted Workspace and requested scopes. No Workspace is selected automatically. `workspace:read` is required. Denial does not create a grant.
+- **Token lifetimes:** Access tokens last **5 minutes**; grants have a hard **30-day** ceiling (token refresh rotates tokens without extending the 30-day cap, and replay is rejected).
+- **Stay connected (`offline_access`):** Unchecked by default. Left unchecked, no refresh token is issued and access ends after 5 minutes (or earlier if your browser session ends). Checking it allows token refresh and survives ordinary browser logout for up to 30 days.
+- **Revocation:** Disconnect any app under **Profile settings → Manage connected apps → Disconnect** (still works even if `MCP_ENABLED=false`). Revoking a grant immediately rejects further requests without cancelling already-queued extraction jobs. Password resets revoke all of your MCP grants. Removed membership, bans, and Workspace deletion take effect on every call. Impersonated sessions can't grant access, upload files, disconnect apps, or approve actions.
 
-Each successful authorization creates a separate grant, even for the same client and Workspace. Reconnecting never widens an earlier grant. Browser Workspace switching does not affect it. To add a Workspace or permissions, authorize another connection and disconnect the previous one if it is no longer needed.
+### Browser approval for sensitive actions
 
-Access tokens last five minutes. Grants have a fixed maximum lifetime of 30 days; refresh rotates tokens without extending that ceiling. Refresh-token replay is rejected. **Stay connected** (`offline_access`) is unchecked initially. Without it, no refresh token is issued: access lasts at most five minutes and ends earlier if the authorizing browser session ends. Reconnect for another short-lived token. With it, refresh is available and ordinary browser logout preserves the connection, within the fixed 30-day grant lifetime. Password reset revokes all that user's grants. Bans, deleted/disabled clients, removed membership, deleted Workspaces and narrowed grants are checked against current state on every operation. An impersonated session cannot grant access, upload files, disconnect apps or approve actions.
+When `MCP_SENSITIVE_ACTIONS_ENABLED=true`, destructive or administrative actions (Workspace edits, invites, member/role changes, ownership transfer, API-key rotation, model gateway edits/tests, and deletions) never execute directly from MCP. Instead, the tool returns an expiring **10-minute approval link** that you open and confirm in your signed-in browser.
 
-Use **Profile settings → Manage connected apps → Disconnect** to revoke one grant. Issued access tokens fail on their next request and refresh stops. Other grants and browser sessions remain intact. Already-admitted Extraction jobs can finish; revocation is not job cancellation. Connection management and disconnection remain available while MCP is disabled.
+The approval screen shows the exact app, Workspace, target, parameters, and impact (if the target changes before you confirm, a fresh request is needed). Model gateway secrets are entered only on the approval page, and rotated Workspace API keys are shown once in the browser — never returned to the MCP client or written to logs.
 
-Sensitive administration is separately controlled by `MCP_SENSITIVE_ACTIONS_ENABLED`. When enabled, all Workspace changes, invitations, member/ownership changes, API-key rotation, Model gateway operations and deletions require an authenticated approval link. The screen identifies the app, Workspace, exact targets, parameters and consequences. An approval expires in ten minutes. Changed targets or revisions require a new request. Current role, grant and session are checked again at commit. The client's own confirmation is not approval.
+## Scopes & tools
 
-Model gateway secrets are entered only on the app's approval page. A new Workspace API key is displayed once in the approving browser response; neither MCP output, subsequent approval reads, operation receipts nor security activity contain it. A lost response to key rotation requires a fresh explicit rotation to obtain a new key.
+An account can have up to **100 active grants**. Every call checks the live token, grant, scopes, and current Workspace role (scopes never elevate your Workspace role; missing scopes return `403 insufficient_scope`).
 
-## Tool catalog and scopes
-
-Each account may have at most 100 active grants. Every tool independently checks the token, grant and current Workspace authority. Discovery omits tools lacking their basic scope. Direct calls lacking a scope receive a 403 `insufficient_scope` challenge. Adding a scope requires new consent; it does not grant a role the user lacks.
-
-| Scope | Tools / capabilities |
+| Scope | Tools & capabilities |
 | --- | --- |
-| `workspace:read` | `workspace_context`, `get_operation`, `request_action_approval` (the requested action also needs its own scope) |
+| `workspace:read` | `workspace_context`, `get_operation`, `request_action_approval` (the target action also needs its own scope) |
 | `documents:read` | `list_documents`, `get_document`, `get_packet`, `export_results` |
-| `sources:read` | `get_original_download`, authenticated original download; only a derived document's assigned pages |
+| `sources:read` | `get_original_download` (authenticated original download; packet children return only their assigned pages) |
 | `documents:submit` | `request_document_upload`, `submit_document` |
 | `documents:review` | `select_document_template`, `confirm_split_plan` |
-| `documents:delete` | Approval for document or packet deletion |
+| `documents:delete` | Browser-approved document or packet deletion (`document.delete`, `packet.delete`) |
 | `templates:read` | `list_templates`, `get_template`, `list_template_tags` |
 | `templates:write` | `create_template`, `update_template`, `rename_template_tag`, `request_template_sample_upload`, `generate_template_draft`, `assist_template` |
-| `templates:delete` | Approval for template or tag deletion |
-| `workspace:settings` | Read settings; approve name, retention and processing changes |
-| `workspace:costs` | `get_workspace_costs`, `list_document_costs`, `get_document_costs`; current owner/admin only |
-| `workspace:members` | List members with any current Workspace role; approve permitted member changes |
-| `workspace:invitations` | List invitations; approve creation/cancellation |
-| `workspace:ownership`, `workspace:delete`, `workspace:api-key` | Owner-only transfer, deletion and API-key rotation approvals |
-| `workspace:model-gateway` | `get_model_gateway`; approve configuration save/clear or a connection test; current owner/admin only |
-| `offline_access` | Continue after browser logout, within the grant lifetime |
+| `templates:delete` | Browser-approved template or tag deletion (`template.delete`, `tag.delete`) |
+| `workspace:settings` | Read settings; approve `workspace.rename`, `workspace.retention`, `workspace.processing` |
+| `workspace:costs` | `get_workspace_costs`, `list_document_costs`, `get_document_costs` (owner/admin only) |
+| `workspace:members` | List members; approve `workspace.member` changes (admins can remove members; owners can manage admins too; no self-actions) |
+| `workspace:invitations` | List invitations; approve `workspace.invite`, `workspace.cancel_invitation` |
+| `workspace:ownership`, `workspace:delete`, `workspace:api-key` | Owner-only approvals: `workspace.transfer_ownership`, `workspace.delete`, `workspace.rotate_api_key` |
+| `workspace:model-gateway` | `get_model_gateway`; owner/admin approvals for `gateway.save`, `gateway.clear`, `gateway.test` |
+| `offline_access` | Refresh tokens and stay connected across browser logout (within the 30-day cap) |
 
-Template fields use the existing schema (`name`, `data_type`, `description`). Creating/updating a Template with `tags` creates or assigns the corresponding tags. Edits require `expected_version` and `expected_updated_at` from `get_template`; accepted Documents retain their pinned version. Generated/assisted drafts are proposals: saving is a separate explicit call. Assistance using existing results additionally needs `documents:read`; original evidence needs `sources:read`. Browser Evaluation state is not accepted.
+*Notes:* Template updates require `expected_version` and `expected_updated_at` from `get_template`. Drafts from `generate_template_draft` / `assist_template` are proposals until explicitly saved (`assist_template` with job results also needs `documents:read`, and with originals needs `sources:read`). Account management, Application admin actions, Evaluations, and remote URL imports are intentionally excluded.
 
-Approvals accept the typed action names advertised by `request_action_approval`: `workspace.rename`, `workspace.retention`, `workspace.processing`, `workspace.invite`, `workspace.cancel_invitation`, `workspace.member`, `workspace.transfer_ownership`, `workspace.rotate_api_key`, `workspace.delete`, `template.delete`, `tag.delete`, `document.delete`, `packet.delete`, and `gateway.save/clear/test`. A packet deletion approves its exact set of children; there is no arbitrary bulk-delete endpoint.
+## Uploading files & running extractions
 
-Admins can request removal of ordinary members. Owners can also request removal or demotion of admins, promotion of ordinary members to admin, or ownership transfer to any other member or admin. Transferring ownership makes the previous owner an admin. Member actions on your own account are unavailable. The approval request checks eligibility before creating a link, and execution checks it again inside the membership transaction.
+Files attached to an LLM chat aren't automatically uploaded to your server:
 
-Account/profile management, Application admin operations, Evaluation history, remote attachments and general HTTP proxying are outside this catalog.
+1. The client calls `request_document_upload` and gives you a one-time app URL (expires in **15 minutes**, tied to your user/client/grant/Workspace).
+2. You open the link in your signed-in browser and upload one PDF, PNG, JPEG, or WebP.
+3. The client passes the returned `source_ref` and a stable `operation_id` to `submit_document` (using the same validation, admission budgets, retention, and processing as the web app) and polls the returned Document or packet ID (no faster than every 2 seconds, backing off on `429`/`503`).
 
-## Upload and extraction
+Sample uploads use `request_template_sample_upload` (separate from document uploads; max 10 open upload requests per grant and 500 globally). Original download URLs require the live MCP bearer token — they are not public signed links.
 
-A file attached to an LLM conversation is not automatically on this server. Call `request_document_upload`, open its app URL in a signed-in browser and upload one PDF, PNG, JPEG or WEBP. The link belongs to its initiating user, client, grant and Workspace. It expires after 15 minutes and accepts one successful upload. Failed uploads can be retried while the request remains valid. If submission is rejected before any Document or packet is admitted (for example, no Model gateway is configured), the uploaded file and operation key remain available for retry until the upload expires. An uncertain admission outcome keeps the upload consumed; retry with the same operation key to recover an already-admitted result.
+## Reliability, limits & security logs
 
-Pass the returned `source_ref` and a stable `operation_id` to `submit_document`. Optional Template, tag and page selections use normal product validation. Submission checks model readiness and uses the same admission budget, resource reservations, store leases, deletion fences, Source retention and Go processing as the application. It returns a durable Document or packet ID. Poll no faster than every two seconds and back off after 429/503. Closing the client does not cancel an already-accepted job.
+- **Idempotency:** Pass the same `operation_id` and identical arguments when retrying after a dropped connection (changing arguments fails). Submission IDs are deterministic per operation, and `get_operation` can recover missing commit receipts (`recovered_commit`). If a server restart leaves an operation as `mcp_outcome_unknown`, check app state before issuing a new operation (gateway tests are never auto-retried).
+- **Limits:** 4 concurrent responses and 120 req/min per user/client/Workspace; 256 KiB max request/response; max 20 document IDs per export; max 50 items per list page; 6-minute max transport timeout.
+- **Security activity:** Logged in PostgreSQL separately from analytics (stores actor/client/grant/Workspace IDs, action, outcome, timestamp — never tokens, credentials, filenames, or document text). Cleaned up after **90 days**.
+- **Backups:** Restoring an old backup restores its old grants and signing keys — start with `MCP_ENABLED=false` and revoke restored grants before re-enabling.
 
-Sample uploads use `request_template_sample_upload` and cannot be substituted for submission references. Requests are limited to ten unfinished uploads per grant and 500 stored upload requests globally. Abandoned, expired and revoked uploads are swept on startup/request activity. Download URLs require the same live MCP bearer token; they are not public signed links. Originals must still be retained.
+## Client qualification checklist
 
-## Reliability and operations
+Before enabling sensitive actions for a specific client (e.g. Claude Desktop or ChatGPT), verify end to end and record the client version/date, proxy origin, callback URI, and protocol version:
 
-Reuse the same `operation_id` and unchanged arguments after a lost response. Keys are scoped to grant, Workspace and action. Changed input with the same key fails. Approval retries return the same request/status even if the target subsequently changes. `get_operation` rechecks the original capability before returning a saved result.
+- Login → consent → read → token refresh → disconnect (and verify revoked tokens fail).
+- Denied and expired consent, plus reconnect.
+- Upload → real extraction → read result; exact-action approval and secret exclusion.
+- JSON discovery metadata, JSON/SSE responses, and Google sign-in continuation (if Google auth is enabled).
 
-Control mutations and their receipts/audit commit in one control-database transaction. Product mutations store a receipt in their product transaction; a retry/status read repairs a missing control completion and records `recovered_commit`. Submission IDs are deterministic per operation, so an accepted Document/packet is recovered without resubmission. Restarted in-flight operations are marked `mcp_outcome_unknown`; receipts/accepted submissions can reconcile them. An interrupted external gateway test has no atomic remote receipt and is never automatically repeated. Inspect the app before authorizing a new operation when an outcome remains unknown.
-
-The transport allows four concurrent responses and 120 requests/minute per user/client/Workspace, with at most 1,000 tracked combinations. Streams retain a slot until completion/cancellation/deadline. Requests are limited to 256 KiB, results to 256 KiB, document exports to 20 IDs and list pages to at most 50 items. Large results direct the user to the application. The maximum transport duration is six minutes; model calls retain their existing configured timeouts. The shared submission admission also applies to uploads and model-assisted work. Existing queue/cost accounting measures processing, queue delay, failures and model usage; MCP responses include tool duration.
-
-Security activity is stored separately from product analytics in PostgreSQL. It contains actor/client/grant/Workspace IDs, action, request/approval references, outcome and time. It excludes tokens, passwords, credentials, filenames and Document contents. There is no delegated audit-reader or dashboard; only the installation operator can inspect the private database. Activity, expired grants and operation records are cleaned after 90 days during request-triggered maintenance. Product receipts are cleaned when a product store opens after that retention period. OAuth expiry, revocation and upload cleanup remain effective even when MCP is off. Account deletion cascades grants; missing-grant uploads and operations are removed by maintenance. Workspace deletion immediately removes authority and uses existing durable cleanup.
-
-Back up the complete installation state and matching machine keys together while the server is stopped. Restoring an older backup also restores its old grants and signing keys: start with MCP disabled and disconnect restored grants before reopening access. For shared PostgreSQL and object storage across machines, use the [machine join procedure](setup.md#adding-a-machine).
-
-## Client release checklist
-
-For **each** of Claude Desktop and ChatGPT, record the exact client/version (or hosted test date), public origin/proxy, callback URI, registration behavior and negotiated protocol. Prove login → consent → read → refresh → disconnect; denied/expired consent; reconnect; upload → real extraction → result; exact-action approval and secret exclusion. Confirm metadata is JSON, both JSON/SSE responses work and revoked tokens fail. Test Google continuation separately on an installation with Google configured.
-
-Local automated evidence lives in `backend/src/mcp/authorization.bun.test.ts`, `e2e/delegatedMcpAccessJourney.spec.ts` and the delegation frontend tests. The browser journey uses real DCR, PKCE, cookies, verification, consent, approvals and token revocation against the Bun server. Complete the client checklist before claiming coverage of every client scenario; automated protocol tests alone do not establish client interoperability.
+*(Automated protocol & browser tests live in `backend/src/mcp/authorization.bun.test.ts` and `e2e/delegatedMcpAccessJourney.spec.ts`, but don't replace testing with your actual MCP client.)*
 
 ## Troubleshooting
 
-- **Connection request expired:** restart connection in the client; the signed login/consent request lasts ten minutes.
-- **Registration rejected:** supply one to eight complete HTTPS callbacks (HTTP only on loopback), without credentials, fragments or wildcards. Authorization must use the exact callback supplied during registration. An installation at its registration cap requires operator review of unused client records.
-- **401:** supply a current MCP token for this resource and issuer. Workspace API keys and browser cookies do not authenticate `/mcp`.
-- **403 / insufficient scope:** reconnect with the capability and check current Workspace membership/role. New scopes do not override roles.
-- **Approval changed/expired:** read the latest target and request a new approval with a new operation key.
-- **Unknown operation outcome:** inspect current product state; retry the same operation/status lookup for receipt recovery. Never silently repeat a sensitive action under a new key.
-- **429 / 503:** honor Retry-After and slow polling; check existing runtime admission and resource limits.
+- **Connection request expired:** Restart the connection from your MCP client (login/consent links expire after 10 minutes).
+- **Registration rejected:** Callback URIs must be 1–8 exact HTTPS URLs (HTTP allowed on loopback only) with no wildcards, fragments, or credentials. If the installation hit its 1,000-client cap, prune unused clients.
+- **`401`:** Send a valid MCP OAuth bearer token (Workspace API keys and browser cookies don't work on `/mcp`).
+- **`403` / `insufficient_scope`:** Reconnect with the required scope and check your Workspace role (scopes can't override roles).
+- **Approval changed or expired:** Re-read the target and request a fresh approval with a new `operation_id`.
+- **`mcp_outcome_unknown`:** Check the app UI first and retry `get_operation` with the same `operation_id` — never blindly retry a sensitive action under a new key.
+- **`429` / `503`:** Respect `Retry-After` and slow down polling.

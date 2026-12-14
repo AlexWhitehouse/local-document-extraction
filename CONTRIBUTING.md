@@ -2,39 +2,39 @@
 
 ## Set up
 
-Use the Bun version in [package.json](package.json) and Go version in [backend-go/go.mod](backend-go/go.mod). Run these commands from the repository root:
+Install the Bun version pinned in [package.json](package.json) and the Go version in [backend-go/go.mod](backend-go/go.mod), then run from the repo root:
 
 ```bash
 bun install --frozen-lockfile
-cp -n .env.example .env  # preserve an existing local configuration
-bun run services         # starts PostgreSQL and RustFS and creates local secrets
+cp -n .env.example .env  # keep your existing .env if you already have one
+bun run services         # starts local PostgreSQL + RustFS and creates local secrets
 bun run migrate          # applies PostgreSQL migrations
 ```
 
-For service status, connection settings and custom state directories, see [Running from source](docs/setup.md#running-from-source).
+For service status, connection settings, and custom state folders, see [Running from source](docs/setup.md#running-from-source).
 
 ## Run the app for development
 
-| Goal | Command | Open |
+| What you want | Command | URL |
 | --- | --- | --- |
-| Run the complete app | `bun run build && bun run start` | http://127.0.0.1:8787 |
-| Develop the backend with automatic restart | `bun run dev` | http://127.0.0.1:8787 |
-| Develop the frontend with hot reload | `bun run dev` and, in a second terminal, `bun run dev:frontend` | http://127.0.0.1:5173 |
+| Full production build | `bun run build && bun run start` | http://127.0.0.1:8787 |
+| Backend dev (auto-restart) | `bun run dev` | http://127.0.0.1:8787 |
+| Frontend dev (HMR) | `bun run dev` in one terminal, `bun run dev:frontend` in another | http://127.0.0.1:5173 |
 
-Vite forwards `/api/auth`, `/v1` (including WebSocket upgrades), exact `/mcp` and `/.well-known` to Bun. It uses `DEV_API_ORIGIN` when set and otherwise uses loopback with `PORT` or 8787. Restart `bun run dev` after editing Go to rebuild the processor. [Vite proxy](frontend/vite.config.js)
+Vite proxies `/api/auth`, `/v1` (including WebSockets), exact `/mcp`, and `/.well-known` to Bun (`DEV_API_ORIGIN`, or `127.0.0.1:<PORT>` / `8787` by default; see [frontend/vite.config.js](frontend/vite.config.js)). After editing Go code, restart `bun run dev` to rebuild the processor.
 
-See the [context map](CONTEXT-MAP.md) for runtime entry points and domain rules.
+New to the codebase? Start with the [context map](CONTEXT-MAP.md).
 
 ## Check your work
 
-During development, run focused tests. For example:
+Run focused tests while iterating:
 
 ```bash
 bun test backend/src/localJobSearch.bun.test.ts
 bun run --cwd frontend test src/features/evaluations
 ```
 
-Before opening a pull request, run these checks from the repository root:
+Before opening a pull request, run the full root checks:
 
 ```bash
 bun run typecheck
@@ -43,32 +43,30 @@ bun run test
 bun run build
 ```
 
-If a browser workflow changed, also run the Playwright tests. See [e2e/README.md](e2e/README.md).
+If you changed a browser workflow, run the Playwright suite too ([e2e/README.md](e2e/README.md)):
 
 ```bash
 bun run test:e2e
 ```
 
-If installation or release packaging changed, run `bun run test:installer`. If possible, run it on both macOS and Linux.
+If you changed the installer or release packaging, run `bun run test:installer` (ideally on both macOS and Linux). See [Testing strategy](docs/testing-strategy.md) for all test suites and options.
 
-[Testing strategy](docs/testing-strategy.md) describes test selection and additional commands.
+## Opening a pull request
 
-## Open a pull request
+- Keep each PR focused on one change — skip unrelated refactors.
+- Explain *what* changed and *why*, list the checks you ran (local vs. CI), and note whether model tests used a real provider or the fake gateway.
+- If you add or change a setting, update `.env.example` and [docs/configuration.md](docs/configuration.md) together (and verify `/v1/config` for frontend-visible settings).
+- Update user docs when behavior changes, and update the relevant `CONTEXT.md` or ADR when domain rules or API contracts change.
+- Use repo-relative links in docs — never local machine paths.
 
-- Keep each pull request focused on one change. Exclude unrelated refactoring.
-- Describe the change and its purpose. List the checks and where they ran: locally or in CI. State whether model tests used a real provider or the test fake.
-- If a setting changes, update `.env.example` and [docs/configuration.md](docs/configuration.md) together. Verify frontend behavior with the public settings from `/v1/config`.
-- If user behavior changes, update the documentation. If a domain rule or API contract changes, update the applicable `CONTEXT.md` or ADR.
-- Use repository-relative documentation links. Do not use paths from your machine.
+## Keep secrets and private data out of Git
 
-## Keep secrets and data out of Git
+Never commit `.env`, credentials, `.local/` files, captured email links, or real documents — use synthetic test files only.
 
-Never commit `.env`, credentials, `.local/` content, captured email, or real documents. Use synthetic test files.
+Git ignores `.scratch/` (local notes, scratch PRDs, generated reports); keep its contents out of commits.
 
-`.scratch/` contains local notes, issues, prototypes, and generated test reports. Git ignores this directory. Keep these files out of commits. CI shares reports as workflow artifacts.
-
-To report a security vulnerability, use [SECURITY.md](SECURITY.md). Do not open a public issue with vulnerability details.
+To report a security issue, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ## License
 
-The project uses the [MIT License](LICENSE). Contributions use the same license terms. Keep existing copyright and license notices, including notices in third-party code.
+MIT — see [LICENSE](LICENSE). Contributions are licensed under the same terms; keep existing copyright and third-party license notices intact.
