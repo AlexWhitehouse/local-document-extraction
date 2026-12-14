@@ -24,7 +24,9 @@ Start with the built-in example invoice template, or create your own on **Templa
 
 ## 4. Review and export
 
-Each upload starts a background job (`queued` → `processing` → `completed` or `failed`). Open a completed document to inspect every extracted value, its confidence score, and the evidence snippet. Select multiple documents to export them to Excel, CSV, or JSON.
+Each upload starts a background job (`queued` → `processing` → `completed` or `failed`). Open a completed document to inspect each value, its confidence score, and the evidence snippet.
+
+In **Documents**, select the results you want and click **Export** to download an Excel workbook. For [CSV or JSON](../usage/document-extraction.md#export-results), open the command palette with **Ctrl+K** (**⌘K** on Mac) and choose **Export documents…**.
 
 Ready for multi-page PDF splitting, tag-based routing, and manual review? See [Document extraction](../usage/document-extraction.md).
 

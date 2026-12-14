@@ -57,8 +57,15 @@ If **Exclude blank pages** is on and every selected page is independently verifi
 Open any completed document to inspect extracted fields, confidence scores, and evidence snippets. When the original file is kept, click **Side by side** to view it next to the results, or **Download** to save it.
 
 - **Model costs:** Completed documents show total model cost beside average confidence; completed packets show total cost beside the excluded-page count. Hover, focus, or tap the amount to break it down into **Smart split**, **Auto template**, and **Extraction** (in USD, as reported by your gateway, including retries). A `+` means some calls didn't report a cost; **Unavailable** means no cost was reported. Packet split cost is shared across child documents by page count (`split cost × document pages ÷ selected packet pages`), and deleting a child doesn't erase its cost from the packet total.
-- **Exporting:** Select completed documents (including packet children) and click **Export** to download Excel (`.xlsx`), CSV, or JSON. Packets themselves are containers and don't add a row.
 - **Originals:** A child document's download contains only its assigned pages; the packet's download contains the full uploaded PDF (including excluded pages). Whether completed originals stick around depends on your installation and Workspace retention settings (`docs/configuration.md` in the repository). Without retention, successful working files are removed right away, failed files stay for 7 days by default, and held files stay until resolved. Extracted results always remain until you delete the document.
 - **Deleting:** Deleting one child keeps its siblings and the packet original. Deleting a packet removes the whole group. Deleting a single-document split removes its hidden parent packet and original too.
 
 For API integrations, follow the `Location` header returned by `POST /v1/extract`, poll packets for children, and fetch each child job's results. Held items still need a signed-in user to resolve them in **Documents** before polling finishes. See the [packet request-chain example](../api/overview.md#follow-the-packet-and-child-request-chain).
+
+## Export results
+
+For **Excel**, select completed documents in **Documents** and click **Export** in the toolbar. The workbook (`.xlsx`) includes a row for each selected document. A packet's children have their own rows, with no extra row for the packet itself.
+
+For **CSV or JSON**, open the command palette with **Ctrl+K** (**⌘K** on Mac). Type `export`, choose **Export documents…**, then pick the format and check the document count before you confirm. The palette uses its own search, so your selection in **Documents** doesn't carry over.
+
+To narrow the results, enter a request like `Export completed documents as CSV` in the palette. You can export up to 500 matches at a time.
