@@ -36,6 +36,9 @@ import { stopManagedServices } from "../../scripts/managedServiceProcesses";
 import { saveExportSchedule } from "../../scripts/scheduledInstallationExport";
 
 import { requireTestServices } from "./testing/installationObjectStorage";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({ timeoutMs: 10_000, intervalMs: 10 });
 
 const development = requireTestServices();
 
@@ -45,18 +48,6 @@ const transferTools = join(binaries, "postgres/bin");
 
 function servicesConfiguration(state: string, environment: Record<string, string>) {
   return readLocalConfiguration({ environment: { ...environment, DOCUMENT_EXTRACTION_STATE_DIR: state } });
-}
-
-async function waitFor(predicate: () => Promise<boolean>) {
-  const deadline = Date.now() + 10_000;
-
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-
-    await Bun.sleep(10);
-  }
-
-  throw new Error("Timed out waiting for the export snapshot.");
 }
 
 test("online export releases the database snapshot before downloading protected Sources and restores it", async () => {

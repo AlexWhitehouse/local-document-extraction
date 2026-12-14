@@ -1,4 +1,5 @@
 import React from "react";
+import { pluralize } from "../../lib/text.js";
 import { describeLocation } from "../../../../shared/templateDiagnostics.ts";
 import "./TemplateAssistant.css";
 import { ChevronLeftIcon, ChevronRightIcon } from "../layout/Icons.jsx";
@@ -26,7 +27,7 @@ export function TemplateProblems({ issues, draft, onFocus, activeIndex = 0, onIn
       <span className="template-problems-count">
         {blocked
           ? "Fix these to save"
-          : `${issues.length} problem${issues.length === 1 ? "" : "s"} stop${issues.length === 1 ? "s" : ""} this template saving`}
+          : `${pluralize(issues.length, "problem")} ${issues.length === 1 ? "stops" : "stop"} this template saving`}
       </span>
       <button
         type="button"

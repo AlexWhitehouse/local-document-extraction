@@ -7,9 +7,7 @@ import type { JsonValue } from "../../shared/json";
 import { workspaceControlFixture, workspaceFixture, isWorkspaceRole } from "./testing/workspaceControlFixture";
 import { afterEach, expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { readdirSync } from "node:fs";
 import type { LocalAuth } from "./localAuth";
 
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
@@ -31,11 +29,11 @@ const draft = {
   supports_structured_output: false,
 };
 
+const { credential: _credential, ...withoutCredential } = draft;
+
 async function fixture(options: { onWorkspaceModelConfigurationChanged?: (workspaceId: string) => void } = {}) {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-model-http-"), ["workspace_a"]);
-  cleanups.push(() => rmSync(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("workspace-model-http-", ["workspace_a"]);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
 
   const auth: LocalAuth = {
     handler: async () => new Response(null),
@@ -83,7 +81,7 @@ async function fixture(options: { onWorkspaceModelConfigurationChanged?: (worksp
     ...options,
   });
 
-  const request =(method = "GET", body?: JsonValue, headers: Record<string, string> = {}, suffix = "") =>
+  const request = (method = "GET", body?: JsonValue, headers: Record<string, string> = {}, suffix = "") =>
     application(
       new Request(
         `http://localhost/v1/workspaces/workspace_a/model-configuration${suffix}`,
@@ -137,13 +135,7 @@ test("session-only, role-redacted configuration CRUD uses conditional, write-onl
   const member = await request("GET", undefined, { cookie: "member" });
   expect(await member.json()).toEqual({ configured: true });
   expect(member.headers.get("etag")).toBeNull();
-  const { credential: _credential, ...preserve } = draft;
-
-  const updated = await request(
-    "PUT",
-    { ...preserve, model_name: "changed/model" },
-    { "if-match": firstTag, cookie: "admin" },
-  );
+  const updated = await request("PUT", { ...withoutCredential, model_name: "changed/model" }, { "if-match": firstTag, cookie: "admin" });
 
   expect(updated.status).toBe(200);
   const nextTag = updated.headers.get("etag")!;
@@ -170,7 +162,6 @@ test("session-only, role-redacted configuration CRUD uses conditional, write-onl
 
 test("cached Workspace concurrency follows committed saves and clears without rereading per pass", async () => {
   let reads = 0;
-  // Invoked only after `limits` is initialized below, once a change commits.
   const harness = await fixture({ onWorkspaceModelConfigurationChanged: (workspaceId) => limits.invalidate(workspaceId) });
 
   let notify: (() => void) | undefined;
@@ -184,7 +175,7 @@ test("cached Workspace concurrency follows committed saves and clears without re
       if (!lease) return null;
 
       try {
-        return (await lease.store.getModelConfiguration())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
+        return (await lease.store.readModelConfiguration())?.sequential_calls ? 1 : Number.MAX_SAFE_INTEGER;
       } finally {
         lease.release();
       }
@@ -207,13 +198,7 @@ test("cached Workspace concurrency follows committed saves and clears without re
   expect(created.status).toBe(201);
   await readLimit(1, 2);
 
-  const { credential: _credential, ...preserve } = draft;
-
-  const updated = await harness.request(
-    "PUT",
-    { ...preserve, sequential_calls: false },
-    { "if-match": created.headers.get("etag")! },
-  );
+  const updated = await harness.request("PUT", { ...withoutCredential, sequential_calls: false }, { "if-match": created.headers.get("etag")! });
 
   expect(updated.status).toBe(200);
   await readLimit(Number.MAX_SAFE_INTEGER, 3);
@@ -222,7 +207,6 @@ test("cached Workspace concurrency follows committed saves and clears without re
   expect(reads).toBe(3);
   expect((await harness.request("DELETE", undefined, { "if-match": updated.headers.get("etag")! })).status).toBe(204);
   await readLimit(Number.MAX_SAFE_INTEGER, 4);
-
 });
 
 test("reloading over HTTP supplies a usable version for changing the model", async () => {
@@ -240,13 +224,12 @@ test("reloading over HTTP supplies a usable version for changing the model", asy
     const record = await loaded.json();
     const etag = `"workspace-model-${record.revision}"`;
     expect(loaded.headers.get("etag")).toBe(etag);
-    const { credential: _credential, ...fields } = draft;
 
     const saved = await fetch(url, {
       method: "PUT",
       cache: "no-store",
       headers: { cookie: "owner", "content-type": "application/json", "if-match": etag },
-      body: JSON.stringify({ ...fields, model_name }),
+      body: JSON.stringify({ ...withoutCredential, model_name }),
     });
 
     expect(saved.status).toBe(200);
@@ -264,7 +247,7 @@ test("changing only the extraction model from a loaded record keeps the stored A
     const lease = registry.acquire({ workspaceId: "workspace_a" })!;
 
     try {
-      return (await lease.store.getModelConfiguration())!;
+      return (await lease.store.readModelConfiguration())!;
     } finally {
       lease.release();
     }
@@ -338,8 +321,7 @@ test("blank and unreadable configurations fail admission before parsing or creat
   expect((await lease.store.getExtractionJobCounts()).total).toBe(0);
   lease.release();
   expect(readdirSync(stateDirectory)).not.toContain("source-files");
-  const { credential: _credential, ...preserve } = draft;
-  expect((await request("PUT", preserve, { "if-match": etag })).status).toBe(503);
+  expect((await request("PUT", withoutCredential, { "if-match": etag })).status).toBe(503);
   const repaired = await request("PUT", { ...draft, credential: "new-key" }, { "if-match": etag });
   expect(repaired.status).toBe(200);
   process.env.MODEL_CREDENTIAL_KEY = "c3".repeat(32);
@@ -374,15 +356,14 @@ test("connection testing sends one minimal POST, never persists, and can conditi
   });
   const created = await request("PUT", draft, { "if-none-match": "*" });
   expect(calls).toHaveLength(1);
-  const { credential: _credential, ...reuse } = draft;
-  expect((await request("POST", reuse, {}, "/test")).status).toBe(428);
-  expect((await request("POST", reuse, { "if-match": '"stale"' }, "/test")).status).toBe(412);
-  expect((await request("POST", reuse, { "if-match": created.headers.get("etag")! }, "/test")).status).toBe(200);
+  expect((await request("POST", withoutCredential, {}, "/test")).status).toBe(428);
+  expect((await request("POST", withoutCredential, { "if-match": '"stale"' }, "/test")).status).toBe(412);
+  expect((await request("POST", withoutCredential, { "if-match": created.headers.get("etag")! }, "/test")).status).toBe(200);
   expect(calls).toHaveLength(2);
   expect((await request("POST", draft, { cookie: "member" }, "/test")).status).toBe(403);
 });
 
-test("connection test checks a distinct assistant model and names the failing role", async () => {
+test("connection test checks each distinct task model once and names the failing role", async () => {
   const models: string[] = [];
   let failModel = "";
 
@@ -398,13 +379,9 @@ test("connection test checks a distinct assistant model and names the failing ro
   );
 
   cleanups.push(() => spy.mockRestore());
-
-  const withAssistant = {
-    ...draft,
-    assistant_model: { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: true },
-  };
-
-  const passed = await testWorkspaceModelConnection(withAssistant, draft.credential);
+  const assistant_model = { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: true };
+  const classification_model = { model_name: "classification/model", supports_pdf_input: true, supports_structured_output: false };
+  const passed = await testWorkspaceModelConnection({ ...draft, assistant_model }, draft.credential);
   expect(passed.status).toBe(200);
   expect(await passed.json()).toEqual({
     status: "passed",
@@ -413,21 +390,25 @@ test("connection test checks a distinct assistant model and names the failing ro
       { model_role: "assistant", model_name: "assistant/model" },
     ],
   });
-  expect(models).toEqual([draft.model_name, "assistant/model"]);
-  failModel = "assistant/model";
-  const failed = await testWorkspaceModelConnection(withAssistant, draft.credential);
-  expect(failed.status).toBe(422);
-  expect((await failed.json()).error).toMatchObject({
-    code: "model_gateway_test_rejected",
-    model_role: "assistant",
-    gateway_status: 404,
-  });
   models.length = 0;
-  await testWorkspaceModelConnection(
-    { ...withAssistant, assistant_model: { ...withAssistant.assistant_model, model_name: draft.model_name } },
-    draft.credential,
-  );
+  const configuration = { ...draft, assistant_model, classification_model };
+  expect((await testWorkspaceModelConnection(configuration, draft.credential)).status).toBe(200);
+  expect(models).toEqual([draft.model_name, "assistant/model", "classification/model"]);
+
+  for (const [model, role] of [["assistant/model", "assistant"], ["classification/model", "classification"]]) {
+    failModel = model!;
+    const failed = await testWorkspaceModelConnection(configuration, draft.credential);
+    expect(failed.status).toBe(422);
+    expect((await failed.json()).error).toMatchObject({ code: "model_gateway_test_rejected", model_role: role, gateway_status: 404 });
+  }
+
+  failModel = "";
+  models.length = 0;
+  await testWorkspaceModelConnection({ ...draft, assistant_model: { ...assistant_model, model_name: draft.model_name } }, draft.credential);
   expect(models).toEqual([draft.model_name]);
+  models.length = 0;
+  await testWorkspaceModelConnection({ ...configuration, classification_model: assistant_model }, draft.credential);
+  expect(models).toEqual([draft.model_name, "assistant/model"]);
 });
 
 test("connection test classifies gateway failures without exposing upstream messages or retrying", async () => {
@@ -467,45 +448,4 @@ test("connection test classifies gateway failures without exposing upstream mess
   );
   expect((await testWorkspaceModelConnection(draft, draft.credential)).status).toBe(503);
   expect(spy).toHaveBeenCalledTimes(10);
-});
-
-test("connection test checks classification role and deduplicates models shared between task roles", async () => {
-  const models: string[] = [];
-  let failClassification = false;
-
-  const spy = spyOn(globalThis, "fetch").mockImplementation(
-    fetchFixture(async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
-      const { model } = JSON.parse(textRequestBody(init?.body));
-      models.push(model);
-
-      return failClassification && model === "classification/model"
-        ? new Response("private-upstream", { status: 404 })
-        : Response.json({ choices: [{ message: { content: "OK" } }] });
-    }),
-  );
-
-  cleanups.push(() => spy.mockRestore());
-
-  const configuration = {
-    ...draft,
-    assistant_model: { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: true },
-    classification_model: {
-      model_name: "classification/model",
-      supports_pdf_input: true,
-      supports_structured_output: false,
-    },
-  };
-
-  expect((await testWorkspaceModelConnection(configuration, draft.credential)).status).toBe(200);
-  expect(models).toEqual([draft.model_name, "assistant/model", "classification/model"]);
-  failClassification = true;
-  const failed = await testWorkspaceModelConnection(configuration, draft.credential);
-  expect(failed.status).toBe(422);
-  expect((await failed.json()).error).toMatchObject({ model_role: "classification", gateway_status: 404 });
-  models.length = 0;
-  await testWorkspaceModelConnection(
-    { ...configuration, classification_model: configuration.assistant_model },
-    draft.credential,
-  );
-  expect(models).toEqual([draft.model_name, "assistant/model"]);
 });

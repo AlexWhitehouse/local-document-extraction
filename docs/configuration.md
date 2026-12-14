@@ -30,7 +30,7 @@ To validate settings without starting the app, run the launcher’s `doctor` com
 
 ## Installation data and secrets
 
-The runtime uses a restricted PostgreSQL role and a shared pool sized to the maximum processing permits plus eight connections for HTTP and background work. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through sessions that `postgresConnection.ts` opens. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
+The runtime uses a restricted PostgreSQL role and a shared application pool. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through sessions that `postgresConnection.ts` opens. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
 
 | Setting | Meaning |
 | --- | --- |
@@ -97,7 +97,7 @@ MCP is disabled by default. [Connected apps through MCP](mcp.md) describes publi
 | `MCP_ENABLED` | `false` | Enable OAuth-backed MCP at exact `/mcp` and dynamic client registration with validated callbacks. Connection listing/revocation stays available when disabled. |
 | `MCP_SENSITIVE_ACTIONS_ENABLED` | `false` | Enable browser-approved delegated Workspace changes and deletion. |
 
-`BETTER_AUTH_URL` fixes both the public issuer and protected resource origin. Hosted clients need a reachable HTTPS installation. Clients register their own HTTPS or loopback callbacks; no deployment allowlist is required. The former `MCP_ALLOWED_REDIRECT_URIS` setting is ignored and can be removed. Claude Desktop and ChatGPT are the intended compatibility targets; users must qualify their specific client/deployment before enabling sensitive administration.
+`BETTER_AUTH_URL` fixes both the public issuer and protected resource origin. Hosted clients need a reachable HTTPS installation. Clients register their own HTTPS or loopback callbacks; no deployment allowlist is required. Claude Desktop and ChatGPT are the intended compatibility targets; users must qualify their specific client/deployment before enabling sensitive administration.
 
 ## Google sign-in
 
@@ -294,23 +294,17 @@ Set both Cloudflare values or neither, even with local email.
 | `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Scale the number of simultaneous extractions up or down with the machine's load. |
 | `EXTRACTION_MAX_BUFFERED` | `10000` | How many queued jobs are held in memory. All jobs are also stored in the database. |
 
-The upload and model-call concurrency defaults match the measured throughput
-benchmark. The 288 MiB upload reservation accommodates 24 uploads at the default
-10 MiB file limit, including the metadata allowance reserved for streamed uploads
-without a Content-Length. Local processing and rendering still scale
-with CPU and RAM, and adaptive slowdown remains enabled. Lower
-`GO_MODEL_CONCURRENCY` when your provider supports fewer simultaneous requests.
-Jobs that exceed the 10,000-job memory buffer stay queued in PostgreSQL. The benchmark uses a separate offered-load backlog.
+Local processing permits default to the minimum of 16 per logical CPU, 256, and one per 128 MiB of physical RAM, with a minimum of one. Lower `GO_MODEL_CONCURRENCY` to match provider capacity. Jobs beyond the memory buffer stay queued in PostgreSQL. See the [Go processor controls](../backend-go/README.md#controls) for PDF workers and artifact and response budgets.
 
 Some limits are fixed in the code rather than configurable:
 
 - Each document has at most three extraction attempts. Retry delays cannot exceed 60 seconds.
 - Automatic selection permits at most 100 matching templates and 64 KiB of candidate metadata. Narrow the tags if the scope exceeds these limits. Smart splitting assesses at most 128 selected PDF pages and creates at most 100 child Documents. Work above these limits stops with an actionable result. The app never silently truncates pages or candidates.
 - Split planning and each child classification have separate durable budgets. Each permits one initial assessment and at most two targeted reassessments. Separate bounds apply to transport retries.
-- PDF subsets, previews, and derived files use isolated, cancellable processing. Limits are four active operations, eight waiting operations, and 20 seconds per operation. Isolated workers recycle after 32 operations, 64 MiB of input, 128 MiB sampled RSS, or five seconds idle. Derived PDFs are limited to 32 MiB each and 64 MiB in total. Previews are limited to 16 MiB. Parser bounds also apply.
+- PDF subsets, previews, and derived files use isolated, cancellable processing. Limits are four active operations, eight waiting operations, and 20 seconds per operation. Workers recycle after 128 operations, 384 MiB sampled RSS, or five seconds idle. An active worker is stopped at 1 GiB RSS. Derived PDFs are limited to 32 MiB each and 64 MiB in total. Previews are limited to 16 MiB. [Page-operation limits](../backend/src/lib/pdfPageOperations.ts)
 - The **Test** button times out after 30 seconds.
 - PDF pages sent as images are rendered with PDFium at up to 144 DPI and at most 2000 pixels on each side, with at most 64 MiB of lossless PNG images per document. Some providers reject larger edges in requests with more than 20 images.
-- PDF validation permits 32 MiB per PDF, 16 MiB per decoded stream, and 32 MiB of total decoding work. Other limits are 10,000 pages and five seconds per validation. Eight PDFs can be validated concurrently. Validation workers use the same bounded recycling policy. Eight more can wait for up to five seconds. A full queue rejects uploads with `503 pdf_validation_capacity_unavailable`.
+- PDF inspection permits 32 MiB, 10,000 pages and five seconds per validation. Eight inspections run concurrently and eight more can wait for up to five seconds. The pool reserves at most 64 MiB of Source bytes. Workers recycle after 2,048 operations, 128 MiB sampled RSS or five seconds idle. An active inspector is stopped at 256 MiB RSS. A full queue returns `503 pdf_validation_capacity_unavailable`. [Inspection limits](../backend/src/lib/pdfInspectionLimits.ts)
 - Excel exports: at most 500 documents and 32 MiB of results, with two exports running at a time.
 
 ### Resources and cleanup
@@ -335,12 +329,6 @@ Notes:
 - Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
 - Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app keeps installation mail and analytics until deleted. Deleted PostgreSQL records can remain in write-ahead logs and backups until their retention periods expire.
 
-#### Object storage capacity
-
-Managed RustFS uses strict durability on a single local data volume. On the tested macOS host, it sustained 50–64 durable PUTs/s and 24–26 DELETEs/s. The Linux ext4 host reached 110 PUTs/s and about 71 DELETEs/s for the 1 MiB PDF, with PUTs reaching about 180/s in a separate probe.
-
-With original retention disabled, an explicit-Template job uses one PUT and one DELETE. Those delete rates bound throughput at roughly 25 jobs/s on that Mac and 70 jobs/s on that Linux host. Mixed storage traffic can lower the rate. Hosted S3 configured with **Services I already run** scales independently of the app machine's disk. See [the storage benchmarks](performance.md#rustfs-write-and-cleanup-investigation).
-
 ## Model settings are per Workspace
 
 Configure the AI model separately for each Workspace. An owner or admin sets its gateway URL, credential, and models under **Workspaces → Model gateway**. The Workspace rejects uploads until this configuration is complete.
@@ -356,8 +344,6 @@ The app encrypts model credentials with `MODEL_CREDENTIAL_KEY`. Include the priv
 Select model routes that support the required document input. Without Direct PDF input, each assessment sends selected pages as images in one request. Provider limits on image count, payload, context, or output can be lower than application limits. The app does not automatically batch requests to meet provider limits.
 
 A successful text-only connection test does not verify document capabilities. Configure a suitable Document classification & splitting model. If necessary, narrow the PDF page selection through the API.
-
-The app ignores these old global settings and lists their names during startup: `MODEL_GATEWAY_URL`, `AI_MODEL`, `LITELLM_KEY`, `MODEL_GATEWAY_ROUTE_LABEL`, `MODEL_GATEWAY_SEQUENTIAL_CALLS`, `MODEL_SUPPORTS_PDF_INPUT`, `MODEL_SUPPORTS_STRUCTURED_OUTPUT`, and `MODEL_GATEWAY_USE_MANAGED_FILES`. It does not import old global credentials.
 
 ## Workspace document processing
 
@@ -382,5 +368,3 @@ The browser shows a single-page upload or an accepted one-document split as a no
 One-page PDF uploads skip splitting and blank-page checks and create ordinary extraction jobs. The API exposes a packet for multi-page PDF uploads accepted with splitting enabled, even if only one page is selected. This includes one-child and all-blank results.
 
 Members can view effective settings under **Workspaces → Document processing**. Owners and admins can change the toggles. To resolve a held document, open it in **Documents**. Select a Template or confirm its page groups. See [Reviewing documents](../mkdocs/docs/usage/document-extraction.md#progress-and-review) for browser steps. See the [packet API](../mkdocs/docs/api/overview.md#document-packets-and-review) to poll progress from an integration.
-
-The standard [Go document processor](../backend-go/README.md) uses separate renderer, upload, provider, response-memory and prepared-file budgets. Local permits default to the minimum of 16×CPU count, 256, and RAM divided by 128 MiB (at least one). PDFium renderer workers are isolated processes that recycle after 128 operations or 384 MiB peak RSS and stop at 1 GiB. Downgrades to application versions without logical PDF Sources are unsupported.

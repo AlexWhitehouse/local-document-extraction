@@ -8,10 +8,7 @@ import { z } from "zod";
 import { HttpError } from "../lib/http";
 import { createMcpGrantStore, actorFor, type DelegatedActor, type McpGrantStore } from "./grants";
 import { MCP_SCOPES, type McpScope } from "./scopes";
-
 import { isSecureMcpUrl, validateMcpConfiguration, type McpConfiguration } from "./configuration";
-
-export type { McpConfiguration } from "./configuration";
 
 type McpClient = { id: string; name: string; uri: string | null; provenance: "dynamic" };
 

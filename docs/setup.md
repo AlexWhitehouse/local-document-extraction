@@ -47,7 +47,7 @@ A new installation asks these questions:
 
 Press Enter to accept each default. Google and Cloudflare default to off. The installer hides secrets as you type. It saves answers only after all questions are complete. Ctrl+C cancels without saving answers.
 
-The installer verifies PostgreSQL version 16 or later, checks that S3 has no versioning or Object Lock, and verifies a conditional write, read and delete of a temporary S3 object before it saves remote settings. During setup, `migrate` provisions the shared PostgreSQL schema. PostgreSQL stores accounts, Workspace access, installation settings, captured mail, analytics and Workspace product data, including Templates, extraction jobs, results and the Evaluation library. Working Sources and staged uploads use the installation bucket.
+Setup validates the remote service connections and migrates PostgreSQL. See [service requirements](configuration.md#installation-data-and-secrets) and [storage boundaries](adr/0005-shared-postgresql-and-object-storage.md).
 
 To change machine settings later, edit `config.env`. Use `document-extraction config set NAME=value` for installation-wide settings. Use `storage configure` to change original document storage policy on running machines. [Configuration](configuration.md)
 
@@ -94,7 +94,6 @@ Additional installation information:
 - **Checksums.** `--sha256` verifies that the archive matches a trusted hash. A hash from the same compromised source as the archive does not prove safety.
 - **Forks.** `--repo` changes the application download source. Workspace model settings still determine where documents are sent.
 - **Unattended installs.** Set the PostgreSQL URL or the S3 settings to use a remote service and let the installer provision the other service locally. Prefer [environment variables](configuration.md#installation-data-and-secrets) over command-line credentials. A prepared `config.env` in the configuration directory takes the place of the setup questions.
-- **What the installer does.** It downloads the release, installs dependencies, and builds the web app. It validates settings and prepares the data folder. It then starts the app and waits for a response. Failure at any step produces an installation error.
 
 ## Everyday commands
 
@@ -258,8 +257,6 @@ Use `GET /v1/ready` as the load balancer's readiness check. On `SIGTERM`, it imm
 
 Set the platform's grace period longer than the drain timeout. Include time for load balancer propagation, lifecycle hooks, lease release and process cleanup. A model request can run for up to `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` (five minutes by default). A shorter drain lets you scale in sooner, but an interrupted call may already be billable and the next machine may pay for a replacement call. Usage the gateway never returned stays unknown.
 
-Replace `LOCAL_SHUTDOWN_TIMEOUT_MS` with `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` in existing deployment configuration.
-
 The Kubernetes Deployment uses a 5-second `preStop` hook to let terminating endpoints propagate before the kubelet sends `SIGTERM`. The hook counts toward its 160-second termination grace period. Adjust the allowance for your load balancer. [Kubernetes container lifecycle hooks](https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/)
 
 The PodDisruptionBudget preserves one ready Pod during voluntary evictions. Configure the autoscaler's minimum replica count and scale-in rate separately because the budget applies to evictions. [Kubernetes PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/)
@@ -397,24 +394,9 @@ Set the group's minimum capacity to two and enable one-minute `GroupInServiceIns
 
 ## Running from source
 
-Install the Bun version in [package.json](../package.json) and Go matching [backend-go/go.mod](../backend-go/go.mod). See the [Bun installation guide](https://bun.com/docs/installation). Then run:
+Follow the [source setup and run commands](../CONTRIBUTING.md#set-up). To extract documents, [configure the Workspace model](configuration.md#model-settings-are-per-workspace).
 
-```bash
-git clone https://github.com/AlexWhitehouse/local-document-extraction.git
-cd local-document-extraction
-bun install --frozen-lockfile
-cp .env.example .env          # first time only; don't overwrite it later
-bun run services
-bun run migrate
-bun run build
-bun run start
-```
-
-Open http://127.0.0.1:8787. Startup, account creation, and Template editing do not require a model or API key. Each Workspace requires a configured model before extraction.
-
-`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Run `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. The source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to use a different folder for the app and its managed services.
-
-For development with live reload, see [Contributing](../CONTRIBUTING.md#run-the-app-for-development).
+`bun run services` downloads the pinned service binaries for the host, starts them under `.local/services`, and creates private connection settings in `.local/services/config.env`. Use `bun run services status`, `bun run services doctor`, or `bun run services stop` to manage them. Source app commands load the service settings and your `.env`. Set `DOCUMENT_EXTRACTION_STATE_DIR` to change the default `.local/` state directory.
 
 ## Backing up and restoring
 
@@ -516,19 +498,11 @@ If `pg_upgrade` fails, the previous application release and PostgreSQL cluster a
 1. Stop the app.
 2. Make a backup outside the checkout.
 3. Check out the required tag or commit.
-4. Run `bun install --frozen-lockfile`.
-5. Run `bun backend/src/checkConfiguration.ts`.
-6. Run `bun run migrate`.
-7. Run `bun run build`.
-8. Start the app.
+4. Reinstall frozen dependencies.
+5. [Validate the source configuration](configuration.md#how-settings-work).
+6. Run `bun run migrate` and `bun run build`, then start the app.
 
 Before each update, read its release notes. Never run `git clean -xfd` in a checkout that contains `.local/` or `.env`.
-
-### Upgrading from the early source-only versions
-
-- Enable Google sign-in explicitly with `AUTH_GOOGLE_ENABLED=true`.
-- Set `BETTER_AUTH_URL` and any additional trusted origins. No maintainer address is trusted by default.
-- Invalid settings now stop startup. Examples include invalid booleans, incomplete credential pairs, and inconsistent limits. The app no longer ignores them.
 
 ## Uninstalling
 

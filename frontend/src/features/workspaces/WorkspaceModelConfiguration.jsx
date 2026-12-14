@@ -57,10 +57,6 @@ export function WorkspaceModelConfiguration({ controller }) {
 
   useUnsavedGuard(Boolean(showForm && controller.dirty), "Model gateway");
 
-  const closeEditor = () => {
-    setEditing(false);
-  };
-
   const clearGateway = async () => {
     const cleared = await confirmDialog({
       title: "Clear the Model gateway?",
@@ -74,7 +70,7 @@ export function WorkspaceModelConfiguration({ controller }) {
       },
     });
 
-    if (cleared) closeEditor();
+    if (cleared) setEditing(false);
   };
 
   return (
@@ -103,7 +99,7 @@ export function WorkspaceModelConfiguration({ controller }) {
                     disabled={saving}
                     onClick={() => {
                       controller.discard();
-                      closeEditor();
+                      setEditing(false);
                     }}
                   >
                     Cancel
@@ -187,7 +183,7 @@ export function WorkspaceModelConfiguration({ controller }) {
               onSubmit={async (event) => {
                 event.preventDefault();
 
-                if (await controller.save()) closeEditor();
+                if (await controller.save()) setEditing(false);
               }}
             >
               {!configured ? (

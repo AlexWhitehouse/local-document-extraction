@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { hasSystemErrorCode } from "./manageInstallation";
+import { hasFilesystemErrorCode } from "../backend/src/localStatePaths";
 
 // Anchor each path to its deepest existing directory. APFS volume aliases
 // can have distinct canonical pathnames and still identify the same directory.
@@ -18,7 +18,7 @@ async function directoryAncestry(path: string) {
       const info = await stat(next, { bigint: true });
       identity = `${info.dev}:${info.ino}`;
     } catch (error) {
-      if (!hasSystemErrorCode(error, "ENOENT")) throw error;
+      if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
       break;
     }
 
@@ -75,7 +75,7 @@ export async function canonicalInstallationPath(path: string): Promise<string> {
 
     return await realpath(absolute);
   } catch (error) {
-    if (!hasSystemErrorCode(error, "ENOENT")) throw error;
+    if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
     const parent = dirname(absolute);
 
     if (parent === absolute) throw error;

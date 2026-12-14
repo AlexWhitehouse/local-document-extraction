@@ -37,7 +37,6 @@ const ALLOWED_FIELDS: Record<Purpose, string[]> = {
   "evaluation-document": ["metadata"],
 };
 
-
 type LocalStreamedExtractRequest = {
   templateId: string | null;
   templateTags?: string[];
@@ -54,6 +53,9 @@ type LocalStreamedExtractRequest = {
   };
 };
 
+/** Template assistance may omit the sample file. */
+type OptionalSourceSubmission = Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] };
+
 type SubmissionOptions = {
   maxSourceFileBytes: number;
   request: Request;
@@ -62,7 +64,7 @@ type SubmissionOptions = {
 
 export function parseLocalMultipartSubmission(
   options: SubmissionOptions & { purpose: "template-assistance" },
-): Promise<Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] }>;
+): Promise<OptionalSourceSubmission>;
 export function parseLocalMultipartSubmission(
   options: SubmissionOptions & { purpose?: Exclude<Purpose, "template-assistance"> },
 ): Promise<LocalStreamedExtractRequest>;
@@ -71,7 +73,7 @@ export async function parseLocalMultipartSubmission({
   request,
   stateDirectory,
   purpose = "extraction",
-}: SubmissionOptions & { purpose?: Purpose }): Promise<Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] }> {
+}: SubmissionOptions & { purpose?: Purpose }): Promise<OptionalSourceSubmission> {
   const contentType = request.headers.get("content-type") ?? "";
 
   if (!contentType.toLowerCase().includes("multipart/form-data")) {
@@ -193,11 +195,7 @@ export async function parseLocalMultipartSubmission({
       totalBytes += chunk.byteLength;
 
       if (totalBytes > totalLimitBytes) {
-        const error = new HttpError(
-          400,
-          "source_file_too_large",
-          `Request exceeds max size of ${totalLimitBytes} bytes`,
-        );
+        const error = new HttpError(400, "source_file_too_large", `Request exceeds max size of ${totalLimitBytes} bytes`);
 
         fail(error);
         callback(error);
@@ -245,7 +243,7 @@ export async function parseLocalMultipartSubmission({
         if (!parsedDocument.size) throw new HttpError(400, "invalid_document", "The sample file is empty");
       }
 
-      const parsed: Omit<LocalStreamedExtractRequest, "source"> & { source?: LocalStreamedExtractRequest["source"] } = {
+      const parsed: OptionalSourceSubmission = {
         templateId: "",
         payload: fields.get("payload"),
       };

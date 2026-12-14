@@ -45,8 +45,7 @@ import { createLocalExtractionQueue, type LocalQueuedExtractionJob } from "./loc
 import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { createLocalExtractionRunner } from "./localExtractionRunner";
 import { createLocalLiveUpdateHub } from "./localLiveUpdateHub";
-import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY } from "./localLiveUpdatePolicy";
-import { upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
+import { LOCAL_LIVE_UPDATE_WEBSOCKET_POLICY, upgradeLocalLiveUpdate } from "./localLiveUpdateUpgrade";
 import { registerLocalMemoryPressureListener } from "./localMemoryPressure";
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 import { createLocalPostgresTelemetry } from "./localPostgresTelemetry";
@@ -418,7 +417,7 @@ function withManagedObjectTrust(candidate: S3SourceStorageConfiguration) {
 }
 
 // An illegal destination change is a configuration error, unlike a storage outage: refuse to start.
-await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage), { fixed: true });
+await sourceObjectManifest.assertDestination(sourceObjectDestination(s3SourceStorage));
 
 // Routing is needed whenever any bucket can hold originals: the installation's, or one a Workspace saved
 // earlier and whose objects are still readable even after Workspace storage is turned off.
@@ -532,8 +531,6 @@ const goProcessor = await startGoProcessor(configuration.goProcessor, {
   timeoutMs: configuration.modelGatewayRequestTimeoutMs,
   retryDelayMs: extractionRetryDelayMs,
   schedule: scheduleExtraction,
-  notify: () => {},
-  observes: () => false,
   completed: () => localResourceController.recordCompletedJob(),
   outcome: localResourceController.recordGatewayOutcome,
   trackCallback: backgroundWork.track,
@@ -557,7 +554,6 @@ const localExtractionRunner = createLocalExtractionRunner({
 wakeExtraction = localExtractionRunner.wake;
 
 localResourceController.start();
-
 
 const localEvaluationDocuments = createLocalEvaluationDocuments({
   auth: localAuth.auth,
@@ -598,33 +594,30 @@ const application = createLocalApplication({
   modelGatewayRequestTimeoutMs: configuration.modelGatewayRequestTimeoutMs,
   auth: localAuth.auth,
   installationStatus: machineRegistry.installationStatus,
-  diagnostics: async () => {
-    const snapshot = {
-      goProcessor: await goProcessor.diagnostics().catch(() => ({})),
-      admission: localSubmissionAdmission.snapshot(),
-      extractionQueue: localExtractionQueue.snapshot(),
-      modelPreparation: getModelPreparationSnapshot(),
-      pdfInspection: getPdfInspectionSnapshot(),
-      pdfPageOperations: getPdfPageOperationsSnapshot(),
-      liveUpdates: {
-        ...localLiveUpdateHub.diagnostics(),
-        runtimePendingWebSockets: server.pendingWebSockets,
-      },
-      productStores: localProductStoreRegistry.diagnostics(),
-      resources: localResourceController.snapshot(),
-      runtime: {
-        documentProcessor: "go",
-        bunRevision: Bun.revision,
-        bunVersion: Bun.version,
-        nodeVersion: process.versions.node,
-      },
-      sourceRetention: localSourceFileRetention.snapshot(),
-      costProjection: costProjection.snapshot(),
-      evaluationDocuments: localEvaluationDocuments.snapshot(),
-    };
-
-    return { ...snapshot, retainedObjects: await sourceObjectCleanup.snapshot() };
-  },
+  diagnostics: async () => ({
+    goProcessor: await goProcessor.diagnostics().catch(() => ({})),
+    admission: localSubmissionAdmission.snapshot(),
+    extractionQueue: localExtractionQueue.snapshot(),
+    modelPreparation: getModelPreparationSnapshot(),
+    pdfInspection: getPdfInspectionSnapshot(),
+    pdfPageOperations: getPdfPageOperationsSnapshot(),
+    liveUpdates: {
+      ...localLiveUpdateHub.diagnostics(),
+      runtimePendingWebSockets: server.pendingWebSockets,
+    },
+    productStores: localProductStoreRegistry.diagnostics(),
+    resources: localResourceController.snapshot(),
+    runtime: {
+      documentProcessor: "go",
+      bunRevision: Bun.revision,
+      bunVersion: Bun.version,
+      nodeVersion: process.versions.node,
+    },
+    sourceRetention: localSourceFileRetention.snapshot(),
+    costProjection: costProjection.snapshot(),
+    evaluationDocuments: localEvaluationDocuments.snapshot(),
+    retainedObjects: await sourceObjectCleanup.snapshot(),
+  }),
   maxSourceFileBytes,
   maxJsonRequestBytes,
   productAnalytics: localProductAnalytics,

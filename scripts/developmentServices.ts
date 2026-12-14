@@ -1,9 +1,10 @@
 import { join } from "node:path";
 import { readLocalConfiguration } from "../backend/src/localConfiguration";
-import { generateInstallationSecrets, renderInstallerConfiguration } from "./installerConfiguration";
+import { renderInstallerConfiguration, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { generateInstallationSecrets } from "./installerConfiguration";
 import { developmentServicePaths } from "./developmentConfiguration";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
-import { withManagementLock, writePrivateFile } from "./manageInstallation";
+import { withManagementLock } from "./manageInstallation";
 import { installManagedBinaries } from "./managedServiceAssets";
 import { requireSupportedPlatform } from "./pdfium";
 import { checkServiceConnections, managedServiceSettings, startManagedServices } from "./managedServices";

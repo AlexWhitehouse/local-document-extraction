@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 
 	"document-extraction.local/backend/internal/pdfwire"
@@ -17,17 +18,11 @@ const ArtifactPrefix = "artifact-"
 
 var ErrArtifactLimit = errors.New("PDF artifacts exceed limit")
 
-func (w *worker) writeRequest(source string, metadata any) error {
-	meta, err := json.Marshal(metadata)
-	if err != nil {
-		return err
-	}
-	var descriptor map[string]any
-	if err = json.Unmarshal(meta, &descriptor); err != nil {
-		return err
-	}
+func (w *worker) writeRequest(source string, metadata map[string]any) error {
+	descriptor := make(map[string]any, len(metadata)+1)
+	maps.Copy(descriptor, metadata)
 	descriptor["source_path"] = source
-	meta, err = json.Marshal(descriptor)
+	meta, err := json.Marshal(descriptor)
 	if err != nil {
 		return err
 	}

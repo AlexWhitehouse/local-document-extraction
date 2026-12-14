@@ -20,15 +20,15 @@ type TextExport = { body: string; contentType: string; filename: string };
 /** Builds a CSV or JSON export of terminal jobs. The workbook format has its own worker. */
 export function buildTextJobExport({
   format,
-  generatedAt = new Date(),
   jobs,
   workspaceName,
 }: {
   format: Exclude<ExportFormat, "xlsx">;
-  generatedAt?: Date;
   jobs: LocalWorkspaceExtractionJobExport[];
   workspaceName: string;
 }): TextExport {
+  const generatedAt = new Date();
+
   const ordered = [...jobs].sort(
     (left, right) => right.created_at.localeCompare(left.created_at) || right.job_id.localeCompare(left.job_id),
   );

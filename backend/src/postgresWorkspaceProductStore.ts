@@ -5,7 +5,7 @@ import { createPostgresJobRetryStore } from "./jobRetry";
 import { createPostgresModelCostStore } from "./localModelCosts";
 import type { DocumentProcessingJobs } from "./documentProcessingJobs";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace } from "./postgresConnection";
 import { retainDeletedPostgresCostDocument, retainDeletedPostgresCostPacket } from "./postgresCostProjection";
 import { createPostgresDocumentPageStore } from "./postgresDocumentPage";
 import { createPostgresDocumentPacketStore, deletePostgresDocumentPacket } from "./postgresDocumentPackets";
@@ -20,9 +20,7 @@ import { createWorkspaceModelCostStore } from "./workspaceModelCosts";
 import { createPostgresWorkspaceTemplateStore, lockWorkspaceTemplateWrites } from "./workspaceTemplates";
 
 export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
+  const { transaction } = workspace;
 
   const modelCosts = createPostgresModelCostStore(workspace);
   const workspaceModelCosts = createWorkspaceModelCostStore(workspace);
@@ -44,9 +42,6 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     ...workspaceCosts,
     postgresModelConfiguration: modelConfiguration,
     readModelConfiguration: modelConfiguration.get,
-    getModelConfiguration: modelConfiguration.get,
-    putModelConfiguration: modelConfiguration.put,
-    clearModelConfiguration: modelConfiguration.clear,
     workspaceModelCallObserver: workspaceModelCosts.workspaceModelCallObserver,
     runMcpProductOperation: (id: string, inputHash: string, work: () => JsonObject | Promise<JsonObject>) =>
       transaction((db) => createPostgresMcpProductReceipts(db).runMcpProductOperation(id, inputHash, async () => work())),
@@ -68,7 +63,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
         return true;
       }),
     documentDeletionPending: (input: { id: string; packet: boolean }) =>
-      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(
+      workspace.read(async (db) => Boolean(await db.get(
         "SELECT 1 FROM document_deletion_jobs WHERE id = $1 AND packet = $2", input.id, input.packet,
       ))),
     finishDocumentDeletion: (input: { id: string; packet: boolean; claimToken: string }) =>
@@ -105,9 +100,9 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>
       transaction((db) => deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket)),
     transaction: <T>(work: () => T | Promise<T>) => transaction(async () => work()),
-    templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (client) => {
+    templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (db) => {
       // Match bulk retry: Workspace fence, Template advisory lock, then job rows.
-      await lockWorkspaceTemplateWrites(postgresDatabase(client));
+      await lockWorkspaceTemplateWrites(db);
 
       return work();
     }, { retry: true }),

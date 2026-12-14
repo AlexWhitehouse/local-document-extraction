@@ -1,3 +1,4 @@
+import { jsonResponse as response } from "../../test/appHarness.js";
 import { MaintenanceContext } from "../../lib/maintenance";
 import React, { useState } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -945,9 +946,6 @@ it("keeps document search available and disables write commands during maintenan
 });
 
 describe("CommandPalette in the app", () => {
-  const response = (body, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-
   const noModelCatalog = { ...catalog, interpretation: { available: false } };
 
   let sessionId, catalogRequest;
@@ -1088,7 +1086,7 @@ describe("CommandPalette in the app", () => {
     fireEvent.click(search);
     expect(catalogRequest).toHaveBeenCalledTimes(2);
 
-    await act(async () => pending.resolve(response({ error: "Unavailable" }, 500)));
+    await act(async () => pending.resolve(response({ error: "Unavailable" }, { status: 500 })));
     fireEvent.change(input(), { target: { value: "Find the paperwork from the usual supplier" } });
 
     expect(screen.getByText(NO_MODEL_MESSAGE)).toBeTruthy();

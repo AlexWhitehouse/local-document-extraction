@@ -209,7 +209,6 @@ label.evaluation-version { display: flex; flex-direction: row; align-items: cent
 /* The heading line is exactly as tall as the number box, so the box centres on the heading. */
 .evaluation-how strong { display: block; font-size: var(--font-size-4); font-weight: 500; line-height: 20px; }
 .evaluation-how p { margin: 3px 0 0; font-size: var(--font-size-3); color: var(--text-2); line-height: 1.5; }
-.evaluation-setup-note { margin: 4px 0 0; padding-top: 12px; border-top: 1px solid var(--rule); font-size: var(--font-size-3); color: var(--text-3); }
 
 /* Dialog head shared by the table comparison */
 .evaluation-dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 16px 20px; border-bottom: 1px solid var(--rule); }
@@ -403,7 +402,6 @@ td.evaluation-compare-missing.none, .evaluation-compare-none td.evaluation-compa
 .evaluation-rename input { height: var(--control-h-sm); }
 .evaluation-conflict { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: var(--font-size-3); color: var(--tone-warning-text); }
 .evaluation-leave { margin: 0; padding-left: 18px; font-size: var(--font-size-4); display: grid; gap: 6px; }
-.evaluation-answers-matrix { table-layout: auto; width: 100%; }
 .evaluation-review { display: grid; gap: 4px; font-size: var(--font-size-3); color: var(--text-1); grid-template-columns: minmax(0, 1fr); justify-items: start; }
 .evaluation-review .studio-text-button { justify-self: start; padding: 0; min-height: 0; color: var(--accent-strong); }
 .evaluation-matrix tbody .evaluation-omitted-row th,

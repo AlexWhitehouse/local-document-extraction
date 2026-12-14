@@ -1,7 +1,7 @@
 import type { JsonObject } from "../../shared/json";
 import { HttpError } from "./lib/http";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import type { StoredWorkspaceModelConfiguration } from "./workspaceModelConfiguration";
 
 export type ModelConfigurationInput = {
@@ -10,7 +10,7 @@ export type ModelConfigurationInput = {
   updatedAt: string;
 };
 
-export type WorkspaceModelConfigurationRow = Omit<
+type WorkspaceModelConfigurationRow = Omit<
   StoredWorkspaceModelConfiguration,
   "assistant_model" | "classification_model" | "sequential_calls" | "supports_pdf_input" | "supports_structured_output"
 > & {
@@ -48,23 +48,15 @@ function decodeWorkspaceModelConfiguration(row: WorkspaceModelConfigurationRow |
     sequential_calls: Boolean(row.sequential_calls),
     supports_pdf_input: Boolean(row.supports_pdf_input),
     supports_structured_output: Boolean(row.supports_structured_output),
-    classification_model:
-      classification_model_name === null
-        ? null
-        : {
-            model_name: classification_model_name,
-            supports_pdf_input: Boolean(classification_supports_pdf_input),
-            supports_structured_output: Boolean(classification_supports_structured_output),
-          },
-    assistant_model:
-      assistant_model_name === null
-        ? null
-        : {
-            model_name: assistant_model_name,
-            supports_pdf_input: Boolean(assistant_supports_pdf_input),
-            supports_structured_output: Boolean(assistant_supports_structured_output),
-          },
+    classification_model: taskModel(classification_model_name, classification_supports_pdf_input, classification_supports_structured_output),
+    assistant_model: taskModel(assistant_model_name, assistant_supports_pdf_input, assistant_supports_structured_output),
   };
+}
+
+function taskModel(model_name: string | null, pdf: number | null, structured: number | null) {
+  return model_name === null
+    ? null
+    : { model_name, supports_pdf_input: Boolean(pdf), supports_structured_output: Boolean(structured) };
 }
 
 type ModelConfigurationReceipt = { id: string; inputHash: string; result: JsonObject };
@@ -84,9 +76,7 @@ async function lockRevision(database: PostgresDatabase) {
 
 export function createPostgresWorkspaceModelConfigurationStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   function mutate<T>(work: (database: PostgresDatabase) => Promise<T>, receipt?: ModelConfigurationReceipt) {
-    return workspace.transaction(async (client) => {
-      const database = postgresDatabase(client);
-
+    return workspace.transaction(async (database) => {
       if (!receipt) return await work(database);
       let committed: T | undefined;
 
@@ -105,7 +95,7 @@ export function createPostgresWorkspaceModelConfigurationStore(workspace: Return
   }
 
   return {
-    get: () => workspace.read((client) => readConfiguration(postgresDatabase(client))),
+    get: () => workspace.read((db) => readConfiguration(db)),
     put: (input: ModelConfigurationInput, receipt?: ModelConfigurationReceipt) => mutate(async (database) => {
       await lockRevision(database);
       const current = await readConfiguration(database);

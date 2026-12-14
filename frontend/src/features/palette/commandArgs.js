@@ -1,7 +1,6 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
-import { clip, significantWords } from "./commandText.js";
+import { clip, phraseKey, significantWords } from "./commandText.js";
 import { ACTION_BY_VERB, FILTER_ACTIONS, PAGE_BY_WORD, PAGE_LABELS } from "./commandVocabulary.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * The command's action and its arguments: which verb applies, and the limit, email, role, format,

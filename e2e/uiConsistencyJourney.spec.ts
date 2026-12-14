@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { signIn, submitSignUp, type BrowserAccount } from "./support/journeyHelpers";
+import { signIn, signUp, type BrowserAccount } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 
 const ACCOUNT: BrowserAccount = {
@@ -60,8 +60,7 @@ test("destructive flows use the in-app dialog and never a native dialog", async 
   const nativeDialogs = trackNativeDialogs(page);
 
   try {
-    await submitSignUp(page, harness, ACCOUNT);
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, ACCOUNT);
 
     const templateName = "Disposable Template";
     const { workspace, template } = await createWorkspaceAndTemplate(page, harness, templateName);
@@ -175,8 +174,7 @@ test("a failed Document list offers Try again instead of the empty state", async
   const nativeDialogs = trackNativeDialogs(page);
 
   try {
-    await submitSignUp(page, harness, { ...ACCOUNT, email: "documents-retry@example.test" });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, { ...ACCOUNT, email: "documents-retry@example.test" });
 
     // The Document list loads with the Workspace, so the forced failure is armed before a reload.
     const isDocumentList = (url: URL) => url.pathname === "/v1/jobs";

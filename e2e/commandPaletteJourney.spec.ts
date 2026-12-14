@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-import { ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, ONE_PIXEL_PNG, saveModelGateway, signUp, createNamedTemplate } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("the command palette searches extracted values, exports and deletes results, and runs actions", async ({
@@ -12,8 +12,7 @@ test("the command palette searches extracted values, exports and deletes results
   page.on("pageerror", (error) => errors.push(error.message));
 
   try {
-    await submitSignUp(page, harness, { name: "Palette User", email: "palette@example.test", password: "Strong1!" });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, { name: "Palette User", email: "palette@example.test", password: "Strong1!" });
     const tour = page.getByRole("complementary", { name: "Welcome tour" });
 
     if (await tour.isVisible()) await tour.getByRole("button", { name: "Dismiss tour" }).click();
@@ -212,20 +211,9 @@ test("the command palette proposes a template change with the assistant and save
   page.on("pageerror", (error) => errors.push(error.message));
 
   try {
-    await submitSignUp(page, harness, { name: "Palette Editor", email: "palette-editor@example.test", password: "Strong1!" });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, { name: "Palette Editor", email: "palette-editor@example.test", password: "Strong1!" });
     await saveModelGateway(page, harness, "browser/template-assistant");
-    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: /Templates/ }).click();
-    await page.getByRole("button", { name: "Create template", exact: true }).click();
-    await page.getByLabel("Template name", { exact: true }).fill("VAT invoice");
-
-    const creation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
-
-    await page.getByRole("button", { name: "Save new template", exact: true }).click();
-    const created = await creation;
-    expect(created.status()).toBe(201);
+    const created = await createNamedTemplate(page, "VAT invoice");
     const { template_id: templateId } = await created.json();
     const headers = { "x-workspace-id": created.request().headers()["x-workspace-id"]! };
 
@@ -242,10 +230,7 @@ test("the command palette proposes a template change with the assistant and save
     await expect(palette.getByText("Add VAT rate", { exact: true })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("palette-edit-template.png") });
 
-    const saved = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === `/v1/templates/${templateId}` && response.request().method() === "PATCH",
-    );
+    const saved = apiResponse(page, "PATCH", `/v1/templates/${templateId}`);
 
     await palette.getByRole("button", { name: "Save 1 change as v2", exact: true }).click();
     expect((await saved).status()).toBe(200);

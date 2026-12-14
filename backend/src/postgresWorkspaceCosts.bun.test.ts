@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createPostgresModelCostStore } from "./localModelCosts";
 import { migratePostgresInstallation } from "./localPostgresMigrations";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace } from "./postgresConnection";
 import { processPostgresCostUpdates, retainDeletedPostgresCostDocument } from "./postgresCostProjection";
 import { createPostgresExtractionQueueStore, deletePostgresExtractionJob } from "./postgresExtractionQueue";
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
@@ -52,7 +52,7 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
   expect(await reads.getExtractionJobExports([jobId])).toMatchObject([{ job_id: jobId, template_name: "Invoice" }]);
   expect(await reads.getTemplateAssistantEvidence(jobId, 1024 * 128)).toMatchObject({ job_id: jobId });
 
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
   expect(await costs.getCostOverview(range)).toMatchObject({
     updating: false,
     totals: { documents: 1, pages: 2, fullyCostedDocuments: 1, costs: { total: { amount: 0.4 } } },
@@ -65,7 +65,7 @@ test("PostgreSQL projects Workspace Costs and retains deleted upload history", a
     items: [{ id: jobId }],
   });
 
-  await workspace.transaction((client) => deletePostgresExtractionJob(postgresDatabase(client), { jobId }, retainDeletedPostgresCostDocument));
+  await workspace.transaction((db) => deletePostgresExtractionJob(db, { jobId }, retainDeletedPostgresCostDocument));
   expect(await reads.getExtractionJob(jobId)).toBeNull();
   expect(await costs.getCostUpload(jobId)).toMatchObject({ deleted: true, children: [{ id: jobId, deleted: true }] });
   expect(await costs.listCostExport(range)).toMatchObject({ uploadCount: 1, uploads: [{ id: jobId, deleted: true }] });
@@ -126,8 +126,8 @@ test("PostgreSQL MCP receipts and product mutations commit together", async () =
     createdAt: "2026-01-01T00:00:00.000Z",
   };
 
-  const run = (work: () => Promise<{ id: string }>) => workspace.transaction((client) =>
-    createPostgresMcpProductReceipts(postgresDatabase(client)).runMcpProductOperation("operation", "hash", work),
+  const run = (work: () => Promise<{ id: string }>) => workspace.transaction((db) =>
+    createPostgresMcpProductReceipts(db).runMcpProductOperation("operation", "hash", work),
   );
 
   await expect(run(async () => {
@@ -159,15 +159,13 @@ test("Cost projection preserves a refresh requested after the dirty row was sele
     sourceName: "source.pdf", sourceFilePageCount: 1, submittedAt,
   });
 
-  const pending = await workspace.transaction(async (client) => {
-    const db = postgresDatabase(client);
-
+  const pending = await workspace.transaction(async (db) => {
     return processPostgresCostUpdates({
       ...db,
       async run(sql, ...parameters) {
         if (sql.startsWith("DELETE FROM cost_dirty")) {
-          await writerWorkspace.transaction((writerClient) =>
-            postgresDatabase(writerClient).run("UPDATE jobs SET status = 'failed' WHERE id = $1", jobId),
+          await writerWorkspace.transaction((writer) =>
+            writer.run("UPDATE jobs SET status = 'failed' WHERE id = $1", jobId),
           );
         }
 
@@ -177,7 +175,7 @@ test("Cost projection preserves a refresh requested after the dirty row was sele
   });
 
   expect(pending).toBe(true);
-  expect(await workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client)))).toBe(false);
+  expect(await workspace.transaction((db) => processPostgresCostUpdates(db))).toBe(false);
 });
 
 test("a cost overview reads one snapshot while a projection refresh and a search receipt commit between its queries", async () => {
@@ -214,7 +212,7 @@ test("a cost overview reads one snapshot while a projection refresh and a search
   await jobs.claimExtractionJobForProcessing(claim);
   await charge(0.5);
   await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
   await charge(0.25);
 
   const before = {
@@ -301,7 +299,7 @@ test("migration 51 drops the hourly cost expression indexes and hourly reads sta
     await jobs.completeExtractionJob({ ...claim, completedAt: submittedAt, modelName: "model", route: "test", results: [] });
   }
 
-  expect(await costs.processCostUpdates()).toBe(false);
+  expect(await costs.processCostUpdates(50, 60_000)).toBe(false);
 
   // Restore the schema and migration ledger of an installation that v3.1.0 migrated.
   for (const [name, definition] of Object.entries(hourlyIndexes)) await admin.run(`CREATE INDEX ${name} ON ${definition}`);

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { MAX_CANDIDATES, documentRunnable } from "./useEvaluations.js";
+import { MAX_CANDIDATES } from "./useEvaluations.js";
+import { documentRunnable } from "./evaluationRunState.js";
 import { Chips } from "./EvaluationLibrary.jsx";
 import { documentChips, kilobytes, saveUnavailableMessage, unavailableText } from "./evaluationLibrary.js";
 import { formatUploadLimit } from "../documents/sourceFileValidation.js";
@@ -8,10 +9,7 @@ import { Badge } from "../ui/Status.jsx";
 import { Dropzone } from "../ui/Dropzone.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { CloseIcon, PlusIcon } from "../layout/Icons.jsx";
-import { createNotifier, defaultToast } from "../../lib/notify";
 import { insertAt } from "../../lib/lists";
-
-const defaultShowActionToast = createNotifier(defaultToast);
 
 const MODES = [
   {
@@ -56,7 +54,7 @@ export function EvaluationSetup({
   onManageLibrary,
   onStart,
   onOpenWorkspace,
-  showActionToast = defaultShowActionToast,
+  showActionToast,
 }) {
   const workspaceModel = state.setup?.model || "";
   const modelMissing = Boolean(state.setup) && !state.setup.configured;
@@ -290,7 +288,7 @@ export function EvaluationSetup({
 
         <section className="evaluation-setup-step" aria-labelledby="evaluation-step-mode">
           <div className="evaluation-setup-label">
-            <StepNumber number="02" complete={MODES.some((option) => option.id === mode)} />
+            <StepNumber number="02" complete />
             <h3 id="evaluation-step-mode">What to compare</h3>
           </div>
           <div className="evaluation-setup-body">

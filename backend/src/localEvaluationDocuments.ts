@@ -1,5 +1,5 @@
 import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
-import { readableFromWeb } from "./localWebStream";
+import { writeBoundedSourceStream } from "./sourceFileStreams";
 import {
   isJsonObject,
   isJsonArray,
@@ -10,11 +10,8 @@ import {
   isNumber,
 } from "../../shared/json";
 import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { relative, resolve } from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 
 import { parseExpectedAnswerSet, referenceFields, type ExpectedAnswerSet } from "./lib/evaluationReference";
 import { HttpError } from "./lib/http";
@@ -141,7 +138,6 @@ export function createLocalEvaluationDocuments({
     intent: LocalEvaluationDocumentDeletionIntent,
   ) => {
     if (intent.retained_object_key) {
-      if (!sourceObjects) throw new Error("A remote library original cannot be released without object cleanup");
       await sourceObjects.manifest.markOwnerDeleting({ workspaceId, ownerKind: OWNER_KIND, ownerId: intent.document_id });
     }
 
@@ -168,7 +164,10 @@ export function createLocalEvaluationDocuments({
 
       try {
         await mkdir(evaluationDirectory, { recursive: true, mode: 0o700 });
-        const size = await writeBounded(read.stream(), destinationPath, maxBytes, signal);
+
+        const size = await writeBoundedSourceStream(
+          read.stream(), destinationPath, maxBytes, signal, "Library original exceeds the processing limit",
+        );
 
         return { ok: true, mimeType: source.source_mime_type, size, name: source.source_name };
       } catch (error) {
@@ -192,11 +191,10 @@ export function createLocalEvaluationDocuments({
     author: { userId: string; name: string },
   ) => {
     // Captured once, when the server begins accepting the save; later setting changes apply to later saves.
-    const storage = await storageFor(workspace.id);
-    const status = saveStatus(storage, workspace);
-    // The bucket is fixed with the decision: this save finishes there even if the settings change meanwhile.
-    const destination = await sourceObjects.destinationFor(workspace.id) ?? null;
     const workspaceId = workspace.id;
+    const status = saveStatus(await storageFor(workspaceId), workspace);
+    // The bucket is fixed with the decision: this save finishes there even if the settings change meanwhile.
+    const destination = await sourceObjects.destinationFor(workspaceId) ?? null;
 
     return access.run({ workspaceId }, async ({ store, signal: workspaceSignal }) => {
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
@@ -337,7 +335,6 @@ export function createLocalEvaluationDocuments({
             console.warn("Could not remove Evaluation document upload scratch", { workspaceId, error }));
           staging.release(temporaryPath);
         }
-
       }
       // Every exit releases the held bucket, including replays, rejections and failed uploads.
     }).finally(() => destination?.release());
@@ -361,7 +358,6 @@ export function createLocalEvaluationDocuments({
     }
 
     return access.run({ workspaceId }, async ({ store }) => {
-
       const result = await store.updateEvaluationDocument({
         documentId,
         expectedRevision: input.expectedRevision,
@@ -375,7 +371,7 @@ export function createLocalEvaluationDocuments({
       });
 
       if (result.status === "not_found") return notFound();
-      const body = { document: summary(result.document), reference: JSON.parse(result.document.reference_json) };
+      const body = documentBody(result.document);
 
       if (result.status === "conflict") {
         return respond(
@@ -470,9 +466,7 @@ export function createLocalEvaluationDocuments({
     access.run({ workspaceId }, async ({ store }) => {
       const document = await store.getEvaluationDocument(documentId);
 
-      return document
-        ? respond({ document: summary(document), reference: JSON.parse(document.reference_json) })
-        : notFound();
+      return document ? respond(documentBody(document)) : notFound();
     });
 
   const retryDeletions = async (runItem: RunScheduledItem, signal?: AbortSignal) => {
@@ -596,11 +590,11 @@ export function createLocalEvaluationDocuments({
 
         return routeNotFound();
       } catch (error) {
-        if (error instanceof LocalWorkspaceProductDataAccessError) {
-          if (error.code === "workspace_deleting" || error.code === "workspace_invalidated")
-            return failure(409, "workspace_deleting", "Workspace deletion is in progress");
-
-        }
+        if (
+          error instanceof LocalWorkspaceProductDataAccessError &&
+          (error.code === "workspace_deleting" || error.code === "workspace_invalidated")
+        )
+          return failure(409, "workspace_deleting", "Workspace deletion is in progress");
 
         console.error("Evaluation library request failed", error);
 
@@ -631,7 +625,7 @@ export function createLocalEvaluationDocuments({
     if (!document)
       return failure(410, "document_deleted", "This saved document was deleted from the Evaluation library.");
 
-    return respond({ document: summary(document), reference: JSON.parse(document.reference_json) });
+    return respond(documentBody(document));
   }
 }
 
@@ -653,6 +647,10 @@ function summary(document: LocalEvaluationDocumentSummary) {
     updated_by_name: document.updated_by_name,
     fields: JSON.parse(document.reference_fields_json),
   };
+}
+
+function documentBody(document: LocalEvaluationDocumentSummary & { reference_json: string }) {
+  return { document: summary(document), reference: JSON.parse(document.reference_json) };
 }
 
 function saveStatus(
@@ -705,26 +703,6 @@ async function publishOriginal({
       throw new SourceUnavailableError("The original could not be saved");
     },
   });
-}
-
-async function writeBounded(
-  stream: ReadableStream<Uint8Array>,
-  path: string,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<number> {
-  let size = 0;
-
-  const limit = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      size += chunk.byteLength;
-      callback(size > maxBytes ? new Error("Library original exceeds the processing limit") : null, chunk);
-    },
-  });
-
-  await pipeline(readableFromWeb(stream), limit, createWriteStream(path, { flags: "wx", mode: 0o600 }), { signal });
-
-  return size;
 }
 
 const invalidDocument = (message: string) => new HttpError(400, "invalid_evaluation_document", message);

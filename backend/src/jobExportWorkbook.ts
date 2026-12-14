@@ -5,21 +5,16 @@ import ExcelJS from "exceljs";
 
 import { exportFilename } from "./jobExportFormats";
 import type { FieldDefinition } from "./lib/types";
-import type {
-  LocalWorkspaceExtractionJobExport as StoredExtractionJobExport,
-  LocalWorkspaceExtractionResult as StoredExtractionResult,
-} from "./localWorkspaceProductStore";
+import type { LocalWorkspaceExtractionJobExport, LocalWorkspaceExtractionResult } from "./localWorkspaceProductStore";
 
 /** Spreadsheet exports also tolerate malformed in-memory values without losing other results. */
 export type WorkbookValue = string | number | boolean | bigint | null | undefined | WorkbookValue[] | WorkbookObject;
 
 type WorkbookObject = { [key: string]: WorkbookValue };
 
-type LocalWorkspaceExtractionResult = Omit<StoredExtractionResult, "answer"> & { answer: WorkbookValue };
+type WorkbookResult = Omit<LocalWorkspaceExtractionResult, "answer"> & { answer: WorkbookValue };
 
-export type WorkbookJob = Omit<StoredExtractionJobExport, "results"> & { results: LocalWorkspaceExtractionResult[] };
-
-type LocalWorkspaceExtractionJobExport = WorkbookJob;
+export type WorkbookJob = Omit<LocalWorkspaceExtractionJobExport, "results"> & { results: WorkbookResult[] };
 
 function isWorkbookObject(value: WorkbookValue): value is WorkbookObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -59,12 +54,12 @@ type TemplateGroup = {
   templateName: string;
   templateVersion: number;
   fields: ExportField[];
-  jobs: LocalWorkspaceExtractionJobExport[];
+  jobs: WorkbookJob[];
 };
 
 type CompletedFieldResult = {
-  job: LocalWorkspaceExtractionJobExport;
-  result: LocalWorkspaceExtractionResult;
+  job: WorkbookJob;
+  result: WorkbookResult;
 };
 
 type TableAnswer = {
@@ -83,7 +78,7 @@ export async function buildJobExportWorkbook({
   workspaceName,
 }: {
   generatedAt?: Date;
-  jobs: LocalWorkspaceExtractionJobExport[];
+  jobs: WorkbookJob[];
   workspaceName: string;
 }): Promise<JobExportWorkbook> {
   if (!jobs.length) {
@@ -133,7 +128,7 @@ export async function buildJobExportWorkbook({
   };
 }
 
-function groupJobsByTemplateVersion(jobs: LocalWorkspaceExtractionJobExport[]): TemplateGroup[] {
+function groupJobsByTemplateVersion(jobs: WorkbookJob[]): TemplateGroup[] {
   const groups = new Map<string, TemplateGroup>();
 
   for (const job of jobs) {
@@ -203,8 +198,9 @@ function addHeaderWorksheet({
   setWorksheetColumns(worksheet, columns);
 
   for (const job of group.jobs) {
-    const row: WorkbookObject = {};
-    Object.assign(row, {
+    const results = new Map(job.results.map((result) => [result.field_id, result]));
+
+    worksheet.addRow({
       "meta:job-id": job.job_id,
       "meta:source-filename": job.source_name,
       "meta:source-page-count": job.source_file_page_count,
@@ -217,15 +213,8 @@ function addHeaderWorksheet({
       "meta:completed-at": job.completed_at,
       "meta:error-code": job.error_code,
       "meta:error-message": job.error_message,
+      ...Object.fromEntries(extractionColumns.map((column) => [column.key, headerCellValue(results.get(column.fieldId!), column)])),
     });
-
-    const results = new Map(job.results.map((result) => [result.field_id, result]));
-
-    for (const column of extractionColumns) {
-      row[column.key] = headerCellValue(results.get(column.fieldId!), column);
-    }
-
-    worksheet.addRow(row);
   }
 
   finishWorksheet(worksheet);
@@ -318,7 +307,7 @@ function collectHeaderExtractionColumns(group: TemplateGroup): ExportColumn[] {
   return columns;
 }
 
-function headerCellValue(result: LocalWorkspaceExtractionResult | undefined, column: ExportColumn): WorkbookValue {
+function headerCellValue(result: WorkbookResult | undefined, column: ExportColumn): WorkbookValue {
   if (!result) {
     return null;
   }
@@ -383,27 +372,20 @@ function addTableWorksheet({
     }
 
     table.rows.forEach((sourceRow, index) => {
-      const row: WorkbookObject = {};
-      Object.assign(row, {
+      worksheet.addRow({
         "meta:job-id": job.job_id,
         "meta:source-filename": job.source_name,
         "meta:row-number": index + 1,
         "meta:table-status": null,
+        ...Object.fromEntries(tableColumns.map((column) => [column.key, cellValue(ownValue(sourceRow, column.path?.[0] || ""), column.dataType)])),
       });
-
-      for (const column of tableColumns) {
-        const sourceKey = column.path?.[0] || "";
-        row[column.key] = cellValue(ownValue(sourceRow, sourceKey), column.dataType);
-      }
-
-      worksheet.addRow(row);
     });
   }
 
   finishWorksheet(worksheet);
 }
 
-function completedFieldResults(jobs: LocalWorkspaceExtractionJobExport[], fieldId: string): CompletedFieldResult[] {
+function completedFieldResults(jobs: WorkbookJob[], fieldId: string): CompletedFieldResult[] {
   return jobs.flatMap((job) => {
     const result =
       job.status === "completed" ? job.results.find((candidate) => candidate.field_id === fieldId) : undefined;

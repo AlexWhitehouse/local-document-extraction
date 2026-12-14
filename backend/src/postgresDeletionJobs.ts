@@ -19,11 +19,13 @@ const processingScopes = [
   },
 ];
 
+const deletionTable = (kind: DeletionClaim["kind"]) => kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";
+
 export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: string, leaseMs: number) {
   return {
     async claim(kind: DeletionClaim["kind"]): Promise<DeletionClaim | null> {
       const workspace = kind === "workspace";
-      const table = workspace ? "workspace_deletion_intents" : "document_deletion_jobs";
+      const table = deletionTable(kind);
 
       const scope = workspace ? "" : "JOIN workspaces w ON w.id = d.workspace_id";
       const scopeLock = workspace ? "" : "FOR KEY SHARE OF w SKIP LOCKED";
@@ -91,13 +93,11 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
       });
     },
     renew(claim: DeletionClaim) {
-      const table = claim.kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";
-
       return db.transaction(async (tx) => {
         await tx.run("SET LOCAL synchronous_commit = off");
 
         return await tx.run(
-          `UPDATE ${table} SET lease_expires_at = clock_timestamp() + $3 * interval '1 millisecond'
+          `UPDATE ${deletionTable(claim.kind)} SET lease_expires_at = clock_timestamp() + $3 * interval '1 millisecond'
            WHERE workspace_id = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()
              AND claimed_by = $4 AND EXISTS (SELECT 1 FROM machines m WHERE m.id = $4)`,
           claim.workspace_id, claim.claim_token, leaseMs, machineId,
@@ -121,10 +121,8 @@ export function createPostgresDeletionJobs(db: PostgresDatabase, machineId: stri
       });
     },
     retry(claim: DeletionClaim, delay: number) {
-      const table = claim.kind === "workspace" ? "workspace_deletion_intents" : "document_deletion_jobs";
-
       return db.run(
-        `UPDATE ${table} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL,
+        `UPDATE ${deletionTable(claim.kind)} SET claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL,
            next_run_at = clock_timestamp() + $3 * interval '1 millisecond'
          WHERE workspace_id = $1 AND claim_token = $2`,
         claim.workspace_id, claim.claim_token, delay,

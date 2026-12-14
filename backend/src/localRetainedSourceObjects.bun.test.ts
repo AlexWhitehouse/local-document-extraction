@@ -7,8 +7,6 @@ import { readTextFieldsResponse, readJobAdmission } from "./testing/responseFixt
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PDFDocument } from "pdf-lib";
 
 import type { S3SourceStorageConfiguration } from "./localConfiguration";
@@ -39,7 +37,7 @@ async function s3Harness({ maxConcurrentReads, afterWorkingWrite, afterOriginalP
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "retained-source-objects-"));
+  const stateDirectory = await createTestProductDirectory("retained-source-objects-");
 
   const workspace = workspaceFixture({
     id: "workspace_a",
@@ -468,44 +466,24 @@ test("a backup snapshot never lists originals that deletion has released, even w
   expect(await snapshot()).toEqual([]);
 });
 
-test("the S3 destination is recorded and cannot change while objects or cleanup depend on it", async () => {
+test("the first S3 destination is recorded and its location cannot change afterwards", async () => {
   const database = await createTestControlDatabase();
-  await database.seedWorkspaces("workspace_a");
   cleanups.push(async () => await database.close());
   const manifest = createLocalSourceObjectManifest(database);
+
+  const recorded = async () =>
+    (await database.get<{ destination: string | null }>("SELECT destination FROM source_storage_installation WHERE singleton = 1"))?.destination ?? null;
+
   await manifest.assertDestination(null);
-  expect(await manifest.recordedDestination()).toBeNull();
-  await manifest.assertDestination("s3|http://rustfs:9000|documents|app/|path");
+  expect(await recorded()).toBeNull();
   const namespace = await manifest.namespace();
-  // Nothing depends on it yet, so a different destination may replace it.
   await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
-  expect(await manifest.recordedDestination()).toBe("s3|aws|documents|app/|virtual-hosted");
-
-  // Objects in a Workspace's own bucket never pin the installation's destination.
-  await manifest.prepare({
-    objectKey: "tenant/key.pdf",
-    destinationId: "dst_tenant",
-    workspaceId: "workspace_a",
-    ownerKind: "job",
-    ownerId: "job_tenant",
-  });
+  expect(await recorded()).toBe("s3|aws|documents|app/|virtual-hosted");
   await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
 
-  await manifest.prepare({
-    objectKey: "app/key.pdf",
-    destinationId: INSTALLATION_DESTINATION_ID,
-    workspaceId: "workspace_a",
-    ownerKind: "job",
-    ownerId: "job_a",
-  });
-  expect(async () => await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("1 retained original(s)");
-  expect(async () => await manifest.assertDestination(null)).toThrow("still depend on the previous destination");
-  await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
-
-  await manifest.markDeleting({ objectKey: "app/key.pdf" });
-  expect(async () => await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted")).toThrow("unfinished deletion");
-  await manifest.remove({ objectKey: "app/key.pdf" });
-  await manifest.assertDestination("s3|aws|other-bucket|app/|virtual-hosted");
+  for (const changed of ["s3|aws|other-bucket|app/|virtual-hosted", null])
+    expect(async () => await manifest.assertDestination(changed)).toThrow("The installation bucket location changed");
+  expect(await recorded()).toBe("s3|aws|documents|app/|virtual-hosted");
   expect(await manifest.namespace()).toBe(namespace);
 });
 

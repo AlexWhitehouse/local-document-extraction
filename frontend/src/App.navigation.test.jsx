@@ -1,5 +1,6 @@
+import { mainNavigationLink as nav, unloadPrevented } from "./lib/testing/dom.js";
 import React from "react";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +16,7 @@ const createAuthClient = () => ({
 const toast = { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() };
 
 import { App } from "./App.jsx";
+import { WORKSPACE_STORAGE_KEY, jsonResponse as response } from "./test/appHarness.js";
 
 const account = { user: { id: "user", name: "Reader", email: "reader@example.test" }, session: { id: "session" } };
 
@@ -41,9 +43,6 @@ const documents = ["first", "second", "older"].map((id, index) => ({
 
 let removedTemplates, removedDocuments, delayDetail;
 
-const response = (body, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-
 beforeEach(() => {
   auth.session = account;
   removedTemplates = new Set();
@@ -51,10 +50,7 @@ beforeEach(() => {
   templates.splice(2);
   removedDocuments = new Set();
   delayDetail = null;
-  localStorage.setItem(
-    "documentextraction.workspace.v1",
-    JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }),
-  );
+  localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({ workspaceId: "a", workspaceName: "Workspace a" }));
   vi.stubGlobal("WebSocket", undefined);
   globalThis.fetch = vi.fn(async (input, options = {}) => {
     const path = new URL(String(input), window.location.origin).pathname;
@@ -66,7 +62,7 @@ beforeEach(() => {
       const saved = JSON.parse(options.body);
       templates.push({ ...saved, id: "three", current_version: 1 });
 
-      return response({ template_id: "three", name: saved.name, version: 1 }, 201);
+      return response({ template_id: "three", name: saved.name, version: 1 }, { status: 201 });
     }
 
     if (path === "/v1/templates") return response({ templates: templates.filter((t) => !removedTemplates.has(t.id)) });
@@ -77,7 +73,7 @@ beforeEach(() => {
       if (delayDetail) return delayDetail(id);
       const template = templates.find((t) => t.id === id && !removedTemplates.has(id));
 
-      return template ? response(template) : response({ error: "not found" }, 404);
+      return template ? response(template) : response({ error: "not found" }, { status: 404 });
     }
 
     if (path === "/v1/jobs")
@@ -88,7 +84,7 @@ beforeEach(() => {
         next_cursor: "older",
       });
 
-    if (path.startsWith("/v1/packets/")) return response({ error: "not found" }, 404);
+    if (path.startsWith("/v1/packets/")) return response({ error: "not found" }, { status: 404 });
 
     if (path.startsWith("/v1/jobs/")) {
       const id = path.split("/").at(-1);
@@ -101,7 +97,7 @@ beforeEach(() => {
 
       const job = documents.find((d) => d.job_id === id && !removedDocuments.has(id));
 
-      return job ? response(job) : response({ error: "not found" }, 404);
+      return job ? response(job) : response({ error: "not found" }, { status: 404 });
     }
 
     return response({ invitations: [], users: [], models: [], packets: [], tags: [] });
@@ -112,15 +108,6 @@ function open(path) {
   window.history.replaceState(null, "", path);
 
   return render(<App createAuthClient={createAuthClient} notifications={toast} />);
-}
-
-const nav = (name) => within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("link", { name });
-
-function unloadPrevented() {
-  const unload = new Event("beforeunload", { cancelable: true });
-  window.dispatchEvent(unload);
-
-  return unload.defaultPrevented;
 }
 
 async function history(direction) {
@@ -134,20 +121,19 @@ describe("stable app navigation", () => {
   it.each([null, { workspaceId: "private", workspaceName: "Previous Workspace" }])(
     "preserves the remembered Workspace on direct Connected apps navigation (%j)",
     async (preference) => {
-      const storageKey = "documentextraction.workspace.v1";
       const stored = preference && JSON.stringify(preference);
 
-      if (stored) localStorage.setItem(storageKey, stored);
-      else localStorage.removeItem(storageKey);
+      if (stored) localStorage.setItem(WORKSPACE_STORAGE_KEY, stored);
+      else localStorage.removeItem(WORKSPACE_STORAGE_KEY);
 
       open("/connected-apps");
       await screen.findByRole("heading", { name: "Connected apps" });
       await waitFor(() => expect(nav(/Workspaces/).getAttribute("href")).toBe("/workspaces/a"));
 
-      expect(localStorage.getItem(storageKey)).toBe(stored);
+      expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBe(stored);
       await userEvent.click(nav(/Workspaces/));
       await userEvent.click(await screen.findByRole("link", { name: /Workspace b/ }));
-      await waitFor(() => expect(JSON.parse(localStorage.getItem(storageKey)).workspaceId).toBe("b"));
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)).workspaceId).toBe("b"));
     },
   );
 
@@ -308,9 +294,7 @@ describe("stable app navigation", () => {
     await screen.findByText("Value first");
     await history("back");
     expect(await screen.findByText("evaluation.pdf")).toBeTruthy();
-    const unload = new Event("beforeunload", { cancelable: true });
-    window.dispatchEvent(unload);
-    expect(unload.defaultPrevented).toBe(true);
+    expect(unloadPrevented()).toBe(true);
     await user.click(nav(/Workspaces/));
     await user.click(screen.getByRole("link", { name: /Workspace b/ }));
     expect(await screen.findByRole("alertdialog", { name: "Discard this evaluation?" })).toBeTruthy();
@@ -417,7 +401,7 @@ describe("stable app navigation", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Workspace unavailable" })).toBeTruthy();
     expect(globalThis.fetch.mock.calls.some(([path]) => /\/v1\/(jobs|templates)/.test(path))).toBe(false);
     expect(window.location.pathname).toBe("/workspaces/private/documents/secret");
-    expect(JSON.parse(localStorage.getItem("documentextraction.workspace.v1")).workspaceId).toBe("a");
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)).workspaceId).toBe("a");
     await userEvent.click(screen.getByRole("button", { name: "Back to Workspaces" }));
     await screen.findByRole("heading", { name: "Workspace details" });
     await waitFor(() => expect(window.location.pathname).toBe("/workspaces/a"));

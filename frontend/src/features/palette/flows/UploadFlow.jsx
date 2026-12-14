@@ -8,7 +8,7 @@ import { Field, Select } from "../../ui/Field.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction.js";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 
 const AUTOMATIC = "automatic";
 

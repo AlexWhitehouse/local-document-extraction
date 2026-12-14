@@ -13,7 +13,7 @@ import { pendingRelocationMachines, stageInstallationRelocation, readInstallatio
 import { machineConfigurationEnvironment, readLocalConfiguration, requireInstallationSecrets, type LocalConfiguration } from "../backend/src/localConfiguration";
 import { dataConfigurationValues, parseConfigurationValues, renderInstallerConfiguration, writePrivateFile } from "../backend/src/localConfigurationFile";
 import { migratePostgresInstallation } from "../backend/src/localPostgresMigrations";
-import { withPostgresDataOperation, withPostgresExportSnapshot, type PostgresDatabase } from "../backend/src/postgresConnection";
+import { openPostgresExportSnapshot, withPostgresDataOperation, type PostgresDatabase } from "../backend/src/postgresConnection";
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { createS3MoveObjectAccess } from "../backend/src/s3Client";
 import { createWorkspaceCredentialVault } from "../backend/src/workspaceModelConfiguration";
@@ -350,15 +350,16 @@ export async function moveInstallationData(
           prompt.say("Maintenance started. Waiting for registered machines and active work…");
           await awaitMaintenance(original, id, machines, signal);
 
-          const databaseInventory = await withPostgresExportSnapshot(sourceUrl, async (snapshotDb, snapshot) => {
-            const rows = await installationTableCounts(snapshotDb);
+          const databaseInventory = await (async () => {
+            await using exported = await openPostgresExportSnapshot(sourceUrl);
+            const rows = await installationTableCounts(exported.db);
 
             await restoreInstallationPostgres(binaries, targetUrl, destination,
-              dumpInstallationPostgres(join(binaries, "postgres/bin"), sourceUrl, snapshot, signal), signal, true);
+              dumpInstallationPostgres(join(binaries, "postgres/bin"), sourceUrl, exported.snapshot, signal), signal, true);
             verifyInstallationTableCounts(rows, await installationTableCounts(destination));
 
-            return captureInstallationDatabaseInventory(snapshotDb, destination);
-          });
+            return await captureInstallationDatabaseInventory(exported.db, destination);
+          })();
 
           prompt.say("PostgreSQL copied. Verifying objects…");
           await reconcileInstallationObjects(sourceStore, targetStore, prefix, copied, directory, signal);

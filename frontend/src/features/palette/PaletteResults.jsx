@@ -10,14 +10,14 @@ import {
   TemplateIcon,
   WorkspaceIcon,
 } from "../layout/Icons.jsx";
-import { conditionLeaves, isFieldCondition } from "../../../../shared/documentSearch.ts";
+import { conditionLeaves, isFieldCondition, SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
 import { Button } from "../ui/Button.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { LoadMore } from "../ui/Pager.jsx";
 import { EmptyState, ErrorState, Skeleton } from "../ui/States.jsx";
 import { StatusDot } from "../ui/Status.jsx";
-import { canUseAlternative, formatUploadDay, highlightParts, optionId, templateName } from "./paletteState.js";
-import { failedTargetIds, searchErrorMessage } from "./paletteSearch.js";
+import { applyAlternative, formatUploadDay, highlightParts, optionId, templateName } from "./paletteState.js";
+import { failedTargetIds } from "./paletteSearch.js";
 
 const ROW_ICONS = {
   action: PlayIcon,
@@ -31,6 +31,14 @@ const ROW_ICONS = {
 };
 
 const VALUE_STATE_LABELS = { missing: "Not found", invalid: "Invalid", empty: "Empty" };
+
+// The search route reports filters that name a removed Template or field this way.
+function searchErrorMessage(error) {
+  if (error?.code === "invalid_search_filter")
+    return "This search uses a template or field that's no longer available. Edit your request and try again.";
+
+  return describeError(error, "Couldn't search documents. Try again.");
+}
 
 function Highlighted({ parts }) {
   return parts.map((part, index) => (part.match ? <mark key={index}>{part.text}</mark> : <React.Fragment key={index}>{part.text}</React.Fragment>));
@@ -92,8 +100,8 @@ function RowDetail({ item, filter }) {
 }
 
 function PaletteOption({ item, listboxId, highlighted, filter, onActivate, onHighlight }) {
-  const RowIcon = ROW_ICONS[item.kind] || PlayIcon;
-  const hint = item.kind === "ask" ? null : ["document", "template"].includes(item.kind) ? "Open" : null;
+  const RowIcon = ROW_ICONS[item.kind];
+  const hint = item.kind === "document" || item.kind === "template" ? "Open" : null;
 
   return (
     <div
@@ -135,8 +143,11 @@ function PaletteOption({ item, listboxId, highlighted, filter, onActivate, onHig
   );
 }
 
-// Options grouped under small headings. The listbox itself belongs to the palette.
-function OptionGroups({ items, listboxId, highlightIndex, filter, onActivate, onHighlight }) {
+/**
+ * The palette's listbox, with options grouped under small headings: the combobox in the bar points here
+ * with aria-controls and aria-activedescendant.
+ */
+export function OptionList({ items, listboxId, highlightIndex, filter, onActivate, onHighlight }) {
   const groups = [];
 
   items.forEach((item, index) => {
@@ -146,7 +157,7 @@ function OptionGroups({ items, listboxId, highlightIndex, filter, onActivate, on
     else groups.push({ name: item.group, entries: [{ item, index }] });
   });
 
-  return groups.map((group, groupIndex) => {
+  const rendered = groups.map((group, groupIndex) => {
     const headingId = `${listboxId}-group-${groupIndex}`;
 
     const options = group.entries.map(({ item, index }) => (
@@ -172,13 +183,10 @@ function OptionGroups({ items, listboxId, highlightIndex, filter, onActivate, on
       </div>
     );
   });
-}
 
-/** The palette's listbox: the combobox in the bar points here with aria-controls and aria-activedescendant. */
-export function OptionList(props) {
   return (
-    <div id={props.listboxId} role="listbox" aria-label="Results" className="command-palette-list">
-      <OptionGroups {...props} />
+    <div id={listboxId} role="listbox" aria-label="Results" className="command-palette-list">
+      {rendered}
     </div>
   );
 }
@@ -192,9 +200,10 @@ export function InterpretationNotes({ interpretation, catalog, onUseAlternative 
   return (
     <div className="palette-notes">
       {notes.map((note, index) => {
+        // Only alternatives that can take the ambiguous condition are offered.
         const alternatives =
           note.kind === "ambiguous_field"
-            ? note.alternatives.filter((alternative) => canUseAlternative(interpretation, alternative, catalog))
+            ? note.alternatives.filter((alternative) => applyAlternative(interpretation, alternative, catalog) !== null)
             : [];
 
         return (
@@ -228,7 +237,7 @@ export function InterpretationNotes({ interpretation, catalog, onUseAlternative 
 
 function BulkActions({ targets, total, onBulk }) {
   const ready = Boolean(targets);
-  const exportCount = targets ? targets.jobIds.length : Math.min(total, 500);
+  const exportCount = targets ? targets.jobIds.length : Math.min(total, SEARCH_LIMITS.idsPageSize);
   const failed = targets ? failedTargetIds(targets).length : 0;
 
   return (
@@ -252,11 +261,11 @@ function BulkActions({ targets, total, onBulk }) {
 }
 
 /** find_documents: a summary of the criteria, the matching documents and actions for all of them. */
-export function DocumentResults({ results, summary, limit, items, listboxId, highlightIndex, filter, onActivate, onHighlight, onBulk }) {
+export function DocumentResults({ results, summary, limit, onBulk, ...options }) {
   if (results.status === "loading") return <Skeleton rows={4} height={40} label="Searching…" />;
 
   if (results.status === "error")
-    return <ErrorState message={searchErrorMessage(results.error, describeError)} onRetry={results.retry} />;
+    return <ErrorState message={searchErrorMessage(results.error)} onRetry={results.retry} />;
 
   const shown = limit ? Math.min(results.total, limit) : results.total;
   const count = `${pluralize(shown, "document")}${results.totalCapped && !limit ? "+" : ""}`;
@@ -271,16 +280,7 @@ export function DocumentResults({ results, summary, limit, items, listboxId, hig
         </span>
         <span>Newest first</span>
       </div>
-      {results.jobs.length ? (
-        <OptionList
-          items={items}
-          listboxId={listboxId}
-          highlightIndex={highlightIndex}
-          filter={filter}
-          onActivate={onActivate}
-          onHighlight={onHighlight}
-        />
-      ) : (
+      {results.jobs.length ? <OptionList {...options} /> : (
         <EmptyState message="No documents match. Try removing a condition." />
       )}
       {/* The search stops offering more once "the latest N" are shown. */}
@@ -297,23 +297,15 @@ export function DocumentResults({ results, summary, limit, items, listboxId, hig
 }
 
 /** find_templates: matching Templates, newest list order. */
-export function TemplateResults({ items, listboxId, highlightIndex, onActivate, onHighlight }) {
+export function TemplateResults(options) {
   return (
     <>
       <div className="palette-summary">
         <span>
-          <strong>{pluralize(items.length, "template")}</strong>
+          <strong>{pluralize(options.items.length, "template")}</strong>
         </span>
       </div>
-      {items.length ? (
-        <OptionList
-          items={items}
-          listboxId={listboxId}
-          highlightIndex={highlightIndex}
-          onActivate={onActivate}
-          onHighlight={onHighlight}
-        />
-      ) : (
+      {options.items.length ? <OptionList {...options} /> : (
         <EmptyState message="No templates match. Try another name." />
       )}
     </>

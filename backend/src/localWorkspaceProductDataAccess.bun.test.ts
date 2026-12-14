@@ -1,9 +1,6 @@
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import {
   createLocalWorkspaceProductDataAccess,
@@ -12,16 +9,10 @@ import {
 import { createLocalWorkspaceProductOperations } from "./localWorkspaceProductOperations";
 import { LocalWorkspaceProductStoreRegistryError } from "./localWorkspaceProductStoreRegistry";
 
-const fixtures: Array<{
-  stateDirectory: string;
-  registry: ReturnType<typeof createLocalWorkspaceProductStoreRegistry>;
-}> = [];
-
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-product-access-"), ["first"]);
+  const stateDirectory = await createTestProductDirectory("workspace-product-access-", ["first"]);
   const operations = createLocalWorkspaceProductOperations();
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  fixtures.push({ stateDirectory, registry });
 
   return {
     stateDirectory,
@@ -29,23 +20,6 @@ async function fixture() {
     registry,
     access: createLocalWorkspaceProductDataAccess({ operations, registry }),
   };
-}
-
-afterEach(async () => {
-  for (const { stateDirectory, registry } of fixtures.splice(0)) {
-    registry.closeAll();
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
-});
-
-function deferred() {
-  let resolve!: () => void;
-
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-
-  return { promise, resolve };
 }
 
 async function expectDeletionDrained(
@@ -84,7 +58,7 @@ test("access returns callback results and releases the store lease and admitted 
 
 test("an empty Workspace still participates in deletion", async () => {
   const { access, operations } = await fixture();
-  const finish = deferred();
+  const finish = Promise.withResolvers<void>();
   let signal!: AbortSignal;
 
   const running = access.run({ workspaceId: "absent" }, async (context) => {
@@ -134,7 +108,7 @@ test.each(["Workspace", "Document"])(
   "%s deletion cancels access but waits for callback settlement before releasing its lease",
   async (kind) => {
     const { access, operations } = await fixture();
-    const finish = deferred();
+    const finish = Promise.withResolvers<void>();
     const scope = { workspaceId: "deleting", jobId: "job" };
     let signal!: AbortSignal;
 

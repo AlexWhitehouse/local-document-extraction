@@ -1,8 +1,11 @@
 import { toast as realToast } from "sonner";
-import React, { useSyncExternalStore } from "react";
+import React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { App } from "./App.jsx";
+import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
+import { WORKSPACE_STORAGE_KEY, jsonResponse, sessionStore, spyLocalStorage } from "./test/appHarness.js";
 
 const authClientMock = {
   useSession: vi.fn(),
@@ -15,10 +18,7 @@ const authClientMock = {
   refetchSession: vi.fn(),
 };
 
-const toastMock = {
-  error: vi.fn(),
-  success: vi.fn(),
-};
+const toastMock = { error: vi.fn(), success: vi.fn() };
 
 const createAuthClient = () => ({
   useSession: authClientMock.useSession,
@@ -34,9 +34,6 @@ const createAuthClient = () => ({
   signOut: authClientMock.signOut,
 });
 
-import { App } from "./App.jsx";
-import { DEFAULT_RUNTIME_CONFIGURATION } from "./lib/runtimeConfiguration";
-
 // These existing cases exercise deployments with Google and delivered email.
 const configuration = {
   ...DEFAULT_RUNTIME_CONFIGURATION,
@@ -48,24 +45,18 @@ const configuration = {
   },
 };
 
+const googleOnly = { ...configuration, auth: { ...configuration.auth, emailPasswordEnabled: false } };
+
+const renderApp = (appConfiguration = configuration) =>
+  render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={appConfiguration} />);
+
 beforeEach(() => {
-  vi.clearAllMocks();
   authClientMock.useSession.mockReturnValue({
     data: null,
     isPending: false,
     refetch: authClientMock.refetchSession,
   });
-  window.history.replaceState(null, "", "/");
-  const storage = new Map();
-  Object.defineProperty(window, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: vi.fn((key) => storage.get(key) ?? null),
-      setItem: vi.fn((key, value) => storage.set(key, String(value))),
-      removeItem: vi.fn((key) => storage.delete(key)),
-      clear: vi.fn(() => storage.clear()),
-    },
-  });
+  spyLocalStorage();
 });
 
 // Form problems are one toast that the next problem replaces; the field itself is only outlined.
@@ -79,25 +70,11 @@ const SIGNED_IN_SESSION = {
   session: { id: "s_1" },
 };
 
-// useSession reads a store, so a test can start or end the session the way the server would.
 function installSessionStore(session) {
-  const store = { session, listeners: new Set() };
-
-  store.setSession = (next) => {
-    store.session = next;
-
-    for (const listener of store.listeners) listener();
-  };
+  const store = sessionStore(session);
 
   authClientMock.useSession.mockImplementation(() => ({
-    data: useSyncExternalStore(
-      (listener) => {
-        store.listeners.add(listener);
-
-        return () => store.listeners.delete(listener);
-      },
-      () => store.session,
-    ),
+    data: store.use(),
     isPending: false,
     refetch: authClientMock.refetchSession,
   }));
@@ -106,8 +83,7 @@ function installSessionStore(session) {
 }
 
 it("shows signed-out maintenance copy and pauses both sign-in methods", () => {
-  const shared = { createAuthClient, notifications: toastMock };
-  const { rerender } = render(<App {...shared} configuration={{ ...configuration, maintenance: true }} />);
+  const { rerender } = renderApp({ ...configuration, maintenance: true });
   const message = screen.getByText("Sign-in and account changes are paused during maintenance.");
 
   expect(message.getAttribute("role")).toBe("status");
@@ -117,7 +93,7 @@ it("shows signed-out maintenance copy and pauses both sign-in methods", () => {
 
   fireEvent.submit(form);
   expect(authClientMock.signInEmail).not.toHaveBeenCalled();
-  rerender(<App {...shared} configuration={configuration} />);
+  rerender(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
   expect(message.textContent).toBe("");
   expect(screen.getByRole("button", { name: "Sign in" }).disabled).toBe(false);
 });
@@ -134,9 +110,7 @@ describe("auth sign-in feedback", () => {
   it("keeps the app frame with a loading status while the session loads, without the sign-in form", () => {
     authClientMock.useSession.mockReturnValue({ data: null, isPending: true, refetch: authClientMock.refetchSession });
 
-    const { container } = render(
-      <App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />,
-    );
+    const { container } = renderApp();
 
     expect(container.querySelector(".app-frame")).toBeTruthy();
     expect(screen.getByText("Loading…")).toBeTruthy();
@@ -146,7 +120,7 @@ describe("auth sign-in feedback", () => {
   it("outlines empty sign-in fields and toasts the first problem", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign in" }));
 
@@ -162,7 +136,7 @@ describe("auth sign-in feedback", () => {
       error: { message: "No user exists for ada@example.com" },
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("Email"), "ada@example.com");
     await user.type(screen.getByLabelText("Password"), "wrong-password");
@@ -184,7 +158,7 @@ describe("auth sign-in feedback", () => {
       error: { message: "Email not verified" },
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("Email"), "ada@example.com");
     await user.type(screen.getByLabelText("Password"), "Password1!");
@@ -205,7 +179,7 @@ describe("auth sign-in feedback", () => {
       error: { message: "OAuth client_id is invalid" },
     });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign in with Google" }));
 
@@ -224,13 +198,7 @@ describe("auth sign-in feedback", () => {
   ])("uses a usable Google sign-in callback from %s", async (path, callbackPath) => {
     window.history.replaceState(null, "", path);
     authClientMock.signInSocial.mockResolvedValue({ error: null });
-    render(
-      <App
-        createAuthClient={createAuthClient}
-        notifications={toastMock}
-        configuration={{ ...configuration, auth: { ...configuration.auth, emailPasswordEnabled: false } }}
-      />,
-    );
+    renderApp(googleOnly);
 
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Google" }));
 
@@ -245,7 +213,7 @@ describe("auth sign-in feedback", () => {
     const user = userEvent.setup();
     authClientMock.signInEmail.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("Email"), "ada@example.com");
     await user.type(screen.getByLabelText("Password"), "valid-password{Enter}");
@@ -256,7 +224,7 @@ describe("auth sign-in feedback", () => {
   });
 
   it("renders one rich-colors Sonner toaster on the auth screen", async () => {
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
     let toastId;
     await act(async () => {
       toastId = realToast.success("Toast appearance test");
@@ -283,7 +251,7 @@ describe("auth sign-in feedback", () => {
       }),
     );
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     expect(screen.getByLabelText("Email").value).toBe("");
 
@@ -304,18 +272,18 @@ describe("auth sign-in feedback", () => {
       key === "imageextraction.workspace.v1" ? legacyValue : null,
     );
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
-    expect(window.localStorage.getItem).toHaveBeenCalledWith("documentextraction.workspace.v1");
+    expect(window.localStorage.getItem).toHaveBeenCalledWith(WORKSPACE_STORAGE_KEY);
     expect(window.localStorage.getItem).not.toHaveBeenCalledWith("imageextraction.workspace.v1");
-    expect(window.localStorage.setItem).not.toHaveBeenCalledWith("documentextraction.workspace.v1", legacyValue);
+    expect(window.localStorage.setItem).not.toHaveBeenCalledWith(WORKSPACE_STORAGE_KEY, legacyValue);
     expect(screen.getByLabelText("Email").value).toBe("");
   });
 
   it("opens Account password reset request mode from sign-in while preserving the typed email", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("Email"), "ada@example.com");
     await user.click(screen.getByRole("button", { name: "Forgot password?" }));
@@ -328,7 +296,7 @@ describe("auth sign-in feedback", () => {
   it("toasts a missing email and does not call auth when Account password reset request email is missing", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Forgot password?" }));
     await user.click(screen.getByRole("button", { name: "Send reset link" }));
@@ -341,7 +309,7 @@ describe("auth sign-in feedback", () => {
     const user = userEvent.setup();
     authClientMock.requestPasswordReset.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("Email"), "ada@example.com");
     await user.click(screen.getByRole("button", { name: "Forgot password?" }));
@@ -357,23 +325,29 @@ describe("auth sign-in feedback", () => {
     expect(screen.getByRole("status").textContent).toBe("");
   });
 
-  it("shows Account password reset recovery when the reset link has no token", async () => {
+  it("shows Account password reset recovery when the reset link has no token and requests a new link from it", async () => {
     window.history.replaceState(null, "", "/reset-password");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
-    expect(authClientMock.useSession).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Reset link is missing or invalid" })).toBeTruthy();
     expect(screen.getByText("Request a new link to continue.")).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
     expect(screen.queryByLabelText("Password")).toBeNull();
-    expect(screen.getByRole("button", { name: "Request a new reset link" })).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("button", { name: "Request a new reset link" }));
+
+    expect(authClientMock.useSession).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "Reset password" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send reset link" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByLabelText("Password")).toBeNull();
   });
 
   it("shows Account password reset recovery when Better Auth reports a token error", async () => {
     window.history.replaceState(null, "", "/reset-password?error=invalid_token");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     expect(authClientMock.useSession).not.toHaveBeenCalled();
     expect(
@@ -386,25 +360,10 @@ describe("auth sign-in feedback", () => {
     expect(screen.getByRole("button", { name: "Request a new reset link" })).toBeTruthy();
   });
 
-  it("opens Account password reset request mode from a reset link recovery state", async () => {
-    const user = userEvent.setup();
-    window.history.replaceState(null, "", "/reset-password");
-
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
-
-    await user.click(screen.getByRole("button", { name: "Request a new reset link" }));
-
-    expect(authClientMock.useSession).not.toHaveBeenCalled();
-    expect(screen.getByRole("heading", { name: "Reset password" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Send reset link" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
-    expect(screen.queryByLabelText("Password")).toBeNull();
-  });
-
   it("shows a new-password form when an Account password reset token is present", () => {
     window.history.replaceState(null, "", "/reset-password?token=abc123");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     expect(authClientMock.useSession).not.toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Set new password" })).toBeTruthy();
@@ -419,7 +378,7 @@ describe("auth sign-in feedback", () => {
     const user = userEvent.setup();
     window.history.replaceState(null, "", "/reset-password?token=abc123");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("New password"), "password");
 
@@ -440,7 +399,7 @@ describe("auth sign-in feedback", () => {
     const user = userEvent.setup();
     window.history.replaceState(null, "", "/reset-password?token=abc123");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     const newPasswordInput = screen.getByLabelText("New password");
     const confirmPasswordInput = screen.getByLabelText("Confirm new password");
@@ -463,7 +422,7 @@ describe("auth sign-in feedback", () => {
     authClientMock.resetPassword.mockResolvedValue({ error: null });
     window.history.replaceState(null, "", "/reset-password?token=abc123");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     const newPassword = screen.getByLabelText("New password");
     const confirmation = screen.getByLabelText("Confirm new password");
@@ -488,7 +447,7 @@ describe("auth sign-in feedback", () => {
     authClientMock.resetPassword.mockResolvedValue({ error: null });
     window.history.replaceState(null, "", "/reset-password?token=abc123");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.type(screen.getByLabelText("New password"), "Password1!");
     await user.type(screen.getByLabelText("Confirm new password"), "Password1!");
@@ -508,7 +467,7 @@ describe("auth sign-up password policy feedback", () => {
     const user = userEvent.setup();
     authClientMock.signUpEmail.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign up" }));
 
@@ -538,7 +497,7 @@ describe("auth sign-up password policy feedback", () => {
   it("shows password mismatch feedback until sign-up passwords match", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign up" }));
 
@@ -559,7 +518,7 @@ describe("auth sign-up password policy feedback", () => {
   it("outlines the confirm field and toasts the mismatch when sign-up is submitted", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user, { confirmPassword: "Password2!" });
     await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -572,7 +531,7 @@ describe("auth sign-up password policy feedback", () => {
   it("clears password validation state when switching auth modes while preserving identity fields", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user, { confirmPassword: "Password2!" });
     await user.tab();
@@ -598,7 +557,7 @@ describe("auth sign-up password policy feedback", () => {
     const user = userEvent.setup();
     authClientMock.signUpEmail.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user, { confirmPassword: "Password1!{Enter}" });
 
@@ -609,7 +568,7 @@ describe("auth sign-up password policy feedback", () => {
   it("shows only unmet account password policy requirements while composing a sign-up password", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign up" }));
 
@@ -635,7 +594,7 @@ describe("auth sign-up password policy feedback", () => {
   it("blocks sign-up with an unmet account password policy and toasts the problem", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user, { password: "password" });
     await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -649,7 +608,7 @@ describe("auth sign-up password policy feedback", () => {
     const password = "Strong1!" + "a".repeat(120);
     authClientMock.signUpEmail.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user);
 
@@ -674,7 +633,7 @@ describe("auth sign-up password policy feedback", () => {
   it("outlines every missing sign-up field and toasts the first", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await user.click(screen.getByRole("button", { name: "Sign up" }));
     await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -702,7 +661,7 @@ describe("auth sign-up password policy feedback", () => {
     const user = userEvent.setup();
     authClientMock.signUpEmail.mockResolvedValue({ error: { message: serverMessage } });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     await fillSignUp(user);
     await user.click(screen.getByRole("button", { name: "Create account" }));
@@ -716,20 +675,14 @@ describe("auth sign-up password policy feedback", () => {
 
 describe("deployment auth configuration", () => {
   it("hides unconfigured providers", () => {
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp(DEFAULT_RUNTIME_CONFIGURATION);
 
     expect(screen.queryByRole("button", { name: "Sign in with Google" })).toBeNull();
     expect(screen.getByText("Don't have an account?")).toBeTruthy();
   });
 
   it("shows only Google for a provider-only deployment", () => {
-    render(
-      <App
-        createAuthClient={createAuthClient}
-        notifications={toastMock}
-        configuration={{ ...configuration, auth: { ...configuration.auth, emailPasswordEnabled: false } }}
-      />,
-    );
+    renderApp(googleOnly);
     expect(screen.queryByLabelText("Email")).toBeNull();
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByRole("button", { name: "Forgot password?" })).toBeNull();
@@ -739,16 +692,10 @@ describe("deployment auth configuration", () => {
   it("explains local verification when explicitly enabled", async () => {
     const user = userEvent.setup();
     authClientMock.signUpEmail.mockResolvedValue({ data: { user: { email: "ada@example.com" } } });
-    render(
-      <App
-        createAuthClient={createAuthClient}
-        notifications={toastMock}
-        configuration={{
-          ...DEFAULT_RUNTIME_CONFIGURATION,
-          auth: { ...DEFAULT_RUNTIME_CONFIGURATION.auth, requireEmailVerification: true },
-        }}
-      />,
-    );
+    renderApp({
+      ...DEFAULT_RUNTIME_CONFIGURATION,
+      auth: { ...DEFAULT_RUNTIME_CONFIGURATION.auth, requireEmailVerification: true },
+    });
     await fillSignUp(user, { name: "Ada" });
     await user.click(screen.getByRole("button", { name: "Create account" }));
     await waitFor(() =>
@@ -762,7 +709,7 @@ describe("deployment auth configuration", () => {
   it("enters the session immediately with the default configuration", async () => {
     const user = userEvent.setup();
     authClientMock.signUpEmail.mockResolvedValue({ data: { user: { email: "ada@example.com" } } });
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} />);
+    renderApp(DEFAULT_RUNTIME_CONFIGURATION);
     await fillSignUp(user, { name: "Ada" });
     await user.click(screen.getByRole("button", { name: "Create account" }));
     expect(authClientMock.refetchSession).toHaveBeenCalledOnce();
@@ -776,7 +723,7 @@ describe("invite-only sign-up", () => {
   it("keeps sign-up for invited email addresses", async () => {
     const user = userEvent.setup();
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={inviteOnly} />);
+    renderApp(inviteOnly);
 
     expect(screen.queryByText(/registration is closed/)).toBeNull();
     expect(screen.getByText("Have an invitation?")).toBeTruthy();
@@ -787,13 +734,7 @@ describe("invite-only sign-up", () => {
   });
 
   it("explains that Google sign-in needs an invitation", () => {
-    render(
-      <App
-        createAuthClient={createAuthClient}
-        notifications={toastMock}
-        configuration={{ ...inviteOnly, auth: { ...inviteOnly.auth, emailPasswordEnabled: false } }}
-      />,
-    );
+    renderApp({ ...inviteOnly, auth: { ...inviteOnly.auth, emailPasswordEnabled: false } });
 
     expect(screen.getByText("You need an invitation to sign in. Use the Google account it was sent to.")).toBeTruthy();
     expect(screen.queryByText(/registration is closed/)).toBeNull();
@@ -805,7 +746,7 @@ describe("invite-only sign-up", () => {
   ])("explains a Google sign-in that returned with %s and clears it from the address", (error, message) => {
     window.history.replaceState(null, "", `/workspaces/ws_1?error=${error}&error_description=Server+wording`);
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={inviteOnly} />);
+    renderApp(inviteOnly);
 
     expect(toastMock.error).toHaveBeenCalledOnce();
     expect(toastMock.error).toHaveBeenCalledWith(message, expect.objectContaining({ duration: Infinity }));
@@ -821,7 +762,7 @@ describe("invite-only sign-up", () => {
       error: { code: "INVITATION_REQUIRED", message: "Server wording", status: 403 },
     });
     authClientMock.signInEmail.mockResolvedValue({ error: null });
-    authClientMock.refetchSession.mockImplementation(async () => store.setSession(SIGNED_IN_SESSION));
+    authClientMock.refetchSession.mockImplementation(async () => store.set(SIGNED_IN_SESSION));
     // The Workspace stays loading; only the toasts matter here.
     globalThis.fetch = vi.fn(() => new Promise(() => {}));
 
@@ -844,7 +785,7 @@ describe("invite-only sign-up", () => {
     window.history.replaceState(null, "", "/workspaces/ws_1/documents");
     authClientMock.signInSocial.mockResolvedValue({ error: null });
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={inviteOnly} />);
+    renderApp(inviteOnly);
     await userEvent.click(screen.getByRole("button", { name: "Sign in with Google" }));
 
     expect(authClientMock.signInSocial).toHaveBeenCalledWith(
@@ -858,16 +799,13 @@ describe("a session that ends", () => {
     const store = installSessionStore(SIGNED_IN_SESSION);
 
     // The server dropped the session (for example, access was removed); checking it again finds none.
-    authClientMock.refetchSession.mockImplementation(async () => store.setSession(null));
+    authClientMock.refetchSession.mockImplementation(async () => store.set(null));
     globalThis.fetch = vi.fn(async () =>
-      new Response(JSON.stringify({ error: { code: "session_required", message: "Sign in" } }), {
-        status: 401,
-        headers: { "Content-Type": "application/json" },
-      }),
+      jsonResponse({ error: { code: "session_required", message: "Sign in" } }, { status: 401 }),
     );
     window.history.replaceState(null, "", "/workspaces/ws_1/documents");
 
-    render(<App createAuthClient={createAuthClient} notifications={toastMock} configuration={configuration} />);
+    renderApp();
 
     expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
     expect(window.location.pathname).toBe("/");

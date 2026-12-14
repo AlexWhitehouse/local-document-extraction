@@ -53,7 +53,7 @@ showed was already saturated at about one core.
 On a matched six-vCPU benchmark, rendered extraction rose from 17.6 to 44.9
 Documents/s and split + automatic Template from 27.9 to 56.4. Scanned pages rose
 from 2.4 to 16.9 and from 2.1 to 26.5. Peak process-tree RSS fell by about a third.
-See the [Go processor README](../../../backend-go/README.md#pdfium-rendering-verification).
+See the [PDFium benchmark](../../../backend-go/OPTIMIZATION-BENCHMARKS.md#pdfium-rendering-verification).
 
 Rendered pixels differ from PDF.js output, as with any renderer change. Geometry,
 page order, annotations and form values are preserved, but extraction accuracy

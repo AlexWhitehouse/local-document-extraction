@@ -1,6 +1,7 @@
 import { buildEvaluationEvidence } from "../../../../shared/evaluationEvidence.ts";
 import { fieldIdentity } from "../../../../shared/expectedAnswers.ts";
 import { candidateAccuracy, linkAlignments, scoreCandidate, tableColumns } from "./evaluationScoring.js";
+import { documentRunnable } from "./evaluationRunState.js";
 
 // Template assistance from Evaluation results: failing fields with their verified Expected answers,
 // and before/after accuracy when an edited copy of a candidate is tested on the same documents.
@@ -145,7 +146,7 @@ export async function collectEvaluationEvidence(evaluation, candidate, label, pr
 
     for (const failure of failures) names.add(failure.field_name);
 
-    if (failures.length && (document.availability || "ok") === "ok" && (!sampleDocument || document.key === preferredDocumentKey))
+    if (failures.length && documentRunnable(document) && (!sampleDocument || document.key === preferredDocumentKey))
       sampleDocument = document;
     documents.push({ name: document.name, accuracy: accuracy || { matched: 0, total: 0 }, failures });
   }

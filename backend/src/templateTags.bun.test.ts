@@ -5,11 +5,10 @@ import { readObjectList, readObjectResponse, readTemplateCreation, readJobAdmiss
 
 import { fixtureRequestInit } from "./testing/requestFixture";
 import type { JsonValue } from "../../shared/json";
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
-import { readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeTemplateTagName, normalizeTemplateTags } from "../../shared/templateTags";
 
@@ -22,26 +21,16 @@ import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import type { LocalWorkspaceProductAnalyticsEvent } from "./localProductAnalytics";
 import { createSignedInUser } from "./testing/localAuthTestClient";
 
-const cleanups: (() => void)[] = [];
-
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-});
-
 const template = {
   name: "Invoice",
   description: "Invoice fields",
   fields: [{ name: "Total", description: "Amount due", data_type: "number" }],
 };
 
-
 const origin = "http://127.0.0.1:8787";
 
 async function temporaryDirectory() {
-  const directory = await createTestProductDirectory(join(tmpdir(), "template-tags-"));
-  cleanups.push(() => rmSync(directory, { force: true, recursive: true }));
-
-  return directory;
+  return createTestProductDirectory("template-tags-");
 }
 
 async function fixture() {
@@ -65,7 +54,6 @@ async function fixture() {
 
   const workspaceControl = createLocalWorkspaceControl(database);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
   const sourceFileStore: LocalSourceFileStore = createTestSourceStorage(stateDirectory).files;
 
   const analytics: LocalWorkspaceProductAnalyticsEvent[] = [];

@@ -8,8 +8,7 @@
     "dev": "bunx vite",
     "test": "bunx vitest run",
     "test:coverage": "bun scripts/runFrontendCoverage.js",
-    "build": "bunx vite build",
-    "preview": "bunx vite preview"
+    "build": "bunx vite build"
   },
   "dependencies": {
     "@better-auth/oauth-provider": "1.7.28",

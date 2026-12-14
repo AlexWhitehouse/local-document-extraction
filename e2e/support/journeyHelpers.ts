@@ -1,5 +1,6 @@
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 
+import type { JsonObject } from "../../shared/json";
 import type { RuntimeHarness } from "./runtimeHarnessClient";
 import { runtimeHarnessProtocol } from "./runtimeHarnessProtocol";
 
@@ -23,6 +24,19 @@ export async function submitSignUp(page: Page, harness: RuntimeHarness, account:
   await page.getByLabel("Password", { exact: true }).fill(account.password);
   await page.getByLabel("Confirm Password").fill(account.password);
   await page.getByRole("button", { name: "Create Account" }).click();
+}
+
+/** Signs up where no email verification is required, landing on the new workspace. */
+export async function signUp(page: Page, harness: RuntimeHarness, account: BrowserAccount): Promise<void> {
+  await submitSignUp(page, harness, account);
+  await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+}
+
+/** The next response to `method` on an API path. Start waiting before the action that sends the request. */
+export function apiResponse(page: Page, method: string, pathname: string) {
+  return page.waitForResponse(
+    (response) => new URL(response.url()).pathname === pathname && response.request().method() === method,
+  );
 }
 
 export async function signUpAndVerify(page: Page, harness: RuntimeHarness, account: BrowserAccount): Promise<void> {
@@ -93,4 +107,50 @@ export async function confirmInAppDialog(
 export async function chooseMoreAction(page: Page, label: string | RegExp): Promise<void> {
   await page.getByRole("button", { name: "More actions", exact: true }).click();
   await page.getByRole("menuitem", { name: label, exact: true }).click();
+}
+
+export async function openTemplateJson(page: Page) {
+  await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "View JSON" }).click();
+
+  return page.getByRole("dialog", { name: "Export or import JSON" });
+}
+
+/** Opens Templates and saves a new template under `name`. Resolves with the response that created it. */
+export async function createNamedTemplate(page: Page, name: string) {
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: /Templates/ }).click();
+  await page.getByRole("button", { name: "Create template", exact: true }).click();
+  await page.getByLabel("Template name", { exact: true }).fill(name);
+
+  return saveCreatedTemplate(page, page.getByRole("button", { name: "Save new template", exact: true }));
+}
+
+/** Opens Templates and saves a new template from its JSON. Resolves with the response that created it. */
+export async function createTemplateFromJson(page: Page, template: JsonObject) {
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: /Templates/ }).click();
+  await page.getByRole("button", { name: "Create template", exact: true }).click();
+  const json = await openTemplateJson(page);
+  await json.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(template));
+
+  return saveCreatedTemplate(page, json.getByRole("button", { name: "Save JSON", exact: true }));
+}
+
+async function saveCreatedTemplate(page: Page, save: Locator) {
+  const creation = apiResponse(page, "POST", "/v1/templates");
+  await save.click();
+  const created = await creation;
+  expect(created.status()).toBe(201);
+
+  return created;
+}
+
+export async function inviteWorkspaceMember(page: Page, email: string): Promise<void> {
+  const invite = page.getByRole("button", { name: "Invite user", exact: true });
+  const address = page.getByLabel("Invite email", { exact: true });
+
+  if (!(await address.count())) await invite.click();
+  await expect(address).toBeVisible();
+  await address.fill(email);
+  await invite.click();
+  await expect(page.getByText(`Invitation created for ${email}`, { exact: true })).toBeVisible();
 }

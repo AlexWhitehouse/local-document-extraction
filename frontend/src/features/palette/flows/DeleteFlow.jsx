@@ -6,7 +6,7 @@ import { Callout } from "../../ui/Callout.jsx";
 import { ErrorState, Skeleton } from "../../ui/States.jsx";
 import { useAsyncAction } from "../../ui/useAsyncAction";
 import { bulkLimit, capNote, searchDocuments, searchTargets } from "../paletteSearch.js";
-import { useBusyFlow, useLoad } from "../paletteState.js";
+import { useBusyFlow, useLoad } from "./flowHooks.js";
 import { FlowStep } from "./flowParts.jsx";
 
 const NAMED = 4;

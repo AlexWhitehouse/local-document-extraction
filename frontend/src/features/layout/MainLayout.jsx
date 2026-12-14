@@ -95,7 +95,7 @@ export function MainLayout({
       className="sidebar-upload-button"
       data-tour="upload-open"
       aria-disabled={isModelSetupRequired ? "true" : undefined}
-      title={isSidebarCollapsed ? undefined : isModelSetupRequired ? MODEL_SETUP_MESSAGE : undefined}
+      title={!isSidebarCollapsed && isModelSetupRequired ? MODEL_SETUP_MESSAGE : undefined}
       disabled={maintenance || isUploadDisabled}
       onClick={isModelSetupRequired ? () => onNavigate("workspace") : onUploadDocument}
     >
@@ -297,7 +297,7 @@ function useContextDrawer(hasContextList) {
 
 // Tracks the browser's network state; the banner clears as soon as the browser reports it back.
 function useOnlineStatus() {
-  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" || navigator.onLine !== false);
+  const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
 
   useEffect(() => {
     const update = () => setIsOnline(navigator.onLine !== false);

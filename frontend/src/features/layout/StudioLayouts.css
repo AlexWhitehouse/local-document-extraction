@@ -37,7 +37,6 @@
 }
 .studio-heading-actions { grid-column: 2; grid-row: 2; display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .studio-heading-actions button { height: var(--control-h-sm); white-space: nowrap; }
-.studio-page-description { grid-column: 1 / -1; grid-row: 3; margin: 0; color: var(--text-2); font-size: var(--font-size-3); line-height: 1.45; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .studio-section-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .studio-section-heading h2, .studio-main .workspace-model h2 { margin: 0; font: 500 var(--font-size-2) var(--font-mono); letter-spacing: .12em; text-transform: uppercase; color: var(--text-2); }
 .studio-section-heading p { margin: 4px 0 0; color: var(--text-2); font-size: var(--font-size-3); }
@@ -78,7 +77,6 @@ button.studio-text-button.studio-destructive { color: var(--tone-danger-text); }
 .studio-main .workspace-model { border: 0; background: transparent; margin: 0; padding: 0; overflow: visible; }
 .studio-main .workspace-model-header { padding: 0; margin-bottom: 12px; }
 .studio-main .workspace-model-title { gap: 12px; }
-.studio-main .workspace-model-status { border: 0; padding: 0; font: var(--font-size-2) var(--font-mono); }
 .studio-main .workspace-model-header p { margin: 4px 0 0; font-size: var(--font-size-3); }
 .studio-main .workspace-model-body, .studio-main .workspace-model-member { padding: 0; border: 0; background: transparent; }
 .studio-main .workspace-model-body > form, .studio-main .workspace-model fieldset { gap: 14px; }

@@ -1,47 +1,20 @@
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
+import { createOwnerWorkspace } from "./testing/localAuthTestClient";
+import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry } from "./testing/productDatabaseFixture";
 import { createLocalApplication } from "./testing/productRuntimeFixture";
 import { jsonPath, jsonText } from "./testing/jsonFixture";
-import { readObjectResponse, readUserResponse, readJobAdmission } from "./testing/responseFixture";
+import { readObjectResponse, readJobAdmission } from "./testing/responseFixture";
 
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { createLocalAuth } from "./localAuth";
-import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 import { readModelCallUsage } from "./consumer/modelUsage";
 
 test("individual job reads use validators and hydrate results only for changed completed jobs", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-conditional-poll-"));
-  const controlDatabase = testProductDatabase(stateDirectory);
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: controlDatabase.pool,
-    mailSink: { capture: async () => undefined },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(controlDatabase);
-
-  const signUp = await auth.handler(
-    new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Poll User", email: "poll@example.com", password: "Strong1!" }),
-    }),
-  );
-
-  const user = await readUserResponse(signUp);
-  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
+  const { stateDirectory, auth, workspaceControl, user, workspace } = await createOwnerWorkspace("document-extraction-conditional-poll-", "Poll User", "poll@example.com");
   await workspaceControl.completeStarterTemplateBootstrap({ workspaceId: workspace.id });
   await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.id })).api_key;
   const setupStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
   await setupStore.createTemplate({
     templateId: "tpl_poll",
@@ -112,16 +85,9 @@ test("individual job reads use validators and hydrate results only for changed c
         jobId: "job_poll",
         attempt: 1,
         claimedAt: "2026-08-16T12:02:00.000Z",
+        model: { modelName: "prototype/model", route: "prototype", configurationRevision: 1 },
       }),
     ).not.toBeNull();
-    expect(
-      await lease.store.recordExtractionJobModel({
-        jobId: "job_poll",
-        attempt: 1,
-        modelName: "prototype/model",
-        route: "prototype",
-      }),
-    ).toBe(true);
     expect(
       await lease.store.completeExtractionJob({
         jobId: "job_poll",
@@ -204,7 +170,6 @@ test("individual job reads use validators and hydrate results only for changed c
     expect(unauthorized.status).toBe(401);
   } finally {
     registry.closeAll();
-    await rm(stateDirectory, { recursive: true, force: true });
   }
 
   function instrumentedStore(store: LocalWorkspaceProductStore): LocalWorkspaceProductStore {
@@ -221,60 +186,34 @@ test("individual job reads use validators and hydrate results only for changed c
 });
 
 test("accepted submissions direct clients to the job resource and initial delay", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submission-location-"));
-  const controlDatabase = testProductDatabase(stateDirectory);
+  const { stateDirectory, auth, workspaceControl, user, workspace } = await createOwnerWorkspace("document-extraction-submission-location-", "Submit User", "submit@example.com");
+  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.id })).api_key;
+  const application = createLocalApplication({ auth, stateDirectory, workspaceControl });
 
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: controlDatabase.pool,
-    mailSink: { capture: async () => undefined },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(controlDatabase);
-
-  const signUp = await auth.handler(
-    new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "Submit User", email: "submit@example.com", password: "Strong1!" }),
+  const templates = await application(
+    new Request("http://127.0.0.1:8787/v1/templates", {
+      headers: { authorization: `Bearer ${apiKey}` },
     }),
   );
 
-  const user = await readUserResponse(signUp);
-  const workspace = (await workspaceControl.listAcceptedWorkspaces({ userId: user.user.id, userName: user.user.name }))[0]!;
-  await configureTestWorkspace({ stateDirectory, workspaceId: workspace.id });
-  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: user.user.id })).api_key;
-  const application = createLocalApplication({ auth, stateDirectory, workspaceControl });
+  const templateId = jsonText(jsonPath(await readObjectResponse(templates), "templates", 0, "id"));
+  const form = new FormData();
+  form.append("template_id", templateId);
+  form.append("document", new File([new Uint8Array([137, 80, 78, 71])], "poll.png", { type: "image/png" }));
 
-  try {
-    const templates = await application(
-      new Request("http://127.0.0.1:8787/v1/templates", {
-        headers: { authorization: `Bearer ${apiKey}` },
-      }),
-    );
+  const response = await application(
+    new Request("http://127.0.0.1:8787/v1/extract", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}` },
+      body: form,
+    }),
+  );
 
-    const templateId = jsonText(jsonPath(await readObjectResponse(templates), "templates", 0, "id"));
-    const form = new FormData();
-    form.append("template_id", templateId);
-    form.append("document", new File([new Uint8Array([137, 80, 78, 71])], "poll.png", { type: "image/png" }));
-
-    const response = await application(
-      new Request("http://127.0.0.1:8787/v1/extract", {
-        method: "POST",
-        headers: { authorization: `Bearer ${apiKey}` },
-        body: form,
-      }),
-    );
-
-    const queued = await readJobAdmission(response);
-    expect(queued).toHaveProperty("job_id");
-    expect(response.status).toBe(202);
-    expect(response.headers.get("location")).toBe(`/v1/jobs/${queued.job_id}`);
-    expect(response.headers.get("retry-after")).toBe("2");
-    expect(response.headers.get("cache-control")).toBe("no-store");
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  const queued = await readJobAdmission(response);
+  expect(queued).toHaveProperty("job_id");
+  expect(response.status).toBe(202);
+  expect(response.headers.get("location")).toBe(`/v1/jobs/${queued.job_id}`);
+  expect(response.headers.get("retry-after")).toBe("2");
+  expect(response.headers.get("cache-control")).toBe("no-store");
 });

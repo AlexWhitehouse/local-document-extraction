@@ -10,11 +10,7 @@ import { buildTextJobExport, readJobExportFormat } from "./jobExportFormats";
 import { errorResponse, HttpError, httpErrorResponse, ifNoneMatchIncludes, routeNotFound } from "./lib/http";
 import { newId, nowIso } from "./lib/ids";
 import { materializePdfPages, PdfPageSelectionError, validatePdfPageSelection } from "./lib/pdfPageOperations";
-import {
-  InvalidPdfSourceFileError,
-  PdfSourceFileCapacityError,
-  PdfSourceFileLimitError,
-} from "./lib/sourceFilePageCount";
+import { InvalidPdfSourceFileError, PdfSourceFileCapacityError, PdfSourceFileLimitError } from "./lib/pdfProcessPool";
 import { parseJsonBody } from "./lib/validation";
 import { commitDelegatedProductMutation } from "./localActor";
 import { assertKnownDocumentRequestBodyLength } from "./localDocumentBodyLimit";
@@ -145,69 +141,63 @@ export async function handleTemplateRequest({
   templateId: string;
 }): Promise<Response> {
   return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
-    try {
-      if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
+    if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
 
-      if (templateId && request.method === "GET") {
-        const template = await store.getTemplate(templateId);
+    if (templateId && request.method === "GET") {
+      const template = await store.getTemplate(templateId);
 
-        if (!template) throw templateNotFound();
+      if (!template) throw templateNotFound();
 
-        return Response.json(template);
-      }
-
-      if (templateId && request.method === "PATCH") {
-        const patch = parseJsonBody(await request.text());
-        await assertAuthorized();
-
-        const updated = await updateWorkspaceTemplate(store, templateId, patch);
-
-        if (!updated) throw templateNotFound();
-        productAnalytics?.record({
-          type: "template_updated",
-          workspaceId: workspace.id,
-          templateId: updated.template_id,
-          templateVersion: updated.version,
-          status: updated.status,
-          fieldCount: (await store.getTemplate(templateId))?.fields.length ?? 0,
-        });
-
-        return Response.json(updated);
-      }
-
-      if (templateId && request.method === "DELETE") {
-        if (!await store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
-
-        return new Response(null, { status: 204 });
-      }
-
-      if (!templateId && request.method === "GET") {
-        return Response.json({ templates: await store.listTemplates() });
-      }
-
-      if (!templateId && request.method === "POST") {
-        const payload = parseJsonBody(await request.text());
-        await assertAuthorized();
-
-        const created = await createWorkspaceTemplate(store, payload);
-
-        productAnalytics?.record({
-          type: "template_created",
-          workspaceId: workspace.id,
-          templateId: created.template_id,
-          templateVersion: created.version,
-          status: created.status,
-          fieldCount: (await store.getTemplate(created.template_id))?.fields.length ?? 0,
-        });
-
-        return Response.json(created, { status: 201 });
-      }
-
-      return routeNotFound();
-    } catch (error) {
-      if (error instanceof HttpError) return httpErrorResponse(error);
-      throw error;
+      return Response.json(template);
     }
+
+    if (templateId && request.method === "PATCH") {
+      const patch = parseJsonBody(await request.text());
+      await assertAuthorized();
+
+      const updated = await updateWorkspaceTemplate(store, templateId, patch);
+
+      productAnalytics?.record({
+        type: "template_updated",
+        workspaceId: workspace.id,
+        templateId: updated.template_id,
+        templateVersion: updated.version,
+        status: updated.status,
+        fieldCount: (await store.getTemplate(templateId))?.fields.length ?? 0,
+      });
+
+      return Response.json(updated);
+    }
+
+    if (templateId && request.method === "DELETE") {
+      if (!await store.deleteTemplate({ templateId, deletedAt: nowIso() })) throw templateNotFound();
+
+      return new Response(null, { status: 204 });
+    }
+
+    if (!templateId && request.method === "GET") {
+      return Response.json({ templates: await store.listTemplates() });
+    }
+
+    if (!templateId && request.method === "POST") {
+      const payload = parseJsonBody(await request.text());
+      await assertAuthorized();
+
+      const created = await createWorkspaceTemplate(store, payload);
+
+      productAnalytics?.record({
+        type: "template_created",
+        workspaceId: workspace.id,
+        templateId: created.template_id,
+        templateVersion: created.version,
+        status: created.status,
+        fieldCount: (await store.getTemplate(created.template_id))?.fields.length ?? 0,
+      });
+
+      return Response.json(created, { status: 201 });
+    }
+
+    return routeNotFound();
   });
 }
 
@@ -251,8 +241,6 @@ export async function handleTemplateTagRequest({
       return routeNotFound();
     } catch (error) {
       if (error instanceof TemplateTagNameConflictError) return errorResponse(409, "tag_name_conflict", error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
@@ -680,8 +668,6 @@ export async function handleDocumentDeletion({
       if (documentDeletionStarted) operations.failDocumentDeletion({ workspaceId, jobId });
 
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
@@ -712,21 +698,10 @@ export async function handleLocalJobRead({
         const { searchParams } = new URL(request.url);
         const search = (searchParams.get("search") || "").trim().toLowerCase();
 
-        const filters = normalizeJobFilters({
-          dateFrom: searchParams.get("date_from"),
-          dateTo: searchParams.get("date_to"),
-          model: searchParams.get("model"),
-        });
-
+        const filters = normalizeJobFilters(searchParams);
         const groupPackets = searchParams.get("group_packets") === "true";
-
-        const cursor = decodeJobCursor({
-          cursor: searchParams.get("cursor"),
-          filters,
-          search,
-          groupPackets,
-          secret: jobCursorSecret,
-        });
+        const binding = { filters, search, groupPackets, secret: jobCursorSecret };
+        const cursor = decodeJobCursor(searchParams.get("cursor"), binding);
 
         if (groupPackets) {
           const page = await productStore.readDocumentPage({ search, ...filters, cursor, pageSize: jobPageSize });
@@ -736,16 +711,7 @@ export async function handleLocalJobRead({
               jobs: page.jobs.map((summary) => ({ ...summary, results: [] })),
               packets: page.packets.map(publicDocumentPacket),
               ...page.counts,
-              next_cursor: page.next
-                ? encodeJobCursor({
-                    createdAt: page.next.createdAt,
-                    jobId: page.next.entryId,
-                    filters,
-                    search,
-                    groupPackets,
-                    secret: jobCursorSecret,
-                  })
-                : null,
+              next_cursor: page.next ? encodeJobCursor(page.next.createdAt, page.next.entryId, binding) : null,
               has_more: page.next !== null,
             },
             { headers: { "cache-control": "private, no-store" } },
@@ -760,16 +726,7 @@ export async function handleLocalJobRead({
         return Response.json({
           jobs: jobs.map((job) => ({ ...job, results: [] })),
           ...await productStore.getExtractionJobCounts(),
-          next_cursor:
-            hasMore && finalJob
-              ? encodeJobCursor({
-                  createdAt: finalJob.created_at,
-                  filters,
-                  jobId: finalJob.job_id,
-                  search,
-                  secret: jobCursorSecret,
-                })
-              : null,
+          next_cursor: hasMore && finalJob ? encodeJobCursor(finalJob.created_at, finalJob.job_id, binding) : null,
           has_more: hasMore,
         });
       }
@@ -795,8 +752,6 @@ export async function handleLocalJobRead({
       );
     } catch (error) {
       if (error instanceof LocalWorkspaceOperationError) return errorResponse(409, error.code, error.message);
-
-      if (error instanceof HttpError) return httpErrorResponse(error);
       throw error;
     }
   });
@@ -1007,28 +962,20 @@ function validateJobExportPayload(input: JsonValue | undefined): string[] {
 
 type JobFilters = { dateFrom: string; dateTo: string; model: string };
 
-function normalizeJobFilters({
-  dateFrom,
-  dateTo,
-  model,
-}: {
-  dateFrom: string | null;
-  dateTo: string | null;
-  model: string | null;
-}): JobFilters {
-  const normalizedDateFrom = normalizeJobFilterDate(dateFrom, "date_from");
-  const normalizedDateTo = normalizeJobFilterDate(dateTo, "date_to");
-  const normalizedModel = (model || "").trim();
+function normalizeJobFilters(params: URLSearchParams): JobFilters {
+  const dateFrom = normalizeJobFilterDate(params.get("date_from"), "date_from");
+  const dateTo = normalizeJobFilterDate(params.get("date_to"), "date_to");
+  const model = (params.get("model") || "").trim();
 
-  if (normalizedModel.length > 255) {
+  if (model.length > 255) {
     throw new HttpError(400, "invalid_job_filters", "model must be 255 characters or fewer");
   }
 
-  if (normalizedDateFrom && normalizedDateTo && normalizedDateFrom > normalizedDateTo) {
+  if (dateFrom && dateTo && dateFrom > dateTo) {
     throw new HttpError(400, "invalid_job_filters", "date_from must be on or before date_to");
   }
 
-  return { dateFrom: normalizedDateFrom, dateTo: normalizedDateTo, model: normalizedModel };
+  return { dateFrom, dateTo, model };
 }
 
 function normalizeJobFilterDate(value: string | null, parameterName: string): string {
@@ -1049,21 +996,14 @@ function normalizeJobFilterDate(value: string | null, parameterName: string): st
   return normalized;
 }
 
-function encodeJobCursor({
-  createdAt,
-  filters,
-  jobId,
-  search,
-  groupPackets = false,
-  secret,
-}: {
-  createdAt: string;
+type JobCursorBinding = {
   filters: JobFilters;
-  jobId: string;
   search: string;
-  groupPackets?: boolean;
+  groupPackets: boolean;
   secret: Uint8Array;
-}): string {
+};
+
+function encodeJobCursor(createdAt: string, jobId: string, { filters, search, groupPackets, secret }: JobCursorBinding) {
   const payload = Buffer.from(
     JSON.stringify({
       created_at: createdAt,
@@ -1083,19 +1023,7 @@ function encodeJobCursor({
 }
 
 /** Cursors are signed and bound to the filters they were issued for. */
-function decodeJobCursor({
-  cursor,
-  filters,
-  search,
-  groupPackets = false,
-  secret,
-}: {
-  cursor: string | null;
-  filters: JobFilters;
-  search: string;
-  groupPackets?: boolean;
-  secret: Uint8Array;
-}): { createdAt: string; jobId: string } | null {
+function decodeJobCursor(cursor: string | null, { filters, search, groupPackets, secret }: JobCursorBinding) {
   if (!cursor) return null;
   const invalid = () => new HttpError(400, "invalid_cursor", "Job cursor is invalid or does not match these filters");
   const [payload, signature, ...extra] = cursor.split(".");

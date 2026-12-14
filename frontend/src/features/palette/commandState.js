@@ -1,3 +1,5 @@
+import { truncate } from "../../lib/text.js";
+
 /**
  * What one reading of a command has found so far. The interpretation stages share it: each reads the
  * segments and records labels, notes and terms here.
@@ -59,4 +61,20 @@ export function createInterpretState({ lexicon, today, segments, guarded, scoped
     guarded,
     scoped,
   };
+}
+
+/**
+ * Notes a choice the reading made that the user may want to change, which leaves the reading incomplete.
+ * With `alternatives`, the note offers the other fields the phrase could mean.
+ * @param {InterpretState} state
+ * @param {string} text
+ * @param {Array<{ template_id: string, field_id: string }>} [alternatives]
+ */
+export function noteChoice(state, text, alternatives) {
+  state.incomplete = true;
+  state.notes.push(
+    alternatives
+      ? { kind: "ambiguous_field", text: truncate(text, 300), alternatives: alternatives.slice(0, 5) }
+      : { kind: "unrecognised", text: truncate(text, 300) },
+  );
 }

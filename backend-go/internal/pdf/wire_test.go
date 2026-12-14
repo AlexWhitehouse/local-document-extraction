@@ -32,7 +32,7 @@ type wireResponse struct {
 func readWireFixture(t *testing.T) (fixture struct {
 	Requests struct {
 		Path struct {
-			Metadata   map[string]string
+			Metadata   map[string]any
 			SourcePath string
 			FramesHex  string
 		}
@@ -128,7 +128,7 @@ func TestPDFPoolMetadataLimitIncludesSourcePath(t *testing.T) {
 				`{"operation":%q,"padding":%q,"source_path":%q}`, boundary.Operation, padding+tc.suffix, boundary.SourcePath)
 			request := append(encoded, 0, 0, 0, 0)
 			pool := wireTestPool(t, request, wireResponse{FramesHex: "0000000000"})
-			metadata := map[string]string{"operation": boundary.Operation, "padding": padding + tc.suffix}
+			metadata := map[string]any{"operation": boundary.Operation, "padding": padding + tc.suffix}
 			_, err := runPDFTestOperation(t, context.Background(), pool, boundary.SourcePath, t.TempDir(), metadata)
 			var message string
 			if err != nil {
@@ -162,7 +162,7 @@ func wireTestPool(t *testing.T, request []byte, response wireResponse) *Pool {
 	return pool
 }
 
-func runPDFTestOperation(t *testing.T, ctx context.Context, pool *Pool, source, dir string, metadata map[string]string) ([]string, error) {
+func runPDFTestOperation(t *testing.T, ctx context.Context, pool *Pool, source, dir string, metadata map[string]any) ([]string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

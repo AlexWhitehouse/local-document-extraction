@@ -64,8 +64,8 @@ async function fixture({
   shared.cleanup.defer(store.release);
 
   if (sequential) {
-    const configuration = (await store.store.getModelConfiguration())!;
-    await store.store.putModelConfiguration({
+    const configuration = (await store.store.readModelConfiguration())!;
+    await store.store.postgresModelConfiguration.put({
       expectedRevision: configuration.revision,
       configuration: { ...configuration, sequential_calls: true },
       updatedAt: new Date().toISOString(),

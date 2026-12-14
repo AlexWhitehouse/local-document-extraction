@@ -1,19 +1,11 @@
+import { templateControllerProps as propsFor } from "../../lib/testing/templates.js";
+import { deferred } from "../../test/appHarness.js";
 import React from "react";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { useTemplateController } from "./useTemplateController.js";
 import { TemplatePage } from "./TemplatePage.jsx";
 import { TemplateEditorModal } from "./TemplateEditorModal.jsx";
-
-const propsFor = (request) => ({
-  request,
-  workspaceId: "workspace_a",
-  sessionId: "session_a",
-  hasApiAccess: true,
-  activePage: "templates",
-  showActionToast: vi.fn(),
-  onActivePageChange: vi.fn(),
-});
 
 const addVat = {
   id: "vat",
@@ -38,16 +30,6 @@ const answer = (options, groups = [addVat]) => ({
   groups,
 });
 
-const deferred = () => {
-  let resolve;
-
-  const promise = new Promise((yes) => {
-    resolve = yes;
-  });
-
-  return { resolve, promise };
-};
-
 const open = (result) => {
   act(() => result.current.templatePage.onOpenAssistant());
   act(() => result.current.templatePage.assistant.onInstructionsChange("Add VAT rate to each line item"));
@@ -56,8 +38,6 @@ const open = (result) => {
 const submit = (result) => act(() => result.current.templatePage.assistant.onSubmit());
 
 const noAssist = async () => ({ templates: [] });
-
-afterEach(cleanup);
 
 describe("Template assistance", () => {
   it("opens and edits without model calls, then applies only focused raw changes once and saves them", async () => {

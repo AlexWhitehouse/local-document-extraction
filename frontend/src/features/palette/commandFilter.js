@@ -1,6 +1,8 @@
 import { groupMembers, isConditionGroup, isCostTerm, SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
-import { segmentTemplate, templateName } from "./commandEntities.js";
-import { clip, significantWords, truncate } from "./commandText.js";
+import { templateName } from "./commandEntities.js";
+import { segmentTemplate } from "./commandLexicon.js";
+import { noteChoice } from "./commandState.js";
+import { clip, significantWords } from "./commandText.js";
 
 /**
  * Builds the document filter from the terms a command named: joins them with "and" and "or" the way the
@@ -186,10 +188,7 @@ export function buildFilter(state, action, subjects, conditions) {
   const filter = {};
 
   /** @param {string} text */
-  const cut = (text) => {
-    state.incomplete = true;
-    state.notes.push({ kind: "unrecognised", text: truncate(text, 300) });
-  };
+  const cut = (text) => noteChoice(state, text);
 
   if (state.terms.length > SEARCH_LIMITS.conditions) cut(`Only the first ${SEARCH_LIMITS.conditions} conditions are used.`);
 

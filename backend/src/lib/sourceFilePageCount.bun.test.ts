@@ -158,7 +158,7 @@ describe("PDF inspection process lifecycle", () => {
       clearTimeout(timer);
     }
 
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+    expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
     await expect(counter.count(metadataPdf([]))).resolves.toBe(1);
   });
 
@@ -167,14 +167,14 @@ describe("PDF inspection process lifecycle", () => {
     const controller = new AbortController();
     const running = counter.count(metadataPdf([]));
     const queued = counter.count(metadataPdf([]), controller.signal);
-    expect(counter.snapshot()).toMatchObject({ active: 1, queued: 1 });
+    expect(counter.diagnostics()).toMatchObject({ active: 1, queued: 1 });
     const overflow = counter.count(metadataPdf([])).catch((error) => error);
     const cancellation = queued.catch((error) => error);
     controller.abort();
     expect(await overflow).toMatchObject({ code: "pdf_validation_capacity_unavailable" });
     expect(await cancellation).toMatchObject({ name: "AbortError" });
     await expect(running).resolves.toBe(1);
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+    expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
     await expect(counter.count(metadataPdf([]))).resolves.toBe(1);
   });
 
@@ -183,7 +183,7 @@ describe("PDF inspection process lifecycle", () => {
     const running = counter.count(metadataPdf([]));
     await expect(counter.count(metadataPdf([]))).rejects.toMatchObject({ code: "pdf_validation_capacity_unavailable" });
     await expect(running).resolves.toBe(1);
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+    expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
   });
 
   it("bounds aggregate retained source bytes before copying or spawning", async () => {
@@ -197,11 +197,11 @@ describe("PDF inspection process lifecycle", () => {
     expect(await overflow).toMatchObject({ code: "pdf_validation_capacity_unavailable" });
     expect(await active).toMatchObject({ name: "AbortError" });
     expect(await queued).toMatchObject({ name: "AbortError" });
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+    expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
     await expect(counter.count(new Uint8Array(32 * 1024 * 1024 + 1))).rejects.toMatchObject({
       code: "pdf_source_file_limit_exceeded",
     });
-    expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+    expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
   });
 
   it("releases capacity and drains the queue after a spawn failure", async () => {
@@ -219,7 +219,7 @@ describe("PDF inspection process lifecycle", () => {
         message: "PDF Source file could not be read",
       });
       await expect(queued).resolves.toBe(1);
-      expect(counter.snapshot()).toEqual({ active: 0, queued: 0, reservedBytes: 0 });
+      expect(counter.diagnostics()).toMatchObject({ active: 0, queued: 0, reservedBytes: 0 });
     } finally {
       spawn.mockRestore();
     }

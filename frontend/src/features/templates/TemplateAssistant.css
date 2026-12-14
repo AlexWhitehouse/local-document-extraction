@@ -53,7 +53,6 @@
 .template-assistant-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 18px; }
 .template-assistant-foot { display: grid; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--rule); background: var(--pane-nav); }
 .template-assistant-foot-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.template-assistant-foot-hint { margin: 0; text-align: right; color: var(--text-3); font-size: var(--font-size-2); }
 
 .template-assistant-stack { display: grid; gap: 14px; }
 @media (prefers-reduced-motion: no-preference) {
@@ -110,7 +109,6 @@ button.template-assistant-suggestion.selected { border-color: var(--tone-success
 .template-assistant-sent ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: var(--font-size-3); color: var(--text-1); }
 .template-assistant-sent li strong { display: inline-block; min-width: 96px; color: var(--text-3); font: var(--font-size-2) var(--font-mono); letter-spacing: .04em; font-weight: 400; }
 
-
 .template-assistant-recap { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 10px; background: var(--pane-main); border: 1px solid var(--rule); }
 .template-assistant-recap p { margin: 3px 0 0; font-size: var(--font-size-4); color: var(--text-0); }
 .template-assistant-recap p.template-assistant-muted { font-size: var(--font-size-2); color: var(--text-3); }
@@ -143,7 +141,7 @@ button.template-assistant-suggestion.selected { border-color: var(--tone-success
 .template-assistant-diff tbody th, .template-assistant-diff td { padding: 5px 6px; border-bottom: 1px solid var(--rule); vertical-align: top; text-align: left; overflow-wrap: anywhere; line-height: 1.45; }
 .template-assistant-diff tbody th { padding-left: 0; font-weight: 500; color: var(--text-1); }
 .template-assistant-diff tbody th span { display: block; }
-.template-assistant-diff tbody th em { display: block; font-style: normal; color: var(--text-3); font: var(--font-size-1) var(--font-mono); margin-top: 1px; }
+.template-assistant-diff tbody th em { display: block; color: var(--text-3); font: var(--font-size-1) var(--font-mono); margin-top: 1px; }
 .template-assistant-diff del { text-decoration: none; color: var(--tone-danger-text); background: var(--tone-danger-bg-subtle); padding: 0 2px; }
 .template-assistant-diff ins { text-decoration: none; color: var(--tone-success-text); background: var(--tone-success-bg); padding: 0 2px; }
 .template-assistant-diff-row.remove td.after .template-assistant-empty { color: var(--tone-danger-text); }

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { startLocalScheduledTasks } from "./localScheduledTasks";
-import { bindPostgresWorkspace, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresCostProjectionSweep, processPostgresCostUpdates } from "./postgresCostProjection";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
@@ -141,8 +141,8 @@ test("each sweep gives every dirty Workspace one batch and reports lock contenti
   const locked = Promise.withResolvers<void>();
 
   // Another transaction holds Workspace a's projection lock, as a deletion retaining cost history would.
-  const holder = bindPostgresWorkspace(database.pool, "a").transaction(async (client) => {
-    await processPostgresCostUpdates(postgresDatabase(client), 1, 10_000);
+  const holder = bindPostgresWorkspace(database.pool, "a").transaction(async (db) => {
+    await processPostgresCostUpdates(db, 1, 10_000);
     locked.resolve();
     await held.promise;
   });
@@ -262,8 +262,8 @@ test("fifty uploads sharing one hour update their buckets with one read and one 
       })));
     }
 
-    const observed = await workspace.transaction(async (client) => {
-      const { db, counts } = observedDatabase(postgresDatabase(client));
+    const observed = await workspace.transaction(async (transaction) => {
+      const { db, counts } = observedDatabase(transaction);
       expect(await processPostgresCostUpdates(db, 50, 60_000)).toBe(false);
 
       return counts;
@@ -298,8 +298,8 @@ test("batched bucket deltas match upload snapshots through failures, rollback an
   await database.admin.run("DROP TRIGGER reject_cost_projection ON cost_uploads");
   await addReceipts(database, "a", [{ id: "r3", owner: "job-0001", amount: 0.2 }]);
   const before = await storedBuckets(database, "a");
-  await expect(workspace.transaction(async (client) => {
-    await processPostgresCostUpdates(postgresDatabase(client), 50, 60_000);
+  await expect(workspace.transaction(async (db) => {
+    await processPostgresCostUpdates(db, 50, 60_000);
     throw new Error("Fixture rollback");
   })).rejects.toThrow("Fixture rollback");
   expect(await storedBuckets(database, "a")).toEqual(before);
@@ -309,8 +309,8 @@ test("batched bucket deltas match upload snapshots through failures, rollback an
   await addReceipts(database, "a", [{ id: "r4", owner: "job-0003", amount: 0.3 }]);
   let raced = false;
 
-  await workspace.transaction(async (client) => {
-    const { db } = observedDatabase(postgresDatabase(client), async (sql, parameters) => {
+  await workspace.transaction(async (transaction) => {
+    const { db } = observedDatabase(transaction, async (sql, parameters) => {
       if (raced || !sql.startsWith("DELETE FROM cost_dirty") || parameters[0] !== "job-0003") return;
       raced = true;
       await addReceipts(database, "a", [{ id: "r5", owner: "job-0003", amount: 0.4 }]);
@@ -323,7 +323,7 @@ test("batched bucket deltas match upload snapshots through failures, rollback an
   expect(await dirtyCounts(database)).toEqual({ a: 1 });
   await expectBucketsMatchUploads(database, "a");
 
-  await workspace.transaction((client) => processPostgresCostUpdates(postgresDatabase(client), 50, 60_000));
+  await workspace.transaction((db) => processPostgresCostUpdates(db, 50, 60_000));
   expect(await dirtyCounts(database)).toEqual({});
   await expectBucketsMatchUploads(database, "a");
   expect((await storedBuckets(database, "a")).get("2026-01-01T00")?.costs.total.amount).toBeCloseTo(0.1 + 0.1 + 0.2 + 0.1 + 0.3 + 0.4, 12);

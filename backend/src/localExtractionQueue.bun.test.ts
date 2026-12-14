@@ -2,6 +2,14 @@ import { expect, test } from "bun:test";
 
 import { createLocalExtractionQueue } from "./localExtractionQueue";
 import { readLocalConfiguration } from "./localConfiguration";
+import { createWaitFor } from "./testing/waitFor";
+
+const waitFor = createWaitFor({
+  attempts: 100,
+  intervalMs: 1,
+  syncProbe: true,
+  timeoutMessage: () => "Timed out waiting for queue state",
+});
 
 test("the local extraction queue notifies asynchronous handlers without delaying submission scheduling", async () => {
   const queue = createLocalExtractionQueue();
@@ -279,31 +287,6 @@ test("gateway eligibility keeps serial waiters out of global permits and lets an
   for (const release of releases) release();
   await closing;
 });
-
-test("drained Workspaces request targeted durable refill", async () => {
-  const refilled: string[] = [];
-
-  const queue = createLocalExtractionQueue({
-    onWorkspaceIdle: (id) => {
-      refilled.push(id);
-    },
-  });
-
-  queue.subscribe(async () => {});
-  await queue.schedule(job("one", "workspace_a"));
-  await waitFor(() => refilled.length > 0);
-  expect(refilled).toEqual(["workspace_a"]);
-  await queue.close();
-});
-
-async function waitFor(condition: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (condition()) return;
-    await Bun.sleep(1);
-  }
-
-  throw new Error("Timed out waiting for queue state");
-}
 
 test("deferred retries admitted in any order become ready in due order, ties first-come", async () => {
   let clock = Date.parse("2026-07-10T20:00:00.000Z");

@@ -4,7 +4,7 @@ import { isJsonObject } from "../../../../shared/json.ts";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ModalDialog } from "../layout/ModalDialog.jsx";
 import { ScrollArea } from "../layout/ScrollArea.jsx";
-import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
+import { closeWithUnsavedChanges } from "../../lib/unsavedChanges.js";
 import { useUnsavedGuard } from "../../lib/unsavedChanges.js";
 import { getDataTypeLabel } from "../templates/templateFields.js";
 import {
@@ -73,7 +73,6 @@ export function ReferenceModal({
   previousField = row.field,
   schemas = [{ field: row.field, label: "Template" }],
   onSave,
-  onSaveField,
   onRemoveVerification,
   onClose,
 }) {
@@ -107,12 +106,8 @@ export function ReferenceModal({
         drafts.current.set(schema, draft);
         setSchema(index);
       }}
-      onSave={(answer) => (onSaveField ? onSaveField(answer, field) : onSave(answer))}
-      onRemoveVerification={
-        initial.verified
-          ? () => (onRemoveVerification ? onRemoveVerification() : onSave({ ...initial, verified: false }))
-          : null
-      }
+      onSave={(answer) => onSave(answer, field)}
+      onRemoveVerification={initial.verified ? onRemoveVerification : null}
       onClose={onClose}
     />
   );
@@ -169,9 +164,7 @@ function ReferenceEditor({
   }, [dirty, schema, onDirtyChange]);
 
   // Cancel and × ask before discarding edits; Escape and the backdrop are handled by ModalDialog.
-  async function requestClose() {
-    if (!isDirty || (await confirmDialog(DISCARD_CHANGES))) onClose();
-  }
+  const requestClose = () => closeWithUnsavedChanges(isDirty, onClose);
 
   const changeCell = (key, answer) => {
     clearError();

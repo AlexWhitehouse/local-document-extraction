@@ -10,7 +10,6 @@ import {
   usesCost,
   type DocumentSearchFilter,
   type SearchCondition,
-  type SearchCapabilities,
   type SearchCatalog,
 } from "../../shared/documentSearch";
 import { formatUsd, type ProcessingCosts } from "../../shared/processingCosts";
@@ -21,30 +20,26 @@ import { withAuthorizedProductStore, type ProductServices } from "./localProduct
 import type { CostSearchMatch, JobSearchCursor } from "./jobSearchQuery";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalLiveUpdateHub } from "./localLiveUpdateHub";
-import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 
 const noStore = { "cache-control": "private, no-store" };
 
 const RETRY_LIMIT = 500;
 
 /** The Workspace's search catalogue, with whether a model can interpret requests and what the caller may search by. */
-async function buildSearchCatalog(
-  store: Pick<LocalWorkspaceProductStoreHandle, "getSearchCatalog" | "readModelConfiguration">,
-  capabilities: SearchCapabilities,
-): Promise<SearchCatalog> {
-  return {
-    ...await store.getSearchCatalog(),
-    interpretation: (await store.readModelConfiguration())
-      ? { available: true }
-      : { available: false, reason: "model_not_configured" },
-    capabilities,
-  };
-}
-
 export async function handleSearchCatalog({ product, request }: { product: ProductServices; request: Request }) {
-  return await withAuthorizedProductStore(product, request, async ({ store, canReadCosts }) =>
-    Response.json(await buildSearchCatalog(store, { cost: await canReadCosts() }), { headers: noStore }),
-  );
+  return await withAuthorizedProductStore(product, request, async ({ store, canReadCosts }) => {
+    const cost = await canReadCosts();
+
+    const catalog: SearchCatalog = {
+      ...await store.getSearchCatalog(),
+      interpretation: (await store.readModelConfiguration())
+        ? { available: true }
+        : { available: false, reason: "model_not_configured" },
+      capabilities: { cost },
+    };
+
+    return Response.json(catalog, { headers: noStore });
+  });
 }
 
 /** The cost match shows the same total as the document's own page and the Costs page. */

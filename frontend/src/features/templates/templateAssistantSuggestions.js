@@ -6,7 +6,7 @@ import {
   isTableType,
   templateIdentity,
 } from "../../../../shared/templateVocabulary.ts";
-import { pluralize } from "../../lib/text.js";
+import { pluralize, truncate } from "../../lib/text.js";
 import { weakResultFields } from "../documents/templateImprovement.js";
 
 const named = (field) => String(field?.name || "").trim();
@@ -17,14 +17,14 @@ const quoted = (names) => {
   return names.length > shown.length ? `${shown.join(", ")} and ${names.length - shown.length} more` : shown.join(", ");
 };
 
-const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+export const jobName = (job) => job.original_filename || job.job_id;
 
 // Evidence suggestions name fields the user chose, so long names are shortened rather than dropped.
 const evidenceSuggestion = (id, names, what, reason, request) => ({
   id,
-  label: clip(names.length === 1 ? `Improve “${names[0]}”` : `Improve the ${names.length} ${what} fields`, SUGGESTION_LIMITS.labelCharacters),
-  reason: clip(reason, SUGGESTION_LIMITS.reasonCharacters),
-  request: clip(request, SUGGESTION_LIMITS.requestCharacters),
+  label: truncate(names.length === 1 ? `Improve “${names[0]}”` : `Improve the ${names.length} ${what} fields`, SUGGESTION_LIMITS.labelCharacters),
+  reason: truncate(reason, SUGGESTION_LIMITS.reasonCharacters),
+  request: truncate(request, SUGGESTION_LIMITS.requestCharacters),
 });
 
 /**
@@ -93,7 +93,7 @@ export function suggestTemplateRequests({ draft, issues, job, evaluation }) {
       field?.data_type === "date" && named(field) && !/day|dd|mm|month|yyyy|iso.?8601/i.test(field.description || ""),
   );
 
-  const evidenceName = job ? job.original_filename || job.job_id : null;
+  const evidenceName = job ? jobName(job) : null;
   const weak = job ? weakResultFields(job.results) : [];
 
   const failing = evaluation

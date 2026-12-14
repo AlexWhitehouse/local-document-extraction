@@ -1,5 +1,6 @@
 import { isJsonObject, parseJson } from "../../../shared/json.ts";
 import { createByteBoundedCache } from "./byteBoundedCache";
+import { normalizeId } from "./text.js";
 
 export const COMPLETED_DOCUMENT_CACHE_STORAGE_KEY = "documentextraction.completedDocuments.v1";
 
@@ -136,8 +137,4 @@ function loadCache(storage, maxBytes) {
   } catch {
     return {};
   }
-}
-
-function normalizeId(value) {
-  return String(value || "").trim();
 }

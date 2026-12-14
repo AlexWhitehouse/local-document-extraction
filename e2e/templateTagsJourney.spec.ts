@@ -1,28 +1,14 @@
 import { isJsonObject, isNumber, isString, parseJson } from "../shared/json";
 import { expect, test } from "@playwright/test";
-import { submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, signUp, createNamedTemplate } from "./support/journeyHelpers";
 import { startRuntimeHarness } from "./support/runtimeHarnessClient";
 
 test("manage shared template tags in the frontend without creating field versions", async ({ page }, testInfo) => {
   const harness = await startRuntimeHarness();
 
   try {
-    await submitSignUp(page, harness, { name: "Tag Editor", email: "tag-editor@example.test", password: "Strong1!" });
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
-    await page
-      .getByRole("navigation", { name: "Main navigation" })
-      .getByRole("link", { name: /Templates/ })
-      .click();
-    await page.getByRole("button", { name: "Create template", exact: true }).click();
-    await page.getByLabel("Template name", { exact: true }).fill("Tagged invoice");
-
-    const creation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
-
-    await page.getByRole("button", { name: "Save new template", exact: true }).click();
-    const created = await creation;
-    expect(created.status()).toBe(201);
+    await signUp(page, harness, { name: "Tag Editor", email: "tag-editor@example.test", password: "Strong1!" });
+    const created = await createNamedTemplate(page, "Tagged invoice");
     const { template_id: firstId } = await created.json();
     const headers = { "x-workspace-id": created.request().headers()["x-workspace-id"] };
 
@@ -50,9 +36,7 @@ test("manage shared template tags in the frontend without creating field version
     };
 
     const saveChanges = async (id: string) => {
-      const response = page.waitForResponse(
-        (value) => new URL(value.url()).pathname === `/v1/templates/${id}` && value.request().method() === "PATCH",
-      );
+      const response = apiResponse(page, "PATCH", `/v1/templates/${id}`);
 
       await page.getByRole("button", { name: "Save changes", exact: true }).click();
       expect((await response).status()).toBe(200);
@@ -98,9 +82,7 @@ test("manage shared template tags in the frontend without creating field version
     await dropdown.getByRole("checkbox", { name: "invoice", exact: true }).check();
     await closeTags();
 
-    const secondCreation = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
+    const secondCreation = apiResponse(page, "POST", "/v1/templates");
 
     await page.getByRole("button", { name: "Save new template", exact: true }).click();
     const secondCreated = await secondCreation;

@@ -3,13 +3,10 @@ import "./Tabs.css";
 
 // Roving focus for a row of options: Arrow keys move, Home/End jump. Returns the
 // index to focus, or -1 when the key isn't handled.
-function nextIndex(key, index, count, orientation = "horizontal") {
-  const forward = orientation === "vertical" ? "ArrowDown" : "ArrowRight";
-  const backward = orientation === "vertical" ? "ArrowUp" : "ArrowLeft";
+function nextIndex(key, index, count) {
+  if (key === "ArrowRight") return (index + 1) % count;
 
-  if (key === forward) return (index + 1) % count;
-
-  if (key === backward) return (index - 1 + count) % count;
+  if (key === "ArrowLeft") return (index - 1 + count) % count;
 
   if (key === "Home") return 0;
 
@@ -104,17 +101,13 @@ export function Tabs({ label, items, value, onChange, variant = "underline", idP
 }
 
 // A single choice among a few options, as a radio group.
-export function Segmented({ label, items, value, onChange, size = "md", className, children }) {
+export function Segmented({ label, items, value, onChange, className, children }) {
   const { refs, onKeyDown, selectedIndex } = useRovingKeys(items, value, onChange);
   // With nothing selected, the first option takes focus.
   const focusIndex = Math.max(0, selectedIndex);
 
   return (
-    <div
-      className={["segmented", size === "sm" && "segmented-sm", className].filter(Boolean).join(" ")}
-      role="radiogroup"
-      aria-label={label}
-    >
+    <div className={["segmented", className].filter(Boolean).join(" ")} role="radiogroup" aria-label={label}>
       {items.map((item, index) => {
         const selected = index === selectedIndex;
 

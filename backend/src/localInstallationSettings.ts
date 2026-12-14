@@ -109,7 +109,9 @@ async function readSettings(database: PostgresDatabase, lock = false) {
   return { stored, ciphertext };
 }
 
-function knownSettings({ stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>, environment: NodeJS.ProcessEnv) {
+type StoredSettings = Awaited<ReturnType<typeof readSettings>>;
+
+function knownSettings({ stored, ciphertext }: StoredSettings, environment: NodeJS.ProcessEnv) {
   const settings: Record<string, string> = {};
 
   for (const [name, value] of Object.entries(stored)) {
@@ -134,10 +136,7 @@ function knownSettings({ stored, ciphertext }: Awaited<ReturnType<typeof readSet
   return settings;
 }
 
-function sealProviderSettings(
-  { stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>,
-  environment: NodeJS.ProcessEnv,
-) {
+function sealProviderSettings({ stored, ciphertext }: StoredSettings, environment: NodeJS.ProcessEnv) {
   const vault = installationSettingsVault(environment);
 
   for (const name of providerSecretNames) {
@@ -154,7 +153,7 @@ function sealProviderSettings(
   }
 }
 
-function updateSettings(database: PostgresDatabase, { stored, ciphertext }: Awaited<ReturnType<typeof readSettings>>) {
+function updateSettings(database: PostgresDatabase, { stored, ciphertext }: StoredSettings) {
   return database.run(`UPDATE installation_settings SET settings = $1, provider_secrets_ciphertext = $2
     WHERE id = 1 AND (settings, provider_secrets_ciphertext) IS DISTINCT FROM ($1::jsonb, $2::jsonb)`,
   JSON.stringify(stored), JSON.stringify(ciphertext));
@@ -173,7 +172,6 @@ export async function migrateInstallationProviderSettings(database: PostgresData
 
   sealProviderSettings(settings, environment);
   await updateSettings(database, settings);
-
 }
 
 function installationEnvironment(machineEnvironment: NodeJS.ProcessEnv, settings: Record<string, string>) {

@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { isJsonArray, isJsonObject, isString, parseJson } from "../shared/json";
 import { readLocalConfiguration, type S3SourceStorageConfiguration } from "../backend/src/localConfiguration";
+import { renderInstallerConfiguration, writePrivateFile } from "../backend/src/localConfigurationFile";
 import { readInstallationConfiguration, setInstallationSettings } from "../backend/src/localInstallationSettings";
 import { addressWithPort, detectedMachineAddress, interfaceAddresses, localMachineAddress } from "../backend/src/machineAddresses";
 import { ensureServicesCa } from "../backend/src/managedServiceCertificates";
@@ -14,8 +15,8 @@ import { rebindManagedSourceEndpoint } from "../backend/src/localSourceObjectMan
 import { sourceObjectDestination } from "../backend/src/s3SourceObjectStore";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
 import { issueMachineJoin, revokeMachineJoin } from "../backend/src/postgresMachineJoins";
-import { applicationEnvironment, parseInstallation, runServiceCommand, startInstallation, stopApplication, stopInstallation, writePrivateFile, type Installation } from "./manageInstallation";
-import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
+import { applicationEnvironment, parseInstallation, runServiceCommand, startInstallation, stopApplication, stopInstallation, type Installation } from "./manageInstallation";
+import { createSetupTerminal } from "./installerConfiguration";
 import { joinPeerAddress, writeJoinFile } from "./machineJoinBundle";
 import { withLocalJoinBundle } from "./machineJoinListener";
 import { waitForMachineAdmission } from "./machineJoinTransport";

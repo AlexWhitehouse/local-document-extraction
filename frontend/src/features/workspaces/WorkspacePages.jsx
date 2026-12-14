@@ -32,74 +32,72 @@ export function WorkspaceInvitationPage({
   const actionsDisabled = isAcceptingWorkspaceInvitation || isDecliningWorkspaceInvitation || !isPending;
 
   return (
-    <>
-      <section className="content-grid invitation-detail-grid">
-        <article className="workspace-card invitation-detail-card">
-          <div className="workspace-head">
-            <h2>Pending invitation</h2>
+    <section className="content-grid invitation-detail-grid">
+      <article className="workspace-card invitation-detail-card">
+        <div className="workspace-head">
+          <h2>Pending invitation</h2>
+        </div>
+
+        <dl className="invitation-detail-list">
+          <div>
+            <dt>Workspace</dt>
+            <dd>{invitation.workspaceName}</dd>
           </div>
-
-          <dl className="invitation-detail-list">
-            <div>
-              <dt>Workspace</dt>
-              <dd>{invitation.workspaceName}</dd>
-            </div>
-            <div>
-              <dt>Invited email</dt>
-              <dd>{invitation.email || "—"}</dd>
-            </div>
-            <div>
-              <dt>Offered role</dt>
-              <dd>
-                <Badge tone="info">{formatRoleLabel(invitation.role)}</Badge>
-              </dd>
-            </div>
-            <div>
-              <dt>Status</dt>
-              <dd>{formatRoleLabel(invitation.status)}</dd>
-            </div>
-            <div>
-              <dt>Inviter</dt>
-              <dd>{invitation.inviter || "—"}</dd>
-            </div>
-            <div>
-              <dt>Invited</dt>
-              <dd>{formatTimestamp(invitation.invitedAt)}</dd>
-            </div>
-            <div>
-              <dt>Expires</dt>
-              <dd>{formatTimestamp(invitation.expiresAt)}</dd>
-            </div>
-          </dl>
-
-          <Callout tone="warning" className="invitation-locked-panel" title="No workspace access yet">
-            Accept the invitation to access this workspace.
-          </Callout>
-
-          <div className="actions invitation-actions">
-            <Button
-              pending={isAcceptingWorkspaceInvitation}
-              pendingLabel="Accepting…"
-              disabled={actionsDisabled}
-              requiresWrite
-              onClick={onAcceptInvitation}
-            >
-              Accept invitation
-            </Button>
-            <Button
-              variant="secondary"
-              pending={isDecliningWorkspaceInvitation}
-              pendingLabel="Declining…"
-              disabled={actionsDisabled}
-              requiresWrite
-              onClick={onDeclineInvitation}
-            >
-              Decline invitation
-            </Button>
+          <div>
+            <dt>Invited email</dt>
+            <dd>{invitation.email || "—"}</dd>
           </div>
-        </article>
-      </section>
-    </>
+          <div>
+            <dt>Offered role</dt>
+            <dd>
+              <Badge tone="info">{formatRoleLabel(invitation.role)}</Badge>
+            </dd>
+          </div>
+          <div>
+            <dt>Status</dt>
+            <dd>{formatRoleLabel(invitation.status)}</dd>
+          </div>
+          <div>
+            <dt>Inviter</dt>
+            <dd>{invitation.inviter || "—"}</dd>
+          </div>
+          <div>
+            <dt>Invited</dt>
+            <dd>{formatDate(invitation.invitedAt, { time: true })}</dd>
+          </div>
+          <div>
+            <dt>Expires</dt>
+            <dd>{formatDate(invitation.expiresAt, { time: true })}</dd>
+          </div>
+        </dl>
+
+        <Callout tone="warning" className="invitation-locked-panel" title="No workspace access yet">
+          Accept the invitation to access this workspace.
+        </Callout>
+
+        <div className="actions invitation-actions">
+          <Button
+            pending={isAcceptingWorkspaceInvitation}
+            pendingLabel="Accepting…"
+            disabled={actionsDisabled}
+            requiresWrite
+            onClick={onAcceptInvitation}
+          >
+            Accept invitation
+          </Button>
+          <Button
+            variant="secondary"
+            pending={isDecliningWorkspaceInvitation}
+            pendingLabel="Declining…"
+            disabled={actionsDisabled}
+            requiresWrite
+            onClick={onDeclineInvitation}
+          >
+            Decline invitation
+          </Button>
+        </div>
+      </article>
+    </section>
   );
 }
 
@@ -308,24 +306,16 @@ export function AcceptedWorkspacePage({
               </Callout>
             ) : null}
           </section>
-          {sourceRetention ? (
-            <WorkspaceSourceRetention
-              controller={sourceRetention}
-              canAddBucket={sourceStorage?.canManage === true && sourceStorage.record?.overrides_enabled === true}
-            />
-          ) : null}
-          {sourceStorage?.canManage ? (
-            <WorkspaceSourceStorage key={modelConfigurationKey} controller={sourceStorage} />
-          ) : null}
+          <WorkspaceSourceRetention
+            controller={sourceRetention}
+            canAddBucket={sourceStorage.canManage === true && sourceStorage.record?.overrides_enabled === true}
+          />
+          {sourceStorage.canManage ? <WorkspaceSourceStorage key={modelConfigurationKey} controller={sourceStorage} /> : null}
         </section>
-        {modelConfiguration || processingSettings ? (
-          <div className="studio-workspace-model-settings">
-            {modelConfiguration ? (
-              <WorkspaceModelConfiguration key={modelConfigurationKey} controller={modelConfiguration} />
-            ) : null}
-            {processingSettings ? <WorkspaceDocumentProcessingSettings controller={processingSettings} /> : null}
-          </div>
-        ) : null}
+        <div className="studio-workspace-model-settings">
+          <WorkspaceModelConfiguration key={modelConfigurationKey} controller={modelConfiguration} />
+          <WorkspaceDocumentProcessingSettings controller={processingSettings} />
+        </div>
       </div>
       <section className="studio-workspace-users">
         <div className="studio-section-heading">
@@ -392,7 +382,7 @@ export function AcceptedWorkspacePage({
                   </div>
                   <div className="studio-user-role">
                     <span>{formatRoleLabel(user.role)}</span>
-                    {user.created_at ? <small>Joined {formatJoinedAt(user.created_at)}</small> : null}
+                    {user.created_at ? <small>Joined {formatDate(user.created_at)}</small> : null}
                   </div>
                   {canShowWorkspaceUserAction(user) ? (
                     <IconButton
@@ -548,8 +538,8 @@ function PendingInvitationRow({ invitation, now, isResending, resendBusy, onCopy
       <td>{formatRoleLabel(invitation.role)}</td>
       <td>{email.expired ? <Badge tone="warning">Expired</Badge> : <Badge>Pending</Badge>}</td>
       <td>{String(invitation.inviter_display || invitation.inviter_name || invitation.inviter_email || "—")}</td>
-      <td>{formatJoinedAt(invitation.created_at)}</td>
-      <td>{formatJoinedAt(invitation.expires_at)}</td>
+      <td>{formatDate(invitation.created_at)}</td>
+      <td>{formatDate(invitation.expires_at)}</td>
       <td className="table-actions">
         <div className="studio-invitation-actions">
           {email.inviteUrl ? (
@@ -613,32 +603,14 @@ function formatShortDateTime(time, now) {
   return `${date.toLocaleDateString(undefined, { day: "numeric", month: "short" })}, ${clock}`;
 }
 
-function formatJoinedAt(value) {
-  if (!value) {
-    return "—";
-  }
+function formatDate(value, { time = false } = {}) {
+  if (!value) return "—";
 
   const date = new Date(value);
 
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
-  }
+  if (Number.isNaN(date.getTime())) return String(value);
 
-  return date.toLocaleDateString();
-}
-
-function formatTimestamp(value) {
-  if (!value) {
-    return "—";
-  }
-
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
-  }
-
-  return date.toLocaleString();
+  return time ? date.toLocaleString() : date.toLocaleDateString();
 }
 
 function WorkspaceInviteForm({ disabled, email, isInviting, role, onEmailChange, onRoleChange, onSubmit }) {
@@ -701,19 +673,8 @@ function WorkspaceInviteForm({ disabled, email, isInviting, role, onEmailChange,
   );
 }
 
-export function WorkspaceUserActionModal({ target, options, onClose, onApplyAction }) {
-  if (!target) {
-    return null;
-  }
-
-  return (
-    <WorkspaceUserActionDialog
-      target={target}
-      options={options}
-      onClose={onClose}
-      onApplyAction={onApplyAction}
-    />
-  );
+export function WorkspaceUserActionModal(props) {
+  return props.target ? <WorkspaceUserActionDialog {...props} /> : null;
 }
 
 // Mounted only while a target is selected, so pending state resets each time the modal opens.
@@ -740,11 +701,9 @@ function WorkspaceUserActionDialog({ target, options, onClose, onApplyAction }) 
   }
 
   async function confirmAction(action) {
-    const confirmation = WORKSPACE_USER_CONFIRMATIONS[action];
-
     // The request runs inside the confirmation, so failures stay inline there.
     const applied = await confirmDialog({
-      ...confirmation.dialog(displayName),
+      ...WORKSPACE_USER_CONFIRMATIONS[action](displayName),
       action: () => onApplyAction(action, { inline: true }),
     });
 
@@ -800,30 +759,24 @@ const WORKSPACE_USER_ACTION_LABELS = {
 };
 
 const WORKSPACE_USER_CONFIRMATIONS = {
-  remove_user: {
-    dialog: (name) => ({
-      title: `Remove ${name} from this workspace?`,
-      confirmLabel: `Remove ${name}`,
-      pendingLabel: "Removing…",
-      tone: "danger",
-    }),
-  },
-  make_member: {
-    dialog: (name) => ({
-      title: `Make ${name} a member?`,
-      body: "They'll keep access but can no longer manage members or workspace settings.",
-      confirmLabel: "Make member",
-      pendingLabel: "Making member…",
-      tone: "default",
-    }),
-  },
-  make_owner: {
-    dialog: (name) => ({
-      title: `Make ${name} the owner?`,
-      body: "You'll become an admin and can't undo this yourself.",
-      confirmLabel: "Make owner",
-      pendingLabel: "Transferring…",
-      tone: "danger",
-    }),
-  },
+  remove_user: (name) => ({
+    title: `Remove ${name} from this workspace?`,
+    confirmLabel: `Remove ${name}`,
+    pendingLabel: "Removing…",
+    tone: "danger",
+  }),
+  make_member: (name) => ({
+    title: `Make ${name} a member?`,
+    body: "They'll keep access but can no longer manage members or workspace settings.",
+    confirmLabel: "Make member",
+    pendingLabel: "Making member…",
+    tone: "default",
+  }),
+  make_owner: (name) => ({
+    title: `Make ${name} the owner?`,
+    body: "You'll become an admin and can't undo this yourself.",
+    confirmLabel: "Make owner",
+    pendingLabel: "Transferring…",
+    tone: "danger",
+  }),
 };

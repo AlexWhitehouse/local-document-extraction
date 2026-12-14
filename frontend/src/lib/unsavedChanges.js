@@ -25,6 +25,10 @@ export function hasUnsavedEdits() {
   return dirtyEditors.size > 0;
 }
 
+export async function closeWithUnsavedChanges(isDirty, onClose) {
+  if (!isDirty || (await confirmDialog(DISCARD_CHANGES))) onClose();
+}
+
 export function unsavedEditLabels() {
   return [...dirtyEditors.values()].map((editor) => editor.label);
 }

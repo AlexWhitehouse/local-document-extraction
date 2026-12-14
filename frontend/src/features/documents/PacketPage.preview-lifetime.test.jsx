@@ -18,7 +18,8 @@ function Harness({ request, replaceAdapter, sessionId = "session", workspaceId =
   const stableAdapter = useMemo(() => createDocumentRequestAdapter({ request }), [request]);
   // App can replace its request adapter during a render without changing Workspace or session.
   const requests = replaceAdapter ? createDocumentRequestAdapter({ request }) : stableAdapter;
-  const controller = usePacketController({ requests, sessionId, workspaceId, enabled });
+  const listing = { packets: [packet], loading: false, refresh: () => request("/jobs?group_packets=true") };
+  const controller = usePacketController({ requests, sessionId, workspaceId, enabled, listing });
 
   return (
     <>
@@ -40,7 +41,7 @@ function createRequests() {
       });
     }
 
-    if (path === "/packets") return { packets: [packet] };
+    if (path === "/jobs?group_packets=true") return { jobs: [], packets: [packet] };
 
     if (path === `/packets/${packet.packet_id}`) return { ...packet };
     throw new Error(`Unexpected request ${path}`);
@@ -67,7 +68,7 @@ describe("Packet preview request lifetime", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(6000);
       });
-      expect(request.mock.calls.filter(([path]) => path === "/packets")).toHaveLength(2);
+      expect(request.mock.calls.filter(([path]) => path === "/jobs?group_packets=true")).toHaveLength(1);
       expect(previews).toHaveLength(1);
       expect(previews[0].signal.aborted).toBe(false);
     });

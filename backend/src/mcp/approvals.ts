@@ -5,7 +5,6 @@ import { nowIso } from "../lib/ids";
 import { isJsonObject, parseJson, type JsonObject } from "../../../shared/json";
 import { evaluateWorkspaceMemberAction } from "../../../shared/workspaceMemberPolicy";
 import { handleDocumentDeletion } from "../localProductHttp";
-import type { ProductServices } from "../localProductHttpAccess";
 import { handleDocumentProcessingRequest } from "../localDocumentProcessingHttp";
 import { handleWorkspaceModelConfiguration } from "../workspaceModelConfigurationHttp";
 import type { WorkspaceDocumentProcessingSettings } from "../workspaceDocumentProcessing";
@@ -15,7 +14,7 @@ import type { LocalSession } from "../localAuth";
 import { boundLocalApiBody } from "../localApiBodyLimit";
 import { assertMcpBrowserSession, mcpClient } from "./management";
 import { mcpInputHash, type McpOperation } from "./operations";
-import { registerMcpTool, toolResult, type McpToolContext } from "./tools";
+import { delegatedProduct, registerMcpTool, toolResult, type McpToolContext } from "./tools";
 import type { McpScope } from "./scopes";
 
 const id = z.string().min(1).max(200);
@@ -228,10 +227,6 @@ export async function approvalResponse(response: Response): Promise<JsonObject> 
   return parsed;
 }
 
-function delegatedProduct(context: McpToolContext, scope: McpScope): ProductServices {
-  return { ...context.product, delegation: { actor: context.actor, grants: context.authorization.grants, scope } };
-}
-
 async function execute(context: McpToolContext, operation: McpOperation, action: Action, session: LocalSession, secret?: string): Promise<{ result: JsonObject; secret?: string }> {
   const { actor, product, operations } = context;
   const scope = policies[action.action].scope;
@@ -249,16 +244,13 @@ async function execute(context: McpToolContext, operation: McpOperation, action:
   };
 
   const target = delegatedProduct(context, scope);
+  target.delegation.assertCurrent = assertCommit;
 
-  if (target.delegation) {
-    target.delegation.assertCurrent = assertCommit;
+  const receiptResult = action.action === "document.delete" ? { deleted: true, job_id: action.document_id }
+    : action.action === "packet.delete" ? { deleted: true, packet_id: action.packet_id }
+    : { ok: true, management_url: context.url(`/workspaces/${workspaceId}`) };
 
-    const receiptResult = action.action === "document.delete" ? { deleted: true, job_id: action.document_id }
-      : action.action === "packet.delete" ? { deleted: true, packet_id: action.packet_id }
-      : { ok: true, management_url: context.url(`/workspaces/${workspaceId}`) };
-
-    target.delegation.receipt = { id: operation.id, inputHash: operation.input_hash, result: receiptResult };
-  }
+  target.delegation.receipt = { id: operation.id, inputHash: operation.input_hash, result: receiptResult };
 
   const controlMutation = (work: () => Promise<JsonObject>) => operations.transaction(async () => {
     await assertCommit();
@@ -460,7 +452,6 @@ export async function handleMcpApproval(request: Request, session: LocalSession,
   await assertAction(context, action);
 
   if (operation.status === "executing" || operation.status === "failed") {
-    await assertAction(context, action);
     const recovered = await context.withStore(policy.scope, (store) => store.getMcpOperationReceipt(operation.id));
 
     if (recovered) await context.operations.recover(context.actor, operation.id, recovered);

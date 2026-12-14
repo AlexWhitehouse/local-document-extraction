@@ -5,7 +5,7 @@ import "./ActionMenu.css";
 
 // An icon button that opens a small menu of actions. The menu is fixed to the trigger,
 // so it is not clipped by scrolling lists. Escape and outside clicks close it.
-export function ActionMenu({ label, icon, items, disabled = false, size = "sm", className }) {
+export function ActionMenu({ label, icon, items, size = "sm" }) {
   const maintenance = useMaintenance();
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
@@ -86,8 +86,6 @@ export function ActionMenu({ label, icon, items, disabled = false, size = "sm", 
         label={label}
         icon={icon}
         size={size}
-        className={className}
-        disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}

@@ -1,6 +1,5 @@
-import { matchAt } from "./commandText.js";
+import { matchAt, phraseKey } from "./commandText.js";
 import { ACTION_BY_VERB, PAGE_BY_WORD, RESERVED_VALUES, STOP_WORDS } from "./commandVocabulary.js";
-import { phraseKey } from "./phraseKey.js";
 
 /**
  * The workspace catalogue as phrases the lexer can look up: Template names and their short forms, field
@@ -382,4 +381,20 @@ export function workspaceIndex(workspaces) {
 /** @param {string} key a phrase key such as "the invoice template" */
 export function templateNameKey(key) {
   return key.replace(/^the /, "").replace(/ templates?$/, "");
+}
+
+/**
+ * The ID of the Template a subject or Template phrase names, if any.
+ * @param {{ type: string, text: string }} segment
+ * @param {Lexicon} lexicon
+ * @returns {string|null}
+ */
+export function segmentTemplate(segment, lexicon) {
+  const key = phraseKey(segment.text);
+
+  if (segment.type === "subject") return lexicon.subjects.get(key)?.template?.id ?? null;
+
+  if (segment.type === "template") return lexicon.templateNames.get(templateNameKey(key))?.id ?? null;
+
+  return null;
 }

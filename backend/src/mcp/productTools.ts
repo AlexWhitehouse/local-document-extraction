@@ -5,7 +5,7 @@ import { HttpError } from "../lib/http";
 import { newId, nowIso } from "../lib/ids";
 import { normalizeTemplateTagName } from "../../../shared/templateTags";
 import { createWorkspaceTemplate, updateWorkspaceTemplate } from "../workspaceTemplateOperations";
-import { findMcpSubmissionResult, registerMcpTool, toolResult, type McpToolContext } from "./tools";
+import { delegatedProduct, findMcpSubmissionResult, registerMcpTool, toolResult, type McpToolContext } from "./tools";
 import type { McpScope } from "./scopes";
 import type { LocalWorkspaceProductStoreHandle } from "../localWorkspaceProductStoreRegistry";
 import { createWorkspaceCredentialVault, publicModelConfiguration } from "../workspaceModelConfiguration";
@@ -207,7 +207,7 @@ export async function registerMcpProductTools(server: McpServer, context: McpToo
       });
 
       return approvalResponse(await context.runtime.admission.run(request, () => handleDocumentProcessingRequest({
-        product: { ...context.product, delegation: { actor: context.actor, grants: context.authorization.grants, scope: "documents:review" } },
+        product: delegatedProduct(context, "documents:review"),
         request, scheduleQueuedJob: context.runtime.scheduleQueuedJob, liveUpdateHub: context.runtime.liveUpdateHub,
       })));
     }, true);

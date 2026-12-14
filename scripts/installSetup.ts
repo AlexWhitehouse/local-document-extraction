@@ -1,12 +1,12 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { machineConfigurationEnvironment } from "../backend/src/localConfiguration";
+import { renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import {
   collectDataConfiguration,
   collectInstallerConfiguration,
   createSetupTerminal,
   generateInstallationSecrets,
-  renderInstallerConfiguration,
   shouldPromptForConfiguration,
 } from "./installerConfiguration";
 import { collectSourceRetentionSetting } from "./sourceStorageSetup";

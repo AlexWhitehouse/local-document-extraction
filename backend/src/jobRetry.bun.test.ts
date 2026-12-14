@@ -1,40 +1,10 @@
+import { at, extractingPacket, finishJob, packetFixture } from "./testing/packetFixture";
 import { testProductDatabase, testProductQueries, type TestProductLocation } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import { type LocalWorkspaceProductStore, createLocalWorkspaceProductStoreRegistry } from "./testing/productDatabaseFixture";
 import { createLocalSourceFileRetention } from "./testing/productRuntimeFixture";
-import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const cleanup: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-});
-
-const at = (minute: number) => `2026-10-02T12:${String(minute).padStart(2, "0")}:00.000Z`;
-
-async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-job-retry-"), ["workspace"]);
-  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace" });
-
-  cleanup.push(async () => {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  });
-  await store.createTemplate({
-    templateId: "invoice",
-    name: "Invoice",
-    description: null,
-    fields: [{ id: "total", name: "Total", description: "Amount due", data_type: "number" }],
-    createdAt: at(0),
-  });
-
-  return { store, stateDirectory, path: { stateDirectory, workspaceId: "workspace" } };
-}
 
 async function failedJob(store: LocalWorkspaceProductStore, jobId: string, retainedObjectKey?: string) {
   const job: Parameters<LocalWorkspaceProductStore["createQueuedExtractionJob"]>[0] = {
@@ -60,53 +30,6 @@ async function cleanSource(store: LocalWorkspaceProductStore, jobId: string) {
   await store.markSourceFileCleaned({ ...claim, retainedObjectKey: null });
 }
 
-/** A packet with one materialized, queued child per page. */
-async function extractingPacket(store: LocalWorkspaceProductStore, pages: number) {
-  const selectedPages = Array.from({ length: pages }, (_, index) => index + 1);
-
-  await store.createDocumentPacket({
-    packetId: "packet",
-    templateId: "invoice",
-    templateVersion: 1,
-    templateTags: [],
-    selectedPages,
-    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
-    sourceFileKey: "packet/source.pdf",
-    sourceMimeType: "application/pdf",
-    sourceName: "Packet.pdf",
-    sourceFilePageCount: pages,
-    submittedAt: at(0),
-  });
-  await store.claimPacketRound({ packetId: "packet", updatedAt: at(1), configurationSnapshot: testModelSnapshot });
-
-  const accepted = (await store.acceptDocumentPacketPlan({
-    packetId: "packet",
-    revision: 1,
-    expectedRound: 1,
-    groups: selectedPages.map((page) => [page]),
-    exclusions: [],
-    updatedAt: at(1),
-  }))!;
-
-  const children = accepted.child_slots.map((slot) => slot.job_id);
-
-  for (const jobId of children)
-    await store.materializePacketChild({ packetId: "packet", jobId, sourceFileKey: `${jobId}/source.pdf`, sourceFilePageCount: 1, updatedAt: at(2) });
-
-  await store.finishPacketMaterialization({ packetId: "packet", updatedAt: at(2) });
-
-  return children;
-}
-
-async function finish(store: LocalWorkspaceProductStore, jobId: string, attempt: number, outcome: "completed" | "failed", minute: number) {
-  await store.claimExtractionJobForProcessing({ jobId, attempt, claimedAt: at(minute) });
-
-  if (outcome === "failed")
-    return await store.failExtractionJob({ jobId, attempt, failedAt: at(minute), errorCode: "model_error", errorMessage: "Rejected" });
-
-  return await store.completeExtractionJob({ jobId, attempt, completedAt: at(minute), modelName: "model", route: "test", results: [] });
-}
-
 async function packetStatus(path: TestProductLocation) {
   const database = testProductQueries(path);
 
@@ -114,7 +37,7 @@ async function packetStatus(path: TestProductLocation) {
 }
 
 test("bulk retry updates the batch in one statement and preserves request order", async () => {
-  const { store, stateDirectory } = await harness();
+  const { store, stateDirectory } = await packetFixture();
   const { admin } = testProductDatabase(stateDirectory);
   const jobIds = Array.from({ length: 12 }, (_, index) => `batch-${index}`);
 
@@ -143,7 +66,7 @@ test("bulk retry updates the batch in one statement and preserves request order"
 });
 
 test("bulk retry replays the whole database transaction after deadlock and serialization failures", async () => {
-  const { store, stateDirectory } = await harness();
+  const { store, stateDirectory } = await packetFixture();
   const { admin } = testProductDatabase(stateDirectory);
   await failedJob(store, "retry-first");
   await failedJob(store, "retry-last");
@@ -167,7 +90,7 @@ test("bulk retry replays the whole database transaction after deadlock and seria
 });
 
 test("a failed job whose local original was removed is skipped unless a retained copy exists", async () => {
-  const { store } = await harness();
+  const { store } = await packetFixture();
 
   await failedJob(store, "job_local");
   await failedJob(store, "job_remote", "retained/job_remote");
@@ -183,7 +106,7 @@ test("a failed job whose local original was removed is skipped unless a retained
 });
 
 test("the retention sweep and a retry never both win for the same original", async () => {
-  const { store } = await harness();
+  const { store } = await packetFixture();
 
   await failedJob(store, "job_retried_first");
   await failedJob(store, "job_swept_first");
@@ -206,7 +129,7 @@ test("the retention sweep and a retry never both win for the same original", asy
 });
 
 test("the sweep skips an original whose job was retried after the batch was listed", async () => {
-  const { store, stateDirectory } = await harness();
+  const { store, stateDirectory } = await packetFixture();
 
   await failedJob(store, "job_late_retry");
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
@@ -260,11 +183,11 @@ test("the sweep skips an original whose job was retried after the batch was list
 });
 
 test("retrying a child reopens a packet that failed because of its children, so completion settles it", async () => {
-  const { store, path } = await harness();
+  const { store, path } = await packetFixture();
   const [first, second] = await extractingPacket(store, 2);
 
-  await finish(store, first!, 1, "completed", 3);
-  await finish(store, second!, 1, "failed", 4);
+  await finishJob(store, first!, "completed", 3);
+  await finishJob(store, second!, "failed", 4);
   expect(await packetStatus(path)).toEqual({ status: "failed", error_code: null });
 
   expect(await store.retryFailedExtractionJobs({ jobIds: [second!], retriedAt: at(5) })).toMatchObject({
@@ -273,18 +196,18 @@ test("retrying a child reopens a packet that failed because of its children, so 
   });
   expect(await packetStatus(path)).toEqual({ status: "processing_children", error_code: null });
 
-  await finish(store, second!, 1, "completed", 6);
+  await finishJob(store, second!, "completed", 6);
   expect(await packetStatus(path)).toEqual({ status: "completed", error_code: null });
 });
 
 test("a child of a packet that failed for its own reasons is skipped", async () => {
-  const { store, path } = await harness();
+  const { store, path } = await packetFixture();
   const [first, second] = await extractingPacket(store, 2);
 
-  await finish(store, first!, 1, "failed", 3);
+  await finishJob(store, first!, "failed", 3);
   // The packet fails as a whole before its other child finishes.
   await store.failDocumentPacket({ packetId: "packet", reason: "Split failed", updatedAt: at(4) });
-  await finish(store, second!, 1, "completed", 5);
+  await finishJob(store, second!, "completed", 5);
   expect(await packetStatus(path)).toEqual({ status: "failed", error_code: "packet_processing_failed" });
 
   expect(await store.retryFailedExtractionJobs({ jobIds: [first!], retriedAt: at(6) })).toEqual({
@@ -328,7 +251,7 @@ async function sweep(stateDirectory: string, released: string[] = []) {
 }
 
 test("a claim interrupted before the unlink keeps the original unavailable until a later sweep deletes it", async () => {
-  const { store, stateDirectory, path } = await harness();
+  const { store, stateDirectory, path } = await packetFixture();
 
   await failedJob(store, "job_interrupted");
   const claim = { jobId: "job_interrupted", sourceFileKey: "job_interrupted/source.pdf", cleanedAt: at(5) };
@@ -357,7 +280,7 @@ test("a claim interrupted before the unlink keeps the original unavailable until
 });
 
 test("a refused or released claim leaves no cleanup intent behind", async () => {
-  const { store, path } = await harness();
+  const { store, path } = await packetFixture();
 
   await failedJob(store, "job_retried_first");
   await failedJob(store, "job_released");
@@ -374,7 +297,7 @@ test("a refused or released claim leaves no cleanup intent behind", async () => 
 });
 
 test("an interrupted claim on a retained original removes only the local working copy", async () => {
-  const { store, stateDirectory, path } = await harness();
+  const { store, stateDirectory, path } = await packetFixture();
   const released: string[] = [];
 
   await failedJob(store, "job_remote", "retained/job_remote");
@@ -390,7 +313,7 @@ test("an interrupted claim on a retained original removes only the local working
 });
 
 test("finishing a local cleanup keeps a remote original's intent written by a concurrent Document deletion", async () => {
-  const { store, stateDirectory, path } = await harness();
+  const { store, stateDirectory, path } = await packetFixture();
   const released: string[] = [];
 
   await failedJob(store, "job_deleted_mid_sweep", "retained/job_deleted_mid_sweep");

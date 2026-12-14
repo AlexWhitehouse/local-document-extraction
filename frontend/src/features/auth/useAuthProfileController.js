@@ -2,6 +2,7 @@ import { unmetAccountPasswordRequirements } from "../../../../shared/accountPass
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isString } from "../../../../shared/json.ts";
 import { describeError } from "../../lib/describeError";
+import { EMAIL_PATTERN } from "../../lib/email.js";
 import { createNotifier, defaultToast } from "../../lib/notify";
 import { useAsyncAction } from "../ui/useAsyncAction";
 import { DEFAULT_RUNTIME_CONFIGURATION } from "../../lib/runtimeConfiguration";
@@ -13,8 +14,6 @@ import {
 } from "./signInAccess";
 
 const PROFILE_SAVE_ERROR = "Couldn't save profile. Try again.";
-
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Validation toasts share one id, so a newer problem replaces the last instead of stacking.
 const AUTH_FORM_TOAST_ID = "auth-form";
@@ -37,9 +36,7 @@ export function useAuthProfileController({
   hasSession,
   sessionUserName,
   sessionUserEmail,
-  onClearWorkspaceScopedTemplates,
-  onClearWorkspaceScopedDocuments,
-  onClearSessionWorkspaceData,
+  onSessionCleared,
   onSessionChanging,
   confirmSignOut,
   continuationURL = "",
@@ -69,13 +66,7 @@ export function useAuthProfileController({
     setAppliedInvitationLinkKey(invitationLinkKey);
 
     if (invitationLink && invitationLinkKey) {
-      setAuthMode(getInvitationAuthMode(invitationLink, authOptions));
-      setAuthPassword("");
-      setAuthConfirmPassword("");
-      setAuthPasswordTouched(false);
-      setSignUpSubmitAttempted(false);
-      setFieldErrors({});
-      setVerificationEmail("");
+      switchAuthMode(getInvitationAuthMode(invitationLink, authOptions));
 
       if (invitationLink.email) setAuthEmail(invitationLink.email);
     }
@@ -162,7 +153,7 @@ export function useAuthProfileController({
 
   clearEndedSessionRef.current = () => {
     onSessionChanging?.();
-    clearSessionState();
+    onSessionCleared?.();
   };
 
   useEffect(() => {
@@ -188,10 +179,6 @@ export function useAuthProfileController({
     notify("auth.form", "failure", { message, id: AUTH_FORM_TOAST_ID });
   }
 
-  function clearSubmitErrors() {
-    setFieldErrors({});
-  }
-
   const [isSigningIn, runSignIn] = useAsyncAction(signIn);
   const [isCreatingAccount, runSignUp] = useAsyncAction(signUp);
   const [isSendingResetLink, runRequestAccountPasswordReset] = useAsyncAction(requestAccountPasswordReset);
@@ -209,7 +196,7 @@ export function useAuthProfileController({
       return;
     }
 
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.signIn.email({
@@ -245,7 +232,7 @@ export function useAuthProfileController({
       return;
     }
 
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.signUp.email({
@@ -316,7 +303,7 @@ export function useAuthProfileController({
     }
 
     const requestedEmail = authEmail.trim();
-    clearSubmitErrors();
+    setFieldErrors({});
 
     try {
       const result = await authClient.requestPasswordReset({
@@ -345,19 +332,7 @@ export function useAuthProfileController({
 
     if (!authOptions.emailPasswordEnabled) return;
 
-    if (authMode === "reset-request") {
-      await runRequestAccountPasswordReset();
-
-      return;
-    }
-
-    if (authMode === "signin") {
-      await runSignIn();
-
-      return;
-    }
-
-    await runSignUp();
+    await (authMode === "reset-request" ? runRequestAccountPasswordReset : authMode === "signin" ? runSignIn : runSignUp)();
   }
 
   function switchAuthMode(nextMode) {
@@ -367,7 +342,7 @@ export function useAuthProfileController({
     setAuthConfirmPassword("");
     setAuthPasswordTouched(false);
     setSignUpSubmitAttempted(false);
-    clearSubmitErrors();
+    setFieldErrors({});
   }
 
   // Blur checks only fields the user has filled in; empty required fields wait for submit.
@@ -393,17 +368,11 @@ export function useAuthProfileController({
     setFieldErrors((previous) => withFieldError(previous, field, ""));
   }
 
-  function clearSessionState() {
-    onClearWorkspaceScopedTemplates();
-    onClearWorkspaceScopedDocuments();
-    onClearSessionWorkspaceData();
-  }
-
   async function signOut() {
     try {
       onSessionChanging?.();
       await authClient.signOut();
-      clearSessionState();
+      onSessionCleared?.();
       // Already cleared, so the session ending next isn't treated as ending elsewhere.
       hadSessionRef.current = false;
       await refetchSession();

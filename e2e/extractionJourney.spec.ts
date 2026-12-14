@@ -3,7 +3,7 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 import { createBrowserEvidence } from "./support/browserEvidence";
-import { chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, submitSignUp } from "./support/journeyHelpers";
+import { apiResponse, openTemplateJson, chooseMoreAction, confirmInAppDialog, ONE_PIXEL_PNG, saveModelGateway, signUp } from "./support/journeyHelpers";
 import { startRuntimeHarness, type RuntimeHarness } from "./support/runtimeHarnessClient";
 import { runtimeHarnessProtocol } from "./support/runtimeHarnessProtocol";
 
@@ -34,8 +34,7 @@ test("a new user completes a Document Extraction job when email verification is 
 
   try {
     harness = await startRuntimeHarness({ requireEmailVerification: false });
-    await submitSignUp(page, harness, ACCOUNT);
-    await expect(page.getByRole("heading", { name: "Workspace details" })).toBeVisible();
+    await signUp(page, harness, ACCOUNT);
     await expect(page.getByText("Verify your account", { exact: true })).toHaveCount(0);
     // Captured mail lives in PostgreSQL. With verification off, sign-up sends no verification email.
     const mailUrl = new URL(runtimeHarnessProtocol.mailPath, harness.gatewayOrigin);
@@ -54,14 +53,10 @@ test("a new user completes a Document Extraction job when email verification is 
     await page.getByRole("button", { name: "Create template" }).click();
     await expect(page.getByRole("region", { name: "Template editor" })).toBeVisible();
     await expect(page.getByLabel("Template name", { exact: true })).toHaveValue("Invoice Template");
-    await page.locator(".ui-page-header").getByRole("button", { name: "More actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "View JSON" }).click();
-    const templateDialog = page.getByRole("dialog", { name: "Export or import JSON" });
+    const templateDialog = await openTemplateJson(page);
     await templateDialog.getByRole("textbox", { name: "Template JSON", exact: true }).fill(JSON.stringify(TEMPLATE));
 
-    const templateCreated = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/templates" && response.request().method() === "POST",
-    );
+    const templateCreated = apiResponse(page, "POST", "/v1/templates");
 
     await templateDialog.getByRole("button", { name: "Save JSON" }).click();
     const createdResponse = await templateCreated;
@@ -71,11 +66,7 @@ test("a new user completes a Document Extraction job when email verification is 
 
     await page.getByLabel("Description", { exact: true }).fill("Extract the visible invoice reference.");
 
-    const templateUpdated = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === `/v1/templates/${encodeURIComponent(templateId)}` &&
-        response.request().method() === "PATCH",
-    );
+    const templateUpdated = apiResponse(page, "PATCH", `/v1/templates/${encodeURIComponent(templateId)}`);
 
     await page.getByRole("button", { name: "Save changes" }).click();
     expect((await templateUpdated).status()).toBe(200);
@@ -91,9 +82,7 @@ test("a new user completes a Document Extraction job when email verification is 
       buffer: ONE_PIXEL_PNG,
     });
 
-    const extractionQueued = page.waitForResponse(
-      (response) => new URL(response.url()).pathname === "/v1/extract" && response.request().method() === "POST",
-    );
+    const extractionQueued = apiResponse(page, "POST", "/v1/extract");
 
     await uploadDialog.getByRole("button", { name: "Upload documents" }).click();
     expect((await extractionQueued).status()).toBe(202);

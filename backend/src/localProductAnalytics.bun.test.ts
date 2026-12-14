@@ -2,8 +2,20 @@ import { expect, test } from "bun:test";
 
 import { createLocalProductAnalytics } from "./localProductAnalytics";
 
-test("local product analytics appends whitelisted events in Workspace batches", async () => {
+const templateCreated = {
+  type: "template_created",
+  workspaceId: "workspace_research",
+  templateId: "tpl_invoice",
+  templateVersion: 1,
+  status: "active",
+  fieldCount: 3,
+} as const;
 
+const failingAppend = async () => {
+  throw new Error("database unavailable");
+};
+
+test("local product analytics appends whitelisted events in Workspace batches", async () => {
   const batches: string[][] = [];
   const timestamps = [new Date("2026-07-09T12:00:00.000Z"), new Date("2026-07-10T08:30:00.000Z")];
 
@@ -70,7 +82,6 @@ test("local product analytics appends whitelisted events in Workspace batches", 
 });
 
 test("local product analytics serializes only the approved privacy-safe fields", async () => {
-
   const appended: string[] = [];
 
   const analytics = createLocalProductAnalytics({
@@ -108,7 +119,7 @@ test("local product analytics serializes only the approved privacy-safe fields",
     template_id: "tpl_invoice",
     template_version: 2,
     extraction_job_id: "job_invoice",
-    status: "failed" as const,
+    status: "failed",
     attempt: 2,
     source_mime_type: "image/png",
     error_code: "processing_error",
@@ -125,24 +136,11 @@ test("local product analytics warnings do not fail the product operation that em
   const warnings: Array<{ message: string; error: unknown }> = [];
 
   const analytics = createLocalProductAnalytics({
-    appendWorkspace: async () => {
-      throw new Error("database unavailable");
-    },
-    logger: {
-      warn: (message, error) => warnings.push({ message, error }),
-    },
+    appendWorkspace: failingAppend,
+    logger: { warn: (message, error) => warnings.push({ message, error }) },
   });
 
-  expect(() =>
-    analytics.record({
-      type: "template_created",
-      workspaceId: "workspace_research",
-      templateId: "tpl_invoice",
-      templateVersion: 1,
-      status: "active",
-      fieldCount: 3,
-    }),
-  ).not.toThrow();
+  expect(() => analytics.record(templateCreated)).not.toThrow();
   await analytics.flush();
 
   expect(warnings).toEqual([
@@ -165,9 +163,7 @@ test("an event that cannot be serialized is dropped with a warning instead of th
     now: () => new Date(Number.NaN),
   });
 
-  expect(() =>
-    analytics.record({ type: "template_created", workspaceId: "w", templateId: "t", templateVersion: 1, status: "active", fieldCount: 1 }),
-  ).not.toThrow();
+  expect(() => analytics.record(templateCreated)).not.toThrow();
   await analytics.flush();
 
   expect(warnings).toEqual(["Local product analytics emission failed"]);
@@ -176,9 +172,7 @@ test("an event that cannot be serialized is dropped with a warning instead of th
 
 test("a throwing logger cannot fail the operation that recorded an event", async () => {
   const analytics = createLocalProductAnalytics({
-    appendWorkspace: async () => {
-      throw new Error("database unavailable");
-    },
+    appendWorkspace: failingAppend,
     logger: {
       warn: () => {
         throw new Error("logger unavailable");
@@ -187,8 +181,7 @@ test("a throwing logger cannot fail the operation that recorded an event", async
     now: () => new Date(Number.NaN),
   });
 
-  const event = { type: "template_created", workspaceId: "w", templateId: "t", templateVersion: 1, status: "active", fieldCount: 1 } as const;
-  expect(() => analytics.record(event)).not.toThrow();
+  expect(() => analytics.record(templateCreated)).not.toThrow();
   await expect(analytics.flush()).resolves.toBeUndefined();
 });
 
@@ -209,18 +202,9 @@ test("analytics batches bursts and flushes events arriving during a write", asyn
     },
   });
 
-  const event = {
-    type: "template_created",
-    workspaceId: "workspace",
-    templateId: "template",
-    templateVersion: 1,
-    status: "active",
-    fieldCount: 1,
-  } as const;
-
-  for (let i = 0; i < 100; i++) analytics.record(event);
+  for (let i = 0; i < 100; i++) analytics.record(templateCreated);
   await Bun.sleep(1);
-  analytics.record(event);
+  analytics.record(templateCreated);
   release();
   await analytics.flush();
   expect(batches).toHaveLength(2);

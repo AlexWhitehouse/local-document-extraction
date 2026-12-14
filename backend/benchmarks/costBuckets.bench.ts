@@ -13,7 +13,7 @@ import { dirname, resolve } from "node:path";
 import { allocateCost, COST_STAGE_IDS, costAmount, sumCosts, totalStageCost, type CostAmount, type ProcessingCosts } from "../../shared/processingCosts";
 import { costRangeDays, fullyCosted, type CostDocument, type CostMetrics, type CostRange, type CostUpload } from "../../shared/workspaceCosts";
 import { createPostgresModelCostStore } from "../src/localModelCosts";
-import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase, type PostgresDatabase } from "../src/postgresConnection";
+import { bindPostgresWorkspace, createApplicationPostgresPool, type PostgresDatabase } from "../src/postgresConnection";
 import { decodeCost, processPostgresCostUpdates } from "../src/postgresCostProjection";
 import { createPostgresExtractionQueueStore } from "../src/postgresExtractionQueue";
 import { createPostgresWorkspaceCostStore } from "../src/postgresWorkspaceCosts";
@@ -371,7 +371,7 @@ async function timed<T>(work: () => Promise<T>) {
 function snapshotRead(pool: TestControlDatabase["pool"]) {
   const workspace = bindPostgresWorkspace(pool, WORKSPACE);
 
-  return (reader: Reader, range: CostRange) => workspace.readSnapshot((client) => readOverviewMetrics(postgresDatabase(client), reader, range));
+  return (reader: Reader, range: CostRange) => workspace.readSnapshot((db) => readOverviewMetrics(db, reader, range));
 }
 
 async function measureWarm(database: TestControlDatabase, reader: Reader, preset: Preset, iterations = settings.iterations) {
@@ -508,7 +508,7 @@ async function charge(stores: ReturnType<typeof productStores>, ownerId: string,
 async function project(workspace: ReturnType<typeof bindPostgresWorkspace>, intercept: Interceptor | null, counters = { bucket: 0, other: 0, bucketMs: 0 }) {
   let transactions = 0;
 
-  while (await workspace.transaction((client) => processPostgresCostUpdates(instrumented(postgresDatabase(client), intercept, counters), 50, 60_000)))
+  while (await workspace.transaction((db) => processPostgresCostUpdates(instrumented(db, intercept, counters), 50, 60_000)))
     transactions += 1;
 
   return { counters, transactions: transactions + 1 };
@@ -531,7 +531,7 @@ function startIngestion(database: TestControlDatabase, prefix: string, intercept
       const due = started + (index + lane / 2) * interval;
       await Bun.sleep(Math.max(0, due - performance.now()));
       await addUpload(stores, `${prefix}-${lane}-${index}`, new Date(END - HOUR + (index % 3600) * 1000).toISOString());
-      await stores.workspace.transaction((client) => processPostgresCostUpdates(instrumented(postgresDatabase(client), intercept, { bucket: 0, other: 0, bucketMs: 0 }), 50, 250));
+      await stores.workspace.transaction((db) => processPostgresCostUpdates(instrumented(db, intercept, { bucket: 0, other: 0, bucketMs: 0 }), 50, 250));
       added += 1;
     }
   };
@@ -641,8 +641,7 @@ async function checkEquivalence(database: TestControlDatabase) {
   const workspace = bindPostgresWorkspace(database.pool, WORKSPACE);
   const typed = aggregateReader(typedAggregate);
 
-  const all = await workspace.readSnapshot(async (client) => {
-    const db = postgresDatabase(client);
+  const all = await workspace.readSnapshot(async (db) => {
     const stored = await db.all<{ bucket: string; data: string }>("SELECT bucket, data FROM cost_buckets");
     const aggregated = new Map<string, CostMetrics>();
     const everything = { start: "0000-01-01T00:00:00.000Z", end: "9999-12-31T00:00:00.000Z" };
@@ -692,8 +691,8 @@ function quotas(buckets: readonly CostMetrics[]) {
 }
 
 async function plan(database: TestControlDatabase, sql: string, parameters: ReadonlyArray<string | number | readonly string[]>) {
-  return bindPostgresWorkspace(database.pool, WORKSPACE).readSnapshot(async (client) => {
-    const { rows } = await client.query<{ "QUERY PLAN": string }>(`EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) ${sql}`, [...parameters]);
+  return bindPostgresWorkspace(database.pool, WORKSPACE).readSnapshot(async (db) => {
+    const rows = await db.all<{ "QUERY PLAN": string }>(`EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) ${sql}`, ...parameters);
 
     return rows.map((row) => row["QUERY PLAN"]).join("\n");
   });

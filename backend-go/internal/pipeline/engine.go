@@ -48,7 +48,7 @@ func (e *Engine) Run(ctx context.Context, input RunRequest) error {
 
 	defer e.Active.Add(-1)
 	bridge := &Bridge{URL: input.Bridge, Token: input.Token, HTTP: e.adapterHTTP}
-	cache := &preparationCache{paths: make(map[string][]string)}
+	cache := &preparationCache{}
 	defer func() {
 		e.transport.releaseResponse(cache)
 		e.transport.releaseSharedPages(cache)
@@ -88,9 +88,9 @@ func (e *Engine) Run(ctx context.Context, input RunRequest) error {
 		if stage != "extract" {
 			tries = 3
 		}
-		var result json.RawMessage
 		var err error
 		for attempt := 0; attempt < tries; attempt++ {
+			var result json.RawMessage
 			result, err = e.transport.Call(ctx, input.Workspace, task, input.Directory, cache, bridge)
 			if err == nil {
 				err = bridge.Call(ctx, stage+"/complete-with-usage", map[string]any{"result": result, "receipt": cache.receipt}, nil)
@@ -100,7 +100,6 @@ func (e *Engine) Run(ctx context.Context, input RunRequest) error {
 				cache.receipt = nil
 			}
 			e.transport.releaseResponse(cache)
-			result = nil
 			if err == nil {
 				break
 			}

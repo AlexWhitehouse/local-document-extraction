@@ -1,7 +1,7 @@
 import React, { useId } from "react";
 import { CheckIcon, CloseIcon, CopyIcon } from "../layout/Icons.jsx";
 import { ModalDialog } from "../layout/ModalDialog.jsx";
-import { DISCARD_CHANGES, confirmDialog } from "../ui/confirm.jsx";
+import { closeWithUnsavedChanges } from "../../lib/unsavedChanges.js";
 import { Button, IconButton } from "../ui/Button.jsx";
 import { Field, Textarea } from "../ui/Field.jsx";
 
@@ -35,9 +35,7 @@ export function TemplateJsonModal({
   }
 
   // Cancel is a close too, so it asks before discarding a dirty draft like Escape does.
-  const requestClose = async () => {
-    if (!isDirty || (await confirmDialog({ ...DISCARD_CHANGES }))) onClose();
-  };
+  const requestClose = () => closeWithUnsavedChanges(isDirty, onClose);
 
   return (
     <ModalDialog

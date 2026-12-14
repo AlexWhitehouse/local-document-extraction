@@ -75,7 +75,6 @@ export function useWorkspaceInvitations({
     [canManageWorkspaceInvitations, captureWorkspaceScope, clearInvitationList, workspaceRequestsRef],
   );
 
-  const refreshWorkspaceInvitations = () => listWorkspaceInvitations();
   const workspaceRequests = workspaceRequestsRef.current;
 
   // The toast names the invitee, so it still reports the outcome after a switch. The link,
@@ -207,7 +206,6 @@ export function useWorkspaceInvitations({
         request(
           `/workspaces/${encodeURIComponent(scope.workspaceId)}/invitations/${encodeURIComponent(invitationId)}`,
           { method: "DELETE" },
-          true,
           false,
         ),
     });
@@ -230,7 +228,6 @@ export function useWorkspaceInvitations({
     clearWorkspaceInvitations,
     dismissCreatedInvitation,
     listWorkspaceInvitations,
-    refreshWorkspaceInvitations,
     acceptedPage: {
       inviteEmail,
       onInviteEmailChange: setInviteEmail,
@@ -242,7 +239,7 @@ export function useWorkspaceInvitations({
       workspaceInvitations,
       workspaceInvitationsStatus,
       workspaceInvitationsError,
-      onRetryWorkspaceInvitations: refreshWorkspaceInvitations,
+      onRetryWorkspaceInvitations: listWorkspaceInvitations,
       onCancelWorkspaceInvitation: cancelWorkspaceInvitation,
       createdInvitation,
       onDismissCreatedInvitation: dismissCreatedInvitation,

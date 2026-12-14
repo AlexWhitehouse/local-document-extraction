@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ModelCallUsage } from "./consumer/modelUsage";
 import { createPostgresModelCostStore } from "./localModelCosts";
-import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace } from "./postgresConnection";
 import { createPostgresCostProjectionSweep, retainDeletedPostgresCostPacket } from "./postgresCostProjection";
 import { createPostgresDocumentPacketStore, deletePostgresDocumentPacket } from "./postgresDocumentPackets";
 import { createPostgresExtractionReadStore } from "./postgresExtractionReads";
@@ -126,8 +126,8 @@ test("PostgreSQL packet materialization retains accepted children and settles wh
   expect(await admin.get("SELECT count(*)::integer AS documents FROM cost_documents WHERE upload_id = $1", packetId)).toEqual({ documents: 2 });
   expect(await generation()).toBeNull();
 
-  const deleted = await workspace.transaction((client) =>
-    deletePostgresDocumentPacket(postgresDatabase(client), packetId, retainDeletedPostgresCostPacket),
+  const deleted = await workspace.transaction((db) =>
+    deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket),
   );
 
   expect(deleted?.sources.map((source) => source.job_id)).toEqual([first.job_id, second.job_id, packetId]);

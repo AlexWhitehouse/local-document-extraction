@@ -1,11 +1,11 @@
-import { type LocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
+import type { LocalWorkspaceProductStore } from "./testing/productDatabaseFixture";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { afterEach, expect, test } from "bun:test";
 
 import { readModelCallUsage } from "./consumer/modelUsage";
 import { parseCostRange } from "../../shared/workspaceCosts";
 import { costAmount } from "../../shared/processingCosts";
-import { bindPostgresWorkspace, postgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace } from "./postgresConnection";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -101,7 +101,7 @@ test("a receipt is written once and keeps no request content", async () => {
   const { observer, id } = await search(store, "2026-09-03T00:00:00.000Z", 0.3);
   await observer.finished(id, readModelCallUsage({ usage: { cost: 9 } }));
 
-  const rows = await workspace.transaction((client) => postgresDatabase(client).all("SELECT * FROM workspace_model_costs"));
+  const rows = await workspace.transaction((db) => db.all("SELECT * FROM workspace_model_costs"));
 
   expect(rows).toEqual([
     {

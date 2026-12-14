@@ -1,34 +1,18 @@
 import { createLocalWorkspaceProductStoreRegistry, createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { createLocalExtractionRunner } from "./testing/productRuntimeFixture";
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const cleanups: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0)) await cleanup();
-});
 
 const minute = (value: number) => new Date(Date.parse("2026-07-09T12:00:00.000Z") + value * 60_000).toISOString();
 
 async function stateDirectory() {
-  const directory = await createTestProductDirectory(join(tmpdir(), "document-extraction-reconciliation-"), ["workspace_a", "workspace_busy", "workspace_idle"]);
-  cleanups.push(() => rm(directory, { recursive: true, force: true }));
-
-  return directory;
+  return createTestProductDirectory("document-extraction-reconciliation-", ["workspace_a", "workspace_busy", "workspace_idle"]);
 }
 
 function withStore<T>(directory: string, workspaceId: string, use: (store: LocalWorkspaceProductStore) => T): T {
   const store = createLocalWorkspaceProductStore({ stateDirectory: directory, workspaceId });
 
-  try {
-    return use(store);
-  } finally {
-    store.close();
-  }
+  return use(store);
 }
 
 async function queue(store: LocalWorkspaceProductStore, jobId: string, at: string) {

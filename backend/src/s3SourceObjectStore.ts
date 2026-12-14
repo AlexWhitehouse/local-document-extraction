@@ -1,6 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
 import { createManagedS3ObjectClient, createS3BatchDelete, createS3Client, createS3ObjectWriter } from "./s3Client";
-
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
 
@@ -33,23 +32,8 @@ export type SourceObjectStore = {
   delete(key: string): Promise<void>;
 };
 
-/** Each upload attempt gets its own key, so a late-completing attempt never overwrites another. */
-export function retainedObjectKey({
-  prefix,
-  namespace,
-  workspaceId,
-  jobId,
-  mimeType,
-  ownerKind = "job",
-}: {
-  prefix: string;
-  namespace: string;
-  workspaceId: string;
-  jobId: string;
-  mimeType: string;
-  ownerKind?: "job" | "packet";
-}): string {
-  for (const value of [namespace, workspaceId, jobId]) {
+function originalObjectKey(prefix: string, namespace: string, workspaceId: string, owner: string, ownerId: string, mimeType: string) {
+  for (const value of [namespace, workspaceId, ownerId]) {
     if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error("Retained object keys accept only opaque identifiers");
   }
 
@@ -57,32 +41,21 @@ export function retainedObjectKey({
 
   if (!extension) throw new Error("Unsupported Source file MIME type");
 
-  return `${prefix}${namespace}/workspaces/${workspaceId}/${ownerKind === "packet" ? "packets" : "jobs"}/${jobId}/${crypto.randomUUID()}.${extension}`;
+  return `${prefix}${namespace}/workspaces/${workspaceId}/${owner}/${ownerId}/${crypto.randomUUID()}.${extension}`;
+}
+
+/** Each upload attempt gets its own key, so a late-completing attempt never overwrites another. */
+export function retainedObjectKey({ prefix, namespace, workspaceId, jobId, mimeType, ownerKind = "job" }: {
+  prefix: string; namespace: string; workspaceId: string; jobId: string; mimeType: string; ownerKind?: "job" | "packet";
+}): string {
+  return originalObjectKey(prefix, namespace, workspaceId, ownerKind === "packet" ? "packets" : "jobs", jobId, mimeType);
 }
 
 /** Saved Evaluation document originals use their own namespace beside job originals. */
-export function evaluationDocumentObjectKey({
-  prefix,
-  namespace,
-  workspaceId,
-  documentId,
-  mimeType,
-}: {
-  prefix: string;
-  namespace: string;
-  workspaceId: string;
-  documentId: string;
-  mimeType: string;
+export function evaluationDocumentObjectKey({ prefix, namespace, workspaceId, documentId, mimeType }: {
+  prefix: string; namespace: string; workspaceId: string; documentId: string; mimeType: string;
 }): string {
-  for (const value of [namespace, workspaceId, documentId]) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(value)) throw new Error("Retained object keys accept only opaque identifiers");
-  }
-
-  const extension = sourceFileExtension(mimeType);
-
-  if (!extension) throw new Error("Unsupported Source file MIME type");
-
-  return `${prefix}${namespace}/workspaces/${workspaceId}/evaluation-documents/${documentId}/${crypto.randomUUID()}.${extension}`;
+  return originalObjectKey(prefix, namespace, workspaceId, "evaluation-documents", documentId, mimeType);
 }
 
 /**
@@ -102,8 +75,6 @@ export function sourceObjectDestination(configuration: S3SourceStorageLocation):
 const DEFAULT_WRITE_DEADLINE_MS = 60_000;
 
 const DEFAULT_READ_DEADLINE_MS = 15_000;
-
-const PROBE_READ_DEADLINE_MS = 15_000;
 
 /**
  * Bun's S3 client accepts no AbortSignal, so deadlines bound how long callers wait but cannot stop the
@@ -246,13 +217,9 @@ export class SourceStorageProbeError extends Error {
 /** Writes, reads back and deletes a small synthetic object under the configured prefix. */
 export async function probeS3SourceStorage(
   configuration: S3SourceStorageConfiguration,
-  {
-    createStore = createS3SourceObjectStore,
-    readDeadlineMs = PROBE_READ_DEADLINE_MS,
-    writeOnce = false,
-  }: { createStore?: typeof createS3SourceObjectStore; readDeadlineMs?: number; writeOnce?: boolean } = {},
+  { readDeadlineMs = DEFAULT_READ_DEADLINE_MS, writeOnce = false }: { readDeadlineMs?: number; writeOnce?: boolean } = {},
 ): Promise<void> {
-  const store = createStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000, writeOnce });
+  const store = createS3SourceObjectStore(configuration, { writeDeadlineMs: 15_000, readDeadlineMs: 15_000, writeOnce });
   const key = `${configuration.prefix}.setup-probe/${crypto.randomUUID()}.txt`;
   const body = `document-extraction storage check ${new Date().toISOString()}`;
 
@@ -306,7 +273,6 @@ export async function probeS3SourceStorage(
     await run("delete", `delete the test object ${key}`, () => store.delete(key));
   }
 }
-
 
 /**
  * Reads a small text body under a deadline and a byte bound, cancelling the stream on either, so an

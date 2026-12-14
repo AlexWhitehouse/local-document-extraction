@@ -20,6 +20,7 @@ const retainedDocument = {
 
 function Harness({ request, onController, sessionId = "session", workspaceId = "workspace", hasApiAccess = true }) {
   const [showNotes, setShowNotes] = useState(false);
+  const [route, setRoute] = useState({});
   // App may replace the adapter on a render without changing the access scope.
   const documentRequests = createDocumentRequestAdapter({ request });
 
@@ -30,6 +31,9 @@ function Harness({ request, onController, sessionId = "session", workspaceId = "
     workspaceId,
     hasApiAccess,
     hasWorkspaceApiAccess: hasApiAccess,
+    routeDocumentId: route.documentId || "",
+    routePacketId: route.packetId || "",
+    onDocumentNavigation: setRoute,
   });
 
   onController?.(controller);

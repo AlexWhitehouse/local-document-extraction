@@ -6,6 +6,48 @@ import (
 	"time"
 )
 
+func TestBudgetGrantsWaitersInOrder(t *testing.T) {
+	b := newByteBudget(100)
+	if !b.tryAcquire(100) {
+		t.Fatal("initial reservation failed")
+	}
+	first, err := b.enqueue(60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := b.enqueue(30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.tryAcquire(1) {
+		t.Fatal("tryAcquire overtook waiters")
+	}
+	// 40 bytes fit the second waiter. FIFO keeps both waiting.
+	b.release(40)
+	select {
+	case <-first.ready:
+		t.Fatal("queue head granted without enough credit")
+	case <-second.ready:
+		t.Fatal("later waiter overtook the queue head")
+	default:
+	}
+	b.release(20)
+	select {
+	case <-first.ready:
+	default:
+		t.Fatal("queue head did not get its credit")
+	}
+	b.release(30)
+	select {
+	case <-second.ready:
+	default:
+		t.Fatal("second waiter did not get its credit")
+	}
+	if b.Used() != 100 {
+		t.Fatalf("used %d", b.Used())
+	}
+}
+
 func TestArtifactBudgetRefundCancellationAndOversize(t *testing.T) {
 	b := newByteBudget(100)
 	if err := b.acquire(context.Background(), 80); err != nil {

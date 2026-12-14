@@ -196,6 +196,6 @@ export function ModalDismiss({ as: Control, ...props }) {
 }
 
 // The standard modal action row: secondary actions first, the primary action last.
-export function ModalFooter({ className = "", children }) {
-  return <div className={`actions modal-footer ${className}`.trim()}>{children}</div>;
+export function ModalFooter({ children }) {
+  return <div className="actions modal-footer">{children}</div>;
 }

@@ -1,6 +1,9 @@
 import { fileURLToPath } from "node:url";
 import { isJsonObject, isString, parseJson, type JsonObject } from "../../../shared/json";
-import { PDF_WORKER_WIRE as wire } from "./pdfWorkerWire";
+import contract from "../../../backend-go/internal/pdfwire/contract.json";
+
+/** Framing values shared with the Go worker; backend-go/internal/pdfwire/contract.json owns them. */
+export const PDF_WORKER_WIRE = Object.freeze(contract);
 
 export type PdfProcessWorker = {
   child: Bun.Subprocess<"pipe", "pipe", "ignore">;
@@ -31,9 +34,23 @@ function pdfWorkerBinary(): string {
 }
 
 /** A negative status frame from the worker: 22 is a limit, 24 an invalid selection. */
-export class PdfWorkerFailure extends Error {
+class PdfWorkerFailure extends Error {
   constructor(readonly status: number) {
     super(`PDF worker rejected the operation (${status})`);
+  }
+}
+
+export class InvalidPdfSourceFileError extends Error {
+  code = "invalid_pdf_source_file" as const;
+  constructor() {
+    super("PDF Source file could not be read");
+  }
+}
+
+export class PdfSourceFileLimitError extends Error {
+  code = "pdf_source_file_limit_exceeded" as const;
+  constructor() {
+    super("PDF Source file exceeds safe processing limits");
   }
 }
 
@@ -121,73 +138,142 @@ export function createPdfProcessPool(
     if (active) await drained.promise;
   };
 
-  const snapshot = () => ({ active, queued: waiting.length, reservedBytes });
+  const acquire = async (bytes: number, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+
+    if (!accepting || reservedBytes + bytes > maxReservedBytes || (active >= maxConcurrent && waiting.length >= maxQueued))
+      throw new PdfSourceFileCapacityError();
+    reservedBytes += bytes;
+
+    if (active < maxConcurrent) active++;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+        };
+
+        const ready = () => {
+          cleanup();
+          resolve();
+        };
+
+        const fail = (error: Error) => {
+          const index = waiting.indexOf(ready);
+
+          if (index < 0) return;
+          waiting.splice(index, 1);
+          reservedBytes -= bytes;
+          cleanup();
+          reject(error);
+        };
+
+        const abort = () => fail(new DOMException(cancellationMessage, "AbortError"));
+        const timer = setTimeout(() => fail(new PdfSourceFileCapacityError()), queueTimeoutMs);
+        waiting.push(ready);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
+
+    return (worker: PdfProcessWorker | undefined, reusable: boolean) => release(bytes, worker, reusable);
+  };
+
+  const take = async (): Promise<PdfProcessWorker> => {
+    for (;;) {
+      const worker = idle.pop();
+
+      if (!worker) break;
+      clearTimeout(worker.idleTimer);
+
+      if (worker.child.exitCode !== null) {
+        await stop(worker);
+        continue;
+      }
+
+      worker.child.ref();
+
+      return worker;
+    }
+
+    const child = Bun.spawn([pdfWorkerBinary(), "serve"], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env });
+
+    spawned++;
+
+    return { child, reader: createPdfFrameReader(child.stdout) };
+  };
 
   return {
-    snapshot,
-    diagnostics: () => ({ ...snapshot(), idle: idle.length, spawned }),
+    diagnostics: () => ({ active, queued: waiting.length, reservedBytes, idle: idle.length, spawned }),
     close: () => closing ??= close(),
-    async acquire(bytes: number, signal?: AbortSignal) {
-      signal?.throwIfAborted();
+    acquire,
+    take,
+    /**
+     * One admitted exchange under a deadline. The source is read only after admission. Worker
+     * limits and the deadline become PdfSourceFileLimitError; `rejection` may name other
+     * worker statuses, and anything else is an unreadable PDF. With `rawSetupErrors`, failures
+     * before the exchange (cancellation, reading the source, starting a worker) propagate
+     * unchanged, so an unavailable worker is not reported as a bad document.
+     */
+    async run<T>({ bytes, signal, timeoutMs, request, source, bounds, accept, rejection, rawSetupErrors = false }: {
+      bytes: number;
+      signal?: AbortSignal;
+      timeoutMs: number;
+      request: JsonObject;
+      source: () => Uint8Array | string | Promise<Uint8Array | string>;
+      bounds: { maxArtifacts: number; artifactBytes: number; totalBytes: number };
+      accept: (artifacts: Uint8Array[]) => T;
+      rejection?: (status: number) => Error | undefined;
+      rawSetupErrors?: boolean;
+    }): Promise<T> {
+      const releaseWorker = await acquire(bytes, signal);
+      let worker: PdfProcessWorker | undefined;
+      let reusable = false;
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
 
-      if (!accepting || reservedBytes + bytes > maxReservedBytes || (active >= maxConcurrent && waiting.length >= maxQueued))
-        throw new PdfSourceFileCapacityError();
-      reservedBytes += bytes;
+      const terminate = () => {
+        worker?.child.kill("SIGKILL");
+      };
 
-      if (active < maxConcurrent) active++;
-      else {
-        await new Promise<void>((resolve, reject) => {
-          const cleanup = () => {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", abort);
-          };
+      let settingUp = true;
 
-          const ready = () => {
-            cleanup();
-            resolve();
-          };
+      try {
+        signal?.throwIfAborted();
+        const input = await source();
+        signal?.throwIfAborted();
+        worker = await take();
+        settingUp = false;
+        timer = setTimeout(() => {
+          timedOut = true;
+          terminate();
+        }, timeoutMs);
+        signal?.addEventListener("abort", terminate, { once: true });
+        signal?.throwIfAborted();
+        const result = await exchangePdfWorker(worker, request, input, bounds);
+        signal?.throwIfAborted();
 
-          const fail = (error: Error) => {
-            const index = waiting.indexOf(ready);
+        if (timedOut) throw new PdfSourceFileLimitError();
+        const value = accept(result.artifacts);
+        reusable = result.reusable;
 
-            if (index < 0) return;
-            waiting.splice(index, 1);
-            reservedBytes -= bytes;
-            cleanup();
-            reject(error);
-          };
+        return value;
+      } catch (error) {
+        if (settingUp && rawSetupErrors) throw error;
 
-          const abort = () => fail(new DOMException(cancellationMessage, "AbortError"));
-          const timer = setTimeout(() => fail(new PdfSourceFileCapacityError()), queueTimeoutMs);
-          waiting.push(ready);
-          signal?.addEventListener("abort", abort, { once: true });
-        });
+        if (signal?.aborted) throw new DOMException(cancellationMessage, "AbortError");
+
+        if (timedOut || (error instanceof PdfWorkerFailure && error.status === PDF_WORKER_WIRE.limitStatus)) throw new PdfSourceFileLimitError();
+        const rejected = error instanceof PdfWorkerFailure ? rejection?.(error.status) : undefined;
+
+        if (rejected) throw rejected;
+
+        if (error instanceof InvalidPdfSourceFileError || error instanceof PdfSourceFileLimitError) throw error;
+        throw new InvalidPdfSourceFileError();
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", terminate);
+        await releaseWorker(worker, reusable && !signal?.aborted);
       }
-
-      return (worker: PdfProcessWorker | undefined, reusable: boolean) => release(bytes, worker, reusable);
-    },
-    async take(): Promise<PdfProcessWorker> {
-      for (;;) {
-        const worker = idle.pop();
-
-        if (!worker) break;
-        clearTimeout(worker.idleTimer);
-
-        if (worker.child.exitCode !== null) {
-          await stop(worker);
-          continue;
-        }
-
-        worker.child.ref();
-
-        return worker;
-      }
-
-      const child = Bun.spawn([pdfWorkerBinary(), "serve"], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env });
-
-      spawned++;
-
-      return { child, reader: createPdfFrameReader(child.stdout) };
     },
   };
 }
@@ -205,7 +291,7 @@ export async function exchangePdfWorker(
   bounds: { maxArtifacts: number; artifactBytes: number; totalBytes: number },
 ): Promise<{ artifacts: Uint8Array[]; reusable: boolean }> {
   const metadata = new TextEncoder().encode(JSON.stringify(isString(source) ? { ...request, source_path: source } : request));
-  const header = new Uint8Array(wire.headerBytes);
+  const header = new Uint8Array(PDF_WORKER_WIRE.headerBytes);
   const view = new DataView(header.buffer);
   const { child, reader } = worker;
 
@@ -225,18 +311,18 @@ export async function exchangePdfWorker(
 
     if (bytes) return bytes;
 
-    if ((await child.exited) === wire.memoryCeilingExit) throw new PdfWorkerFailure(wire.limitStatus);
+    if ((await child.exited) === PDF_WORKER_WIRE.memoryCeilingExit) throw new PdfWorkerFailure(PDF_WORKER_WIRE.limitStatus);
     throw new Error("PDF worker ended unexpectedly");
   };
 
   for (;;) {
-    const length = new DataView((await read(wire.headerBytes)).buffer).getInt32(0);
+    const length = new DataView((await read(PDF_WORKER_WIRE.headerBytes)).buffer).getInt32(0);
 
     // Renderer phase metrics are diagnostics for the Go processor.
-    if (length === wire.metricsMarker) {
-      const metricsLength = new DataView((await read(wire.headerBytes)).buffer).getUint32(0);
+    if (length === PDF_WORKER_WIRE.metricsMarker) {
+      const metricsLength = new DataView((await read(PDF_WORKER_WIRE.headerBytes)).buffer).getUint32(0);
 
-      if (metricsLength > wire.metricsBytes || !isJsonObject(parseJson(new TextDecoder().decode(await read(metricsLength)))))
+      if (metricsLength > PDF_WORKER_WIRE.metricsBytes || !isJsonObject(parseJson(new TextDecoder().decode(await read(metricsLength)))))
         throw new Error("Invalid PDF worker metrics");
       continue;
     }
@@ -246,15 +332,15 @@ export async function exchangePdfWorker(
     if (length === 0) {
       const retire = await read(1);
 
-      if (retire[0] !== wire.keepAlive && retire[0] !== wire.retire) throw new Error("Invalid PDF worker retirement flag");
+      if (retire[0] !== PDF_WORKER_WIRE.keepAlive && retire[0] !== PDF_WORKER_WIRE.retire) throw new Error("Invalid PDF worker retirement flag");
 
-      return { artifacts, reusable: retire[0] === wire.keepAlive };
+      return { artifacts, reusable: retire[0] === PDF_WORKER_WIRE.keepAlive };
     }
 
     size += length;
 
     if (length > bounds.artifactBytes || size > bounds.totalBytes || artifacts.length >= bounds.maxArtifacts)
-      throw new PdfWorkerFailure(wire.limitStatus);
+      throw new PdfWorkerFailure(PDF_WORKER_WIRE.limitStatus);
     artifacts.push(await read(length));
   }
 }

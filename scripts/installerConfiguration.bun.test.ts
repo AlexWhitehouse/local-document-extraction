@@ -3,12 +3,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readLocalConfiguration } from "../backend/src/localConfiguration";
+import { renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
 import { inTerminal } from "./installerTestSupport";
 import { checkServiceConnections } from "./managedServices";
 import {
   collectDataConfiguration,
   collectInstallerConfiguration,
-  renderInstallerConfiguration,
   shouldPromptForConfiguration,
 } from "./installerConfiguration";
 

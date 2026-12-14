@@ -1,31 +1,16 @@
+import { createOwnerWorkspace } from "./testing/localAuthTestClient";
 import { testProductQueries } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceProductStore, createTestProductDirectory, testProductDatabase } from "./testing/productDatabaseFixture";
 import { createLocalWorkspaceDeletion } from "./testing/productRuntimeFixture";
-import { readUserResponse } from "./testing/responseFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
-import { createLocalAuth } from "./localAuth";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
 test("failed Workspace erasure retains durable cleanup intent that reconciliation completes idempotently", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-recovery-"));
-  const database = testProductDatabase(stateDirectory);
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: { capture: async () => undefined },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, workspaceControl, user, workspace: deletedWorkspace } = await createOwnerWorkspace("document-extraction-delete-recovery-");
   const { files: localSourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   let failSourceErasure = true;
   let now = Date.now();
@@ -43,189 +28,136 @@ test("failed Workspace erasure retains durable cleanup intent that reconciliatio
     },
   };
 
-  try {
-    const signUp = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+  await workspaceControl.createWorkspace({ userId: user.id, name: "Remaining Workspace" });
+  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
+  await productStore.createTemplate({
+    templateId: "tpl_invoice",
+    name: "Invoice",
+    description: "Extract invoice details.",
+    fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
+    createdAt: "2026-07-10T12:00:00.000Z",
+  });
+  productStore.close();
+  await localSourceFiles.write({
+    workspaceId: deletedWorkspace.id,
+    jobId: "job_invoice",
+    mimeType: "image/png",
+    bytes: new Uint8Array([137, 80, 78, 71]),
+  });
+  const erased: string[] = [];
 
-    const user = await readUserResponse(signUp);
+  const deletion = createLocalWorkspaceDeletion({
+    sourceFileStore: sourceFiles,
+    stateDirectory,
+    workspaceControl,
+    onWorkspaceErased: (workspaceId) => erased.push(workspaceId),
+    now: () => now,
+  });
 
-    const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
-      userId: user.user.id,
-      userName: user.user.name,
-    }))[0]!;
+  await expect(deletion.deleteWorkspace({ workspaceId: deletedWorkspace.id, userId: user.id })).rejects.toThrow(
+    "Source storage is temporarily unavailable",
+  );
+  // Runtime caches are released only once erasure has completed.
+  expect(erased).toEqual([]);
 
-    await workspaceControl.createWorkspace({ userId: user.user.id, name: "Remaining Workspace" });
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: deletedWorkspace.id });
-    await productStore.createTemplate({
-      templateId: "tpl_invoice",
-      name: "Invoice",
-      description: "Extract invoice details.",
-      fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number.", data_type: "string" }],
-      createdAt: "2026-07-10T12:00:00.000Z",
-    });
-    productStore.close();
-    await localSourceFiles.write({
-      workspaceId: deletedWorkspace.id,
-      jobId: "job_invoice",
-      mimeType: "image/png",
-      bytes: new Uint8Array([137, 80, 78, 71]),
-    });
-    const erased: string[] = [];
+  expect(await workspaceControl.workspaceExists({ workspaceId: deletedWorkspace.id })).toBe(false);
+  expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([deletedWorkspace.id]);
+  expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(true);
 
-    const deletion = createLocalWorkspaceDeletion({
-      sourceFileStore: sourceFiles,
-      stateDirectory,
-      workspaceControl,
-      onWorkspaceErased: (workspaceId) => erased.push(workspaceId),
-      now: () => now,
-    });
+  await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: "orphan" });
+  await deletion.reconcileInterruptedDeletions();
+  expect(erased).toEqual(["orphan"]);
+  expect(failedAttempts).toBe(2);
 
-    await expect(deletion.deleteWorkspace({ workspaceId: deletedWorkspace.id, userId: user.user.id })).rejects.toThrow(
-      "Source storage is temporarily unavailable",
-    );
-    // Runtime caches are released only once erasure has completed.
-    expect(erased).toEqual([]);
+  failSourceErasure = false;
+  await deletion.reconcileInterruptedDeletions();
+  expect(erased).toEqual(["orphan"]);
+  now += 60_000;
+  await deletion.reconcileInterruptedDeletions();
+  await deletion.reconcileInterruptedDeletions();
 
-    expect(await workspaceControl.workspaceExists({ workspaceId: deletedWorkspace.id })).toBe(false);
-    expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([deletedWorkspace.id]);
-    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(true);
-
-    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: "orphan" });
-    await deletion.reconcileInterruptedDeletions();
-    expect(erased).toEqual(["orphan"]);
-    expect(failedAttempts).toBe(2);
-
-    failSourceErasure = false;
-    await deletion.reconcileInterruptedDeletions();
-    expect(erased).toEqual(["orphan"]);
-    now += 60_000;
-    await deletion.reconcileInterruptedDeletions();
-    await deletion.reconcileInterruptedDeletions();
-
-    expect(erased).toEqual(["orphan", deletedWorkspace.id]);
-    expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
-    expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(erased).toEqual(["orphan", deletedWorkspace.id]);
+  expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
+  expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
+  expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
 });
 
 test("reconciliation revokes a Workspace whose deletion intent was recorded before a crash", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-revoke-recovery-"));
-  const database = testProductDatabase(stateDirectory);
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: { capture: async () => undefined },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, workspaceControl, user, workspace: deletedWorkspace } = await createOwnerWorkspace("document-extraction-delete-revoke-recovery-");
   const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
 
-  try {
-    const signUp = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Ada Lovelace", email: "ada@example.com", password: "Strong1!" }),
-      }),
-    );
+  const remainingWorkspace = await workspaceControl.createWorkspace({
+    userId: user.id,
+    name: "Remaining Workspace",
+  });
 
-    const user = await readUserResponse(signUp);
+  const productStore = createLocalWorkspaceProductStore({
+    stateDirectory,
+    workspaceId: deletedWorkspace.id,
+  });
 
-    const deletedWorkspace = (await workspaceControl.listAcceptedWorkspaces({
-      userId: user.user.id,
-      userName: user.user.name,
-    }))[0]!;
+  productStore.close();
+  await sourceFiles.write({
+    workspaceId: deletedWorkspace.id,
+    jobId: "job_invoice",
+    mimeType: "image/png",
+    bytes: new Uint8Array([137, 80, 78, 71]),
+  });
 
-    const remainingWorkspace = await workspaceControl.createWorkspace({
-      userId: user.user.id,
-      name: "Remaining Workspace",
-    });
+  await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: deletedWorkspace.id });
+  await createLocalWorkspaceDeletion({
+    sourceFileStore: sourceFiles,
+    stateDirectory,
+    workspaceControl,
+  }).reconcileInterruptedDeletions();
 
-    const productStore = createLocalWorkspaceProductStore({
-      stateDirectory,
-      workspaceId: deletedWorkspace.id,
-    });
-
-    productStore.close();
-    await sourceFiles.write({
-      workspaceId: deletedWorkspace.id,
-      jobId: "job_invoice",
-      mimeType: "image/png",
-      bytes: new Uint8Array([137, 80, 78, 71]),
-    });
-
-    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: deletedWorkspace.id });
-    await createLocalWorkspaceDeletion({
-      sourceFileStore: sourceFiles,
-      stateDirectory,
-      workspaceControl,
-    }).reconcileInterruptedDeletions();
-
-    expect(await workspaceControl.workspaceExists({ workspaceId: deletedWorkspace.id })).toBe(false);
-    expect(
-      (await workspaceControl
-        .listAcceptedWorkspaces({
-          userId: user.user.id,
-          userName: user.user.name,
-        }))
-        .map((workspace) => workspace.id),
-    ).toEqual([remainingWorkspace.workspace_id]);
-    expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
-    expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
-    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(await workspaceControl.workspaceExists({ workspaceId: deletedWorkspace.id })).toBe(false);
+  expect(
+    (await workspaceControl
+      .listAcceptedWorkspaces({
+        userId: user.id,
+        userName: user.name,
+      }))
+      .map((workspace) => workspace.id),
+  ).toEqual([remainingWorkspace.workspace_id]);
+  expect(await workspaceControl.listWorkspaceDeletionIntents()).toEqual([]);
+  expect(await testProductQueries({ stateDirectory, workspaceId: deletedWorkspace.id }).all("SELECT id FROM templates")).toEqual([]);
+  expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${deletedWorkspace.id}/working/`))).toBe(false);
 });
 
 test("reconciliation erases only explicitly recorded Workspace deletion intents", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-delete-reconcile-scope-"), ["workspace_orphan", "workspace_active"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-delete-reconcile-scope-", ["workspace_orphan", "workspace_active"]);
   const database = testProductDatabase(stateDirectory);
   const workspaceControl = createLocalWorkspaceControl(database);
   const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   const orphanWorkspaceId = "workspace_orphan";
   const activeWorkspaceId = "workspace_active";
 
-  try {
-    for (const workspaceId of [orphanWorkspaceId, activeWorkspaceId]) {
-      const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-      await productStore.createTemplate({
-        templateId: "tpl", name: "Invoice", description: null, createdAt: "2026-01-01T00:00:00.000Z",
-        fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
-      });
-      productStore.close();
-      await sourceFiles.write({
-        workspaceId,
-        jobId: "job_invoice",
-        mimeType: "image/png",
-        bytes: new Uint8Array([137, 80, 78, 71]),
-      });
-    }
-
-    await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: orphanWorkspaceId });
-
-    await createLocalWorkspaceDeletion({
-      sourceFileStore: sourceFiles,
-      stateDirectory,
-      workspaceControl,
-    }).reconcileInterruptedDeletions();
-
-    expect(await testProductQueries({ stateDirectory, workspaceId: orphanWorkspaceId }).all("SELECT id FROM templates")).toEqual([]);
-    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${orphanWorkspaceId}/working/`))).toBe(false);
-    expect(await testProductQueries({ stateDirectory, workspaceId: activeWorkspaceId }).all("SELECT id FROM templates")).not.toEqual([]);
-    expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${activeWorkspaceId}/working/`))).toBe(true);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
+  for (const workspaceId of [orphanWorkspaceId, activeWorkspaceId]) {
+    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+    await productStore.createTemplate({
+      templateId: "tpl", name: "Invoice", description: null, createdAt: "2026-01-01T00:00:00.000Z",
+      fields: [{ id: "total", name: "Total", description: "Amount", data_type: "number" }],
+    });
+    productStore.close();
+    await sourceFiles.write({
+      workspaceId,
+      jobId: "job_invoice",
+      mimeType: "image/png",
+      bytes: new Uint8Array([137, 80, 78, 71]),
+    });
   }
+
+  await workspaceControl.recordWorkspaceDeletionIntent({ workspaceId: orphanWorkspaceId });
+
+  await createLocalWorkspaceDeletion({
+    sourceFileStore: sourceFiles,
+    stateDirectory,
+    workspaceControl,
+  }).reconcileInterruptedDeletions();
+
+  expect(await testProductQueries({ stateDirectory, workspaceId: orphanWorkspaceId }).all("SELECT id FROM templates")).toEqual([]);
+  expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${orphanWorkspaceId}/working/`))).toBe(false);
+  expect(await testProductQueries({ stateDirectory, workspaceId: activeWorkspaceId }).all("SELECT id FROM templates")).not.toEqual([]);
+  expect(Array.from(s3.objects.keys()).some((key) => key.includes(`/workspaces/${activeWorkspaceId}/working/`))).toBe(true);
 });

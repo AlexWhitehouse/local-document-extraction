@@ -1,17 +1,22 @@
 import { isJsonObject, isNumber, isString, parseJson } from "../../shared/json";
 import { costRangeDays, type CostDocument, type CostMetrics, type CostRange, type CostUpload } from "../../shared/workspaceCosts";
-import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments, readPostgresCostUpload } from "./postgresCostProjection";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { decodeCost, processPostgresCostUpdates, readPostgresCostDocuments } from "./postgresCostProjection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 import { addMetrics, emptyMetrics } from "./workspaceCostProjection";
-import type { CostListQuery } from "./workspaceCostQueries";
 import { readPostgresSearchCosts } from "./workspaceModelCosts";
+
+type CostListQuery = CostRange & {
+  sort: "recent" | "total" | "perPage";
+  kind: "all" | "multi" | "single";
+  search: string;
+  cursor?: string | null;
+};
 
 type Position = { id: string; value: number | string };
 
 type UploadRow = Position & { data: string };
 
 const PAGE_SIZE = 50;
-
 
 const EXPORT_LIMIT = 25000;
 
@@ -126,19 +131,11 @@ async function readCandidates(db: PostgresDatabase, query: CostListQuery, positi
 }
 
 export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
-
-  const read = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
-
-  const readSnapshot = <T>(work: (db: PostgresDatabase) => Promise<T>) =>
-    workspace.readSnapshot((client) => work(postgresDatabase(client)));
+  const { read, readSnapshot } = workspace;
 
   return {
     processCostUpdates: (maximum?: number, budgetMs?: number) =>
-      transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
+      workspace.transaction((db) => processPostgresCostUpdates(db, maximum, budgetMs)),
     // Metadata, buckets, quotas, samples and search receipts share one snapshot, so a
     // concurrent refresh is either wholly visible or not at all. Search spend comes from
     // receipts and is never part of `totals`; projected totals may still lag by `pendingUploads`.
@@ -243,9 +240,9 @@ export function createPostgresWorkspaceCostStore(workspace: ReturnType<typeof bi
       return { ...await projectionState(db), range, uploads: uploads.slice(0, limit), uploadCount: count?.count ?? uploads.length, truncated };
     }),
     getCostUpload: (id: string) => read(async (db) => {
-      const upload = await readPostgresCostUpload(db, id);
+      const row = await db.get<{ data: string }>("SELECT data FROM cost_uploads WHERE id = $1", id);
 
-      return upload ? { ...upload, children: await readPostgresCostDocuments(db, id) } : null;
+      return row ? { ...decodeCost<CostUpload>(row), children: await readPostgresCostDocuments(db, id) } : null;
     }),
   };
 }

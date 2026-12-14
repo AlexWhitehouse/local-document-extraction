@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { describeError } from "../../lib/describeError";
 import { confirmDialog } from "../ui/confirm.jsx";
+import { userIdOf } from "./adminAccounts.js";
 
 const ADMIN_USERS_PAGE_SIZE = 25;
 
@@ -301,10 +302,6 @@ export function useApplicationAdminController({
     onConfirmUnban: confirmUnban,
     onStartImpersonation: startImpersonation,
   };
-}
-
-function userIdOf(user) {
-  return String(user?.id || "").trim();
 }
 
 function userLabel(user) {

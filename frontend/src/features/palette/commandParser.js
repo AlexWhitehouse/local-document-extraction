@@ -1,4 +1,5 @@
 import { SEARCH_LIMITS } from "../../../../shared/documentSearch.ts";
+import { truncate } from "../../lib/text.js";
 import { chooseAction, readArgs } from "./commandArgs.js";
 import { readSubjects, templatesScopeConditions } from "./commandEntities.js";
 import { buildFilter, groupTerms } from "./commandFilter.js";
@@ -6,10 +7,9 @@ import { askLooksLikeQuestion, lexCommand } from "./commandLexer.js";
 import { lexiconFor } from "./commandLexicon.js";
 import { createInterpretState } from "./commandState.js";
 import { readFilterSegments } from "./commandTerms.js";
-import { notUsedNote, significantWords, truncate } from "./commandText.js";
+import { notUsedNote, phraseKey, significantWords } from "./commandText.js";
 import { FILTER_ACTIONS } from "./commandVocabulary.js";
-import { phraseKey } from "./phraseKey.js";
-import { utcToday } from "./utcToday.js";
+import { utcToday } from "./paletteCalendar.js";
 
 /**
  * Local command interpretation for the command palette. Pure and synchronous: it runs on every keystroke.

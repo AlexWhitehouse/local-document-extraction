@@ -1,3 +1,4 @@
+import { deferred } from "../../test/appHarness.js";
 import { act, fireEvent, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useDocumentController } from "./useDocumentController.js";
@@ -34,16 +35,6 @@ const packet = {
 
 const failure = () => Object.assign(new Error("Temporary failure"), { status: 500 });
 
-function deferred() {
-  let resolve;
-
-  const promise = new Promise((done) => {
-    resolve = done;
-  });
-
-  return { promise, resolve };
-}
-
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -54,10 +45,8 @@ async function setup({ route = {}, getDocument, documents = [] } = {}) {
   vi.stubGlobal("WebSocket", undefined);
 
   const requests = {
-    listDocuments: vi.fn(async () => ({ jobs: documents, total: documents.length })),
     listDocumentEntries: vi.fn(async () => ({ jobs: documents, packets: [packet], total: documents.length + 2 })),
     getFilterOptions: vi.fn(async () => ({ available_models: [] })),
-    listPackets: vi.fn(async () => ({ packets: [packet] })),
     getPacket: vi.fn(async () => packet),
     getDocument: vi.fn(getDocument || (async (id) => [first, second].find((job) => job.job_id === id))),
     deleteDocument: vi.fn(async (id) => ({ deleted: true, job_id: id })),

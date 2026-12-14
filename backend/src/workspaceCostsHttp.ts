@@ -47,12 +47,12 @@ export async function handleWorkspaceCosts(input: {
 
       // Reads use already materialized summaries. The background worker owns bounded catch-up.
       const data = input.documentId
-        ? await store!.getCostUpload(input.documentId)
+        ? await store.getCostUpload(input.documentId)
         : input.resource === "overview"
-          ? await store!.getCostOverview(range!)
+          ? await store.getCostOverview(range!)
           : input.resource === "export"
-            ? await store!.listCostExport(range!)
-            : await store!.listCostUploads({ ...range!, sort, kind, search, cursor: params.get("cursor") });
+            ? await store.listCostExport(range!)
+            : await store.listCostUploads({ ...range!, sort, kind, search, cursor: params.get("cursor") });
 
       if (!data) throw new HttpError(404, "not_found", "Cost history is unavailable for this document.");
 

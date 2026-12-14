@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bindPostgresWorkspace, postgresDatabase, type PostgresDatabase } from "./postgresConnection";
+import { bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresDocumentPacketStore } from "./postgresDocumentPackets";
 import { createPostgresDocumentPageStore, readPostgresDocumentPage } from "./postgresDocumentPage";
 import { createPostgresExtractionQueueStore } from "./postgresExtractionQueue";
@@ -99,9 +99,7 @@ test("grouped Documents page hydration uses a fixed number of queries", async ()
   async function countQueries(pageSize: number) {
     let queries = 0;
 
-    const page = await workspace.readSnapshot((client) => {
-      const db = postgresDatabase(client);
-
+    const page = await workspace.readSnapshot((db) => {
       const counted: PostgresDatabase = {
         ...db,
         all: (sql, ...parameters) => {

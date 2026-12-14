@@ -1,39 +1,23 @@
 import { isJsonObject, type JsonValue, isBoolean } from "../../shared/json";
 import { HttpError } from "./lib/http";
 import { createPostgresMcpProductReceipts } from "./mcp/operations";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 export type WorkspaceDocumentProcessingSettings = {
   enable_smart_splitting: boolean;
   exclude_blank_pages: boolean;
 };
 
-export const DEFAULT_DOCUMENT_PROCESSING_SETTINGS: Readonly<WorkspaceDocumentProcessingSettings> = Object.freeze({
-  enable_smart_splitting: false,
-  exclude_blank_pages: false,
-});
-
-/** Added by the Workspace product migration; missing settings keep existing upload behavior. */
 export function validateDocumentProcessingSettings(value: JsonValue | undefined): WorkspaceDocumentProcessingSettings {
-  if (!isJsonObject(value)) throw invalidSettings();
-  const settings = value;
-
   if (
-    Object.keys(settings).some((key) => key !== "enable_smart_splitting" && key !== "exclude_blank_pages") ||
-    !isBoolean(settings.enable_smart_splitting) ||
-    !isBoolean(settings.exclude_blank_pages)
+    !isJsonObject(value) ||
+    Object.keys(value).some((key) => key !== "enable_smart_splitting" && key !== "exclude_blank_pages") ||
+    !isBoolean(value.enable_smart_splitting) ||
+    !isBoolean(value.exclude_blank_pages)
   )
-    throw invalidSettings();
+    throw new HttpError(400, "invalid_document_processing_settings", "Provide enable_smart_splitting and exclude_blank_pages as true or false.");
 
-  return { enable_smart_splitting: settings.enable_smart_splitting, exclude_blank_pages: settings.exclude_blank_pages };
-}
-
-function invalidSettings() {
-  return new HttpError(
-    400,
-    "invalid_document_processing_settings",
-    "Provide enable_smart_splitting and exclude_blank_pages as true or false.",
-  );
+  return { enable_smart_splitting: value.enable_smart_splitting, exclude_blank_pages: value.exclude_blank_pages };
 }
 
 /** Capture at acceptance: blank-page removal is part of splitting, never an independent stage. */
@@ -62,11 +46,7 @@ function assertProcessingSettingsMatch(
 }
 
 export function createPostgresWorkspaceProcessingSettingsStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  const transaction = <T>(work: (database: PostgresDatabase) => Promise<T>) =>
-    workspace.transaction((client) => work(postgresDatabase(client)));
-
-  const read = <T>(work: (db: ReturnType<typeof postgresDatabase>) => Promise<T>) =>
-    workspace.read((client) => work(postgresDatabase(client)));
+  const { transaction, read } = workspace;
 
   async function readSettings(database: PostgresDatabase, lock: boolean): Promise<WorkspaceDocumentProcessingSettings> {
     const row = await database.get<{ enable_smart_splitting: number; exclude_blank_pages: number }>(
@@ -74,10 +54,11 @@ export function createPostgresWorkspaceProcessingSettingsStore(workspace: Return
        WHERE singleton = 1${lock ? " FOR UPDATE" : ""}`,
     );
 
-    return row ? {
-      enable_smart_splitting: Boolean(row.enable_smart_splitting),
-      exclude_blank_pages: Boolean(row.exclude_blank_pages),
-    } : { ...DEFAULT_DOCUMENT_PROCESSING_SETTINGS };
+    // A Workspace without a settings row keeps the original upload behavior.
+    return {
+      enable_smart_splitting: Boolean(row?.enable_smart_splitting),
+      exclude_blank_pages: Boolean(row?.exclude_blank_pages),
+    };
   }
 
   async function writeSettings(database: PostgresDatabase, settings: WorkspaceDocumentProcessingSettings) {

@@ -1,6 +1,7 @@
 import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAppRuntimeCore, createWorkspaceRequestLayer } from "../../lib/appRuntime.js";
+import { createTestResultCache } from "../../lib/testing/evaluations.js";
 import { useEvaluations } from "./useEvaluations.js";
 import { createResultCache } from "./resultCache.js";
 import { FakeKeyRange, createFakeIndexedDB } from "../../test/fakeIndexedDB.js";
@@ -25,7 +26,7 @@ const props = {
   sessionId: "session",
   enabled: true,
   active: true,
-  createCache: () => createResultCache({ indexedDB: database, keyRange: FakeKeyRange }),
+  createCache: () => createTestResultCache(database),
 };
 
 const onUnauthorized = vi.fn();
@@ -129,6 +130,14 @@ async function initialized({ documents = 1, extra = {} } = {}) {
   return hook;
 }
 
+// Runs every candidate and waits until each running document has opened its stream.
+async function runAll(result, streamCount = 1) {
+  act(() => {
+    result.current.run(result.current.state.candidates.map((c) => c.id));
+  });
+  await waitFor(() => expect(streams).toHaveLength(streamCount));
+}
+
 const pairOf = (result, docIndex, candidateIndex) =>
   result.current.state.pairs[result.current.state.documents[docIndex].key]?.[
     result.current.state.candidates[candidateIndex].id
@@ -194,10 +203,7 @@ const success = (stream, index, answer = 10, extra = {}) =>
 it("uploads once, preserves submitted snapshots during edits, keeps the previous success after a failed rerun", async () => {
   const { result } = await initialized();
   const candidate = result.current.state.candidates[0];
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   const [stream] = streams;
   expect(stream.evaluation).toMatchObject({
     action_id: "action-1",
@@ -236,10 +242,7 @@ it("same-Workspace navigation preserves state; clear ignores late events without
   const documents = result.current.state.documents;
   rerender({ ...props, active: false });
   expect(result.current.state.documents).toBe(documents);
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   act(() => result.current.clear());
   await act(async () => {
     success(streams[0], 0, 99);
@@ -358,10 +361,7 @@ it("aborts the setup request on leaving the page while keeping an open run on sa
 
 it("interruption retains completed results, marks unfinished pairs and never replays", async () => {
   const { result } = await initialized();
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   await act(async () => {
     success(streams[0], 0);
     streams[0].controller.error(new Error("Network lost"));
@@ -547,10 +547,7 @@ it("starts the chosen candidates in the chosen mode and removes idle candidates"
 
 it("removes a candidate with its results at once, and undo restores both", async () => {
   const { result } = await initialized();
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   await act(async () => {
     success(streams[0], 0, 10);
     success(streams[0], 1, 12);
@@ -590,16 +587,13 @@ it("undo after removing a candidate whose result can't be read restores the cand
   let failReads = false;
 
   const createCache = () => {
-    const cache = createResultCache({ indexedDB: database, keyRange: FakeKeyRange });
+    const cache = createTestResultCache(database);
 
     return { ...cache, load: (...args) => (failReads ? Promise.reject(new Error("corrupt")) : cache.load(...args)) };
   };
 
   const { result } = await initialized({ extra: { createCache } });
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   await act(async () => {
     success(streams[0], 0, 10);
     success(streams[0], 1, 12);
@@ -622,10 +616,7 @@ it("undo after removing a candidate whose result can't be read restores the cand
 
 it("removes a document with its results at once, and undo restores it in its position", async () => {
   const { result } = await initialized({ documents: 3 });
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(3));
+  await runAll(result, 3);
   await act(async () => {
     for (const stream of streams) {
       success(stream, 0, 10);
@@ -857,10 +848,7 @@ it("does not restore a removed candidate after the mode changed", async () => {
 it("stages one action's document operations within the service concurrency and releases the action", async () => {
   setup.staging.document_concurrency = 2;
   const { result } = await initialized({ documents: 3 });
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(2));
+  await runAll(result, 2);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(streams).toHaveLength(2);
   expect(pairOf(result, 2, 0).status).toBe("staged");
@@ -984,10 +972,7 @@ it("replaces an expired action once, then keeps the refreshed action for the ret
     return server("/v1/evaluations/run", options);
   };
 
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   expect(streams[0].evaluation.action_id).toBe("action-2");
   expect(calls("POST", "/evaluations/run")).toHaveLength(2);
 
@@ -1099,10 +1084,7 @@ it("sends saved entries by identity and handles deletion and missing originals p
     JSON.parse(options.body).document.id === "evd_b"
       ? Response.json({ error: { code: "source_missing", message: "Missing" } }, { status: 404 })
       : server("/v1/evaluations/run", options);
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   expect(streams[0].options.headers.get("content-type")).toBe("application/json");
   expect(JSON.parse(streams[0].options.body).document).toEqual({ kind: "saved", id: "evd_a" });
   await waitFor(() => expect(result.current.state.documents[1].availability).toBe("missing"));
@@ -1232,10 +1214,7 @@ it("returns the current saved set on a stale update and replaces it only against
 
 it("keeps result details encrypted in the cache and decrypts them again on demand without running models", async () => {
   const { result } = await initialized();
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   await act(async () => {
     success(streams[0], 0, 10);
     success(streams[0], 1, 12);
@@ -1270,10 +1249,7 @@ it("pauses staging when result details can't be stored and resumes only after an
   setup.staging.document_concurrency = 1;
   const { result } = await initialized({ documents: 3 });
   database.failWrites = "QuotaExceededError";
-  act(() => {
-    result.current.run(result.current.state.candidates.map((c) => c.id));
-  });
-  await waitFor(() => expect(streams).toHaveLength(1));
+  await runAll(result);
   await act(async () => {
     success(streams[0], 0);
     success(streams[0], 1);

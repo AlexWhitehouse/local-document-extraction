@@ -58,6 +58,10 @@ export type LocalWorkspaceMember = {
   role: WorkspaceRole;
 };
 
+type CancelledInvitation = { ok: true; invitation_id: string; status: "cancelled" };
+
+type ManagedWorkspaceInput = { workspaceId: string; userId: string };
+
 export type LocalWorkspaceMemberActionResult = {
   workspace_id: string;
   user_id: string;
@@ -97,11 +101,7 @@ export type LocalWorkspaceControl = {
   recordInvitationEmailAttempt(input: InvitationEmailAttempt): Promise<void>;
   refreshInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<LocalWorkspaceInvitation>;
   canCreateWorkspaces(userId: string): Promise<boolean>;
-  acceptInvitation(input: { invitationId: string; userId: string; userEmail: string }): Promise<{
-    ok: true;
-    workspace_id: string;
-    role: "owner" | "admin" | "member";
-  }>;
+  acceptInvitation(input: { invitationId: string; userId: string; userEmail: string }): Promise<AcceptInvitationResult>;
   applyWorkspaceMemberAction(input: {
     workspaceId: string;
     actorUserId: string;
@@ -116,17 +116,9 @@ export type LocalWorkspaceControl = {
     email: string;
     role?: string;
   }): Promise<LocalWorkspaceInvitation>;
-  cancelInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<{
-    ok: true;
-    invitation_id: string;
-    status: "cancelled";
-  }>;
+  cancelInvitation(input: { workspaceId: string; invitationId: string; userId: string }): Promise<CancelledInvitation>;
   completeWorkspaceDeletionIntent(input: { workspaceId: string }): Promise<void>;
-  declineInvitation(input: { invitationId: string; userEmail: string }): Promise<{
-    ok: true;
-    invitation_id: string;
-    status: "cancelled";
-  }>;
+  declineInvitation(input: { invitationId: string; userEmail: string }): Promise<CancelledInvitation>;
   completeStarterTemplateBootstrap(input: { workspaceId: string }): Promise<void>;
   createWorkspace(input: { userId: string; name?: string }): Promise<CreatedLocalWorkspace>;
   deleteWorkspace(input: { workspaceId: string; userId: string; enqueueDeletion?: boolean }): Promise<void>;
@@ -145,12 +137,7 @@ export type LocalWorkspaceControl = {
     workspace_id: string;
     source_retention_disabled: boolean;
   }>;
-  rotateApiKey(input: { workspaceId: string; userId: string }): Promise<{
-    workspace_id: string;
-    api_key: string;
-    has_api_key: true;
-    rotated_at: string;
-  }>;
+  rotateApiKey(input: ManagedWorkspaceInput): Promise<RotateApiKeyResult>;
   workspaceExists(input: { workspaceId: string }): Promise<boolean>;
 };
 
@@ -286,12 +273,10 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
   };
 }
 
-type CancelInvitationResult = { ok: true; invitation_id: string; status: "cancelled" };
-
 async function cancelInvitation(
   database: PostgresDatabase,
   input: { workspaceId: string; invitationId: string; userId: string },
-): Promise<CancelInvitationResult> {
+): Promise<CancelledInvitation> {
   await requireManager(database, input.workspaceId, input.userId, "Only owners/admins can manage invitations");
 
   const invitation = await database.get("SELECT id FROM workspace_invitations WHERE id = $1 AND workspace_id = $2 AND status = 'pending' LIMIT 1", input.invitationId, input.workspaceId);
@@ -302,12 +287,10 @@ async function cancelInvitation(
   return { ok: true, invitation_id: input.invitationId, status: "cancelled" };
 }
 
-type DeclineInvitationResult = { ok: true; invitation_id: string; status: "cancelled" };
-
 async function declineInvitation(
   database: PostgresDatabase,
   input: { invitationId: string; userEmail: string },
-): Promise<DeclineInvitationResult> {
+): Promise<CancelledInvitation> {
   const invitation = await database.get<{ id: string; email: string; status: string }>("SELECT id, email, status FROM workspace_invitations WHERE id = $1 LIMIT 1", input.invitationId);
 
   if (!invitation || invitation.status !== "pending")
@@ -421,7 +404,7 @@ function leaveWorkspace(
 
     const replacementWorkspace =
       acceptedWorkspaces.length <= 1
-        ? await createWorkspaceRecord(database, {
+        ? await createWorkspace(database, {
             userId: input.userId,
             name: `${normalizedUserName(input.userName)} Workspace`,
             bootstrapProductData: true,
@@ -525,14 +508,7 @@ async function listAcceptedWorkspaces(
   return await listMembershipWorkspaces(database, input.userId);
 }
 
-function createWorkspace(
-  database: PostgresDatabase,
-  input: { userId: string; name?: string; bootstrapProductData?: boolean },
-): Promise<CreatedLocalWorkspace> {
-  return createWorkspaceRecord(database, input);
-}
-
-async function createWorkspaceRecord(
+async function createWorkspace(
   database: PostgresDatabase,
   input: { userId: string; name?: string; bootstrapProductData?: boolean },
 ): Promise<CreatedLocalWorkspace> {
@@ -570,41 +546,15 @@ async function getAcceptedWorkspaceContext(
   return row && withApiKeyFlag(row);
 }
 
-type RenameWorkspaceResult = { workspace_id: string; name: string };
-
-async function renameWorkspace(
-  database: PostgresDatabase,
-  input: { workspaceId: string; userId: string; name: string },
-): Promise<RenameWorkspaceResult> {
-  const membership = await getMembership(database, input.workspaceId, input.userId);
-
-  if (!membership) {
-    throw new LocalWorkspaceControlError("not_found", "Workspace not found");
-  }
-
-  if (membership.role !== "owner" && membership.role !== "admin") {
-    throw new LocalWorkspaceControlError("forbidden", "Only owners/admins can update workspace settings");
-  }
-
+async function renameWorkspace(database: PostgresDatabase, input: ManagedWorkspaceInput & { name: string }) {
+  await requireSettingsManager(database, input);
   await database.run("UPDATE workspaces SET name = $1 WHERE id = $2", input.name, input.workspaceId);
 
   return { workspace_id: input.workspaceId, name: input.name };
 }
 
-type SetWorkspaceSourceRetentionResult = { workspace_id: string; source_retention_disabled: boolean };
-
-async function setWorkspaceSourceRetention(
-  database: PostgresDatabase,
-  input: { workspaceId: string; userId: string; disabled: boolean },
-): Promise<SetWorkspaceSourceRetentionResult> {
-  const membership = await getMembership(database, input.workspaceId, input.userId);
-
-  if (!membership) throw new LocalWorkspaceControlError("not_found", "Workspace not found");
-
-  if (membership.role !== "owner" && membership.role !== "admin") {
-    throw new LocalWorkspaceControlError("forbidden", "Only owners/admins can update workspace settings");
-  }
-
+async function setWorkspaceSourceRetention(database: PostgresDatabase, input: ManagedWorkspaceInput & { disabled: boolean }) {
+  await requireSettingsManager(database, input);
   await database.run("UPDATE workspaces SET source_retention_disabled = $1 WHERE id = $2", Number(input.disabled), input.workspaceId);
 
   return { workspace_id: input.workspaceId, source_retention_disabled: input.disabled };
@@ -612,7 +562,7 @@ async function setWorkspaceSourceRetention(
 
 type RotateApiKeyResult = { workspace_id: string; api_key: string; has_api_key: true; rotated_at: string };
 
-async function rotateApiKey(database: PostgresDatabase, input: { workspaceId: string; userId: string }): Promise<RotateApiKeyResult> {
+async function rotateApiKey(database: PostgresDatabase, input: ManagedWorkspaceInput): Promise<RotateApiKeyResult> {
   await requireManager(database, input.workspaceId, input.userId, "Only owners/admins can rotate workspace API keys");
   const apiKey = newId("key");
   const rotatedAt = nowIso();
@@ -677,6 +627,16 @@ async function getMembership(
   userId: string,
 ): Promise<{ role: WorkspaceRole } | null> {
   return await database.get<{ role: WorkspaceRole }>("SELECT role FROM workspace_memberships WHERE workspace_id = $1 AND user_id = $2 LIMIT 1", workspaceId, userId);
+}
+
+async function requireSettingsManager(database: PostgresDatabase, input: ManagedWorkspaceInput): Promise<void> {
+  const membership = await getMembership(database, input.workspaceId, input.userId);
+
+  if (!membership) throw new LocalWorkspaceControlError("not_found", "Workspace not found");
+
+  if (membership.role !== "owner" && membership.role !== "admin") {
+    throw new LocalWorkspaceControlError("forbidden", "Only owners/admins can update workspace settings");
+  }
 }
 
 async function requireManager(database: PostgresDatabase, workspaceId: string, userId: string, message: string): Promise<void> {

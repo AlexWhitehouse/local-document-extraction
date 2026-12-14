@@ -99,16 +99,12 @@ ${escapeHtml(content.disclaimer)}
 </html>`;
 }
 
-function renderAccountLinkText(content: AccountLinkEmailContent): string {
-  return `${content.heading}\n\n${content.body}\n\n${content.actionLabel}:\n${content.url}\n\n${content.expiry}\n\n${content.disclaimer}\n\n— ${PRODUCT_NAME}`;
-}
-
 function renderAccountLinkEmail(from: EmailSender, content: AccountLinkEmailContent): AccountEmail {
   return {
     from,
     subject: content.subject,
     html: renderAccountLinkHtml(content),
-    text: renderAccountLinkText(content),
+    text: `${content.heading}\n\n${content.body}\n\n${content.actionLabel}:\n${content.url}\n\n${content.expiry}\n\n${content.disclaimer}\n\n— ${PRODUCT_NAME}`,
   };
 }
 

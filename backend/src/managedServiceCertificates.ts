@@ -99,7 +99,6 @@ export function ensureServicesCa(state: string) {
 }
 
 async function ensureSigner({ certificate, key }: ReturnType<typeof activeSigner>, commonName: string) {
-
   if (await readCertificate(certificate)) {
     if (!(await Bun.file(key).exists())) throw new Error("The installation services CA private key is missing.");
 
@@ -127,11 +126,7 @@ async function ensureSigner({ certificate, key }: ReturnType<typeof activeSigner
   }
 }
 
-export async function readServicesCa(path: string) {
-  return readOptionalCertificateFile(path);
-}
-
-async function readOptionalCertificateFile(path: string) {
+export function readServicesCa(path: string) {
   return readFile(path, "utf8").catch((error) => {
     if (hasFilesystemErrorCode(error, "ENOENT")) return null;
     throw error;
@@ -139,7 +134,7 @@ async function readOptionalCertificateFile(path: string) {
 }
 
 export function readReplacementServicesCa(state: string) {
-  return readOptionalCertificateFile(replacementSigner(state).certificate);
+  return readServicesCa(replacementSigner(state).certificate);
 }
 
 export async function stageServicesCa(state: string, previousCa: string) {

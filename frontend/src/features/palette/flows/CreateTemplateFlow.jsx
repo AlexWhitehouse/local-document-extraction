@@ -10,7 +10,7 @@ import { useAsyncAction } from "../../ui/useAsyncAction.js";
 import { describeError } from "../../../lib/describeError";
 import { pluralize } from "../../../lib/text.js";
 import { FlowStep, FlowThinking } from "./flowParts.jsx";
-import { useFinish, useFlowBack } from "./useFlowBack.js";
+import { useFinish, useFlowBack } from "./flowHooks.js";
 import { EMPTY_DRAFT, proposalError, requestProposal } from "./templateDrafts.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };

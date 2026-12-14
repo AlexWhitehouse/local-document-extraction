@@ -2,7 +2,7 @@
 
 Document Extraction converts PDFs and images to structured data. Define the required fields in a **template**, then upload documents. Your selected AI model extracts the field values. Review results in the browser, export them to Excel, or retrieve them through the API.
 
-The app runs on your computer at `http://127.0.0.1:8787`. It stores accounts, templates, and results locally. It sends documents only to the Workspace’s configured model gateway. Select a local model to keep extraction local.
+The app runs on your computer at `http://127.0.0.1:8787`. Your installation stores accounts, templates, and results in its configured PostgreSQL database, and document files in its configured S3-compatible storage. For extraction, it sends documents only to the Workspace’s configured model gateway. Select a local model and local storage to keep documents on your own machines.
 
 ## What you can do
 

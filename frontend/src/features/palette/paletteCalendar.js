@@ -1,9 +1,13 @@
 import { isIsoDate } from "../../../../shared/documentSearch.ts";
-import { phraseKey } from "./phraseKey.js";
-import { utcToday } from "./utcToday.js";
+import { phraseKey } from "./commandText.js";
 
 // Palette dates are UTC calendar days (YYYY-MM-DD), like the server upload-date filters.
 /** @typedef {{ from: string|null, to: string|null }} DateRange */
+
+/** UTC calendar day (YYYY-MM-DD), as used to compare Document upload dates. */
+export function utcToday(now = new Date()) {
+  return now.toISOString().slice(0, 10);
+}
 
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
@@ -322,10 +326,15 @@ export function resolveDateRange(startCore, endCore, today, pastBias) {
 }
 
 /**
+ * Resolves a date phrase against the UTC calendar. Weeks start on Monday; "last week" is the previous
+ * Monday to Sunday; "last 7 days" and "past week" end today. Accepts the forms the lexer marks as dates,
+ * including "since/before/after/until <date>", ISO and UK dates, "1 March 2026", "March" and "March 2026".
+ * Phrases outside the years 1000–9999 give null.
  * @param {string} phrase
- * @param {string} today
- * @param {boolean} pastBias
- * @returns {DateRange | null}
+ * @param {string} today `YYYY-MM-DD`, today's UTC date
+ * @param {boolean} pastBias true for upload dates: dates without a year that would fall after today move to
+ *   the previous year, as uploads can't be in the future
+ * @returns {DateRange | null} Inclusive days. An open-ended phrase ("since…", "before…") leaves one end null.
  */
 export function parseDatePhrase(phrase, today, pastBias) {
   const text = phrase.trim().replace(/\s+/g, " ");
@@ -375,21 +384,6 @@ function applyDatePrefix(prefix, base) {
   if (prefix === "from" && base.from === base.to) return { from: base.from, to: null };
 
   return base;
-}
-
-/**
- * Resolves a date phrase against the UTC calendar. Weeks start on Monday; "last week" is the previous
- * Monday to Sunday; "last 7 days" and "past week" end today. Accepts the forms the lexer marks as dates,
- * including "since/before/after/until <date>", ISO and UK dates, "1 March 2026", "March" and "March 2026".
- * Dates without a year that would fall after today move to the previous year, as uploads can't be in the future.
- * Phrases outside the years 1000–9999 give null.
- *
- * @param {string} phrase
- * @param {string} [today] `YYYY-MM-DD`, today's UTC date. Defaults to the current UTC day.
- * @returns {DateRange | null} Inclusive days. An open-ended phrase ("since…", "before…") leaves one end null.
- */
-export function resolveRelativeDate(phrase, today = utcToday()) {
-  return parseDatePhrase(phrase, today, true);
 }
 
 /**

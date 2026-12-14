@@ -4,9 +4,6 @@ import { createLocalApplication, createLocalSourceFileRetention } from "./testin
 import { readObjectResponse, readUserResponse } from "./testing/responseFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 // @ts-expect-error The frontend's JavaScript sources are type-checked by its Vite build.
 import { createDocumentRequestAdapter } from "../../frontend/src/features/documents/documentRequestAdapter.js";
@@ -15,28 +12,10 @@ import { createLocalAuth } from "./localAuth";
 import { createTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 
-import { createFetchRequest, createSignedInUser } from "./testing/localAuthTestClient";
+import { createProductAuth, createSignedInUser, createFetchRequest } from "./testing/localAuthTestClient";
 
 test("terminal Document deletion crosses the adapter and Fetch application without affecting other product data", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-document-delete-"));
-  const database = testProductDatabase(stateDirectory);
-  const verificationLinks: string[] = [];
-
-  const auth = await createLocalAuth({
-    requireEmailVerification: true,
-    baseURL: "http://127.0.0.1:8787",
-    pool: database.pool,
-    mailSink: {
-      capture: async (message) => {
-        const link = message.text.match(/https?:\/\/\S+/)?.[0];
-
-        if (link) verificationLinks.push(link);
-      },
-    },
-    secret: "01234567890123456789012345678901",
-  });
-
-  const workspaceControl = createLocalWorkspaceControl(database);
+  const { stateDirectory, auth, verificationLinks, workspaceControl } = await createProductAuth("document-extraction-document-delete-");
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
 
   const application = createLocalApplication({
@@ -46,109 +25,105 @@ test("terminal Document deletion crosses the adapter and Fetch application witho
     workspaceControl,
   });
 
-  try {
-    const owner = await createSignedInUser({
-      application,
-      auth,
-      email: "ada@example.com",
-      name: "Ada Lovelace",
-      verificationLinks,
-    });
+  const owner = await createSignedInUser({
+    application,
+    auth,
+    email: "ada@example.com",
+    name: "Ada Lovelace",
+    verificationLinks,
+  });
 
-    const stranger = await createSignedInUser({
-      application,
-      auth,
-      email: "grace@example.com",
-      name: "Grace Hopper",
-      verificationLinks,
-    });
+  const stranger = await createSignedInUser({
+    application,
+    auth,
+    email: "grace@example.com",
+    name: "Grace Hopper",
+    verificationLinks,
+  });
 
-    const workspace = (await workspaceControl.listAcceptedWorkspaces({
-      userId: owner.session.id,
-      userName: owner.session.name,
-    }))[0]!;
+  const workspace = (await workspaceControl.listAcceptedWorkspaces({
+    userId: owner.session.id,
+    userName: owner.session.name,
+  }))[0]!;
 
-    const sourceKeys = await createTerminalJobs({ sourceFiles, stateDirectory, workspaceId: workspace.id });
-    const beforeDeletion = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
-    expect(await beforeDeletion.getExtractionJob("job_completed")).toEqual(expect.objectContaining({ status: "completed" }));
-    beforeDeletion.close();
+  const sourceKeys = await createTerminalJobs({ sourceFiles, stateDirectory, workspaceId: workspace.id });
+  const beforeDeletion = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
+  expect(await beforeDeletion.getExtractionJob("job_completed")).toEqual(expect.objectContaining({ status: "completed" }));
+  beforeDeletion.close();
 
-    const ownerAdapter = createDocumentRequestAdapter({
-      request: createFetchRequest(application, owner.cookie, workspace.id),
-    });
+  const ownerAdapter = createDocumentRequestAdapter({
+    request: createFetchRequest(application, owner.cookie, workspace.id),
+  });
 
-    const completedDeletion = await ownerAdapter.deleteDocument("job_completed");
-    expect(completedDeletion).toEqual({
-      deleted: true,
-      job_id: "job_completed",
-    });
-    await expect(sourceFiles.read(sourceKeys.completed, workspace.id)).resolves.toBeNull();
-    const afterCompleted = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
-    expect(await afterCompleted.getExtractionJob("job_completed")).toBeNull();
-    expect(await afterCompleted.getExtractionJob("job_failed")).toEqual(expect.objectContaining({ status: "failed" }));
-    expect(await afterCompleted.getExtractionJob("job_queued")).toEqual(expect.objectContaining({ status: "queued" }));
-    expect(await afterCompleted.getTemplate("tpl_invoice")).toEqual(expect.objectContaining({ id: "tpl_invoice" }));
-    afterCompleted.close();
-    const productDatabase = testProductQueries({ stateDirectory, workspaceId: workspace.id });
+  const completedDeletion = await ownerAdapter.deleteDocument("job_completed");
+  expect(completedDeletion).toEqual({
+    deleted: true,
+    job_id: "job_completed",
+  });
+  await expect(sourceFiles.read(sourceKeys.completed, workspace.id)).resolves.toBeNull();
+  const afterCompleted = openLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id })!;
+  expect(await afterCompleted.getExtractionJob("job_completed")).toBeNull();
+  expect(await afterCompleted.getExtractionJob("job_failed")).toEqual(expect.objectContaining({ status: "failed" }));
+  expect(await afterCompleted.getExtractionJob("job_queued")).toEqual(expect.objectContaining({ status: "queued" }));
+  expect(await afterCompleted.getTemplate("tpl_invoice")).toEqual(expect.objectContaining({ id: "tpl_invoice" }));
+  afterCompleted.close();
+  const productDatabase = testProductQueries({ stateDirectory, workspaceId: workspace.id });
 
-    expect(await productDatabase.all("SELECT job_id FROM job_results WHERE job_id = $1", "job_completed")).toEqual([]);
-    expect(await productDatabase.all("SELECT job_id FROM source_files WHERE job_id = $1", "job_completed")).toEqual(
-      [],
-    );
+  expect(await productDatabase.all("SELECT job_id FROM job_results WHERE job_id = $1", "job_completed")).toEqual([]);
+  expect(await productDatabase.all("SELECT job_id FROM source_files WHERE job_id = $1", "job_completed")).toEqual(
+    [],
+  );
 
-    await expect(ownerAdapter.deleteDocument("job_failed")).resolves.toEqual({
-      deleted: true,
-      job_id: "job_failed",
-    });
-    await expect(sourceFiles.read(sourceKeys.failed, workspace.id)).resolves.toBeNull();
-    await expect(ownerAdapter.deleteDocument("job_completed")).rejects.toMatchObject({
-      code: "not_found",
-      status: 404,
-    });
-    await expect(ownerAdapter.deleteDocument("job_queued")).resolves.toEqual({
-      deleted: true,
-      job_id: "job_queued",
-    });
-    await expect(sourceFiles.read(sourceKeys.queued, workspace.id)).resolves.toBeNull();
+  await expect(ownerAdapter.deleteDocument("job_failed")).resolves.toEqual({
+    deleted: true,
+    job_id: "job_failed",
+  });
+  await expect(sourceFiles.read(sourceKeys.failed, workspace.id)).resolves.toBeNull();
+  await expect(ownerAdapter.deleteDocument("job_completed")).rejects.toMatchObject({
+    code: "not_found",
+    status: 404,
+  });
+  await expect(ownerAdapter.deleteDocument("job_queued")).resolves.toEqual({
+    deleted: true,
+    job_id: "job_queued",
+  });
+  await expect(sourceFiles.read(sourceKeys.queued, workspace.id)).resolves.toBeNull();
 
-    const strangerAdapter = createDocumentRequestAdapter({
-      request: createFetchRequest(application, stranger.cookie, workspace.id),
-    });
+  const strangerAdapter = createDocumentRequestAdapter({
+    request: createFetchRequest(application, stranger.cookie, workspace.id),
+  });
 
-    await expect(strangerAdapter.deleteDocument("job_api_key")).rejects.toMatchObject({
-      code: "forbidden",
-      status: 403,
-    });
+  await expect(strangerAdapter.deleteDocument("job_api_key")).rejects.toMatchObject({
+    code: "forbidden",
+    status: 403,
+  });
 
-    const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id })).api_key;
-    const collectionUrl = "http://127.0.0.1:8787/v1/jobs";
+  const apiKey = (await workspaceControl.rotateApiKey({ workspaceId: workspace.id, userId: owner.session.id })).api_key;
+  const collectionUrl = "http://127.0.0.1:8787/v1/jobs";
 
-    const anonymousCollectionDeletion = await application(new Request(collectionUrl, { method: "DELETE" }));
-    expect(anonymousCollectionDeletion.status).toBe(401);
+  const anonymousCollectionDeletion = await application(new Request(collectionUrl, { method: "DELETE" }));
+  expect(anonymousCollectionDeletion.status).toBe(401);
 
-    const collectionDeletion = await application(
-      new Request(collectionUrl, { method: "DELETE", headers: { authorization: `Bearer ${apiKey}` } }),
-    );
+  const collectionDeletion = await application(
+    new Request(collectionUrl, { method: "DELETE", headers: { authorization: `Bearer ${apiKey}` } }),
+  );
 
-    expect(collectionDeletion.status).toBe(404);
-    expect(await readObjectResponse(collectionDeletion)).toEqual({ error: { code: "not_found", message: "Job not found" } });
+  expect(collectionDeletion.status).toBe(404);
+  expect(await readObjectResponse(collectionDeletion)).toEqual({ error: { code: "not_found", message: "Job not found" } });
 
-    const apiKeyResponse = await application(
-      new Request("http://127.0.0.1:8787/v1/jobs/job_api_key", {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${apiKey}` },
-      }),
-    );
+  const apiKeyResponse = await application(
+    new Request("http://127.0.0.1:8787/v1/jobs/job_api_key", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${apiKey}` },
+    }),
+  );
 
-    expect(apiKeyResponse.status).toBe(200);
-    await expect(sourceFiles.read(sourceKeys.apiKey, workspace.id)).resolves.toBeNull();
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(apiKeyResponse.status).toBe(200);
+  await expect(sourceFiles.read(sourceKeys.apiKey, workspace.id)).resolves.toBeNull();
 });
 
 test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives restart after %s", async (failure) => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-delete-recovery-"));
+  const stateDirectory = await createTestProductDirectory("document-delete-recovery-");
   const database = testProductDatabase(stateDirectory);
 
   const auth = await createLocalAuth({
@@ -235,7 +210,6 @@ test.each(["failed unlink", "interrupted deletion"])("Source cleanup survives re
   } finally {
     registry.closeAll();
     restarted?.closeAll();
-    await rm(stateDirectory, { recursive: true, force: true });
   }
 });
 
@@ -257,72 +231,68 @@ async function createTerminalJobs({
 
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
 
-  try {
-    await store.createTemplate({
+  await store.createTemplate({
+    templateId: "tpl_invoice",
+    name: "Invoice",
+    description: null,
+    fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number", data_type: "string" }],
+    createdAt: "2026-07-10T12:00:00.000Z",
+  });
+
+  for (const [jobId, sourceFileKey] of [
+    ["job_completed", sourceKeys.completed],
+    ["job_failed", sourceKeys.failed],
+    ["job_queued", sourceKeys.queued],
+    ["job_api_key", sourceKeys.apiKey],
+  ]) {
+    await store.createQueuedExtractionJob({
+      jobId,
       templateId: "tpl_invoice",
-      name: "Invoice",
-      description: null,
-      fields: [{ id: "invoice_number", name: "Invoice number", description: "Invoice number", data_type: "string" }],
-      createdAt: "2026-07-10T12:00:00.000Z",
+      templateVersion: 1,
+      sourceFileKey,
+      sourceMimeType: "image/png",
+      sourceName: `${jobId}.png`,
+      sourceFilePageCount: null,
+      submittedAt: "2026-07-10T12:00:00.000Z",
     });
+  }
 
-    for (const [jobId, sourceFileKey] of [
-      ["job_completed", sourceKeys.completed],
-      ["job_failed", sourceKeys.failed],
-      ["job_queued", sourceKeys.queued],
-      ["job_api_key", sourceKeys.apiKey],
-    ]) {
-      await store.createQueuedExtractionJob({
-        jobId,
-        templateId: "tpl_invoice",
-        templateVersion: 1,
-        sourceFileKey,
-        sourceMimeType: "image/png",
-        sourceName: `${jobId}.png`,
-        sourceFilePageCount: null,
-        submittedAt: "2026-07-10T12:00:00.000Z",
-      });
-    }
+  await store.claimExtractionJobForProcessing({
+    jobId: "job_completed",
+    attempt: 1,
+    claimedAt: "2026-07-10T12:01:00.000Z",
+  });
+  await store.completeExtractionJob({
+    jobId: "job_completed",
+    attempt: 1,
+    completedAt: "2026-07-10T12:02:00.000Z",
+    modelName: "test-model",
+    route: "test-route",
+    results: [
+      {
+        field_id: "invoice_number",
+        status: "ok",
+        answer: "INV-001",
+        normalized_value: "INV-001",
+        confidence: 1,
+        evidence: null,
+      },
+    ],
+  });
 
+  for (const jobId of ["job_failed", "job_api_key"]) {
     await store.claimExtractionJobForProcessing({
-      jobId: "job_completed",
+      jobId,
       attempt: 1,
       claimedAt: "2026-07-10T12:01:00.000Z",
     });
-    await store.completeExtractionJob({
-      jobId: "job_completed",
+    await store.failExtractionJob({
+      jobId,
       attempt: 1,
-      completedAt: "2026-07-10T12:02:00.000Z",
-      modelName: "test-model",
-      route: "test-route",
-      results: [
-        {
-          field_id: "invoice_number",
-          status: "ok",
-          answer: "INV-001",
-          normalized_value: "INV-001",
-          confidence: 1,
-          evidence: null,
-        },
-      ],
+      failedAt: "2026-07-10T12:02:00.000Z",
+      errorCode: "test_failure",
+      errorMessage: "Test failure",
     });
-
-    for (const jobId of ["job_failed", "job_api_key"]) {
-      await store.claimExtractionJobForProcessing({
-        jobId,
-        attempt: 1,
-        claimedAt: "2026-07-10T12:01:00.000Z",
-      });
-      await store.failExtractionJob({
-        jobId,
-        attempt: 1,
-        failedAt: "2026-07-10T12:02:00.000Z",
-        errorCode: "test_failure",
-        errorMessage: "Test failure",
-      });
-    }
-  } finally {
-    store.close();
   }
 
   return sourceKeys;

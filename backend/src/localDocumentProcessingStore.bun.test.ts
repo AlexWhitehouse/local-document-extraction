@@ -4,18 +4,8 @@ import { testProductDatabase, testProductQueries } from "./testing/productDataba
 import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
-import { afterEach, expect } from "bun:test";
+import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const cleanup: Array<() => Promise<void>> = [];
-
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-});
 
 const at = "2026-10-02T12:00:00.000Z";
 
@@ -24,12 +14,8 @@ const earlier = "2026-09-01T12:00:00.000Z";
 const fields = [{ id: "total", name: "Total", description: "Amount due", data_type: "number" as const }];
 
 async function harness() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-store-"), ["test"]);
+  const stateDirectory = await createTestProductDirectory("document-processing-store-", ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
-  cleanup.push(async () => {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  });
   await store.createTemplate({
     templateId: "invoice",
     name: "Invoice",
@@ -334,6 +320,8 @@ test("packet commit rejects late rounds and concurrent manual revisions without 
       round: 1,
       reason: "Late result",
       evidence: [],
+      groups: [],
+      exclusions: [],
       updatedAt: at,
     }),
   ).toBe(false);

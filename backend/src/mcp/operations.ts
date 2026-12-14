@@ -59,6 +59,11 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
     return row ? operation(row) : null;
   }
 
+  const findRow = (db: PostgresDatabase, actor: DelegatedActor, action: string, key: string) => db.get<OperationRow>(
+    `SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`,
+    actor.grantId, actor.workspaceId, action, key,
+  );
+
   return {
     get, recoverInterrupted,
     transaction: database.transaction,
@@ -77,7 +82,7 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
       });
     },
     async find(actor: DelegatedActor, action: string, key: string): Promise<McpOperation | null> {
-      const row = await database.get<OperationRow>(`SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`, actor.grantId, actor.workspaceId, action, key);
+      const row = await findRow(database, actor, action, key);
 
       return row ? operation(row) : null;
     },
@@ -94,10 +99,7 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
         RETURNING ${operationFields}`, randomUUID(), actor.grantId, actor.workspaceId, action, key, hash, canonical(input), approval ? 1 : 0, new Date().toISOString(), new Date(Date.now() + (approval ? 600_000 : 30 * 86400_000)).toISOString());
 
         // Read in a separate statement so READ COMMITTED can see the winning insert.
-        const saved = inserted ?? await database.get<OperationRow>(
-          `SELECT ${operationFields} FROM mcp_operations WHERE grant_id = $1 AND workspace_id = $2 AND action = $3 AND idempotency_key = $4`,
-          actor.grantId, actor.workspaceId, action, key,
-        );
+        const saved = inserted ?? await findRow(database, actor, action, key);
 
         if (!saved) throw new Error("MCP operation was not persisted");
 
@@ -161,7 +163,6 @@ export function createMcpOperationStore(database: PostgresDatabase, leases?: Mcp
       await database.run(`UPDATE mcp_operations SET status = 'failed', result_json = $1, claimed_by = NULL, lease_expires_at = NULL
         WHERE id = $2 AND status = 'executing' AND claimed_by = $3`, JSON.stringify({ error: { code } }), id, leases?.machineId ?? null);
     },
-
   };
 }
 

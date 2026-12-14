@@ -12,9 +12,6 @@ import { readTextFieldsResponse, readObjectResponse, readTemplateCreation } from
 import { configureTestWorkspace } from "./testing/workspaceModelFixture";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { createLocalAuth } from "./localAuth";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
@@ -27,30 +24,25 @@ import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { validateTemplatePayload } from "./lib/validation";
 
 test("Workspace storage round-trips every supported Template field type after reopening", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "template-storage-vocabulary-"), ["workspace_types"]);
+  const stateDirectory = await createTestProductDirectory("template-storage-vocabulary-", ["workspace_types"]);
   const location = { stateDirectory, workspaceId: "workspace_types" };
   let store = createLocalWorkspaceProductStore(location);
 
-  try {
-    for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
-      await store.createTemplate({
-        templateId: `tpl_${index}`,
-        name: `Type ${index}`,
-        description: null,
-        fields: [{ id: "value", name: "Value", description: "A value", data_type }],
-        createdAt: "2026-11-28T00:00:00.000Z",
-      });
-    }
+  for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
+    await store.createTemplate({
+      templateId: `tpl_${index}`,
+      name: `Type ${index}`,
+      description: null,
+      fields: [{ id: "value", name: "Value", description: "A value", data_type }],
+      createdAt: "2026-11-28T00:00:00.000Z",
+    });
+  }
 
-    store.close();
-    store = openLocalWorkspaceProductStore(location)!;
+  store.close();
+  store = openLocalWorkspaceProductStore(location)!;
 
-    for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
-      expect((await store.getTemplate(`tpl_${index}`))?.fields[0]?.data_type).toBe(data_type);
-    }
-  } finally {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
+  for (const [index, data_type] of TEMPLATE_DATA_TYPES.entries()) {
+    expect((await store.getTemplate(`tpl_${index}`))?.fields[0]?.data_type).toBe(data_type);
   }
 });
 
@@ -68,70 +60,56 @@ test("the current Workspace schema and status counters agree with the job status
 });
 
 test("starter Templates use unique generated IDs and remain idempotent after edits, restart, and deletion", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-starter-template-"), ["workspace_starter", "workspace_other"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-starter-template-", ["workspace_starter", "workspace_other"]);
   const workspaceId = "workspace_starter";
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
   const other = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_other" });
   const createdAt = "2026-09-27T12:00:00.000Z";
 
-  try {
-    await store.ensureStarterInvoiceTemplate({ createdAt });
-    await other.ensureStarterInvoiceTemplate({ createdAt });
-    const starter = (await store.listTemplates())[0]!;
-    expect(starter.id).toMatch(/^tpl_[0-9a-f]{32}$/);
-    expect((await other.listTemplates())[0]!.id).toMatch(/^tpl_[0-9a-f]{32}$/);
-    expect((await other.listTemplates())[0]!.id).not.toBe(starter.id);
-    expect((await store.getTemplate(starter.id))?.fields.map((field) => field.id)).toEqual([
-      "invoice_number",
-      "invoice_date",
-      "vendor_name",
-      "total_amount",
-      "currency",
-    ]);
-    await store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(await store.listTemplates()).toEqual([starter]);
+  await store.ensureStarterInvoiceTemplate({ createdAt });
+  await other.ensureStarterInvoiceTemplate({ createdAt });
+  const starter = (await store.listTemplates())[0]!;
+  expect(starter.id).toMatch(/^tpl_[0-9a-f]{32}$/);
+  expect((await other.listTemplates())[0]!.id).toMatch(/^tpl_[0-9a-f]{32}$/);
+  expect((await other.listTemplates())[0]!.id).not.toBe(starter.id);
+  expect((await store.getTemplate(starter.id))?.fields.map((field) => field.id)).toEqual([
+    "invoice_number",
+    "invoice_date",
+    "vendor_name",
+    "total_amount",
+    "currency",
+  ]);
+  await store.ensureStarterInvoiceTemplate({ createdAt });
+  expect(await store.listTemplates()).toEqual([starter]);
 
-    await store.updateTemplate({ templateId: starter.id, name: "My invoices", updatedAt: createdAt });
-    store.close();
-    store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
-    await store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(await store.listTemplates()).toEqual([expect.objectContaining({ id: starter.id, name: "My invoices" })]);
+  await store.updateTemplate({ templateId: starter.id, name: "My invoices", updatedAt: createdAt });
+  store.close();
+  store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId });
+  await store.ensureStarterInvoiceTemplate({ createdAt });
+  expect(await store.listTemplates()).toEqual([expect.objectContaining({ id: starter.id, name: "My invoices" })]);
 
-    await store.deleteTemplate({ templateId: starter.id, deletedAt: createdAt });
-    await store.ensureStarterInvoiceTemplate({ createdAt });
-    expect(await store.listTemplates()).toEqual([]);
-  } finally {
-    store.close();
-    other.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  await store.deleteTemplate({ templateId: starter.id, deletedAt: createdAt });
+  await store.ensureStarterInvoiceTemplate({ createdAt });
+  expect(await store.listTemplates()).toEqual([]);
 });
 
 test("starter bootstrap preserves legacy and manually created Templates", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-existing-starter-"), ["tpl_starter_invoice", "tpl_existing"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-existing-starter-", ["tpl_starter_invoice", "tpl_existing"]);
 
-  try {
-    for (const templateId of ["tpl_starter_invoice", "tpl_existing"]) {
-      const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: templateId });
+  for (const templateId of ["tpl_starter_invoice", "tpl_existing"]) {
+    const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: templateId });
 
-      try {
-        await store.createTemplate({
-          templateId,
-          name: "Customized template",
-          description: "Keep my changes",
-          fields: [{ id: "reference", name: "Reference", description: "My reference", data_type: "string" }],
-          createdAt: "2026-09-26T12:00:00.000Z",
-        });
-        const before = await store.getTemplate(templateId);
-        await store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-27T12:00:00.000Z" });
-        expect(await store.listTemplates()).toHaveLength(1);
-        expect(await store.getTemplate(templateId)).toEqual(before);
-      } finally {
-        store.close();
-      }
-    }
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
+    await store.createTemplate({
+      templateId,
+      name: "Customized template",
+      description: "Keep my changes",
+      fields: [{ id: "reference", name: "Reference", description: "My reference", data_type: "string" }],
+      createdAt: "2026-09-26T12:00:00.000Z",
+    });
+    const before = await store.getTemplate(templateId);
+    await store.ensureStarterInvoiceTemplate({ createdAt: "2026-09-27T12:00:00.000Z" });
+    expect(await store.listTemplates()).toHaveLength(1);
+    expect(await store.getTemplate(templateId)).toEqual(before);
   }
 });
 
@@ -260,7 +238,7 @@ test("Template validation keeps local table shape constraints", () => {
 });
 
 test("authenticated Template create/list routes use the authorized Workspace product store", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-api-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-product-api-");
   const { auth, control, headers, workspace } = await createAuthenticatedLocalWorkspace(stateDirectory);
   const { cookie } = headers;
   const analyticsEvents: LocalWorkspaceProductAnalyticsEvent[] = [];
@@ -272,137 +250,133 @@ test("authenticated Template create/list routes use the authorized Workspace pro
 
   const application = createLocalApplication({ auth, productAnalytics, stateDirectory, workspaceControl: control });
 
-  try {
-    const starterList = await application(new Request("http://127.0.0.1:8787/v1/templates", { headers }));
-    await expect(starterList.json()).resolves.toMatchObject({
-      templates: [
-        expect.objectContaining({ name: "Example Invoice", id: expect.stringMatching(/^tpl_[0-9a-f]{32}$/) }),
-      ],
-    });
+  const starterList = await application(new Request("http://127.0.0.1:8787/v1/templates", { headers }));
+  await expect(starterList.json()).resolves.toMatchObject({
+    templates: [
+      expect.objectContaining({ name: "Example Invoice", id: expect.stringMatching(/^tpl_[0-9a-f]{32}$/) }),
+    ],
+  });
 
-    const created = await application(
-      new Request("http://127.0.0.1:8787/v1/templates", {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({
-          name: "Invoice Archive",
-          description: "Extract archived invoice information.",
-          fields: [{ name: "Invoice Number", description: "Unique invoice identifier.", data_type: "string" }],
-        }),
+  const created = await application(
+    new Request("http://127.0.0.1:8787/v1/templates", {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Invoice Archive",
+        description: "Extract archived invoice information.",
+        fields: [{ name: "Invoice Number", description: "Unique invoice identifier.", data_type: "string" }],
       }),
-    );
+    }),
+  );
 
-    expect(created.status).toBe(201);
-    const createdTemplate = await readTemplateCreation(created);
+  expect(created.status).toBe(201);
+  const createdTemplate = await readTemplateCreation(created);
 
-    const detail = await application(
-      new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
-    );
+  const detail = await application(
+    new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
+  );
 
-    expect(detail.status).toBe(200);
-    await expect(detail.json()).resolves.toMatchObject({
-      id: createdTemplate.template_id,
-      name: "Invoice Archive",
-      fields: [expect.objectContaining({ name: "Invoice Number", position: 0 })],
-    });
+  expect(detail.status).toBe(200);
+  await expect(detail.json()).resolves.toMatchObject({
+    id: createdTemplate.template_id,
+    name: "Invoice Archive",
+    fields: [expect.objectContaining({ name: "Invoice Number", position: 0 })],
+  });
 
-    const updated = await application(
-      new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, {
-        method: "PATCH",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({
-          name: "Invoice Archive v2",
-          fields: [
-            { name: "Invoice Reference", description: "Reference printed on the invoice.", data_type: "string" },
-          ],
-        }),
+  const updated = await application(
+    new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, {
+      method: "PATCH",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Invoice Archive v2",
+        fields: [
+          { name: "Invoice Reference", description: "Reference printed on the invoice.", data_type: "string" },
+        ],
       }),
-    );
+    }),
+  );
 
-    expect(updated.status).toBe(200);
-    await expect(updated.json()).resolves.toEqual({
-      template_id: createdTemplate.template_id,
-      version: 2,
-      status: "active",
-    });
-    expect(analyticsEvents).toEqual([
-      expect.objectContaining({
-        type: "template_created",
-        workspaceId: workspace.id,
-        templateId: createdTemplate.template_id,
-        templateVersion: 1,
-        fieldCount: 1,
-      }),
-      expect.objectContaining({
-        type: "template_updated",
-        workspaceId: workspace.id,
-        templateId: createdTemplate.template_id,
-        templateVersion: 2,
-        fieldCount: 1,
-      }),
-    ]);
+  expect(updated.status).toBe(200);
+  await expect(updated.json()).resolves.toEqual({
+    template_id: createdTemplate.template_id,
+    version: 2,
+    status: "active",
+  });
+  expect(analyticsEvents).toEqual([
+    expect.objectContaining({
+      type: "template_created",
+      workspaceId: workspace.id,
+      templateId: createdTemplate.template_id,
+      templateVersion: 1,
+      fieldCount: 1,
+    }),
+    expect.objectContaining({
+      type: "template_updated",
+      workspaceId: workspace.id,
+      templateId: createdTemplate.template_id,
+      templateVersion: 2,
+      fieldCount: 1,
+    }),
+  ]);
 
-    const updatedDetail = await application(
-      new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
-    );
+  const updatedDetail = await application(
+    new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
+  );
 
-    await expect(updatedDetail.json()).resolves.toMatchObject({
-      name: "Invoice Archive v2",
-      current_version: 2,
-      fields: [expect.objectContaining({ id: "invoice_reference" })],
-    });
+  await expect(updatedDetail.json()).resolves.toMatchObject({
+    name: "Invoice Archive v2",
+    current_version: 2,
+    fields: [expect.objectContaining({ id: "invoice_reference" })],
+  });
 
-    const listed = await application(new Request("http://127.0.0.1:8787/v1/templates", { headers }));
-    await expect(listed.json()).resolves.toMatchObject({
-      templates: expect.arrayContaining([expect.objectContaining({ name: "Invoice Archive v2" })]),
-    });
+  const listed = await application(new Request("http://127.0.0.1:8787/v1/templates", { headers }));
+  await expect(listed.json()).resolves.toMatchObject({
+    templates: expect.arrayContaining([expect.objectContaining({ name: "Invoice Archive v2" })]),
+  });
 
-    const deleted = await application(
-      new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { method: "DELETE", headers }),
-    );
+  const deleted = await application(
+    new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { method: "DELETE", headers }),
+  );
 
-    expect(deleted.status).toBe(204);
+  expect(deleted.status).toBe(204);
 
-    const deletedDetail = await application(
-      new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
-    );
+  const deletedDetail = await application(
+    new Request(`http://127.0.0.1:8787/v1/templates/${createdTemplate.template_id}`, { headers }),
+  );
 
-    expect(deletedDetail.status).toBe(404);
+  expect(deletedDetail.status).toBe(404);
 
-    const keyResponse = await application(
-      new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/api-key`, {
-        method: "POST",
-        headers: { cookie },
-      }),
-    );
+  const keyResponse = await application(
+    new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}/api-key`, {
+      method: "POST",
+      headers: { cookie },
+    }),
+  );
 
-    const keyBody = await readTextFieldsResponse(keyResponse, "api_key");
-    expect(keyResponse.status).toBe(200);
-    expect(keyBody.api_key).toMatch(/^key_/);
+  const keyBody = await readTextFieldsResponse(keyResponse, "api_key");
+  expect(keyResponse.status).toBe(200);
+  expect(keyBody.api_key).toMatch(/^key_/);
 
-    const keyTemplates = await application(
-      new Request("http://127.0.0.1:8787/v1/templates", {
-        headers: { authorization: `Bearer ${keyBody.api_key}` },
-      }),
-    );
+  const keyTemplates = await application(
+    new Request("http://127.0.0.1:8787/v1/templates", {
+      headers: { authorization: `Bearer ${keyBody.api_key}` },
+    }),
+  );
 
-    expect(keyTemplates.status).toBe(200);
+  expect(keyTemplates.status).toBe(200);
 
-    const keyDelete = await application(
-      new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}`, {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${keyBody.api_key}` },
-      }),
-    );
+  const keyDelete = await application(
+    new Request(`http://127.0.0.1:8787/v1/workspaces/${workspace.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${keyBody.api_key}` },
+    }),
+  );
 
-    expect(keyDelete.status).toBe(401);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(keyDelete.status).toBe(401);
 });
 
 test("Template routes reject sessions without accepted Workspace membership before product routing", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-authz-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-product-authz-");
   const database = testProductDatabase(stateDirectory);
   const linksByEmail = new Map();
 
@@ -421,60 +395,56 @@ test("Template routes reject sessions without accepted Workspace membership befo
   const control = createLocalWorkspaceControl(database);
   const application = createLocalApplication({ auth, stateDirectory, workspaceControl: control });
 
-  try {
-    for (const [name, email] of [
-      ["Ada", "ada@example.com"],
-      ["Grace", "grace@example.com"],
-    ]) {
-      await auth.handler(
-        new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ name, email, password: "Strong1!" }),
-        }),
-      );
-      await auth.handler(new Request(linksByEmail.get(email), { redirect: "manual" }));
-    }
-
-    const adaSignIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
+  for (const [name, email] of [
+    ["Ada", "ada@example.com"],
+    ["Grace", "grace@example.com"],
+  ]) {
+    await auth.handler(
+      new Request("http://127.0.0.1:8787/api/auth/sign-up/email", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
+        body: JSON.stringify({ name, email, password: "Strong1!" }),
       }),
     );
-
-    const adaCookie = adaSignIn.headers.get("set-cookie")?.split(";", 1)[0]!;
-    const adaSession = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie: adaCookie } }));
-    const adaWorkspace = (await control.listAcceptedWorkspaces({ userId: adaSession!.id, userName: adaSession!.name }))[0]!;
-
-    const graceSignIn = await auth.handler(
-      new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "grace@example.com", password: "Strong1!" }),
-      }),
-    );
-
-    const graceCookie = graceSignIn.headers.get("set-cookie")?.split(";", 1)[0]!;
-
-    const response = await application(
-      new Request("http://127.0.0.1:8787/v1/templates", {
-        headers: { cookie: graceCookie, "x-workspace-id": adaWorkspace.id },
-      }),
-    );
-
-    expect(response.status).toBe(403);
-    await expect(response.json()).resolves.toEqual({
-      error: { code: "forbidden", message: "You do not have access to this workspace" },
-    });
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
+    await auth.handler(new Request(linksByEmail.get(email), { redirect: "manual" }));
   }
+
+  const adaSignIn = await auth.handler(
+    new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "ada@example.com", password: "Strong1!" }),
+    }),
+  );
+
+  const adaCookie = adaSignIn.headers.get("set-cookie")?.split(";", 1)[0]!;
+  const adaSession = await auth.getSession(new Request("http://127.0.0.1:8787", { headers: { cookie: adaCookie } }));
+  const adaWorkspace = (await control.listAcceptedWorkspaces({ userId: adaSession!.id, userName: adaSession!.name }))[0]!;
+
+  const graceSignIn = await auth.handler(
+    new Request("http://127.0.0.1:8787/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "grace@example.com", password: "Strong1!" }),
+    }),
+  );
+
+  const graceCookie = graceSignIn.headers.get("set-cookie")?.split(";", 1)[0]!;
+
+  const response = await application(
+    new Request("http://127.0.0.1:8787/v1/templates", {
+      headers: { cookie: graceCookie, "x-workspace-id": adaWorkspace.id },
+    }),
+  );
+
+  expect(response.status).toBe(403);
+  await expect(response.json()).resolves.toEqual({
+    error: { code: "forbidden", message: "You do not have access to this workspace" },
+  });
 });
 
 test("authenticated local Document submission queues the selected Template and notifies the local runner", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-local-submit-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-local-submit-");
   const { auth, control, headers, workspace } = await createAuthenticatedLocalWorkspace(stateDirectory);
   const liveUpdateHub = createLocalLiveUpdateHub();
 
@@ -504,104 +474,103 @@ test("authenticated local Document submission queues the selected Template and n
     },
   });
 
-  try {
-    const lifecycleMessages: string[] = [];
-    liveUpdateHub.subscribe({
-      workspaceId: workspace.id,
-      socket: { send: (message) => lifecycleMessages.push(message) },
-    });
-    const templateId = await starterTemplateId(application, headers);
-    const response = await submitPngDocument(application, headers, templateId);
+  const lifecycleMessages: string[] = [];
+  liveUpdateHub.subscribe({
+    workspaceId: workspace.id,
+    socket: { send: (message) => lifecycleMessages.push(message) },
+  });
+  const templateId = await starterTemplateId(application, headers);
+  const response = await submitPngDocument(application, headers, templateId);
 
-    expect(response.status).toBe(202);
-    const queued = await readTextFieldsResponse(response, "job_id", "status", "template_id");
-    expect(queued).toMatchObject({
-      status: "queued",
-      source_name: "invoice.png",
+  expect(response.status).toBe(202);
+  const queued = await readTextFieldsResponse(response, "job_id", "status", "template_id");
+  expect(queued).toMatchObject({
+    status: "queued",
+    source_name: "invoice.png",
+    template_id: templateId,
+    template_version: 1,
+  });
+  expect(scheduledJobs).toEqual([
+    expect.objectContaining({
+      job_id: queued.job_id,
+      workspace_id: workspace.id,
       template_id: templateId,
       template_version: 1,
-    });
-    expect(scheduledJobs).toEqual([
-      expect.objectContaining({
-        job_id: queued.job_id,
-        workspace_id: workspace.id,
-        template_id: templateId,
-        template_version: 1,
-      }),
-    ]);
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
+    }),
+  ]);
+  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
 
-    try {
-      expect(await productStore.getExtractionJob(queued.job_id)).toMatchObject({
-        job_id: queued.job_id,
-        status: "queued",
-        source_mime_type: "image/png",
-        source_file_page_count: null,
-        template_id: templateId,
-        template_version: 1,
-      });
-    } finally {
-      productStore.close();
-    }
+  expect(await productStore.getExtractionJob(queued.job_id)).toMatchObject({
+    job_id: queued.job_id,
+    status: "queued",
+    source_mime_type: "image/png",
+    source_file_page_count: null,
+    template_id: templateId,
+    template_version: 1,
+  });
 
-    const listed = await application(new Request("http://127.0.0.1:8787/v1/jobs", { headers }));
-    await expect(listed.json()).resolves.toMatchObject({
-      jobs: [expect.objectContaining({ job_id: queued.job_id, status: "queued", results: [] })],
-      next_cursor: null,
-      has_more: false,
-    });
-    const detail = await application(new Request(`http://127.0.0.1:8787/v1/jobs/${queued.job_id}`, { headers }));
-    await expect(detail.json()).resolves.toMatchObject({ job_id: queued.job_id, status: "queued", results: [] });
+  const listed = await application(new Request("http://127.0.0.1:8787/v1/jobs", { headers }));
+  await expect(listed.json()).resolves.toMatchObject({
+    jobs: [expect.objectContaining({ job_id: queued.job_id, status: "queued", results: [] })],
+    next_cursor: null,
+    has_more: false,
+  });
+  const detail = await application(new Request(`http://127.0.0.1:8787/v1/jobs/${queued.job_id}`, { headers }));
+  await expect(detail.json()).resolves.toMatchObject({ job_id: queued.job_id, status: "queued", results: [] });
 
-    const runner = createLocalExtractionRunner({
-      extract: async () => [{ field_id: "invoice_number", status: "ok", answer: "INV-001" }],
-      onJobLifecycleChange: liveUpdateHub.broadcastJob,
-      productAnalytics,
-      stateDirectory,
-    });
+  const runner = createLocalExtractionRunner({
+    extract: async () => [{ field_id: "invoice_number", status: "ok", answer: "INV-001" }],
+    productAnalytics,
+    stateDirectory,
+  });
 
-    await runner.run(scheduledJobs[0]!);
+  await runner.run(scheduledJobs[0]!);
+  // The installation job event handler broadcasts the stored summary.
+  const completedStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: workspace.id });
 
-    const completedDetail = await application(
-      new Request(`http://127.0.0.1:8787/v1/jobs/${queued.job_id}`, { headers }),
-    );
-
-    await expect(completedDetail.json()).resolves.toMatchObject({
-      job_id: queued.job_id,
-      status: "completed",
-      results: expect.arrayContaining([expect.objectContaining({ field_id: "invoice_number", answer: "INV-001" })]),
-    });
-    expect(
-      lifecycleMessages.map((message) => {
-        const envelope = parseJson(message);
-
-        return jsonPath(envelope, "events", 0, "job", "status");
-      }),
-    ).toEqual(["queued", "processing", "completed"]);
-    expect(lifecycleMessages.join("\n")).not.toContain("invoice.png");
-    expect(lifecycleMessages.join("\n")).not.toContain("INV-001");
-    expect(analyticsEvents).toEqual([
-      expect.objectContaining({
-        type: "document_submitted",
-        workspaceId: workspace.id,
-        extractionJobId: queued.job_id,
-        sourceMimeType: "image/png",
-      }),
-      expect.objectContaining({
-        type: "extraction_completed",
-        workspaceId: workspace.id,
-        extractionJobId: queued.job_id,
-        sourceMimeType: "image/png",
-        fieldCount: 5,
-      }),
-    ]);
+  try {
+    await liveUpdateHub.broadcastJob(workspace.id, (await completedStore.getExtractionJobSummary(queued.job_id))!);
   } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
+    completedStore.close();
   }
+
+  const completedDetail = await application(
+    new Request(`http://127.0.0.1:8787/v1/jobs/${queued.job_id}`, { headers }),
+  );
+
+  await expect(completedDetail.json()).resolves.toMatchObject({
+    job_id: queued.job_id,
+    status: "completed",
+    results: expect.arrayContaining([expect.objectContaining({ field_id: "invoice_number", answer: "INV-001" })]),
+  });
+  expect(
+    lifecycleMessages.map((message) => {
+      const envelope = parseJson(message);
+
+      return jsonPath(envelope, "events", 0, "job", "status");
+    }),
+  ).toEqual(["queued", "completed"]);
+  expect(lifecycleMessages.join("\n")).not.toContain("invoice.png");
+  expect(lifecycleMessages.join("\n")).not.toContain("INV-001");
+  expect(analyticsEvents).toEqual([
+    expect.objectContaining({
+      type: "document_submitted",
+      workspaceId: workspace.id,
+      extractionJobId: queued.job_id,
+      sourceMimeType: "image/png",
+    }),
+    expect.objectContaining({
+      type: "extraction_completed",
+      workspaceId: workspace.id,
+      extractionJobId: queued.job_id,
+      sourceMimeType: "image/png",
+      fieldCount: 5,
+    }),
+  ]);
 });
 
 test("local Document submission sweeps a working Source after product job creation fails", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-store-failure-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-submit-store-failure-");
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const { files: sourceFiles, s3 } = createTestSourceStorage(stateDirectory);
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
@@ -626,27 +595,23 @@ test("local Document submission sweeps a working Source after product job creati
     sourceFileStore: sourceFiles,
   });
 
-  try {
-    const templateId = await starterTemplateId(application, fixture.headers);
-    const response = await submitPngDocument(application, fixture.headers, templateId);
+  const templateId = await starterTemplateId(application, fixture.headers);
+  const response = await submitPngDocument(application, fixture.headers, templateId);
 
-    expect(response.status).toBe(500);
-    await expect(response.json()).resolves.toEqual({
-      error: { code: "document_submission_failed", message: "Document submission could not be queued" },
-    });
-    expect(s3.objects.size).toBe(1);
-    await testProductDatabase(stateDirectory).admin.run(
-      "UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'",
-    );
-    await createLocalSourceFileRetention({ stateDirectory, productStoreRegistry: registry, sourceFileStore: sourceFiles }).run();
-    expect(s3.objects.size).toBe(0);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(response.status).toBe(500);
+  await expect(response.json()).resolves.toEqual({
+    error: { code: "document_submission_failed", message: "Document submission could not be queued" },
+  });
+  expect(s3.objects.size).toBe(1);
+  await testProductDatabase(stateDirectory).admin.run(
+    "UPDATE source_file_deletion_intents SET publication_expires_at = statement_timestamp() - interval '1 minute'",
+  );
+  await createLocalSourceFileRetention({ stateDirectory, productStoreRegistry: registry, sourceFileStore: sourceFiles }).run();
+  expect(s3.objects.size).toBe(0);
 });
 
 test("local Document submission fails the queued job and retains its Source file when scheduling fails", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-schedule-failure-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-submit-schedule-failure-");
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const deletedSourceFileKeys: string[] = [];
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
@@ -667,37 +632,29 @@ test("local Document submission fails the queued job and retains its Source file
     },
   });
 
-  try {
-    const templateId = await starterTemplateId(application, fixture.headers);
-    const response = await submitPngDocument(application, fixture.headers, templateId);
+  const templateId = await starterTemplateId(application, fixture.headers);
+  const response = await submitPngDocument(application, fixture.headers, templateId);
 
-    expect(response.status).toBe(500);
-    expect(deletedSourceFileKeys).toEqual([]);
-    const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
+  expect(response.status).toBe(500);
+  expect(deletedSourceFileKeys).toEqual([]);
+  const productStore = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
 
-    try {
-      expect(await productStore.listExtractionJobs()).toEqual([
-        expect.objectContaining({
-          status: "failed",
-          error_code: "local_runner_schedule_failed",
-          error_message: "Local runner is unavailable",
-        }),
-      ]);
-      expect(
-        await productStore.listRetainedTerminalSourceFiles({
-          failedBefore: new Date(Date.now() + 1_000).toISOString(),
-        }),
-      ).toEqual([expect.objectContaining({ source_file_key: expect.stringMatching(/\/working\/jobs\/job_/) })]);
-    } finally {
-      productStore.close();
-    }
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  expect(await productStore.listExtractionJobs()).toEqual([
+    expect.objectContaining({
+      status: "failed",
+      error_code: "local_runner_schedule_failed",
+      error_message: "Local runner is unavailable",
+    }),
+  ]);
+  expect(
+    await productStore.listRetainedTerminalSourceFiles({
+      failedBefore: new Date(Date.now() + 1_000).toISOString(),
+    }),
+  ).toEqual([expect.objectContaining({ source_file_key: expect.stringMatching(/\/working\/jobs\/job_/) })]);
 });
 
 test("local Document submission rejects unsafe input before Source file storage", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-submit-safety-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-submit-safety-");
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   const { files: sourceFileStore, s3 } = createTestSourceStorage(stateDirectory);
 
@@ -709,48 +666,44 @@ test("local Document submission rejects unsafe input before Source file storage"
     workspaceControl: fixture.control,
   });
 
-  try {
-    const templateId = await starterTemplateId(application, fixture.headers);
+  const templateId = await starterTemplateId(application, fixture.headers);
 
-    const unsupported = await submitDocument(
-      application,
-      fixture.headers,
-      templateId,
-      new File(["plain text"], "invoice.txt", { type: "text/plain" }),
-    );
+  const unsupported = await submitDocument(
+    application,
+    fixture.headers,
+    templateId,
+    new File(["plain text"], "invoice.txt", { type: "text/plain" }),
+  );
 
-    expect(unsupported.status).toBe(400);
-    await expect(unsupported.json()).resolves.toMatchObject({ error: { code: "invalid_document" } });
+  expect(unsupported.status).toBe(400);
+  await expect(unsupported.json()).resolves.toMatchObject({ error: { code: "invalid_document" } });
 
-    const malformedPdf = await submitDocument(
-      application,
-      fixture.headers,
-      templateId,
-      new File(["not a pdf"], "invoice.pdf", { type: "application/pdf" }),
-    );
+  const malformedPdf = await submitDocument(
+    application,
+    fixture.headers,
+    templateId,
+    new File(["not a pdf"], "invoice.pdf", { type: "application/pdf" }),
+  );
 
-    expect(malformedPdf.status).toBe(400);
-    await expect(malformedPdf.json()).resolves.toMatchObject({ error: { code: "invalid_pdf_source_file" } });
+  expect(malformedPdf.status).toBe(400);
+  await expect(malformedPdf.json()).resolves.toMatchObject({ error: { code: "invalid_pdf_source_file" } });
 
-    const oversizedApplication = createLocalApplication({
-      auth: fixture.auth,
-      maxSourceFileBytes: 3,
-      sourceFileStore,
-      stateDirectory,
-      workspaceControl: fixture.control,
-    });
+  const oversizedApplication = createLocalApplication({
+    auth: fixture.auth,
+    maxSourceFileBytes: 3,
+    sourceFileStore,
+    stateDirectory,
+    workspaceControl: fixture.control,
+  });
 
-    const oversized = await submitPngDocument(oversizedApplication, fixture.headers, templateId);
-    expect(oversized.status).toBe(400);
-    await expect(oversized.json()).resolves.toMatchObject({ error: { code: "source_file_too_large" } });
-    expect(s3.state.puts).toBe(0);
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  const oversized = await submitPngDocument(oversizedApplication, fixture.headers, templateId);
+  expect(oversized.status).toBe(400);
+  await expect(oversized.json()).resolves.toMatchObject({ error: { code: "source_file_too_large" } });
+  expect(s3.state.puts).toBe(0);
 });
 
 test("known oversized bodies use the same authenticated preflight for sessions and Workspace API keys", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-body-preflight-"));
+  const stateDirectory = await createTestProductDirectory("document-extraction-body-preflight-");
   const fixture = await createAuthenticatedLocalWorkspace(stateDirectory);
   let scheduledJobs = 0;
   const maximumSourceBytes = 100;
@@ -778,39 +731,35 @@ test("known oversized bodies use the same authenticated preflight for sessions a
 
   const limit = localDocumentRequestBodyLimit(maximumSourceBytes);
 
-  try {
-    for (const headers of [fixture.headers, { authorization: `Bearer ${rotated.api_key}` }]) {
-      const form = new FormData();
-      form.set("template_id", "template_unused");
-      form.set("document", new File([new Uint8Array([1])], "source.png", { type: "image/png" }));
-      const requestHeaders = new Headers(headers);
-      requestHeaders.set("content-length", String(limit + 1));
+  for (const headers of [fixture.headers, { authorization: `Bearer ${rotated.api_key}` }]) {
+    const form = new FormData();
+    form.set("template_id", "template_unused");
+    form.set("document", new File([new Uint8Array([1])], "source.png", { type: "image/png" }));
+    const requestHeaders = new Headers(headers);
+    requestHeaders.set("content-length", String(limit + 1));
 
-      const response = await application(
-        new Request("http://127.0.0.1/v1/extract", {
-          method: "POST",
-          headers: requestHeaders,
-          body: form,
-        }),
-      );
+    const response = await application(
+      new Request("http://127.0.0.1/v1/extract", {
+        method: "POST",
+        headers: requestHeaders,
+        body: form,
+      }),
+    );
 
-      expect(response.status).toBe(400);
-      await expect(response.json()).resolves.toEqual({
-        error: {
-          code: "source_file_too_large",
-          message: `Request exceeds max size of ${limit} bytes`,
-        },
-      });
-    }
-
-    expect(scheduledJobs).toBe(0);
-    const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
-    expect((await store.getExtractionJobCounts()).total).toBe(0);
-    expect(await store.listTemplates()).toEqual([]);
-    store.close();
-  } finally {
-    await rm(stateDirectory, { recursive: true, force: true });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({
+      error: {
+        code: "source_file_too_large",
+        message: `Request exceeds max size of ${limit} bytes`,
+      },
+    });
   }
+
+  expect(scheduledJobs).toBe(0);
+  const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: fixture.workspace.id });
+  expect((await store.getExtractionJobCounts()).total).toBe(0);
+  expect(await store.listTemplates()).toEqual([]);
+  store.close();
 });
 
 async function createAuthenticatedLocalWorkspace(stateDirectory: string) {
@@ -907,15 +856,10 @@ const INVOICE_TEMPLATE = {
 async function withProductStore(
   run: (store: LocalWorkspaceProductStore, stateDirectory: string) => Promise<void>,
 ): Promise<void> {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-extraction-product-store-"), ["workspace_research"]);
+  const stateDirectory = await createTestProductDirectory("document-extraction-product-store-", ["workspace_research"]);
   const store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "workspace_research" });
 
-  try {
-    await run(store, stateDirectory);
-  } finally {
-    store.close();
-    await rm(stateDirectory, { recursive: true, force: true });
-  }
+  await run(store, stateDirectory);
 }
 
 test("local Workspace product data lists extraction models by most recent job use", async () => {

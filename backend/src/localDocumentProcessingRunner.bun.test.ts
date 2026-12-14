@@ -4,9 +4,6 @@ import { jsonPath, jsonText } from "./testing/jsonFixture";
 import { readObjectResponse } from "./testing/responseFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { PDFDocument } from "pdf-lib";
 import { createLocalExtractionRunner } from "./testing/processingAdapter";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
@@ -96,8 +93,8 @@ test("real gateway calls retain split reassessments, automatic selection, and re
   cleanups.push(() => {
     gateway.stop(true);
   });
-  const configuration = (await f.store.getModelConfiguration())!;
-  await f.store.putModelConfiguration({
+  const configuration = (await f.store.readModelConfiguration())!;
+  await f.store.postgresModelConfiguration.put({
     expectedRevision: configuration.revision,
     configuration: { ...configuration, gateway_url: gateway.url.toString() },
     updatedAt: at,
@@ -120,11 +117,9 @@ test("real gateway calls retain split reassessments, automatic selection, and re
 });
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "document-processing-runner-"), ["workspace_a"]);
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("document-processing-runner-", ["workspace_a"]);
   const workspaceId = "workspace_a";
   const store = await createConfiguredTestProductStore({ stateDirectory, workspaceId });
-  cleanups.push(() => store.close());
   const sourceFiles = createTestSourceStorage(stateDirectory).files;
   const scheduled: LocalQueuedExtractionJob[] = [];
   const fields = [{ id: "total", name: "Total", description: "PRIVATE FIELD GUIDANCE", data_type: "number" as const }];
@@ -229,8 +224,8 @@ test("automatic jobs filter tags with any-match and classify using only metadata
   await f.template("tpl_invoice");
   await f.template("tpl_finance", ["finance"]);
   await f.template("tpl_receipt", ["receipt"]);
-  const configuration = (await f.store.getModelConfiguration())!;
-  await f.store.putModelConfiguration({
+  const configuration = (await f.store.readModelConfiguration())!;
+  await f.store.postgresModelConfiguration.put({
     expectedRevision: configuration.revision,
     configuration: {
       ...configuration,
@@ -796,8 +791,8 @@ test("each classification round snapshots the current role without resetting pri
         models.push(environment.model_name);
 
         if (models.length === 1) {
-          const configuration = (await f.store.getModelConfiguration())!;
-          await f.store.putModelConfiguration({
+          const configuration = (await f.store.readModelConfiguration())!;
+          await f.store.postgresModelConfiguration.put({
             expectedRevision: configuration.revision,
             configuration: {
               ...configuration,

@@ -7,6 +7,7 @@ import { useDocumentReconciliation } from "./useDocumentReconciliation";
 import { confirmDialog } from "../ui/confirm.jsx";
 import { validateSourceFiles } from "./sourceFileValidation.js";
 import { downloadBlob } from "../../lib/download.js";
+import { pluralize } from "../../lib/text";
 
 const LIVE_DOCUMENT_STATUSES = new Set(["queued", "processing"]);
 
@@ -61,7 +62,7 @@ export function useDocumentController({
   const [isDownloadingOriginal, setIsDownloadingOriginal] = useState(false);
   // The packet tab showing a child document; empty shows the packet overview.
   const [packetChildId, setPacketChildId] = useState("");
-  // The packet tab being opened, { id, status: "loading" | "error", isOpening }. A loading tab highlights
+  // The packet tab being opened, { id, status: "loading" | "error" }. A loading tab highlights
   // at once, but its panel replaces the current one only when loaded. A failed one waits for an explicit retry.
   const [packetTabLoad, setPacketTabLoad] = useState(null);
   const packetTabRequestRef = useRef(0);
@@ -116,17 +117,14 @@ export function useDocumentController({
     workspaceId: normalizedWorkspaceId,
     enabled: hasApiAccess,
     onAccessDenied: revalidateAccess,
-    onJobsChanged: () => reconciliation.refresh(),
     showActionToast,
-    listing: documentRequests.listDocumentEntries
-      ? {
-          packets: snapshot.packets,
-          loading: snapshot.loadingMore,
-          refresh: reconciliation.refresh,
-          receivePackets: reconciliation.receivePackets,
-          removePackets: reconciliation.removePackets,
-        }
-      : undefined,
+    listing: {
+      packets: snapshot.packets,
+      loading: snapshot.loadingMore,
+      refresh: reconciliation.refresh,
+      receivePackets: reconciliation.receivePackets,
+      removePackets: reconciliation.removePackets,
+    },
   });
 
   const packetControllerRef = useRef(packetController);
@@ -176,12 +174,12 @@ export function useDocumentController({
     if (hasApiAccess && routeDocumentId) void reconciliation.loadDetails(routeDocumentId, { showLoading: true });
   }, [reconciliation, hasApiAccess, normalizedWorkspaceId, sessionId, routeDocumentId]);
   useEffect(() => {
-    if (!onDocumentNavigation || !hasApiAccess) return;
+    if (!hasApiAccess) return;
     packetControllerRef.current.select(routePacketId);
     packetTabRequestRef.current += 1;
     setPacketChildId("");
     setPacketTabLoad(null);
-  }, [hasApiAccess, normalizedWorkspaceId, sessionId, routePacketId, routeDocumentId, onDocumentNavigation]);
+  }, [hasApiAccess, normalizedWorkspaceId, sessionId, routePacketId, routeDocumentId]);
 
   function openUploadModal() {
     if (!modelReady) {
@@ -265,26 +263,13 @@ export function useDocumentController({
 
     const session = uploadSessionRef.current;
     onSelectedUploadTemplateChange(uploadTemplateId.trim());
-    let lastSelection;
-    await reconciliation.submitBatch({
+    await submitUploads({
       templateId: uploadTemplateId === "automatic" ? "" : uploadTemplateId.trim(),
       templateTags: uploadTemplateId === "automatic" ? uploadTags : undefined,
       entries: pendingFiles,
-      onPacket: (packet) => {
-        lastSelection = { packetId: packet.packet_id };
-        packetController.admitted(packet);
-      },
-      onDocument: (documentId) => {
-        lastSelection = { documentId };
-      },
       onProgress: (id, queueStatus, queueError) =>
         setUploadFiles((rows) => rows.map((row) => (row.id === id ? { ...row, queueStatus, queueError } : row))),
       onComplete: (outcome) => {
-        showDocumentUploadToast(outcome);
-
-        if (lastSelection && onDocumentNavigation) onDocumentNavigation(lastSelection);
-        else onActivePageChange("documents");
-
         // A full success is done, so the modal closes. Partial failures stay open with the failed rows listed.
         if (outcome.failed === 0 && session === uploadSessionRef.current) closeUploadModal();
       },
@@ -296,12 +281,25 @@ export function useDocumentController({
   // cancelled, e.g. by a workspace change; or null when it couldn't start because another upload is running.
   async function uploadEntries({ entries, templateId = "", templateTags, onProgress }) {
     if (!modelReady || isUploadingDocuments || !entries.length) return null;
-    let lastSelection;
     let outcome = { interrupted: true };
-    await reconciliation.submitBatch({
+    await submitUploads({
       templateId,
       templateTags,
       entries,
+      onProgress,
+      onComplete: (result) => {
+        outcome = result;
+      },
+    });
+
+    return outcome;
+  }
+
+  // Reports a finished batch and opens the last queued document or packet.
+  async function submitUploads({ onComplete, ...batch }) {
+    let lastSelection;
+    await reconciliation.submitBatch({
+      ...batch,
       onPacket: (packet) => {
         lastSelection = { packetId: packet.packet_id };
         packetController.admitted(packet);
@@ -309,17 +307,14 @@ export function useDocumentController({
       onDocument: (documentId) => {
         lastSelection = { documentId };
       },
-      onProgress,
-      onComplete: (result) => {
-        outcome = result;
-        showDocumentUploadToast(result);
+      onComplete: (outcome) => {
+        showDocumentUploadToast(outcome);
 
-        if (lastSelection && onDocumentNavigation) onDocumentNavigation(lastSelection);
+        if (lastSelection) onDocumentNavigation(lastSelection);
         else onActivePageChange("documents");
+        onComplete(outcome);
       },
     });
-
-    return outcome;
   }
 
   async function resolveTemplate(documentId, templateId) {
@@ -349,30 +344,8 @@ export function useDocumentController({
     }
   }
 
-  function selectPacket(id) {
-    if (onDocumentNavigation) {
-      onDocumentNavigation({ packetId: id });
-
-      return;
-    }
-
-    packetController.select(id);
-    // Packets that have split open on their first document; the rest open on the overview.
-    const packet = packetController.packets.find((row) => row.packet_id === id);
-    const firstChild = packet?.status !== "awaiting_review" ? packet?.children?.[0]?.job_id : "";
-    setPacketChildId("");
-
-    if (firstChild) void selectPacketChild(firstChild, { isOpening: true });
-    else cancelPacketTab();
-  }
-
-  function cancelPacketTab() {
-    packetTabRequestRef.current += 1;
-    setPacketTabLoad(null);
-  }
-
   const selectPacketChild = useCallback(
-    async (id, { isOpening = false } = {}) => {
+    async (id) => {
       const request = ++packetTabRequestRef.current;
 
       if (!id) {
@@ -382,14 +355,14 @@ export function useDocumentController({
         return;
       }
 
-      setPacketTabLoad({ id, status: "loading", isOpening });
+      setPacketTabLoad({ id, status: "loading" });
       const scope = actionScopeRef.current;
       const job = await reconciliation.loadDetails(id);
 
       if (request !== packetTabRequestRef.current || scope !== actionScopeRef.current) return;
 
       if (!job) {
-        setPacketTabLoad({ id, status: "error", isOpening: false });
+        setPacketTabLoad({ id, status: "error" });
 
         return;
       }
@@ -414,7 +387,7 @@ export function useDocumentController({
 
     // A tab that is loading or failed for this route is not requested again; a failure waits for retry.
     if (packetChildId !== routeDocumentId && packetTabLoad?.id !== routeDocumentId)
-      void selectPacketChild(routeDocumentId, { isOpening: true });
+      void selectPacketChild(routeDocumentId);
   }, [
     routePacketId,
     routeDocumentId,
@@ -424,19 +397,6 @@ export function useDocumentController({
     packetTabLoad?.id,
     selectPacketChild,
   ]);
-
-  function selectDocument(id) {
-    if (onDocumentNavigation) {
-      onDocumentNavigation({ documentId: id });
-
-      return;
-    }
-
-    packetController.select("");
-    cancelPacketTab();
-    setPacketChildId("");
-    reconciliation.selectDocument(id);
-  }
 
   const openPacket = packetController.selectedId ? packetController.selectedPacket : null;
   const soleChild = singlePacketDocument(openPacket);
@@ -448,19 +408,14 @@ export function useDocumentController({
       ? selectedDocument
       : null;
 
-  // The packet tab the user asked for: the route's document, or the tab being opened or shown.
-  const intendedPacketChildId = onDocumentNavigation
-    ? routeDocumentId
-    : (packetTabLoad?.status === "loading" && packetTabLoad.id) || packetChildId;
-
-  // What the toolbar acts on when no rows are ticked. A packet tab that is still opening or failed to
-  // open leaves it unresolved, so actions wait instead of widening to the whole packet.
+  // What the toolbar acts on when no rows are ticked. A packet tab the route names that is still opening
+  // or failed to open leaves it unresolved, so actions wait instead of widening to the whole packet.
   let actionTarget = null;
 
   if (!packetController.selectedId) actionTarget = selectedDocument ? { document: selectedDocument } : null;
   else if (isSingleDocument) actionTarget = { document: singleDocument, hiddenPacket: openPacket };
-  else if (intendedPacketChildId)
-    actionTarget = activePacketChild?.job_id === intendedPacketChildId ? { document: activePacketChild } : null;
+  else if (routeDocumentId)
+    actionTarget = activePacketChild?.job_id === routeDocumentId ? { document: activePacketChild } : null;
   else actionTarget = openPacket ? { packet: openPacket } : null;
 
   const actionDocument = actionTarget?.document || null;
@@ -477,7 +432,7 @@ export function useDocumentController({
     automaticSingleDocumentRef.current = automaticSingleDocumentKey;
 
     if (singleDocumentId && packetChildId !== singleDocumentId && packetTabLoad?.id !== singleDocumentId) {
-      void selectPacketChild(singleDocumentId, { isOpening: true });
+      void selectPacketChild(singleDocumentId);
     }
   }, [automaticSingleDocumentKey, singleDocumentId, packetChildId, packetTabLoad?.id, selectPacketChild]);
 
@@ -546,8 +501,7 @@ export function useDocumentController({
 
       if (!(await reconciliation.loadAll()) || scope !== actionScopeRef.current) return;
       const current = reconciliation.getSnapshot();
-      const packets = documentRequests.listDocumentEntries ? current.packets : packetControllerRef.current.packets;
-      const listed = listedEntryIds(packets, current.documents);
+      const listed = listedEntryIds(current.packets, current.documents);
       reconciliation.toggleSelection(listed.documentIds, true);
       setSelectedPacketIds(listed.packetIds);
     } catch (error) {
@@ -614,8 +568,8 @@ export function useDocumentController({
     if (!target) return;
 
     const parts = [
-      documentCount ? `${documentCount} document${documentCount === 1 ? "" : "s"}` : "",
-      visiblePackets.length ? `${visiblePackets.length} packet${visiblePackets.length === 1 ? "" : "s"}` : "",
+      documentCount ? pluralize(documentCount, "document") : "",
+      visiblePackets.length ? pluralize(visiblePackets.length, "packet") : "",
     ]
       .filter(Boolean)
       .join(" and ");
@@ -833,7 +787,7 @@ export function useDocumentController({
       retryPacket: () => packetController.select(routePacketId),
       retry: () =>
         routePacketId
-          ? selectPacketChild(routeDocumentId, { isOpening: true })
+          ? selectPacketChild(routeDocumentId)
           : reconciliation.loadDetails(routeDocumentId, { showLoading: true }),
       // Where /documents opens: the newest document, or the packet that owns it.
       defaultSelection: defaultDocumentSelection(selectedDocument, packetController.packets),
@@ -845,12 +799,9 @@ export function useDocumentController({
       selectedPacketId: packetController.selectedId,
       packetError: packetController.error,
       onRetryPackets: () => packetController.refresh(),
-      onSelectPacket: selectPacket,
+      onSelectPacket: (id) => onDocumentNavigation({ packetId: id }),
       selectedPacketIds: checkedPackets.map((packet) => packet.packet_id),
       onTogglePacketSelection: togglePacketSelection,
-      hasMorePackets: !searchFilter && packetController.hasMore,
-      loadingPackets: packetController.loading,
-      onLoadMorePackets: () => packetController.refresh({ append: true }),
       selectedDocumentIds,
       selectedDocumentCount,
       totalDocuments,
@@ -871,7 +822,7 @@ export function useDocumentController({
       onUploadDocument: openUploadModal,
       isDeletingDocuments: isDeletingDocument,
       isExportingDocuments,
-      onSelectDocument: selectDocument,
+      onSelectDocument: (id) => onDocumentNavigation({ documentId: id }),
       onToggleAllDocumentSelections: reconciliation.toggleSelection,
       onToggleDocumentSelection: (id, selected) => reconciliation.toggleSelection([id], selected),
       onLoadMoreDocuments: () => reconciliation.refresh({ append: true }),
@@ -932,13 +883,11 @@ export function useDocumentController({
         activeDocument: activePacketChild,
         templates,
         pendingDocumentId: packetTabLoad?.status === "loading" ? packetTabLoad.id : "",
-        isOpeningDocument: packetTabLoad?.status === "loading" && packetTabLoad.isOpening,
+        isOpeningDocument: packetTabLoad?.status === "loading",
         onConfirmPlan: packetController.confirmPlan,
-        onSelectDocument: onDocumentNavigation
-          ? (id) => onDocumentNavigation({ packetId: packetController.selectedId, documentId: id })
-          : selectPacketChild,
+        onSelectDocument: (id) => onDocumentNavigation({ packetId: packetController.selectedId, documentId: id }),
         // Reopening the tab the route already names doesn't navigate, so a retry loads it directly.
-        onRetryDocument: (id) => selectPacketChild(id, { isOpening: true }),
+        onRetryDocument: selectPacketChild,
         loadPagePreview: packetController.loadPagePreview,
         showActionToast,
       },

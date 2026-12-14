@@ -4,7 +4,7 @@ import React, { useMemo, useRef } from "react";
 import { identityImpacts, previewRows } from "../../../../shared/templateAssistant.ts";
 import { diagnoseTemplateDraft } from "../../../../shared/templateDiagnostics.ts";
 import { getDataTypeLabel } from "./templateFields.js";
-import { pluralize } from "../../lib/text.js";
+import { pluralize, truncate } from "../../lib/text.js";
 import { CloseIcon, EditIcon, MagicIcon } from "../layout/Icons.jsx";
 import { ModalDialog, ModalHeader } from "../layout/ModalDialog.jsx";
 import { ScrollArea } from "../layout/ScrollArea.jsx";
@@ -17,6 +17,7 @@ import { Pager } from "../ui/Pager.jsx";
 import { Segmented } from "../ui/Tabs.jsx";
 import { Callout } from "../ui/Callout.jsx";
 import { weakResultFields } from "../documents/templateImprovement.js";
+import { jobName } from "./templateAssistantSuggestions.js";
 
 const OBSERVATION_LISTS = [
   {
@@ -55,10 +56,6 @@ const formatDate = (value) =>
   value
     ? new Date(value).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
     : "";
-
-const truncate = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
-
-const jobName = (job) => job.original_filename || job.job_id;
 
 const failureCount = (evidence) => evidence.documents.reduce((sum, document) => sum + document.failures.length, 0);
 
@@ -303,7 +300,7 @@ function ComposeView({ assistant, draft, issues, draftStatus, allowJobs }) {
           <li>
             <strong>Current draft</strong> {draft.name ? `“${draft.name}”` : "(untitled)"} ·{" "}
             {pluralize(draft.fields.length, "field")} · {draftStatus}
-            {issues.length ? ` · ${issues.length} problem${issues.length === 1 ? "" : "s"}` : ""}
+            {issues.length ? ` · ${pluralize(issues.length, "problem")}` : ""}
           </li>
           <li>
             <strong>Your request</strong>{" "}
@@ -782,11 +779,7 @@ function FooterActions({ assistant, appliedActions, savesOnApply }) {
     );
   }
 
-  return (
-    <>
-      <div className="template-assistant-foot-actions">{actions}</div>
-    </>
-  );
+  return <div className="template-assistant-foot-actions">{actions}</div>;
 }
 
 function RequestRecap({ assistant, onRevise }) {

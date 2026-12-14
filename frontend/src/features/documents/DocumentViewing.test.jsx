@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { DocumentPage } from "./DocumentPage.jsx";
 import { createDocumentRequestAdapter } from "./documentRequestAdapter.js";
-import { documentViewingPreferenceKey, useDocumentViewingPreference } from "./documentViewing.js";
+import { useDocumentViewingPreference } from "./documentViewing.js";
 
 const retainedDocument = {
   job_id: "job_1",
@@ -39,7 +39,7 @@ describe("Document viewing preference", () => {
     expect(result.current[0]).toBe("results");
     act(() => result.current[1]("side-by-side"));
     expect(result.current[0]).toBe("side-by-side");
-    expect(window.localStorage.getItem(documentViewingPreferenceKey("alex"))).toBe("side-by-side");
+    expect(window.localStorage.getItem("document-extraction.document-viewing.v1:alex")).toBe("side-by-side");
 
     rerender({ userId: "sam" });
     expect(result.current[0]).toBe("results");
@@ -48,12 +48,12 @@ describe("Document viewing preference", () => {
   });
 
   it("applies changes without storing them during impersonation", () => {
-    window.localStorage.setItem(documentViewingPreferenceKey("sam"), "side-by-side");
+    window.localStorage.setItem("document-extraction.document-viewing.v1:sam", "side-by-side");
     const { result } = renderHook(() => useDocumentViewingPreference({ userId: "sam", readOnly: true }));
     expect(result.current[0]).toBe("side-by-side");
     act(() => result.current[1]("results"));
     expect(result.current[0]).toBe("results");
-    expect(window.localStorage.getItem(documentViewingPreferenceKey("sam"))).toBe("side-by-side");
+    expect(window.localStorage.getItem("document-extraction.document-viewing.v1:sam")).toBe("side-by-side");
   });
 });
 

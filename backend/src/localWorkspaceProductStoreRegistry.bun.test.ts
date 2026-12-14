@@ -1,13 +1,11 @@
 import { expect, spyOn } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { LocalWorkspaceProductStoreRegistryError } from "./localWorkspaceProductStoreRegistry";
 import { createLocalWorkspaceProductStoreRegistry, createTestProductDirectory } from "./testing/productDatabaseFixture";
 
 test("the product registry reuses scoped handles and refreshes idle handles and drains active ones", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-store-registry-"));
+  const stateDirectory = await createTestProductDirectory("workspace-store-registry-");
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const active = registry.acquire({ workspaceId: "workspace_active" })!;
   const concurrent = registry.acquire({ workspaceId: "workspace_active" })!;
@@ -29,7 +27,7 @@ test("the product registry reuses scoped handles and refreshes idle handles and 
 });
 
 test("registry invalidation waits for active leases before closing a Workspace handle", async () => {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-store-invalidation-"));
+  const stateDirectory = await createTestProductDirectory("workspace-store-invalidation-");
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
   const lease = registry.acquire({ workspaceId: "workspace_delete" })!;
   const close = spyOn(lease.store, "close");

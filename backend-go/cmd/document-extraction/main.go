@@ -52,8 +52,9 @@ func main() {
 	}
 	// Subset PDFs and rendering both use PDFium, in separate pools so neither
 	// queues behind the other. Subsets keep the 20-second materialization deadline.
-	pool := pdf.New([]string{workerBinary(), "serve"}, nil, positive("GO_PDF_PREPARATION_WORKERS", 4), false)
-	renderer := pdf.New([]string{workerBinary(), "serve"}, nil, positive("GO_PDF_WORKERS", runtime.GOMAXPROCS(0)), true)
+	command := []string{workerBinary(), "serve"}
+	pool := pdf.New(command, nil, positive("GO_PDF_PREPARATION_WORKERS", 4), false)
+	renderer := pdf.New(command, nil, positive("GO_PDF_WORKERS", runtime.GOMAXPROCS(0)), true)
 	artifactMiB := positive("GO_PREPARED_ARTIFACT_MIB", 1024)
 	if artifactMiB < 96 {
 		log.Fatal("GO_PREPARED_ARTIFACT_MIB must be at least 96")

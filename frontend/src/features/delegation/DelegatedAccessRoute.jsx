@@ -72,9 +72,6 @@ export function DelegatedAccessRoute({
     sessionUserEmail: "",
     continuationURL: continuationPath(route, search),
     showSignInRedirectError: true,
-    onClearWorkspaceScopedTemplates: () => {},
-    onClearWorkspaceScopedDocuments: () => {},
-    onClearSessionWorkspaceData: () => {},
   });
 
   const requireLogin = useCallback(() => setLoginRequiredFor(sessionKey), [sessionKey]);

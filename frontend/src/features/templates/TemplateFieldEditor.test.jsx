@@ -1,90 +1,64 @@
 import React, { useState } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TemplateFieldEditor } from "./TemplateFieldEditor.jsx";
 
+const tableField = (columns = []) => ({
+  id: "line_items",
+  name: "Line Items",
+  description: "Invoice line items",
+  data_type: "array<object>",
+  object_schema: { mode: "table", columns },
+});
+
+const textField = (name) => ({ id: name.toLowerCase(), name, description: `${name} value`, data_type: "string" });
+
+// Renders the editor over its own field state, as the template page does. `fields()` reads the latest state.
+function renderEditor(initialFields, props = {}) {
+  let latestFields = initialFields;
+
+  function TemplateFieldHarness() {
+    const [fields, setFields] = useState(initialFields);
+
+    latestFields = fields;
+
+    return <TemplateFieldEditor fields={fields} onChange={setFields} {...props} />;
+  }
+
+  render(<TemplateFieldHarness />);
+
+  return { user: userEvent.setup(), fields: () => latestFields };
+}
+
 describe("Template field editor", () => {
-  afterEach(() => {
-    cleanup();
-  });
-
-  it("keeps Template field editing focused on field configuration", async () => {
-    const user = userEvent.setup();
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "patient_name",
-          name: "Patient Name",
-          description: "Full name of the patient",
-          data_type: "string",
-        },
-      ]);
-
-      return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
-      );
-    }
-
-    render(<TemplateFieldHarness />);
+  it("edits object-like Template field columns through the public field change interface", async () => {
+    const { user, fields } = renderEditor([
+      {
+        id: "prescription_lines",
+        name: "Prescription Lines",
+        description: "Medication rows from the prescription",
+        data_type: "string",
+      },
+    ]);
 
     expect(screen.queryByText(/^Total Field Limit /)).toBeNull();
     expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
 
     await user.selectOptions(screen.getByLabelText("Type"), "array<object>");
     expect(screen.queryByRole("dialog", { name: "Table columns" })).toBeNull();
-
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     expect(screen.getByRole("table", { name: "Table columns" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Add column" }));
     expect(screen.queryByText(/^Table Field Limit /)).toBeNull();
-  });
-
-  it("edits object-like Template field columns through the public field change interface", async () => {
-    const user = userEvent.setup();
-    let latestFields = [];
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "prescription_lines",
-          name: "Prescription Lines",
-          description: "Medication rows from the prescription",
-          data_type: "string",
-        },
-      ]);
-
-      latestFields = fields;
-
-      return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
-      );
-    }
-
-    render(<TemplateFieldHarness />);
-
-    await user.selectOptions(screen.getByLabelText("Type"), "array<object>");
-    await user.click(screen.getByRole("button", { name: "Edit columns" }));
-    await user.click(screen.getByRole("button", { name: "Add column" }));
 
     const columnCard = screen.getByText("Column 1").closest(".object-column-card");
     await user.type(within(columnCard).getByLabelText("Column name"), "Dose #1");
     await user.selectOptions(within(columnCard).getByLabelText("Type"), "number");
     await user.type(within(columnCard).getByLabelText("Column description"), "Dose amount");
 
-    expect(latestFields[0]).toMatchObject({
+    expect(fields()[0]).toMatchObject({
       data_type: "array<object>",
       object_schema: {
         mode: "table",
@@ -103,68 +77,23 @@ describe("Template field editor", () => {
   });
 
   it("does not offer a twenty-first object column", async () => {
-    const user = userEvent.setup();
-
-    render(
-      <TemplateFieldEditor
-        fields={[
-          {
-            id: "line_items",
-            name: "Line Items",
-            description: "Invoice line items",
-            data_type: "array<object>",
-            object_schema: {
-              mode: "table",
-              columns: Array.from({ length: 20 }, (_, index) => ({
-                key: `column_${index + 1}`,
-                heading: `Column ${index + 1}`,
-                data_type: "string",
-                description: `Column ${index + 1} value`,
-              })),
-            },
-          },
-        ]}
-        onChange={() => {}}
-        title="Field Designer"
-        subtitle="Edit Template fields."
-      />,
-    );
+    const { user } = renderEditor([
+      tableField(
+        Array.from({ length: 20 }, (_, index) => ({
+          key: `column_${index + 1}`,
+          heading: `Column ${index + 1}`,
+          data_type: "string",
+          description: `Column ${index + 1} value`,
+        })),
+      ),
+    ]);
 
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     expect(screen.getByRole("button", { name: "Add column" }).disabled).toBe(true);
   });
 
   it("closes the schema table with Done while retaining draft edits", async () => {
-    const user = userEvent.setup();
-    let latestFields = [];
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "line_items",
-          name: "Line Items",
-          description: "Invoice line items",
-          data_type: "array<object>",
-          object_schema: {
-            mode: "table",
-            columns: [],
-          },
-        },
-      ]);
-
-      latestFields = fields;
-
-      return (
-        <TemplateFieldEditor
-          fields={fields}
-          onChange={setFields}
-          title="Field Designer"
-          subtitle="Edit Template fields."
-        />
-      );
-    }
-
-    render(<TemplateFieldHarness />);
+    const { user, fields } = renderEditor([tableField()]);
 
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add column" }));
@@ -181,30 +110,14 @@ describe("Template field editor", () => {
     expect(screen.queryByRole("dialog", { name: "Table columns" })).toBeNull();
     expect(screen.getByText("1 column defined")).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit columns" }));
-    expect(latestFields[0].object_schema.columns[0]).toMatchObject({
+    expect(fields()[0].object_schema.columns[0]).toMatchObject({
       heading: "Quantity",
       key: "quantity",
     });
   });
 
   it("holds back column problems until Done, then keeps the table open on the first one", async () => {
-    const user = userEvent.setup();
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "line_items",
-          name: "Line Items",
-          description: "Invoice line items",
-          data_type: "array<object>",
-          object_schema: { mode: "table", columns: [] },
-        },
-      ]);
-
-      return <TemplateFieldEditor fields={fields} onChange={setFields} />;
-    }
-
-    render(<TemplateFieldHarness />);
+    const { user } = renderEditor([tableField()]);
 
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     await user.click(screen.getByRole("button", { name: "Add column" }));
@@ -233,23 +146,7 @@ describe("Template field editor", () => {
   });
 
   it("shows a column problem when its control loses focus, leaving untouched controls clean", async () => {
-    const user = userEvent.setup();
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "line_items",
-          name: "Line Items",
-          description: "Invoice line items",
-          data_type: "array<object>",
-          object_schema: { mode: "table", columns: [] },
-        },
-      ]);
-
-      return <TemplateFieldEditor fields={fields} onChange={setFields} />;
-    }
-
-    render(<TemplateFieldHarness />);
+    const { user } = renderEditor([tableField()]);
 
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     await user.click(screen.getByRole("button", { name: "Add column" }));
@@ -262,60 +159,34 @@ describe("Template field editor", () => {
   });
 
   it("moves, duplicates and removes fields from the field list rows", async () => {
-    const user = userEvent.setup();
-    let latestFields = [];
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        { id: "first", name: "First", description: "First value", data_type: "string" },
-        { id: "second", name: "Second", description: "Second value", data_type: "string" },
-      ]);
-
-      latestFields = fields;
-
-      return <TemplateFieldEditor fields={fields} onChange={setFields} />;
-    }
-
-    render(<TemplateFieldHarness />);
+    const { user, fields } = renderEditor([textField("First"), textField("Second")]);
+    const names = () => fields().map((field) => field.name);
 
     expect(screen.getByRole("button", { name: "Move First up" }).disabled).toBe(true);
     await user.click(screen.getByRole("button", { name: "Move Second up" }));
-    expect(latestFields.map((field) => field.name)).toEqual(["Second", "First"]);
+    expect(names()).toEqual(["Second", "First"]);
 
     await user.click(screen.getByRole("button", { name: "More actions for First" }));
     const menu = screen.getByRole("menu", { name: "More actions for First" });
     const items = within(menu).getAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual(["Duplicate", "Remove field"]);
     await user.click(within(menu).getByRole("menuitem", { name: "Duplicate" }));
-    expect(latestFields.map((field) => field.name)).toEqual(["Second", "First", "First Copy"]);
+    expect(names()).toEqual(["Second", "First", "First Copy"]);
 
     await user.click(screen.getByRole("button", { name: "More actions for Second" }));
     await user.click(screen.getByRole("menuitem", { name: "Remove field" }));
-    expect(latestFields.map((field) => field.name)).toEqual(["First", "First Copy"]);
+    expect(names()).toEqual(["First", "First Copy"]);
   });
 
   it("removes a field at once, and undo puts it back in its place", async () => {
-    const user = userEvent.setup();
     const showActionToast = vi.fn();
-    let latestFields = [];
+    const { user, fields } = renderEditor(["First", "Second", "Third"].map(textField), { showActionToast });
+    const names = () => fields().map((field) => field.name);
 
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        { id: "first", name: "First", description: "First value", data_type: "string" },
-        { id: "second", name: "Second", description: "Second value", data_type: "string" },
-        { id: "third", name: "Third", description: "Third value", data_type: "string" },
-      ]);
-
-      latestFields = fields;
-
-      return <TemplateFieldEditor fields={fields} onChange={setFields} showActionToast={showActionToast} />;
-    }
-
-    render(<TemplateFieldHarness />);
     await user.click(screen.getByRole("button", { name: "More actions for Third" }));
     await user.click(screen.getByRole("menuitem", { name: "Remove field" }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(latestFields.map((field) => field.name)).toEqual(["First", "Second"]);
+    expect(names()).toEqual(["First", "Second"]);
     expect(showActionToast).toHaveBeenCalledWith(
       "draft.removeField",
       "success",
@@ -323,41 +194,28 @@ describe("Template field editor", () => {
     );
 
     act(() => showActionToast.mock.calls[0][2].undo());
-    expect(latestFields.map((field) => field.name)).toEqual(["First", "Second", "Third"]);
+    expect(names()).toEqual(["First", "Second", "Third"]);
   });
 
   it("removes a table column at once, and undo puts it back at its position", async () => {
-    const user = userEvent.setup();
     const showActionToast = vi.fn();
-    let latestFields = [];
 
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([
-        {
-          id: "line_items",
-          name: "Line Items",
-          description: "Invoice line items",
-          data_type: "array<object>",
-          object_schema: {
-            mode: "table",
-            columns: [
-              { heading: "SKU", key: "sku", data_type: "string" },
-              { heading: "Quantity", key: "quantity", data_type: "number" },
-              { heading: "Price", key: "price", data_type: "number" },
-            ],
-          },
-        },
-      ]);
+    const { user, fields } = renderEditor(
+      [
+        tableField([
+          { heading: "SKU", key: "sku", data_type: "string" },
+          { heading: "Quantity", key: "quantity", data_type: "number" },
+          { heading: "Price", key: "price", data_type: "number" },
+        ]),
+      ],
+      { showActionToast },
+    );
 
-      latestFields = fields;
+    const headings = () => fields()[0].object_schema.columns.map((column) => column.heading);
 
-      return <TemplateFieldEditor fields={fields} onChange={setFields} showActionToast={showActionToast} />;
-    }
-
-    render(<TemplateFieldHarness />);
     await user.click(screen.getByRole("button", { name: "Edit columns" }));
     await user.click(screen.getByRole("button", { name: "Remove column 2" }));
-    expect(latestFields[0].object_schema.columns.map((column) => column.heading)).toEqual(["SKU", "Price"]);
+    expect(headings()).toEqual(["SKU", "Price"]);
     expect(showActionToast).toHaveBeenCalledWith(
       "draft.removeColumn",
       "success",
@@ -365,19 +223,11 @@ describe("Template field editor", () => {
     );
 
     act(() => showActionToast.mock.calls[0][2].undo());
-    expect(latestFields[0].object_schema.columns.map((column) => column.heading)).toEqual(["SKU", "Quantity", "Price"]);
+    expect(headings()).toEqual(["SKU", "Quantity", "Price"]);
   });
 
   it("closes the field actions menu on Escape and returns focus to its trigger", async () => {
-    const user = userEvent.setup();
-
-    function TemplateFieldHarness() {
-      const [fields, setFields] = useState([{ id: "only", name: "Only", description: "Only value", data_type: "string" }]);
-
-      return <TemplateFieldEditor fields={fields} onChange={setFields} />;
-    }
-
-    render(<TemplateFieldHarness />);
+    const { user } = renderEditor([textField("Only")]);
 
     const trigger = screen.getByRole("button", { name: "More actions for Only" });
     await user.click(trigger);

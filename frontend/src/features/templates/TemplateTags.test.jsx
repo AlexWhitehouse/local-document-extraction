@@ -1,13 +1,8 @@
 import React, { useState } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TemplateTags } from "./TemplateTags.jsx";
-
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-});
 
 const invoice = { id: "tag_invoice", name: "invoice", template_count: 2 };
 

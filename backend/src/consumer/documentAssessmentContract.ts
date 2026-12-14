@@ -17,7 +17,7 @@ export const DOCUMENT_ASSESSMENT_LIMITS = Object.freeze({
   feedbackBytes: 16 * 1024,
 });
 
-export class DocumentAssessmentLimitError extends Error {
+class DocumentAssessmentLimitError extends Error {
   code = "document_assessment_limit_exceeded" as const;
 }
 
@@ -126,16 +126,13 @@ export function validateDocumentClassification(
   if (result.status !== "selected" && result.status !== "no_match" && result.status !== "uncertain")
     throw new DocumentAssessmentValidationError("Unknown classification status");
 
+  const templateId = isString(result.template_id) ? result.template_id : null;
+
   if (
     result.status === "selected"
-      ? !isString(result.template_id) || !candidates.some((candidate) => candidate.id === result.template_id)
+      ? !candidates.some((candidate) => candidate.id === templateId)
       : result.template_id !== null
   )
-    throw new DocumentAssessmentValidationError(
-      "Classification must select an eligible template ID or return no selection",
-    );
-
-  if (result.template_id !== null && !isString(result.template_id))
     throw new DocumentAssessmentValidationError(
       "Classification must select an eligible template ID or return no selection",
     );
@@ -146,7 +143,7 @@ export function validateDocumentClassification(
 
   return {
     status: result.status,
-    template_id: result.template_id,
+    template_id: templateId,
     reason: explanation(result.reason, "Classification reason"),
     evidence: observations,
   };

@@ -22,7 +22,7 @@ export const FakeKeyRange = {
 
 export function createFakeIndexedDB() {
   const stores = new Map();
-  const fake = { stores, failWrites: null, failReads: null, writes: [], closed: 0 };
+  const fake = { stores, failWrites: null, failReads: null, writes: [] };
   const serialize = (key) => JSON.stringify(key);
   const later = (callback) => setTimeout(callback, 0);
   fake.open = () => {
@@ -33,9 +33,7 @@ export function createFakeIndexedDB() {
         createObjectStore: (name, options) => {
           stores.set(name, { keyPath: options.keyPath, records: new Map() });
         },
-        close: () => {
-          fake.closed++;
-        },
+        close: () => {},
         transaction: (name, mode) => {
           const store = stores.get(name);
           const tx = { error: null };

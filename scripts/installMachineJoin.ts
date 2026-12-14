@@ -1,14 +1,14 @@
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { installationRelease, machineConfigurationEnvironment, readLocalConfiguration, readMachineIdentity, requireInstallationSecrets } from "../backend/src/localConfiguration";
-import { writePrivateFile } from "../backend/src/localConfigurationFile";
+import { renderInstallerConfiguration, writePrivateFile } from "../backend/src/localConfigurationFile";
 import { detectedMachineAddress, localMachineAddress } from "../backend/src/machineAddresses";
 import { servicesCaFile } from "../backend/src/managedServiceTrustPath";
 import { ensurePrivateStateDirectory } from "../backend/src/localStatePaths";
 import { createPostgresMaintenanceDatabase, postgresRoundTrip } from "../backend/src/postgresConnection";
 import { claimMachineJoin } from "../backend/src/postgresMachineJoins";
 import { checkS3BucketPolicy } from "../backend/src/s3Client";
-import { createSetupTerminal, renderInstallerConfiguration } from "./installerConfiguration";
+import { createSetupTerminal } from "./installerConfiguration";
 import { readJoinFile, type JoinBundle } from "./machineJoinBundle";
 import { fetchJoinBundle } from "./machineJoinTransport";
 import { pendingMachineJoinDirectory } from "./pendingMachineJoin";

@@ -4,7 +4,7 @@ import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from 
 import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob } from "./localWorkspaceProductStore";
-import { postgresDatabase, postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 
 type RecoveryJob = {
   id: string;
@@ -50,7 +50,6 @@ function lockParent(db: PostgresDatabase, jobId: string) {
 }
 
 export async function settlePostgresDocumentPacket(db: PostgresDatabase, packetId: string, updatedAt: string) {
-
   const outcomes = await db.all<{ status: string; deleted: boolean }>(
     `SELECT DISTINCT COALESCE(j.status, '') AS status, (c.state = 'deleted' OR j.id IS NULL) AS deleted
      FROM document_packet_children c LEFT JOIN jobs j ON (j.workspace_id, j.id) = (c.workspace_id, c.job_id)
@@ -68,7 +67,6 @@ async function settleParent(db: PostgresDatabase, parent: PacketLock | null | un
 }
 
 async function exhaustRetries(db: PostgresDatabase, job: RecoveryJob, parent: PacketLock | undefined, status: "queued" | "processing", now: string) {
-
   const exhausted = await db.run(
     `UPDATE jobs SET status = 'failed', error_code = 'retry_exhausted',
        error_message = 'Extraction retry limit reached', updated_at = $5, last_failed_attempt = current_attempt
@@ -141,13 +139,11 @@ export async function deletePostgresExtractionJob(
 }
 
 export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
-  function transaction<T>(work: (db: PostgresDatabase) => Promise<T>) {
-    return workspace.transaction((client) => work(postgresDatabase(client)));
-  }
+  const { transaction } = workspace;
 
   return {
     processingRoundPending: (jobId: string, packet: boolean) =>
-      workspace.read(async (client) => Boolean(await postgresDatabase(client).get(packet
+      workspace.read(async (db) => Boolean(await db.get(packet
         ? "SELECT 1 FROM document_packets WHERE id = $1 AND round_pending"
         : "SELECT 1 FROM document_routing WHERE job_id = $1 AND round_pending", jobId))),
     lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>
@@ -200,18 +196,6 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
         input.jobId, input.attempt, input.claimedAt, input.model?.modelName ?? null,
         input.model?.route ?? null, input.model?.configurationRevision ?? null, input.claimToken ?? null,
       )),
-    recordExtractionJobModel: (input: {
-      jobId: string;
-      attempt: number;
-      modelName: string;
-      route: string;
-      configurationRevision?: number;
-    }) =>
-      transaction(async (db) => await db.run(
-        `UPDATE jobs SET model_name = $3, model_gateway_route = $4, model_configuration_revision = $5
-         WHERE id = $1 AND status = 'processing' AND current_attempt = $2`,
-        input.jobId, input.attempt, input.modelName, input.route, input.configurationRevision ?? null,
-      ) > 0),
     completeExtractionJob: (input: {
       jobId: string;
       attempt: number;

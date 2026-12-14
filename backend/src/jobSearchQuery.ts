@@ -1,7 +1,7 @@
 import { COST_STAGE_IDS, type ProcessingCostStage } from "../../shared/processingCosts";
 import type { JobStatus } from "../../shared/documentStatuses";
 import { readPostgresSearchCatalog, readPostgresSearchFields } from "./jobFieldValueIndex";
-import { postgresDatabase, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
+import type { bindPostgresWorkspace, PostgresDatabase } from "./postgresConnection";
 
 import {
   conditionLeaves,
@@ -74,6 +74,9 @@ type ResolvedCondition = FieldCondition & { data_type: string; field_name: strin
 
 const VALUE = "v.value_state = 'value'";
 
+/** SQL for every comparison operator except `between`, which each caller bounds itself. */
+const SQL_COMPARISONS = new Map<string, string>([["eq", "="], ["gt", ">"], ["gte", ">="], ["lt", "<"], ["lte", "<="]]);
+
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
@@ -133,22 +136,13 @@ function valuePredicate(condition: ResolvedCondition): Clause {
   const column = condition.type === "number" ? "v.num_value" : "v.date_value";
   const value = condition.value ?? null;
 
-  switch (op) {
-    case "eq":
-      return { sql: `${VALUE} AND ${column} = ?`, parameters: [value] };
-    case "gt":
-      return { sql: `${VALUE} AND ${column} > ?`, parameters: [value] };
-    case "gte":
-      return { sql: `${VALUE} AND ${column} >= ?`, parameters: [value] };
-    case "lt":
-      return { sql: `${VALUE} AND ${column} < ?`, parameters: [value] };
-    case "lte":
-      return { sql: `${VALUE} AND ${column} <= ?`, parameters: [value] };
-    case "between":
-      return { sql: `${VALUE} AND ${column} >= ? AND ${column} <= ?`, parameters: [value, condition.value2 ?? null] };
-    default:
-      throw new Error(`Unsupported ${condition.type} operator ${op}`);
-  }
+  if (op === "between")
+    return { sql: `${VALUE} AND ${column} >= ? AND ${column} <= ?`, parameters: [value, condition.value2 ?? null] };
+  const comparison = SQL_COMPARISONS.get(op);
+
+  if (!comparison) throw new Error(`Unsupported ${condition.type} operator ${op}`);
+
+  return { sql: `${VALUE} AND ${column} ${comparison} ?`, parameters: [value] };
 }
 
 /**
@@ -206,8 +200,8 @@ function postgresTextClause(term: string): Clause {
  * A share of the packet's split, by the rule in `documentCosts` (localModelCosts.ts) and `allocateCost`:
  * split × (document pages / packet pages), unrounded. Only a document with a packet lineage has one.
  */
-const splitShare = (pageRatio: string) => `(SELECT COALESCE((SELECT SUM(c.amount) FROM model_call_costs c WHERE c.owner_id = p.id AND c.stage = 'split'), 0)
-    * (${pageRatio})
+const SPLIT_SHARE = `(SELECT COALESCE((SELECT SUM(c.amount) FROM model_call_costs c WHERE c.owner_id = p.id AND c.stage = 'split'), 0)
+    * (jsonb_array_length(r.source_pages::jsonb)::double precision / jsonb_array_length(p.selected_pages::jsonb))
   FROM document_routing r JOIN document_packets p ON p.id = r.parent_packet_id WHERE r.job_id = j.id)`;
 
 const HAS_LINEAGE = `EXISTS (SELECT 1 FROM document_routing r JOIN document_packets p ON p.id = r.parent_packet_id
@@ -222,35 +216,24 @@ const ownedStage = (stage: ProcessingCostStage) =>
  * the document came from a packet, then added in stage order. It is rounded to 10 decimal places so
  * floating-point noise from summing (0.01 + 0.02) can't decide a comparison with a typed amount.
  */
-const stageCosts = (pageRatio: string) => COST_STAGE_IDS.map((stage) =>
-  stage === "split" ? `CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${splitShare(pageRatio)}, 0) ELSE ${ownedStage(stage)} END` : ownedStage(stage),
-).join(" + ");
+const POSTGRES_DOCUMENT_COST = `ROUND((0.0 + ${COST_STAGE_IDS.map((stage) =>
+  stage === "split" ? `CASE WHEN ${HAS_LINEAGE} THEN COALESCE(${SPLIT_SHARE}, 0) ELSE ${ownedStage(stage)} END` : ownedStage(stage),
+).join(" + ")})::numeric, 10)::double precision`;
 
+function costClause(cost: CostCondition): Clause {
+  if (cost.op === "between")
+    return { sql: `${POSTGRES_DOCUMENT_COST} BETWEEN ? AND ?`, parameters: [cost.value, cost.value2 ?? cost.value] };
 
-function costClause(cost: CostCondition, amount: string): Clause {
-  switch (cost.op) {
-    case "eq":
-      return { sql: `${amount} = ?`, parameters: [cost.value] };
-    case "gt":
-      return { sql: `${amount} > ?`, parameters: [cost.value] };
-    case "gte":
-      return { sql: `${amount} >= ?`, parameters: [cost.value] };
-    case "lt":
-      return { sql: `${amount} < ?`, parameters: [cost.value] };
-    case "lte":
-      return { sql: `${amount} <= ?`, parameters: [cost.value] };
-    case "between":
-      return { sql: `${amount} BETWEEN ? AND ?`, parameters: [cost.value, cost.value2 ?? cost.value] };
-  }
+  return { sql: `${POSTGRES_DOCUMENT_COST} ${SQL_COMPARISONS.get(cost.op)} ?`, parameters: [cost.value] };
 }
 
 /** One member of the filter's conditions; groups become a bracketed AND or OR of their members. */
-function searchConditionClause(condition: SearchCondition, catalog: JobSearchInput["catalog"], amount: string): Clause {
-  if (isCostTerm(condition)) return costClause(condition.cost, amount);
+function searchConditionClause(condition: SearchCondition, catalog: JobSearchInput["catalog"]): Clause {
+  if (isCostTerm(condition)) return costClause(condition.cost);
 
   if (!isConditionGroup(condition)) return conditionClause(resolveCondition(condition, catalog));
   const { any, members } = groupMembers(condition);
-  const clauses = members.map((member) => searchConditionClause(member, catalog, amount));
+  const clauses = members.map((member) => searchConditionClause(member, catalog));
 
   return {
     sql: clauses.map((clause) => `(${clause.sql})`).join(any ? " OR " : " AND "),
@@ -263,19 +246,11 @@ function computesCost(condition: SearchCondition): boolean {
   return conditionLeaves([condition]).some(isCostTerm);
 }
 
-const POSTGRES_DOCUMENT_COST = `ROUND((0.0 + ${stageCosts(
-  "jsonb_array_length(r.source_pages::jsonb)::double precision / jsonb_array_length(p.selected_pages::jsonb)",
-)})::numeric, 10)::double precision`;
-
 function filterClauses(filter: DocumentSearchFilter, catalog: JobSearchInput["catalog"]): Clause[] {
   const clauses: Clause[] = [];
   const list = "SELECT jsonb_array_elements_text(?::jsonb)";
-  const amount = POSTGRES_DOCUMENT_COST;
 
-  if (filter.text) {
-    const term = normalizeSearchText(filter.text);
-    clauses.push(postgresTextClause(term));
-  }
+  if (filter.text) clauses.push(postgresTextClause(normalizeSearchText(filter.text)));
 
   if (filter.statuses?.length)
     clauses.push({ sql: `j.status IN (${list})`, parameters: [JSON.stringify(filter.statuses)] });
@@ -294,9 +269,9 @@ function filterClauses(filter: DocumentSearchFilter, catalog: JobSearchInput["ca
   const conditions = filter.conditions ?? [];
 
   for (const condition of conditions.filter((member) => !computesCost(member)))
-    clauses.push(searchConditionClause(condition, catalog, amount));
+    clauses.push(searchConditionClause(condition, catalog));
 
-  for (const condition of conditions.filter(computesCost)) clauses.push(searchConditionClause(condition, catalog, amount));
+  for (const condition of conditions.filter(computesCost)) clauses.push(searchConditionClause(condition, catalog));
 
   return clauses;
 }
@@ -396,10 +371,6 @@ function formatMatches(
   return matches;
 }
 
-/**
- * One page of jobs matching every member of the filter, newest first, with a capped total.
- * Conditions and plain words are answered from the field value index; result payloads are never read.
- */
 function numberParameters(sql: string) {
   let position = 0;
 
@@ -429,6 +400,10 @@ async function readPostgresMatches(db: PostgresDatabase, page: PageRow[], condit
   return formatMatches(page, conditions, fieldRows, textRows);
 }
 
+/**
+ * One page of jobs matching every member of the filter, newest first, with a capped total.
+ * Conditions and plain words are answered from the field value index; result payloads are never read.
+ */
 async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): Promise<JobSearchResult> {
   const clauses = [{ sql: "NOT j.deletion_requested", parameters: [] }, ...filterClauses(input.filter, input.catalog)];
   const filtered = combine(clauses);
@@ -483,9 +458,9 @@ async function searchPostgresJobs(db: PostgresDatabase, input: JobSearchInput): 
 
 export function createPostgresJobSearchStore(workspace: ReturnType<typeof bindPostgresWorkspace>) {
   return {
-    getSearchFields: () => workspace.read(async (client) => ({ templates: await readPostgresSearchFields(postgresDatabase(client)) })),
-    getSearchCatalog: () => workspace.read((client) => readPostgresSearchCatalog(postgresDatabase(client))),
+    getSearchFields: () => workspace.read(async (db) => ({ templates: await readPostgresSearchFields(db) })),
+    getSearchCatalog: () => workspace.read((db) => readPostgresSearchCatalog(db)),
     searchExtractionJobs: (input: JobSearchInput) =>
-      workspace.read((client) => searchPostgresJobs(postgresDatabase(client), input)),
+      workspace.read((db) => searchPostgresJobs(db, input)),
   };
 }

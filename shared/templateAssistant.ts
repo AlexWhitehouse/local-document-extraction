@@ -1,13 +1,5 @@
-import { failAssistantContract as fail } from "./templateAssistantContractError";
-import { isString, isNumber, isJsonArray, type JsonValue, type JsonObject } from "./json";
-import {
-  diagnoseTemplateDraft,
-  isRecord,
-  templateColumns,
-  templateObjectMetadata,
-  type DraftRecord,
-  type TemplateDiagnostic,
-} from "./templateDiagnostics";
+import { isString, isNumber, isJsonArray, isJsonObject as isRecord, type JsonValue, type JsonObject } from "./json";
+import { diagnoseTemplateDraft, templateColumns, templateObjectMetadata, type TemplateDiagnostic } from "./templateDiagnostics";
 import { OBJECT_SCHEMA_START } from "./templateMarkers";
 import {
   COLUMN_DATA_TYPES,
@@ -25,10 +17,20 @@ import {
   type TemplateTableDataType,
 } from "./templateVocabulary";
 
+class AssistantContractError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AssistantContractError";
+  }
+}
+
+export function failAssistantContract(message: string): never {
+  throw new AssistantContractError(message);
+}
+
+const fail: (message: string) => never = failAssistantContract;
+
 export const ASSISTANT_LIMITS = Object.freeze({
-  draftBytes: 65_536,
-  instructionCharacters: 4_000,
-  evidenceBytes: 131_072,
   responseBytes: 65_536,
   groups: 20,
   operations: 100,
@@ -94,7 +96,7 @@ export type ProposalGroup = {
 
 export type AssistantOutput = { explanation: string; observations: AssistantObservation[]; groups: ProposalGroup[] };
 
-const own = (record: DraftRecord, property: string) => Object.prototype.hasOwnProperty.call(record, property);
+const own = (record: JsonObject, property: string) => Object.prototype.hasOwnProperty.call(record, property);
 
 const encodedBytes = (value: JsonValue | undefined) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
@@ -103,7 +105,7 @@ function object(
   label: string,
   keys: readonly string[],
   required: readonly string[] = keys,
-): DraftRecord {
+): JsonObject {
   if (!isRecord(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
     fail(`${label} must be an object`);
   const record = value;
@@ -215,7 +217,7 @@ function isOperationName(value: JsonValue | undefined): value is keyof typeof OP
   return isString(value) && Object.hasOwn(OP_KEYS, value);
 }
 
-function validateOperation(value: JsonValue | undefined, base: DraftRecord): asserts value is ProposalOperation {
+function validateOperation(value: JsonValue | undefined, base: JsonObject): asserts value is ProposalOperation {
   if (!isRecord(value) || !isOperationName(value.op)) fail("Unsupported proposal operation");
   const op = object(value, "operation", OP_KEYS[value.op]);
   const fields = isJsonArray(base.fields) ? base.fields : [];
@@ -280,7 +282,7 @@ function validateOperation(value: JsonValue | undefined, base: DraftRecord): ass
 
 function validateReference(
   value: JsonValue | undefined,
-  base: DraftRecord,
+  base: JsonObject,
   context: EvidenceContext,
 ): asserts value is EvidenceReference {
   if (!isRecord(value)) fail("Evidence reference must be an object");
@@ -374,7 +376,7 @@ export function validateAssistantOutput(
   return output as AssistantOutput;
 }
 
-function validateGroups(value: JsonValue | undefined, base: DraftRecord): asserts value is ProposalGroup[] {
+function validateGroups(value: JsonValue | undefined, base: JsonObject): asserts value is ProposalGroup[] {
   if (!isJsonArray(value) || value.length > ASSISTANT_LIMITS.groups)
     fail("groups must contain at most 20 change groups");
   const groups: ProposalGroup[] = [];
@@ -452,7 +454,7 @@ function validateGroups(value: JsonValue | undefined, base: DraftRecord): assert
     );
 }
 
-function validateAtomicConversions(base: DraftRecord, operations: ProposalOperation[]): void {
+function validateAtomicConversions(base: JsonObject, operations: ProposalOperation[]): void {
   for (const op of operations) {
     if (op.op !== "update_field") continue;
     const original = draftField(base, op.fieldIndex);
@@ -555,7 +557,7 @@ function operationConflicts(groups: ProposalGroup[]): string[] {
 }
 
 /** Copy only touched records. Positions always refer to the exact base, including insertion anchors. */
-export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRecord {
+export function applyGroups(base: JsonObject, groups: ProposalGroup[]): JsonObject {
   const operations = groups.flatMap((group) => group.operations);
   operations.forEach((op) => validateOperation(op, base));
   groups.forEach((group) => validateAtomicConversions(base, group.operations));
@@ -565,9 +567,9 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
   const fields = isJsonArray(base.fields) ? base.fields : [];
 
   const removed = new Set<number>(),
-    updates = new Map<number, DraftRecord>();
+    updates = new Map<number, JsonObject>();
 
-  const additions: { after: number; field: DraftRecord }[] = [];
+  const additions: { after: number; field: JsonObject }[] = [];
   const columnOperations = new Map<number, ProposalOperation[]>();
 
   for (const op of operations) {
@@ -577,7 +579,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
     else if (op.op === "remove_field") removed.add(op.fieldIndex);
     else if (op.op === "update_field") {
       const original = updates.get(op.fieldIndex) || draftField(base, op.fieldIndex);
-      const next: DraftRecord = { ...original, ...op.set };
+      const next: JsonObject = { ...original, ...op.set };
 
       if (own(op.set, "name") && op.set.name !== original.name) next.id = templateIdentity(op.set.name);
 
@@ -603,7 +605,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
             })),
           };
 
-        if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
+        if (isString(original.description) && original.description.includes(OBJECT_SCHEMA_START))
           next.description = own(op.set, "description")
             ? op.set.description
             : templateObjectMetadata(original).description;
@@ -618,10 +620,10 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
     const next = { ...(updates.get(fieldIndex) || original) };
     const columns = templateColumns(original);
 
-    const changed = new Map<number, DraftRecord>(),
+    const changed = new Map<number, JsonObject>(),
       dropped = new Set<number>();
 
-    const added: { after: number; column: DraftRecord }[] = [];
+    const added: { after: number; column: JsonObject }[] = [];
 
     for (const op of ops) {
       if (op.op === "add_column")
@@ -633,7 +635,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
       if (op.op === "remove_column") dropped.add(op.columnIndex);
 
       if (op.op === "update_column") {
-        const column: DraftRecord = {
+        const column: JsonObject = {
           ...(changed.get(op.columnIndex) || draftRecord(columns[op.columnIndex])),
           ...op.set,
         };
@@ -657,7 +659,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
     const schema = templateObjectMetadata(original).schema;
     next.object_schema = { ...(isRecord(schema) ? schema : { mode: "table" }), columns: nextColumns };
 
-    if ((isString(original.description) && original.description.includes(OBJECT_SCHEMA_START)))
+    if (isString(original.description) && original.description.includes(OBJECT_SCHEMA_START))
       next.description = templateObjectMetadata(next).description;
     updates.set(fieldIndex, next);
   }
@@ -677,7 +679,7 @@ export function applyGroups(base: DraftRecord, groups: ProposalGroup[]): DraftRe
   return result;
 }
 
-function addIdentities(field: ProposedField): DraftRecord {
+function addIdentities(field: ProposedField): JsonObject {
   const next = { ...field, id: templateIdentity(field.name) };
 
   if (field.object_schema)
@@ -701,7 +703,7 @@ const selectionError = (message: string): TemplateDiagnostic => ({
 
 type SelectionEvaluation = {
   selected: ProposalGroup[];
-  result: DraftRecord | null;
+  result: JsonObject | null;
   errors: TemplateDiagnostic[];
   conflicting: ProposalGroup[];
   dependencyErrors: string[];
@@ -761,7 +763,7 @@ export type IdentityImpact = {
   to?: string;
 };
 
-export function identityImpacts(base: DraftRecord, group: ProposalGroup): IdentityImpact[] {
+export function identityImpacts(base: JsonObject, group: ProposalGroup): IdentityImpact[] {
   const impacts: IdentityImpact[] = [];
 
   for (const op of group.operations) {
@@ -850,8 +852,8 @@ const PROPERTY_LABELS = new Map([
 
 function propertyRows(
   target: string,
-  before: DraftRecord | null,
-  after: DraftRecord | null,
+  before: JsonObject | null,
+  after: JsonObject | null,
   properties: string[],
 ): PreviewRow[] {
   return properties.flatMap((key): PreviewRow[] =>
@@ -886,7 +888,7 @@ function columnSchemaRows(target: string, before: JsonValue[], after: JsonValue[
   return rows;
 }
 
-function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow[] {
+function describeOperation(base: JsonObject, op: ProposalOperation): PreviewRow[] {
   if (op.op === "set_template")
     return Object.entries(op.set).map(([key, value]) => ({
       target: "Template",
@@ -953,7 +955,7 @@ function describeOperation(base: DraftRecord, op: ProposalOperation): PreviewRow
   }));
 }
 
-export function previewRows(base: DraftRecord, group: ProposalGroup): PreviewRow[] {
+export function previewRows(base: JsonObject, group: ProposalGroup): PreviewRow[] {
   return group.operations.flatMap((op) => describeOperation(base, op));
 }
 
@@ -968,10 +970,10 @@ Operations:
 {op:"remove_column",fieldIndex,expectName:string|null,columnIndex,expectHeading:string|null}.
 Every target index addresses the BASE draft, and expectName/expectHeading must exactly equal the raw base value (null only for missing values). after is a base index, -1 to prepend, or null to append. Do not supply ids or keys; identities derive from names/headings. object_schema is {mode?:"table",data_type?:${TABLE_DATA_TYPES.map((type) => JSON.stringify(type)).join("|")},columns:[{heading,description,data_type}]} or null to remove it. Field types: ${TEMPLATE_DATA_TYPES.join(", ")}. Column types: ${COLUMN_DATA_TYPES.join(", ")}. Plain instructions must never contain internal OBJECT_SCHEMA/OBJECT_TABLE_GUIDANCE markers. At most 20 groups, 25 operations per group, 100 operations total, ${MAX_TEMPLATE_FIELDS} resulting fields, ${MAX_TEMPLATE_OBJECT_COLUMNS} table columns and one table-shaped field. Metadata changes require the user's request. Table conversions and explicit schema addition/removal must be in the SAME atomic group. No overlapping writes, removed targets, schema replacement mixed with column edits, unknown dependencies or cycles. Independent edits go in independently selectable groups; only inseparable edits go together. Preserve unrelated raw values and order. Do not repair unrelated issues silently. If unsupported or ambiguous, explain the limitation and return no groups. Keep the response below 64 KiB.`;
 
-function draftRecord(value: JsonValue | undefined): DraftRecord {
+function draftRecord(value: JsonValue | undefined): JsonObject {
   return isRecord(value) ? value : {};
 }
 
-function draftField(base: DraftRecord, index: number): DraftRecord {
+function draftField(base: JsonObject, index: number): JsonObject {
   return isJsonArray(base.fields) ? draftRecord(base.fields[index]) : {};
 }

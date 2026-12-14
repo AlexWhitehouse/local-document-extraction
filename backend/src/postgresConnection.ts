@@ -318,13 +318,8 @@ export async function postgresRoundTrip(url: URL) {
   }
 }
 
-export async function withWorkspaceTransaction<T>(
-  pool: Pool,
-  workspaceId: string,
-  operation: (client: PoolClient) => Promise<T>,
-  options?: { synchronousCommit?: boolean },
-): Promise<T> {
-  return scopedWorkspaceTransaction(pool, workspaceId, "write", operation, options);
+export function withWorkspaceTransaction<T>(pool: Pool, workspaceId: string, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  return scopedWorkspaceTransaction(pool, workspaceId, "write", operation);
 }
 
 export function withWorkspaceCleanupTransaction<T>(
@@ -363,23 +358,25 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
 
   type Options = { synchronousCommit?: boolean; joinWorkspaceTransaction?: boolean; retry?: boolean };
 
-  function run<T>(mode: WorkspaceTransactionMode, operation: (client: PoolClient) => Promise<T>, options?: Options) {
+  function run<T>(mode: WorkspaceTransactionMode, operation: (database: PostgresDatabase) => Promise<T>, options?: Options) {
     const current = workspaceTransaction.getStore();
 
     if (mode !== "snapshot" && current?.active && current.pool === pool && current.workspaceId === workspaceId
       && (current.binding === binding || options?.joinWorkspaceTransaction)) {
+      const database = postgresDatabase(current.client);
+
       if (mode === "write" && current.mode !== "write") {
-        return assertLivePostgresWorkspace(postgresDatabase(current.client), workspaceId).then(() => operation(current.client));
+        return assertLivePostgresWorkspace(database, workspaceId).then(() => operation(database));
       }
 
-      return operation(current.client);
+      return operation(database);
     }
 
     const execute = () => scopedWorkspaceTransaction(pool, workspaceId, mode, async (client) => {
       const scope = { pool, binding, workspaceId, client, active: true, mode };
 
       try {
-        return await workspaceTransaction.run(scope, () => operation(client));
+        return await workspaceTransaction.run(scope, () => operation(postgresDatabase(client)));
       } finally {
         scope.active = false;
       }
@@ -389,10 +386,10 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   }
 
   return {
-    transaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Options) => run("write", operation, options),
-    read: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
-    readSnapshot: <T>(operation: (client: PoolClient) => Promise<T>) => run("snapshot", operation),
-    cleanupTransaction: <T>(operation: (client: PoolClient) => Promise<T>, options?: Pick<Options, "synchronousCommit">) => run("cleanup", operation, options),
+    transaction: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Options) => run("write", operation, options),
+    read: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
+    readSnapshot: <T>(operation: (database: PostgresDatabase) => Promise<T>) => run("snapshot", operation),
+    cleanupTransaction: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Pick<Options, "synchronousCommit">) => run("cleanup", operation, options),
   };
 }
 
@@ -574,10 +571,6 @@ export async function openPostgresListener(
   }
 }
 
-async function transaction<T>(pool: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
-  return transact(pool, "BEGIN", operation);
-}
-
 type PostgresParameter = string | number | boolean | bigint | null | Uint8Array | Date | readonly string[];
 
 export function postgresUtcTimestamp(expression: string) {
@@ -598,32 +591,29 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
   if ("release" in poolOrClient) return postgresQueries(() => poolOrClient);
   const connection = poolOrClient;
 
-  function activeClient() {
-    // Commit-time session and authorization checks share the product transaction's client.
-    const workspace = workspaceTransaction.getStore();
-
-    if (workspace?.pool === connection && workspace.active) return workspace.client;
-    const scope = controlTransaction.getStore();
-
-    return scope?.pool === connection && scope.active ? scope.client : undefined;
-  }
-
   const unscopedClient = () => {
     const scope = controlTransaction.getStore();
 
     return scope?.pool === connection && scope.active ? scope.client : undefined;
   };
 
+  function activeClient() {
+    // Commit-time session and authorization checks share the product transaction's client.
+    const workspace = workspaceTransaction.getStore();
+
+    return workspace?.pool === connection && workspace.active ? workspace.client : unscopedClient();
+  }
+
   function forWorkspace(workspaceId: string): PostgresDatabase {
     const binding = bindPostgresWorkspace(connection, workspaceId);
 
-    const scope = <T>(work: (client: PoolClient) => Promise<T>): Promise<T> => {
+    const scope = <T>(work: (database: PostgresDatabase) => Promise<T>): Promise<T> => {
       const current = workspaceTransaction.getStore();
 
       if (current?.pool === connection && current.active) {
         if (current.workspaceId !== workspaceId) throw new Error("Cannot change the Workspace of an active transaction");
 
-        return work(current.client);
+        return work(postgresDatabase(current.client));
       }
 
       const client = unscopedClient();
@@ -637,7 +627,7 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
         const current = { pool: connection, workspaceId, binding: Symbol(), client, active: true, mode: "cleanup" as const };
 
         try {
-          const result = await workspaceTransaction.run(current, () => work(client));
+          const result = await workspaceTransaction.run(current, () => work(postgresDatabase(client)));
           await client.query("SELECT set_config('app.workspace_id', '', true)");
 
           return result;
@@ -648,9 +638,9 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
     };
 
     const scoped: PostgresDatabase = {
-      all: (sql, ...parameters) => scope((client) => postgresDatabase(client).all(sql, ...parameters)),
-      get: (sql, ...parameters) => scope((client) => postgresDatabase(client).get(sql, ...parameters)),
-      run: (sql, ...parameters) => scope((client) => postgresDatabase(client).run(sql, ...parameters)),
+      all: (sql, ...parameters) => scope((database) => database.all(sql, ...parameters)),
+      get: (sql, ...parameters) => scope((database) => database.get(sql, ...parameters)),
+      run: (sql, ...parameters) => scope((database) => database.run(sql, ...parameters)),
       transaction: (work) => scope(() => work(scoped)),
       forWorkspace,
     };
@@ -661,7 +651,7 @@ export function postgresDatabase(poolOrClient: Pool | PoolClient): PostgresDatab
   const database = postgresQueries(() => activeClient() ?? connection, async (work) => {
     if (activeClient()) return work(database);
 
-    return transaction(connection, async (client) => {
+    return transact(connection, "BEGIN", async (client) => {
       const scope = { pool: connection, client, active: true };
 
       try {
@@ -904,15 +894,6 @@ export async function openPostgresExportSnapshot(url: URL) {
     await pool.end();
     throw error;
   }
-}
-
-export async function withPostgresExportSnapshot<T>(
-  url: URL,
-  work: (db: PostgresDatabase, snapshot: string) => Promise<T>,
-): Promise<T> {
-  await using opened = await openPostgresExportSnapshot(url);
-
-  return await work(opened.db, opened.snapshot);
 }
 
 export function postgresIdentifier(name: string) {

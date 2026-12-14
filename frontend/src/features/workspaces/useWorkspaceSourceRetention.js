@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-
-const idle = (scope) => ({ scope, settings: null, loading: false, saving: false, error: "" });
+import { initialWorkspaceSettings } from "../../lib/workspaceSettings.js";
 
 /** Workspace source retention: owners/admins opt the Workspace out of retaining new originals. */
 export function useWorkspaceSourceRetention({
@@ -13,7 +12,7 @@ export function useWorkspaceSourceRetention({
 }) {
   const scope = enabled && workspaceId && sessionUserId ? `${sessionUserId}:${workspaceId}` : "";
   const canManage = role === "owner" || role === "admin";
-  const [state, setState] = useState(() => idle(scope));
+  const [state, setState] = useState(() => initialWorkspaceSettings(scope));
   const activeScope = useRef(scope);
   activeScope.current = scope;
   const current = useRef(state);
@@ -25,20 +24,20 @@ export function useWorkspaceSourceRetention({
 
   const load = useCallback(async () => {
     if (!scope) return;
-    setState({ ...idle(scope), loading: true });
+    setState({ ...initialWorkspaceSettings(scope), loading: true });
 
     try {
       const settings = await coreRequest(path, { method: "GET", cache: "no-store" });
 
-      if (activeScope.current === scope) setState({ ...idle(scope), settings });
+      if (activeScope.current === scope) setState({ ...initialWorkspaceSettings(scope), settings });
     } catch {
       if (activeScope.current === scope)
-        setState({ ...idle(scope), error: "Couldn't load document retention settings." });
+        setState({ ...initialWorkspaceSettings(scope), error: "Couldn't load document retention settings." });
     }
   }, [coreRequest, path, scope]);
 
   useEffect(() => {
-    setState(idle(scope));
+    setState(initialWorkspaceSettings(scope));
     void load();
   }, [load, scope]);
 
@@ -64,7 +63,7 @@ export function useWorkspaceSourceRetention({
         });
 
         if (activeScope.current === scope) {
-          setState({ ...idle(scope), settings });
+          setState({ ...initialWorkspaceSettings(scope), settings });
           notify.current?.("workspace.sourceRetention", "success", {
             enabled: settings?.source_retention_disabled === false,
           });
@@ -81,7 +80,7 @@ export function useWorkspaceSourceRetention({
     [canManage, coreRequest, path, scope],
   );
 
-  const visible = state.scope === scope ? state : idle(scope);
+  const visible = state.scope === scope ? state : initialWorkspaceSettings(scope);
 
   return { ...visible, canManage, reload: load, setRetainOriginals };
 }

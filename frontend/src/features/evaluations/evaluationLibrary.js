@@ -133,12 +133,6 @@ export const saveUnavailableMessage = (status) =>
     ? ""
     : SAVE_UNAVAILABLE[status?.reason] || "Saving to the evaluation library isn’t available right now.";
 
-const json = (body) => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(body),
-});
-
 // Session-only library routes. `api` adds the Workspace header and access-loss handling.
 export function createLibraryClient(api) {
   const read = async (response) => (response.status === 204 ? null : response.json());
@@ -173,7 +167,13 @@ export function createLibraryClient(api) {
 
       if (reference) body.reference = serializeReferenceSet(reference);
 
-      return read(await api(`/evaluations/documents/${encodeURIComponent(id)}`, { ...json(body), method: "PATCH" }));
+      return read(
+        await api(`/evaluations/documents/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
     },
     remove: async (id) => read(await api(`/evaluations/documents/${encodeURIComponent(id)}`, { method: "DELETE" })),
     checkSource: async (id) => {

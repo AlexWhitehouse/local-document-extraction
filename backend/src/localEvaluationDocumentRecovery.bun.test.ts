@@ -11,8 +11,7 @@ import { readObjectResponse, jsonTextFields } from "./testing/responseFixture";
 import { workspaceControlFixture, workspaceFixture } from "./testing/workspaceControlFixture";
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
-import { readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { LocalSourceStorageConfiguration, S3SourceStorageConfiguration } from "./localConfiguration";
@@ -68,8 +67,7 @@ async function harness({
 } = {}) {
   const s3 = startFakeS3Server();
   cleanups.push(s3.stop);
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "evaluation-document-recovery-"));
-  cleanups.push(() => rm(stateDirectory, { recursive: true, force: true }));
+  const stateDirectory = await createTestProductDirectory("evaluation-document-recovery-");
 
   const workspace = workspaceFixture({
     id: WORKSPACE_ID,
@@ -81,7 +79,6 @@ async function harness({
 
   let workspaceExists = true;
   const registry = createLocalWorkspaceProductStoreRegistry({ stateDirectory });
-  cleanups.push(registry.closeAll);
   await configureTestWorkspace({ stateDirectory, workspaceId: WORKSPACE_ID });
   const lease = registry.acquire({ workspaceId: WORKSPACE_ID })!;
 
@@ -551,17 +548,4 @@ test("Workspace erasure releases library and job originals", async () => {
   await h.cleanupAt(Date.now() + LATER).run();
   expect(h.s3.objects.size).toBe(0);
   expect((await h.manifest.counts()).deleting).toBe(0);
-});
-
-test("the S3 destination cannot change while library objects or their cleanup depend on it", async () => {
-  const h = await harness();
-  await h.manifest.assertDestination("s3|fake|documents|document-extraction/|path");
-  const id = await h.saved();
-  expect(async () => await h.manifest.assertDestination("s3|fake|other|document-extraction/|path")).toThrow(
-    "1 retained original(s)",
-  );
-  expect((await h.call(`/${id}`, { method: "DELETE" })).status).toBe(204);
-  expect(async () => await h.manifest.assertDestination("s3|fake|other|document-extraction/|path")).toThrow("unfinished deletion");
-  await h.cleanupAt(Date.now() + LATER).run();
-  await h.manifest.assertDestination("s3|fake|other|document-extraction/|path");
 });

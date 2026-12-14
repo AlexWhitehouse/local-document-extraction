@@ -49,6 +49,23 @@ function apiFixture(initial = { configured: false }) {
   return request;
 }
 
+async function renderReady(coreRequest, extraProps = {}) {
+  const view = renderHook(() => useWorkspaceModelConfiguration({ ...props, ...extraProps, coreRequest }));
+  await waitFor(() => expect(view.result.current.ready).toBe(true));
+
+  return view;
+}
+
+function renderEditor(coreRequest) {
+  const showActionToast = vi.fn();
+
+  function Editor() {
+    return <WorkspaceModelConfiguration controller={useWorkspaceModelConfiguration({ ...props, coreRequest, showActionToast })} />;
+  }
+
+  return { ...render(<Editor />), showActionToast };
+}
+
 describe("Workspace Model gateway", () => {
   it.each(["missing", "weak"])(
     "can change the model with a %s response version header and still detects conflicts",
@@ -80,8 +97,7 @@ describe("Workspace Model gateway", () => {
         return represent();
       });
 
-      const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-      await waitFor(() => expect(result.current.ready).toBe(true));
+      const { result } = await renderReady(coreRequest);
 
       for (const model_name of ["changed/model", "reloaded/model"]) {
         await act(() => result.current.reload());
@@ -165,16 +181,15 @@ describe("Workspace Model gateway", () => {
   });
 
   it("ties transient tests to the exact draft and ignores late responses after edits or Workspace changes", async () => {
-    let resolveTest;
+    let test;
     const coreRequest = apiFixture(configured);
     const implementation = coreRequest.getMockImplementation();
-    coreRequest.mockImplementation((path, options) =>
-      path.endsWith("/test")
-        ? new Promise((resolve) => {
-            resolveTest = resolve;
-          })
-        : implementation(path, options),
-    );
+    coreRequest.mockImplementation((path, options) => {
+      if (!path.endsWith("/test")) return implementation(path, options);
+      test = Promise.withResolvers();
+
+      return test.promise;
+    });
 
     const { result, rerender } = renderHook((scope) => useWorkspaceModelConfiguration({ ...scope, coreRequest }), {
       initialProps: props,
@@ -188,7 +203,7 @@ describe("Workspace Model gateway", () => {
     expect(coreRequest.mock.calls.at(-1)[1].headers["if-match"]).toBe('"workspace-model-1"');
     fill(result, { model_name: "changed" });
     await act(async () => {
-      resolveTest(response({ status: "passed" }));
+      test.resolve(response({ status: "passed" }));
       await testing;
     });
     expect(result.current.testResult).toBeNull();
@@ -197,7 +212,7 @@ describe("Workspace Model gateway", () => {
     });
     rerender({ ...props, workspaceId: "workspace_b" });
     await act(async () => {
-      resolveTest(response({ status: "passed" }));
+      test.resolve(response({ status: "passed" }));
       await testing;
     });
     expect(result.current.testResult).toBeNull();
@@ -209,8 +224,7 @@ describe("Workspace Model gateway", () => {
 
   it("keeps failed tests independent of saves, detects stale revisions, and reloads explicitly", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     coreRequest.mockRejectedValueOnce(new Error("unavailable"));
     await act(() => result.current.testConnection());
     expect(result.current.testResult.passed).toBe(false);
@@ -231,8 +245,7 @@ describe("Workspace Model gateway", () => {
 
   it("reloads invalidations without exposing an old draft as a current revision", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     fill(result, { model_name: "unsaved" });
     coreRequest.mockResolvedValueOnce(response({ ...configured, revision: 2 }));
     await act(() => result.current.invalidate());
@@ -263,16 +276,10 @@ describe("Workspace Model gateway", () => {
 
   it("keeps a running draft test valid when reconnect returns the same configuration", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     fill(result, { model_name: "unsaved" });
-    let resolveTest;
-    coreRequest.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveTest = resolve;
-        }),
-    );
+    const test = Promise.withResolvers();
+    coreRequest.mockImplementationOnce(() => test.promise);
     let testing;
     act(() => {
       testing = result.current.testConnection();
@@ -281,7 +288,7 @@ describe("Workspace Model gateway", () => {
     expect(result.current.conflict).toBe(false);
     expect(result.current.testing).toBe(true);
     await act(async () => {
-      resolveTest(response({ status: "passed" }));
+      test.resolve(response({ status: "passed" }));
       await testing;
     });
     expect(result.current.testing).toBe(false);
@@ -290,16 +297,10 @@ describe("Workspace Model gateway", () => {
 
   it("revalidates invalidations received during a save after applying the mutation response", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     fill(result, { model_name: "my-change" });
-    let resolveSave;
-    coreRequest.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveSave = resolve;
-        }),
-    );
+    const save = Promise.withResolvers();
+    coreRequest.mockImplementationOnce(() => save.promise);
     let saving;
     act(() => {
       saving = result.current.save();
@@ -308,7 +309,7 @@ describe("Workspace Model gateway", () => {
     expect(coreRequest).toHaveBeenCalledTimes(2);
     coreRequest.mockResolvedValueOnce(response({ ...configured, revision: 3, model_name: "later-change" }));
     await act(async () => {
-      resolveSave(response({ ...configured, revision: 2, model_name: "my-change" }));
+      save.resolve(response({ ...configured, revision: 2, model_name: "my-change" }));
       await saving;
     });
     await waitFor(() => expect(result.current.draft.model_name).toBe("later-change"));
@@ -319,15 +320,7 @@ describe("Workspace Model gateway", () => {
 
   it("starts on an empty summary and supports explicit editing, cancel, save, and clearing back to the summary", async () => {
     const coreRequest = apiFixture();
-    const showActionToast = vi.fn();
-
-    function Editor() {
-      const controller = useWorkspaceModelConfiguration({ ...props, coreRequest, showActionToast });
-
-      return <WorkspaceModelConfiguration controller={controller} />;
-    }
-
-    const { container } = render(<Editor />);
+    const { container, showActionToast } = renderEditor(coreRequest);
     await screen.findByText("Not configured");
     expect(container.querySelectorAll("article")).toHaveLength(1);
     expect(
@@ -391,15 +384,7 @@ describe("Workspace Model gateway", () => {
       return baseRequest(path, options);
     });
 
-    const showActionToast = vi.fn();
-
-    function Editor() {
-      const controller = useWorkspaceModelConfiguration({ ...props, coreRequest, showActionToast });
-
-      return <WorkspaceModelConfiguration controller={controller} />;
-    }
-
-    render(<Editor />);
+    const { showActionToast } = renderEditor(coreRequest);
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     fireEvent.click(screen.getByRole("button", { name: "Clear configuration" }));
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Clear gateway" }));
@@ -411,15 +396,7 @@ describe("Workspace Model gateway", () => {
 
   it("saves a different Template assistant model with its own capabilities and shows it in the summary", async () => {
     const coreRequest = apiFixture({ ...configured, supports_pdf_input: true });
-    const showActionToast = vi.fn();
-
-    function Editor() {
-      const controller = useWorkspaceModelConfiguration({ ...props, coreRequest, showActionToast });
-
-      return <WorkspaceModelConfiguration controller={controller} />;
-    }
-
-    render(<Editor />);
+    const { showActionToast } = renderEditor(coreRequest);
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Template assistant model source"), { target: { value: "custom" } });
     // A different model starts from the extraction model's capabilities.
@@ -452,8 +429,7 @@ describe("Workspace Model gateway", () => {
 
   it("refuses a different assistant model without a name", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     fill(result, { assistant_mode: "custom", assistant_model_name: "  " });
     expect(await act(() => result.current.save())).toBe(false);
     expect(result.current.error).toContain("model names");
@@ -462,39 +438,26 @@ describe("Workspace Model gateway", () => {
 
   it("toasts the connection test outcome and flashes a tick on the Test button after a pass", async () => {
     const coreRequest = apiFixture(configured);
-    const showActionToast = vi.fn();
-
-    function Editor() {
-      const controller = useWorkspaceModelConfiguration({ ...props, coreRequest, showActionToast });
-
-      return <WorkspaceModelConfiguration controller={controller} />;
-    }
-
-    render(<Editor />);
+    const { showActionToast } = renderEditor(coreRequest);
     const button = await screen.findByRole("button", { name: "Test" });
     await waitFor(() => expect(button.disabled).toBe(false));
     vi.useFakeTimers();
-
-    try {
-      coreRequest.mockResolvedValueOnce(response({ status: "passed", tested_models: [{ model_role: "extraction" }] }));
-      await act(async () => fireEvent.click(button));
-      expect(showActionToast).toHaveBeenCalledWith("workspace.modelGateway.test", "success", {
-        message: expect.stringContaining("Connection test passed"),
-      });
-      expect(screen.queryByRole("status")).toBeNull();
-      expect(screen.getByRole("button", { name: "Test passed" }).className).toContain("workspace-model-test-passed");
-      act(() => vi.advanceTimersByTime(2000));
-      expect(screen.getByRole("button", { name: "Test" }).className).not.toContain("workspace-model-test-passed");
-      coreRequest.mockRejectedValueOnce(Object.assign(new Error("rejected"), { status: 422 }));
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Test" })));
-      expect(showActionToast).toHaveBeenLastCalledWith("workspace.modelGateway.test", "failure", {
-        message: expect.stringContaining("Connection test failed"),
-      });
-      expect(screen.getByRole("button", { name: "Test" })).toBeTruthy();
-      expect(screen.queryByText(/Connection test failed/)).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
+    coreRequest.mockResolvedValueOnce(response({ status: "passed", tested_models: [{ model_role: "extraction" }] }));
+    await act(async () => fireEvent.click(button));
+    expect(showActionToast).toHaveBeenCalledWith("workspace.modelGateway.test", "success", {
+      message: expect.stringContaining("Connection test passed"),
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: "Test passed" }).className).toContain("workspace-model-test-passed");
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.getByRole("button", { name: "Test" }).className).not.toContain("workspace-model-test-passed");
+    coreRequest.mockRejectedValueOnce(Object.assign(new Error("rejected"), { status: 422 }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Test" })));
+    expect(showActionToast).toHaveBeenLastCalledWith("workspace.modelGateway.test", "failure", {
+      message: expect.stringContaining("Connection test failed"),
+    });
+    expect(screen.getByRole("button", { name: "Test" })).toBeTruthy();
+    expect(screen.queryByText(/Connection test failed/)).toBeNull();
   });
 
   it("reports which model failed a connection test and when both models passed", async () => {
@@ -503,8 +466,7 @@ describe("Workspace Model gateway", () => {
       assistant_model: { model_name: "assistant/model", supports_pdf_input: false, supports_structured_output: false },
     });
 
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     expect(result.current.draft).toMatchObject({ assistant_mode: "custom", assistant_model_name: "assistant/model" });
     coreRequest.mockResolvedValueOnce(
       response({ status: "passed", tested_models: [{ model_role: "extraction" }, { model_role: "assistant" }] }),
@@ -523,8 +485,7 @@ describe("Workspace Model gateway", () => {
 
   it("shows ordinary members presence only and does not treat it as credential health", async () => {
     const coreRequest = apiFixture({ configured: true });
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, role: "member", coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest, { role: "member" });
     render(<WorkspaceModelConfiguration controller={result.current} />);
     expect(screen.getByText("Configured")).toBeTruthy();
     expect(screen.queryByLabelText("Gateway URL")).toBeNull();
@@ -538,13 +499,7 @@ describe("Document classification & splitting model role", () => {
   it("can save a distinct model with its own capabilities and restore inheritance", async () => {
     const coreRequest = apiFixture(configured);
 
-    function Harness() {
-      const controller = useWorkspaceModelConfiguration({ ...props, coreRequest });
-
-      return <WorkspaceModelConfiguration controller={controller} />;
-    }
-
-    render(<Harness />);
+    renderEditor(coreRequest);
     await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     const source = screen.getByLabelText("Document classification & splitting model source");
@@ -577,8 +532,7 @@ describe("Document classification & splitting model role", () => {
 
   it("rejects missing custom names and names classification connection failures", async () => {
     const coreRequest = apiFixture(configured);
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     fill(result, { classification_mode: "custom", classification_model_name: " " });
     await act(() => result.current.save());
     expect(result.current.error).toContain("model names");
@@ -597,8 +551,7 @@ describe("Changing only the extraction model", () => {
 
   it("keeps the gateway, API key and task models, and sends the saved version", async () => {
     const coreRequest = apiFixture({ ...configured, sequential_calls: true, assistant_model, classification_model: null });
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
 
     const next = { model_name: "best/model", supports_pdf_input: true, supports_structured_output: true };
     await act(() => result.current.setExtractionModel(next));
@@ -621,11 +574,7 @@ describe("Changing only the extraction model", () => {
   it("refuses for members and reloads after a stale version", async () => {
     const memberRequest = apiFixture({ configured: true });
 
-    const member = renderHook(() =>
-      useWorkspaceModelConfiguration({ ...props, role: "member", coreRequest: memberRequest }),
-    );
-
-    await waitFor(() => expect(member.result.current.ready).toBe(true));
+    const member = await renderReady(memberRequest, { role: "member" });
     await expect(member.result.current.setExtractionModel({ model_name: "x" })).rejects.toThrow();
 
     let saved = configured;
@@ -636,8 +585,7 @@ describe("Changing only the extraction model", () => {
       throw Object.assign(new Error("precondition_failed"), { status: 412, code: "precondition_failed" });
     });
 
-    const { result } = renderHook(() => useWorkspaceModelConfiguration({ ...props, coreRequest }));
-    await waitFor(() => expect(result.current.ready).toBe(true));
+    const { result } = await renderReady(coreRequest);
     await act(() =>
       expect(
         result.current.setExtractionModel({ model_name: "best/model", supports_pdf_input: false, supports_structured_output: false }),

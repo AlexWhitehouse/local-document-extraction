@@ -6,13 +6,8 @@ type ProductStore = ReturnType<typeof createPostgresWorkspaceProductStore>;
 
 export type LocalWorkspaceProductStoreHandle = Omit<ProductStore, "close">;
 
-export type LocalWorkspaceProductStoreLease<Store = LocalWorkspaceProductStoreHandle> = {
-  store: Store;
-  release(): void;
-};
-
 export type LocalWorkspaceProductStoreRegistry<Store = LocalWorkspaceProductStoreHandle> = {
-  acquire(input: { workspaceId: string }): LocalWorkspaceProductStoreLease<Store>;
+  acquire(input: { workspaceId: string }): { store: Store; release(): void };
   closeAll(): void | Promise<void>;
   diagnostics(): { activeLeases: number; openStores: number };
   invalidate(input: { workspaceId: string }): Promise<void>;

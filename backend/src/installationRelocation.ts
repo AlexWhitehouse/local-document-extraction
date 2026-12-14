@@ -188,16 +188,11 @@ export async function confirmMachineRelocation({
     return;
   }
 
-  let payload: string;
+  const payload = await readFile(journal(configFile), "utf8").catch((error) => {
+    if (!hasFilesystemErrorCode(error, "ENOENT")) throw error;
+  });
 
-  try {
-    payload = await readFile(journal(configFile), "utf8");
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-
-    throw error;
-  }
-
+  if (payload === undefined) return;
   const relocation = parseRelocation(relocationVault(key).decrypt(machineId, payload));
   const destination = readPostgresConfiguration(relocation.data).postgresUrl;
 

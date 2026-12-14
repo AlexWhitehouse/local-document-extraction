@@ -178,9 +178,6 @@ export function createResultCache({
 
   const cache = {
     namespace,
-    get pendingBytes() {
-      return pending;
-    },
     hasCapacity: () => pending < pendingLimit,
     // Resolves when pending writes fall under their byte bound, or immediately after invalidation.
     drained: () =>

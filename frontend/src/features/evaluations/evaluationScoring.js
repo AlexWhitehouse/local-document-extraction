@@ -537,7 +537,8 @@ export function alignTableRows(definition, reference, sources) {
 }
 
 // ---------- Saved Expected answer sets and Batch Evaluation summaries ----------
-const baseName = (identity) => identity.slice(0, identity.lastIndexOf(":"));
+// The field name part of a "<field name>:<data type>" identity, shared by every type of one field.
+export const baseName = (identity) => identity.slice(0, identity.lastIndexOf(":"));
 
 export const verifiedIdentities = (set) =>
   Object.entries(set?.references || {}).flatMap(([identity, reference]) => (reference?.verified ? [identity] : []));

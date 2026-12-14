@@ -1,14 +1,17 @@
 import { createPostgresPool } from "./postgresConnection";
-import { testProductQueries, testProductDatabase } from "./testing/productDatabaseFixture";
-import { createLocalWorkspaceProductStore, type LocalWorkspaceProductStore, createTestProductDirectory } from "./testing/productDatabaseFixture";
+import {
+  createLocalWorkspaceProductStore,
+  createTestProductDirectory,
+  testProductDatabase,
+  testProductQueries,
+  type LocalWorkspaceProductStore,
+} from "./testing/productDatabaseFixture";
 import { testModelSnapshot } from "./testing/workspaceModelFixture";
 
 import { afterEach, expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 
 import { rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 
 import { readModelCallUsage } from "./consumer/modelUsage";
 import { expectBucketsMatchUploads, expectSameMetrics, readCostAccounting, sumUploadMetrics } from "./testing/costBucketAccounting";
@@ -26,7 +29,7 @@ const uploaded = "2026-09-01T10:30:00.000Z",
 const range = parseCostRange("2026-09-01", "2026-09-03", "day");
 
 async function fixture() {
-  const stateDirectory = await createTestProductDirectory(join(tmpdir(), "workspace-costs-"), ["test"]);
+  const stateDirectory = await createTestProductDirectory("workspace-costs-", ["test"]);
   let store = createLocalWorkspaceProductStore({ stateDirectory, workspaceId: "test" });
   await store.close();
   cleanup.push(() => {
@@ -180,51 +183,55 @@ test("deleting before backfill preserves metadata and late receipts without resu
   });
 });
 
-async function packet(store: LocalWorkspaceProductStore) {
+async function packet(store: LocalWorkspaceProductStore, selectedPages = [2, 3, 5, 8], { sourceFilePageCount = 10, excludeBlankPages = true } = {}) {
   await store.createDocumentPacket({
     packetId: "packet",
     templateId: "tpl",
     templateVersion: 1,
     templateTags: [],
-    selectedPages: [2, 3, 5, 8],
-    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: true },
+    selectedPages,
+    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: excludeBlankPages },
     sourceFileKey: "packet/source.pdf",
     sourceMimeType: "application/pdf",
     sourceName: "packet.pdf",
-    sourceFilePageCount: 10,
+    sourceFilePageCount,
     submittedAt: uploaded,
   });
   await store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: testModelSnapshot });
 }
 
+/** Accepts a split plan and materializes each child; charged children cost 0.2 and finish. */
+async function splitPacket(
+  store: LocalWorkspaceProductStore,
+  groups: number[][],
+  { exclusions = [], charged = true, project = false }: { exclusions?: Parameters<LocalWorkspaceProductStore["acceptDocumentPacketPlan"]>[0]["exclusions"]; charged?: boolean; project?: boolean } = {},
+) {
+  const planned = (await store.acceptDocumentPacketPlan({
+    packetId: "packet", revision: 1, expectedRound: 1, groups, exclusions, updatedAt: later,
+  }))!;
+
+  if (project) await drain(store);
+
+  for (const slot of planned.child_slots) {
+    await store.materializePacketChild({
+      packetId: "packet", jobId: slot.job_id, sourceFileKey: `${slot.job_id}/source.pdf`, sourceFilePageCount: slot.pages.length, updatedAt: later,
+    });
+
+    if (charged) {
+      await charge(store, slot.job_id, 0.2);
+      await finish(store, slot.job_id);
+    }
+
+    if (project) await drain(store);
+  }
+
+  return planned;
+}
+
 test("split children retain resolved template names when costs were projected before materialization", async () => {
   const f = await fixture();
   await packet(f.store);
-
-  const planned = (await f.store.acceptDocumentPacketPlan({
-    packetId: "packet",
-    revision: 1,
-    expectedRound: 1,
-    groups: [[2, 3], [5, 8]],
-    exclusions: [],
-    updatedAt: later,
-  }))!;
-
-  await drain(f.store);
-
-  for (const slot of planned.child_slots) {
-    await f.store.materializePacketChild({
-      packetId: "packet",
-      jobId: slot.job_id,
-      sourceFileKey: `${slot.job_id}/source.pdf`,
-      sourceFilePageCount: slot.pages.length,
-      updatedAt: later,
-    });
-    await charge(f.store, slot.job_id, 0.2);
-    await finish(f.store, slot.job_id);
-    await drain(f.store);
-  }
-
+  await splitPacket(f.store, [[2, 3], [5, 8]], { project: true });
   expect((await f.store.getCostOverview(range)).samples.map((document) => document.template)).toEqual(["Invoice", "Invoice"]);
   await f.store.updateTemplate({ templateId: "tpl", name: "Renamed invoice", updatedAt: later });
   await f.store.deleteDocumentPacket({ packetId: "packet" });
@@ -235,28 +242,7 @@ test("split children retain resolved template names when costs were projected be
 test("the export lists every upload in range oldest first with its documents", async () => {
   const f = await fixture();
   await packet(f.store);
-
-  const planned = (await f.store.acceptDocumentPacketPlan({
-    packetId: "packet",
-    revision: 1,
-    expectedRound: 1,
-    groups: [[2, 3], [5, 8]],
-    exclusions: [],
-    updatedAt: later,
-  }))!;
-
-  for (const slot of planned.child_slots) {
-    await f.store.materializePacketChild({
-      packetId: "packet",
-      jobId: slot.job_id,
-      sourceFileKey: `${slot.job_id}/source.pdf`,
-      sourceFilePageCount: slot.pages.length,
-      updatedAt: later,
-    });
-    await charge(f.store, slot.job_id, 0.2);
-    await finish(f.store, slot.job_id);
-  }
-
+  await splitPacket(f.store, [[2, 3], [5, 8]]);
   await job(f.store, "single");
   await charge(f.store, "single", 0.3);
   await finish(f.store, "single");
@@ -296,28 +282,7 @@ test("packet totals reconcile after child and parent deletion, retain original p
   const f = await fixture();
   await packet(f.store);
   await charge(f.store, "packet", 0.4, "split");
-
-  const planned = (await f.store.acceptDocumentPacketPlan({
-    packetId: "packet",
-    revision: 1,
-    expectedRound: 1,
-    groups: [[2, 3], [5]],
-    exclusions: [{ page: 8, reason: "Blank", verified_blank: true }],
-    updatedAt: later,
-  }))!;
-
-  for (const slot of planned.child_slots) {
-    await f.store.materializePacketChild({
-      packetId: "packet",
-      jobId: slot.job_id,
-      sourceFileKey: `${slot.job_id}/source.pdf`,
-      sourceFilePageCount: slot.pages.length,
-      updatedAt: later,
-    });
-    await charge(f.store, slot.job_id, 0.2);
-    await finish(f.store, slot.job_id);
-  }
-
+  const planned = await splitPacket(f.store, [[2, 3], [5]], { exclusions: [{ page: 8, reason: "Blank", verified_blank: true }] });
   await drain(f.store);
   const before = await f.store.getCostOverview(range);
   expect(before.totals.costs.total.amount).toBeCloseTo(0.8, 12);
@@ -380,39 +345,9 @@ test("all-blank packets contribute spend but never documents or a zero unit cost
 test("bulk packet deletion retains history with linear accounting writes", async () => {
   const f = await fixture();
   const pages = Array.from({ length: 80 }, (_, index) => index + 1);
-  await f.store.createDocumentPacket({
-    packetId: "packet",
-    templateId: "tpl",
-    templateVersion: 1,
-    templateTags: [],
-    selectedPages: pages,
-    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
-    sourceFileKey: "packet/source.pdf",
-    sourceMimeType: "application/pdf",
-    sourceName: "packet.pdf",
-    sourceFilePageCount: pages.length,
-    submittedAt: uploaded,
-  });
-  await f.store.claimPacketRound({ packetId: "packet", updatedAt: later, configurationSnapshot: testModelSnapshot });
+  await packet(f.store, pages, { sourceFilePageCount: pages.length, excludeBlankPages: false });
   await charge(f.store, "packet", 0.8, "split");
-
-  const planned = (await f.store.acceptDocumentPacketPlan({
-    packetId: "packet",
-    revision: 1,
-    expectedRound: 1,
-    groups: pages.map((page) => [page]),
-    exclusions: [],
-    updatedAt: later,
-  }))!;
-
-  for (const slot of planned.child_slots)
-    await f.store.materializePacketChild({
-      packetId: "packet",
-      jobId: slot.job_id,
-      sourceFileKey: `${slot.job_id}/source.pdf`,
-      sourceFilePageCount: 1,
-      updatedAt: later,
-    });
+  await splitPacket(f.store, pages.map((page) => [page]), { charged: false });
   await drain(f.store);
   const db = testProductQueries(f.path);
   await configureCostTrigger(f.path.stateDirectory, `
@@ -507,8 +442,7 @@ test("bounded pagination searches sparse matches without truncation and sorts th
 test("sampling is bounded, stable, complete-only and weighted by the exact bucket populations", async () => {
   const f = await fixture();
 
-  // Seeding through the production APIs performs thousands of durable writes;
-  // slower CI disks need more than the default five seconds for this fixture.
+  // Thousands of durable writes need more than the default five seconds on slower CI disks.
   for (let i = 0; i < 600; i++) {
     await job(f.store, `job_${i}`);
     await charge(f.store, `job_${i}`, i / 10000);
@@ -563,20 +497,7 @@ test("buckets equal SQL re-aggregation of upload snapshots across deletion, late
 
   await packet(f.store);
   await charge(f.store, "packet", 0.4, "split");
-
-  const planned = (await f.store.acceptDocumentPacketPlan({
-    packetId: "packet", revision: 1, expectedRound: 1, groups: [[2, 3], [5]],
-    exclusions: [{ page: 8, reason: "Blank", verified_blank: true }], updatedAt: later,
-  }))!;
-
-  for (const slot of planned.child_slots) {
-    await f.store.materializePacketChild({
-      packetId: "packet", jobId: slot.job_id, sourceFileKey: `${slot.job_id}/source.pdf`, sourceFilePageCount: slot.pages.length, updatedAt: later,
-    });
-    await charge(f.store, slot.job_id, 0.2);
-    await finish(f.store, slot.job_id);
-  }
-
+  const planned = await splitPacket(f.store, [[2, 3], [5]], { exclusions: [{ page: 8, reason: "Blank", verified_blank: true }] });
   await drain(f.store);
   await expectBucketsMatchUploads(db);
 

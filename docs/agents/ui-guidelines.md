@@ -1,6 +1,6 @@
 # UI guidelines
 
-These rules keep the SPA consistent. Issue #64 introduced them. When a change conflicts with them, update this file in the same PR.
+Update this guide when a frontend change revises a shared UI rule.
 
 ## Feedback: inline, toast, banner or modal
 

@@ -1,10 +1,51 @@
 import React from "react";
-import { PILL_TYPE_LABELS, pillFamily } from "./paletteState.js";
+
+const PILL_TYPE_LABELS = {
+  action: "Action",
+  quantity: "Quantity",
+  subject: "Subject",
+  template: "Template",
+  field: "Field",
+  condition: "Condition",
+  value: "Value",
+  date: "Date",
+  status: "Status",
+  person: "Person",
+  role: "Role",
+  format: "Format",
+  page: "Page",
+  workspace: "Workspace",
+  instruction: "Instruction",
+};
+
+// Several pill types share a colour family (see the --pill-* tokens in styles.css).
+const PILL_FAMILIES = {
+  template: "subject",
+  page: "subject",
+  workspace: "subject",
+  value: "condition",
+  person: "quantity",
+  role: "quantity",
+  format: "quantity",
+};
+
+function pillFamily(type) {
+  return PILL_FAMILIES[type] || type;
+}
 
 const UNUSED_NOTE = "Not used. It didn't match an action, template, field or value.";
 
 function bareWord(word) {
   return word.toLowerCase().replace(/[^\p{L}\p{N}@.'-]/gu, "");
+}
+
+function UnusedPill({ text }) {
+  return (
+    <span className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
+      {text}
+      <span className="sr-only"> (not used)</span>
+    </span>
+  );
 }
 
 // One typed pill per phrase; connecting words stay plain. While the request is interpreted
@@ -25,14 +66,7 @@ export function PalettePills({ segments, labels = [], unused = [], pending = fal
 
             if (!word.trim()) return " ";
 
-            if (!pending && unusedWords.has(bareWord(word))) {
-              return (
-                <span key={position} className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
-                  {word}
-                  <span className="sr-only"> (not used)</span>
-                </span>
-              );
-            }
+            if (!pending && unusedWords.has(bareWord(word))) return <UnusedPill key={position} text={word} />;
 
             return (
               <span key={position} className="palette-plain">
@@ -45,14 +79,7 @@ export function PalettePills({ segments, labels = [], unused = [], pending = fal
     }
 
     // A recognised phrase that couldn't be applied is shown as unused too.
-    if (!pending && unusedPhrases.has(segment.text.trim().toLowerCase())) {
-      return (
-        <span key={key} className="palette-pill palette-pill-unused" title={UNUSED_NOTE}>
-          {segment.text}
-          <span className="sr-only"> (not used)</span>
-        </span>
-      );
-    }
+    if (!pending && unusedPhrases.has(segment.text.trim().toLowerCase())) return <UnusedPill key={key} text={segment.text} />;
 
     const typeLabel = PILL_TYPE_LABELS[segment.type] || "Phrase";
     const label = pending ? null : labels[index];

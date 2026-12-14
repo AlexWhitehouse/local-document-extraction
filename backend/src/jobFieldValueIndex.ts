@@ -116,17 +116,16 @@ const KNOWN_VALUES_TOTAL = 1_500;
  */
 const KNOWN_VALUE_SAMPLE = 25_000;
 
-type SearchFieldRow = {
-  template_id: string;
-  name: string;
-  current_version: number;
-  field_id: string | null;
-  field_name: string | null;
-  data_type: string | null;
-};
-
 /** Active Templates with their current-version fields, without known values. */
-function searchFieldsFromRows(rows: SearchFieldRow[]) {
+export async function readPostgresSearchFields(db: PostgresDatabase) {
+  const rows = await db.all<{
+    template_id: string; name: string; current_version: number; field_id: string | null; field_name: string | null; data_type: string | null;
+  }>(
+    `SELECT t.id AS template_id, t.name, t.current_version, f.field_id, f.name AS field_name, f.data_type
+     FROM templates t LEFT JOIN template_fields f ON (f.workspace_id, f.template_id, f.version) = (t.workspace_id, t.id, t.current_version)
+     WHERE t.status = 'active' AND t.deleted_at IS NULL ORDER BY t.created_at DESC, t.id, f.position`,
+  );
+
   const templates = new Map<string, SearchCatalogTemplate>();
 
   for (const row of rows) {
@@ -149,54 +148,11 @@ function searchFieldsFromRows(rows: SearchFieldRow[]) {
   return [...templates.values()];
 }
 
-/** Up to 20 frequent values per field, most frequent first, from one grouped read. */
-type KnownValueRow = { template_id: string; field_id: string; value: string };
-
-function knownValuesFromRows(rows: KnownValueRow[]) {
-  const values = new Map<string, string[]>();
-
-  for (const row of rows) {
-    const key = `${row.template_id}\u0000${row.field_id}`;
-    const list = values.get(key) ?? [];
-
-    list.push(row.value);
-    values.set(key, list);
-  }
-
-  return values;
-}
-
-/** Active Templates with their current-version fields and frequent short text values. */
-function assembleSearchCatalog(templates: SearchCatalogTemplate[], known: Map<string, string[]>, models: string[]) {
-  let remaining = KNOWN_VALUES_TOTAL;
-
-  for (const template of templates) {
-    for (const field of template.fields) {
-      if (field.type !== "text" || field.data_type !== "string") continue;
-      const values = (known.get(`${template.id}\u0000${field.field_id}`) ?? []).slice(0, remaining);
-
-      remaining -= values.length;
-      field.known_values = values;
-    }
-  }
-
-  return { templates, models };
-}
-
-export async function readPostgresSearchFields(db: PostgresDatabase) {
-  const rows = await db.all<SearchFieldRow>(
-    `SELECT t.id AS template_id, t.name, t.current_version, f.field_id, f.name AS field_name, f.data_type
-     FROM templates t LEFT JOIN template_fields f ON (f.workspace_id, f.template_id, f.version) = (t.workspace_id, t.id, t.current_version)
-     WHERE t.status = 'active' AND t.deleted_at IS NULL ORDER BY t.created_at DESC, t.id, f.position`,
-  );
-
-  return searchFieldsFromRows(rows);
-}
-
+/** Active Templates with their current-version fields and up to 20 frequent short text values per field, most frequent first. */
 export async function readPostgresSearchCatalog(db: PostgresDatabase) {
   const templates = await readPostgresSearchFields(db);
 
-  const rows = await db.all<KnownValueRow>(
+  const rows = await db.all<{ template_id: string; field_id: string; value: string }>(
     `WITH recent_jobs AS (
        SELECT workspace_id, id, completed_at FROM jobs WHERE status = 'completed'
        ORDER BY completed_at DESC NULLS LAST, id DESC LIMIT ${KNOWN_VALUE_SAMPLE}
@@ -226,5 +182,27 @@ export async function readPostgresSearchCatalog(db: PostgresDatabase) {
      GROUP BY model_name ORDER BY MAX(created_at) DESC, lower(model_name COLLATE "C")`,
   );
 
-  return assembleSearchCatalog(templates, knownValuesFromRows(rows), models.map((row) => row.model_name));
+  const known = new Map<string, string[]>();
+
+  for (const row of rows) {
+    const key = `${row.template_id}\u0000${row.field_id}`;
+    const list = known.get(key) ?? [];
+
+    list.push(row.value);
+    known.set(key, list);
+  }
+
+  let remaining = KNOWN_VALUES_TOTAL;
+
+  for (const template of templates) {
+    for (const field of template.fields) {
+      if (field.type !== "text" || field.data_type !== "string") continue;
+      const values = (known.get(`${template.id}\u0000${field.field_id}`) ?? []).slice(0, remaining);
+
+      remaining -= values.length;
+      field.known_values = values;
+    }
+  }
+
+  return { templates, models: models.map((row) => row.model_name) };
 }

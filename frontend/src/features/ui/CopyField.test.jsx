@@ -29,19 +29,15 @@ describe("CopyField", () => {
   it("flashes a tick after copying, then returns to its label", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
 
-    try {
-      const onCopy = vi.fn().mockResolvedValue(true);
-      render(<CopyField label="Invite link" value={LONG_URL} copyLabel="Copy link" onCopy={onCopy} />);
+    const onCopy = vi.fn().mockResolvedValue(true);
+    render(<CopyField label="Invite link" value={LONG_URL} copyLabel="Copy link" onCopy={onCopy} />);
 
-      await userEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    await userEvent.click(screen.getByRole("button", { name: "Copy link" }));
 
-      expect(onCopy).toHaveBeenCalledOnce();
-      expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy();
-      await act(async () => vi.advanceTimersByTime(1600));
-      expect(screen.getByRole("button", { name: "Copy link" })).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(onCopy).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy();
+    await act(async () => vi.advanceTimersByTime(1600));
+    expect(screen.getByRole("button", { name: "Copy link" })).toBeTruthy();
   });
 
   it("keeps its label when the copy fails", async () => {

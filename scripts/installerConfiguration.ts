@@ -1,7 +1,5 @@
 import { dotenvValue, hasControlCharacters } from "../backend/src/localConfigurationFile";
 
-export { renderInstallerConfiguration } from "../backend/src/localConfigurationFile";
-
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
