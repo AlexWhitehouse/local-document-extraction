@@ -2,37 +2,35 @@
 
 ## 1. Connect a model
 
-As a Workspace owner or admin, open **Workspaces → Model gateway → Set up**. Enter these values:
+As a Workspace owner or admin, open **Workspaces → Model gateway → Set up** and fill in:
 
-- **Gateway URL:** The address of an OpenAI-compatible service or local model server.
-- **Model name:** The model to use.
-- **Gateway API key:** The service credential. This differs from the Workspace API key that scripts use to access this app.
+- **Gateway URL:** Any OpenAI-compatible API endpoint (cloud provider or local server).
+- **Model name:** The model ID your gateway expects.
+- **Gateway API key:** Your provider's key. (This is separate from the Workspace API key that scripts use to call this app.)
 
-Select a model that accepts images. Without **Direct PDF input**, the app sends PDF pages as images. Enable **Direct PDF input** or **Structured output** only if the model supports them.
+Pick a vision-capable model. Unless you turn on **Direct PDF input**, the app renders PDF pages as images before sending them. Only enable **Direct PDF input** or **Structured output** if your model actually supports them.
 
-Select **Test connection** to verify that the model replies to a short text message. This test does not verify PDF or image support.
+Hit **Test connection** to confirm the gateway responds to a short text message. Note that this checks connectivity only — it doesn't test image or PDF handling.
 
-## 2. Choose or create a template
+## 2. Pick or create a template
 
-Use the example invoice template or create one on **Templates**. Give each field a name, extraction instructions, and a data type.
+Start with the built-in example invoice template, or create your own on **Templates** by giving each field a name, data type, and short instructions for what to pull out.
 
 ## 3. Upload a document
 
-1. Open **Documents**.
-2. Select the template.
-3. Upload a PNG, JPEG, WebP, or PDF file.
+1. Open **Documents** and click **Upload Document**.
+2. Choose your template.
+3. Drop in a PDF, PNG, JPEG, or WebP file (the default limit is 10 MiB; the modal shows your installation's current limit).
 
-The default file limit is 10 MiB. The app shows the current limit.
+## 4. Review and export
 
-## 4. Review the results
+Each upload starts a background job (`queued` → `processing` → `completed` or `failed`). Open a completed document to inspect every extracted value, its confidence score, and the evidence snippet. Select multiple documents to export them to Excel, CSV, or JSON.
 
-By default, each upload creates a job. Its state changes from `queued` to `processing`, then to `completed` or `failed`. Open a completed document to inspect extracted fields and evidence. Select multiple documents to export an Excel workbook.
+Ready for multi-page PDF splitting, tag-based routing, and manual review? See [Document extraction](../usage/document-extraction.md).
 
-See [Document extraction](../usage/document-extraction.md) for automatic template selection, Smart splitting, and held-document review.
+## Worth keeping in mind
 
-## Good to know
-
-- Verify important values. AI models can make errors.
-- The app sends documents and field instructions to the configured model gateway. Select a local model if the data must remain on your machine. For remote processing, select a provider with a suitable data policy.
-- [Original retention](../usage/document-extraction.md#results-originals-and-deletion) determines whether a completed document keeps its source.
-- You can edit templates as documents change. Existing jobs retain their original template version.
+- **Double-check critical numbers.** AI models make mistakes.
+- **Know where files go.** Documents and field instructions are sent to your Workspace's configured model gateway. Use a local model if sensitive files must stay on your machine, or pick a cloud provider whose data policy fits your needs.
+- **Originals are temporary by default.** Unless [original retention](../usage/document-extraction.md#results-originals-and-deletion) is turned on, uploaded files are deleted after a successful extraction.
+- **Template edits don't rewrite history.** Existing jobs stay pinned to the template version they ran with.

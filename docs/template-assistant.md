@@ -1,67 +1,55 @@
 # Template assistant
 
-Open a new or existing draft on **Templates** and select **Assistant**. Ask a question, such as “why is Total often empty?”, or describe a change, such as “add VAT rate to each line item.” The request is optional: select **Review draft** with an empty request to have the assistant review the draft and its evidence and propose fixes for the problems it finds.
+Open any draft on **Templates** and click **Assistant** to get help refining your schema and field instructions.
 
-A question gets an answer, and edits only when a change would address it. Proposed edits are always optional; you choose which to apply.
+You can ask a question (*"why is Total often empty?"*), ask for an edit (*"add VAT rate to each line item"*), or leave the box blank and click **Review draft** to let the assistant spot issues from the draft and any attached evidence.
 
-Requests use the Workspace’s Template assistant model. This role inherits the extraction model unless an owner or admin selects another model under **Workspaces → Model gateway**.
+Questions get answers (and only propose edits when a change would actually help). Proposed edits are always opt-in — nothing changes until you choose which groups to apply.
 
-The panel suggests requests from the draft, its problems, and any selected job. It makes one short text-only model call after relevant changes and a pause. Relevant changes include draft structure, descriptions, or evidence. Typing your request does not refresh suggestions. Selecting a suggestion fills the request and submits it in one step. To change the wording first, select the edit icon beside the suggestion; it only fills the request. If the model is unavailable or unconfigured, suggestions use application validation.
+The assistant uses your Workspace's **Template assistant** model role, which inherits the Extraction model unless an owner or admin picks a different one under **Workspaces → Model gateway**.
 
-Suggestions list possible problems first, then useful additions:
+## Suggestions & inline validation
 
-- **Possible problems.** Application validation errors are confirmed problems. Other concerns, such as ambiguous instructions or unclear formats, are phrased as requests to check or fix a named field.
-- **Attached evidence.** With a completed document attached, suggestions start with the fields its result shows were not found, invalid, unreadable or below 60% confidence. With Evaluation results attached, they start with the fields that failed verified expected answers.
-- **Additions.** Missing fields or table columns, each with a proposed name, type, extraction instructions, and a reason based on the current Template.
+Validation issues always appear right next to the offending template name, field, or table column (even without a model configured) — click a problem to focus that input.
 
-Insufficient context can produce no suggestions. Suggestions use an attached sample’s name, never its contents. They cannot report observations from that file.
+After you pause editing a draft or changing evidence, the Assistant also runs one quick text-only call to suggest relevant prompts (typing in the request box doesn't re-trigger it):
 
-Validation messages appear beside the affected Template name, field, or table column. Each explains the problem and corrective action. Select a problem control to focus its input. These controls also work in the Evaluation Template editor and without a configured model.
+- **Possible problems first** — Confirmed validation errors, plus fields with ambiguous instructions or unclear formats.
+- **Evidence-driven issues** — With a completed document attached, fields that came back not found, invalid, unreadable, or under 60% confidence; with Evaluation results attached, fields that failed verified expected answers.
+- **Useful additions** — Missing fields or table columns with proposed names, types, instructions, and reasons.
 
-## Review and apply
+Click a suggestion to submit it right away, or click the edit icon beside it to tweak the wording first. (Note: suggestions only see an attached sample's filename, never its contents. Without a configured model, suggestions fall back to built-in validation.)
 
-An edit request returns change groups with reasons and before/after values. Select the required groups. Dependent changes must be selected together. All changes in one group apply together. Conflicts or an invalid combined draft disable **Apply**.
+## Reviewing and applying edits
 
-Field names determine output IDs. Table headings determine column keys. Before a rename, removal, or type change, review the identity and type warnings. These changes affect future extraction output and Evaluation alignment. Historical Extraction results and user-owned Expected answers remain unchanged.
+Edit requests return grouped before/after changes with reasons:
 
-Select **Apply and save** to update the open draft and save the template in one step. Field changes create a new template version; name and description changes don’t. The panel shows the version that was saved. If the save fails, the changes stay in the draft; select **Save** to try again. An answer with no proposed changes stages nothing. Assistance does not implicitly run extraction, create Expected answers, change scores, or measure accuracy improvements. In an Evaluation, **Test changes** runs the edits on a copy of the candidate and measures the difference; see [Evaluations](evaluations.md#improve-failing-fields).
+- Select the change groups you want (dependent changes must be selected together). **Apply** is disabled if groups conflict or would produce an invalid draft.
+- Pay attention to rename, removal, and type-change warnings: field names determine output IDs and table headings determine column keys, which affects future extractions and Evaluation alignment. Existing results and verified expected answers aren't altered.
+- Click **Apply and save** to update the draft and save the template in one step (field changes bump the template version; name/description edits don't). If saving fails, your applied changes stay in the draft so you can retry with **Save**.
+- Any manual draft edit, JSON import, save, template switch, or navigation invalidates older proposals (even if you undo the text back) — just regenerate from the current draft. Closing the panel or refreshing cancels pending requests and clears temporary evidence.
 
-Draft edits, JSON imports, saves, Template switches, and new drafts invalidate previous requests. Workspace or session changes and navigation away from Templates also invalidate them. Restoring the same text does not restore a proposal. Regenerate a stale proposal from the current draft.
+## Attaching evidence
 
-Closing the Assistant cancels its request and clears temporary evidence and explanations. Refreshing also clears them.
+You can ground the assistant in real examples:
 
-## Evidence
+- **A sample file** — Upload one PDF, PNG, JPEG, or WebP.
+- **A completed Workspace job** — Pick any completed Extraction job to send its stored results and the historical template version that produced them (works even if that template was later deleted). The job's retained original is only sent if you explicitly select it, or you can upload a separate sample instead (one binary file per request; result-only analysis works fine without an original). If attached evidence disappears or can't load, the request fails explicitly rather than silently dropping it.
 
-You can attach one PDF, PNG, JPEG, or WebP sample. You can also select one completed Extraction job from the current Workspace. The job picker loads pages from the server, including Documents outside the browser cache.
+Keep in mind that stored job results are **model output**, not verified ground truth — test changes against verified expected answers in [Evaluations](evaluations.md) before assuming accuracy went up.
 
-A selected job supplies stored results and the historical Template version and fields that produced them. This evidence remains available after Template deletion. The retained original is sent only when you explicitly select it.
+### From a completed document
 
-You can upload a separate sample instead. The Assistant does not assume that this sample produced the selected job’s results. Each request permits only one binary source.
-
-Result-only analysis works without a retained original. If selected evidence disappears or cannot load, the request fails with an explanatory error. Remove that evidence explicitly to continue without it. The app does not silently omit evidence.
-
-The Assistant distinguishes validation errors, output observations, and model hypotheses or suggestions. Stored results are model output, not verified answers. Evaluate suggestions with verified Expected answers before you conclude that accuracy improved.
-
-### From a document
-
-On a completed document, select **Improve template**. The action appears when the document’s template still exists. It opens that template on **Templates** with the Assistant open. The document is selected as evidence, with its retained original when one was kept. Its card lists the fields that were not found, invalid, unreadable or low confidence, and suggestions start with them. The request names fields that were not found, invalid, unreadable or below 60% confidence. Otherwise it asks for general improvements. If the document was extracted with an older version, the evidence shows the version difference as usual.
-
-The prepared request lives in the open tab only. It is not part of the URL, so refreshing or opening the link elsewhere opens the template without the Assistant.
+Click **Improve template** on any completed document (when its template still exists) to open that template with the Assistant already open, that document attached (including its retained original if kept), and weak fields pre-filled in the prompt. This handoff lives in the current tab only (not in the URL).
 
 ### Evaluation results
 
-In an Evaluation, the Assistant docks to the right of the evaluation, as on Templates. A candidate’s **⋯** menu opens it with **Ask assistant**. The magic-wand button beside that menu, **Improve failing fields**, opens it and attaches the candidate’s evaluation results as evidence. For each document, they list the failing and partly correct fields only, with the candidate’s value, the verified expected answer and the comparison result. Table fields send their mismatched cells and missing or extra rows. The evidence also names the candidate’s model and template and its overall accuracy.
+Inside **Evaluations**, open **Ask assistant** from a candidate's **⋯** menu or click the **Improve failing fields** magic-wand button. The wand attaches that candidate's failing and partly correct verified fields across documents (including mismatched table cells and missing/extra rows) as ground-truth evidence, capped at 128 KiB / 50 documents / 100 failing fields per document / 40 mismatched cells per table (with any trimmed count shown in the panel).
 
-Only verified expected answers are sent. Unverified answers are never scored, so they are left out. For this evidence the model treats verified expected answers as ground truth for their documents; candidate values remain model output. The rule for document results is unchanged.
+You can also optionally include one failing document's **Original** under **File sent to the model** (it can't be combined with a completed job). After applying edits, click **Test changes** to run them on a side-by-side copy of the candidate and measure accuracy before vs. after ([Evaluations](evaluations.md#improve-failing-fields)).
 
-Evaluation evidence is limited to 128 KiB. Long values keep their first 1,000 characters. At most 50 documents, 100 failing fields per document and 40 mismatched cells per table are sent. If the evidence is still too large, failing fields are removed from the end, last document first, and the panel says how many were left out. The same results always produce the same evidence.
+## What the assistant doesn't do
 
-Evaluation evidence needs no completed document or file. You can also send the original of one failing document: choose **Original** under **File sent to the model**. It is the open document when that one fails, otherwise the first failing document. A saved library document’s original is downloaded for the request; an upload uses the file already in the tab. Evaluation evidence can’t be combined with a completed document.
-
-## Scope
-
-Assistance is temporary. It is available on Templates and on Evaluations. It does not keep conversation history, save anything you haven’t applied, or expand the supported schema. It does not migrate historical output identities, relink Expected answers, or provide general protection against concurrent saves.
-
-Auto generate remains available through the magic icon on **Create Template**. It proposes a complete Template from a sample. Evaluation results reach the Assistant only through **Improve failing fields**. The server never reads the Evaluation library for assistance: the browser sends the verified answers, and an original only when you choose it.
-
-Sign in to the Workspace and open **Templates → Assistant** to request suggestions, select completed jobs, and review edits. Scripts can [generate a complete template from a sample](../mkdocs/docs/api/overview.md#generate-a-template-from-a-sample).
+- It keeps no chat history and saves nothing you haven't applied.
+- It doesn't run extractions on its own, create expected answers, migrate historical field IDs, or protect against concurrent edits.
+- For generating a brand-new template from scratch, use the magic icon on **Create Template** (or [`POST /v1/templates/generate`](../mkdocs/docs/api/overview.md#generate-a-template-from-a-sample) from a script).

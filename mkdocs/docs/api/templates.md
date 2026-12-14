@@ -3,21 +3,19 @@
 ```http
 GET    /v1/templates                  # list templates
 POST   /v1/templates                  # create a template
-GET    /v1/templates/{template_id}    # read a template and its fields
+GET    /v1/templates/{template_id}    # get a template and its fields
 PATCH  /v1/templates/{template_id}    # update a template
 DELETE /v1/templates/{template_id}    # delete a template
-GET    /v1/template-tags              # list shared tags, including unused tags
+GET    /v1/template-tags              # list shared tags (including unused ones)
 PATCH  /v1/template-tags/{tag_id}      # rename a shared tag
 DELETE /v1/template-tags/{tag_id}      # delete a shared tag and all associations
-POST   /v1/templates/generate         # propose a template from a sample document
+POST   /v1/templates/generate         # generate an unsaved draft from a sample file
 ```
 
-Create requests use JSON with `name`, `fields`, and optional `description` and `tags`. Update requests supply only changed properties. Each field requires `name`, `description`, and `data_type`.
+Create requests take JSON with `name`, `fields`, and optional `description` and `tags`. Updates accept only the properties you want to change. Each field requires `name`, `description`, and `data_type`.
 
-`tags` is an array of names, such as `["invoice", "finance"]`. Saving creates unknown Workspace tags and replaces the template’s associations. Omit `tags` during an update to preserve associations. Send `[]` to clear them.
+`tags` is an array of tag names like `["invoice", "finance"]`. Saving creates any unknown tags in the Workspace and replaces the template's tag list. Omit `tags` on `PATCH` to leave associations untouched, or pass `[]` to clear them. Tag-only edits don't bump the template's field version. See [tag normalization and limits](overview.md#template-request-schema) and [shared tag management](overview.md#manage-template-tags).
 
-Template reads return sorted tags. Tag-only updates preserve field versions. See [tag normalization and limits](overview.md#template-request-schema) and [shared tag management](overview.md#manage-template-tags).
+`POST /v1/templates/generate` takes a multipart `document` and optional `instructions` (requires a configured Workspace model) and returns an **unsaved** draft `{name, description, fields}`. Review it, then save with `POST /v1/templates`.
 
-`POST /v1/templates/generate` accepts a sample `document` and optional `instructions` as multipart form data. It requires a configured Workspace model. The response contains an **unsaved** template proposal. Review it, then save it with `POST /v1/templates`.
-
-See [Templates](overview.md#templates) for request and response schemas, limits, and error codes.
+Full schemas, limits, and error codes: [Templates](overview.md#templates).
