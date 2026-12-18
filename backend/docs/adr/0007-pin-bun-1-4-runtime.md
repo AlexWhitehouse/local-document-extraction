@@ -9,7 +9,7 @@ The Local Bun Runtime, package manager, developer commands, and CI use Bun 1.5.0
 - Health diagnostics report the active Bun version, full revision, and reported Node version. Support records and benchmark evidence can thus identify the runtime.
 - CI verifies the frozen dependency tree on supported Linux and macOS hosts. The full tests include native canvas and PDF coverage.
 - The lockfile stays at version 1. Bun 1.5 can read it, and frozen installs are deterministic. Bun 1.4.5 can also read it during rollback of the runtime change.
-- Since Bun 1.5, `toThrow()` on a function that returns a promise, `.rejects` and `.resolves` return promises. Tests must await them; an unawaited assertion never runs. Bun's types still describe `toThrow()` as synchronous, so typecheck and lint do not catch a missing `await`.
+- Since Bun 1.5, `toThrow()` on a function that returns a promise, `.rejects` and `.resolves` return promises. Tests must await them; an unawaited assertion never runs. Bun's types still describe `toThrow()` as synchronous, so typecheck and the lint rules do not catch a missing `await`. `bun run lint:async-assertions` checks the subject's type instead ([async assertions](../../../docs/testing-strategy.md#async-assertions)).
 - Application dependency upgrades and security repairs remain separate changes. This separation helps identify runtime compatibility failures and reverse the related change.
 
 ## Rollback
