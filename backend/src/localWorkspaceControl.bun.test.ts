@@ -120,7 +120,7 @@ test("Workspace rename and deletion retain the accepted-Workspace policy", async
   expect(await control.listAcceptedWorkspaces({ userId: user.id })).toEqual([
     expect.objectContaining({ id: research.workspace_id, name: "Research Archive" }),
   ]);
-  expect(async () => await control.deleteWorkspace({ workspaceId: research.workspace_id, userId: user.id })).toThrow(
+  await expect(async () => await control.deleteWorkspace({ workspaceId: research.workspace_id, userId: user.id })).toThrow(
     new LocalWorkspaceControlError("last_workspace", "You cannot delete your only workspace"),
   );
 });

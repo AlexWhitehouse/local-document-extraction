@@ -175,6 +175,6 @@ test("all-blank packets keep the entire split cost and unknown stages make total
   await charge(f.store, "job", "extraction", 0.003);
   expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total).toMatchObject({ amount: 0.003, complete: false });
   await f.store.deleteExtractionJob({ jobId: "job" });
-  expect(() => observer(f.store, "job", "extraction").started()).toThrow();
+  await expect(() => observer(f.store, "job", "extraction").started()).toThrow();
   expect((await f.store.getDocumentCostsBatch(["job"])).get("job")!.total.amount).toBe(0.003);
 });

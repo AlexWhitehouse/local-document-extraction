@@ -445,7 +445,7 @@ test("failed and cancelled online exports clear their object cleanup hold", asyn
       controller.abort(new Error("fixture cancelled"));
     })();
 
-    await Promise.all([expect(pending).rejects.toThrow("fixture cancelled"), cancellation]);
+    await Promise.all([await expect(pending).rejects.toThrow("fixture cancelled"), cancellation]);
     expect(await connection.db.get("SELECT 1 FROM scheduled_tasks WHERE export_hold_until IS NOT NULL")).toBeNull();
     expect((await readdir(directory)).sort()).toEqual(["state"]);
   } finally {

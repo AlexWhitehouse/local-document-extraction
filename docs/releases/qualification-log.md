@@ -89,6 +89,12 @@ Bun 1.4.5 qualification passed on macOS arm64 on 2026-11-28. Root runtime and ro
 
 Bun 1.4.4 changed one tested behaviour. When an inbound live update message exceeds `maxPayloadLength`, the server now sends a 1009 (Message Too Big) close frame. Before, it dropped the connection, and clients saw 1006. The live update server test now expects 1009. Browser journeys, the frontend coverage gate and installer tests were not run locally. This is local macOS evidence. Linux qualification remains a CI responsibility.
 
+## Bun 1.5.0 qualification (2026-12-18)
+
+Bun 1.5.0 qualification passed on macOS arm64 on 2026-12-18. Root runtime, Docker build argument and root/backend `bun-types` pins all used 1.5.0. Bun reports Node v26.12.1. On macOS, Bun uses the system SQLite, which reports 3.54.0. Frozen installation, typechecks, lint, build, 18 tooling tests, 1,155 backend tests, the runtime smoke test, all 1,627 frontend tests, the backend and frontend coverage gates, the Go processor tests and all 26 Chromium journeys passed. Bun 1.4.5 still installs the same lockfile with `--frozen-lockfile`.
+
+Bun 1.5 changed one tested behaviour. `toThrow()` on a function that returns a promise now returns a promise, as do `.rejects` and `.resolves`. Twenty backend assertions were not awaited. Three of them timed out under 1.5.0, and the other 17 passed without checking anything. All 20 are now awaited and pass under both 1.4.5 and 1.5.0. Installer tests were not run locally. This is local macOS evidence. Linux qualification remains a CI responsibility.
+
 ## v1.0.0 candidate verification (2026-10-02)
 
 The final automatic-processing candidate passed `bun run ci` on macOS arm64 with Bun 1.4.2. Typechecks, lint, 533 backend tests, the runtime smoke test, 480 frontend tests, coverage, and build passed. Three browser-evidence checks and all 13 Chromium journeys passed.
