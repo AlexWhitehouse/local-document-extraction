@@ -1,6 +1,6 @@
 # Code quality rules
 
-`bun run lint` runs ESLint and the vendored [anti-slop rules](../../tools/oxlint/anti-slop/UPSTREAM.md). Both are required by CI. Run `bun run lint:anti-slop --fix` to apply the spacing rule, then review the diff and rerun lint.
+`bun run lint` runs the ESLint config and the vendored [anti-slop rules](../../tools/oxlint/anti-slop/UPSTREAM.md) through Bun's built-in linter, one `bun lint` run per config. Both are required by CI. Run `bun run lint:anti-slop --fix` to apply the spacing rule, then review the diff and rerun lint.
 
 - Preserve known types. Use domain contracts for internal code and parse untrusted input at boundaries. JSON inputs use `shared/json.ts`; checking that a value is JSON does not validate its domain contract.
 - Runtime representation checks belong in typed guard functions. Avoid ad hoc `typeof` checks throughout business logic.

@@ -43,6 +43,8 @@ bun run test
 bun run build
 ```
 
+`bun run lint` uses Bun's built-in linter, once with `eslint.config.mjs` and once with `oxlint.config.ts` ([ADR 0003](docs/adr/0003-lint-enforced-ownership.md)). To run one config by hand, use `bun lint --no-script --config eslint.config.mjs` or `bun lint --no-script --config oxlint.config.ts --deny-warnings`. Without `--no-script`, `bun lint` runs the root `lint` script instead. Editor ESLint and oxlint integrations read the same configs.
+
 If you changed a browser workflow, run the Playwright suite too ([e2e/README.md](e2e/README.md)):
 
 ```bash
