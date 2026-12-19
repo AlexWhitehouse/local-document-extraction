@@ -262,6 +262,8 @@ Every target exports local permits/jobs/WebSockets/drain state plus the installa
 
 Start with **2 machines**. Scale out by +1 when runnable jobs exceed `5 × machines` or the oldest waiting job exceeds `60s`. Scale in one at a time after the runnable queue stays empty for **10 minutes** (minimum 2). Cap max replicas to fit your PostgreSQL connection budget and model gateway capacity.
 
+Each Go processor allows up to 2,048 provider calls by default so that slow requests can overlap while local permits remain available for CPU work. The processor lowers concurrency when the gateway throttles requests. If several machines share a known quota, set [`GO_MODEL_CONCURRENCY`](configuration.md#uploads-and-extraction) per machine to fit the total. Existing explicit values, including `96`, still apply. An explicit `EXTRACTION_MAX_CONCURRENCY` supplies the ceiling when `GO_MODEL_CONCURRENCY` is unset.
+
 ### Kubernetes with Prometheus
 
 Scrape each Pod in a `document-extraction` Prometheus job with `metrics_path: /metrics` and your mounted bearer token (assuming Deployment `document-extraction` in namespace `documents`, with `kube-state-metrics`):

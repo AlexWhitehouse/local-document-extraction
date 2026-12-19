@@ -10,7 +10,7 @@ import { createCanvas } from "@napi-rs/canvas";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 
 import { createLocalAuth } from "../src/localAuth";
-import { readPostgresConfiguration } from "../src/localConfiguration";
+import { DEFAULT_MODEL_CONCURRENCY, readPostgresConfiguration } from "../src/localConfiguration";
 import { migratePostgresInstallation } from "../src/localPostgresMigrations";
 import { createPostgresSchemaFixture } from "../src/testing/postgresFixture";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
@@ -1977,10 +1977,9 @@ export function readSettings(): BenchmarkSettings {
     gatewayLatencyMs, resultFields, responseAnswerBytes,
   });
 
-  // The production default is 96. Kept below expected throughput x provider latency, it is the ceiling being measured.
   const modelConcurrency = positiveInteger(
     process.env.LOOPBACK_BENCH_MODEL_CONCURRENCY || process.env.GO_MODEL_CONCURRENCY,
-    512,
+    DEFAULT_MODEL_CONCURRENCY,
     "LOOPBACK_BENCH_MODEL_CONCURRENCY",
   );
 

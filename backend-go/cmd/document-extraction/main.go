@@ -106,7 +106,7 @@ func main() {
 	if cacheDirectory == "" {
 		cacheMiB = 0
 	}
-	transport := pipeline.NewTransport(pool, renderer, positive("GO_MODEL_CONCURRENCY", 96), int64(artifactMiB-cacheMiB)<<20, int64(responseMiB)<<20)
+	transport := pipeline.NewTransport(pool, renderer, positive("GO_MODEL_CONCURRENCY", 2048), int64(artifactMiB-cacheMiB)<<20, int64(responseMiB)<<20)
 	engine := pipeline.NewEngine(transport)
 	if cacheMiB > 0 {
 		transport.EnablePageCache(cacheDirectory, int64(cacheMiB)<<20)

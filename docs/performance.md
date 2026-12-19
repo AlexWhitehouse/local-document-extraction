@@ -24,7 +24,7 @@ The [loopback benchmark](../backend/benchmarks/loopbackGatewaySaturation.bench.t
 
 - Choose `LOOPBACK_BENCH_SCENARIOS` from `explicit`, `automatic`, `split-explicit` and `split-automatic`. Choose `LOOPBACK_BENCH_MODES` from `inline-pdf` and `rendered-pages`. Both settings accept comma-separated selections.
 - Set `LOOPBACK_BENCH_DURATION_SECONDS`, `LOOPBACK_BENCH_RENDER_PAGES` and `LOOPBACK_BENCH_FIXTURE` (`vector` or `scan`) to match the workload.
-- Offered load uses `LOOPBACK_BENCH_RUNNER_CONCURRENCY`, `LOOPBACK_BENCH_SUBMITTERS` and `LOOPBACK_BENCH_BACKLOG`. The benchmark disables adaptive concurrency. Compare runs with the same fixture, settings, profile and host.
+- Offered load uses `LOOPBACK_BENCH_RUNNER_CONCURRENCY`, `LOOPBACK_BENCH_SUBMITTERS` and `LOOPBACK_BENCH_BACKLOG`. The benchmark fixes local permits while Go continues to adapt provider concurrency. Compare runs with the same fixture, settings, profile and host.
 - The benchmark defaults to a 25% host memory threshold and at most 512 MiB for Bun preparation. Adjust with `LOOPBACK_BENCH_MEMORY_LIMIT_RATIO` and `LOOPBACK_BENCH_PREPARATION_MAX_BYTES`. Enable `LOOPBACK_BENCH_CPU_PROFILE=true` for short diagnostics. Keep profiling off for capacity and memory measurements.
 
 ### Provider profiles
@@ -53,8 +53,12 @@ The report splits each completed job into stages using persisted acceptance, mod
 
 Provider latency should only raise the number of requests in flight. Two settings turn it into a throughput cap:
 
-- `GO_MODEL_CONCURRENCY` (`LOOPBACK_BENCH_MODEL_CONCURRENCY`, default 512 here) caps throughput at slots ÷ mean provider call time. The production default of 96 allows about 14 Documents/s at 7 s per call on any machine. The report flags runs that hold every slot.
+- `GO_MODEL_CONCURRENCY` (`LOOPBACK_BENCH_MODEL_CONCURRENCY` in the benchmark) defaults to 2,048. At seven seconds per call, the old 96-slot ceiling allowed about 14 calls/s. The new ceiling allows about 293 calls/s before provider quota, admission or local resources become limiting. Suspended jobs have the same allowance. CPU/RAM still determine local permits and the [response budget](../backend-go/README.md#controls) stays at 64–512 MiB by default.
 - `LOOPBACK_BENCH_BACKLOG` caps throughput at backlog ÷ end-to-end time. It defaults to the larger of 4 × runner concurrency and 2 × model concurrency.
+
+The Go processor reduces its limit to three quarters of active concurrency on HTTP 429, HTTP 503 or a usable `Retry-After`. Rejections from the same group of in-flight calls cause one reduction. Each full window of successful calls adds one slot up to the ceiling. The benchmark’s `observations.jsonl` includes the current `model_concurrency_limit` and cumulative `model_throttles` under `health.diagnostics.goProcessor`.
+
+HTTP 429 retries use `Retry-After` or jittered exponential backoff. A retry that cannot fit within five minutes of the first 429 ends extraction with `provider_rate_limited`. Each send gets a separate usage receipt in the same durable attempt.
 
 | Command | What it measures |
 | --- | --- |

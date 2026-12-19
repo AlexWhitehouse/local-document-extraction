@@ -376,11 +376,11 @@ test("packet backlog and extraction alternate without starving either stage or r
 });
 
 test.each([
-  { environment: {}, waiting: 8 },
-  { environment: { GO_MODEL_CONCURRENCY: "" }, waiting: 8 },
+  { environment: {}, waiting: 2_048 },
+  { environment: { GO_MODEL_CONCURRENCY: "" }, waiting: 2_048 },
   { environment: { GO_MODEL_CONCURRENCY: "4096" }, waiting: 4_096 },
   { environment: { GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
-  { environment: { EXTRACTION_MAX_CONCURRENCY: "" }, waiting: 8 },
+  { environment: { EXTRACTION_MAX_CONCURRENCY: "" }, waiting: 2_048 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "5" }, waiting: 5 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "3" }, waiting: 3 },
   { environment: { EXTRACTION_MAX_CONCURRENCY: "5", GO_MODEL_CONCURRENCY: "" }, waiting: 5 },

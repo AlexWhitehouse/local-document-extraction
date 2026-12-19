@@ -230,15 +230,15 @@ On the same page, owners and admins can start a background move of existing orig
 | `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` | `300000` (5 min) | Per-request model gateway timeout. |
 | `EXTRACTION_RETRY_DELAY_MS` | `1000` | Initial retry wait after transient model errors. |
 | `EXTRACTION_MAX_CONCURRENCY`, `EXTRACTION_MAX_CONCURRENCY_LIMIT` | Derived from CPU/RAM | Initial and adaptive max local processing permits (released while waiting on providers). |
-| `GO_MODEL_CONCURRENCY` | `96` (or explicit `EXTRACTION_MAX_CONCURRENCY`) | Max simultaneous model HTTP requests (`1`–`4096`). Lower this to match your provider's rate limits. |
-| `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Dynamically scale concurrency with machine load. |
+| `GO_MODEL_CONCURRENCY` | `2048` (or explicit `EXTRACTION_MAX_CONCURRENCY`) | Per-process ceiling for adaptive provider calls and the queue’s allowance for suspended jobs (`1`–`4096`). |
+| `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Dynamically scale local permits with machine load. Provider throttling remains active independently. |
 | `EXTRACTION_MAX_BUFFERED` | `10000` | Queued jobs buffered in memory (all jobs persist in PostgreSQL). |
 
 See [Go processor controls](../backend-go/README.md#controls) for PDF worker counts and memory budgets.
 
 **Fixed built-in limits:**
 
-- Max **3 extraction attempts** per document (retry delay capped at 60s). **Test connection** times out at 30s.
+- Max **3 extraction attempts** per document. HTTP 429 retries stay within the current attempt for up to five minutes from the first 429, including any `Retry-After` wait. **Test connection** times out at 30s.
 - Auto-selection: max **100** candidate templates and **64 KiB** candidate metadata. Smart splitting: max **128** selected PDF pages and **100** child documents. Split & classification each allow 1 initial pass + up to 2 targeted reassessments.
 - PDF rendering: up to **144 DPI**, **2000 px** max side, **64 MiB** lossless PNGs per document.
 - PDF inspection: **32 MiB**, **10,000 pages**, 5s timeout, 8 concurrent + 8 waiting (`503 pdf_validation_capacity_unavailable` when full; [limits](../backend/src/lib/pdfInspectionLimits.ts)).

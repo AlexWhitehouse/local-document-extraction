@@ -536,11 +536,11 @@ test("invalid extraction output records usage before scheduling its existing dur
 
 // Out-of-range values fail installation configuration before the processor starts.
 test.each([
-  { model: undefined, extraction: undefined, forwarded: "96" },
-  { model: "", extraction: undefined, forwarded: "96" },
+  { model: undefined, extraction: undefined, forwarded: "2048" },
+  { model: "", extraction: undefined, forwarded: "2048" },
   { model: "3", extraction: undefined, forwarded: "3" },
   { model: "+12", extraction: undefined, forwarded: "12" },
-  { model: undefined, extraction: "", forwarded: "96" },
+  { model: undefined, extraction: "", forwarded: "2048" },
   { model: undefined, extraction: "5", forwarded: "5" },
   { model: "3", extraction: "5", forwarded: "3", relaunch: true },
   { model: "", extraction: "5", forwarded: "5" },
