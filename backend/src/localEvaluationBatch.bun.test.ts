@@ -3,6 +3,8 @@ import type { JsonObject } from "../../shared/json";
 import { expect } from "bun:test";
 import { fixtureTest as test } from "./testing/fixtureTest";
 import { createLocalExtractionQueue } from "./localExtractionQueue";
+import { expirePostgresEvaluationActions } from "./postgresEvaluationActions";
+import { testProductDatabase } from "./testing/productDatabaseFixture";
 
 import { RetryableError } from "./consumer/modelGateway";
 import { createWaitFor } from "./testing/waitFor";
@@ -305,20 +307,25 @@ test("unknown, foreign-evaluation and released actions expire explicitly", async
 });
 
 test("an open operation keeps its action alive past the idle release", async () => {
+  const started = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
 
   await using f = await fixture({
-    actionIdleMs: 20,
     extract: async () => {
+      started.resolve();
       await gate.promise;
 
       return [{ field_id: "total", status: "ok", answer: 12 }];
     },
   });
 
+  const database = testProductDatabase(f.stateDirectory).admin;
   const { action_id } = await (await f.createAction(1)).json();
   const run = collect(await f.saved({ action_id, candidates: candidates(1) }));
-  await Bun.sleep(60);
+  await started.promise;
+  // End the idle window, as if the first operation had been running for longer than it.
+  await database.run("UPDATE evaluation_actions SET expires_at = clock_timestamp() WHERE id = $1", action_id);
+  await expirePostgresEvaluationActions(database);
   const second = collect(await f.submit({ action_id, document_instance_id: "doc-b", candidates: candidates(1) }));
   gate.resolve();
   expect(pairs(await run.done, "success")).toHaveLength(1);
