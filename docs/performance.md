@@ -5,7 +5,7 @@
 | Upload admission, backpressure and sampling | [Resource controller](../backend/src/localResourceController.ts), [upload limits](configuration.md#uploads-and-extraction) |
 | Work claims, retry scheduling and sequential Workspaces | [PostgreSQL leases](../backend/src/postgresProcessingLeases.ts), [Go capacity and resource ordering](../backend/docs/adr/0035-resource-ordering-in-go-processing.md) |
 | Indexed job lists, packet hydration and counts | [Architecture ADR](../backend/docs/adr/0026-persisted-packet-completion-and-targeted-reconciliation.md), [search API](../mkdocs/docs/api/overview.md#search-jobs) |
-| Writing and cleaning up Sources | [Installation Sources](../backend/src/installationSourceFiles.ts), [shared storage ADR](adr/0005-shared-postgresql-and-object-storage.md) |
+| Writing and cleaning up Sources | [Installation Sources](../backend/src/installationSourceFiles.ts), [shared storage ADR](adr/0005-shared-postgresql-and-object-storage.md), [S3 requests per Document](../backend/src/sourceObjectRequests.bun.test.ts) |
 | Browser reconciliation and result caches | [Frontend context](../frontend/CONTEXT.md#documents) |
 
 ## Benchmarks
