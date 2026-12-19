@@ -358,7 +358,8 @@ async function execute(command: Command) {
 const server = Bun.serve({
   hostname: host,
   port: basePort,
-  idleTimeout: 255,
+  // A load command holds its request open until the whole batch is admitted.
+  idleTimeout: 0,
   maxRequestBodySize: 65536,
   async fetch(request) {
     const header = Buffer.from(request.headers.get("authorization") ?? "");

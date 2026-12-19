@@ -24,6 +24,9 @@ import {
 } from "./multiMachineProtocol";
 import { relay } from "./multiMachineRelay";
 
+// Remote nodes far from the shared services can take many minutes to load and drain a batch.
+const phaseTimeoutMs = 30 * 60_000;
+
 const config = topology.parse(parseJson(await Bun.file(process.argv[2]).text()));
 
 // The Template must request every field the simulated provider answers.
@@ -95,7 +98,7 @@ async function point(hosts: string[], extraRttMs: number) {
       method: "POST",
       headers: { authorization: auth },
       body: JSON.stringify({ run, command }),
-      signal: AbortSignal.timeout(command.op === "load" ? 240000 : 110000),
+      signal: AbortSignal.timeout(command.op === "load" ? phaseTimeoutMs : 110000),
       redirect: "error",
     });
 
@@ -238,7 +241,7 @@ async function point(hosts: string[], extraRttMs: number) {
     const uploads = batches.flat();
     const accepted = uploads.filter((row) => row.status === 202).length;
 
-    while (performance.now() - started < 240000) {
+    while (performance.now() - started < phaseTimeoutMs) {
       const result = await pg.pool.query<{ done: number }>(
         "SELECT count(*)::int done FROM jobs WHERE status IN ('completed','failed')",
       );
