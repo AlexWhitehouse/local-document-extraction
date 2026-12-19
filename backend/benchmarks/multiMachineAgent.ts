@@ -226,8 +226,8 @@ async function load({ targets, apiKey, templateId, documents, submitters, offset
       body.append("document", pdf, `bench-${index}.pdf`);
       const deadline = Date.now() + loadRetryWindowMs;
       let rejected = 0;
-      let status = 0;
-      let ms = 0;
+      let status: number;
+      let ms: number;
 
       // Capacity rejections are backpressure, not lost documents: retry after the server's delay.
       for (;;) {
