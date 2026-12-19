@@ -15,6 +15,9 @@ import {
 } from "./loopbackGatewaySaturation.bench";
 import { basePort, address, envelope, token, type Command } from "./multiMachineProtocol";
 import { relay } from "./multiMachineRelay";
+import { submissionRetryDelayMs } from "./loopbackWorkload";
+
+const loadRetryWindowMs = 10 * 60_000;
 
 const host = address.parse(process.argv[2] ?? "127.0.0.1");
 
@@ -220,25 +223,41 @@ async function load({ targets, apiKey, templateId, documents, submitters, offset
       const body = new FormData();
       body.append("template_id", templateId);
       body.append("document", pdf, `bench-${index}.pdf`);
-      const start = performance.now();
+      const deadline = Date.now() + loadRetryWindowMs;
+      let rejected = 0;
       let status = 0;
+      let ms = 0;
 
-      try {
-        const response = await fetch(target + "/v1/extract", {
-          method: "POST",
-          headers: { authorization: "Bearer " + apiKey },
-          body,
-          redirect: "error",
-          signal: AbortSignal.timeout(30000),
-        });
+      // Capacity rejections are backpressure, not lost documents: retry after the server's delay.
+      for (;;) {
+        const start = performance.now();
+        let retryAfter: string | null = null;
+        status = 0;
 
-        await response.arrayBuffer();
-        status = response.status;
-      } catch {
-        /* Status zero records transport failures. */
+        try {
+          const response = await fetch(target + "/v1/extract", {
+            method: "POST",
+            headers: { authorization: "Bearer " + apiKey },
+            body,
+            redirect: "error",
+            signal: AbortSignal.timeout(30000),
+          });
+
+          await response.arrayBuffer();
+          status = response.status;
+          retryAfter = response.headers.get("retry-after");
+        } catch {
+          /* Status zero records transport failures. */
+        }
+
+        ms = performance.now() - start;
+
+        if (status !== 503 || Date.now() >= deadline) break;
+        rejected += 1;
+        await Bun.sleep(Math.min(submissionRetryDelayMs(retryAfter) + Math.floor(Math.random() * 250), Math.max(0, deadline - Date.now())));
       }
 
-      rows.push({ target, status, ms: performance.now() - start });
+      rows.push({ target, status, ms, rejected });
     }
 
     return rows;

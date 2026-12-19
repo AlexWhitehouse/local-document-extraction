@@ -84,6 +84,7 @@ async function point(hosts: string[], extraRttMs: number) {
   const key = randomBytes(32).toString("hex");
   const cleanup: Array<() => void> = [];
   const samples: Array<{ host: string } & z.infer<typeof sample>> = [];
+  let failedSamples = 0;
   const locks: Record<string, number> = {};
   let sampling = true;
   let monitor: Promise<void> | undefined;
@@ -114,8 +115,15 @@ async function point(hosts: string[], extraRttMs: number) {
       );
 
       for (const row of rows.rows) locks[row.node] = (locks[row.node] ?? 0) + row.waiting;
+      // A slow service probe is a measurement, not a failed run: count it and keep sampling.
       await Promise.all(
-        agents.map(async (host) => samples.push({ host, ...sample.parse(await call(host, { op: "sample" })) })),
+        agents.map(async (host) => {
+          try {
+            samples.push({ host, ...sample.parse(await call(host, { op: "sample" })) });
+          } catch {
+            failedSamples += 1;
+          }
+        }),
       );
       await Bun.sleep(250);
     }
@@ -299,6 +307,8 @@ async function point(hosts: string[], extraRttMs: number) {
       dps: completed.length / seconds,
       latency: percentiles(completed.map((j) => j.ms)),
       admission: percentiles(uploads.map((u) => u.ms)),
+      rejectedUploads: uploads.reduce((sum, u) => sum + u.rejected, 0),
+      failedSamples,
       workers,
       resources,
       valid,
@@ -361,7 +371,7 @@ for (const latency of config.extraRttMs) {
       "",
       `## ${n} ${n === 1 ? "node" : "nodes"}, ${latency} ms added RTT`,
       "",
-      `[Evidence](./${result.run}.json) · [Agent logs](./${result.run}-logs.json) · ${result.repeatedClaims} repeated claims · admission ${format(result.admission)} ms`,
+      `[Evidence](./${result.run}.json) · [Agent logs](./${result.run}-logs.json) · ${result.repeatedClaims} repeated claims · admission ${format(result.admission)} ms · ${result.rejectedUploads} capacity retries · ${result.failedSamples} timed-out samples`,
       "",
       "| Worker | Docs/s | Attempts | Empty | Lock samples | Claim ms | DB ms | S3 ms |",
       "|---|---|---|---|---|---|---|---|",

@@ -84,7 +84,7 @@ export function token() {
   return value;
 }
 
-export const admission = z.object({ target: origin, status: z.int(), ms: z.number() });
+export const admission = z.object({ target: origin, status: z.int(), ms: z.number(), rejected: z.int().nonnegative() });
 
 export const sample = z.object({
   at: z.number(),
