@@ -120,5 +120,5 @@ test("an explicit Template upload and leased extraction stay within their Postgr
   });
   expect(upload).toBeGreaterThan(0);
   expect(upload).toBeLessThanOrEqual(25);
-  expect(processing).toBeLessThanOrEqual(44);
+  expect(processing).toBeLessThanOrEqual(32);
 });

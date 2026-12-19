@@ -228,7 +228,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     const source = await sourcePath();
     sourceByteSize = (await stat(source)).size;
     const render = mime === "application/pdf" && !gateway.supports_pdf_input;
-    const pageCount = (await store.getProcessingSource(ownerId))?.source_file_page_count ?? undefined;
+    const pageCount = (sourceMetadata ?? await store.getProcessingSource(ownerId))?.source_file_page_count ?? undefined;
     let selected = sourceView?.pages ? (pages ? pages.map((page) => sourceView!.pages![page - 1]!) : sourceView.pages) : pages;
 
     // Every page in order is the original file, so a PDF-input model needs no subset

@@ -69,10 +69,9 @@ type StoredResultRow = {
 
 /** Rebuild the typed values in the transaction that completes the job. */
 export async function replacePostgresJobFieldValues(db: PostgresDatabase, jobId: string) {
-  await db.run("DELETE FROM job_field_values WHERE job_id = $1", jobId);
-
   const results = await db.all<StoredResultRow>(
-    `SELECT r.job_id, j.template_id, j.template_version, r.field_id, f.name AS field_name, f.data_type, r.status, r.normalized_value
+    `WITH cleared AS (DELETE FROM job_field_values WHERE job_id = $1)
+     SELECT r.job_id, j.template_id, j.template_version, r.field_id, f.name AS field_name, f.data_type, r.status, r.normalized_value
      FROM job_results r
      JOIN jobs j ON (j.workspace_id, j.id) = (r.workspace_id, r.job_id)
      JOIN template_fields f
