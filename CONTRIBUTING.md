@@ -2,7 +2,7 @@
 
 ## Set up
 
-Install the Bun version pinned in [package.json](package.json) and the Go version in [backend-go/go.mod](backend-go/go.mod), then run from the repo root:
+Install the Bun version pinned in [package.json](package.json), the Go version in [backend-go/go.mod](backend-go/go.mod) and the Node version in [.node-version](.node-version) (Vite, Vitest and Playwright run on Node), then run from the repo root:
 
 ```bash
 bun install --frozen-lockfile

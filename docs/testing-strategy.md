@@ -32,7 +32,7 @@ Negative checks remain useful for security and validation rules. For example, in
 | `bun run test:installer` | Installation, upgrade and recovery of a packaged release. |
 | `bun run --cwd frontend test:coverage` | Frontend tests, failing if coverage drops below `frontend/coverage-baseline.json`. |
 | `bun run test:e2e` | Builds the frontend and runs the browser journeys (see [e2e/README.md](../e2e/README.md)). |
-| `bun run ci:quality` | Tooling tests, typecheck, lint, build and both runtime coverage suites with evidence on Ubuntu and macOS. |
+| `bun run ci:quality` | Tooling tests, typecheck, lint, build and both runtime coverage suites with evidence. |
 | `bun run ci` | `ci:quality` plus the browser journeys. In GitHub Actions the journeys run separately, on Ubuntu only. |
 
 Before running backend tests, start development PostgreSQL and RustFS with `bun run services` and build the Go binaries with `bun run build:go`. Use `BACKEND_TEST_SERVICES_CONFIG_FILE` to select an existing services configuration. A linked worktree can reuse the main checkout’s default configuration. Missing services fail the integration tests.
@@ -50,11 +50,13 @@ Run these backend commands from the root after starting services and building Go
 
 For individual journey specs and output paths, see [Browser tests](../e2e/README.md).
 
-CI runs quality checks, browser journeys, Go race checks, and release packaging concurrently. Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
-
-The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default. [CI workflow](../.github/workflows/ci.yml)
+The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default.
 
 `bun run test:installer` packages a fresh release by default. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. The suite checks the archive checksum and checkout revision.
+
+## Continuous integration
+
+The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64, Linux arm64 and macOS arm64, plus browser journeys, Go race checks and release packaging, concurrently. Vite, Vitest and Playwright run on the Node version in [.node-version](../.node-version). Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
 
 ## Which suite runs a test file
 
