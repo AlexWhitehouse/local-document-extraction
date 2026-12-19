@@ -80,6 +80,7 @@ test("the Bun server supports the complete local product path", async () => {
       documentProcessor: "go",
       bunVersion: Bun.version,
       nodeVersion: process.versions.node,
+      codeGenerationFromStrings: "strict",
     });
     expect(jsonPath(health, "diagnostics", "runtime", "bunRevision")).toBe(Bun.revision);
     expect(jsonPath(health, "diagnostics", "modelPreparation")).toEqual({

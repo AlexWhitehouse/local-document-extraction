@@ -8,6 +8,7 @@ import { dataConfigurationValues, renderDataConfiguration, writePrivateFile } fr
 import { machineConfigurationEnvironment, readLocalConfiguration, readPostgresConfiguration } from "./localConfiguration";
 import { checkPostgres, createPostgresMaintenanceDatabase, type PostgresDatabase } from "./postgresConnection";
 import { checkS3Bucket } from "./s3Client";
+import { serverRuntimeFlags } from "./serverRuntimeFlags";
 import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 
 type Services = Record<string, string>;
@@ -143,7 +144,7 @@ export async function restartRelocatedMachine(configFile: string, entry: string,
 
   for (const key of Object.keys(dataConfigurationValues(environment))) delete environment[key];
 
-  process.execve(process.execPath, [process.execPath, "--no-env-file", `--env-file=${configFile}`, entry], environment);
+  process.execve(process.execPath, [process.execPath, ...serverRuntimeFlags, "--no-env-file", `--env-file=${configFile}`, entry], environment);
 }
 
 export function pendingRelocationMachines(db: PostgresDatabase, id: string) {

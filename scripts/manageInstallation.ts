@@ -1,5 +1,6 @@
 import { readLocalConfiguration, type ManagedService } from "../backend/src/localConfiguration";
 import { dataConfigurationValues, parseConfigurationValues, writePrivateFile } from "../backend/src/localConfigurationFile";
+import { serverRuntimeFlags } from "../backend/src/serverRuntimeFlags";
 
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -296,7 +297,7 @@ async function launchApplication(installation: Installation, logPath: string) {
   const log = await open(logPath, constants.O_CREAT | constants.O_TRUNC | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
 
   try {
-    return await spawnRecordedProcess(installation.bun, ["--no-env-file", `--env-file=${installation.configFile}`, server],
+    return await spawnRecordedProcess(installation.bun, [...serverRuntimeFlags, "--no-env-file", `--env-file=${installation.configFile}`, server],
       { cwd: installation.release, env, log: log.fd }, async (pid, startedAt) => {
         const pending = { pid, server, startedAt, drainTimeoutMs };
         await writePrivateFile(join(installation.root, "running.json"), `${JSON.stringify(pending)}\n`);
@@ -419,7 +420,8 @@ async function manage() {
     if (!process.execve) throw new Error("This Bun runtime cannot launch the application in the foreground.");
     const script = command === "run" ? "backend/src/server.ts" : "backend/src/migrate.ts";
     process.execve(installation.bun, [
-      installation.bun, "--no-env-file", `--env-file=${installation.configFile}`, join(installation.release, script),
+      installation.bun, ...command === "run" ? serverRuntimeFlags : [], "--no-env-file", `--env-file=${installation.configFile}`,
+      join(installation.release, script),
     ], applicationEnvironment(installation));
   }
 

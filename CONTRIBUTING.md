@@ -21,6 +21,8 @@ For service status, connection settings, and custom state folders, see [Running 
 | Backend dev (auto-restart) | `bun run dev` | http://127.0.0.1:8787 |
 | Frontend dev (HMR) | `bun run dev` in one terminal, `bun run dev:frontend` in another | http://127.0.0.1:5173 |
 
+`bun run start` runs the server with `--disallow-code-generation-from-strings=strict`, like a release, so `eval`, `new Function` and the inspector are refused ([BACKEND-0037](backend/docs/adr/0037-refuse-code-generation-from-strings.md)). `bun run dev` leaves the flag off so debuggers can attach.
+
 Vite proxies `/api/auth`, `/v1` (including WebSockets), exact `/mcp`, and `/.well-known` to Bun (`DEV_API_ORIGIN`, or `127.0.0.1:<PORT>` / `8787` by default; see [frontend/vite.config.js](frontend/vite.config.js)). After editing Go code, restart `bun run dev` to rebuild the processor.
 
 New to the codebase? Start with the [context map](CONTEXT-MAP.md).

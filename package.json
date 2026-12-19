@@ -22,7 +22,7 @@
     "package:diff-evidence": "bun scripts/generatePackageDiffEvidence.ts",
     "package:hygiene": "bun scripts/packageHygiene.ts",
     "package:release": "bun scripts/packageRelease.ts",
-    "start": "bun --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" --env-file=.env backend/src/server.ts",
+    "start": "bun --disallow-code-generation-from-strings=strict --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" --env-file=.env backend/src/server.ts",
     "lint": "bun run lint:eslint && bun run lint:anti-slop && bun run lint:css && bun run lint:architecture && bun run lint:docs && bun run lint:tests && bun run lint:async-assertions",
     "lint:eslint": "bun lint --no-script --config eslint.config.mjs",
     "lint:anti-slop": "bun lint --no-script --config oxlint.config.ts --deny-warnings",
