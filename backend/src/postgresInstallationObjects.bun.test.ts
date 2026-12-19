@@ -115,3 +115,90 @@ test("working Source cleanup enqueues without S3 and batches deletes after compl
     fake.stop();
   }
 });
+
+const deferredKeys = (count: number) => Array.from({ length: count }, (_, index) => `deferred-${String(index).padStart(4, "0")}`);
+
+test("one deferred delete run drains every batch with bounded concurrency", async () => {
+  await using database = await createTestControlDatabase();
+  const keys = deferredKeys(25);
+  const removed: string[] = [];
+  let inFlight = 0;
+  let mostInFlight = 0;
+  await queueInstallationObjectDeletes(database.admin, keys);
+
+  const outcome = await deleteDeferredInstallationObjects(database.admin, async (batch) => {
+    inFlight += 1;
+    mostInFlight = Math.max(mostInFlight, inFlight);
+    await Bun.sleep(20);
+    removed.push(...batch);
+    inFlight -= 1;
+
+    return batch;
+  }, runUnclaimedScheduledItem, { batchSize: 4, concurrency: 3 });
+
+  expect(outcome).toEqual({ moreWork: false });
+  expect(removed.sort()).toEqual(keys);
+  expect(mostInFlight).toBe(3);
+  expect(await database.admin.get("SELECT 1 FROM installation_object_deletions")).toBeNull();
+  expect(await database.admin.get("SELECT 1 FROM installation_object_delete_reservations")).toBeNull();
+});
+
+test("a deferred delete run stops when its budget runs out and asks to continue", async () => {
+  await using database = await createTestControlDatabase();
+  const keys = deferredKeys(20);
+  const removed: string[] = [];
+  let clock = 0;
+  await queueInstallationObjectDeletes(database.admin, keys);
+
+  const remove = async (batch: string[]) => {
+    clock += 10;
+    removed.push(...batch);
+
+    return batch;
+  };
+
+  const drain = { batchSize: 2, concurrency: 1, budgetMs: 25, now: () => clock };
+  expect(await deleteDeferredInstallationObjects(database.admin, remove, runUnclaimedScheduledItem, drain)).toEqual({ moreWork: true });
+  expect(removed).toEqual(keys.slice(0, 6));
+
+  clock = 0;
+  expect(await deleteDeferredInstallationObjects(database.admin, remove, runUnclaimedScheduledItem, { ...drain, budgetMs: 1_000 }))
+    .toEqual({ moreWork: false });
+  expect(removed).toEqual(keys);
+});
+
+test("a failed deferred delete batch stops the run and leaves later keys queued", async () => {
+  await using database = await createTestControlDatabase();
+  const keys = deferredKeys(10);
+  const attempts: string[][] = [];
+  await queueInstallationObjectDeletes(database.admin, keys);
+
+  await expect(deleteDeferredInstallationObjects(database.admin, async (batch) => {
+    attempts.push(batch);
+
+    return batch.slice(1);
+  }, runUnclaimedScheduledItem, { batchSize: 2, concurrency: 1 })).rejects.toThrow("could not be deleted");
+
+  expect(attempts).toEqual([keys.slice(0, 2)]);
+  const queued = await database.admin.all<{ object_key: string }>("SELECT object_key FROM installation_object_deletions ORDER BY 1");
+  expect(queued.map(({ object_key }) => object_key)).toEqual([keys[0], ...keys.slice(2)]);
+});
+
+test("one deferred delete run clears the backlog of 30 s at 100 Sources/s", async () => {
+  await using database = await createTestControlDatabase();
+  const fake = startFakeS3Server();
+  const { caFile: _caFile, ...configuration } = testObjectStorage();
+  const objects = createS3SourceObjectStore({ ...configuration, endpoint: fake.endpoint, forcePathStyle: true });
+  const keys = deferredKeys(3_000);
+
+  try {
+    for (const key of keys) fake.objects.set(key, { bytes: new Uint8Array(), type: "application/pdf" });
+    await queueInstallationObjectDeletes(database.admin, keys);
+    expect(await deleteDeferredInstallationObjects(database.admin, objects.deleteMany, runUnclaimedScheduledItem)).toEqual({ moreWork: false });
+    expect(fake.state.deleteRequests).toBe(6);
+    expect(fake.objects.size).toBe(0);
+    expect(await database.admin.get("SELECT 1 FROM installation_object_deletions")).toBeNull();
+  } finally {
+    fake.stop();
+  }
+});

@@ -146,6 +146,58 @@ Run the printed installer command on the new machine within **30 minutes** (trea
 
 Managed PostgreSQL allows one source IP per joined machine, so make sure the joining machine reaches the issuer and PostgreSQL from the same source IP. If a join is interrupted (`.pending-machine-join` in the state dir), re-run the installer with the same directories for recovery instructions, stop any published launcher, request a fresh join code, and install into fresh directories (removing any custom machine ID first).
 
+## Load balancing
+
+Use least-connections or least-outstanding-requests balancing. Each machine admits a bounded number of uploads at a time, and machines can differ in speed. Round-robin keeps sending the same share of uploads to a slow machine after its admission queue is full. In one benchmark, a fast and a slow machine behind round-robin completed **5.9** Documents/s. The fast machine alone completed **31.6**. If your balancer offers only round-robin, give slower machines a lower weight.
+
+- Point active health checks at `GET /v1/ready` and expect `200`.
+- Under load, `POST /v1/extract` returns `503 local_submission_capacity_unavailable` with `Retry-After`. This is backpressure from a healthy machine. Don't count it as a failure in passive health checks or outlier detection, or the balancer removes healthy machines when they are busiest. Clients retry after the `Retry-After` delay.
+- Keep WebSocket upgrades enabled for `/v1/workspaces/*/live`.
+
+**Caddy**
+
+```caddyfile
+documents.example.com {
+  reverse_proxy 10.0.0.11:8787 10.0.0.12:8787 {
+    lb_policy least_conn
+    health_uri /v1/ready
+    health_interval 5s
+  }
+}
+```
+
+If you enable passive health checks with `fail_duration`, leave `503` out of `unhealthy_status`.
+
+**nginx**
+
+```nginx
+upstream document_extraction {
+  least_conn;
+  server 10.0.0.11:8787;
+  server 10.0.0.12:8787;
+}
+```
+
+Leave `http_503` out of `proxy_next_upstream`, so a busy machine's `503` does not count towards `max_fails`. Open-source nginx has no active health checks. Remove a machine from the upstream before you drain it.
+
+**HAProxy**
+
+```haproxy
+backend document_extraction
+  balance leastconn
+  option httpchk GET /v1/ready
+  http-check expect status 200
+  server app1 10.0.0.11:8787 check
+  server app2 10.0.0.12:8787 check
+```
+
+Don't add `observe layer7` to the servers, because it counts `503` responses as errors.
+
+**Cloud load balancers**
+
+- AWS Application Load Balancer: set the target group attribute `load_balancing.algorithm.type` to `least_outstanding_requests`, with a health check on `/v1/ready`.
+- Google Cloud Application Load Balancer (global external or regional, not classic): set the backend service `localityLbPolicy` to `LEAST_REQUEST`, with a health check on `/v1/ready`. If you enable outlier detection, set a high error threshold, because it counts `503` responses.
+
 ## Rotating certificates
 
 Managed PostgreSQL and RustFS renew their server certificates automatically within 30 days of expiry; `status` and `doctor` warn within one year of the private CA expiring.
