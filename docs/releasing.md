@@ -43,9 +43,19 @@ Without `--version`, the release name is `development`. This mode permits uncomm
    git push origin vX.Y.Z
    ```
 
-3. Wait for the [release workflow](../.github/workflows/release.yml). It reruns CI on the tag and builds release files once, concurrently with quality and browser checks. Packaging verifies `LICENSE`. Installer checks cover macOS and Linux on both architectures, including Debian 12 for the glibc floor. After every validation job passes, publication downloads the validated artifact by ID, checks its checksum, and publishes it without rebuilding. If `docs/releases/<tag>.md` exists, its notes precede the generated change list. A manual workflow run on a branch produces artifacts without publishing a release; selecting a tag publishes that tag after validation.
+3. Wait for the [release workflow](../.github/workflows/release.yml). It reruns CI on the tag and builds release files once, concurrently with quality and browser checks. Packaging verifies `LICENSE`. Installer checks cover macOS and Linux on both architectures, including Debian 12 for the glibc floor. After every validation job passes, publication downloads the validated artifact by ID, checks it, and publishes it without rebuilding. If `docs/releases/<tag>.md` exists, its notes precede the generated change list. A manual workflow run on a branch produces artifacts without publishing a release; selecting a tag publishes that tag after validation.
 
-Release artifacts are named `release-assets-<run attempt>` so a rerun cannot overwrite an earlier archive. Installer jobs and publication use the packaging job's artifact ID, including when rerunning failed jobs. CI reruns on the exact tagged commit; a green PR run does not substitute for tag validation. The weekly/manual CI benchmark and randomized repetition jobs are excluded from release validation.
+Packaging uploads two artifacts from the same `dist/release/` directory: `release-application-<run attempt>` holds the application archive, its checksum and `install.sh`, and `release-assets-<run attempt>` holds every release file. Pull request runs skip the second one. The run attempt in the names means a rerun cannot overwrite an earlier archive. Installer jobs and publication use the packaging job's artifact IDs, including when rerunning failed jobs.
+
+Installers validate the exact release this way:
+
+- Packaging records the application archive's SHA-256. Each installer job requires its downloaded checksum file to match it, and the installer checks the archive against that file.
+- Installer jobs add their platform's PostgreSQL and RustFS archives from a cache or upstream. Each archive must match the SHA-256 pinned in [scripts/managedServiceAssets.ts](../scripts/managedServiceAssets.ts) and recorded in the application archive. Packaging verifies the same pins, so these bytes are identical to the published archives.
+- Publication requires the same application checksum, verifies every service archive against the checksums recorded in the application archive, and refuses a missing or extra file.
+
+The container image builds natively on Linux x64 and arm64 runners. Each architecture must pass the PDFium check before the release tag points to both, and the tag must point to exactly the images that passed.
+
+CI reruns on the exact tagged commit; a green PR run does not substitute for tag validation. The weekly/manual CI benchmark and randomized repetition jobs are excluded from release validation.
 
 ## 4. Verify the published release
 
