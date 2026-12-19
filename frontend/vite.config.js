@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from "vite";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
+import { availableParallelism } from "node:os";
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 
@@ -32,6 +33,9 @@ export default defineConfig(({ mode }) => {
       // Reuse one jsdom per worker instead of building one per file, which took a
       // third of the run. src/test/setup.js resets the DOM, storage and globals.
       isolate: false,
+      // Workers past eight add CPU time and memory but no speed: on 24 cores, 12 workers
+      // finish no sooner than 8, and 23 take longer while using about twice the CPU and memory.
+      maxWorkers: Math.min(8, Math.max(1, availableParallelism() - 1)),
     },
     build: {
       rolldownOptions: {
