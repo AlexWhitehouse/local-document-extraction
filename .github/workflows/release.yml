@@ -32,9 +32,21 @@ jobs:
         with:
           artifact-ids: ${{ needs.validate.outputs.release-artifact-id }}
           path: dist/release/
-      - name: Verify the release checksum
+      # Installer checks used the application archive with this checksum and verified service archives
+      # against the checksums inside it. Publish exactly that archive and every service archive it names.
+      - name: Verify the release checksums and contents
         working-directory: dist/release
-        run: sha256sum --check document-extraction.tar.gz.sha256
+        env:
+          APPLICATION_SHA256: ${{ needs.validate.outputs.application-sha256 }}
+        run: |
+          sha256sum --check document-extraction.tar.gz.sha256
+          read -r sha256 _ < document-extraction.tar.gz.sha256
+          test "$sha256" = "$APPLICATION_SHA256"
+          manifest="$RUNNER_TEMP/managed-service-checksums.json"
+          tar -xOzf document-extraction.tar.gz ./managed-service-checksums.json > "$manifest"
+          jq -r 'to_entries[] | "\(.value)  \(.key)"' "$manifest" | sha256sum --check -
+          expected=$({ printf '%s\n' document-extraction.tar.gz document-extraction.tar.gz.sha256 install.sh; jq -r 'keys[]' "$manifest"; } | sort)
+          test "$(ls -A | sort)" = "$expected"
       - name: Resolve image name and build versions
         id: image
         env:

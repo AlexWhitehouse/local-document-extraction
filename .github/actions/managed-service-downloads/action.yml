@@ -1,0 +1,37 @@
+name: Managed service downloads
+description: >-
+  Provides .local/service-downloads, where bun run services, release packaging and the installer
+  tests look for the pinned PostgreSQL and RustFS archives before downloading them. Every file is
+  checked against its pinned SHA-256 before use, so a cache only saves the download.
+inputs:
+  save:
+    description: >-
+      Save the cache when the job ends (GitHub-hosted runners). Only jobs that stage the installer
+      set (current PostgreSQL, previous PostgreSQL major and RustFS) save it, so a smaller set never
+      claims the key first.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # The self-hosted Mac keeps its downloads between jobs. actions/checkout removes untracked files,
+    # but only this link, not the directory it points to.
+    - name: Link the runner's persistent service downloads
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        cache="$RUNNER_TOOL_CACHE/document-extraction/service-downloads"
+        mkdir -p "$cache" .local
+        rm -rf .local/service-downloads
+        ln -s "$cache" .local/service-downloads
+    - name: Restore and save service downloads
+      if: runner.environment == 'github-hosted' && inputs.save == 'true'
+      uses: actions/cache@v5
+      with:
+        path: .local/service-downloads
+        key: managed-service-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/managedServiceAssets.ts') }}
+    - name: Restore service downloads
+      if: runner.environment == 'github-hosted' && inputs.save != 'true'
+      uses: actions/cache/restore@v5
+      with:
+        path: .local/service-downloads
+        key: managed-service-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/managedServiceAssets.ts') }}

@@ -52,11 +52,13 @@ For individual journey specs and output paths, see [Browser tests](../e2e/README
 
 The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default.
 
-`bun run test:installer` packages a fresh release by default. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. The suite checks the archive checksum and checkout revision.
+`bun run test:installer` packages a fresh release by default. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. That directory needs the application archive, its checksum, `install.sh`, and this host's PostgreSQL and RustFS archives, which `bun scripts/managedServiceAssets.ts --previous-postgres-major --output DIR` adds. The suite checks the archive checksum and checkout revision.
 
 ## Continuous integration
 
-The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64, Linux arm64 and macOS arm64, plus browser journeys, Go race checks and release packaging, concurrently. Vite, Vitest and Playwright run on the Node version in [.node-version](../.node-version). Installer checks run on Linux x64, Linux arm64, and macOS arm64 using the same packaged archive. They run independently of quality checks after packaging finishes.
+The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64, Linux arm64 and macOS arm64, plus browser journeys, Go race checks and release packaging, concurrently. Vite, Vitest and Playwright run on the Node version in [.node-version](../.node-version).
+
+Installer checks run on Linux x64, Linux arm64 and macOS arm64 as soon as packaging finishes, independently of the quality checks. They download only the application archive, its checksum and `install.sh`, and require the checksum that packaging recorded. They then add their own platform's PostgreSQL and RustFS archives with `bun scripts/managedServiceAssets.ts`, which takes each archive from `.local/service-downloads` or downloads it, and rejects it unless its SHA-256 matches the pin in [scripts/managedServiceAssets.ts](../scripts/managedServiceAssets.ts). Packaging verifies the same pins, so these are the bytes a release publishes.
 
 ## Which suite runs a test file
 
