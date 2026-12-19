@@ -10,7 +10,7 @@
     "benchmark:loopback-saturation": "bun --no-env-file benchmarks/loopbackGatewaySaturation.bench.ts",
     "benchmark:test-parallel": "bun benchmarks/backendNativeParallel.bench.ts",
     "dev": "bun --watch src/server.ts",
-    "start": "bun src/server.ts",
+    "start": "bun --disallow-code-generation-from-strings=strict src/server.ts",
     "test": "bun run test:bun",
     "test:agent": "bun scripts/runBackendTests.ts include --only-failures",
     "test:bun": "bun run test:bun:parallel && bun run test:bun:smoke",

@@ -83,6 +83,10 @@ Suites find their test files by directory and name, so a new test file needs no 
 
 The backend suite already includes the files `bun run test:services` reruns and the real-process smoke test. They are listed by name in the same script. `bun run lint` fails when a test file matches no suite, such as one under `shared/` or in a subdirectory of `scripts/`. It also fails when a file matches two suites and would run twice, or when a named backend file no longer exists.
 
+## Async assertions
+
+Await every assertion that returns a promise: `.resolves`, `.rejects`, `expect.poll`, Playwright's web-first matchers and, under Bun 1.5, `expect(fn).toThrow()` when `fn` returns a promise. A dropped one times out or passes without checking anything. Bun's types still declare `toThrow()` as synchronous, so typecheck and lint rules cannot see the missing `await`. `bun run lint:async-assertions` ([scripts/checkAsyncAssertions.ts](../scripts/checkAsyncAssertions.ts)) asks the TypeScript checker for the matcher's and the subject's return types in the backend, scripts and e2e projects, and reports an assertion statement that is neither awaited nor returned. `bun run lint` includes it. Frontend Vitest files are JavaScript and are not covered.
+
 ## Coverage floors
 
 `frontend/coverage-baseline.json` and `backend/coverage-baseline.json` define fixed minimum coverage. These limits do not update automatically.

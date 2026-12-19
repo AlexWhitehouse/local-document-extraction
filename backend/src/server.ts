@@ -21,6 +21,7 @@ import { startLocalScheduledTasks } from "./localScheduledTasks";
 import { scheduledInstallationExport } from "./localScheduledExport";
 import { errorResponse } from "./lib/http";
 import { startGoProcessor } from "./goProcessor";
+import { codeGenerationFromStrings } from "./serverRuntimeFlags";
 import { createPostgresEvaluationActions, expirePostgresEvaluationActions } from "./postgresEvaluationActions";
 import { createLocalEvaluations, EVALUATION_METADATA_BYTES } from "./localEvaluations";
 import { createEvaluationDocumentStore } from "./localEvaluationDocumentStore";
@@ -612,6 +613,7 @@ const application = createLocalApplication({
       bunRevision: Bun.revision,
       bunVersion: Bun.version,
       nodeVersion: process.versions.node,
+      codeGenerationFromStrings: codeGenerationFromStrings(process.execArgv),
     },
     sourceRetention: localSourceFileRetention.snapshot(),
     costProjection: costProjection.snapshot(),
