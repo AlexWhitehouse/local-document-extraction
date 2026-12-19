@@ -30,13 +30,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Automatic PR checks are limited to branches in this repository.
+  # Automatic PR checks are limited to branches in this repository. Every PR job depends on this
+  # job, so a fork PR skips them all and the CI result check fails.
   # Keep GitHub's fork approval policy set to all external contributors too:
   # fork PRs can modify this workflow, including these job conditions.
-  secrets:
+  changes:
     if: >-
       github.event_name != 'schedule' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    name: Detect code changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      # The pull request merge commit's first parent is the base branch, so two commits show every change.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+      # Only Markdown files and the docs and mkdocs directories count as documentation. Workflows,
+      # scripts, package files and lockfiles are code. Releases, schedules and manual runs check everything.
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=true
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-files"
+            cat "$RUNNER_TEMP/changed-files"
+            if [ -s "$RUNNER_TEMP/changed-files" ] && ! grep -qvE '(\.md$|^docs/|^mkdocs/)' "$RUNNER_TEMP/changed-files"; then
+              code=false
+            fi
+          fi
+          echo "Code changed: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  secrets:
+    needs: changes
     name: Scan complete Git history for secrets
     runs-on: ubuntu-24.04
     steps:
@@ -61,10 +94,25 @@ jobs:
       - name: Scan all history with redacted findings
         run: '"$RUNNER_TEMP/gitleaks" git --redact --log-opts=--all .'
 
+  # A documentation-only change skips the jobs below and still runs every linter, including lint:docs.
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    name: Lint documentation change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: oven-sh/setup-bun@v2
+      - run: bun ci
+      - name: Lint
+        run: bun run lint
+
   quality:
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Quality, Tests, and Build (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -194,9 +242,8 @@ jobs:
 
   package-release:
     name: Package release assets
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -404,9 +451,8 @@ jobs:
 
   go-processing:
     name: Go document processing
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -493,9 +539,8 @@ jobs:
 
   browser-journey:
     name: Built SPA Chromium journey
-    if: >-
-      github.event_name != 'schedule' &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -542,3 +587,31 @@ jobs:
           name: playwright-extraction-journey-ubuntu-24.04
           if-no-files-found: error
           path: .scratch/ci/playwright/
+
+  # The single check to require in branch protection. It passes only when every job this change
+  # needs succeeded: all of them for code, the documentation lint for a documentation-only change.
+  # A fork PR runs none of them, so it fails.
+  ci-result:
+    name: CI result
+    if: always() && github.event_name != 'schedule'
+    needs: [changes, secrets, docs, quality, package-release, installer, installer-glibc-floor, go-processing, browser-journey]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job this change needs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          code=$(jq -r '.changes.outputs.code // ""' <<< "$NEEDS")
+          case "$code" in
+            true) required="secrets quality package-release installer installer-glibc-floor go-processing browser-journey" ;;
+            false) required="secrets docs" ;;
+            *) echo "Change detection did not run. CI does not run for pull requests from forks."; exit 1 ;;
+          esac
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")
+          if [ -n "$failed" ]; then echo "Failed or cancelled: $failed"; exit 1; fi
+          for job in $required; do
+            result=$(jq -r --arg job "$job" '.[$job].result' <<< "$NEEDS")
+            if [ "$result" != success ]; then echo "$job is required for this change but was $result."; exit 1; fi
+          done

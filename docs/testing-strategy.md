@@ -64,6 +64,8 @@ Installer checks run on Linux x64, Linux arm64 and macOS arm64 as soon as packag
 
 Jobs that start PostgreSQL and RustFS restore `.local/service-downloads` from the GitHub Actions cache. The installer jobs save it, and [warm-caches.yml](../.github/workflows/warm-caches.yml) saves it on `main` so pull requests start warm. The self-hosted Mac keeps the directory in its runner tool cache instead, and its Go caches stay on disk.
 
+A pull request that changes only Markdown files or files under `docs/` and `mkdocs/` runs the secret scan and `bun run lint` (which includes `lint:docs`) instead of the full matrix. Any other file, including workflows, scripts, package files and lockfiles, runs everything. Releases, the weekly schedule and manual runs always run everything. The `CI result` job passes only when every job the change needs has passed, and fails for fork pull requests, which CI skips. Require that one check in branch protection.
+
 ## Which suite runs a test file
 
 Suites find their test files by directory and name, so a new test file needs no list entry. [scripts/testSuites.ts](../scripts/testSuites.ts) assigns every JS and TypeScript test file to exactly one suite:
