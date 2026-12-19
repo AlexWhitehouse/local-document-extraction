@@ -110,6 +110,7 @@ test("measurement window excludes warm-up and drain while preserving full lifecy
 
 test("drain waits for worker cleanup after completion events and respects its deadline", async () => {
   const progress = [
+    { terminalJobs: 2, active: 0, inFlight: 1, pending: 0, deferred: 0 },
     { terminalJobs: 1, active: 0, pending: 0, deferred: 1 },
     { terminalJobs: 2, active: 1, pending: 0, deferred: 0 },
     { terminalJobs: 2, active: 0, pending: 0, deferred: 0 },
@@ -138,6 +139,7 @@ test("each scenario requires all child jobs and the correct model stages, includ
 
     const result: Parameters<typeof resultFailures>[0] = {
       accepted: 1,
+      faultsInjected: false,
       scenario,
       jobsPerSubmission: jobs,
       serverTiming: { ...timing, completed: jobs, submissions: { ...timing, completed: 1 } },
@@ -157,6 +159,11 @@ test("each scenario requires all child jobs and the correct model stages, includ
           classification: workload.automatic ? jobs : 0,
           splitting: workload.splitting ? 1 : 0,
         },
+        succeededByStage: { extraction: jobs, classification: 0, splitting: 0 },
+        outcomes: {
+          ok: 0, capacityRejected: 0, clientAborted: 0, invalid: 0, rateLimited: 0, serverError: 0,
+          unavailable: 0, timeout: 0, stall: 0, reset: 0, malformedJson: 0, schemaInvalid: 0,
+        },
       },
       client: { cpuCoreEquivalents: 0, networkErrors: 0, rejected: 0, unexpectedResponses: [] },
     };
@@ -175,5 +182,8 @@ test("each scenario requires all child jobs and the correct model stages, includ
       result.gateway.requestsByStage.splitting = 0;
       expect(resultFailures(result).some((failure) => failure.includes("splitting call count"))).toBe(true);
     }
+
+    // Retries and failed Documents are measured outcomes when the profile injects faults.
+    expect(resultFailures({ ...result, faultsInjected: true, serverTiming: { ...result.serverTiming, failed: 1 } })).toEqual([]);
   }
 });

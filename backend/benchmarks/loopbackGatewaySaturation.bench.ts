@@ -1,6 +1,7 @@
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase } from "../src/postgresConnection";
 import { isString, isNumber, isBoolean, isJsonObject, parseJson, type JsonValue } from "../../shared/json";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { arch, cpus, platform, tmpdir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
@@ -24,15 +25,24 @@ import {
   benchmarkTemplateId,
   benchmarkTemplateTag,
   scenarioWorkload,
-  simulateModelResponse,
   benchmarkFieldId,
   submissionRetryDelayMs,
   summarizeOutcomes,
   waitForBenchmarkDrain,
   type BenchmarkScenario,
-  type ModelStage,
   type TimedOutcome,
 } from "./loopbackWorkload";
+import { summarizeStageTiming, timingStages, type StageTimingReport, type TimedCall, type TimedJob } from "./loopbackStageTiming";
+import {
+  defaultGatewayToken,
+  defaultProviderProfilePath,
+  gatewayReadyPrefix,
+  isGatewayReport,
+  isGatewayRequestRecord,
+  type GatewayReport,
+  type GatewayRequestRecord,
+} from "./simulatedGateway";
+import { parseProviderProfile, profileInjectsFailures, type ProviderProfile } from "./simulatedProviderProfile";
 
 type BenchmarkMode = "inline-pdf" | "rendered-pages";
 
@@ -60,23 +70,14 @@ type HealthSnapshot = {
     admission: { active: number; rejected: number; reservedBytes: number };
     extractionQueue: ExtractionQueueSnapshot;
     resources: ResourceSnapshot;
-    goProcessor?: { renderer?: { pages?: number; raster_micros?: number; encode_micros?: number } };
+    goProcessor?: {
+      renderer?: { pages?: number; raster_micros?: number; encode_micros?: number };
+      model_in_flight?: number;
+      uploading?: number;
+      active?: number;
+    };
   };
   ok: boolean;
-};
-
-type GatewayReport = {
-  active: number;
-  bytesReceived: number;
-  cpuCoreEquivalents: number;
-  cpuSystemMs: number;
-  cpuUserMs: number;
-  elapsedMs: number;
-  peakActive: number;
-  peakRssBytes: number;
-  requests: number;
-  requestsByStage: Record<ModelStage, number>;
-  invalidRequests: number;
 };
 
 type ProcessSample = {
@@ -96,9 +97,15 @@ type BenchmarkSettings = {
   backlog: number;
   drainTimeoutSeconds: number;
   durationSeconds: number;
-  gatewayLatencyMs: number;
-  responseAnswerBytes: number;
-  resultFields: number;
+  /** Overrides applied on top of the provider profile; null keeps the profile's value. */
+  gatewayLatencyMs: number | null;
+  responseAnswerBytes: number | null;
+  resultFields: number | null;
+  providerProfilePath: string;
+  providerProfile: ProviderProfile;
+  /** GO_MODEL_CONCURRENCY. Throughput cannot exceed this divided by the mean provider call time. */
+  modelConcurrency: number;
+  retryDelayMs: number;
   inlinePayloadBytes: number;
   keepOriginals: boolean;
   memoryLimitRatio: number;
@@ -152,8 +159,13 @@ type ModeResult = {
     unexpectedResponses: string[];
   };
   drainElapsedMs: number;
+  /** The provider profile can reject or break calls, so failures are findings rather than validation errors. */
+  faultsInjected: boolean;
   fixture: FixtureIdentity;
   gateway: GatewayReport;
+  outcomes: OutcomeReport;
+  processor: ProcessorReport;
+  stageTiming: StageTimingReport;
   loadElapsedMs: number;
   loadStartedAt: string;
   loadStoppedAt: string;
@@ -177,6 +189,31 @@ type ModeResult = {
   stateDirectory: string;
 };
 
+type OutcomeReport = {
+  jobStatuses: Record<string, number>;
+  errorCodes: Record<string, number>;
+  /** Completed or failed jobs by the attempt they ended on. */
+  finalAttempts: Record<string, number>;
+  packetStatuses: Record<string, number>;
+  modelCallsByStage: Record<string, number>;
+};
+
+/** Go processor gauges sampled once a second during the steady window. */
+type ProcessorReport = {
+  modelConcurrency: number;
+  peakModelInFlight: number;
+  meanModelInFlight: number;
+  /** Fraction of samples with every GO_MODEL_CONCURRENCY slot taken. */
+  modelSlotsSaturated: number;
+  peakUploading: number;
+  meanPending: number;
+  /** Local processing permits (EXTRACTION_MAX_CONCURRENCY): mean held, and the fraction of samples with all held. */
+  meanPermitsHeld: number;
+  permitsSaturated: number;
+  /** Jobs inside the Go processor but not in a provider call: preparation, callbacks and commits. */
+  meanJobsOutsideProviderCalls: number;
+};
+
 type BenchmarkEvidence = {
   command: string;
   generatedAt: string;
@@ -188,7 +225,7 @@ type BenchmarkEvidence = {
     platform: string;
   };
   repositoryRevision: string;
-  runtime: { version: string; revision: string; processor: string; renderer: string; pdfWorkers: string | null; modelConcurrency: number };
+  runtime: { version: string; revision: string; processor: string; renderer: string; pdfWorkers: string | null };
   processingLimits: { inspection: typeof PDF_INSPECTION_LIMITS; pageOperations: typeof PDF_PAGE_OPERATION_LIMITS };
   results: ModeResult[];
   settings: BenchmarkSettings;
@@ -217,9 +254,9 @@ const benchmarkModelKey = "a3".repeat(32);
 
 process.env.MODEL_CREDENTIAL_KEY = benchmarkModelKey;
 
-const benchmarkPath = resolve(import.meta.path);
+export const gatewayToken = defaultGatewayToken;
 
-const gatewayToken = "loopback-benchmark-only";
+const gatewayPath = resolve(import.meta.dir, "simulatedGateway.ts");
 
 async function runCoordinator(): Promise<void> {
   const settings = readSettings();
@@ -240,6 +277,8 @@ async function runCoordinator(): Promise<void> {
       `scenarios=${settings.scenarios.join(",")}`,
       `duration=${settings.durationSeconds}s per mode/scenario`,
       `runner_concurrency=${settings.runnerConcurrency}`,
+      `model_concurrency=${settings.modelConcurrency}`,
+      `provider_profile=${settings.providerProfilePath}`,
       `submitters=${settings.submitters}`,
       `backlog=${settings.backlog}`,
       "network_safety=127.0.0.1 only; .env loading disabled",
@@ -257,7 +296,7 @@ async function runCoordinator(): Promise<void> {
       results.push(result);
       await writeFile(join(runDirectory, mode, scenario, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
       process.stdout.write(
-        `${mode}/${scenario}: ${formatNumber(result.serverTiming.submissions.measurementJobsPerSecond)} uploads/s | ${formatNumber(result.serverTiming.measurementJobsPerSecond)} jobs/s | completed=${result.serverTiming.completed}\n`,
+        `${mode}/${scenario}: ${formatNumber(result.serverTiming.submissions.measurementJobsPerSecond)} uploads/s | ${formatNumber(result.serverTiming.measurementJobsPerSecond)} jobs/s | completed=${result.serverTiming.completed} failed=${result.serverTiming.failed} | dominant stage ${result.stageTiming.dominantStage ?? "n/a"}, local ${result.stageTiming.dominantLocalStage ?? "n/a"}\n`,
       );
     }
   }
@@ -271,9 +310,12 @@ async function runCoordinator(): Promise<void> {
       `LOOPBACK_BENCH_RUNNER_CONCURRENCY=${settings.runnerConcurrency}`,
       `LOOPBACK_BENCH_SUBMITTERS=${settings.submitters}`,
       `LOOPBACK_BENCH_BACKLOG=${settings.backlog}`,
-      `LOOPBACK_BENCH_GATEWAY_LATENCY_MS=${settings.gatewayLatencyMs}`,
-      `LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES=${settings.responseAnswerBytes}`,
-      `LOOPBACK_BENCH_RESULT_FIELDS=${settings.resultFields}`,
+      `LOOPBACK_BENCH_PROVIDER_PROFILE=${settings.providerProfilePath}`,
+      `LOOPBACK_BENCH_MODEL_CONCURRENCY=${settings.modelConcurrency}`,
+      `LOOPBACK_BENCH_RETRY_DELAY_MS=${settings.retryDelayMs}`,
+      ...(settings.gatewayLatencyMs === null ? [] : [`LOOPBACK_BENCH_GATEWAY_LATENCY_MS=${settings.gatewayLatencyMs}`]),
+      ...(settings.responseAnswerBytes === null ? [] : [`LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES=${settings.responseAnswerBytes}`]),
+      ...(settings.resultFields === null ? [] : [`LOOPBACK_BENCH_RESULT_FIELDS=${settings.resultFields}`]),
       `LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES=${settings.inlinePayloadBytes}`,
       `LOOPBACK_BENCH_KEEP_ORIGINALS=${settings.keepOriginals}`,
       `LOOPBACK_BENCH_CPU_PROFILE=${settings.cpuProfile ? "true" : "false"}`,
@@ -293,7 +335,7 @@ async function runCoordinator(): Promise<void> {
       platform: platform(),
     },
     repositoryRevision: await gitRevision(),
-    runtime: { version: Bun.version, revision: Bun.revision, processor: "go", renderer: "pdfium", pdfWorkers: process.env.GO_PDF_WORKERS ?? null, modelConcurrency: Number(process.env.GO_MODEL_CONCURRENCY ?? settings.runnerConcurrency) },
+    runtime: { version: Bun.version, revision: Bun.revision, processor: "go", renderer: "pdfium", pdfWorkers: process.env.GO_PDF_WORKERS ?? null },
     processingLimits: { inspection: PDF_INSPECTION_LIMITS, pageOperations: PDF_PAGE_OPERATION_LIMITS },
     results,
     settings,
@@ -335,7 +377,10 @@ async function runMode({
   const { postgresUrl, authSecret } = readPostgresConfiguration();
   const installationSecret = authSecret ?? benchmarkAuthSecret;
 
-  const gateway = await startGateway(settings.gatewayLatencyMs, settings.responseAnswerBytes, settings.resultFields);
+  const profilePath = join(modeDirectory, "provider-profile.json");
+  await writeFile(profilePath, `${JSON.stringify(settings.providerProfile, null, 2)}\n`);
+  const gateway = await startGateway(profilePath);
+  const faultsInjected = profileInjectsFailures(settings.providerProfile);
   let app: Awaited<ReturnType<typeof startApplication>> | null = null;
   let postgres: Awaited<ReturnType<typeof createPostgresSchemaFixture>> | undefined;
 
@@ -353,7 +398,7 @@ async function runMode({
       stateDirectory,
     });
     assertLoopbackOrigin(app.origin);
-    const workspace = await setupWorkspace(stateDirectory, mode, settings.resultFields, installationSecret, postgres.url);
+    const workspace = await setupWorkspace(stateDirectory, mode, settings.providerProfile.response.fields, installationSecret, postgres.url);
 
     const configuration = await fetch(
       new URL(`/v1/workspaces/${workspace.workspaceId}/model-configuration`, app.origin),
@@ -396,6 +441,7 @@ async function runMode({
       workload,
       apiKey: workspace.apiKey,
       app,
+      faultsInjected,
       fixture,
       sessionCookie: workspace.sessionCookie,
       settings,
@@ -404,12 +450,13 @@ async function runMode({
     });
 
     const gatewayReport = await readGatewayReport(gateway.origin);
+    const gatewayRequests = await readGatewayRequests(gateway.origin);
 
     const timingPool = createApplicationPostgresPool(postgres.url, installationSecret, 1);
     const timingWorkspace = bindPostgresWorkspace(timingPool, workspace.workspaceId);
 
     let sourceCleanup: Awaited<ReturnType<typeof waitForWorkingSourceCleanup>>;
-    let serverTiming: PersistedTiming;
+    let persisted: { serverTiming: PersistedTiming; stageTiming: StageTimingReport; outcomes: OutcomeReport };
 
     try {
       sourceCleanup = await waitForWorkingSourceCleanup(timingWorkspace, load.loadStartedAt, settings);
@@ -418,8 +465,21 @@ async function runMode({
       app = null;
       await gateway.stop();
       await gateway.flushLogs(modeDirectory);
-      serverTiming = await timingWorkspace.transaction(async (database) => {
-        const jobs = await database.all<TimedOutcome>("SELECT status, created_at, completed_at FROM jobs");
+      persisted = await timingWorkspace.transaction(async (database) => {
+        const jobs = await database.all<TimedOutcome & TimedJob & { error_code: string | null; current_attempt: number }>(
+          "SELECT id, status, created_at, completed_at, error_code, current_attempt FROM jobs",
+        );
+
+        const calls = await database.all<TimedCall>("SELECT owner_id, stage, started_at, finished_at, request_id FROM model_call_costs");
+        const packetRows = await database.all<{ status: string }>("SELECT status FROM document_packets");
+
+        const outcomes: OutcomeReport = {
+          jobStatuses: countBy(jobs, (job) => job.status),
+          errorCodes: countBy(jobs.filter((job) => job.error_code), (job) => job.error_code ?? ""),
+          finalAttempts: countBy(jobs.filter((job) => job.status === "completed" || job.status === "failed"), (job) => String(job.current_attempt)),
+          packetStatuses: countBy(packetRows, (packet) => packet.status),
+          modelCallsByStage: countBy(calls, (call) => call.stage),
+        };
 
         const packets = workload.splitting ? await database.all<TimedPacketOutcome>(
           `SELECT p.status, p.created_at, max(j.completed_at) AS completed_at,
@@ -432,21 +492,24 @@ async function runMode({
            GROUP BY p.workspace_id, p.id`,
         ) : null;
 
-        return summarizePersistedTiming({
+        const serverTiming = summarizePersistedTiming({
           jobs, packets,
           jobsPerSubmission: workload.jobsPerSubmission,
           loadStartedAt: load.loadStartedAt,
           loadStoppedAt: load.loadStoppedAt,
           warmupSeconds: settings.warmupSeconds,
         });
+
+        return { serverTiming, stageTiming: summarizeStageTiming(jobs, calls, gatewayRequests, load.acceptedAt), outcomes };
       });
     } finally {
       await timingPool.end();
     }
 
-    const profilePath = join(profileDirectory, "app-cpu.md");
-    const profileMarkdown = settings.cpuProfile ? await readFile(profilePath, "utf8") : "";
+    const cpuProfilePath = join(profileDirectory, "app-cpu.md");
+    const profileMarkdown = settings.cpuProfile ? await readFile(cpuProfilePath, "utf8") : "";
     const observations = load.observations;
+    const { serverTiming, stageTiming, outcomes } = persisted;
 
     return {
       admission: load.admission,
@@ -481,8 +544,12 @@ async function runMode({
         unexpectedResponses: load.unexpectedResponses,
       },
       drainElapsedMs: load.drainElapsedMs,
+      faultsInjected,
       fixture: fixtureIdentity,
       gateway: gatewayReport,
+      outcomes,
+      processor: processorReport(observations, settings, load.loadStartedAt, load.loadStoppedAt),
+      stageTiming,
       loadElapsedMs: load.loadElapsedMs,
       loadStartedAt: load.loadStartedAt,
       loadStoppedAt: load.loadStoppedAt,
@@ -490,7 +557,7 @@ async function runMode({
       observations: observations.length,
       renderer: rendererThroughput(observations.at(-1)?.health),
       profile: {
-        path: settings.cpuProfile ? profilePath : null,
+        path: settings.cpuProfile ? cpuProfilePath : null,
         topFunctions: readTopProfileFunctions(profileMarkdown),
       },
       queue: {
@@ -536,6 +603,7 @@ async function generateLoad({
   workload,
   apiKey,
   app,
+  faultsInjected,
   fixture,
   sessionCookie,
   settings,
@@ -546,12 +614,14 @@ async function generateLoad({
   workload: ReturnType<typeof scenarioWorkload>;
   apiKey: string;
   app: Awaited<ReturnType<typeof startApplication>>;
+  faultsInjected: boolean;
   fixture: Uint8Array;
   sessionCookie: string;
   settings: BenchmarkSettings;
   templateId: string;
   workspaceId: string;
 }): Promise<{
+  acceptedAt: Map<string, number>;
   admission: AdmissionReport;
   accepted: number;
   clientCpuCoreEquivalents: number;
@@ -573,6 +643,7 @@ async function generateLoad({
   const unexpectedResponses: string[] = [];
   const observations: Observation[] = [];
   const terminalJobIds = new Set<string>();
+  const acceptedAt = new Map<string, number>();
 
   const socket = await openLifecycleSocket({
     cookie: sessionCookie,
@@ -666,6 +737,8 @@ async function generateLoad({
         if (!isJsonObject(body)) throw new Error("Submission did not return an object");
         const id = workload.splitting ? body.packet_id : body.job_id;
 
+        if (isString(id) && !workload.splitting) acceptedAt.set(id, receivedAt);
+
         if (!isString(id) && unexpectedResponses.length < 20) {
           unexpectedResponses.push(`submission HTTP 202 returned no ${workload.splitting ? "packet_id" : "job_id"}`);
         }
@@ -698,19 +771,26 @@ async function generateLoad({
   const clientCpuCoreEquivalents = (clientCpu.user + clientCpu.system) / Math.max(1, loadElapsedMs * 1_000);
   const drainStartedAt = Date.now();
   const drainDeadline = drainStartedAt + settings.drainTimeoutSeconds * 1_000;
+  // Injected failures can hold a packet before it has children, so only an idle queue marks the end.
+  const expectedTerminalJobs = faultsInjected ? 0 : accepted * workload.jobsPerSubmission;
 
-  while (Date.now() < drainDeadline && terminalJobIds.size < accepted * workload.jobsPerSubmission) {
+  while (Date.now() < drainDeadline && terminalJobIds.size < expectedTerminalJobs) {
     await Bun.sleep(25);
   }
 
-  await waitForBenchmarkDrain(
-    async () => ({
-      ...(await readHealth(app.origin)).diagnostics.extractionQueue,
-      terminalJobs: terminalJobIds.size,
-    }),
-    accepted * workload.jobsPerSubmission,
-    drainDeadline,
-  );
+  const readDrainProgress = async () => ({
+    ...(await readHealth(app.origin)).diagnostics.extractionQueue,
+    terminalJobs: terminalJobIds.size,
+  });
+
+  await waitForBenchmarkDrain(readDrainProgress, expectedTerminalJobs, drainDeadline);
+
+  // A retry re-enters the queue after its delay, so an idle queue must stay idle for a second.
+  if (faultsInjected) {
+    await Bun.sleep(1_000);
+    await waitForBenchmarkDrain(readDrainProgress, expectedTerminalJobs, drainDeadline);
+  }
+
   const finalHealth = await readHealth(app.origin);
   observations.push({
     appProcess: await sampleProcess(app.process.child.pid),
@@ -722,7 +802,7 @@ async function generateLoad({
   await monitor;
   socket.close();
 
-  if (terminalJobIds.size !== accepted * workload.jobsPerSubmission) {
+  if (!faultsInjected && terminalJobIds.size !== accepted * workload.jobsPerSubmission) {
     unexpectedResponses.push(
       `drain incomplete: ${terminalJobIds.size}/${accepted * workload.jobsPerSubmission} terminal jobs`,
     );
@@ -740,6 +820,7 @@ async function generateLoad({
   const percentile = (fraction: number) => admissionDurations[Math.max(0, Math.ceil(admissionDurations.length * fraction) - 1)] ?? 0;
 
   return {
+    acceptedAt,
     admission: {
       acceptedUploadsPerSecond: measurementAccepted / (settings.durationSeconds - settings.warmupSeconds),
       responseP50Ms: percentile(0.5),
@@ -759,7 +840,7 @@ async function generateLoad({
   };
 }
 
-async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number, installationSecret: string, postgresUrl: URL): Promise<WorkspaceSetup> {
+export async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number, installationSecret: string, postgresUrl: URL): Promise<WorkspaceSetup> {
   await ensureLocalStateDirectories(stateDirectory);
   const pool = createApplicationPostgresPool(postgresUrl, installationSecret, 2);
 
@@ -880,7 +961,7 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
   }
 }
 
-async function createFixture(mode: BenchmarkMode, settings: BenchmarkSettings): Promise<Uint8Array> {
+export async function createFixture(mode: BenchmarkMode, settings: BenchmarkSettings): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
   pdf.setCreationDate(new Date("2026-01-01T00:00:00Z"));
   pdf.setModificationDate(new Date("2026-01-01T00:00:00Z"));
@@ -972,7 +1053,7 @@ function identityForFixture(fixture: Uint8Array, pages: number): FixtureIdentity
   };
 }
 
-async function startGateway(latencyMs: number, answerBytes: number, fieldCount: number): Promise<{
+export async function startGateway(profilePath: string): Promise<{
   flushLogs(directory: string): Promise<void>;
   origin: string;
   stop(): Promise<void>;
@@ -986,48 +1067,42 @@ async function startGateway(latencyMs: number, answerBytes: number, fieldCount: 
   });
 
   const captured = captureChild(
-    Bun.spawn([process.execPath, "--no-env-file", benchmarkPath, "--gateway-child"], {
+    Bun.spawn([process.execPath, "--no-env-file", gatewayPath, "--hostname", "127.0.0.1", "--port", "0", "--profile", profilePath], {
       cwd: backendDirectory,
-      env: minimalEnvironment({
-        LOOPBACK_GATEWAY_LATENCY_MS: String(latencyMs),
-        LOOPBACK_GATEWAY_ANSWER_BYTES: String(answerBytes),
-        LOOPBACK_GATEWAY_RESULT_FIELDS: String(fieldCount),
-        LOOPBACK_GATEWAY_TOKEN: gatewayToken,
-      }),
+      env: minimalEnvironment({ SIMULATED_GATEWAY_TOKEN: gatewayToken }),
       stderr: "pipe",
       stdout: "pipe",
     }),
     (line) => {
-      const prefix = "LOOPBACK_GATEWAY_READY ";
-
-      if (!line.startsWith(prefix)) return;
+      if (!line.startsWith(gatewayReadyPrefix)) return;
 
       try {
-        const payload = parseJson(line.slice(prefix.length));
+        const payload = parseJson(line.slice(gatewayReadyPrefix.length));
 
         if (!isJsonObject(payload)) throw new Error("Invalid child readiness message");
         const origin = String(payload.origin || "");
         assertLoopbackOrigin(origin);
         readyResolve(origin);
       } catch (error) {
-        readyReject(new Error(`Invalid loopback Gateway ready event: ${errorMessage(error)}`));
+        readyReject(new Error(`Invalid simulated Gateway ready event: ${errorMessage(error)}`));
       }
     },
   );
 
   const origin = await Promise.race([
     ready,
-    captured.child.exited.then((code) => {
-      throw new Error(`Loopback Gateway exited with code ${code} before readiness`);
+    captured.child.exited.then(async (code) => {
+      await captured.streamsDone;
+      throw new Error(`Simulated Gateway exited with code ${code} before readiness: ${captured.output().stderr}`);
     }),
-    timeout(10_000, "Loopback Gateway did not become ready"),
+    timeout(10_000, "Simulated Gateway did not become ready"),
   ]);
 
   return {
     flushLogs: (directory) => flushChildLogs(captured, directory, "gateway"),
     origin,
     stop: async () => {
-      await fetch(`${origin}/__benchmark/shutdown`, { method: "POST" }).catch(() => undefined);
+      await gatewayFetch(origin, "/__benchmark/shutdown", { method: "POST" }).catch(() => undefined);
       await stopCapturedChild(captured, 10_000, false);
     },
   };
@@ -1078,14 +1153,14 @@ async function startApplication({
     GO_PDF_WORKER_DOCUMENTS: process.env.GO_PDF_WORKER_DOCUMENTS ?? "128",
     GO_PDF_WORKERS: process.env.GO_PDF_WORKERS ?? "6",
     GO_PDF_PREPARATION_WORKERS: process.env.GO_PDF_PREPARATION_WORKERS ?? "4",
-    GO_MODEL_CONCURRENCY: process.env.GO_MODEL_CONCURRENCY ?? String(settings.runnerConcurrency),
+    GO_MODEL_CONCURRENCY: String(settings.modelConcurrency),
     DOCUMENT_EXTRACTION_ASSETS_DIR: resolve(repositoryRoot, "frontend", "dist"),
     DOCUMENT_EXTRACTION_STATE_DIR: stateDirectory,
     EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
     EXTRACTION_MAX_BUFFERED: String(Math.max(1_000, settings.backlog * 2)),
     EXTRACTION_MAX_CONCURRENCY: String(settings.runnerConcurrency),
     EXTRACTION_MAX_CONCURRENCY_LIMIT: String(settings.runnerConcurrency),
-    EXTRACTION_RETRY_DELAY_MS: "100",
+    EXTRACTION_RETRY_DELAY_MS: String(settings.retryDelayMs),
     FAILED_SOURCE_RETENTION_MS: "0",
     LOCAL_CPU_LIMIT_RATIO: "1",
     LOCAL_DISK_RESERVE_BYTES: "0",
@@ -1155,7 +1230,7 @@ async function startApplication({
   };
 }
 
-function captureChild(
+export function captureChild(
   child: Bun.Subprocess<"ignore", "pipe", "pipe">,
   onStdoutLine: (line: string) => void,
 ): CapturedChild {
@@ -1216,7 +1291,7 @@ async function captureStream(
   }
 }
 
-async function stopCapturedChild(process: CapturedChild, timeoutMs: number, sendSignal = true): Promise<void> {
+export async function stopCapturedChild(process: CapturedChild, timeoutMs: number, sendSignal = true): Promise<void> {
   if (sendSignal) process.child.kill("SIGTERM");
 
   const code = await Promise.race([
@@ -1320,7 +1395,8 @@ async function openLifecycleSocket({
       for (const event of payload.events) {
         const job = isJsonObject(event) && event.type === "extraction_job_lifecycle" ? event.job : null;
 
-        if (isJsonObject(job) && isString(job.job_id) && (job.status === "completed" || job.status === "failed")) {
+        // A routing hold waits for a person, so the benchmark treats it as an end state.
+        if (isJsonObject(job) && isString(job.job_id) && (job.status === "completed" || job.status === "failed" || job.status === "awaiting_template")) {
           onTerminalJob(job.job_id);
         }
       }
@@ -1342,7 +1418,7 @@ async function openLifecycleSocket({
   };
 }
 
-async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> {
+export async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError = "not attempted";
 
@@ -1361,8 +1437,25 @@ async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> 
   throw new Error(`Application did not become healthy: ${lastError}`);
 }
 
-async function readGatewayReport(origin: string): Promise<GatewayReport> {
-  const response = await fetch(`${origin}/__benchmark/report`);
+function gatewayFetch(origin: string, path: string, init: RequestInit = {}): Promise<Response> {
+  return fetch(new URL(path, origin), { ...init, headers: { authorization: `Bearer ${gatewayToken}` } });
+}
+
+async function readGatewayRequests(origin: string): Promise<GatewayRequestRecord[]> {
+  const response = await gatewayFetch(origin, "/__benchmark/requests");
+
+  if (!response.ok) throw new Error(`Gateway request log returned HTTP ${response.status}`);
+  const body = parseJson(await response.text());
+
+  if (!isJsonObject(body) || !Array.isArray(body.requests) || !body.requests.every(isGatewayRequestRecord)) {
+    throw new Error("Invalid gateway request log");
+  }
+
+  return body.requests;
+}
+
+export async function readGatewayReport(origin: string): Promise<GatewayReport> {
+  const response = await gatewayFetch(origin, "/__benchmark/report");
 
   if (!response.ok) throw new Error(`Gateway report returned HTTP ${response.status}`);
 
@@ -1433,7 +1526,10 @@ async function waitForWorkingSourceCleanup(
   while (performance.now() - started < timeoutMs) {
     const outcome = await workspace.transaction(async (database) => {
       const row = await database.get<{ pending: number; cleaned: number }>(`SELECT
-        ((SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)) +
+        ((SELECT COUNT(*) FROM source_files WHERE deleted_at IS NULL AND (retained = 0 OR retained_key IS NOT NULL)
+            -- Held work keeps its Source until a person acts on it.
+            AND job_id NOT IN (SELECT id FROM jobs WHERE status = 'awaiting_template')
+            AND job_id NOT IN (SELECT id FROM document_packets WHERE status = 'awaiting_review')) +
          (SELECT COUNT(*) FROM source_file_deletion_intents))::integer AS pending,
         (SELECT COUNT(*)::integer FROM source_files WHERE deleted_at > $1 AND deleted_at <= $2) AS cleaned`,
         warmupEnds, loadEnds,
@@ -1493,7 +1589,7 @@ export function summarizePersistedTiming({
 }
 
 export function resultFailures(
-  result: Pick<ModeResult, "accepted" | "scenario" | "jobsPerSubmission" | "serverTiming" | "gateway" | "client">,
+  result: Pick<ModeResult, "accepted" | "scenario" | "jobsPerSubmission" | "serverTiming" | "gateway" | "client" | "faultsInjected">,
 ): string[] {
   const failures: string[] = [];
   const expected = result.accepted * result.jobsPerSubmission;
@@ -1501,20 +1597,23 @@ export function resultFailures(
 
   if (result.accepted === 0) failures.push("No uploads were accepted");
 
-  if (result.serverTiming.submissions.completed !== result.accepted) failures.push("Not all uploads completed");
+  // Injected faults make failed Documents and retried calls a measured outcome, reported separately.
+  if (!result.faultsInjected) {
+    if (result.serverTiming.submissions.completed !== result.accepted) failures.push("Not all uploads completed");
 
-  if (result.serverTiming.completed !== expected || result.serverTiming.failed > 0 || result.serverTiming.other > 0)
-    failures.push("Unexpected extraction job outcomes");
+    if (result.serverTiming.completed !== expected || result.serverTiming.failed > 0 || result.serverTiming.other > 0)
+      failures.push("Unexpected extraction job outcomes");
 
-  const expectedCalls = {
-    extraction: expected,
-    classification: workload.automatic ? expected : 0,
-    splitting: workload.splitting ? result.accepted : 0,
-  };
+    const expectedCalls = {
+      extraction: expected,
+      classification: workload.automatic ? expected : 0,
+      splitting: workload.splitting ? result.accepted : 0,
+    };
 
-  for (const stage of ["extraction", "classification", "splitting"] as const) {
-    if (result.gateway.requestsByStage[stage] !== expectedCalls[stage])
-      failures.push(`Unexpected ${stage} call count: ${result.gateway.requestsByStage[stage]}/${expectedCalls[stage]}`);
+    for (const stage of ["extraction", "classification", "splitting"] as const) {
+      if (result.gateway.requestsByStage[stage] !== expectedCalls[stage])
+        failures.push(`Unexpected ${stage} call count: ${result.gateway.requestsByStage[stage]}/${expectedCalls[stage]}`);
+    }
   }
 
   if (result.gateway.invalidRequests > 0) failures.push("Unrecognized simulated model requests");
@@ -1566,7 +1665,7 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
       return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupsPerSecond)} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
     }),
     "",
-    `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. Each model call delays ${evidence.settings.gatewayLatencyMs} ms. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
+    `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. The provider profile \`${evidence.settings.providerProfilePath}\` sets latency, response shape and faults; its resolved copy is saved with each scenario. GO_MODEL_CONCURRENCY was ${evidence.settings.modelConcurrency}. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
     "",
     "## Impact relative to explicit template without splitting",
     "",
@@ -1593,6 +1692,25 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
 
       return `| ${result.mode} / ${result.scenario} | ${rateChange} | ${latencyChange} | ${calls.extraction} / ${calls.classification} / ${calls.splitting} | ${failures.length ? failures.join("; ") : "PASS"} |`;
     }),
+    "",
+    "## Stage timing",
+    "",
+    "Per completed job, from persisted acceptance, model-call receipt and completion timestamps joined with the simulated provider's request log. Each cell is p50 / p95 ms; share is the stage's mean as a fraction of mean end-to-end time. Provider wait and response body are imposed by the profile.",
+    "",
+    ...evidence.results.flatMap((result) => stageTimingLines(result)),
+    "## Provider and Document outcomes",
+    "",
+    "| Mode / scenario | Provider responses | Job statuses | Error codes | Final attempt | Packets | Model calls |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
+    ...evidence.results.map((result) => [
+      `| ${result.mode} / ${result.scenario}`,
+      formatCounts(result.gateway.outcomes),
+      formatCounts(result.outcomes.jobStatuses),
+      formatCounts(result.outcomes.errorCodes),
+      formatCounts(result.outcomes.finalAttempts),
+      formatCounts(result.outcomes.packetStatuses),
+      `${formatCounts(result.outcomes.modelCallsByStage)} |`,
+    ].join(" | ")),
     "",
     "## Bottleneck signals",
     "",
@@ -1622,7 +1740,7 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
     evidence.command,
     "```",
     "",
-    "Useful controls: `LOOPBACK_BENCH_SCENARIOS`, `LOOPBACK_BENCH_GATEWAY_LATENCY_MS`, `LOOPBACK_BENCH_DURATION_SECONDS`, `LOOPBACK_BENCH_MODES`, `LOOPBACK_BENCH_RUNNER_CONCURRENCY`, `LOOPBACK_BENCH_SUBMITTERS`, `LOOPBACK_BENCH_BACKLOG`, `LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES`, `LOOPBACK_BENCH_RENDER_PAGES`, and `LOOPBACK_BENCH_FIXTURE` (`vector` or `scan`).",
+    "Useful controls: `LOOPBACK_BENCH_PROVIDER_PROFILE`, `LOOPBACK_BENCH_MODEL_CONCURRENCY`, `LOOPBACK_BENCH_RETRY_DELAY_MS`, `LOOPBACK_BENCH_SCENARIOS`, `LOOPBACK_BENCH_GATEWAY_LATENCY_MS`, `LOOPBACK_BENCH_DURATION_SECONDS`, `LOOPBACK_BENCH_MODES`, `LOOPBACK_BENCH_RUNNER_CONCURRENCY`, `LOOPBACK_BENCH_SUBMITTERS`, `LOOPBACK_BENCH_BACKLOG`, `LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES`, `LOOPBACK_BENCH_RENDER_PAGES`, and `LOOPBACK_BENCH_FIXTURE` (`vector` or `scan`).",
     "",
     `Raw logs, isolated state, fixtures, profiles, and JSON evidence: \`${runDirectory}\``,
   ];
@@ -1689,7 +1807,43 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
     );
   } else {
     findings.push(
-      `the fake Gateway used ${formatNumber(result.gateway.cpuCoreEquivalents)} core-equivalents and had no imposed concurrency ceiling; the configured simulated response delay still applies.`,
+      `the fake Gateway used ${formatNumber(result.gateway.cpuCoreEquivalents)} core-equivalents; its profile, not its CPU, set provider time.`,
+    );
+  }
+
+  const { processor } = result;
+
+  if (processor.modelSlotsSaturated >= 0.5) {
+    findings.push(
+      `every GO_MODEL_CONCURRENCY slot (${processor.modelConcurrency}) was taken in ${formatPercent(processor.modelSlotsSaturated)} of steady samples, so throughput is capped near ${processor.modelConcurrency} divided by the mean provider call time. Raise LOOPBACK_BENCH_MODEL_CONCURRENCY before attributing this limit to local processing.`,
+    );
+  } else {
+    findings.push(
+      `model calls in flight averaged ${formatNumber(processor.meanModelInFlight)} (peak ${processor.peakModelInFlight}) of ${processor.modelConcurrency} GO_MODEL_CONCURRENCY slots; the provider semaphore was not the limit.`,
+    );
+  }
+
+  // Failed Documents also hold permits, so the per-job figure is only meaningful without injected failures.
+  const rate = result.faultsInjected ? 0 : result.serverTiming.measurementJobsPerSecond;
+  const perJob = (jobs: number) => rate > 0 ? `; by Little's law about ${formatNumber(jobs / rate)} s per job` : "";
+
+  if (processor.permitsSaturated >= 0.5) {
+    findings.push(
+      `every local processing permit was held in ${formatPercent(processor.permitsSaturated)} of steady samples (mean ${formatNumber(processor.meanPermitsHeld)}${perJob(processor.meanPermitsHeld)}).${result.faultsInjected ? "" : " Local work, not the provider, limited throughput."}`,
+    );
+  }
+
+  findings.push(
+    `on average ${formatNumber(processor.meanJobsOutsideProviderCalls)} jobs were inside the Go processor outside a provider call${perJob(processor.meanJobsOutsideProviderCalls)}.`,
+  );
+
+  const throttled = result.gateway.outcomes.rateLimited + result.gateway.outcomes.capacityRejected;
+
+  if (throttled > 0) {
+    const failed = result.outcomes.jobStatuses.failed ?? 0;
+
+    findings.push(
+      `the provider answered 429 ${throttled} times out of ${result.gateway.requests} requests. ${failed} Documents failed permanently (${formatCounts(result.outcomes.errorCodes)}); nothing in the processor lowers provider concurrency after a 429.`,
     );
   }
 
@@ -1700,6 +1854,64 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
   }
 
   return findings;
+}
+
+function stageTimingLines(result: ModeResult): string[] {
+  const timing = result.stageTiming;
+  const cell = (summary: StageTimingReport["endToEnd"]) => `${formatNumber(summary.p50Ms)} / ${formatNumber(summary.p95Ms)}`;
+
+  return [
+    `### ${result.mode}/${result.scenario}`,
+    "",
+    `${timing.jobs} completed jobs, ${timing.calls} model calls (${timing.unmatchedCalls} without a provider record). Dominant stage: ${timing.dominantStage ?? "n/a"}; dominant local stage: ${timing.dominantLocalStage ?? "n/a"}.`,
+    "",
+    "| Stage | p50 / p95 ms | Mean share | Jobs with stage |",
+    "| --- | ---: | ---: | ---: |",
+    ...timingStages.map((stage) => {
+      const summary = timing.stages[stage];
+
+      return `| ${stage} | ${cell(summary)} | ${formatPercent(summary.shareOfEndToEnd)} | ${summary.jobsWithStage} |`;
+    }),
+    `| end to end | ${cell(timing.endToEnd)} | 100.00% | ${timing.jobs} |`,
+    `| end to end minus provider | ${cell(timing.endToEndMinusProvider)} | ${formatPercent(timing.endToEndMinusProvider.shareOfEndToEnd)} | ${timing.jobs} |`,
+    "",
+  ];
+}
+
+function processorReport(observations: Observation[], settings: BenchmarkSettings, loadStartedAt: string, loadStoppedAt: string): ProcessorReport {
+  const steadyFrom = Date.parse(loadStartedAt) + settings.warmupSeconds * 1_000;
+  const steady = observations.filter((sample) => Date.parse(sample.at) >= steadyFrom && sample.at <= loadStoppedAt);
+  const inFlight = steady.map((sample) => sample.health.diagnostics.goProcessor?.model_in_flight ?? 0);
+  const average = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+
+  return {
+    modelConcurrency: settings.modelConcurrency,
+    peakModelInFlight: max(observations.map((sample) => sample.health.diagnostics.goProcessor?.model_in_flight ?? 0)),
+    meanModelInFlight: average(inFlight),
+    modelSlotsSaturated: inFlight.length ? inFlight.filter((value) => value >= settings.modelConcurrency).length / inFlight.length : 0,
+    peakUploading: max(observations.map((sample) => sample.health.diagnostics.goProcessor?.uploading ?? 0)),
+    meanPending: average(steady.map((sample) => sample.health.diagnostics.extractionQueue.pending)),
+    meanPermitsHeld: average(steady.map((sample) => sample.health.diagnostics.extractionQueue.active)),
+    permitsSaturated: steady.length
+      ? steady.filter(({ health }) => health.diagnostics.extractionQueue.active >= health.diagnostics.extractionQueue.maxConcurrent).length / steady.length
+      : 0,
+    meanJobsOutsideProviderCalls: average(steady.map(({ health }) =>
+      Math.max(0, (health.diagnostics.goProcessor?.active ?? 0) - (health.diagnostics.goProcessor?.model_in_flight ?? 0)))),
+  };
+}
+
+function countBy<T>(rows: T[], key: (row: T) => string) {
+  const counts = new Map<string, number>();
+
+  for (const row of rows) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
+
+  return Object.fromEntries(counts);
+}
+
+function formatCounts(counts: Record<string, number>): string {
+  const entries = Object.entries(counts).filter(([, count]) => count > 0);
+
+  return entries.length ? entries.map(([name, count]) => `${name} ${count}`).join(", ") : "none";
 }
 
 function readTopProfileFunctions(markdown: string): string[] {
@@ -1717,7 +1929,7 @@ function readTopProfileFunctions(markdown: string): string[] {
     );
 }
 
-function readSettings(): BenchmarkSettings {
+export function readSettings(): BenchmarkSettings {
   const memoryLimitRatio = Number(process.env.LOOPBACK_BENCH_MEMORY_LIMIT_RATIO ?? "0.25");
 
   if (!Number.isFinite(memoryLimitRatio) || memoryLimitRatio <= 0 || memoryLimitRatio > 1)
@@ -1753,6 +1965,27 @@ function readSettings(): BenchmarkSettings {
     throw new Error(`LOOPBACK_BENCH_SCENARIOS must contain unique values from ${benchmarkScenarios.join(",")}`);
   }
 
+  const providerProfilePath = process.env.LOOPBACK_BENCH_PROVIDER_PROFILE
+    ? resolve(repositoryRoot, process.env.LOOPBACK_BENCH_PROVIDER_PROFILE)
+    : defaultProviderProfilePath;
+
+  const gatewayLatencyMs = optionalInteger(process.env.LOOPBACK_BENCH_GATEWAY_LATENCY_MS, 0, "LOOPBACK_BENCH_GATEWAY_LATENCY_MS");
+  const resultFields = optionalInteger(process.env.LOOPBACK_BENCH_RESULT_FIELDS, 1, "LOOPBACK_BENCH_RESULT_FIELDS");
+  const responseAnswerBytes = optionalInteger(process.env.LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES, 0, "LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES");
+
+  const providerProfile = withOverrides(parseProviderProfile(readFileSync(providerProfilePath, "utf8")), {
+    gatewayLatencyMs, resultFields, responseAnswerBytes,
+  });
+
+  // The production default is 96. Kept below expected throughput x provider latency, it is the ceiling being measured.
+  const modelConcurrency = positiveInteger(
+    process.env.LOOPBACK_BENCH_MODEL_CONCURRENCY || process.env.GO_MODEL_CONCURRENCY,
+    512,
+    "LOOPBACK_BENCH_MODEL_CONCURRENCY",
+  );
+
+  if (modelConcurrency > 4_096) throw new Error("LOOPBACK_BENCH_MODEL_CONCURRENCY must be at most 4096");
+
   return {
     cpuProfile: process.env.LOOPBACK_BENCH_CPU_PROFILE === "true",
     keepOriginals: process.env.LOOPBACK_BENCH_KEEP_ORIGINALS === "true",
@@ -1763,20 +1996,21 @@ function readSettings(): BenchmarkSettings {
       "LOOPBACK_BENCH_PREPARATION_MAX_BYTES",
     ),
     scenarios,
-    backlog: positiveInteger(process.env.LOOPBACK_BENCH_BACKLOG, runnerConcurrency * 4, "LOOPBACK_BENCH_BACKLOG"),
+    // Uploads in flight also cap throughput at backlog / end-to-end time, so keep it above the provider slots.
+    backlog: positiveInteger(process.env.LOOPBACK_BENCH_BACKLOG, Math.max(runnerConcurrency * 4, modelConcurrency * 2), "LOOPBACK_BENCH_BACKLOG"),
     drainTimeoutSeconds: positiveInteger(
       process.env.LOOPBACK_BENCH_DRAIN_TIMEOUT_SECONDS,
       180,
       "LOOPBACK_BENCH_DRAIN_TIMEOUT_SECONDS",
     ),
     durationSeconds,
-    gatewayLatencyMs: nonNegativeInteger(
-      process.env.LOOPBACK_BENCH_GATEWAY_LATENCY_MS,
-      0,
-      "LOOPBACK_BENCH_GATEWAY_LATENCY_MS",
-    ),
-    resultFields: positiveInteger(process.env.LOOPBACK_BENCH_RESULT_FIELDS, 1, "LOOPBACK_BENCH_RESULT_FIELDS"),
-    responseAnswerBytes: nonNegativeInteger(process.env.LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES, 0, "LOOPBACK_BENCH_RESPONSE_ANSWER_BYTES"),
+    gatewayLatencyMs,
+    resultFields,
+    responseAnswerBytes,
+    providerProfilePath,
+    providerProfile,
+    modelConcurrency,
+    retryDelayMs: positiveInteger(process.env.LOOPBACK_BENCH_RETRY_DELAY_MS, 1_000, "LOOPBACK_BENCH_RETRY_DELAY_MS"),
     inlinePayloadBytes: nonNegativeInteger(
       process.env.LOOPBACK_BENCH_INLINE_PAYLOAD_BYTES,
       1024 * 1024,
@@ -1800,6 +2034,39 @@ function readSettings(): BenchmarkSettings {
       ),
     ),
   };
+}
+
+/** The older fixed-latency settings still work: a fixed latency replaces the whole latency model. */
+function withOverrides(profile: ProviderProfile, overrides: {
+  gatewayLatencyMs: number | null;
+  resultFields: number | null;
+  responseAnswerBytes: number | null;
+}): ProviderProfile {
+  const { gatewayLatencyMs, resultFields, responseAnswerBytes } = overrides;
+
+  return {
+    ...profile,
+    latency: gatewayLatencyMs === null ? profile.latency : {
+      ...profile.latency,
+      baseMs: gatewayLatencyMs,
+      perPromptTokenMs: 0,
+      perCompletionTokenMs: 0,
+      sigma: 0,
+      concurrencySlowdownPerRequest: 0,
+      tail: { probability: 0, multiplier: 1 },
+    },
+    response: {
+      ...profile.response,
+      fields: resultFields ?? profile.response.fields,
+      answerBytes: responseAnswerBytes ?? profile.response.answerBytes,
+    },
+  };
+}
+
+function optionalInteger(value: string | undefined, minimum: number, name: string): number | null {
+  if (!value) return null;
+
+  return minimum === 0 ? nonNegativeInteger(value, 0, name) : positiveInteger(value, minimum, name);
 }
 
 function benchmarkFixture(value: string | undefined): BenchmarkSettings["fixture"] {
@@ -1891,116 +2158,7 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-async function runGatewayChild(): Promise<void> {
-  const latencyMs = nonNegativeInteger(process.env.LOOPBACK_GATEWAY_LATENCY_MS, 0, "LOOPBACK_GATEWAY_LATENCY_MS");
-
-  const answerBytes = nonNegativeInteger(process.env.LOOPBACK_GATEWAY_ANSWER_BYTES, 0, "LOOPBACK_GATEWAY_ANSWER_BYTES");
-
-  const fieldCount = positiveInteger(process.env.LOOPBACK_GATEWAY_RESULT_FIELDS, 1, "LOOPBACK_GATEWAY_RESULT_FIELDS");
-
-  if (fieldCount > 128) throw new Error("Benchmark field count exceeds 128");
-
-  if (answerBytes > 1024 * 1024) throw new Error("Benchmark answer exceeds 1 MiB");
-
-  const expectedToken = process.env.LOOPBACK_GATEWAY_TOKEN || gatewayToken;
-  const startedAt = performance.now();
-  const cpuStartedAt = process.cpuUsage();
-  let active = 0;
-  let bytesReceived = 0;
-  let peakActive = 0;
-  let peakRssBytes = process.memoryUsage.rss();
-  let requests = 0;
-  let invalidRequests = 0;
-  const requestsByStage: Record<ModelStage, number> = { extraction: 0, classification: 0, splitting: 0 };
-
-  const report = (): GatewayReport => {
-    const elapsedMs = Math.max(1, performance.now() - startedAt);
-    const cpu = process.cpuUsage(cpuStartedAt);
-
-    return {
-      active,
-      bytesReceived,
-      cpuCoreEquivalents: (cpu.user + cpu.system) / (elapsedMs * 1_000),
-      cpuSystemMs: cpu.system / 1_000,
-      cpuUserMs: cpu.user / 1_000,
-      elapsedMs,
-      peakActive,
-      peakRssBytes,
-      requests,
-      requestsByStage: { ...requestsByStage },
-      invalidRequests,
-    };
-  };
-
-  const stop = () => {
-    void server.stop(true).finally(() => process.exit(0));
-  };
-
-  const server = Bun.serve({
-    fetch: async (request) => {
-      const url = new URL(request.url);
-
-      if (request.method === "GET" && url.pathname === "/__benchmark/report") {
-        return Response.json(report());
-      }
-
-      if (request.method === "POST" && url.pathname === "/__benchmark/shutdown") {
-        setTimeout(stop, 10);
-
-        return Response.json({ ok: true });
-      }
-
-      if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
-        return Response.json({ error: { message: "Not found" } }, { status: 404 });
-      }
-
-      if (request.headers.get("authorization") !== `Bearer ${expectedToken}`) {
-        return Response.json({ error: { message: "Unauthorized" } }, { status: 401 });
-      }
-
-      active += 1;
-      peakActive = Math.max(peakActive, active);
-      peakRssBytes = Math.max(peakRssBytes, process.memoryUsage.rss());
-
-      try {
-        const body = await request.arrayBuffer();
-        bytesReceived += body.byteLength;
-        requests += 1;
-        const simulated = simulateModelResponse(JSON.parse(new TextDecoder().decode(body)), answerBytes, fieldCount);
-        requestsByStage[simulated.stage] += 1;
-
-        if (latencyMs > 0) await Bun.sleep(latencyMs);
-
-        return Response.json({
-          choices: [{ message: { content: simulated.content, role: "assistant" } }],
-          created: Math.floor(Date.now() / 1_000),
-          id: `loopback-${requests}`,
-          model: benchmarkModelName,
-          object: "chat.completion",
-        });
-      } catch (error) {
-        invalidRequests += 1;
-
-        return Response.json({ error: { message: errorMessage(error) } }, { status: 400 });
-      } finally {
-        active -= 1;
-        peakRssBytes = Math.max(peakRssBytes, process.memoryUsage.rss());
-      }
-    },
-    hostname: "127.0.0.1",
-    port: 0,
-  });
-
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  console.log(`LOOPBACK_GATEWAY_READY ${JSON.stringify({ origin: `http://127.0.0.1:${server.port}` })}`);
-}
-
-if (process.argv.includes("--gateway-child")) {
-  await runGatewayChild();
-} else if (import.meta.main) {
-  await runCoordinator();
-}
+if (import.meta.main) await runCoordinator();
 
 /** Validate every field consumed across the benchmark process boundary. */
 function isHealthSnapshot(value: JsonValue | undefined): value is HealthSnapshot {
@@ -2036,27 +2194,6 @@ function isHealthSnapshot(value: JsonValue | undefined): value is HealthSnapshot
     isNumber(value.diagnostics.resources.permits.initial) &&
     isNumber(value.diagnostics.resources.permits.maximum) &&
     isBoolean(value.ok)
-  );
-}
-
-/** Validate every field consumed across the benchmark process boundary. */
-function isGatewayReport(value: JsonValue | undefined): value is GatewayReport {
-  return (
-    isJsonObject(value) &&
-    isNumber(value.active) &&
-    isNumber(value.bytesReceived) &&
-    isNumber(value.cpuCoreEquivalents) &&
-    isNumber(value.cpuSystemMs) &&
-    isNumber(value.cpuUserMs) &&
-    isNumber(value.elapsedMs) &&
-    isNumber(value.peakActive) &&
-    isNumber(value.peakRssBytes) &&
-    isNumber(value.requests) &&
-    isJsonObject(value.requestsByStage) &&
-    isNumber(value.requestsByStage.extraction) &&
-    isNumber(value.requestsByStage.classification) &&
-    isNumber(value.requestsByStage.splitting) &&
-    isNumber(value.invalidRequests)
   );
 }
 
