@@ -270,3 +270,34 @@ After the upgrade, `config.env` was byte-identical, so both generated secrets we
 Both installations and the fake gateway were stopped, and their directories and the export were removed. No process, listener or LaunchAgent remained. The host's own installation, its PostgreSQL and RustFS, and the repository's `.local/` were not touched.
 
 These checks used noninteractive defaults on an existing macOS host, not a fresh machine. They did not qualify published downloads on Linux, new macOS or Linux machines, multi-machine joins or a rolling upgrade across machines. They also excluded restoring the export, documents or extraction through a real model, live systemd and AWS deployments, Google sign-in and real email delivery. The container images were checked only by the release workflow.
+
+## v3.3.0 release qualification (2026-12-19)
+
+[v3.3.0](https://github.com/AlexWhitehouse/local-document-extraction/releases/tag/v3.3.0) was published at 2026-12-19T15:42:28Z from `0ebfca3755fba88beea0f45632eea9883a39fa41`, the merge commit of [#168](https://github.com/AlexWhitehouse/local-document-extraction/pull/168). [Release workflow 50505555166](https://github.com/AlexWhitehouse/local-document-extraction/actions/runs/50505555166) passed for that exact commit on attempt 1 with Bun 1.5.0. Every job passed or was skipped as configured.
+
+| Target | Runner | Quality, tests and build | Installation and upgrade |
+| --- | --- | --- | --- |
+| Linux x64 | GitHub-hosted `ubuntu-24.04` | Passed | Passed |
+| Linux arm64 | GitHub-hosted `ubuntu-24.04-arm` | Passed | Passed |
+| macOS arm64 | Self-hosted `AlexsMacStudio-2` (quality), `AlexsMacStudio` (installation) | Passed | Passed |
+
+Managed installation on glibc 2.36 passed in a `debian:12-slim` container on both Ubuntu 24.04 x64 and arm64 runners. Go document processing, the built SPA Chromium journey, the complete-history secret scan, packaging and `CI result` passed. Both container images were built and verified natively on amd64 and arm64, then the multi-architecture image and the release were published. The worker benchmark, randomized backend lane and documentation lint were skipped as configured.
+
+The v3.3.0 tag was first pushed on `598ceee0`. [Release workflow 50493706364](https://github.com/AlexWhitehouse/local-document-extraction/actions/runs/50493706364) failed the macOS arm64 quality job on `AlexsMacStudio` on attempts 1 and 2, so nothing was published.
+
+- **Attempt 1.** The `installationObjectTransfer` test "an object stream that runs past the stored size fails export and move" left a stray temporary file. The cause was a lazy-open race in `writeTransferObject`, present since before v3.2.0.
+- **Attempt 2.** The same race recurred. `postgresDocumentPackets` packet materialization also saw a contended cost-projection advisory lock, which is shared across parallel test schemas.
+
+PR #168 fixed both. The unpublished tag was deleted and recreated on `0ebfca37`, with no release notes change.
+
+All published assets downloaded without GitHub authentication. `document-extraction.tar.gz` matched `document-extraction.tar.gz.sha256` (`b47835fae195fc0ee0b443fc7289979cd391b1945f2a388dbfcb63c79c7002b3`). Its `release.json` identified v3.3.0, revision `0ebfca37`, no uncommitted changes, PostgreSQL major 19 and previous release v3.2.0 (`b62f1e1d`). The published installer matched the copy inside the archive. All 15 PostgreSQL and RustFS archives matched `managed-service-checksums.json` inside the archive. The 18 asset names are the same as v3.2.0's.
+
+The exact README installation command installed v3.3.0 on the existing macOS 27.0 arm64 host. It used empty isolated XDG directories with spaces, port 18787 and a PATH without Bun. The installer downloaded Bun 1.5.0, created managed PostgreSQL and RustFS, and verified the installation. `status` reported schema release v3.3.0 and one registered v3.3.0 machine. The schema had migrations 52–54. `/v1/ready` was ready. `/v1/health` reported Bun 1.5.0, `diagnostics.runtime.codeGenerationFromStrings: "strict"` and the new model concurrency ceiling of 2048. The server ran with `--disallow-code-generation-from-strings=strict`. The SPA, its assets and deep routes loaded, and an unknown `/v1/` route returned JSON 404. `doctor`, PDFium, owner-only configuration and state permissions, stop and restart passed.
+
+A separate installation used the published v3.2.0 installer with `--version v3.2.0` on port 18788. It created a verified local account through the captured mail link, renamed the Workspace, issued a Workspace API key, saved a Template through that key and saved a synthetic model credential. The credential pointed at a local fake gateway, and a gateway test confirmed it decrypted. An encrypted `document-extraction export` wrote an owner-only `.dxa` without echoing the passphrase. `document-extraction update v3.3.0` refused to run while the application was running. After `stop`, it wrote a pre-migration backup and applied migrations 52–54. `status` reported schema release v3.3.0, also supporting v3.2.0, with the machine on v3.3.0.
+
+After the upgrade, `config.env` was byte-identical, so both generated secrets were preserved. The pre-upgrade browser session, password sign-in, Workspace name and API key worked. The Template was listed with its fields and tags. The gateway test sent the original synthetic credential, so it still decrypted. A one-page PDF submitted through the API key with the Template completed on v3.3.0 with the fake gateway's answers. An earlier submission failed only because the fake gateway answered the extraction request with plain text. The fake gateway was corrected before the resubmission. Health reported `strict`, and the SPA, `doctor` and PDFium passed.
+
+Both installations and the fake gateway were stopped, and their directories, socket aliases and the export were removed. No process, listener or LaunchAgent remained. The host's own installation, its PostgreSQL and RustFS, and the repository's `.local/` were not touched.
+
+These checks used noninteractive defaults on an existing macOS host, not a fresh machine. They did not qualify published downloads on Linux, new macOS or Linux machines, multi-machine joins or a rolling upgrade across machines. They also excluded restoring the export, the adaptive rate limit against a provider that returns 429s, extraction through a real model, live systemd and AWS deployments, Google sign-in and real email delivery. The container images were checked only by the release workflow.
