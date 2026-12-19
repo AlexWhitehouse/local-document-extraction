@@ -196,7 +196,7 @@ async function point(hosts: string[], extraRttMs: number) {
 
     const response = await fetch(origin + "/v1/workspaces/" + workspace.workspaceId + "/model-configuration", {
       method: "PUT",
-      headers: { cookie: workspace.sessionCookie, origin, "content-type": "application/json", "if-none-match": "*" },
+      headers: { cookie: workspace.sessionCookie, origin: `http://127.0.0.1:${new URL(origin).port}`, "content-type": "application/json", "if-none-match": "*" },
       body: JSON.stringify({
         gateway_url: gateway + "/v1/",
         model_name: benchmarkModelName,

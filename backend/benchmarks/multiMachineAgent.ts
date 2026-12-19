@@ -117,6 +117,8 @@ async function app({ id, service, workers, modelConcurrency, extraRttMs, port }:
           DOCUMENT_EXTRACTION_LISTEN_ADDRESS: host,
           DOCUMENT_EXTRACTION_MACHINE_ADDRESS: host,
           DOCUMENT_EXTRACTION_MACHINE_ID: id,
+          // Stands in for the HTTPS load-balancer origin; MCP accepts plain HTTP only on loopback.
+          BETTER_AUTH_URL: `http://127.0.0.1:${port}`,
           DOCUMENT_EXTRACTION_STATE_DIR: directory,
           DOCUMENT_EXTRACTION_POSTGRES_URL: url.href,
           DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX: "6",
@@ -158,10 +160,9 @@ async function app({ id, service, workers, modelConcurrency, extraRttMs, port }:
         throw new Error("Startup timeout");
       }),
     ]).catch((error) => {
-      const message = child
-        .output()
-        .stderr.split("\n")
-        .find((line) => line.startsWith("error: "));
+      const output = child.output();
+      // Keep the tail of both streams: startup failures do not always print an "error:" line.
+      const message = [error instanceof Error ? error.message : String(error), ...`${output.stdout}\n${output.stderr}`.trim().split("\n").slice(-12)].join(" | ");
 
       if (message) {
         let safe = message.replace(/postgres(?:ql)?:\/\/\S+/g, "[database]");
