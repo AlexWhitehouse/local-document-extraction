@@ -39,8 +39,8 @@ const fixture = await createFixture("inline-pdf", {
 
 const pdf = new Blob([Uint8Array.from(fixture).buffer], { type: "application/pdf" });
 
-async function gateway(latency: number) {
-  const child = await startGateway(latency, 0, 1);
+async function gateway(profile: string) {
+  const child = await startGateway(resolve(import.meta.dir, "providerProfiles", `${profile}.json`));
 
   try {
     const server = Bun.serve({
@@ -76,7 +76,7 @@ async function gateway(latency: number) {
 // Installation identity includes the S3 origin, so every host uses the same local port.
 let objectRelay: Awaited<ReturnType<typeof relay>> | undefined;
 
-async function app({ id, service, workers, extraRttMs, port }: Extract<Command, { op: "app" }>) {
+async function app({ id, service, workers, modelConcurrency, extraRttMs, port }: Extract<Command, { op: "app" }>) {
   const directory = await mkdtemp(join(tmpdir(), "bench-node-"));
   const cleanup: Array<() => void | Promise<void>> = [() => rm(directory, { recursive: true, force: true })];
 
@@ -129,7 +129,7 @@ async function app({ id, service, workers, extraRttMs, port }: Extract<Command, 
           EXTRACTION_ADAPTIVE_CONCURRENCY: "false",
           EXTRACTION_MAX_CONCURRENCY: String(workers),
           EXTRACTION_MAX_CONCURRENCY_LIMIT: String(workers),
-          GO_MODEL_CONCURRENCY: String(workers),
+          GO_MODEL_CONCURRENCY: String(modelConcurrency),
           LOCAL_DISK_RESERVE_BYTES: "0",
           LOCAL_CPU_LIMIT_RATIO: "1",
           LOCAL_MEMORY_LIMIT_RATIO: "0.25",
@@ -304,7 +304,7 @@ async function execute(command: Command) {
   switch (command.op) {
     case "gateway":
       if (model) throw new Error("Gateway already running");
-      model = await gateway(command.latency);
+      model = await gateway(command.profile);
 
       return model.origin;
     case "app": {

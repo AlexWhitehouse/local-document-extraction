@@ -8,7 +8,9 @@ import { requireTestServices } from "../src/testing/installationObjectStorage";
 import { createPostgresSchemaFixture } from "../src/testing/postgresFixture";
 import { migratePostgresInstallation } from "../src/localPostgresMigrations";
 import { createS3SourceObjectStore } from "../src/s3SourceObjectStore";
+import { readFileSync } from "node:fs";
 import { setupWorkspace, gatewayToken } from "./loopbackGatewaySaturation.bench";
+import { parseProviderProfile } from "./simulatedProviderProfile";
 import { benchmarkModelName } from "./loopbackWorkload";
 import {
   basePort,
@@ -23,6 +25,11 @@ import {
 import { relay } from "./multiMachineRelay";
 
 const config = topology.parse(parseJson(await Bun.file(process.argv[2]).text()));
+
+// The Template must request every field the simulated provider answers.
+const profileFields = parseProviderProfile(
+  readFileSync(resolve(import.meta.dir, "providerProfiles", `${config.gatewayProfile}.json`), "utf8"),
+).response.fields;
 
 const auth = "Bearer " + token();
 
@@ -157,7 +164,7 @@ async function point(hosts: string[], extraRttMs: number) {
       LOCAL_DISK_RESERVE_BYTES: "0",
     });
     await pg.pool.query(instrumentation);
-    const gateway = z.string().parse(await call(config.gateway, { op: "gateway", latency: config.gatewayMs }));
+    const gateway = z.string().parse(await call(config.gateway, { op: "gateway", profile: config.gatewayProfile }));
 
     for (const [i, host] of hosts.entries()) {
       const id = crypto.randomUUID();
@@ -165,7 +172,7 @@ async function point(hosts: string[], extraRttMs: number) {
       const origin = z
         .string()
         .parse(
-          await call(host, { op: "app", id, service, port: basePort + 24 + i, extraRttMs, workers: config.workers }),
+          await call(host, { op: "app", id, service, port: basePort + 24 + i, extraRttMs, workers: config.workers, modelConcurrency: config.modelConcurrency }),
         );
 
       nodes.push({ host, id, origin });
@@ -173,7 +180,7 @@ async function point(hosts: string[], extraRttMs: number) {
 
     const state = await mkdtemp(join(tmpdir(), "bench-workspace-"));
 
-    const workspace = await setupWorkspace(state, "inline-pdf", 1, secret, pg.url).finally(() =>
+    const workspace = await setupWorkspace(state, "inline-pdf", profileFields, secret, pg.url).finally(() =>
       rm(state, { recursive: true, force: true }),
     );
 
@@ -332,7 +339,7 @@ async function point(hosts: string[], extraRttMs: number) {
 const report = [
   "# Multi-machine fixed batch",
   "",
-  `${config.documents} one-page PDFs, ${config.submitters} submitters per loader, ${config.workers} workers per node, ${config.gatewayMs} ms gateway delay. Throughput includes admission and drain.`,
+  `${config.documents} one-page PDFs, ${config.submitters} submitters per loader, ${config.workers} local permits and ${config.modelConcurrency} model slots per node, provider profile \`${config.gatewayProfile}\`. Throughput includes admission and drain.`,
   "",
   "| Nodes | Added RTT ms | Completed | Docs/s | Lifecycle p50/95/99 ms | Valid |",
   "|---|---|---|---|---|---|",

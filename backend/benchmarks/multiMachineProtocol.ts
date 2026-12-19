@@ -16,6 +16,13 @@ const count = z.int().min(1).max(64);
 
 const delay = z.int().min(0).max(1000);
 
+const permits = z.int().min(1).max(256);
+
+const modelSlots = z.int().min(1).max(4096);
+
+/** A file name in providerProfiles/, so an agent never reads an arbitrary path. */
+const profileName = z.string().regex(/^[a-z0-9-]{1,64}$/);
+
 export const topology = z
   .strictObject({
     services: address,
@@ -25,8 +32,9 @@ export const topology = z
     balancer: origin.optional(),
     documents: z.int().min(1).max(100000).default(64),
     submitters: count.default(4),
-    workers: count.default(4),
-    gatewayMs: delay.default(50),
+    workers: permits.default(4),
+    modelConcurrency: modelSlots.default(512),
+    gatewayProfile: profileName.default("default"),
     extraRttMs: z.array(delay).min(1).default([0]),
   })
   .refine((t) => new Set(t.loaders).size === t.loaders.length && t.documents >= t.loaders.length);
@@ -49,8 +57,8 @@ const service = z.object({
 });
 
 export const command = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("app"), id: z.uuid(), service, workers: count, extraRttMs: delay, port }),
-  z.object({ op: z.literal("gateway"), latency: delay }),
+  z.object({ op: z.literal("app"), id: z.uuid(), service, workers: permits, modelConcurrency: modelSlots, extraRttMs: delay, port }),
+  z.object({ op: z.literal("gateway"), profile: profileName }),
   z.object({
     op: z.literal("load"),
     targets: z.array(origin).min(1),
