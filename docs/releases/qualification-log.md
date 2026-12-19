@@ -93,7 +93,7 @@ Bun 1.4.4 changed one tested behaviour. When an inbound live update message exce
 
 Bun 1.5.0 qualification passed on macOS arm64 on 2026-12-18. Root runtime, Docker build argument and root/backend `bun-types` pins all used 1.5.0. Bun reports Node v26.12.1. On macOS, Bun uses the system SQLite, which reports 3.54.0. Frozen installation, typechecks, lint, build, 18 tooling tests, 1,155 backend tests, the runtime smoke test, all 1,627 frontend tests, the backend and frontend coverage gates, the Go processor tests and all 26 Chromium journeys passed. Bun 1.4.5 still installs the same lockfile with `--frozen-lockfile`.
 
-Bun 1.5 changed one tested behaviour. `toThrow()` on a function that returns a promise now returns a promise, as do `.rejects` and `.resolves`. Twenty backend assertions were not awaited. Three of them timed out under 1.5.0, and the other 17 passed without checking anything. All 20 are now awaited and pass under both 1.4.5 and 1.5.0. Installer tests were not run locally. This is local macOS evidence. Linux qualification remains a CI responsibility.
+Bun 1.5 changed one tested behaviour. `toThrow()` on a function that returns a promise now returns a promise, as do `.rejects` and `.resolves`. Nineteen backend assertions were not awaited. Three of them timed out under 1.5.0, and the other 16 passed without checking anything. All 19 are now awaited and pass under both 1.4.5 and 1.5.0. Installer tests were not run locally. This is local macOS evidence. Linux qualification remains a CI responsibility.
 
 ## v1.0.0 candidate verification (2026-10-02)
 
