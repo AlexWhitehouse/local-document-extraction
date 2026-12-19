@@ -1,4 +1,4 @@
-import { SourceObjectUnavailableError } from "./s3SourceObjectStore";
+import { SourceObjectExistsError, SourceObjectPutRejectedError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { isJsonObject, isString, parseJson, type JsonValue } from "../../shared/json";
@@ -270,7 +270,7 @@ export async function handleLocalDocumentSubmission({
   return await withAuthorizedProductStore(
     product,
     request,
-    async ({ store: productStore, signal: workspaceSignal, workspace, assertAuthorized }) => {
+    async ({ store: productStore, signal: workspaceSignal, workspace, assertAuthorized, submissionKeyHash }) => {
       const workspaceId = workspace.id;
 
       const accept = <T>(operation: () => T | Promise<T>) => productStore.transaction(async () => {
@@ -285,24 +285,30 @@ export async function handleLocalDocumentSubmission({
       using holds = new DisposableStack();
 
       try {
-        // Share one scoped read, then release the connection before streaming.
-        const { sourceRetained, destination, processingPolicy, bootstrap } = await productStore.readTransaction(async () => {
-          const storage = await sourceStorage(workspaceId);
+        const admission = submissionKeyHash ? await productStore.admissionContext() : null;
+        const readAdmission = async () => {
+          const storage = await sourceStorage(workspaceId, admission?.destination);
           const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
           const destination = sourceRetained ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
 
           // Keep this bucket for the entire upload even if settings change.
           if (destination) holds.defer(() => destination.release());
-          const configuration = await productStore.readModelConfiguration();
+          const configuration = admission ? admission.configuration : await productStore.readModelConfiguration();
 
           if (!configuration) throw configurationMissing();
           createWorkspaceCredentialVault().decrypt(workspaceId, configuration.credential_ciphertext);
           assertKnownDocumentRequestBodyLength(request, maximumBytes);
-          const bootstrap = await workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId });
-          const processingPolicy = effectiveDocumentProcessingPolicy(await productStore.getDocumentProcessingSettings());
+          const bootstrap = admission?.bootstrap ?? await workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId });
+
+          const processingPolicy = effectiveDocumentProcessingPolicy(admission
+            ? admission.settings ?? { enable_smart_splitting: false, exclude_blank_pages: false }
+            : await productStore.getDocumentProcessingSettings());
 
           return { sourceRetained, destination, processingPolicy, bootstrap };
-        });
+        };
+
+        const { sourceRetained, destination, processingPolicy, bootstrap } = admission
+          ? await readAdmission() : await productStore.readTransaction(readAdmission);
 
         if (bootstrap) await bootstrapStarterTemplate(workspaceControl, productStore, workspaceId);
 
@@ -320,9 +326,11 @@ export async function handleLocalDocumentSubmission({
         const temporaryPath = streamed.source.temporaryPath;
 
         try {
-          const template = templateId ? await productStore.getSubmissionTemplate(templateId) : null;
+          const uploadHash = sourceRetained ? undefined : submissionKeyHash;
+          let template = templateId && !uploadHash ? await productStore.getSubmissionTemplate(templateId) : null;
+          let publication: Awaited<ReturnType<typeof productStore.reserveDocumentUpload>> | undefined;
 
-          if (templateId && !template) throw new HttpError(404, "template_not_found", "Template not found");
+          if (templateId && !uploadHash && !template) throw new HttpError(404, "template_not_found", "Template not found");
 
           let sourceFilePageCount = await countLocalSourceFilePages(sourceMimeType, temporaryPath, signal);
 
@@ -372,11 +380,29 @@ export async function handleLocalDocumentSubmission({
             if (!extension) throw new Error("Unsupported Source file MIME type");
             const destinationKey = sourceFileStore.newJobKey({ workspaceId, jobId, extension });
 
-            await accept(() => productStore.prepareWorkingSourcePublication({ jobId, sourceFileKey: destinationKey }));
+            if (uploadHash) {
+              publication = await productStore.reserveDocumentUpload(
+                uploadHash, jobId, destinationKey, sourceFileStore.workingObjectKey(destinationKey), templateId ?? null,
+              );
 
-            sourceFileKey = await sourceFileStore.promoteTemporary({
-              workspaceId, jobId, mimeType: sourceMimeType, temporaryPath, destinationKey,
-            });
+              if (templateId && publication.version !== null) template = { template_id: templateId, template_version: publication.version };
+            } else {
+              await accept(() => productStore.prepareWorkingSourcePublication({ jobId, sourceFileKey: destinationKey }));
+            }
+
+            try {
+              sourceFileKey = await sourceFileStore.promoteTemporary({
+                workspaceId, jobId, mimeType: sourceMimeType, temporaryPath, destinationKey,
+                ...(publication && { publication: { id: publication.id, objectKey: publication.objectKey } }),
+              });
+            } catch (error) {
+              // An ambiguous PUT keeps the erasure barrier for the late-write window.
+              if (publication && (error instanceof SourceObjectExistsError || error instanceof SourceObjectPutRejectedError)) {
+                await productStore.acknowledgeDocumentUpload(publication);
+              }
+
+              throw error;
+            }
 
             if (sourceRetained) {
               try {
@@ -410,6 +436,14 @@ export async function handleLocalDocumentSubmission({
           });
 
           const discardUnacceptedSource = async () => {
+            // The PUT finished. Even if COMMIT lost its reply, the deletion intent
+            // is either still durable or was consumed by the committed owner.
+            if (publication) {
+              await productStore.acknowledgeDocumentUpload(publication);
+
+              return;
+            }
+
             // Another submission with this ID may have committed a different attempt.
             if ((await productStore.getProcessingSource(jobId))?.source_file_key === sourceFileKey) return;
 
@@ -423,7 +457,7 @@ export async function handleLocalDocumentSubmission({
             let packet;
 
             try {
-              packet = await acceptSubmission(() => productStore.createDocumentPacket({
+              const submission = {
                 packetId: jobId,
                 templateId: template?.template_id ?? null,
                 templateVersion: template?.template_version ?? null,
@@ -437,7 +471,11 @@ export async function handleLocalDocumentSubmission({
                 sourceRetained,
                 retainedObjectKey,
                 submittedAt,
-              }));
+              };
+
+              workspaceSignal.throwIfAborted();
+              packet = publication ? await productStore.acceptPacketUpload(publication, submission)
+                : await acceptSubmission(() => productStore.createDocumentPacket(submission));
             } catch (error) {
               await discardUnacceptedSource();
               throw error;
@@ -481,7 +519,9 @@ export async function handleLocalDocumentSubmission({
             if (templateTags.length || !template) submission.templateTags = templateTags;
 
             if (pages) submission.sourcePages = pages;
-            queued = await acceptSubmission(() => productStore.createQueuedExtractionJob(submission));
+            workspaceSignal.throwIfAborted();
+            queued = publication ? await productStore.acceptJobUpload(publication, submission)
+              : await acceptSubmission(() => productStore.createQueuedExtractionJob(submission));
           } catch (error) {
             await discardUnacceptedSource();
             throw error;

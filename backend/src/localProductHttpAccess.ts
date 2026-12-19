@@ -51,6 +51,7 @@ export async function withAuthorizedProductStore(
     store: LocalWorkspaceProductStoreHandle;
     signal: AbortSignal;
     workspace: AuthorizedWorkspace;
+    submissionKeyHash: string | undefined;
     assertAuthorized(): Promise<void>;
     /** Whether the caller may read costs now, by the Costs page rule. */
     canReadCosts(): Promise<boolean>;
@@ -88,7 +89,9 @@ export async function withAuthorizedProductStore(
           delegation: product.delegation,
         });
 
-      return work({ ...context, workspace, assertAuthorized, canReadCosts });
+      const submissionKeyHash = actor.kind === "api-key" ? product.workspaceControl.submissionApiKeyHash?.(actor.apiKey) : undefined;
+
+      return work({ ...context, workspace, assertAuthorized, canReadCosts, submissionKeyHash });
     })
     .catch(workspaceProductDataAccessErrorResponse);
 }

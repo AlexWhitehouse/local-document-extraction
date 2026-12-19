@@ -167,7 +167,7 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
     });
   }
   expect(upload).toBeGreaterThan(0);
-  expect(upload).toBeLessThanOrEqual(split ? 29 : 25);
+  expect(upload).toBeLessThanOrEqual(4);
   expect(packetTrips).toBeLessThanOrEqual(split ? 139 : 0);
-  expect(processing).toBeLessThanOrEqual(split ? 8 : 5);
+  expect(processing).toBeLessThanOrEqual(split ? 7 : 4);
 }, 30_000);

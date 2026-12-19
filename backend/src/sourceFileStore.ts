@@ -27,6 +27,7 @@ export type LocalSourceFileStore = {
     mimeType: string;
     temporaryPath: string;
     destinationKey?: string;
+    publication?: { id: string; objectKey: string };
   }): Promise<string>;
   read(sourceFileKey: string, workspaceId: string): Promise<Uint8Array | null>;
   write(input: {

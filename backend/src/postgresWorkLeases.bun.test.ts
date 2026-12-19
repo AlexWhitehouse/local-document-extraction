@@ -651,3 +651,64 @@ test("competing finishes commit one receipt, result, index, working delete and s
     await store.close();
   }
 });
+
+test("concurrent reservations and acceptances consume only one matching pair of publication records", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const jobId = "upload";
+  const key = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  const keyHash = "test-hash";
+
+  await database.admin.run("UPDATE workspaces SET api_key_hash = $1", keyHash);
+  const reserve = () => store.reserveDocumentUpload(keyHash, jobId, key, "installation/" + key, "invoice");
+
+  try {
+    const reservations = await Promise.allSettled([reserve(), reserve()]);
+    const reserved = reservations.find((result) => result.status === "fulfilled");
+
+    if (!reserved) throw new Error("No reservation");
+    expect(reservations).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "23505" }) });
+    expect(await database.admin.all("SELECT id FROM source_object_publications")).toEqual([{ id: reserved.value.id }]);
+    expect(await database.admin.all("SELECT job_id FROM source_file_deletion_intents")).toEqual([{ job_id: jobId }]);
+
+    const accept = () => store.acceptJobUpload(reserved.value, {
+      jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: key, sourceName: null,
+      sourceMimeType: "application/pdf", sourceFilePageCount: 1, submittedAt,
+    });
+    await database.admin.run("UPDATE workspaces SET api_key_hash = 'rotated'");
+    await expect(accept()).rejects.toMatchObject({ code: "forbidden" });
+    expect(await database.admin.get("SELECT 1 FROM source_files")).toBeNull();
+    await database.admin.run("UPDATE workspaces SET api_key_hash = $1", keyHash);
+
+    const results = await Promise.allSettled([accept(), accept()]);
+    expect(results).toContainEqual({ status: "fulfilled", value: expect.objectContaining({ job_id: jobId }) });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "source_storage_unavailable" }) });
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
+    expect(await database.admin.all("SELECT source_file_key FROM jobs")).toEqual([{ source_file_key: key }]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a reservation waiting for the Workspace lock sees deletion committed by the lock holder", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+      waiting = store.reserveDocumentUpload("test-hash", "late", "key", "installation/key", "invoice").catch((error) => error);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "Workspace lock");
+      await tx.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2)", workspaceId, submittedAt);
+    });
+    expect(await waiting).toMatchObject({ code: "workspace_deleting" });
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
+  } finally {
+    await waiting;
+    await store.close();
+  }
+});

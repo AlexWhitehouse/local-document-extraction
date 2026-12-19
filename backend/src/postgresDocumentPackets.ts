@@ -472,3 +472,8 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
       }),
   };
 }
+
+/** The INSERT returned a new packet with no children or cost receipts yet. */
+export function decodeSubmittedPacket(row: PacketRow) {
+  return decodePacket(row, [], new Map(), false, emptyCosts());
+}
