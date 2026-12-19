@@ -44,6 +44,44 @@ func workerBinary() string {
 	return filepath.Join(filepath.Dir(executable), "document-extraction-pdf")
 }
 
+type runner interface {
+	Run(context.Context, pipeline.RunRequest) error
+}
+
+func runHandler(engine runner) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Bun ends the request body only after this response arrives, so the
+		// server cannot read the body to its end and reuse the connection.
+		// Saying so stops Bun from pooling a connection that is about to close.
+		w.Header().Set("Connection", "close")
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			http.Error(w, "Full duplex required", 500)
+			return
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+		var input pipeline.RunRequest
+		if err := decoder.Decode(&input); err != nil {
+			http.Error(w, "Invalid task", 400)
+			return
+		}
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		// Bun ends the request body to cancel without closing the response.
+		// The response acknowledges that the engine has returned, including receipt settlement.
+		go func() {
+			var unused json.RawMessage
+			_ = decoder.Decode(&unused)
+			cancel()
+		}()
+		if err := engine.Run(ctx, input); err != nil {
+			http.Error(w, "Processing interrupted", 503)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"ok":true}`))
+	}
+}
+
 func main() {
 	os.Setenv("GO_PDF_WORKER_DOCUMENTS", strconv.Itoa(positive("GO_PDF_WORKER_DOCUMENTS", 128)))
 	token := os.Getenv("GO_PROCESSOR_TOKEN")
@@ -75,33 +113,7 @@ func main() {
 		defer os.RemoveAll(cacheDirectory)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
-		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
-			http.Error(w, "Full duplex required", 500)
-			return
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-		var input pipeline.RunRequest
-		if err := decoder.Decode(&input); err != nil {
-			http.Error(w, "Invalid task", 400)
-			return
-		}
-		ctx, cancel := context.WithCancel(r.Context())
-		defer cancel()
-		// Bun ends the request body to cancel without closing the response.
-		// The response acknowledges that the engine has returned, including receipt settlement.
-		go func() {
-			var unused json.RawMessage
-			_ = decoder.Decode(&unused)
-			cancel()
-		}()
-		if err := engine.Run(ctx, input); err != nil {
-			http.Error(w, "Processing interrupted", 503)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"ok":true}`))
-	})
+	mux.HandleFunc("POST /run", runHandler(engine))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"renderer": renderer.Stats(), "page_cache": transport.PageCacheStats(), "render_operations": renderer.Operations.Load(), "materialize_operations": pool.Operations.Load(), "response_buffer_bytes": transport.Responses.Used(), "prepared_artifact_bytes": transport.Artifacts.Used(), "model_in_flight": transport.InFlight.Load(), "uploading": transport.Uploading.Load(), "pid": os.Getpid(), "active": engine.Active.Load(), "completed": engine.Completed.Load(), "failed": engine.Failed.Load(), "pdf_operations": pool.Operations.Load() + renderer.Operations.Load(), "pdf_process_starts": pool.Starts.Load() + renderer.Starts.Load()})
