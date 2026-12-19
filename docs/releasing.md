@@ -53,6 +53,8 @@ Installers validate the exact release this way:
 - Installer jobs add their platform's PostgreSQL and RustFS archives from a cache or upstream. Each archive must match the SHA-256 pinned in [scripts/managedServiceAssets.ts](../scripts/managedServiceAssets.ts) and recorded in the application archive. Packaging verifies the same pins, so these bytes are identical to the published archives.
 - Publication requires the same application checksum, verifies every service archive against the checksums recorded in the application archive, and refuses a missing or extra file.
 
+The container image builds natively on Linux x64 and arm64 runners. Each architecture must pass the PDFium check before the release tag points to both, and the tag must point to exactly the images that passed.
+
 CI reruns on the exact tagged commit; a green PR run does not substitute for tag validation. The weekly/manual CI benchmark and randomized repetition jobs are excluded from release validation.
 
 ## 4. Verify the published release
