@@ -18,6 +18,7 @@ import { queueInstallationObjectDeletes } from "./postgresInstallationObjects";
 import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresProcessingLeases } from "./postgresProcessingLeases";
 import { protectInstallationSourcePublication } from "./postgresSourcePublications";
+import { sourceObjectDestination } from "./s3SourceObjectStore";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 import { startTestSourceStorage } from "./testing/installationSourceFilesFixture";
 import { readJobAdmission } from "./testing/responseFixture";
@@ -78,6 +79,8 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
 
   const storage = startTestSourceStorage(stateDirectory);
   cleanup.defer(storage.stop);
+  await database.admin.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination)
+    VALUES (1, $1, $2, $3)`, storage.namespace, createdAt, sourceObjectDestination(storage.configuration));
 
   const sourceFiles = createInstallationSourceFiles({
     stateDirectory, configuration: storage.configuration, namespace: storage.namespace,

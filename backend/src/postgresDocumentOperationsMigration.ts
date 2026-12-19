@@ -11,13 +11,14 @@ export const documentOperationsMigration: RollingPostgresMigration = {
     returns: "boolean",
     sql: `
       WITH eligible AS (
-        SELECT s.key FROM source_files s
+        SELECT s.key FROM source_files s CROSS JOIN source_storage_installation installation
         WHERE s.workspace_id = current_setting('app.workspace_id') AND s.job_id = $1
           AND s.deleted_at IS NOT NULL AND (s.retained = 0 OR s.retained_key IS NOT NULL)
           AND starts_with(s.key, 'workspaces/' || s.workspace_id || '/working/jobs/' || s.job_id || '/')
           AND s.key ~ '^workspaces/[a-zA-Z0-9_-]+/working/jobs/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/source[.][a-z]+$'
-          AND right(s.key, 16) <> '/source.retained'
-          AND right($2, length(s.key) + 1) = '/' || s.key
+          AND s.key NOT LIKE '%/source.retained'
+          -- sourceObjectDestination records the validated prefix before the addressing style.
+          AND $2 = split_part(installation.destination, '|', -2) || installation.namespace || '/' || s.key
           AND (EXISTS (SELECT 1 FROM jobs j WHERE (j.workspace_id, j.id) = (s.workspace_id, s.job_id) AND j.status = 'completed')
             OR EXISTS (SELECT 1 FROM document_packets p WHERE (p.workspace_id, p.id) = (s.workspace_id, s.job_id)
               AND p.status IN ('processing_children', 'completed', 'failed')))

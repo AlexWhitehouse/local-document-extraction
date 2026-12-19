@@ -601,7 +601,9 @@ test("competing finishes commit one receipt, result, index, working delete and s
   const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
   const jobId = "race";
   const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
-  const object = "installation/" + sourceFileKey;
+  const object = "documents/installation/" + sourceFileKey;
+  await database.admin.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination)
+    VALUES (1, 'installation', $1, 's3|aws|test|documents/|path')`, submittedAt);
 
   const config = await store.postgresModelConfiguration.put({
     configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
@@ -633,7 +635,7 @@ test("competing finishes commit one receipt, result, index, working delete and s
   });
 
   try {
-    await expect(finish("other-workspace/source.pdf")).rejects.toThrow("Working Source");
+    await expect(finish("documents/other-installation/" + sourceFileKey)).rejects.toThrow("Working Source");
     expect(await database.admin.get("SELECT claim_token, status FROM jobs")).toEqual({ claim_token: token, status: "processing" });
     expect(await database.admin.get("SELECT finished_at FROM model_call_costs")).toEqual({ finished_at: null });
     expect(await database.admin.get("SELECT claim_token FROM workspace_processing_slots")).toEqual({ claim_token: token });
@@ -722,6 +724,9 @@ test("concurrent split claims resume one round and the last child publishes once
   const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
   const packetId = "split";
   const source = `workspaces/${workspaceId}/working/jobs/${packetId}/attempt/source.pdf`;
+  await database.admin.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination)
+    VALUES (1, 'installation', $1, 's3|aws|test||path')`, submittedAt);
+
   const config = await store.postgresModelConfiguration.put({
     configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
   });
@@ -748,6 +753,7 @@ test("concurrent split claims resume one round and the last child publishes once
     const accept = () => store.acceptLeasedSplit({
       packet, token, at: submittedAt, receipt: null, groups: [[1, 2]], evidence: ["page numbers"], reason: "one document", exclusions: [],
     });
+
     const plans = await Promise.all([accept(), accept()]);
     expect(plans.filter(Boolean)).toHaveLength(1);
     const slot = plans.find(Boolean)?.[0];
@@ -780,6 +786,40 @@ test("concurrent split claims resume one round and the last child publishes once
     expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
     expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toEqual([{ object_key: packetObject }]);
   } finally {
+    await store.close();
+  }
+});
+
+test("a reused application connection scopes admission and late receipts to one Workspace", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release }, 1);
+  const { store } = await prepareWork(database);
+  const other = "other-workspace";
+  await database.seedWorkspaces(other);
+  const second = createPostgresWorkspaceProductStore(bindPostgresWorkspace(database.pool, other));
+  const usage = { cost: 2, currency: "USD", cost_source: "usage.cost", request_id: null,
+    input_tokens: 1, output_tokens: 2, cached_input_tokens: null } as const;
+
+  try {
+    await store.postgresModelConfiguration.put({ configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt });
+    await store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
+    expect(await store.admissionContext()).toMatchObject({ configuration: { revision: 1 }, settings: { enable_smart_splitting: true } });
+    expect(await second.admissionContext()).toMatchObject({ configuration: null, settings: null });
+    expect(await database.get("SELECT * FROM workspace_model_configuration")).toBeNull();
+
+    const ownerId = "paid";
+    await enqueueJob(store, ownerId);
+    const id = await store.modelCallObserver({
+      ownerId, stage: "extraction", model: "test", configurationRevision: 1, now: () => submittedAt,
+    }).started();
+
+    await second.settleDocumentCall(ownerId, { id, usage }, submittedAt);
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: null });
+    await store.settleDocumentCall(ownerId, { id, usage }, submittedAt);
+    await store.settleDocumentCall(ownerId, { id, usage: { ...usage, cost: 4 } }, submittedAt);
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: 2 });
+    expect(await database.get("SELECT * FROM model_call_costs")).toBeNull();
+  } finally {
+    await second.close();
     await store.close();
   }
 });
