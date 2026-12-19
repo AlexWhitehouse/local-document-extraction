@@ -89,9 +89,11 @@ jobs:
           bun --version
           bun --revision
 
+      # The self-hosted Mac keeps its Go caches on disk, so saving and restoring them only costs time.
       - uses: actions/setup-go@v7
         with:
           go-version-file: backend-go/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: backend-go/go.mod
 
       - name: Install dependencies
@@ -305,6 +307,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: backend-go/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: backend-go/go.mod
       - run: bun ci
       - name: Build document processor
