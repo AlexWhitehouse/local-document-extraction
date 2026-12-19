@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createConnection } from "node:net";
 import { once } from "node:events";
-import { leaseOwners, percentiles, topology } from "./multiMachineProtocol";
+import { leaseOwners, percentiles, targetPicker, topology } from "./multiMachineProtocol";
 import { relay } from "./multiMachineRelay";
 
 const host = "127.0.0.1";
@@ -66,4 +66,20 @@ test("relay refuses bad credentials and forwards a delayed authenticated request
     outer.close();
     await target.stop(true);
   }
+});
+
+test("least-outstanding routing sends uploads past a node with requests in flight", () => {
+  const targets = ["http://127.0.0.1:9900", "http://127.0.0.1:9901"];
+  const roundRobin = targetPicker(targets, "round-robin");
+  expect([0, 1, 2].map((index) => roundRobin(index).target)).toEqual([targets[0], targets[1], targets[0]]);
+
+  const leastOutstanding = targetPicker(targets, "least-outstanding");
+  const slow = leastOutstanding(0);
+  const fast = leastOutstanding(1);
+  expect([slow.target, fast.target]).toEqual(targets);
+  fast.release();
+  expect(leastOutstanding(2).target).toBe(targets[1]);
+  // Both nodes now have one upload in flight, so upload 3 breaks the tie at target 3 % 2.
+  expect(leastOutstanding(3).target).toBe(targets[1]);
+  expect(topology.parse({ services: host, gateway: host, apps: [host], loaders: [host] }).routing).toBe("round-robin");
 });

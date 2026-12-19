@@ -13,7 +13,7 @@ import {
   stopCapturedChild,
   waitForHealthy,
 } from "./loopbackGatewaySaturation.bench";
-import { basePort, address, envelope, token, type Command } from "./multiMachineProtocol";
+import { basePort, address, envelope, targetPicker, token, type Command } from "./multiMachineProtocol";
 import { relay } from "./multiMachineRelay";
 import { submissionRetryDelayMs } from "./loopbackWorkload";
 
@@ -211,16 +211,17 @@ async function app({ id, service, workers, modelConcurrency, extraRttMs, port }:
   }
 }
 
-async function load({ targets, apiKey, templateId, documents, submitters, offset }: Extract<Command, { op: "load" }>) {
+async function load({ targets, routing, apiKey, templateId, documents, submitters, offset }: Extract<Command, { op: "load" }>) {
   let next = 0;
   const results = [];
+  const pick = targetPicker(targets, routing);
 
   const pool = Array.from({ length: submitters }, async () => {
     const rows = [];
 
     while (next < documents) {
       const index = offset + next++;
-      const target = targets[index % targets.length];
+      let target: string;
       const body = new FormData();
       body.append("template_id", templateId);
       body.append("document", pdf, `bench-${index}.pdf`);
@@ -231,6 +232,9 @@ async function load({ targets, apiKey, templateId, documents, submitters, offset
 
       // Capacity rejections are backpressure, not lost documents: retry after the server's delay.
       for (;;) {
+        // A balancer routes each retry afresh, so a retry can reach a less busy node.
+        const route = pick(index);
+        target = route.target;
         const start = performance.now();
         let retryAfter: string | null = null;
         status = 0;
@@ -249,6 +253,8 @@ async function load({ targets, apiKey, templateId, documents, submitters, offset
           retryAfter = response.headers.get("retry-after");
         } catch {
           /* Status zero records transport failures. */
+        } finally {
+          route.release();
         }
 
         ms = performance.now() - start;
