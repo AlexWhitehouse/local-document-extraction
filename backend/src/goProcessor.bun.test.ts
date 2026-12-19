@@ -322,19 +322,20 @@ test("Go completes smart splitting, smart template selection, extraction, accoun
   for (const child of packet.children) expect((await f.store.getExtractionJob(child.job_id))?.results[0]?.answer).toBe("TEST");
 }, 30000);
 
-test("Go durably reschedules a throttled extraction and resumes with the persisted attempt", async () => {
-  await using f = await fixture("retry");
+test("Go honours Retry-After and accounts for both calls within one extraction attempt", async () => {
+  await using f = await fixture("retry", true);
+  const started = performance.now();
 
   await f.submit(false, false);
-  expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("queued");
-  expect(f.scheduled).toHaveLength(1);
-  const retry = f.scheduled[0]!;
-  expect(retry.attempt).toBe(2);
-  expect(Date.parse(retry.not_before!) - Date.parse(retry.enqueued_at)).toBeGreaterThanOrEqual(1000);
-  await Bun.sleep(Math.max(0, Date.parse(retry.not_before!) - Date.now()));
-  await f.runner.run(retry);
-  expect((await f.store.getExtractionJobSummary("document_test"))?.status).toBe("completed");
+  expect(performance.now() - started).toBeGreaterThanOrEqual(1_000);
+  expect(await f.store.getExtractionJobSummary("document_test")).toMatchObject({
+    status: "completed", completed_attempt: 1,
+    costs: { total: { reported_calls: 1, unreported_calls: 1 } },
+  });
+  expect(f.scheduled).toHaveLength(0);
   expect(f.calls()).toBe(2);
+  expect(f.attachments[1]).toEqual(f.attachments[0]);
+  expect(await f.processor.diagnostics()).toMatchObject({ model_throttles: 1, model_concurrency_limit: 2 });
 }, 15000);
 
 test("Go retains failed sources and does not retry deterministic gateway rejection", async () => {

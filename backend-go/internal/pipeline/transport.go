@@ -3,8 +3,10 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
 	"runtime"
@@ -54,7 +56,7 @@ type Transport struct {
 	HTTP       *http.Client
 	PDF        *pdf.Pool
 	Renderer   *pdf.Pool
-	slots      chan struct{}
+	slots      *providerLimiter
 	uploads    chan struct{}
 	InFlight   atomic.Int64
 	Uploading  atomic.Int64
@@ -67,7 +69,7 @@ type workspaceTurn struct {
 }
 
 func NewTransport(pool, renderer *pdf.Pool, capacity int, artifactBytes, responseBytes int64) *Transport {
-	return &Transport{Responses: newResponseBudget(responseBytes), Artifacts: newByteBudget(artifactBytes), PDF: pool, Renderer: renderer, slots: make(chan struct{}, capacity), uploads: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)*2)), sequential: make(map[string]*workspaceTurn), HTTP: &http.Client{
+	return &Transport{Responses: newResponseBudget(responseBytes), Artifacts: newByteBudget(artifactBytes), PDF: pool, Renderer: renderer, slots: newProviderLimiter(capacity), uploads: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)*2)), sequential: make(map[string]*workspaceTurn), HTTP: &http.Client{
 		Transport:     &http.Transport{ForceAttemptHTTP2: true, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 256 << 10, MaxReceiveBufferPerConnection: (4 << 20) - 1}, MaxIdleConns: capacity * 2, MaxIdleConnsPerHost: capacity, MaxConnsPerHost: capacity, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 300 * time.Second},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -104,7 +106,55 @@ func (t *Transport) releaseResponse(cache *preparationCache) {
 	t.Responses.refund(&cache.response, cache.response.held())
 }
 
+// A 429 retries the transport, keeping the same durable attempt and assessment
+// round. Each send still goes through preparation, admission and accounting.
 func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, dir string, cache *preparationCache, b *Bridge) (json.RawMessage, error) {
+	callCtx := ctx
+	backoff := 250 * time.Millisecond
+	var deadline time.Time
+	for {
+		body, err := t.callOnce(callCtx, workspace, task, dir, cache, b)
+		if err == nil {
+			return body, nil
+		}
+		if callCtx.Err() != nil {
+			break
+		}
+		var failure *GatewayFailure
+		if !errors.As(err, &failure) || failure.Status != http.StatusTooManyRequests || !failure.Retryable {
+			return nil, err
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(5 * time.Minute)
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
+		delay := time.Duration(failure.RetryAfterMS) * time.Millisecond
+		if delay == 0 {
+			delay = rand.N(backoff)
+		}
+		if delay >= time.Until(deadline) {
+			break
+		}
+		backoff = min(30*time.Second, 2*backoff)
+		if err := b.Suspend(ctx); err != nil {
+			return nil, err
+		}
+		select {
+		case <-time.After(delay):
+			continue
+		case <-callCtx.Done():
+		}
+		break
+	}
+	if err := b.Resume(ctx); err != nil {
+		return nil, err
+	}
+	return nil, &GatewayFailure{Message: "Model gateway rate limit exceeded the retry window", Status: http.StatusTooManyRequests, Code: "provider_rate_limited"}
+}
+
+func (t *Transport) callOnce(ctx context.Context, workspace string, task ModelTask, dir string, cache *preparationCache, b *Bridge) (json.RawMessage, error) {
 	if task.CacheID != "" {
 		task.CacheID = workspace + "/" + task.CacheID
 	}
@@ -120,20 +170,20 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		}
 		defer release()
 	}
-	err = b.waitForSlot(ctx, t.slots)
+	generation, err := t.slots.acquire(ctx, b)
 	if err != nil {
 		return nil, err
 	}
 	t.InFlight.Add(1)
 	defer t.InFlight.Add(-1)
-	defer func() { <-t.slots }()
+	successful := false
+	defer func() { t.slots.release(generation, successful) }()
 	receiptID, err := b.StartCall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var accounting any = struct{}{}
 	headers := map[string]string{}
-	successful := false
 	defer func() {
 		receipt := map[string]any{"id": receiptID, "body": accounting, "headers": headers}
 		if successful {
@@ -184,8 +234,11 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 	// or a retry can touch the run cache. Durable sources are never removed here.
 	releasePreparation()
 	releaseUpload()
+	var retryAfterMS int64
 	if response != nil {
 		defer response.Body.Close()
+		retryAfterMS = retryAfterAt(response.Header.Get("Retry-After"), time.Now())
+		t.slots.observe(generation, response.StatusCode, retryAfterMS)
 		for _, name := range usageHeaderNames {
 			if value := response.Header.Get(name); value != "" {
 				headers[name] = value
@@ -205,7 +258,7 @@ func (t *Transport) Call(ctx context.Context, workspace string, task ModelTask, 
 		return nil, &GatewayFailure{
 			Message:      fmt.Sprintf("Model gateway request failed with HTTP %d", response.StatusCode),
 			Retryable:    response.StatusCode == 408 || response.StatusCode == 429 || response.StatusCode >= 500,
-			RetryAfterMS: retryAfterAt(response.Header.Get("Retry-After"), time.Now()),
+			RetryAfterMS: retryAfterMS,
 			Status:       response.StatusCode,
 		}
 	}
