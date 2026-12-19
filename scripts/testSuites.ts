@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { Glob } from "bun";
 
 /**
@@ -69,6 +70,22 @@ export function suiteFiles(paths: string[], suite: string, suites: TestSuite[] =
   return paths.filter((path) => pattern.test(path));
 }
 
+/**
+ * Packages a development release with this host's managed service archives into `output`, the way
+ * the installer tests expect when INSTALLER_TEST_RELEASE_DIR is not set.
+ */
+export function packageInstallerRelease(output: string) {
+  const result = spawnSync(process.execPath, [
+    "--no-env-file", join(root, "scripts/packageRelease.ts"), "--service-platform-current", "--output", output,
+  ], {
+    cwd: root,
+    env: { HOME: process.env.HOME!, PATH: process.env.PATH || "/usr/bin:/bin", TMPDIR: tmpdir(), PORT: "0" },
+    encoding: "utf8",
+  });
+
+  return { code: result.status ?? 1, output: result.stdout + result.stderr };
+}
+
 export function testSuiteProblems(paths: string[], suites: TestSuite[] = testSuites): string[] {
   const problems: string[] = [];
 
@@ -111,14 +128,39 @@ if (import.meta.main) {
 
     if (!files.length) throw new Error(`Test suite ${command} has no test files.`);
 
-    // Explicit ./ paths select exactly these files; bare arguments are substring filters in bun test.
-    const child = Bun.spawn([process.execPath, "test", ...args, ...files.map((file) => `./${file}`)], {
-      cwd: root,
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+    const environment = { ...process.env };
+    let packaged: string | undefined;
 
-    process.exitCode = await child.exited;
+    // The installer files each install into their own directories and run in parallel. They share
+    // one packaged release, so package it once here unless the caller supplies one.
+    if (command === "installer" && !environment.INSTALLER_TEST_RELEASE_DIR) {
+      packaged = mkdtempSync(join(tmpdir(), "installer-test-release-"));
+      console.log("Packaging the release under test for this host");
+      const result = packageInstallerRelease(packaged);
+
+      if (result.code !== 0) {
+        rmSync(packaged, { recursive: true, force: true });
+        throw new Error(`Release packaging failed:\n${result.output.slice(-6000)}`);
+      }
+
+      environment.INSTALLER_TEST_RELEASE_DIR = packaged;
+    }
+
+    try {
+      const parallel = command === "installer" ? ["--parallel"] : [];
+
+      // Explicit ./ paths select exactly these files; bare arguments are substring filters in bun test.
+      const child = Bun.spawn([process.execPath, "test", ...parallel, ...args, ...files.map((file) => `./${file}`)], {
+        cwd: root,
+        env: environment,
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+
+      process.exitCode = await child.exited;
+    } finally {
+      if (packaged) rmSync(packaged, { recursive: true, force: true });
+    }
   }
 }

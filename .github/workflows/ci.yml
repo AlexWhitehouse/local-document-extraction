@@ -271,7 +271,7 @@ jobs:
           - os: macos-arm64
             runner: [self-hosted, macOS, ARM64]
     runs-on: ${{ matrix.runner || matrix.os }}
-    # The installer suite takes 8–10 minutes since the multi-machine and PostgreSQL major-upgrade cases were added.
+    # The installer suite runs its test files in parallel. Its longest file takes about 4 minutes.
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7

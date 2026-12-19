@@ -52,7 +52,7 @@ For individual journey specs and output paths, see [Browser tests](../e2e/README
 
 The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default.
 
-`bun run test:installer` packages a fresh release by default. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. That directory needs the application archive, its checksum, `install.sh`, and this host's PostgreSQL and RustFS archives, which `bun scripts/managedServiceAssets.ts --previous-postgres-major --output DIR` adds. The suite checks the archive checksum and checkout revision.
+`bun run test:installer` packages a fresh release once, then runs the installer test files in parallel. Each file installs into its own temporary directories, and `bun run test:installer` passes every file the same release. Tests that build on the main installation's state stay in order in `scripts/installer.bun.test.ts`; put independent installer tests in another `scripts/installer*.bun.test.ts` file. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. That directory needs the application archive, its checksum, `install.sh`, and this host's PostgreSQL and RustFS archives, which `bun scripts/managedServiceAssets.ts --previous-postgres-major --output DIR` adds. The suite checks the archive checksum and checkout revision.
 
 ## Continuous integration
 
