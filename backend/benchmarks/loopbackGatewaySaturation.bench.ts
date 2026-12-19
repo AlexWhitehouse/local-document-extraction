@@ -219,7 +219,7 @@ process.env.MODEL_CREDENTIAL_KEY = benchmarkModelKey;
 
 const benchmarkPath = resolve(import.meta.path);
 
-const gatewayToken = "loopback-benchmark-only";
+export const gatewayToken = "loopback-benchmark-only";
 
 async function runCoordinator(): Promise<void> {
   const settings = readSettings();
@@ -759,7 +759,7 @@ async function generateLoad({
   };
 }
 
-async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number, installationSecret: string, postgresUrl: URL): Promise<WorkspaceSetup> {
+export async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, fieldCount: number, installationSecret: string, postgresUrl: URL): Promise<WorkspaceSetup> {
   await ensureLocalStateDirectories(stateDirectory);
   const pool = createApplicationPostgresPool(postgresUrl, installationSecret, 2);
 
@@ -880,7 +880,7 @@ async function setupWorkspace(stateDirectory: string, mode: BenchmarkMode, field
   }
 }
 
-async function createFixture(mode: BenchmarkMode, settings: BenchmarkSettings): Promise<Uint8Array> {
+export async function createFixture(mode: BenchmarkMode, settings: BenchmarkSettings): Promise<Uint8Array> {
   const pdf = await PDFDocument.create();
   pdf.setCreationDate(new Date("2026-01-01T00:00:00Z"));
   pdf.setModificationDate(new Date("2026-01-01T00:00:00Z"));
@@ -972,7 +972,7 @@ function identityForFixture(fixture: Uint8Array, pages: number): FixtureIdentity
   };
 }
 
-async function startGateway(latencyMs: number, answerBytes: number, fieldCount: number): Promise<{
+export async function startGateway(latencyMs: number, answerBytes: number, fieldCount: number): Promise<{
   flushLogs(directory: string): Promise<void>;
   origin: string;
   stop(): Promise<void>;
@@ -1155,7 +1155,7 @@ async function startApplication({
   };
 }
 
-function captureChild(
+export function captureChild(
   child: Bun.Subprocess<"ignore", "pipe", "pipe">,
   onStdoutLine: (line: string) => void,
 ): CapturedChild {
@@ -1216,7 +1216,7 @@ async function captureStream(
   }
 }
 
-async function stopCapturedChild(process: CapturedChild, timeoutMs: number, sendSignal = true): Promise<void> {
+export async function stopCapturedChild(process: CapturedChild, timeoutMs: number, sendSignal = true): Promise<void> {
   if (sendSignal) process.child.kill("SIGTERM");
 
   const code = await Promise.race([
@@ -1342,7 +1342,7 @@ async function openLifecycleSocket({
   };
 }
 
-async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> {
+export async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError = "not attempted";
 
@@ -1361,7 +1361,7 @@ async function waitForHealthy(origin: string, timeoutMs: number): Promise<void> 
   throw new Error(`Application did not become healthy: ${lastError}`);
 }
 
-async function readGatewayReport(origin: string): Promise<GatewayReport> {
+export async function readGatewayReport(origin: string): Promise<GatewayReport> {
   const response = await fetch(`${origin}/__benchmark/report`);
 
   if (!response.ok) throw new Error(`Gateway report returned HTTP ${response.status}`);
@@ -1717,7 +1717,7 @@ function readTopProfileFunctions(markdown: string): string[] {
     );
 }
 
-function readSettings(): BenchmarkSettings {
+export function readSettings(): BenchmarkSettings {
   const memoryLimitRatio = Number(process.env.LOOPBACK_BENCH_MEMORY_LIMIT_RATIO ?? "0.25");
 
   if (!Number.isFinite(memoryLimitRatio) || memoryLimitRatio <= 0 || memoryLimitRatio > 1)

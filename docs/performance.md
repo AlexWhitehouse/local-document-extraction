@@ -10,6 +10,8 @@
 
 ## Benchmarks
 
+For scaling across hosts, see the [multi-machine benchmark](multi-machine-benchmark.md). It measures shared PostgreSQL claims, service latency and worker throughput.
+
 From the repository root, start development services and build the Go binaries before running the loopback benchmark:
 
 ```sh
