@@ -1,3 +1,5 @@
+import { createPostgresSubmissionStore } from "./postgresSubmissions";
+import { createPostgresDocumentOperations } from "./postgresDocumentOperations";
 import type { JsonObject } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
 import { createPostgresJobSearchStore } from "./jobSearchQuery";
@@ -29,6 +31,8 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
 
   return {
     ...createPostgresWorkspaceTemplateStore(workspace),
+    ...createPostgresDocumentOperations(workspace),
+    ...createPostgresSubmissionStore(workspace),
     ...createPostgresExtractionQueueStore(workspace),
     ...createPostgresExtractionReadStore(workspace),
     ...createPostgresDocumentRoutingStore(workspace),
@@ -99,6 +103,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
       transaction((db) => deletePostgresExtractionJob(db, input, retainDeletedPostgresCostDocument)),
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>
       transaction((db) => deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket)),
+    readTransaction: <T>(work: () => Promise<T>) => workspace.read(work),
     transaction: <T>(work: () => T | Promise<T>) => transaction(async () => work()),
     templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (db) => {
       // Match bulk retry: Workspace fence, Template advisory lock, then job rows.

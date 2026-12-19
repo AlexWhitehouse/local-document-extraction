@@ -88,12 +88,13 @@ export function createInstallationSourceFiles({
     await Promise.all(keys.map((item) => cache.remove(cacheEntry(item))));
   };
 
-  const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string) => {
+  const writeSource = async (key: string, file: Blob, mimeType: string, localPath?: string, publication?: { id: string; objectKey: string }) => {
     const object = qualified(key);
     const cacheRevision = cache.revision;
 
     const workspaceId = key.split("/")[1]!;
-    await protectPublication(workspaceId, object, async () => {
+
+    const put = async () => {
       try {
         await objects.put({ key: object, file, mimeType });
       } catch (error) {
@@ -102,7 +103,12 @@ export function createInstallationSourceFiles({
       }
 
       if (localPath) await cache.remember(cacheEntry(key), localPath, file.size, cacheRevision).catch(() => {});
-    });
+    };
+
+    if (!publication) return protectPublication(workspaceId, object, put);
+
+    if (publication.objectKey !== object) throw new Error("Source upload does not match its reservation");
+    await put();
   };
 
   const fileFor = async (key: string, path: string, cacheRevision: number): Promise<boolean> => {
@@ -316,6 +322,16 @@ export function createInstallationSourceFiles({
       return read;
     },
     delete: remove,
+    completionCleanup(key, workspaceId) {
+      // Legacy views need a second delete for their backing object.
+      if (!queueDeletes || key.endsWith("/source.view")) return null;
+      assertWorkspaceKey(key, workspaceId);
+
+      return {
+        object: key.endsWith("/source.retained") ? null : qualified(key),
+        evict: () => cache.remove(cacheEntry(key)),
+      };
+    },
     deferDelete: (key, workspaceId) => remove(key, workspaceId, true),
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {
       const workspace = workspaceScope(workspaceId);
@@ -325,10 +341,10 @@ export function createInstallationSourceFiles({
       await run(() => eraseWorkspaceCache(workspaceId));
     },
     open,
-    async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey }) {
+    async promoteTemporary({ workspaceId, jobId, mimeType, temporaryPath, destinationKey, publication }) {
       const key = destinationKey ?? newJobKey({ workspaceId, jobId, extension: extensionFor(mimeType) });
       assertWorkspaceKey(key, workspaceId);
-      await writeSource(key, Bun.file(temporaryPath), mimeType, temporaryPath);
+      await writeSource(key, Bun.file(temporaryPath), mimeType, temporaryPath, publication);
       await rm(temporaryPath, { force: true });
 
       return key;

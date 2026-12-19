@@ -1,4 +1,4 @@
-import { runUnclaimedScheduledItem, type RunScheduledItem } from "./scheduledTaskItem";
+import { runUnclaimedScheduledItem, type RunScheduledItem, type ScheduledTaskOutcome } from "./scheduledTaskItem";
 import type { EvaluationDocumentStoreFor } from "./localEvaluationDocumentStore";
 import type { LocalSourceObjectManifest, SourceObjectManifestEntry } from "./localSourceObjectManifest";
 import type { LocalSourceStorageDestinations } from "./localSourceStorageDestinations";
@@ -6,6 +6,12 @@ import type { LocalWorkspaceControl } from "./localWorkspaceControl";
 import type { SourceObjectStore } from "./s3SourceObjectStore";
 
 const BATCH_SIZE = 100;
+
+/** Deletes in flight per bucket after its first delete succeeds. */
+const OBJECT_CONCURRENCY = 8;
+
+/** A run keeps listing due deletions until this budget runs out, well inside the task lease. */
+const SWEEP_BUDGET_MS = 30_000;
 
 /** Buckets swept per run; the rest wait their turn, least recently swept first. */
 const MAX_DESTINATIONS_PER_SWEEP = 8;
@@ -30,7 +36,7 @@ export type LocalSourceObjectCleanupSnapshot = {
 };
 
 export type LocalSourceObjectCleanup = {
-  run(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<void>;
+  run(runItem?: RunScheduledItem, signal?: AbortSignal): Promise<ScheduledTaskOutcome>;
   snapshot(): Promise<LocalSourceObjectCleanupSnapshot & Awaited<ReturnType<LocalSourceObjectManifest["counts"]>>>;
 };
 
@@ -41,8 +47,9 @@ export type LocalSourceObjectCleanup = {
  * Unreadable product data is uncertainty, not proof. Failed deletions retry with backoff
  * indefinitely; intent is never discarded after a retry limit.
  *
- * Each bucket is swept independently, a few at a time, taking turns across runs. A bucket stops for the
- * rest of a sweep at its first failure, so an unreachable Workspace bucket costs one timed-out request
+ * Each bucket is swept independently, a few at a time, taking turns across runs. A bucket drains page
+ * after page until it is empty or the sweep budget runs out. Its first delete runs alone, and it stops for
+ * the rest of a sweep at its first failure, so an unreachable Workspace bucket costs one timed-out request
  * per sweep, not a batch, and never delays another bucket's turn.
  */
 export function createLocalSourceObjectCleanup({
@@ -76,7 +83,7 @@ export function createLocalSourceObjectCleanup({
   now?: () => number;
   random?: () => number;
 }): LocalSourceObjectCleanup {
-  let activeRun: Promise<void> | null = null;
+  let activeRun: Promise<ScheduledTaskOutcome> | null = null;
   const lastSwept = new Map<string, number>();
 
   const snapshot: LocalSourceObjectCleanupSnapshot = {
@@ -164,14 +171,46 @@ export function createLocalSourceObjectCleanup({
     return true;
   };
 
-  const sweepDestination = async (destinationId: string, at: string, runItem: RunScheduledItem) => {
+  /** Returns true when the budget ran out with due deletions left in the bucket. */
+  const sweepDestination = async (destinationId: string, at: string, runItem: RunScheduledItem, deadline: number) => {
+    // A bucket the budget never reached keeps its turn.
+    if (now() >= deadline) return true;
     lastSwept.set(destinationId, now());
+    // An entry another machine holds stays due; never list it again in this sweep.
+    const attempted = new Set<string>();
+    let healthy = true;
+    let probed = false;
 
-    for (const entry of await manifest.listDueDeletions({ now: at, destinationId, limit: BATCH_SIZE })) {
-      let healthy = true;
-      await runItem(entry.object_key, async () => { healthy = await deleteObject(entry); });
+    const attempt = async (entry: SourceObjectManifestEntry) => {
+      await runItem(entry.object_key, async () => {
+        if (!await deleteObject(entry)) healthy = false;
+      });
+    };
 
-      if (!healthy) return;
+    for (;;) {
+      if (now() >= deadline) return true;
+      const page = await manifest.listDueDeletions({ now: at, destinationId, limit: BATCH_SIZE });
+      const queue = page.filter((entry) => !attempted.has(entry.object_key));
+
+      // A short page holds every due entry, and a page of held entries cannot progress.
+      const last = page.length < BATCH_SIZE || !queue.length;
+
+      for (const entry of queue) attempted.add(entry.object_key);
+
+      const first = probed ? undefined : queue.shift();
+
+      if (first) {
+        probed = true;
+        await attempt(first);
+      }
+
+      const worker = async () => {
+        for (let entry = queue.shift(); entry && healthy; entry = queue.shift()) await attempt(entry);
+      };
+
+      await Promise.all(Array.from({ length: Math.min(OBJECT_CONCURRENCY, queue.length) }, worker));
+
+      if (last || !healthy) return false;
     }
   };
 
@@ -197,12 +236,15 @@ export function createLocalSourceObjectCleanup({
     }
 
     signal?.throwIfAborted();
+    const deadline = now() + SWEEP_BUDGET_MS;
     const at = new Date(now()).toISOString();
     const queue = await destinationsInTurn(at);
+    let moreWork = false;
 
     const worker = async () => {
-      for (let destinationId = queue.shift(); destinationId !== undefined; destinationId = queue.shift())
-        await sweepDestination(destinationId, at, runItem);
+      for (let destinationId = queue.shift(); destinationId !== undefined; destinationId = queue.shift()) {
+        if (await sweepDestination(destinationId, at, runItem, deadline)) moreWork = true;
+      }
     };
 
     await Promise.all(Array.from({ length: Math.min(DESTINATION_CONCURRENCY, queue.length) }, worker));
@@ -214,6 +256,8 @@ export function createLocalSourceObjectCleanup({
     signal?.throwIfAborted();
     await destinations?.pruneRetired({ pending, retiredBefore: new Date(now() - RETIRED_DESTINATION_GRACE_MS).toISOString() });
     snapshot.lastCompletedAt = new Date(now()).toISOString();
+
+    return { moreWork };
   };
 
   return {

@@ -215,6 +215,19 @@ export async function runPostgresMigrations(
           await exposeWorkspaceOperation(signature, returns, sql);
         }
 
+        if (migration.kind === "expand" && migration.invokerOperations) {
+          for (const { signature, returns, sql } of migration.invokerOperations) {
+            const name = `${schema}.${signature}`;
+            await client.query(`
+              CREATE FUNCTION ${name} RETURNS ${returns}
+                LANGUAGE plpgsql SECURITY INVOKER SET search_path TO pg_catalog, ${schema}, pg_temp
+                AS $operation$${sql}$operation$;
+              REVOKE ALL ON FUNCTION ${name} FROM PUBLIC;
+              GRANT EXECUTE ON FUNCTION ${name} TO ${role}
+            `);
+          }
+        }
+
         if (migration.kind === "expand" && migration.replaceOperation) {
           const { signature, returns, sql } = migration.replaceOperation;
           // PostgreSQL checks the existing signature and return type on replacement.

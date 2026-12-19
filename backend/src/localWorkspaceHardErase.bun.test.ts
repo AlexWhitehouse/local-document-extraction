@@ -18,6 +18,7 @@ import { createTestSourceStorage } from "./testing/installationSourceFilesFixtur
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createMcpOperationStore } from "./mcp/operations";
 import { bindPostgresWorkspace, createApplicationPostgresPool, postgresDatabase, withWorkspaceTransaction } from "./postgresConnection";
+import { createWaitFor } from "./testing/waitFor";
 import { createTestControlDatabase } from "./testing/controlDatabaseFixture";
 
 import { createProductAuth, createSignedInUser, createFetchRequest } from "./testing/localAuthTestClient";
@@ -233,4 +234,24 @@ test("Workspace reads skip the write lock and cleanup can run with an active del
     .rejects.toMatchObject({ code: "workspace_deleting" });
   await expect(workspace.cleanupTransaction((db) => db.run("DELETE FROM workspace_deletion_intents")))
     .resolves.toBe(1);
+});
+
+test("a Workspace write sees a deletion intent committed while its lock was waiting", async () => {
+  await using database = await createTestControlDatabase();
+  const workspaceId = "ending";
+  await database.seedWorkspaces(workspaceId);
+  const workspace = bindPostgresWorkspace(database.pool, workspaceId);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  let write: Promise<string> | undefined;
+
+  await database.admin.transaction(async (tx) => {
+    await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+    write = workspace.transaction(async () => "admitted");
+    await waitFor(() => tx.get(`SELECT 1 FROM pg_locks WHERE NOT granted
+      AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`), "the Workspace write to block");
+    await tx.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2)",
+      workspaceId, new Date().toISOString());
+  });
+
+  await expect(write).rejects.toMatchObject({ code: "workspace_deleting" });
 });

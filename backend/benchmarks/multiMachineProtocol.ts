@@ -20,6 +20,9 @@ const permits = z.int().min(1).max(256);
 
 const modelSlots = z.int().min(1).max(4096);
 
+/** How a loader without a balancer spreads uploads across the apps. */
+const routing = z.enum(["round-robin", "least-outstanding"]);
+
 /** A file name in providerProfiles/, so an agent never reads an arbitrary path. */
 const profileName = z.string().regex(/^[a-z0-9-]{1,64}$/);
 
@@ -30,6 +33,7 @@ export const topology = z
     apps: z.array(address).min(1).max(64),
     loaders: z.array(address).min(1).max(64),
     balancer: origin.optional(),
+    routing: routing.default("round-robin"),
     documents: z.int().min(1).max(100000).default(64),
     submitters: count.default(4),
     workers: permits.default(4),
@@ -62,6 +66,7 @@ export const command = z.discriminatedUnion("op", [
   z.object({
     op: z.literal("load"),
     targets: z.array(origin).min(1),
+    routing,
     apiKey: z.string(),
     templateId: z.string(),
     documents: z.int().min(1).max(100000),
@@ -82,6 +87,36 @@ export function token() {
   if (!value || !/^[0-9a-f]{64}$/.test(value)) throw new Error("Set MULTI_MACHINE_TOKEN to 32 random bytes in hex");
 
   return value;
+}
+
+/**
+ * Round-robin gives upload i to target i. Least-outstanding gives it to the
+ * target with the fewest uploads this loader has in flight, starting the tie
+ * break at target i, like a least-outstanding-requests balancer.
+ */
+export function targetPicker(targets: readonly string[], strategy: z.infer<typeof routing>) {
+  const outstanding = targets.map(() => 0);
+
+  return (index: number) => {
+    let chosen = index % targets.length;
+
+    if (strategy === "least-outstanding") {
+      for (let step = 1; step < targets.length; step++) {
+        const candidate = (index + step) % targets.length;
+
+        if (outstanding[candidate] < outstanding[chosen]) chosen = candidate;
+      }
+    }
+
+    outstanding[chosen] += 1;
+
+    return {
+      target: targets[chosen],
+      release: () => {
+        outstanding[chosen] -= 1;
+      },
+    };
+  };
 }
 
 export const admission = z.object({ target: origin, status: z.int(), ms: z.number(), rejected: z.int().nonnegative() });

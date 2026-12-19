@@ -13,6 +13,8 @@ import { isLoopbackDataService, parsePostgresUrl, requireVerifiedPostgresTranspo
 import { servicesCaFile } from "./managedServiceTrustPath";
 import { LOCAL_MULTIPART_ENVELOPE_ALLOWANCE_BYTES, localDocumentRequestBodyLimit } from "./localDocumentBodyLimit";
 
+export const DEFAULT_MODEL_CONCURRENCY = 2_048;
+
 export const DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS = 300_000;
 
 type Environment = Record<string, string | undefined>;
@@ -305,12 +307,10 @@ export function readLocalConfiguration({
   if (extractionMaxConcurrency > extractionMaximumConcurrency)
     throw new Error("EXTRACTION_MAX_CONCURRENCY must not exceed EXTRACTION_MAX_CONCURRENCY_LIMIT.");
 
-  // Provider calls are independent of local permits. An explicit GO_MODEL_CONCURRENCY also bounds
-  // the jobs suspended on provider waits; otherwise the queue suspends up to the local permits.
+  // Parked jobs must be able to fill the provider window even on a host with few local permits.
   const goModelConcurrency = text("GO_MODEL_CONCURRENCY");
   const explicitLocalConcurrency = text("EXTRACTION_MAX_CONCURRENCY") === undefined ? undefined : extractionMaxConcurrency;
   const modelConcurrency = providerConcurrency(goModelConcurrency, explicitLocalConcurrency);
-  const extractionMaxWaiting = goModelConcurrency === undefined ? extractionMaxConcurrency : modelConcurrency;
 
   const goProcessor = {
     binary: env.GO_PROCESSOR_BINARY || resolve(repositoryRoot, "backend-go/bin/document-extraction"),
@@ -388,7 +388,7 @@ export function readLocalConfiguration({
     extractionRetryDelayMs: integer("EXTRACTION_RETRY_DELAY_MS", 1000, 1, 2147483647),
     extractionMaxConcurrency,
     extractionMaximumConcurrency,
-    extractionMaxWaiting,
+    extractionMaxWaiting: modelConcurrency,
     goProcessor,
     extractionMaxBuffered: integer("EXTRACTION_MAX_BUFFERED", 10000),
     coordination: {
@@ -453,7 +453,7 @@ export type LocalConfiguration = ReturnType<typeof readLocalConfiguration>;
 
 /** The Go processor accepts 1 to 4096 simultaneous model calls; see backend-go/cmd/document-extraction. */
 function providerConcurrency(goModelConcurrency: string | undefined, explicitLocalConcurrency: number | undefined): number {
-  const value = goModelConcurrency === undefined ? (explicitLocalConcurrency ?? 96) : /^\+?\d+$/.test(goModelConcurrency) ? Number(goModelConcurrency) : Number.NaN;
+  const value = goModelConcurrency === undefined ? (explicitLocalConcurrency ?? DEFAULT_MODEL_CONCURRENCY) : /^\+?\d+$/.test(goModelConcurrency) ? Number(goModelConcurrency) : Number.NaN;
 
   if (!Number.isSafeInteger(value) || value < 1 || value > 4096)
     throw new Error(

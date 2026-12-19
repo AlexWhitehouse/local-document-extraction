@@ -9,6 +9,8 @@ export type LocalSourceFileStore = {
   referenceRetainedOriginal(input: { workspaceId: string; jobId: string; temporaryPath: string; size: number }): Promise<string>;
   staging: SourceStaging;
   delete(sourceFileKey: string, workspaceId: string): Promise<void>;
+  /** A working object whose deletion can share the PostgreSQL completion commit. */
+  completionCleanup?(key: string, workspaceId: string): { object: string | null; evict(): Promise<void> } | null;
   deferDelete(sourceFileKey: string, workspaceId: string): Promise<void>;
   resolveProcessingSource(sourceFileKey: string, directory: string, workspaceId: string): Promise<{ path: string; pages?: number[]; identity: string }>;
   eraseWorkspace(workspaceId: string, run?: EraseWorkspaceSource): Promise<void>;
@@ -25,6 +27,7 @@ export type LocalSourceFileStore = {
     mimeType: string;
     temporaryPath: string;
     destinationKey?: string;
+    publication?: { id: string; objectKey: string };
   }): Promise<string>;
   read(sourceFileKey: string, workspaceId: string): Promise<Uint8Array | null>;
   write(input: {

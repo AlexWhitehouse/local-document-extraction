@@ -109,6 +109,8 @@ export type LocalWorkspaceControl = {
     action: string;
   }): Promise<LocalWorkspaceMemberActionResult>;
   assertWorkspaceDeletion(input: { workspaceId: string; userId: string }): Promise<void>;
+  /** A shared PostgreSQL control store can fence a submission by the current hash inside each write. */
+  submissionApiKeyHash?(apiKey: string): string;
   authorizeApiKey(input: { apiKey: string }): Promise<LocalApiKeyWorkspace | null>;
   createInvitation(input: {
     workspaceId: string;
@@ -208,6 +210,7 @@ export function createLocalWorkspaceControl(database: PostgresDatabase, settings
     acceptInvitation: (input) => forInvitation(input.invitationId, (connection) => acceptInvitation(connection, input)),
     applyWorkspaceMemberAction: (input) => changeWorkspaceControl(scoped(input), (connection) => applyWorkspaceMemberAction(connection, input)),
     assertWorkspaceDeletion: (input) => assertWorkspaceDeletion(scoped(input), input),
+    submissionApiKeyHash: hashApiKey,
     authorizeApiKey: (input) => authorizeApiKey(database, input),
     createInvitation: (input) => changeWorkspaceControl(scoped(input), async (connection) => decorate(await createInvitation(connection, input))),
     cancelInvitation: (input) => changeWorkspaceControl(scoped(input), (connection) => cancelInvitation(connection, input)),

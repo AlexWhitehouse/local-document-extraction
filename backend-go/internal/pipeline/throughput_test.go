@@ -93,6 +93,9 @@ func TestUnknownLengthResponseGrowsCreditInsteadOfReservingTheLimit(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cap(body) != len(body) {
+		t.Fatalf("retained %d bytes for %d bytes of response credit", cap(body), len(body))
+	}
 	if string(body) != answer || cache.response.held() != int64(len(answer)) || transport.Responses.Used() != int64(len(answer)) {
 		t.Fatalf("credit %d used %d for %d bytes", cache.response.held(), transport.Responses.Used(), len(answer))
 	}

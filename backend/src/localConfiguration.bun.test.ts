@@ -263,6 +263,12 @@ test("state configuration cannot chmod shared filesystem roots", () => {
 });
 
 test("Go local concurrency scales with CPU and response memory, independently of provider capacity", () => {
+  const defaults = readLocalConfiguration({ environment: {}, cpuCount: 6, totalMemoryBytes: 1024 ** 3 });
+
+  expect(defaults).toMatchObject({
+    extractionMaxConcurrency: 8, extractionMaximumConcurrency: 8, extractionMaxWaiting: 2_048,
+    goProcessor: { modelConcurrency: 2_048 },
+  });
   const environment = { GO_MODEL_CONCURRENCY: "1500" };
   const large = readLocalConfiguration({ environment, cpuCount: 6, totalMemoryBytes: 12 * 1024 ** 3 });
   expect(large.extractionMaxConcurrency).toBe(96);

@@ -1,3 +1,5 @@
+import { DEFAULT_MODEL_CONCURRENCY } from "./localConfiguration";
+
 export type LocalQueuedExtractionJob = {
   job_id: string;
   workspace_id: string;
@@ -6,6 +8,7 @@ export type LocalQueuedExtractionJob = {
   kind?: "packet";
   enqueued_at: string;
   claim_token?: string;
+  released_token?: string;
   attempt?: number;
   not_before?: string;
 };
@@ -159,7 +162,7 @@ const nextStage = (queue: WorkspaceQueue, previousPacket: boolean | undefined): 
 export function createLocalExtractionQueue({
   maxBuffered = 10_000,
   maxConcurrent = 16,
-  maxWaiting = 1_500,
+  maxWaiting = DEFAULT_MODEL_CONCURRENCY,
   now = Date.now,
   scheduleTimer = (handler, delayMs) => setTimeout(handler, delayMs),
   cancelTimer = (timer) => clearTimeout(timer),
@@ -202,7 +205,7 @@ export function createLocalExtractionQueue({
   let inFlight = 0;
   let drainConcurrency = currentMaxConcurrent;
   const resumptions: Array<() => void> = [];
-  const waitingLimit = Number.isSafeInteger(maxWaiting) && maxWaiting > 0 ? maxWaiting : 1_500;
+  const waitingLimit = Number.isSafeInteger(maxWaiting) && maxWaiting > 0 ? maxWaiting : DEFAULT_MODEL_CONCURRENCY;
   let pending = 0;
   const activeByWorkspace = new Map<string, number>();
   const lastWasPacket = new Map<string, boolean>();

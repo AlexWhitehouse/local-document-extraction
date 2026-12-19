@@ -1,7 +1,7 @@
 import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
 import { replacePostgresJobFieldValues } from "./jobFieldValueIndex";
 import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from "./documentProcessingJobs";
-import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
+import { SUBMITTED_SOURCE_SQL, submittedSourceParameters, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob } from "./localWorkspaceProductStore";
 import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
@@ -38,15 +38,14 @@ function schedule(job: RecoveryJob, notBefore?: string | null): LocalScheduledEx
   return scheduled;
 }
 
+// Lock the packet before its child job. Packet materialization and deletion
+// also start with the packet, so both sides observe the last committed child.
+const lockParentSql = `SELECT p.id, p.status FROM document_packet_children c
+  JOIN document_packets p ON (p.workspace_id, p.id) = (c.workspace_id, c.packet_id)
+  WHERE c.job_id = $1 FOR NO KEY UPDATE OF p`;
+
 function lockParent(db: PostgresDatabase, jobId: string) {
-  // Lock the packet before its child job. Packet materialization and deletion
-  // also start with the packet, so both sides observe the last committed child.
-  return db.get<PacketLock>(
-    `SELECT p.id, p.status FROM document_packet_children c
-     JOIN document_packets p ON (p.workspace_id, p.id) = (c.workspace_id, c.packet_id)
-     WHERE c.job_id = $1 FOR NO KEY UPDATE OF p`,
-    jobId,
-  );
+  return db.get<PacketLock>(lockParentSql, jobId);
 }
 
 export async function settlePostgresDocumentPacket(db: PostgresDatabase, packetId: string, updatedAt: string) {
@@ -81,11 +80,11 @@ export async function createPostgresQueuedExtractionJob(
   db: PostgresDatabase,
   input: Parameters<DocumentProcessingJobs["createQueuedExtractionJob"]>[0],
 ): Promise<ReturnType<DocumentProcessingJobs["createQueuedExtractionJob"]>> {
-  await insertPostgresSubmittedSourceFile(db, input.jobId, input);
   await db.run(
-    `INSERT INTO jobs (id, template_id, template_version, status, source_file_key, source_mime_type, source_name, created_at, updated_at)
-     VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $7)`,
-    input.jobId, input.templateId, input.templateVersion, input.sourceFileKey, input.sourceMimeType, input.sourceName, input.submittedAt,
+    `WITH source AS (${SUBMITTED_SOURCE_SQL})
+     INSERT INTO jobs (id, template_id, template_version, status, source_file_key, source_mime_type, source_name, created_at, updated_at)
+     SELECT job_id, $9, $10, 'queued', key, mime_type, name, created_at, created_at FROM source`,
+    ...submittedSourceParameters(input.jobId, input), input.templateId, input.templateVersion,
   );
 
   if (!input.templateId || input.templateTags !== undefined || input.parentPacketId || input.sourcePages) {
@@ -148,17 +147,18 @@ export function createPostgresExtractionQueueStore(workspace: ReturnType<typeof 
         : "SELECT 1 FROM document_routing WHERE job_id = $1 AND round_pending", jobId))),
     lockProcessingLease: (input: { jobId: string; packet: boolean; token: string }) =>
       transaction(async (db) => {
-        if (!input.packet) await lockParent(db, input.jobId);
         const table = input.packet ? "document_packets" : "jobs";
+        const parent = input.packet ? "" : `LEFT JOIN (${lockParentSql}) parent ON true`;
 
-        const locked = await db.get(
-          `SELECT 1 FROM ${table} WHERE id = $1 AND claim_token = $2 FOR NO KEY UPDATE`, input.jobId, input.token,
-        );
-
-        if (!locked) return false;
-
+        // The join locks any parent before the outer row lock. Only test
+        // expiration on the locked row, after either lock may have waited.
         return Boolean(await db.get(
-          `SELECT 1 FROM ${table} WHERE id = $1 AND NOT deletion_requested AND lease_expires_at > clock_timestamp()`, input.jobId,
+          `WITH locked AS MATERIALIZED (
+             SELECT j.deletion_requested, j.lease_expires_at FROM ${table} j ${parent}
+             WHERE j.id = $1 AND j.claim_token = $2 FOR NO KEY UPDATE OF j
+           )
+           SELECT 1 FROM locked WHERE NOT deletion_requested AND lease_expires_at > clock_timestamp()`,
+          input.jobId, input.token,
         ));
       }),
     createQueuedExtractionJob: (input: Parameters<DocumentProcessingJobs["createQueuedExtractionJob"]>[0]) =>

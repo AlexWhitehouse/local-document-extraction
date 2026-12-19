@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { isIP, Socket } from "node:net";
 import { checkServerIdentity, connect, type ConnectionOptions } from "node:tls";
-import { Client, DatabaseError, escapeIdentifier, escapeLiteral, Pool, type ClientConfig, type PoolClient } from "pg";
+import { Client, DatabaseError, escapeIdentifier, escapeLiteral, Pool, type ClientConfig, type PoolClient, type QueryResult } from "pg";
 
 import { HttpError } from "./lib/http";
 import { isString } from "../../shared/json";
@@ -342,8 +342,21 @@ async function scopedWorkspaceTransaction<T>(
   const begin = mode === "snapshot" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
     : mode === "read" ? "BEGIN READ ONLY" : "BEGIN";
 
-  return transact(pool, `${begin}; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`, async (client) => {
-    if (mode === "write") await assertLivePostgresWorkspace(postgresDatabase(client), workspaceId);
+  const setup = `${begin}; SET LOCAL app.workspace_id = ${escapeLiteral(workspaceId)}${durability}`;
+
+  if (mode !== "write") return transact(pool, setup, operation);
+
+  // One simple-query message, but separate statements: READ COMMITTED must
+  // take a fresh snapshot after the Workspace lock has finished waiting.
+  const checks = workspaceWriteChecks("current_setting('app.workspace_id')");
+
+  return transact(pool, `${setup}; ${checks.lock}; ${checks.deletion}`, async (client, results) => {
+    if (!Array.isArray(results)) throw new Error("Missing Workspace write checks");
+    const workspace = results.at(-2);
+    const deletion = results.at(-1);
+
+    if (workspace?.command !== "SELECT" || deletion?.command !== "SELECT") throw new Error("Incomplete Workspace write checks");
+    assertWorkspaceWritable(workspace.rowCount === 1, deletion.rowCount !== 0);
 
     return operation(client);
   });
@@ -385,7 +398,38 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
     return options?.retry ? retryPostgresTransaction(execute) : execute();
   }
 
+  // Each operation is an independent implicit transaction. The invoker function
+  // sets local RLS scope before touching product rows and fences its own writes.
+  async function invoke<T>(name: string, ...parameters: PostgresParameter[]): Promise<T> {
+    if (workspaceTransaction.getStore()?.active) throw new Error("Cannot start a document operation inside a Workspace transaction");
+    const values = [workspaceId, ...parameters];
+    const placeholders = values.map((_, index) => `$${index + 1}`).join(", ");
+
+    try {
+      const result = await pool.query<{ value: T }>(`SELECT ${escapeIdentifier(name)}(${placeholders}) AS value`, values);
+
+      return result.rows[0]!.value;
+    } catch (error) {
+      if (error instanceof DatabaseError) {
+        if (error.code === "DX004") throw new HttpError(403, "forbidden", "Workspace access denied.");
+
+        if (error.code === "DX005") throw new HttpError(404, "template_not_found", "Template not found");
+
+        if (error.code === "DX006") throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
+
+        if (error.code === "DX001") assertWorkspaceWritable(true, true);
+
+        if (error.code === "DX002") assertWorkspaceWritable(false, false);
+
+        if (error.code === "DX003") throw new HttpError(409, "processing_lease_lost", "Processing lease expired or was transferred");
+      }
+
+      throw error;
+    }
+  }
+
   return {
+    invoke,
     transaction: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Options) => run("write", operation, options),
     read: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
     readSnapshot: <T>(operation: (database: PostgresDatabase) => Promise<T>) => run("snapshot", operation),
@@ -393,7 +437,9 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
   };
 }
 
-async function transact<T>(pool: Pool, begin: string, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+async function transact<T>(
+  pool: Pool, begin: string, operation: (client: PoolClient, results: QueryResult | QueryResult[]) => Promise<T>,
+): Promise<T> {
   const client = await pool.connect();
   let connectionError: Error | undefined;
   let discardConnection = false;
@@ -403,8 +449,8 @@ async function transact<T>(pool: Pool, begin: string, operation: (client: PoolCl
   client.on("error", onConnectionError);
 
   try {
-    await client.query(begin);
-    const result = await operation(client);
+    const results = await client.query(begin);
+    const result = await operation(client, results);
     await client.query("COMMIT");
 
     return result;
@@ -787,27 +833,38 @@ export async function vacuumPostgresWorkspaceTables(
   }
 }
 
-/** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
-export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
-  return await workspaceWriteBlock(tx, workspaceId) === null;
+function workspaceWriteChecks(id: "$1" | "current_setting('app.workspace_id')") {
+  return {
+    lock: `SELECT id FROM workspaces WHERE id = ${id} FOR KEY SHARE`,
+    deletion: `SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = ${id}`,
+  };
 }
 
-async function workspaceWriteBlock(tx: PostgresDatabase, workspaceId: string) {
-  const workspace = await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR KEY SHARE", workspaceId);
+async function workspaceWriteState(tx: PostgresDatabase, workspaceId: string) {
+  const checks = workspaceWriteChecks("$1");
+  const workspace = await tx.get(checks.lock, workspaceId);
+  const deletion = await tx.get(checks.deletion, workspaceId);
 
-  // Use a fresh statement snapshot after waiting on a concurrent deletion request.
-  if (await tx.get("SELECT 1 FROM workspace_deletion_intents WHERE workspace_id = $1", workspaceId)) return "workspace_deleting";
+  return { exists: Boolean(workspace), deleting: Boolean(deletion) };
+}
 
-  return workspace ? null : "not_found";
+/** Hold this lock through a Workspace write so revocation and erasure cannot overtake it. */
+export async function lockLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string): Promise<boolean> {
+  const { exists, deleting } = await workspaceWriteState(tx, workspaceId);
+
+  return exists && !deleting;
+}
+
+function assertWorkspaceWritable(exists: boolean, deleting: boolean) {
+  if (deleting) throw new HttpError(409, "workspace_deleting", "Workspace deletion is in progress");
+
+  if (!exists) throw new HttpError(404, "not_found", "Workspace not found");
 }
 
 /** Use inside the accepting transaction for writes to Workspace control records. */
 export async function assertLivePostgresWorkspace(tx: PostgresDatabase, workspaceId: string) {
-  const blocked = await workspaceWriteBlock(tx, workspaceId);
-
-  if (blocked === "workspace_deleting") throw new HttpError(409, blocked, "Workspace deletion is in progress");
-
-  if (blocked === "not_found") throw new HttpError(404, blocked, "Workspace not found");
+  const { exists, deleting } = await workspaceWriteState(tx, workspaceId);
+  assertWorkspaceWritable(exists, deleting);
 }
 
 export function withPostgresInstallationSettingsWrite<T>(ownerUrl: URL, work: (db: PostgresDatabase) => Promise<T>) {

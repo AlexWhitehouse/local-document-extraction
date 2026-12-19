@@ -10,7 +10,7 @@ export type ModelConfigurationInput = {
   updatedAt: string;
 };
 
-type WorkspaceModelConfigurationRow = Omit<
+export type WorkspaceModelConfigurationRow = Omit<
   StoredWorkspaceModelConfiguration,
   "assistant_model" | "classification_model" | "sequential_calls" | "supports_pdf_input" | "supports_structured_output"
 > & {
@@ -30,7 +30,7 @@ const workspaceModelConfigurationColumns = `gateway_url, model_name, credential_
   assistant_supports_structured_output, classification_model_name, classification_supports_pdf_input,
   classification_supports_structured_output, revision, created_at, updated_at`;
 
-function decodeWorkspaceModelConfiguration(row: WorkspaceModelConfigurationRow | null): StoredWorkspaceModelConfiguration | null {
+export function decodeWorkspaceModelConfiguration(row: WorkspaceModelConfigurationRow | null): StoredWorkspaceModelConfiguration | null {
   if (!row) return null;
 
   const {

@@ -5,7 +5,7 @@ import {
   decodeColumn, isInteger, isModelSnapshot, isPageList, isStringList,
   type DocumentPacket, type DocumentProcessingStore, type PacketChildSlot, type PacketExclusion,
 } from "./localDocumentProcessingStore";
-import { insertPostgresSubmittedSourceFile, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
+import { SUBMITTED_SOURCE_SQL, submittedSourceParameters, RETAINED_SOURCE_AVAILABLE_SQL, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { linkPreparedSourceObject, prepareSourceObject, INSTALLATION_DESTINATION_ID } from "./localSourceObjectManifest";
 import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
 import { createPostgresQueuedExtractionJob, deletePostgresExtractionJob, settlePostgresDocumentPacket } from "./postgresExtractionQueue";
@@ -239,15 +239,14 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
   return {
     createDocumentPacket: (input: Parameters<DocumentProcessingStore["createDocumentPacket"]>[0]) =>
       transaction(async (db) => {
-        await insertPostgresSubmittedSourceFile(db, input.packetId, input);
         await db.run(
-          `INSERT INTO document_packets (
+          `WITH source AS (${SUBMITTED_SOURCE_SQL})
+           INSERT INTO document_packets (
              id, status, source_file_key, source_mime_type, source_name, source_file_page_count, template_id,
              template_version, template_tags, selected_pages, processing_policy, created_at, updated_at
-           ) VALUES ($1, 'queued', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)`,
-          input.packetId, input.sourceFileKey, input.sourceMimeType, input.sourceName, input.sourceFilePageCount,
-          input.templateId, input.templateVersion, JSON.stringify(input.templateTags), JSON.stringify(input.selectedPages),
-          JSON.stringify(input.processingPolicy), input.submittedAt,
+           ) SELECT job_id, 'queued', key, mime_type, name, page_count, $9, $10, $11, $12, $13, created_at, created_at FROM source`,
+          ...submittedSourceParameters(input.packetId, input), input.templateId, input.templateVersion,
+          JSON.stringify(input.templateTags), JSON.stringify(input.selectedPages), JSON.stringify(input.processingPolicy),
         );
         const packet = await readPacket(db, input.packetId);
 
@@ -472,4 +471,9 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
         return changed > 0;
       }),
   };
+}
+
+/** Submission and split claims need the packet itself, without child or cost hydration. */
+export function decodeUnretainedPacket(row: PacketRow) {
+  return decodePacket(row, [], new Map(), false, emptyCosts());
 }

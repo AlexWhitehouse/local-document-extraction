@@ -228,6 +228,7 @@ async function point(hosts: string[], extraRttMs: number) {
           await call(host, {
             op: "load",
             targets: config.balancer ? [config.balancer] : nodes.map((n) => n.origin),
+            routing: config.routing,
             apiKey: workspace.apiKey,
             templateId: workspace.templateId,
             documents,

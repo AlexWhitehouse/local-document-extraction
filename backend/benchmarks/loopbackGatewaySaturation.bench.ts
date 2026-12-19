@@ -10,7 +10,7 @@ import { createCanvas } from "@napi-rs/canvas";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 
 import { createLocalAuth } from "../src/localAuth";
-import { readPostgresConfiguration } from "../src/localConfiguration";
+import { DEFAULT_MODEL_CONCURRENCY, readPostgresConfiguration } from "../src/localConfiguration";
 import { migratePostgresInstallation } from "../src/localPostgresMigrations";
 import { createPostgresSchemaFixture } from "../src/testing/postgresFixture";
 import { ensureLocalStateDirectories } from "../src/localRuntime";
@@ -1665,7 +1665,7 @@ export function renderReport(evidence: BenchmarkEvidence, runDirectory: string):
       return `| ${result.mode} / ${result.scenario} | ${formatNumber(result.sourceCleanupsPerSecond)} | ${formatNumber(result.sourceCleanupElapsedMs / 1_000)} s | ${formatNumber(result.serverTiming.completed / elapsedSeconds)} |`;
     }),
     "",
-    `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. The provider profile \`${evidence.settings.providerProfilePath}\` sets latency, response shape and faults; its resolved copy is saved with each scenario. GO_MODEL_CONCURRENCY was ${evidence.settings.modelConcurrency}. This measures processing overhead, not model decision quality. Adaptive tuning is disabled; production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
+    `Every scenario within a PDF mode uses identical ${evidence.settings.renderPages}-page fixture bytes, two tagged candidate Templates, and fresh state. The simulated split produces one Document per page with no exclusions. Real production classification, PDF preparation, child materialization, and extraction paths run against deterministic model replies. The provider profile \`${evidence.settings.providerProfilePath}\` sets latency, response shape and faults; its resolved copy is saved with each scenario. GO_MODEL_CONCURRENCY was ${evidence.settings.modelConcurrency}. This measures processing overhead, not model decision quality. Local permit tuning is disabled and provider concurrency adapts to throttling. Production resource limits and memory-pressure pauses remain active. Differences are single-pass observations and should be repeated before drawing capacity conclusions.`,
     "",
     "## Impact relative to explicit template without splitting",
     "",
@@ -1819,7 +1819,7 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
     );
   } else {
     findings.push(
-      `model calls in flight averaged ${formatNumber(processor.meanModelInFlight)} (peak ${processor.peakModelInFlight}) of ${processor.modelConcurrency} GO_MODEL_CONCURRENCY slots; the provider semaphore was not the limit.`,
+      `model calls in flight averaged ${formatNumber(processor.meanModelInFlight)} (peak ${processor.peakModelInFlight}) of ${processor.modelConcurrency} GO_MODEL_CONCURRENCY slots.`,
     );
   }
 
@@ -1843,7 +1843,7 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
     const failed = result.outcomes.jobStatuses.failed ?? 0;
 
     findings.push(
-      `the provider answered 429 ${throttled} times out of ${result.gateway.requests} requests. ${failed} Documents failed permanently (${formatCounts(result.outcomes.errorCodes)}); nothing in the processor lowers provider concurrency after a 429.`,
+      `the provider answered 429 ${throttled} times out of ${result.gateway.requests} requests. ${failed} Documents failed permanently (${formatCounts(result.outcomes.errorCodes)}).`,
     );
   }
 
@@ -1977,10 +1977,9 @@ export function readSettings(): BenchmarkSettings {
     gatewayLatencyMs, resultFields, responseAnswerBytes,
   });
 
-  // The production default is 96. Kept below expected throughput x provider latency, it is the ceiling being measured.
   const modelConcurrency = positiveInteger(
     process.env.LOOPBACK_BENCH_MODEL_CONCURRENCY || process.env.GO_MODEL_CONCURRENCY,
-    512,
+    DEFAULT_MODEL_CONCURRENCY,
     "LOOPBACK_BENCH_MODEL_CONCURRENCY",
   );
 

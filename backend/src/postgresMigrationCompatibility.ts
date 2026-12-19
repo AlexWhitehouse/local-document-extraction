@@ -19,6 +19,7 @@ export type RollingPostgresMigration = {
 } & ({
   kind: "expand";
   addOperation?: WorkspaceOperation;
+  invokerOperations?: readonly WorkspaceOperation[];
   requiresExclusiveRuntime?: true;
   replaceOperation?: WorkspaceOperation;
   replaceIndex?: IndexReplacement;
@@ -87,7 +88,7 @@ export function checkRollingMigration(
 
     if (!migration.statements.every(expandsSchema) || invalidWorkspaceTable ||
         (migration.replaceIndex && !expandsWithIndexReplacement(migration.replaceIndex, migration.statements)) ||
-        [migration.addOperation, migration.replaceOperation].some((operation) =>
+        [migration.addOperation, migration.replaceOperation, ...migration.invokerOperations ?? []].some((operation) =>
           operation && !/^\w+\((?:\w+(?:, \w+)*)?\)$/.test(operation.signature))) {
       throw new Error(`Migration ${migration.version} contains a statement outside the expand policy.`);
     }

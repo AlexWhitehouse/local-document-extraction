@@ -1,9 +1,9 @@
 import { SaxesParser } from "saxes";
 
-/** A minimal in-memory S3 endpoint for tests, with outage and multipart tracking. */
+/** A minimal in-memory S3 endpoint for tests, with outage, multipart, request and byte tracking. */
 export function startFakeS3Server() {
   const objects = new Map<string, { bytes: Uint8Array; type: string }>();
-  const state = { down: false, multipartRequests: 0, puts: 0, gets: 0, deleteRequests: 0 };
+  const state = { down: false, multipartRequests: 0, puts: 0, gets: 0, heads: 0, deleteRequests: 0, bytesWritten: 0, bytesRead: 0 };
 
   const server = Bun.serve({
     port: 0,
@@ -32,8 +32,10 @@ export function startFakeS3Server() {
       switch (request.method) {
         case "PUT": {
           state.puts += 1;
+          const body = new Uint8Array(await request.arrayBuffer());
+          state.bytesWritten += body.byteLength;
           objects.set(key, {
-            bytes: new Uint8Array(await request.arrayBuffer()),
+            bytes: body,
             type: request.headers.get("content-type") || "application/octet-stream",
           });
 
@@ -46,7 +48,10 @@ export function startFakeS3Server() {
 
           if (!object) return missing();
 
-          if (request.method === "GET") state.gets += 1;
+          if (request.method === "GET") {
+            state.gets += 1;
+            state.bytesRead += object.bytes.byteLength;
+          } else state.heads += 1;
 
           const headers = {
             "content-type": object.type,

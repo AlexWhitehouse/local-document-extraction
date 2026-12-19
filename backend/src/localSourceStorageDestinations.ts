@@ -71,7 +71,7 @@ export type WorkspaceSourceStorage = {
   location: "installation" | "workspace";
 };
 
-export type WorkspaceSourceStorageResolver = (workspaceId: string) => Promise<WorkspaceSourceStorage>;
+export type WorkspaceSourceStorageResolver = (workspaceId: string, hasDestination?: boolean) => Promise<WorkspaceSourceStorage>;
 
 /**
  * A Workspace bucket retains new originals unless the Workspace opts out; the installation's retention
@@ -82,8 +82,8 @@ export function workspaceSourceStorageResolver(
   installation: LocalSourceStorageConfiguration,
   destinations?: Pick<LocalSourceStorageDestinations, "current">,
 ): WorkspaceSourceStorageResolver {
-  return async (workspaceId) =>
-    installation.workspaceOverridesEnabled && await destinations?.current(workspaceId)
+  return async (workspaceId, hasDestination) =>
+    installation.workspaceOverridesEnabled && destinations && (hasDestination ?? await destinations.current(workspaceId))
       ? { originalRetentionEnabled: true, location: "workspace" }
       : {
           originalRetentionEnabled: installation.originalRetentionEnabled,

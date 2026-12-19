@@ -10,6 +10,8 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
+import { extractingPacket } from "./testing/packetFixture";
+import { createWaitFor } from "./testing/waitFor";
 import { STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
 const release = "lease-test";
@@ -316,6 +318,35 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
   }
 });
 
+test("a child lease waits for its packet before locking the job and checking expiry", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  let locked: Promise<boolean> | undefined;
+
+  try {
+    await extractingPacket(store, 1);
+    const [job] = await leases.claim("job", 1);
+
+    if (!job) throw new Error("The packet child was not claimable");
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM document_packets WHERE id = 'packet' FOR UPDATE");
+      locked = store.lockProcessingLease({ jobId: job.job_id, packet: false, token: job.claim_token });
+      await waitFor(() => tx.get(`SELECT 1 FROM pg_locks WHERE NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`), "the child to wait for its packet");
+
+      // The job must still be available to the packet owner while the worker waits.
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE NOWAIT", job.job_id);
+      await tx.run("UPDATE jobs SET lease_expires_at = clock_timestamp() WHERE id = $1", job.job_id);
+    });
+    expect(await locked).toBe(false);
+  } finally {
+    await locked?.catch(() => {});
+    await store.close();
+  }
+});
+
 test("only the current processing lease can commit results after failover", async () => {
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
   const { admin } = database;
@@ -515,4 +546,317 @@ test("workspace deletion resumes at its saved erasure phase after an export hold
   await deletions.completeWorkspace(resumed, signal);
   expect(await deletions.claim("workspace")).toBeNull();
   expect(await installationObjectCleanupIsBusy(admin)).toBe(false);
+});
+
+test("a waiting extraction claim observes configuration rotation and a waiting call cannot spend an expired lease", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const jobId = "rotate";
+
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await enqueueJob(store, jobId);
+  const [job] = await leases.claim("job", 1);
+
+  if (!job) throw new Error("Missing claim");
+  const input = { jobId, token: job.claim_token, attempt: 1, at: submittedAt, config, route: "models.example.test" };
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", jobId);
+      waiting = store.claimLeasedExtraction(input);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "claim lock");
+      await tx.run("UPDATE workspace_model_configuration SET revision = revision + 1, model_name = 'replacement'");
+    });
+    expect(await waiting).toEqual({ stale: true });
+    expect(await store.getExtractionJobSummary(jobId)).toMatchObject({ status: "queued" });
+
+    const observer = store.modelCallObserver({
+      claimToken: job.claim_token, ownerId: jobId, stage: "extraction", model: "replacement", configurationRevision: 2, now: () => submittedAt,
+    });
+
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", jobId);
+      waiting = Promise.resolve(observer.started()).catch((error) => error);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "call lock");
+      await tx.run("UPDATE jobs SET lease_expires_at = clock_timestamp()");
+    });
+    expect(await waiting).toMatchObject({ code: "processing_lease_lost" });
+    expect(await database.admin.all("SELECT id FROM model_call_costs")).toEqual([]);
+  } finally {
+    await waiting?.catch(() => {});
+    await store.close();
+  }
+});
+
+test("competing finishes commit one receipt, result, index, working delete and sequential slot release together", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const jobId = "race";
+  const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  const object = "documents/installation/" + sourceFileKey;
+  await database.admin.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination)
+    VALUES (1, 'installation', $1, 's3|aws|test|documents/|path')`, submittedAt);
+
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await store.createQueuedExtractionJob({
+    jobId, sourceFileKey, sourceMimeType: "application/pdf", sourceName: null,
+    sourceFilePageCount: 1, submittedAt, templateId: "invoice", templateVersion: 1,
+  });
+  const [job] = await leases.claim("job", 1);
+
+  if (!job) throw new Error("Missing claim");
+  const token = job.claim_token;
+  const input = { jobId, token, attempt: 1, at: submittedAt, config, route: "models.example.test" };
+  const claim = await store.claimLeasedExtraction(input);
+
+  if (!claim || "stale" in claim) throw new Error("Missing attempt");
+
+  const id = await store.modelCallObserver({
+    claimToken: token, ownerId: jobId, stage: "extraction", model: "test", configurationRevision: 1, now: () => submittedAt,
+  }).started();
+
+  const finish = (key: string) => store.finishLeasedExtraction({
+    ...input, claim, modelName: "test", cleanup: { object: key },
+    receipt: { id, usage: { cost: 1, currency: "USD", cost_source: "usage.cost", request_id: "one",
+      input_tokens: 10, output_tokens: 5, cached_input_tokens: null } },
+    results: [{ field_id: claim.fields[0]!.id, status: "ok", answer: "Value", normalized_value: "Value", confidence: 1, evidence: null }],
+  });
+
+  try {
+    await expect(finish("documents/other-installation/" + sourceFileKey)).rejects.toThrow("Working Source");
+    expect(await database.admin.get("SELECT claim_token, status FROM jobs")).toEqual({ claim_token: token, status: "processing" });
+    expect(await database.admin.get("SELECT finished_at FROM model_call_costs")).toEqual({ finished_at: null });
+    expect(await database.admin.get("SELECT claim_token FROM workspace_processing_slots")).toEqual({ claim_token: token });
+    expect(await database.admin.get("SELECT deleted_at FROM source_files")).toEqual({ deleted_at: null });
+    expect(await database.admin.get("SELECT 1 FROM job_results")).toBeNull();
+
+    const results = await Promise.allSettled([finish(object), finish(object)]);
+    expect(results).toContainEqual({ status: "fulfilled", value: true });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "processing_lease_lost" }) });
+    expect(await database.admin.get("SELECT claim_token, status FROM jobs")).toEqual({ claim_token: null, status: "completed" });
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: 1 });
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots")).toBeNull();
+    expect(await database.admin.get("SELECT deleted_at FROM source_files")).toEqual({ deleted_at: submittedAt });
+    expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toEqual([{ object_key: object }]);
+    expect(await database.admin.all("SELECT text_norm FROM job_field_values")).toEqual([{ text_norm: "value" }]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("concurrent reservations and acceptances consume only one matching pair of publication records", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const jobId = "upload";
+  const key = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  const keyHash = "test-hash";
+
+  await database.admin.run("UPDATE workspaces SET api_key_hash = $1", keyHash);
+  const reserve = () => store.reserveDocumentUpload(keyHash, jobId, key, "installation/" + key, "invoice");
+
+  try {
+    const reservations = await Promise.allSettled([reserve(), reserve()]);
+    const reserved = reservations.find((result) => result.status === "fulfilled");
+
+    if (!reserved) throw new Error("No reservation");
+    expect(reservations).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "23505" }) });
+    expect(await database.admin.all("SELECT id FROM source_object_publications")).toEqual([{ id: reserved.value.id }]);
+    expect(await database.admin.all("SELECT job_id FROM source_file_deletion_intents")).toEqual([{ job_id: jobId }]);
+
+    const accept = () => store.acceptJobUpload(reserved.value, {
+      jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: key, sourceName: null,
+      sourceMimeType: "application/pdf", sourceFilePageCount: 1, submittedAt,
+    });
+
+    await database.admin.run("UPDATE workspaces SET api_key_hash = 'rotated'");
+    await expect(accept()).rejects.toMatchObject({ code: "forbidden" });
+    expect(await database.admin.get("SELECT 1 FROM source_files")).toBeNull();
+    await database.admin.run("UPDATE workspaces SET api_key_hash = $1", keyHash);
+
+    const results = await Promise.allSettled([accept(), accept()]);
+    expect(results).toContainEqual({ status: "fulfilled", value: expect.objectContaining({ job_id: jobId }) });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "source_storage_unavailable" }) });
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
+    expect(await database.admin.all("SELECT source_file_key FROM jobs")).toEqual([{ source_file_key: key }]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a reservation waiting for the Workspace lock sees deletion committed by the lock holder", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE", workspaceId);
+      waiting = store.reserveDocumentUpload("test-hash", "late", "key", "installation/key", "invoice").catch((error) => error);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "Workspace lock");
+      await tx.run("INSERT INTO workspace_deletion_intents (workspace_id, requested_at) VALUES ($1, $2)", workspaceId, submittedAt);
+    });
+    expect(await waiting).toMatchObject({ code: "workspace_deleting" });
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
+  } finally {
+    await waiting;
+    await store.close();
+  }
+});
+
+test("concurrent split claims resume one round and the last child publishes once with packet cleanup", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const packetId = "split";
+  const source = `workspaces/${workspaceId}/working/jobs/${packetId}/attempt/source.pdf`;
+  await database.admin.run(`INSERT INTO source_storage_installation (singleton, namespace, created_at, destination)
+    VALUES (1, 'installation', $1, 's3|aws|test||path')`, submittedAt);
+
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await store.createDocumentPacket({
+    packetId, templateId: "invoice", templateVersion: 1, templateTags: [], selectedPages: [1, 2],
+    sourceFileKey: source, sourceName: null, sourceFilePageCount: 2, sourceMimeType: "application/pdf", submittedAt,
+    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
+  });
+  const [claim] = await leases.claim("packet", 1);
+
+  if (!claim) throw new Error("Missing packet claim");
+  const token = claim.claim_token;
+  const { credential_ciphertext: _credential, ...model } = sequentialModel;
+  const input = { packetId, token, config, snapshot: { ...model, revision: config.revision }, at: submittedAt };
+
+  try {
+    const [packet, resumed] = await Promise.all([store.claimLeasedSplit(input), store.claimLeasedSplit(input)]);
+
+    if (!packet || !resumed) throw new Error("Missing split round");
+    expect([packet.assessment_rounds, resumed.assessment_rounds]).toEqual([1, 1]);
+
+    const accept = () => store.acceptLeasedSplit({
+      packet, token, at: submittedAt, receipt: null, groups: [[1, 2]], evidence: ["page numbers"], reason: "one document", exclusions: [],
+    });
+
+    const plans = await Promise.all([accept(), accept()]);
+    expect(plans.filter(Boolean)).toHaveLength(1);
+    const slot = plans.find(Boolean)?.[0];
+
+    if (!slot) throw new Error("Missing slot");
+    const jobId = slot.job_id;
+    const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+    const objectKey = "installation/" + sourceFileKey;
+    const child = { packetId, token, jobId, sourceFileKey };
+    const reserve = () => store.reservePacketUpload({ ...child, objectKey, size: 100 });
+    const reservations = await Promise.all([reserve(), reserve()]);
+    expect(reservations.filter(Boolean)).toHaveLength(1);
+    const reservation = reservations.find(Boolean);
+
+    if (!reservation) throw new Error("Missing reservation");
+    const packetObject = "installation/" + source;
+    const publish = () => store.acceptPacketChildUpload({ ...child, reservation, pages: 2, at: submittedAt, packetObject });
+    await database.admin.run("UPDATE source_object_manifest SET phase = 'deleting'");
+    await expect(publish()).rejects.toMatchObject({ code: "source_storage_unavailable" });
+    expect(await database.admin.all("SELECT id FROM source_object_publications")).toEqual([{ id: reservation.id }]);
+    expect(await database.admin.get("SELECT id FROM jobs")).toBeNull();
+    await database.admin.run("UPDATE source_object_manifest SET phase = 'preparing'");
+
+    const results = await Promise.allSettled([publish(), publish()]);
+    expect(results).toContainEqual({ status: "fulfilled", value: expect.objectContaining({ finished: true, job_id: jobId }) });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "processing_lease_lost" }) });
+    expect(await store.getDocumentPacket(packetId)).toMatchObject({ status: "processing_children", children: [{ job_id: jobId, source_pages: [1, 2] }] });
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_object_manifest")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toEqual([{ object_key: packetObject }]);
+  } finally {
+    await store.close();
+  }
+});
+
+test("a reused application connection scopes admission and late receipts to one Workspace", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release }, 1);
+  const { store } = await prepareWork(database);
+  const other = "other-workspace";
+  await database.seedWorkspaces(other);
+  const second = createPostgresWorkspaceProductStore(bindPostgresWorkspace(database.pool, other));
+
+  const usage = { cost: 2, currency: "USD", cost_source: "usage.cost", request_id: null,
+    input_tokens: 1, output_tokens: 2, cached_input_tokens: null } as const;
+
+  try {
+    await store.postgresModelConfiguration.put({ configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt });
+    await store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: true });
+    expect(await store.admissionContext()).toMatchObject({ configuration: { revision: 1 }, settings: { enable_smart_splitting: true } });
+    expect(await second.admissionContext()).toMatchObject({ configuration: null, settings: null });
+    expect(await database.get("SELECT * FROM workspace_model_configuration")).toBeNull();
+
+    const ownerId = "paid";
+    await enqueueJob(store, ownerId);
+
+    const id = await store.modelCallObserver({
+      ownerId, stage: "extraction", model: "test", configurationRevision: 1, now: () => submittedAt,
+    }).started();
+
+    await second.settleDocumentCall(ownerId, { id, usage }, submittedAt);
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: null });
+    await store.settleDocumentCall(ownerId, { id, usage }, submittedAt);
+    await store.settleDocumentCall(ownerId, { id, usage: { ...usage, cost: 4 } }, submittedAt);
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: 2 });
+    expect(await database.get("SELECT * FROM model_call_costs")).toBeNull();
+  } finally {
+    await second.close();
+    await store.close();
+  }
+});
+
+test("acceptance waiting behind Source cleanup rolls back both the owner and publication acknowledgement", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  const jobId = "expiring";
+  const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  await database.admin.run("UPDATE workspaces SET api_key_hash = 'test-hash'");
+  const reservation = await store.reserveDocumentUpload("test-hash", jobId, sourceFileKey, "installation/" + sourceFileKey, "invoice");
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT 1 FROM source_file_deletion_intents WHERE job_id = $1 FOR UPDATE", jobId);
+      waiting = store.acceptJobUpload(reservation, {
+        jobId, templateId: "invoice", templateVersion: 1, sourceFileKey, sourceName: null,
+        sourceMimeType: "application/pdf", sourceFilePageCount: 1, submittedAt,
+      }).catch((error) => error);
+
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "cleanup lock");
+      await tx.run("UPDATE source_file_deletion_intents SET publication_expires_at = NULL, not_before = NULL WHERE job_id = $1", jobId);
+    });
+    expect(await waiting).toMatchObject({ code: "source_storage_unavailable" });
+    expect(await database.admin.get("SELECT id FROM jobs")).toBeNull();
+    expect(await database.admin.get("SELECT key FROM source_files")).toBeNull();
+    expect(await database.admin.get("SELECT id FROM source_object_publications")).toEqual({ id: reservation.id });
+
+    await store.acknowledgeDocumentUpload(reservation);
+    expect(await database.admin.get("SELECT id FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT source_file_key FROM source_file_deletion_intents")).toEqual({ source_file_key: sourceFileKey });
+  } finally {
+    await waiting;
+    await store.close();
+  }
 });

@@ -8,7 +8,7 @@ import { isJsonObject, isJsonArray, isString, isNumber, parseJson, type JsonValu
 import { nowIso, newId } from "./lib/ids";
 import { HttpError } from "./lib/http";
 import { GO_BRIDGE, goBridgeRunsAfterCancellation } from "./goBridgeContract";
-import { SourceObjectMissingError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
+import { SourceObjectExistsError, SourceObjectMissingError, SourceObjectPutRejectedError, SourceObjectUnavailableError } from "./s3SourceObjectStore";
 import { extractionRetryDelay, EXTRACTION_MAX_ATTEMPTS } from "./extractionRetryPolicy";
 import {
   buildExtractionRequest, buildChatCompletionsUrl, getModelGatewayRouteLabel, buildModelResponseFormat, parseExtractionContent,
@@ -22,7 +22,7 @@ import {
 import { readModelCallUsage, type ModelCallObserver, type ModelCallUsage } from "./consumer/modelUsage";
 import { normalizeModelResults } from "./consumer/modelResultNormalizer";
 import { verifyPdfBlankPages, withPdfOperationCapacity, PdfPageSelectionError } from "./lib/pdfPageOperations";
-import { workspaceModelForRole, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
+import { type StoredWorkspaceModelConfiguration, workspaceModelForRole, configurationMissing, createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 import type { LocalWorkspaceProductStoreHandle } from "./localWorkspaceProductStoreRegistry";
 import type { LocalQueuedExtractionJob } from "./localExtractionQueue";
 import type { LocalSourceFileStore } from "./sourceFileStore";
@@ -95,6 +95,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
   let packet: DocumentPacket | null = null;
   let claimed: LocalClaimedExtractionJob | null = null;
   let children: PacketChildSlot[] = [];
+  let acceptedSlots: PacketChildSlot[] | null = null;
+  let splitGateway: ModelGatewayConfiguration | undefined;
   const childWorkingKeys = new Map<string, string>();
   let observer: ModelCallObserver | null = null;
   let model: { modelName: string; route: string } | null = null;
@@ -122,10 +124,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
     const result = await transaction(apply);
 
-    if (usage && pendingUsage === usage) {
-      receipts.delete(usage.id);
-      pendingUsage = null;
-    }
+    if (usage && pendingUsage === usage) consumeUsage();
 
     return result;
   };
@@ -204,18 +203,28 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     }
   };
 
-  const resolveModel = async (stage: "extraction" | "auto_template" | "split") => {
-    const config = await store.readModelConfiguration();
-
+  const selectModel = (stage: "extraction" | "auto_template" | "split", config: StoredWorkspaceModelConfiguration | null) => {
     if (!config) throw configurationMissing();
     const credential = vault.decrypt(workspaceId, config.credential_ciphertext);
     const selected = workspaceModelForRole(config, stage === "extraction" ? "extraction" : "classification");
     const gateway = { ...selected, workspaceId, credential, requestTimeoutMs: options.timeoutMs };
 
-    observer = store.modelCallObserver({ ownerId, stage, model: selected.model_name, configurationRevision: config.revision, now });
+    observer = store.modelCallObserver({ ownerId, stage, model: selected.model_name, configurationRevision: config.revision, claimToken: job.claim_token, now });
     model = { modelName: selected.model_name, route: getModelGatewayRouteLabel(gateway) };
 
     return { gateway, snapshot: { ...selected, revision: config.revision } };
+  };
+
+  const resolveModel = async (stage: "extraction" | "auto_template" | "split") =>
+    selectModel(stage, await store.readModelConfiguration());
+
+  const settleReceipt = (receipt: ModelCallObserver, id: string, usage: ModelCallUsage) =>
+    job.claim_token ? store.settleDocumentCall(ownerId, { id, usage }, now()) : receipt.finished(id, usage);
+
+  const consumeUsage = () => {
+    if (!pendingUsage) return;
+    receipts.delete(pendingUsage.id);
+    pendingUsage = null;
   };
 
   const descriptor = async (gateway: ModelGatewayConfiguration, request: ModelRequest, mime: string, marker: string, pages?: number[]) => {
@@ -228,7 +237,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     const source = await sourcePath();
     sourceByteSize = (await stat(source)).size;
     const render = mime === "application/pdf" && !gateway.supports_pdf_input;
-    const pageCount = (await store.getProcessingSource(ownerId))?.source_file_page_count ?? undefined;
+    const pageCount = (sourceMetadata ?? await store.getProcessingSource(ownerId))?.source_file_page_count ?? undefined;
     let selected = sourceView?.pages ? (pages ? pages.map((page) => sourceView!.pages![page - 1]!) : sourceView.pages) : pages;
 
     // Every page in order is the original file, so a PDF-input model needs no subset
@@ -279,6 +288,80 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
     }
   };
 
+  const claimExtraction = async (updatedAt: string) => {
+    if (job.claim_token) {
+      const config = await store.attemptConfiguration();
+      let resolved;
+
+      try { resolved = selectModel("extraction", config); } catch { /* Claim without a model below. */ }
+
+      if (config && resolved) {
+        signal.throwIfAborted();
+
+        const current = await store.claimLeasedExtraction({
+          jobId: ownerId, token: job.claim_token, attempt, at: updatedAt, config,
+          route: getModelGatewayRouteLabel(resolved.gateway),
+        });
+
+        if (!current) return null;
+
+        if (!("stale" in current)) {
+          sourceMetadata = current;
+
+          return { current, resolved };
+        }
+      }
+    }
+
+    // A changed revision, missing credential or unleased attempt needs the
+    // regular transaction to resolve the model and claim against fresh state.
+    return write(async () => {
+      let resolved: Awaited<ReturnType<typeof resolveModel>> | null = null;
+
+      try { resolved = await resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
+
+      const claimInput: Parameters<typeof store.claimExtractionJobForProcessing>[0] = { jobId: ownerId, attempt, claimedAt: updatedAt };
+
+      if (job.claim_token) claimInput.claimToken = job.claim_token;
+
+      if (resolved) {
+        claimInput.model = {
+          configurationRevision: resolved.snapshot.revision,
+          modelName: resolved.gateway.model_name,
+          route: getModelGatewayRouteLabel(resolved.gateway),
+        };
+      }
+
+      const current = await store.claimExtractionJobForProcessing(claimInput);
+
+      if (!current) return null;
+      sourceMetadata = await store.getProcessingSource(ownerId);
+
+      return { current, resolved };
+    });
+
+  };
+
+  const claimSplit = async (at: string) => {
+    if (!job.claim_token) return null;
+    const config = await store.attemptConfiguration();
+
+    if (!config) return null;
+    let resolved;
+
+    try { resolved = selectModel("split", config); } catch { return null; }
+
+    signal.throwIfAborted();
+    const current = await store.claimLeasedSplit({ packetId: ownerId, token: job.claim_token, config, snapshot: resolved.snapshot, at });
+
+    if (!current) return null;
+    packet = current;
+    sourceMetadata = { ...current, retained_object_key: null, source_retained_remotely: false };
+    splitGateway = resolved.gateway;
+
+    return current;
+  };
+
   const parsedAssessment = (body: JsonValue) => {
     const content = readRunResultContent(body);
 
@@ -305,8 +388,10 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "next": {
         let stage: "split" | "route" | "extract" | "materialize";
 
-        if (job.kind === "packet") {
-          const current = await store.getDocumentPacket(ownerId);
+        if (job.kind === "packet" && acceptedSlots) {
+          stage = "materialize";
+        } else if (job.kind === "packet") {
+          const current = await claimSplit(updatedAt) ?? await store.getDocumentPacket(ownerId);
 
           if (current?.status === "completed" && current.outcome === "no_documents") await cleanup();
 
@@ -393,7 +478,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       case "split/claim": {
         await sourcePath();
 
-        const gateway = await write(async () => {
+        const gateway = splitGateway ?? await write(async () => {
           const current = await store.getDocumentPacket(ownerId);
 
           if (!current) return null;
@@ -410,6 +495,8 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           return resolved.gateway;
         });
+
+        splitGateway = undefined;
 
         if (!packet || !gateway) return { done: true };
 
@@ -451,6 +538,16 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           result = { status: "uncertain", groups: [], exclusions: [], reason: error.message, evidence: [] };
         }
 
+        if (job.claim_token && result.status === "resolved" && result.groups.length && !packet.source_retained) {
+          signal.throwIfAborted();
+          acceptedSlots = await store.acceptLeasedSplit({
+            packet, token: job.claim_token, at: updatedAt, receipt: pendingUsage, ...result,
+          });
+          consumeUsage();
+
+          return {};
+        }
+
         const round = packet.assessment_rounds;
 
         const accepted = await write(async () => {
@@ -466,13 +563,13 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       }
 
       case "materialize/claim": {
-        packet = await store.getDocumentPacket(ownerId);
-        children = packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
+        if (!acceptedSlots) packet = await store.getDocumentPacket(ownerId);
+        children = acceptedSlots ?? packet?.child_slots.filter((slot) => slot.state === "reserved") ?? [];
         childWorkingKeys.clear();
 
         if (!children.length) return { groups: [] };
         const source = await sourcePath();
-        const packetSource = await store.getProcessingSource(ownerId);
+        const packetSource = acceptedSlots ? sourceMetadata : await store.getProcessingSource(ownerId);
         const newJobKey = options.sourceFiles.newJobKey;
         const handoff = [];
 
@@ -503,7 +600,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error("Invalid child artifact size");
 
-          const packetSource = await store.getProcessingSource(ownerId);
+          const packetSource = acceptedSlots ? sourceMetadata : await store.getProcessingSource(ownerId);
           const objects = options.sourceObjects;
 
           // Child originals stay beside the packet's, so they never depend on a later settings change.
@@ -543,7 +640,21 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
           const reservation = { packetId: ownerId, jobId: slot.job_id, sourceFileKey, retainedObjectKey };
 
-          if (!await write(() => store.reservePacketChildSource({
+          // A freshly accepted working-only split has no earlier child keys to retire.
+          // Recovery and retained originals still use the full replacement protocol.
+          const deferred = acceptedSlots && packetSource && job.claim_token && workingObjectKey
+            ? options.sourceFiles.completionCleanup?.(packetSource.source_file_key, workspaceId) : null;
+
+          let upload;
+          let putFinished = false;
+
+          if (deferred?.object && workingObjectKey && job.claim_token) {
+            upload = await store.reservePacketUpload({
+              ...reservation, token: job.claim_token, objectKey: workingObjectKey, size: info.size,
+            });
+
+            if (!upload) continue;
+          } else if (!await write(() => store.reservePacketChildSource({
             ...reservation, expectedSourceFileKey: slot.source_file_key, uploads,
           }))) continue;
           let accepted = false;
@@ -551,27 +662,53 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           try {
             if (!reuseOriginal) {
               assertUploadWindow();
-              await options.sourceFiles.promoteTemporary({ workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey });
+              await options.sourceFiles.promoteTemporary({
+                workspaceId, jobId: slot.job_id, mimeType: "application/pdf", temporaryPath, destinationKey: sourceFileKey,
+                ...(upload && { publication: upload }),
+              });
+              putFinished = true;
             }
 
             if (destination && retainedObjectKey) {
-              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open(sourceFileKey, workspaceId);
+              // Publication left the working copy in this machine's scratch cache, so the copy normally reads no object.
+              const published = reuseOriginal ? null : await options.sourceFiles.openForRead(sourceFileKey, workspaceId);
 
-              if (!file) throw new Error("Working document Source is missing");
-              assertUploadWindow();
-              await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
+              try {
+                const file = reuseOriginal ? artifactFile : published?.file;
+
+                if (!file) throw new Error("Working document Source is missing");
+                assertUploadWindow();
+                await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
+              } finally {
+                published?.release();
+              }
             }
 
             assertUploadWindow();
             const publication = { ...reservation, sourceFilePageCount: slot.pages.length, updatedAt: now() };
-            const queued = await write(() => store.materializePacketChild(workingObjectKey ? { ...publication, workingObjectKey } : publication));
+
+            const queued = upload && deferred?.object && job.claim_token ? await store.acceptPacketChildUpload({
+              ...reservation, token: job.claim_token, reservation: upload, pages: slot.pages.length,
+              at: publication.updatedAt, packetObject: deferred.object,
+            }) : await write(() => store.materializePacketChild(workingObjectKey ? { ...publication, workingObjectKey } : publication));
+
             accepted = Boolean(queued);
 
             if (!accepted) continue;
 
+            if (queued && "finished" in queued && queued.finished && deferred) {
+              job.released_token = job.claim_token;
+              await deferred.evict().catch(() => {});
+            }
+
             if (queued) await options.schedule({ ...queued, workspace_id: workspaceId, enqueued_at: now() });
+          } catch (error) {
+            if (error instanceof SourceObjectExistsError || error instanceof SourceObjectPutRejectedError) putFinished = true;
+            throw error;
           } finally {
             if (!accepted) {
+              if (putFinished && upload) await store.acknowledgeDocumentUpload(upload);
+
               const committed = await store.hasCommittedPacketChildSource(reservation).catch((error) => {
                 console.warn("Could not verify the packet child's Source publication", error);
 
@@ -586,38 +723,17 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
           }
         }
 
+        acceptedSlots = null;
+
+        if (job.released_token) return {};
+
         if (await write(async () => await store.finishPacketMaterialization({ packetId: ownerId, updatedAt: now() }))) await cleanup();
 
         return {};
       }
 
       case "extract/claim": {
-        // Resolve the configuration first so the claim and model record share one
-        // commit; a configuration failure still surfaces after the claim, as before.
-        const claim = await write(async () => {
-          let resolved: Awaited<ReturnType<typeof resolveModel>> | null = null;
-
-          try { resolved = await resolveModel("extraction"); } catch { /* Re-raised after the claim below. */ }
-
-          const claimInput: Parameters<typeof store.claimExtractionJobForProcessing>[0] = { jobId: ownerId, attempt, claimedAt: updatedAt };
-
-          if (job.claim_token) claimInput.claimToken = job.claim_token;
-
-          if (resolved) {
-            claimInput.model = {
-              configurationRevision: resolved.snapshot.revision,
-              modelName: resolved.gateway.model_name,
-              route: getModelGatewayRouteLabel(resolved.gateway),
-            };
-          }
-
-          const current = await store.claimExtractionJobForProcessing(claimInput);
-
-          if (!current) return null;
-          sourceMetadata = await store.getProcessingSource(ownerId);
-
-          return { current, resolved };
-        });
+        const claim = await claimExtraction(updatedAt);
 
         if (!claim) return { done: true };
         claimed = claim.current;
@@ -634,13 +750,34 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         const results = normalizeModelResults(claimed.fields, parseExtractionContent(readRunResultContent(body)));
         outcome("success");
 
-        if (await write(async () => await store.completeExtractionJob({ jobId: ownerId, attempt, completedAt: updatedAt, modelName: model!.modelName, route: model!.route, results }))) {
+        const deferred = job.claim_token ? options.sourceFiles.completionCleanup?.(claimed.source_file_key, workspaceId) : null;
+        let completed;
+
+        if (job.claim_token && deferred) {
+          signal.throwIfAborted();
+          completed = await store.finishLeasedExtraction({
+            claim: claimed, token: job.claim_token, attempt, at: updatedAt, ...model, results, receipt: pendingUsage, cleanup: deferred,
+          });
+          consumeUsage();
+
+          if (completed) {
+            job.released_token = job.claim_token;
+
+            if (!claimed.source_retained || claimed.source_retained_remotely) await deferred.evict().catch(() => {});
+          }
+        } else {
+          completed = await write(() => store.completeExtractionJob({
+            jobId: ownerId, attempt, completedAt: updatedAt, modelName: model!.modelName, route: model!.route, results,
+          }));
+        }
+
+        if (completed) {
           try { options.completed?.(workspaceId); }
           catch { /* Diagnostics cannot change processing outcomes. */ }
 
           options.productAnalytics?.record({ type: "extraction_completed", workspaceId, templateId: claimed.template_id, templateVersion: claimed.template_version, extractionJobId: ownerId, status: "completed", attempt, sourceMimeType: claimed.source_mime_type, sourceByteSize, modelName: model.modelName, fieldCount: claimed.fields.length });
 
-          await cleanup();
+          if (!deferred) await cleanup();
         }
 
         return {};
@@ -650,7 +787,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
         if (!observer) throw new Error("No model attempt");
         modelCallStarted = true;
         const currentObserver = observer;
-        const id = await write(() => currentObserver.started());
+        const id = job.claim_token ? await currentObserver.started() : await write(() => currentObserver.started());
         receipts.set(id, observer);
         // The provider wait needs no local permit; Go resumes before reading the response.
         context.capacity?.suspend();
@@ -668,7 +805,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
 
         // A paid call can settle after its processing lease expired. Only
         // document mutations need the lease, and the receipt update is idempotent.
-        await receiptObserver.finished(id, usage);
+        await settleReceipt(receiptObserver, id, usage);
         receipts.delete(id);
 
         return {};
@@ -769,7 +906,7 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
       // for the paid attempt; accounting failure must never trigger a new call.
       if (pendingUsage) {
         try {
-          await receiptObserver.finished(id, pendingUsage.usage);
+          await settleReceipt(receiptObserver, id, pendingUsage.usage);
           receipts.delete(id);
         }
         catch { /* The durable receipt remains explicitly unknown. */ }
