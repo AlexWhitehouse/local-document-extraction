@@ -8,6 +8,7 @@ export type LocalQueuedExtractionJob = {
   kind?: "packet";
   enqueued_at: string;
   claim_token?: string;
+  released_token?: string;
   attempt?: number;
   not_before?: string;
 };

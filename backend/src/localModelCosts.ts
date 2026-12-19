@@ -132,6 +132,7 @@ type ModelCostObserverInput = {
   stage: ProcessingCostStage;
   model: string;
   configurationRevision: number;
+  claimToken?: string;
   now: () => string;
 };
 
@@ -141,24 +142,34 @@ export function createPostgresModelCostStore(workspace: ReturnType<typeof bindPo
   return {
     modelCallObserver(input: ModelCostObserverInput): ModelCallObserver {
       return {
-        started: () => transaction(async (db) => {
-          const id = newId("call");
+        started: async () => {
+          if (input.claimToken) {
+            const id = newId("call");
+            await workspace.invoke("start_document_call", input.ownerId, input.claimToken, id, input.stage,
+              input.model, input.configurationRevision, input.now());
 
-          const owner = input.stage === "split"
-            ? "SELECT id AS packet_id FROM document_packets WHERE id = $2"
-            : `SELECT r.parent_packet_id AS packet_id FROM jobs j
-               LEFT JOIN document_routing r ON (r.workspace_id, r.job_id) = (j.workspace_id, j.id) WHERE j.id = $2`;
+            return id;
+          }
 
-          const inserted = await db.run(
-            `INSERT INTO model_call_costs (id, owner_id, packet_id, stage, model, configuration_revision, started_at)
-             SELECT $1, $2, owner.packet_id, $3, $4, $5, $6 FROM (${owner}) owner`,
-            id, input.ownerId, input.stage, input.model, input.configurationRevision, input.now(),
-          );
+          return transaction(async (db) => {
+            const id = newId("call");
 
-          if (!inserted) throw new Error("Cost owner is no longer available");
+            const owner = input.stage === "split"
+              ? "SELECT id AS packet_id FROM document_packets WHERE id = $2"
+              : `SELECT r.parent_packet_id AS packet_id FROM jobs j
+                 LEFT JOIN document_routing r ON (r.workspace_id, r.job_id) = (j.workspace_id, j.id) WHERE j.id = $2`;
 
-          return id;
-        }),
+            const inserted = await db.run(
+              `INSERT INTO model_call_costs (id, owner_id, packet_id, stage, model, configuration_revision, started_at)
+               SELECT $1, $2, owner.packet_id, $3, $4, $5, $6 FROM (${owner}) owner`,
+              id, input.ownerId, input.stage, input.model, input.configurationRevision, input.now(),
+            );
+
+            if (!inserted) throw new Error("Cost owner is no longer available");
+
+            return id;
+          });
+        },
         finished: (id, usage) => transaction(async (db) => {
           await db.run(
             `UPDATE model_call_costs SET amount = $3, currency = $4, cost_source = $5, request_id = $6,

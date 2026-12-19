@@ -547,3 +547,107 @@ test("workspace deletion resumes at its saved erasure phase after an export hold
   expect(await deletions.claim("workspace")).toBeNull();
   expect(await installationObjectCleanupIsBusy(admin)).toBe(false);
 });
+
+test("a waiting extraction claim observes configuration rotation and a waiting call cannot spend an expired lease", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const jobId = "rotate";
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await enqueueJob(store, jobId);
+  const [job] = await leases.claim("job", 1);
+
+  if (!job) throw new Error("Missing claim");
+  const input = { jobId, token: job.claim_token, attempt: 1, at: submittedAt, config, route: "models.example.test" };
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", jobId);
+      waiting = store.claimLeasedExtraction(input);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "claim lock");
+      await tx.run("UPDATE workspace_model_configuration SET revision = revision + 1, model_name = 'replacement'");
+    });
+    expect(await waiting).toEqual({ stale: true });
+    expect(await store.getExtractionJobSummary(jobId)).toMatchObject({ status: "queued" });
+
+    const observer = store.modelCallObserver({
+      claimToken: job.claim_token, ownerId: jobId, stage: "extraction", model: "replacement", configurationRevision: 2, now: () => submittedAt,
+    });
+
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", jobId);
+      waiting = Promise.resolve(observer.started()).catch((error) => error);
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "call lock");
+      await tx.run("UPDATE jobs SET lease_expires_at = clock_timestamp()");
+    });
+    expect(await waiting).toMatchObject({ code: "processing_lease_lost" });
+    expect(await database.admin.all("SELECT id FROM model_call_costs")).toEqual([]);
+  } finally {
+    await waiting?.catch(() => {});
+    await store.close();
+  }
+});
+
+test("competing finishes commit one receipt, result, index, working delete and sequential slot release together", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const jobId = "race";
+  const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  const object = "installation/" + sourceFileKey;
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await store.createQueuedExtractionJob({
+    jobId, sourceFileKey, sourceMimeType: "application/pdf", sourceName: null,
+    sourceFilePageCount: 1, submittedAt, templateId: "invoice", templateVersion: 1,
+  });
+  const [job] = await leases.claim("job", 1);
+
+  if (!job) throw new Error("Missing claim");
+  const token = job.claim_token;
+  const input = { jobId, token, attempt: 1, at: submittedAt, config, route: "models.example.test" };
+  const claim = await store.claimLeasedExtraction(input);
+
+  if (!claim || "stale" in claim) throw new Error("Missing attempt");
+
+  const id = await store.modelCallObserver({
+    claimToken: token, ownerId: jobId, stage: "extraction", model: "test", configurationRevision: 1, now: () => submittedAt,
+  }).started();
+
+  const finish = (key: string) => store.finishLeasedExtraction({
+    ...input, claim, modelName: "test", cleanup: { object: key },
+    receipt: { id, usage: { cost: 1, currency: "USD", cost_source: "usage.cost", request_id: "one",
+      input_tokens: 10, output_tokens: 5, cached_input_tokens: null } },
+    results: [{ field_id: claim.fields[0]!.id, status: "ok", answer: "Value", normalized_value: "Value", confidence: 1, evidence: null }],
+  });
+
+  try {
+    await expect(finish("other-workspace/source.pdf")).rejects.toThrow("Working Source");
+    expect(await database.admin.get("SELECT claim_token, status FROM jobs")).toEqual({ claim_token: token, status: "processing" });
+    expect(await database.admin.get("SELECT finished_at FROM model_call_costs")).toEqual({ finished_at: null });
+    expect(await database.admin.get("SELECT claim_token FROM workspace_processing_slots")).toEqual({ claim_token: token });
+    expect(await database.admin.get("SELECT deleted_at FROM source_files")).toEqual({ deleted_at: null });
+    expect(await database.admin.get("SELECT 1 FROM job_results")).toBeNull();
+
+    const results = await Promise.allSettled([finish(object), finish(object)]);
+    expect(results).toContainEqual({ status: "fulfilled", value: true });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "processing_lease_lost" }) });
+    expect(await database.admin.get("SELECT claim_token, status FROM jobs")).toEqual({ claim_token: null, status: "completed" });
+    expect(await database.admin.get("SELECT amount FROM model_call_costs")).toEqual({ amount: 1 });
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots")).toBeNull();
+    expect(await database.admin.get("SELECT deleted_at FROM source_files")).toEqual({ deleted_at: submittedAt });
+    expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toEqual([{ object_key: object }]);
+    expect(await database.admin.all("SELECT text_norm FROM job_field_values")).toEqual([{ text_norm: "value" }]);
+  } finally {
+    await store.close();
+  }
+});

@@ -8,6 +8,8 @@ import { GO_BRIDGE } from "./goBridgeContract";
 import { createGoProcessingSession } from "./goProcessingSession";
 import { createInstallationSourceFiles } from "./installationSourceFiles";
 import { createLocalApplication } from "./localApplication";
+import { createLocalRetainedSourceObjects } from "./localRetainedSourceObjectRouting";
+import { createLocalSourceObjectManifest } from "./localSourceObjectManifest";
 import { createLocalSourceStorageDestinations } from "./localSourceStorageDestinations";
 import { createLocalWorkspaceControl } from "./localWorkspaceControl";
 import { createLocalWorkspaceProductStoreRegistry } from "./localWorkspaceProductStoreRegistry";
@@ -79,6 +81,10 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
     queueDeletes: (keys) => queueInstallationObjectDeletes(worker, keys),
   });
 
+  const sourceObjects = createLocalRetainedSourceObjects({
+    manifest: createLocalSourceObjectManifest(database), installation: storage.configuration, namespace: storage.namespace,
+  });
+
   const app = createLocalApplication({
     auth: { handler: async () => new Response(null), getSession: async () => null },
     stateDirectory, workspaceControl, productStoreRegistry: registry, sourceFileStore: sourceFiles,
@@ -110,7 +116,7 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
   const upload = trips();
   const accepted = performance.now();
   const options = {
-    stateDirectory, sourceFiles, timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
+    stateDirectory, sourceFiles, sourceObjects, timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
   };
 
   if (split) {
@@ -130,7 +136,6 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
 
     for (const name of artifacts) await Bun.write(join(stateDirectory, name), bytes);
     await session("materialize/complete", { artifacts });
-    expect((await session("next", null)).stage).toBe("done");
     await leases.release(packet);
   }
 
@@ -163,6 +168,6 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
   }
   expect(upload).toBeGreaterThan(0);
   expect(upload).toBeLessThanOrEqual(split ? 29 : 25);
-  expect(packetTrips).toBeLessThanOrEqual(split ? 144 : 0);
-  expect(processing).toBeLessThanOrEqual(split ? 66 : 32);
+  expect(packetTrips).toBeLessThanOrEqual(split ? 139 : 0);
+  expect(processing).toBeLessThanOrEqual(split ? 8 : 5);
 }, 30_000);

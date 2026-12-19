@@ -171,7 +171,7 @@ export function createLocalExtractionRunner({
     const tokens: string[] = [];
 
     for (const [token, entry] of active) {
-      if (!entry.release && (!entry.controller.signal.aborted || entry.interrupted)) tokens.push(token);
+      if (entry.job.released_token !== token && !entry.release && (!entry.controller.signal.aborted || entry.interrupted)) tokens.push(token);
     }
 
     if (!tokens.length) return;
@@ -180,7 +180,7 @@ export function createLocalExtractionRunner({
       for (const token of tokens) {
         const entry = active.get(token);
 
-        if (!entry || entry.release || (entry.controller.signal.aborted && !entry.interrupted)) continue;
+        if (!entry || entry.job.released_token === token || entry.release || (entry.controller.signal.aborted && !entry.interrupted)) continue;
         const deadline = renewed.get(token);
 
         if (deadline === undefined || performance.now() >= entry.deadline) loseLease(entry);

@@ -366,7 +366,8 @@ export function createPostgresProcessingLeases(db: PostgresDatabase, machineId: 
         return new Map(renewed.map((row) => [row.claim_token, localDeadline(startedAt, row)]));
       });
     },
-    release(job: ClaimedJob, interrupted = false) {
+    async release(job: ClaimedJob, interrupted = false) {
+      if (job.released_token === job.claim_token) return;
       const packet = job.kind === "packet";
       const table = packet ? "document_packets" : "jobs";
 

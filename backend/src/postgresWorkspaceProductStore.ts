@@ -1,3 +1,4 @@
+import { createPostgresDocumentOperations } from "./postgresDocumentOperations";
 import type { JsonObject } from "../../shared/json";
 import { postgresEventPublisher } from "./installationEvents";
 import { createPostgresJobSearchStore } from "./jobSearchQuery";
@@ -29,6 +30,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
 
   return {
     ...createPostgresWorkspaceTemplateStore(workspace),
+    ...createPostgresDocumentOperations(workspace),
     ...createPostgresExtractionQueueStore(workspace),
     ...createPostgresExtractionReadStore(workspace),
     ...createPostgresDocumentRoutingStore(workspace),

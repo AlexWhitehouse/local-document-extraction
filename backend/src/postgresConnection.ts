@@ -398,7 +398,30 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
     return options?.retry ? retryPostgresTransaction(execute) : execute();
   }
 
+  // Each operation is an independent implicit transaction. The invoker function
+  // sets local RLS scope before touching product rows and fences its own writes.
+  async function invoke<T>(name: string, ...parameters: PostgresParameter[]): Promise<T> {
+    if (workspaceTransaction.getStore()?.active) throw new Error("Cannot start a document operation inside a Workspace transaction");
+    const values = [workspaceId, ...parameters];
+    const placeholders = values.map((_, index) => `$${index + 1}`).join(", ");
+
+    try {
+      const result = await pool.query<{ value: T }>(`SELECT ${escapeIdentifier(name)}(${placeholders}) AS value`, values);
+
+      return result.rows[0]!.value;
+    } catch (error) {
+      if (error instanceof DatabaseError) {
+        if (error.code === "DX001") assertWorkspaceWritable(true, true);
+        if (error.code === "DX002") assertWorkspaceWritable(false, false);
+        if (error.code === "DX003") throw new HttpError(409, "processing_lease_lost", "Processing lease expired or was transferred");
+      }
+
+      throw error;
+    }
+  }
+
   return {
+    invoke,
     transaction: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Options) => run("write", operation, options),
     read: <T>(operation: (database: PostgresDatabase) => Promise<T>, options?: Pick<Options, "joinWorkspaceTransaction">) => run("read", operation, options),
     readSnapshot: <T>(operation: (database: PostgresDatabase) => Promise<T>) => run("snapshot", operation),

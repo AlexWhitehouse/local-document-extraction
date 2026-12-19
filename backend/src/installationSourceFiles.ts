@@ -316,6 +316,16 @@ export function createInstallationSourceFiles({
       return read;
     },
     delete: remove,
+    completionCleanup(key, workspaceId) {
+      // Legacy views need a second delete for their backing object.
+      if (!queueDeletes || key.endsWith("/source.view")) return null;
+      assertWorkspaceKey(key, workspaceId);
+
+      return {
+        object: key.endsWith("/source.retained") ? null : qualified(key),
+        evict: () => cache.remove(cacheEntry(key)),
+      };
+    },
     deferDelete: (key, workspaceId) => remove(key, workspaceId, true),
     async eraseWorkspace(workspaceId, run = (erase) => erase()) {
       const workspace = workspaceScope(workspaceId);

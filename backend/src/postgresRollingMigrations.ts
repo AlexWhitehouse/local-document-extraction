@@ -1,3 +1,4 @@
+import { documentOperationsMigration } from "./postgresDocumentOperationsMigration";
 import { readSourceStorageConfiguration } from "./localConfiguration";
 import { eventChannels } from "./installationEvents";
 import { postgresUtcTimestamp } from "./postgresConnection";
@@ -302,5 +303,5 @@ export function postgresRollingMigrations(environment: NodeJS.ProcessEnv): reado
       "DROP INDEX IF EXISTS cost_uploads_hour_kind_page",
       "DROP INDEX IF EXISTS cost_documents_hour_sample",
     ],
-  }];
+  }, documentOperationsMigration];
 }
