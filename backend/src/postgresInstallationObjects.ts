@@ -1,5 +1,5 @@
 import type { PostgresDatabase } from "./postgresConnection";
-import type { RunScheduledItem } from "./scheduledTaskItem";
+import type { RunScheduledItem, ScheduledTaskOutcome } from "./scheduledTaskItem";
 
 const objectCleanupTasks = [
   "source-retention", "source-staging", "evaluation-library", "retained-objects",
@@ -88,52 +88,116 @@ export async function queueInstallationObjectDeletes(db: PostgresDatabase, keys:
     SELECT DISTINCT unnest($1::text[]) ORDER BY 1 ON CONFLICT DO NOTHING`, keys);
 }
 
+/** Batch size, concurrency and time budget of one deferred delete run. */
+export type DeferredDeleteDrain = {
+  batchSize: number;
+  concurrency: number;
+  budgetMs: number;
+  now: () => number;
+};
+
+/**
+ * 500 keys stay under the S3 DeleteObjects limit of 1,000. The budget is well
+ * inside the 120 s task lease, and a run that spends it asks to run again.
+ */
+const defaultDrain: DeferredDeleteDrain = { batchSize: 500, concurrency: 4, budgetMs: 20_000, now: () => performance.now() };
+
+/**
+ * Claims and deletes batches until the queue is empty, a batch fails or the
+ * budget runs out. Claims run one at a time, so concurrent batches never share
+ * a key. Reservations fence each batch, so a machine that lost its lease
+ * cannot acknowledge a batch another machine claimed again.
+ */
 export async function deleteDeferredInstallationObjects(
   db: PostgresDatabase,
   remove: (keys: string[], signal?: AbortSignal) => Promise<string[]>,
   runItem: RunScheduledItem,
-) {
-  const due = `SELECT object_key FROM installation_object_deletions d WHERE NOT EXISTS (
+  drain: Partial<DeferredDeleteDrain> = {},
+): Promise<ScheduledTaskOutcome> {
+  const { batchSize, concurrency, budgetMs, now } = { ...defaultDrain, ...drain };
+
+  const due = (limit: string) => `SELECT object_key FROM installation_object_deletions d WHERE NOT EXISTS (
       SELECT 1 FROM installation_object_delete_reservations r
       WHERE r.object_key = d.object_key AND r.retry_at > statement_timestamp()
     )
     UNION SELECT object_key FROM installation_object_delete_reservations WHERE retry_at <= statement_timestamp()
-    ORDER BY object_key LIMIT 500`;
+    ORDER BY object_key LIMIT ${limit}`;
 
-  if (!await db.get(`SELECT 1 FROM (${due}) AS due LIMIT 1`)) return;
+  if (!await db.get(`SELECT 1 FROM (${due("1")}) AS due LIMIT 1`)) return { moreWork: false };
+
+  let moreWork = false;
 
   await runItem("object-delete-batch", async (claim) => {
-    const token = crypto.randomUUID();
+    const deadline = now() + budgetMs;
+    let stopped = false;
+    let claiming = Promise.resolve<unknown>(undefined);
 
-    const batch = await db.transaction(async (tx) => {
-      if (await workspaceObjectCleanupIsHeld(tx)) return [];
+    const claimBatch = async () => {
+      if (stopped || now() >= deadline) return null;
       claim?.signal.throwIfAborted();
+      const token = crypto.randomUUID();
 
-      return tx.all<{ object_key: string }>(`
-        INSERT INTO installation_object_delete_reservations AS r (object_key, token, retry_at)
-        SELECT object_key, $1, clock_timestamp() + $2::interval FROM (${due}) AS due
-        ORDER BY object_key
-        ON CONFLICT (object_key) DO UPDATE SET token = excluded.token, retry_at = excluded.retry_at
-        WHERE r.retry_at <= clock_timestamp()
-        RETURNING object_key`, token, deleteRetryDelay);
-    });
+      const batch = await db.transaction(async (tx) => {
+        if (await workspaceObjectCleanupIsHeld(tx)) return [];
+        claim?.signal.throwIfAborted();
 
-    if (!batch.length) return;
-    claim?.signal.throwIfAborted();
-    const removed = await remove(batch.map(({ object_key }) => object_key), claim?.signal);
+        return tx.all<{ object_key: string }>(`
+          INSERT INTO installation_object_delete_reservations AS r (object_key, token, retry_at)
+          SELECT object_key, $1, clock_timestamp() + $2::interval FROM (${due("$3")}) AS due
+          ORDER BY object_key
+          ON CONFLICT (object_key) DO UPDATE SET token = excluded.token, retry_at = excluded.retry_at
+          WHERE r.retry_at <= clock_timestamp()
+          RETURNING object_key`, token, deleteRetryDelay, batchSize);
+      });
 
-    // Use the same reservation-before-queue lock order as immediate deletes.
-    await db.transaction(async (tx) => {
-      const acknowledged = await tx.all<{ object_key: string }>(`
-        DELETE FROM installation_object_delete_reservations WHERE object_key IN (
-          SELECT object_key FROM installation_object_delete_reservations
-          WHERE token = $1 AND object_key = ANY($2::text[]) ORDER BY object_key FOR UPDATE
-        ) AND token = $1 RETURNING object_key`, token, removed);
+      // A short batch means the queue is empty, held for export, or reserved by batches in flight.
+      if (batch.length < batchSize) stopped = true;
 
-      await tx.run("DELETE FROM installation_object_deletions WHERE object_key = ANY($1::text[])",
-        acknowledged.map(({ object_key }) => object_key));
-    });
+      return batch.length ? { token, keys: batch.map(({ object_key }) => object_key) } : null;
+    };
 
-    if (removed.length !== batch.length) throw new Error("Some installation Source objects could not be deleted. Cleanup will retry.");
+    const nextBatch = () => {
+      const next = claiming.then(claimBatch);
+      claiming = next.catch(() => undefined);
+
+      return next;
+    };
+
+    const deleteBatch = async ({ token, keys }: { token: string; keys: string[] }) => {
+      claim?.signal.throwIfAborted();
+      const removed = await remove(keys, claim?.signal);
+
+      // Use the same reservation-before-queue lock order as immediate deletes.
+      await db.transaction(async (tx) => {
+        const acknowledged = await tx.all<{ object_key: string }>(`
+          DELETE FROM installation_object_delete_reservations WHERE object_key IN (
+            SELECT object_key FROM installation_object_delete_reservations
+            WHERE token = $1 AND object_key = ANY($2::text[]) ORDER BY object_key FOR UPDATE
+          ) AND token = $1 RETURNING object_key`, token, removed);
+
+        await tx.run("DELETE FROM installation_object_deletions WHERE object_key = ANY($1::text[])",
+          acknowledged.map(({ object_key }) => object_key));
+      });
+
+      if (removed.length !== keys.length) throw new Error("Some installation Source objects could not be deleted. Cleanup will retry.");
+    };
+
+    const worker = async () => {
+      try {
+        for (let batch = await nextBatch(); batch; batch = await nextBatch()) await deleteBatch(batch);
+      } catch (error) {
+        stopped = true;
+        throw error;
+      }
+    };
+
+    for (const result of await Promise.allSettled(Array.from({ length: concurrency }, worker))) {
+      if (result.status === "rejected") throw result.reason;
+    }
+
+    // Only a run that spent its budget on full batches asks to continue.
+    moreWork = !stopped;
   });
+
+  return { moreWork };
 }
