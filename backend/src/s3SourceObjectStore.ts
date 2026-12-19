@@ -1,5 +1,5 @@
 import { sourceFileExtension } from "../../shared/sourceFileTypes";
-import { createManagedS3ObjectClient, createS3BatchDelete, createS3Client, createS3ObjectWriter } from "./s3Client";
+import { createManagedS3ObjectClient, createS3BatchDelete, createS3Client, createS3ObjectReader, createS3ObjectWriter } from "./s3Client";
 import type { S3SourceStorageConfiguration, S3SourceStorageLocation } from "./localConfiguration";
 import { isString } from "../../shared/json";
 
@@ -92,6 +92,7 @@ export function createS3SourceObjectStore(
     : createS3Client(configuration);
 
   const writeObject = writeOnce ? createS3ObjectWriter(configuration, moveIdentity) : null;
+  const readObject = createS3ObjectReader(configuration, readDeadlineMs);
   const deleteBatch = createS3BatchDelete(configuration, writeDeadlineMs);
 
   async function remove(key: string) {
@@ -147,10 +148,22 @@ export function createS3SourceObjectStore(
       );
     },
     open: async (key: string) => {
-      const stat = await withDeadline("stat", client.stat(key), readDeadlineMs);
+      // One GET gives the size and the body; a separate HEAD would only add a round trip.
+      let object: Awaited<ReturnType<typeof readObject>>;
 
-      return { size: stat.size, mimeType: stat.type, stream: () => {
-        const reader = client.file(key).stream().getReader();
+      try {
+        object = await readObject(key);
+      } catch (error) {
+        throw classifyS3Error("download", error);
+      }
+
+      // A caller that never reads the body must not hold its connection open.
+      const unread = setTimeout(() => void object.body.cancel().catch(() => {}), readDeadlineMs);
+      unread.unref();
+
+      return { size: object.size, mimeType: object.type, stream: () => {
+        clearTimeout(unread);
+        const reader = object.body.getReader();
 
         return new ReadableStream<Uint8Array>({
           async pull(controller) {

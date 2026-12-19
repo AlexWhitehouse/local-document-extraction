@@ -113,7 +113,8 @@ export async function storageFixture({
     },
   });
 
-  const sourceFiles = createTestSourceStorage(stateDirectory).files;
+  const working = createTestSourceStorage(stateDirectory);
+  const sourceFiles = working.files;
 
   const workspaceControl = workspaceControlFixture({
     authorizeApiKey: async ({ apiKey }: { apiKey: string }) => (apiKey === "key-a" ? workspace : null),
@@ -258,6 +259,7 @@ export async function storageFixture({
     settings,
     sourceFiles,
     sourceObjects,
+    workingS3: working.s3,
     stateDirectory,
     submit,
     workspace,

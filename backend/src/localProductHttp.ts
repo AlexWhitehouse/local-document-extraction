@@ -380,7 +380,14 @@ export async function handleLocalDocumentSubmission({
 
             if (sourceRetained) {
               try {
-                retainedObjectKey = await persistOriginal(await sourceFileStore.open(sourceFileKey, workspaceId));
+                // Publication left the bytes in this machine's scratch cache, so the copy normally reads no object.
+                const published = await sourceFileStore.openForRead(sourceFileKey, workspaceId);
+
+                try {
+                  retainedObjectKey = await persistOriginal(published?.file);
+                } finally {
+                  published?.release();
+                }
               } catch (error) {
                 await deleteLocalSourceFileQuietly(sourceFileStore, sourceFileKey, workspaceId);
                 throw error;

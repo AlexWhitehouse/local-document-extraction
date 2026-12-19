@@ -3,7 +3,7 @@ import {
   deleteDeferredInstallationObjects, holdInstallationObjectCleanup, installationObjectCleanupIsBusy, protectInstallationObjectDelete,
   queueInstallationObjectDeletes,
 } from "./postgresInstallationObjects";
-import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectWriter } from "./s3Client";
+import { checkS3Bucket, checkS3BucketPolicy, createManagedS3ObjectClient, createS3ObjectReader, createS3ObjectWriter } from "./s3Client";
 import { createPostgresMaintenanceDatabase } from "./postgresConnection";
 import { runUnclaimedScheduledItem } from "./scheduledTaskItem";
 import { createS3SourceObjectStore } from "./s3SourceObjectStore";
@@ -20,6 +20,15 @@ test("conditional object writes preserve the first contents and an export holds 
   const immediate = prefix + "immediate.txt";
   const objects = createManagedS3ObjectClient(storage, 5_000, 5_000);
   const writeOnce = createS3ObjectWriter(storage);
+  const read = createS3ObjectReader(storage, 5_000);
+
+  const stat = async (objectKey: string) => {
+    const { size, type, body } = await read(objectKey);
+    await body.cancel();
+
+    return { size, type };
+  };
+
   const runtime = createPostgresMaintenanceDatabase(database.url, { runtime: true });
 
   const write = (contents: string) => writeOnce({
@@ -37,8 +46,8 @@ test("conditional object writes preserve the first contents and an export holds 
 
     const winner = attempts[statuses.indexOf(200)];
     expect(new TextDecoder().decode(await objects.file(key).arrayBuffer())).toBe(winner);
-    expect(await new Response(objects.file(key).stream()).text()).toBe(winner);
-    expect(await objects.stat(key)).toEqual({ size: winner?.length, type: "text/plain" });
+    expect(await new Response((await read(key)).body).text()).toBe(winner);
+    expect(await stat(key)).toEqual({ size: winner?.length, type: "text/plain" });
     expect((await objects.list({ prefix, continuationToken: undefined })).contents).toMatchObject([{ key, size: winner?.length }]);
 
     await holdInstallationObjectCleanup(admin, true);
@@ -55,13 +64,13 @@ test("conditional object writes preserve the first contents and an export holds 
 
     await clean();
     expect(removed).toEqual([]);
-    expect(await objects.stat(key)).toMatchObject({ size: winner?.length });
+    expect(await stat(key)).toMatchObject({ size: winner?.length });
 
     await holdInstallationObjectCleanup(admin, false);
     await clean();
     await clean();
     expect(removed).toEqual([key]);
-    await expect(objects.stat(key)).rejects.toMatchObject({ code: "NoSuchKey" });
+    await expect(stat(key)).rejects.toMatchObject({ code: "NoSuchKey" });
 
     expect(await objects.write(immediate, new Blob(["temporary"]), { type: "text/plain" })).toBe(9);
     await protectInstallationObjectDelete(runtime.db, immediate, () => objects.delete(immediate));

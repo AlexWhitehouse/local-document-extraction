@@ -496,3 +496,16 @@ test("with Workspace storage turned off, saved buckets serve existing originals 
   const original = await disabled.store.open(await h.retainedKey(tenantJob), WORKSPACE_ID);
   expect(original.size).toBeGreaterThan(0);
 });
+
+test("an original kept in a Workspace bucket is copied from scratch, not read back from the working bucket", async () => {
+  const h = await storageFixture();
+  const tenant = fakeBucket();
+
+  expect((await h.save(bucketSettings(tenant.endpoint), { "if-none-match": "*" })).status).toBe(200);
+  const tenantPuts = tenant.state.puts;
+  const jobId = await h.submit();
+
+  expect(tenant.objects.has(await h.retainedKey(jobId))).toBe(true);
+  expect(tenant.state.puts - tenantPuts).toBe(1);
+  expect(h.workingS3.state).toMatchObject({ puts: 1, gets: 0, heads: 0 });
+});

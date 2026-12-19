@@ -555,11 +555,18 @@ export function createGoProcessingSession(context: GoProcessingContext, options:
             }
 
             if (destination && retainedObjectKey) {
-              const file = reuseOriginal ? artifactFile : await options.sourceFiles.open(sourceFileKey, workspaceId);
+              // Publication left the working copy in this machine's scratch cache, so the copy normally reads no object.
+              const published = reuseOriginal ? null : await options.sourceFiles.openForRead(sourceFileKey, workspaceId);
 
-              if (!file) throw new Error("Working document Source is missing");
-              assertUploadWindow();
-              await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
+              try {
+                const file = reuseOriginal ? artifactFile : published?.file;
+
+                if (!file) throw new Error("Working document Source is missing");
+                assertUploadWindow();
+                await destination.store.put({ key: retainedObjectKey, file, mimeType: "application/pdf" });
+              } finally {
+                published?.release();
+              }
             }
 
             assertUploadWindow();

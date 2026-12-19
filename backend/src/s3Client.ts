@@ -125,6 +125,54 @@ function parseObjectListing(xml: string) {
   return { contents, commonPrefixes, nextContinuationToken };
 }
 
+/**
+ * Starts a GET and resolves once its headers arrive, so one request gives the object's size, type and
+ * body. The deadline covers only the headers; callers bound each body read themselves.
+ */
+export function createS3ObjectReader(configuration: S3SourceStorageConfiguration, headerDeadlineMs: number) {
+  const request = signedRequests(configuration);
+
+  return async (key: string) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`S3 GET returned no headers within ${headerDeadlineMs}ms.`)), headerDeadlineMs);
+    let response: Response;
+
+    try {
+      response = await request("GET", { key, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel();
+      const error = new Error(`S3 returned HTTP ${response.status}.`);
+
+      if (response.status === 404) throw Object.assign(error, { code: "NoSuchKey" });
+      throw error;
+    }
+
+    let length = response.headers.get("content-length");
+
+    // S3 sends the length with every object GET. A chunked reply from another endpoint costs a HEAD,
+    // so callers can still compare the bytes they receive with the stored size.
+    if (length === null) {
+      const stored = await request("HEAD", { key, signal: AbortSignal.timeout(headerDeadlineMs) }).catch(() => null);
+
+      await stored?.body?.cancel();
+      length = stored?.ok ? stored.headers.get("content-length") : null;
+    }
+
+    const size = Number(length);
+
+    if (length === null || !Number.isSafeInteger(size) || size < 0 || !response.body) {
+      await response.body?.cancel();
+      throw new Error("S3 returned an invalid object size.");
+    }
+
+    return { size, type: response.headers.get("content-type") ?? "application/octet-stream", body: response.body };
+  };
+}
+
 export function createManagedS3ObjectClient(configuration: S3SourceStorageConfiguration, readDeadlineMs: number, writeDeadlineMs: number) {
   const request = signedRequests(configuration);
 
@@ -143,36 +191,7 @@ export function createManagedS3ObjectClient(configuration: S3SourceStorageConfig
     file(key: string) {
       return {
         arrayBuffer: async () => (await send("GET", key, readDeadlineMs)).arrayBuffer(),
-        stream() {
-          let body: ReadableStreamDefaultReader<Uint8Array> | undefined;
-
-          return new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              if (!body) {
-                const response = await send("GET", key, readDeadlineMs);
-
-                if (!response.body) throw new Error("S3 returned no object body.");
-                body = response.body.getReader();
-              }
-
-              const chunk = await body.read();
-
-              if (chunk.done) controller.close();
-              else controller.enqueue(chunk.value);
-            },
-            cancel: (reason) => body?.cancel(reason),
-          });
-        },
       };
-    },
-    async stat(key: string) {
-      const response = await send("HEAD", key, readDeadlineMs);
-      const length = response.headers.get("content-length");
-      const size = Number(length);
-
-      if (length === null || !Number.isSafeInteger(size) || size < 0) throw new Error("S3 returned an invalid object size.");
-
-      return { size, type: response.headers.get("content-type") ?? "application/octet-stream" };
     },
     async list({ prefix, continuationToken, delimiter }: {
       prefix: string; continuationToken: string | undefined; delimiter?: string;
