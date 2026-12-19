@@ -372,6 +372,26 @@ test("Document deletion hands the S3 original to background cleanup that retries
   expect((await harness.manifest.counts()).deleting).toBe(0);
 });
 
+test("one cleanup run drains a bucket backlog larger than one page", async () => {
+  const harness = await s3Harness();
+  const keys = Array.from({ length: 250 }, (_, index) => `document-extraction/released/original-${index}`);
+
+  for (const [index, objectKey] of keys.entries()) {
+    harness.s3.objects.set(objectKey, { bytes: new Uint8Array(), type: "application/pdf" });
+    await harness.manifest.prepare({
+      objectKey, destinationId: INSTALLATION_DESTINATION_ID, workspaceId: "workspace_a", ownerKind: "job", ownerId: `job_${index}`,
+    });
+    await harness.manifest.markDeleting({ objectKey, workspaceId: "workspace_a" });
+  }
+
+  // Past the late-write grace, so a confirmed delete also forgets the entry.
+  await testProductDatabase(harness.stateDirectory).admin.run("UPDATE source_object_manifest SET created_at = '2000-01-01T00:00:00.000Z'");
+  expect(await harness.cleanupAt(Date.now() + LATER).run()).toEqual({ moreWork: false });
+  expect(harness.s3.objects.size).toBe(0);
+  expect(harness.s3.state.deleteRequests).toBe(250);
+  expect((await harness.manifest.counts()).deleting).toBe(0);
+});
+
 test("recovery links stale uploads an accepted job references and releases unreferenced ones", async () => {
   const harness = await s3Harness();
   const { job_id: jobId } = await readJobAdmission(await harness.submit(await pdfBytes()));
