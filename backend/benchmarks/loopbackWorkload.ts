@@ -19,17 +19,18 @@ export function scenarioWorkload(scenario: BenchmarkScenario, pages: number) {
   return { splitting, automatic: scenario.endsWith("automatic"), jobsPerSubmission: splitting ? pages : 1 };
 }
 
-/** The real gateway request selects the response; unknown contracts fail instead of masking drift. */
-type SimulatedModelResponse = { stage: ModelStage; content: string };
+/** The real gateway request selects the response; unknown contracts fail instead of masking drift.
+ * `pages` is the number of pages a split request asked about, and zero otherwise. */
+type SimulatedModelResponse = { stage: ModelStage; content: string; pages: number };
 
 export function benchmarkFieldId(index: number): string { return index === 0 ? "reference" : `reference_${index + 1}`; }
 
-export function simulateModelResponse(body: {
-  response_format?: { json_schema?: { name?: string } };
-  messages?: Array<{ role?: string; content?: JsonValue }>;
-}, answerBytes = 0, fieldCount = 1): SimulatedModelResponse {
-  const name = body.response_format?.json_schema?.name;
-  const user = body.messages?.find((message) => message.role === "user");
+export function simulateModelResponse(body: JsonValue, answerBytes = 0, fieldCount = 1, evidenceBytes = 0): SimulatedModelResponse {
+  const request = isJsonObject(body) ? body : {};
+  const format = isJsonObject(request.response_format) ? request.response_format : {};
+  const name = isJsonObject(format.json_schema) ? format.json_schema.name : undefined;
+  const messages = Array.isArray(request.messages) ? request.messages.filter(isJsonObject) : [];
+  const user = messages.find((message) => message.role === "user");
   const parts = Array.isArray(user?.content) ? user.content.filter(isJsonObject) : [];
   const rawText = parts.find((part) => part.type === "text")?.text;
   const contextText = isString(rawText) ? rawText : "{}";
@@ -47,6 +48,7 @@ export function simulateModelResponse(body: {
 
     return {
       stage: "classification",
+      pages: 0,
       content: JSON.stringify({
         status: "selected",
         template_id: benchmarkTemplateId,
@@ -73,6 +75,7 @@ export function simulateModelResponse(body: {
 
     return {
       stage: "splitting",
+      pages: pages.length,
       content: JSON.stringify({
         status: "resolved",
         groups: pages.map((page) => [page]),
@@ -87,13 +90,14 @@ export function simulateModelResponse(body: {
 
   return {
     stage: "extraction",
+    pages: 0,
     content: JSON.stringify({
       results: Array.from({ length: fieldCount }, (_, index) => ({
           field_id: benchmarkFieldId(index),
           status: "ok",
           answer: answerBytes ? "R".repeat(answerBytes) : "LOOPBACK",
           confidence: 1,
-          evidence: "Synthetic loopback benchmark response",
+          evidence: evidenceBytes ? "E".repeat(evidenceBytes) : "Synthetic loopback benchmark response",
         })),
     }),
   };

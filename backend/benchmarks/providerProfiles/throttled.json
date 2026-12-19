@@ -1,0 +1,65 @@
+{
+  "description": "The default provider with a hard limit of 16 concurrent requests. Requests above it get 429 with Retry-After: 2, as a saturated provider deployment does. The limit is illustrative, not measured.",
+  "source": "Requesty EU router, bedrock/claude-haiku-5-5@eu-west-2, 94 calls on 2026-12-19 from a UK host; 4 to 16 concurrent requests produced no 429",
+  "seed": 1,
+  "tokens": {
+    "prompt": {
+      "textBytesPerToken": 4,
+      "perImage": 3300,
+      "perPdfPage": 2700,
+      "perPdfMiB": 0
+    },
+    "completion": {
+      "extractionBase": 0,
+      "extractionPerField": 110,
+      "classification": 285,
+      "splittingBase": 285,
+      "splittingPerPage": 40,
+      "sigma": 0.15
+    }
+  },
+  "latency": {
+    "baseMs": 509,
+    "perPromptTokenMs": 0.068,
+    "perCompletionTokenMs": 3.12,
+    "sigma": 0.08,
+    "concurrencySlowdownPerRequest": 0.0083,
+    "maxConcurrencySlowdown": 1.1,
+    "tail": {
+      "probability": 0,
+      "multiplier": 1
+    },
+    "minMs": 0,
+    "maxMs": 600000
+  },
+  "body": {
+    "afterHeaders": {
+      "distribution": "lognormal",
+      "medianMs": 3,
+      "sigma": 0.8,
+      "minMs": 0,
+      "maxMs": 28
+    },
+    "chunkBytes": 4096,
+    "chunkedFraction": 1,
+    "gzipFraction": 1
+  },
+  "response": {
+    "fields": 16,
+    "answerBytes": 40,
+    "evidenceBytes": 200,
+    "fencedFraction": {
+      "extraction": 0.74,
+      "classification": 0,
+      "splitting": 0
+    },
+    "costPerMillionInputTokens": 0.11,
+    "costPerMillionOutputTokens": 0.55
+  },
+  "faults": {},
+  "capacity": {
+    "maxConcurrent": 16,
+    "tokensPerMinute": null,
+    "retryAfterSeconds": 2
+  }
+}
