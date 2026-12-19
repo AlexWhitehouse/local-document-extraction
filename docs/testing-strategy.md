@@ -60,6 +60,8 @@ The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64,
 
 Installer checks run on Linux x64, Linux arm64 and macOS arm64 as soon as packaging finishes, independently of the quality checks. They download only the application archive, its checksum and `install.sh`, and require the checksum that packaging recorded. They then add their own platform's PostgreSQL and RustFS archives with `bun scripts/managedServiceAssets.ts`, which takes each archive from `.local/service-downloads` or downloads it, and rejects it unless its SHA-256 matches the pin in [scripts/managedServiceAssets.ts](../scripts/managedServiceAssets.ts). Packaging verifies the same pins, so these are the bytes a release publishes.
 
+Jobs that start PostgreSQL and RustFS restore `.local/service-downloads` from the GitHub Actions cache. The installer jobs save it, and [warm-caches.yml](../.github/workflows/warm-caches.yml) saves it on `main` so pull requests start warm. The self-hosted Mac keeps the directory in its runner tool cache instead, and its Go caches stay on disk.
+
 ## Which suite runs a test file
 
 Suites find their test files by directory and name, so a new test file needs no list entry. [scripts/testSuites.ts](../scripts/testSuites.ts) assigns every JS and TypeScript test file to exactly one suite:

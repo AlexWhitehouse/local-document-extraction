@@ -133,6 +133,8 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run lint
 
+      - uses: ./.github/actions/managed-service-downloads
+
       - name: Start managed PostgreSQL and RustFS
         run: bun run services
 
@@ -374,6 +376,7 @@ jobs:
       - run: bun ci
       - name: Build document processor
         run: bun run build:go
+      - uses: ./.github/actions/managed-service-downloads
       - name: Start managed PostgreSQL and RustFS
         id: services
         run: bun run services
@@ -410,6 +413,7 @@ jobs:
       - run: bun ci
       - name: Verify Go formatting
         run: test -z "$(gofmt -l backend-go)"
+      - uses: ./.github/actions/managed-service-downloads
       - name: Start managed PostgreSQL and RustFS
         id: services
         run: bun run services
@@ -457,6 +461,8 @@ jobs:
 
       - name: Build document processor
         run: bun run build:go
+
+      - uses: ./.github/actions/managed-service-downloads
 
       - name: Start managed PostgreSQL and RustFS
         id: services
@@ -512,6 +518,8 @@ jobs:
 
       - name: Install Chromium and system dependencies
         run: bunx playwright install --with-deps chromium
+
+      - uses: ./.github/actions/managed-service-downloads
 
       - name: Start managed PostgreSQL and RustFS
         run: bun run services
