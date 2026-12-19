@@ -345,6 +345,13 @@ func (t *Transport) readResponse(ctx context.Context, b *Bridge, response *http.
 			return nil, &GatewayFailure{Message: "Model gateway response interrupted", Retryable: true}
 		}
 	}
+	// A small chunked response can otherwise pin a whole MiB until commit
+	// after we refund all but a few KiB of credit.
+	if cap(body) > len(body) {
+		compact := make([]byte, len(body))
+		copy(compact, body)
+		body = compact
+	}
 	t.Responses.refund(&cache.response, cache.response.held()-int64(len(body)))
 	return body, nil
 }
