@@ -110,6 +110,7 @@ test("measurement window excludes warm-up and drain while preserving full lifecy
 
 test("drain waits for worker cleanup after completion events and respects its deadline", async () => {
   const progress = [
+    { terminalJobs: 2, active: 0, inFlight: 1, pending: 0, deferred: 0 },
     { terminalJobs: 1, active: 0, pending: 0, deferred: 1 },
     { terminalJobs: 2, active: 1, pending: 0, deferred: 0 },
     { terminalJobs: 2, active: 0, pending: 0, deferred: 0 },

@@ -158,9 +158,10 @@ test("stage timing joins persisted receipts with the provider log by request id"
     { id: "sim-2", outcome: "ok" as const, receivedAt: 2_010, bodyReceivedAt: 2_050, firstByteAt: 2_850, endAt: 2_900 },
   ];
 
-  const timing = summarizeStageTiming(jobs, calls, requests);
+  const timing = summarizeStageTiming(jobs, calls, requests, new Map([["job", 40]]));
   expect(timing.jobs).toBe(1);
-  expect(timing.stages.queueAndPreparation.p50Ms).toBe(100);
+  expect(timing.stages.acceptance.p50Ms).toBe(40);
+  expect(timing.stages.queueAndPreparation.p50Ms).toBe(60);
   expect(timing.stages.retryWait.p50Ms).toBe(900);
   expect(timing.stages.providerWait.p50Ms).toBe(801);
   expect(timing.stages.readValidateCommit.p50Ms).toBe(1_049);

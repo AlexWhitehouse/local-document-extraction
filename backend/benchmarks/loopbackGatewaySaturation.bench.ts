@@ -207,6 +207,11 @@ type ProcessorReport = {
   modelSlotsSaturated: number;
   peakUploading: number;
   meanPending: number;
+  /** Local processing permits (EXTRACTION_MAX_CONCURRENCY): mean held, and the fraction of samples with all held. */
+  meanPermitsHeld: number;
+  permitsSaturated: number;
+  /** Jobs inside the Go processor but not in a provider call: preparation, callbacks and commits. */
+  meanJobsOutsideProviderCalls: number;
 };
 
 type BenchmarkEvidence = {
@@ -495,7 +500,7 @@ async function runMode({
           warmupSeconds: settings.warmupSeconds,
         });
 
-        return { serverTiming, stageTiming: summarizeStageTiming(jobs, calls, gatewayRequests), outcomes };
+        return { serverTiming, stageTiming: summarizeStageTiming(jobs, calls, gatewayRequests, load.acceptedAt), outcomes };
       });
     } finally {
       await timingPool.end();
@@ -616,6 +621,7 @@ async function generateLoad({
   templateId: string;
   workspaceId: string;
 }): Promise<{
+  acceptedAt: Map<string, number>;
   admission: AdmissionReport;
   accepted: number;
   clientCpuCoreEquivalents: number;
@@ -637,6 +643,7 @@ async function generateLoad({
   const unexpectedResponses: string[] = [];
   const observations: Observation[] = [];
   const terminalJobIds = new Set<string>();
+  const acceptedAt = new Map<string, number>();
 
   const socket = await openLifecycleSocket({
     cookie: sessionCookie,
@@ -730,6 +737,8 @@ async function generateLoad({
         if (!isJsonObject(body)) throw new Error("Submission did not return an object");
         const id = workload.splitting ? body.packet_id : body.job_id;
 
+        if (isString(id) && !workload.splitting) acceptedAt.set(id, receivedAt);
+
         if (!isString(id) && unexpectedResponses.length < 20) {
           unexpectedResponses.push(`submission HTTP 202 returned no ${workload.splitting ? "packet_id" : "job_id"}`);
         }
@@ -811,6 +820,7 @@ async function generateLoad({
   const percentile = (fraction: number) => admissionDurations[Math.max(0, Math.ceil(admissionDurations.length * fraction) - 1)] ?? 0;
 
   return {
+    acceptedAt,
     admission: {
       acceptedUploadsPerSecond: measurementAccepted / (settings.durationSeconds - settings.warmupSeconds),
       responseP50Ms: percentile(0.5),
@@ -1813,6 +1823,20 @@ function bottleneckFindings(result: ModeResult, cpuCount: number, hostMemoryByte
     );
   }
 
+  // Failed Documents also hold permits, so the per-job figure is only meaningful without injected failures.
+  const rate = result.faultsInjected ? 0 : result.serverTiming.measurementJobsPerSecond;
+  const perJob = (jobs: number) => rate > 0 ? `; by Little's law about ${formatNumber(jobs / rate)} s per job` : "";
+
+  if (processor.permitsSaturated >= 0.5) {
+    findings.push(
+      `every local processing permit was held in ${formatPercent(processor.permitsSaturated)} of steady samples (mean ${formatNumber(processor.meanPermitsHeld)}${perJob(processor.meanPermitsHeld)}).${result.faultsInjected ? "" : " Local work, not the provider, limited throughput."}`,
+    );
+  }
+
+  findings.push(
+    `on average ${formatNumber(processor.meanJobsOutsideProviderCalls)} jobs were inside the Go processor outside a provider call${perJob(processor.meanJobsOutsideProviderCalls)}.`,
+  );
+
   const throttled = result.gateway.outcomes.rateLimited + result.gateway.outcomes.capacityRejected;
 
   if (throttled > 0) {
@@ -1867,6 +1891,12 @@ function processorReport(observations: Observation[], settings: BenchmarkSetting
     modelSlotsSaturated: inFlight.length ? inFlight.filter((value) => value >= settings.modelConcurrency).length / inFlight.length : 0,
     peakUploading: max(observations.map((sample) => sample.health.diagnostics.goProcessor?.uploading ?? 0)),
     meanPending: average(steady.map((sample) => sample.health.diagnostics.extractionQueue.pending)),
+    meanPermitsHeld: average(steady.map((sample) => sample.health.diagnostics.extractionQueue.active)),
+    permitsSaturated: steady.length
+      ? steady.filter(({ health }) => health.diagnostics.extractionQueue.active >= health.diagnostics.extractionQueue.maxConcurrent).length / steady.length
+      : 0,
+    meanJobsOutsideProviderCalls: average(steady.map(({ health }) =>
+      Math.max(0, (health.diagnostics.goProcessor?.active ?? 0) - (health.diagnostics.goProcessor?.model_in_flight ?? 0)))),
   };
 }
 

@@ -5,8 +5,10 @@ import type { GatewayRequestRecord } from "./simulatedGateway";
  * provider's own timeline. `model_call_costs.request_id` stores the response `id` (or
  * `x-request-id`), which the simulated gateway makes unique per request.
  *
- * - queueAndPreparation: acceptance to the first call's receipt. Queue wait, claim, Source fetch,
- *   PDF preparation or rendering, and any wait for a GO_MODEL_CONCURRENCY slot.
+ * - acceptance: the persisted acceptance time to the client receiving HTTP 202. Publishing the Source
+ *   and recording the job inside the upload request. Only measured when the client saw the job id.
+ * - queueAndPreparation: the 202 (or acceptance) to the first call's receipt. Queue wait, claim,
+ *   Source fetch, PDF preparation or rendering, and any wait for a GO_MODEL_CONCURRENCY slot.
  * - sendWait: receipt to the provider seeing the request. Request assembly, the upload slot and connecting.
  * - upload: request headers to the last request byte at the provider.
  * - providerWait: last request byte to the first response byte. Imposed by the profile.
@@ -22,6 +24,7 @@ import type { GatewayRequestRecord } from "./simulatedGateway";
  * gateway, sendWait and readValidateCommit absorb any clock offset; the provider-side stages do not.
  */
 export const timingStages = [
+  "acceptance",
   "queueAndPreparation",
   "sendWait",
   "upload",
@@ -64,7 +67,13 @@ export type StageTimingReport = {
 
 type GatewayTimeline = Pick<GatewayRequestRecord, "id" | "outcome" | "receivedAt" | "bodyReceivedAt" | "firstByteAt" | "endAt">;
 
-export function summarizeStageTiming(jobs: TimedJob[], calls: TimedCall[], requests: GatewayTimeline[]): StageTimingReport {
+/** `acceptedAt` maps a job id to the epoch milliseconds at which the client received its HTTP 202. */
+export function summarizeStageTiming(
+  jobs: TimedJob[],
+  calls: TimedCall[],
+  requests: GatewayTimeline[],
+  acceptedAt: ReadonlyMap<string, number> = new Map(),
+): StageTimingReport {
   const byRequest = new Map(requests.map((request) => [request.id, request]));
   const callsByOwner = new Map<string, TimedCall[]>();
 
@@ -97,8 +106,12 @@ export function summarizeStageTiming(jobs: TimedJob[], calls: TimedCall[], reque
       const finished = call.finished_at ? Date.parse(call.finished_at) : started;
       const request = call.request_id ? byRequest.get(call.request_id) : undefined;
 
-      if (!previous) add("queueAndPreparation", started - created);
-      else add(previous.succeeded && previous.call.stage !== call.stage ? "betweenCalls" : "retryWait", started - previousEnd);
+      if (!previous) {
+        // Work can start before the 202 reaches the client.
+        const accepted = Math.max(created, Math.min(acceptedAt.get(job.id) ?? created, started));
+        add("acceptance", accepted - created);
+        add("queueAndPreparation", started - accepted);
+      } else add(previous.succeeded && previous.call.stage !== call.stage ? "betweenCalls" : "retryWait", started - previousEnd);
 
       analysedCalls += 1;
 
@@ -130,6 +143,7 @@ export function summarizeStageTiming(jobs: TimedJob[], calls: TimedCall[], reque
   const stage = (name: TimingStage) => summary(samples.get(name)!);
 
   const stages: Record<TimingStage, StageSummary> = {
+    acceptance: stage("acceptance"),
     queueAndPreparation: stage("queueAndPreparation"),
     sendWait: stage("sendWait"),
     upload: stage("upload"),

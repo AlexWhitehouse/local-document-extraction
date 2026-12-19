@@ -138,9 +138,10 @@ export function summarizeOutcomes(rows: TimedOutcome[], startMs: number, stopMs:
   };
 }
 
-/** Completion events precede runner cleanup and permit release. Wait for both before shutdown. */
+/** Completion events precede runner cleanup and permit release. Wait for both before shutdown.
+ * `inFlight` also counts jobs that released their permit for a provider call. */
 export async function waitForBenchmarkDrain(
-  readProgress: () => Promise<{ terminalJobs: number; active: number; pending: number; deferred: number }>,
+  readProgress: () => Promise<{ terminalJobs: number; active: number; pending: number; deferred: number; inFlight?: number }>,
   expectedJobs: number,
   deadline: number,
 ): Promise<void> {
@@ -150,6 +151,7 @@ export async function waitForBenchmarkDrain(
     if (
       progress.terminalJobs >= expectedJobs &&
       progress.active === 0 &&
+      (progress.inFlight ?? 0) === 0 &&
       progress.pending === 0 &&
       progress.deferred === 0
     )
