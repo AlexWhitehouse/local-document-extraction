@@ -54,7 +54,8 @@ async function gateway(profile: string) {
 
         if (!path.startsWith("/v1/")) return new Response(null, { status: 404 });
 
-        return fetch(child.origin + path, { method: request.method, headers: request.headers, body: request.body });
+        // Forward the gateway's bytes untouched so gzip profiles reach the processor compressed.
+        return fetch(child.origin + path, { method: request.method, headers: request.headers, body: request.body, decompress: false });
       },
     });
 

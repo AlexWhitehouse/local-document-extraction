@@ -1,5 +1,6 @@
 import { isBoolean, isJsonArray, isJsonObject, isNumber, isString, parseJson, type JsonValue } from "../../shared/json";
 import { readFile } from "node:fs/promises";
+import { PDFDocument } from "pdf-lib";
 import { resolve } from "node:path";
 
 import { benchmarkModelName, simulateModelResponse, type ModelStage } from "./loopbackWorkload";
@@ -202,7 +203,7 @@ export function startSimulatedGateway({ hostname, port, profile, token, onShutdo
 
     record.stage = simulated.stage;
     requestsByStage[simulated.stage] += 1;
-    const work = describeProviderWork(body, bytes.byteLength, simulated, profile.response.fields);
+    const work = await describeProviderWork(body, bytes.byteLength, simulated, profile.response.fields);
     record.images = work.images;
     const fault = chooseFault(profile, random);
 
@@ -371,13 +372,30 @@ export function startSimulatedGateway({ hostname, port, profile, token, onShutdo
   return { origin: `http://${hostname}:${server.port}`, stop: () => server.stop(true) };
 }
 
+// Benchmarks resend the same fixtures, so each distinct PDF is parsed once.
+const pdfPageCounts = new Map<bigint | number, Promise<number>>();
+
+/** Count pages with a real parser: generated fixtures pack page dictionaries into compressed object streams. */
+function countPdfPages(pdf: Buffer): Promise<number> {
+  const key = Bun.hash(pdf);
+  let pages = pdfPageCounts.get(key);
+
+  if (!pages) {
+    pages = PDFDocument.load(pdf, { updateMetadata: false, throwOnInvalidObject: false })
+      .then((document) => document.getPageCount(), () => 0);
+    pdfPageCounts.set(key, pages);
+  }
+
+  return pages;
+}
+
 /** Count what drives provider work: request bytes, page images, inline PDF pages, fields and split pages. */
-function describeProviderWork(
+async function describeProviderWork(
   body: JsonValue,
   inputBytes: number,
   simulated: ReturnType<typeof simulateModelResponse>,
   fields: number,
-): ProviderWork {
+): Promise<ProviderWork> {
   const work: ProviderWork = {
     stage: simulated.stage, inputBytes, mediaBytes: 0, images: 0, pdfBytes: 0, pdfPages: 0,
     fields: simulated.stage === "extraction" ? fields : 0,
@@ -403,8 +421,7 @@ function describeProviderWork(
         const pdf = Buffer.from(file.slice(file.indexOf(",") + 1), "base64");
         work.mediaBytes += file.length;
         work.pdfBytes += pdf.byteLength;
-        // Page dictionaries are readable unless the PDF packs them into object streams.
-        work.pdfPages += pdf.toString("latin1").match(/\/Type\s*\/Page(?![a-zA-Z])/g)?.length ?? 0;
+        work.pdfPages += await countPdfPages(pdf);
       }
     }
   }

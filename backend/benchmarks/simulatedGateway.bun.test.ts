@@ -1,6 +1,7 @@
 import type { JsonObject } from "../../shared/json";
 import { afterEach, describe, expect, test } from "bun:test";
 import { gunzipSync } from "node:zlib";
+import { PDFDocument } from "pdf-lib";
 import { buildModelResponseFormat } from "../src/consumer/modelGateway";
 import { summarizeStageTiming } from "./loopbackStageTiming";
 import { benchmarkModelName } from "./loopbackWorkload";
@@ -121,6 +122,28 @@ describe("simulated gateway", () => {
     expect(body.id).toBe(response.headers.get("x-request-id"));
     expect(body.usage.completion_tokens).toBeGreaterThan(1_000);
     expect(body.usage.cost).toBeGreaterThan(0);
+  });
+
+  test("inline PDF pages packed into compressed object streams still cost prompt tokens", async () => {
+    const document = await PDFDocument.create();
+
+    for (let page = 0; page < 3; page += 1) document.addPage();
+
+    const pdf = Buffer.from(await document.save({ useObjectStreams: true })).toString("base64");
+    const gateway = start({ ...defaultProfile, latency: { ...defaultProfile.latency, baseMs: 0, perPromptTokenMs: 0, perCompletionTokenMs: 0 } });
+
+    const response = await call(gateway.origin, JSON.stringify({
+      model: benchmarkModelName,
+      response_format: buildModelResponseFormat(benchmarkModelName, "extraction_results", {}),
+      messages: [{ role: "user", content: [
+        { type: "text", text: JSON.stringify({ fields: 1 }) },
+        { type: "file", file: { filename: "fixture.pdf", file_data: `data:application/pdf;base64,${pdf}` } },
+      ] }],
+    }));
+
+    expect(response.status).toBe(200);
+    const body = JSON.parse(gunzipSync(Buffer.from(await response.arrayBuffer())).toString());
+    expect(body.usage.prompt_tokens).toBeGreaterThanOrEqual(3 * defaultProfile.tokens.prompt.perPdfPage);
   });
 
   test("returns 429 with Retry-After above provider capacity and records each request", async () => {
