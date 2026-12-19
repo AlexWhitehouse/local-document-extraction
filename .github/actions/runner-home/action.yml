@@ -1,0 +1,16 @@
+name: Runner home
+description: >-
+  On a self-hosted runner, points HOME at a directory that belongs to this runner. setup-bun always
+  installs Bun into ~/.bun/bin, and Go, Bun and Playwright keep their caches under HOME. Without
+  this, a job replaces the machine owner's Bun, and two runners on one machine replace each
+  other's Bun mid-job. Use it before any step that installs a tool.
+runs:
+  using: composite
+  steps:
+    - name: Use a home directory owned by this runner
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        home="$RUNNER_TOOL_CACHE/document-extraction/home"
+        mkdir -p "$home"
+        echo "HOME=$home" >> "$GITHUB_ENV"

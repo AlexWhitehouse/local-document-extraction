@@ -64,6 +64,8 @@ Installer checks run on Linux x64, Linux arm64 and macOS arm64 as soon as packag
 
 Jobs that start PostgreSQL and RustFS restore `.local/service-downloads` from the GitHub Actions cache. The installer jobs save it, and [warm-caches.yml](../.github/workflows/warm-caches.yml) saves it on `main` so pull requests start warm. The self-hosted Mac keeps the directory in its runner tool cache instead, and its Go caches stay on disk.
 
+Jobs on the self-hosted Mac first point `HOME` at a directory owned by their runner, with [runner-home](../.github/actions/runner-home/action.yml). `setup-bun` always installs Bun into `~/.bun/bin`, and Go, Bun and Playwright keep their caches under `HOME`. Without it a job would replace the Mac owner's Bun with the branch's pinned version, and two runners on the Mac would replace each other's Bun mid-job. Go and Node install into each runner's own tool cache. The Mac can run more than one runner because each job's PostgreSQL socket, RustFS port and state live under that job's directories.
+
 A pull request that changes only Markdown files or files under `docs/` and `mkdocs/` runs the secret scan and `bun run lint` (which includes `lint:docs`) instead of the full matrix. Any other file, including workflows, scripts, package files and lockfiles, runs everything. Releases, the weekly schedule and manual runs always run everything. The `CI result` job passes only when every job the change needs has passed, and fails for fork pull requests, which CI skips. Require that one check in branch protection.
 
 ## Which suite runs a test file
