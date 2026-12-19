@@ -10,6 +10,8 @@ import { createPostgresMachineRegistry } from "./postgresMachineRegistry";
 import { createPostgresProcessingLeases, readPostgresScalingQueue } from "./postgresProcessingLeases";
 import { createPostgresWorkspaceProductStore } from "./postgresWorkspaceProductStore";
 import { createTestControlDatabase, type TestControlDatabase } from "./testing/controlDatabaseFixture";
+import { extractingPacket } from "./testing/packetFixture";
+import { createWaitFor } from "./testing/waitFor";
 import { STARTER_INVOICE_FIELDS } from "./workspaceTemplates";
 
 const release = "lease-test";
@@ -312,6 +314,35 @@ test("enabling sequential calls waits for a parallel Evaluation on another machi
   } finally {
     finish.resolve();
     await queue.close();
+    await store.close();
+  }
+});
+
+test("a child lease waits for its packet before locking the job and checking expiry", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  let locked: Promise<boolean> | undefined;
+
+  try {
+    await extractingPacket(store, 1);
+    const [job] = await leases.claim("job", 1);
+
+    if (!job) throw new Error("The packet child was not claimable");
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT id FROM document_packets WHERE id = 'packet' FOR UPDATE");
+      locked = store.lockProcessingLease({ jobId: job.job_id, packet: false, token: job.claim_token });
+      await waitFor(() => tx.get(`SELECT 1 FROM pg_locks WHERE NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`), "the child to wait for its packet");
+
+      // The job must still be available to the packet owner while the worker waits.
+      await tx.get("SELECT id FROM jobs WHERE id = $1 FOR UPDATE NOWAIT", job.job_id);
+      await tx.run("UPDATE jobs SET lease_expires_at = clock_timestamp() WHERE id = $1", job.job_id);
+    });
+    expect(await locked).toBe(false);
+  } finally {
+    await locked?.catch(() => {});
     await store.close();
   }
 });

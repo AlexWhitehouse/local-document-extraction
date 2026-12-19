@@ -141,7 +141,9 @@ export async function handleTemplateRequest({
   templateId: string;
 }): Promise<Response> {
   return await withAuthorizedProductStore(product, request, async ({ store, workspace, assertAuthorized }) => {
-    if (!readOnly) await ensureStarterTemplate(product.workspaceControl, store, workspace.id);
+    if (!readOnly && await product.workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId: workspace.id })) {
+      await bootstrapStarterTemplate(product.workspaceControl, store, workspace.id);
+    }
 
     if (templateId && request.method === "GET") {
       const template = await store.getTemplate(templateId);
@@ -278,27 +280,31 @@ export async function handleLocalDocumentSubmission({
         return operation();
       });
 
-      // Captured once, when the server begins accepting the upload; later setting changes apply to later uploads.
-      const storage = await sourceStorage(workspaceId);
-      const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
-
-      // The bucket is fixed with the decision: this upload finishes there even if the settings change meanwhile.
-      const destination =
-        sourceRetained ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
-
       const maximumBytes = workspace.max_source_file_bytes ?? maxSourceFileBytes;
       const signal = AbortSignal.any([request.signal, workspaceSignal]);
+      using holds = new DisposableStack();
 
       try {
-        const configuration = await productStore.readModelConfiguration();
+        // Share one scoped read, then release the connection before streaming.
+        const { sourceRetained, destination, processingPolicy, bootstrap } = await productStore.readTransaction(async () => {
+          const storage = await sourceStorage(workspaceId);
+          const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;
+          const destination = sourceRetained ? (await product.sourceObjects?.destinationFor(workspaceId) ?? null) : null;
 
-        if (!configuration) throw configurationMissing();
-        // Refuse the upload early when the stored credential can no longer be used.
-        createWorkspaceCredentialVault().decrypt(workspaceId, configuration.credential_ciphertext);
-        assertKnownDocumentRequestBodyLength(request, maximumBytes);
-        await ensureStarterTemplate(workspaceControl, productStore, workspaceId);
+          // Keep this bucket for the entire upload even if settings change.
+          if (destination) holds.defer(() => destination.release());
+          const configuration = await productStore.readModelConfiguration();
 
-        const processingPolicy = effectiveDocumentProcessingPolicy(await productStore.getDocumentProcessingSettings());
+          if (!configuration) throw configurationMissing();
+          createWorkspaceCredentialVault().decrypt(workspaceId, configuration.credential_ciphertext);
+          assertKnownDocumentRequestBodyLength(request, maximumBytes);
+          const bootstrap = await workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId });
+          const processingPolicy = effectiveDocumentProcessingPolicy(await productStore.getDocumentProcessingSettings());
+
+          return { sourceRetained, destination, processingPolicy, bootstrap };
+        });
+
+        if (bootstrap) await bootstrapStarterTemplate(workspaceControl, productStore, workspaceId);
 
         const streamed = await parseLocalMultipartSubmission({
           maxSourceFileBytes: maximumBytes,
@@ -339,10 +345,6 @@ export async function handleLocalDocumentSubmission({
           }
 
           signal.throwIfAborted();
-
-          const templateFieldCount = template
-            ? ((await productStore.getTemplate(template.template_id))?.fields.length ?? 0)
-            : 0;
 
           const jobId = submissionId ?? newId(isPacket ? "pkt" : "job");
           const submittedAt = nowIso();
@@ -535,7 +537,7 @@ export async function handleLocalDocumentSubmission({
                     attempt: 1,
                     sourceMimeType,
                     errorCode: "local_runner_schedule_failed",
-                    fieldCount: templateFieldCount,
+                    fieldCount: (await productStore.getTemplate(template.template_id, template.template_version))?.fields.length ?? 0,
                   });
               }
             } finally {
@@ -580,8 +582,6 @@ export async function handleLocalDocumentSubmission({
         if (error instanceof HttpError) return httpErrorResponse(error);
 
         return errorResponse(500, "document_submission_failed", "Document submission could not be queued");
-      } finally {
-        destination?.release();
       }
     },
   );
@@ -893,12 +893,11 @@ async function publishRetainedOriginal({
   });
 }
 
-async function ensureStarterTemplate(
+async function bootstrapStarterTemplate(
   workspaceControl: LocalWorkspaceControl,
   store: LocalWorkspaceProductStoreHandle,
   workspaceId: string,
 ): Promise<void> {
-  if (!await workspaceControl.hasPendingStarterTemplateBootstrap({ workspaceId })) return;
   await store.ensureStarterInvoiceTemplate({ createdAt: nowIso() });
   await workspaceControl.completeStarterTemplateBootstrap({ workspaceId });
 }
