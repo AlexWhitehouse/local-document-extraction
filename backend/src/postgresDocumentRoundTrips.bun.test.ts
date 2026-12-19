@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PDFDocument } from "pdf-lib";
 import type { Pool, PoolClient } from "pg";
 import { GO_BRIDGE } from "./goBridgeContract";
 import { createGoProcessingSession } from "./goProcessingSession";
@@ -25,20 +26,21 @@ import { createWorkspaceCredentialVault } from "./workspaceModelConfiguration";
 // boundaries and batches of statements sent as a single simple query.
 function countRoundTrips(...pools: Pool[]) {
   const observed = new WeakSet<PoolClient>();
+  const delay = Number(process.env.POSTGRES_TEST_TRIP_DELAY_MS);
   let count = 0;
 
   for (const pool of pools) {
     pool.on("acquire", (client) => {
       if (observed.has(client)) return;
       observed.add(client);
-      client.connection.on("readyForQuery", () => { count++; });
+      client.connection.on("readyForQuery", () => { count++; if (delay) Bun.sleepSync(delay); });
     });
   }
 
   return () => count;
 }
 
-test("an explicit Template upload and leased extraction stay within their PostgreSQL round-trip budgets", async () => {
+test.each([false, true])("PostgreSQL round trips for explicit Template submission and leased processing (split=%s)", async (split) => {
   const release = "round-trip-test";
   await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
   await using cleanup = new AsyncDisposableStack();
@@ -88,37 +90,79 @@ test("an explicit Template upload and leased extraction stay within their Postgr
 
   const form = new FormData();
   form.set("template_id", "invoice");
-  form.set("document", new File([new Uint8Array([1, 2, 3])], "image.png", { type: "image/png" }));
+  const pdf = await PDFDocument.create();
+  pdf.addPage();
+  pdf.addPage();
+  const bytes = Uint8Array.from(await pdf.save());
+
+  if (split) await store.putDocumentProcessingSettings({ enable_smart_splitting: true, exclude_blank_pages: false });
+  form.set("document", split ? new File([bytes], "packet.pdf", { type: "application/pdf" })
+    : new File([new Uint8Array([1, 2, 3])], "image.png", { type: "image/png" }));
 
   const trips = countRoundTrips(database.pool, workerPool);
+  const start = performance.now();
 
   const response = await app(new Request("http://localhost/v1/extract", {
     method: "POST", headers: { authorization: `Bearer ${apiKey}` }, body: form,
   }));
 
   expect(response.status).toBe(202);
-  const { job_id } = await readJobAdmission(response);
   const upload = trips();
-  const [job] = await leases.claim("job", 1);
-
-  if (!job) throw new Error("The accepted job was not claimable");
-  expect(job.job_id).toBe(job_id);
-
-  const session = createGoProcessingSession({ job, store, signal: new AbortController().signal }, {
+  const accepted = performance.now();
+  const options = {
     stateDirectory, sourceFiles, timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
-  }, stateDirectory);
+  };
 
-  expect((await session("next", null)).stage).toBe("extract");
-  const receipt = await session("call/start", null);
-  await session("extract/complete" + GO_BRIDGE.usageSuffix, {
-    receipt, result: { choices: [{ message: { content: '{"results":[{"field_id":"total","status":"ok","answer":42}]}' } }] },
-  });
-  await leases.release(job);
-  const processing = trips() - upload;
-  expect(await store.getExtractionJob(job_id)).toMatchObject({
-    status: "completed", results: [{ field_id: "total", status: "ok", answer: 42 }],
-  });
+  if (split) {
+    const [packet] = await leases.claim("packet", 1);
+
+    if (!packet) throw new Error("The accepted packet was not claimable");
+
+    const session = createGoProcessingSession({ job: packet, store, signal: new AbortController().signal }, options, stateDirectory);
+    expect((await session("next", null)).stage).toBe("split");
+    const receipt = await session("call/start", null);
+    const result = { status: "resolved", groups: [[1], [2]], exclusions: [], reason: "Two documents", evidence: ["Distinct references"] };
+    await session("split/complete" + GO_BRIDGE.usageSuffix, {
+      receipt, result: { choices: [{ message: { content: JSON.stringify(result) } }] },
+    });
+    expect((await session("next", null)).stage).toBe("materialize");
+    const artifacts = ["artifact-first", "artifact-second"];
+
+    for (const name of artifacts) await Bun.write(join(stateDirectory, name), bytes);
+    await session("materialize/complete", { artifacts });
+    expect((await session("next", null)).stage).toBe("done");
+    await leases.release(packet);
+  }
+
+  const materialized = performance.now();
+  const packetTrips = trips() - upload;
+  const jobs = await leases.claim("job", 2);
+  expect(jobs).toHaveLength(split ? 2 : 1);
+
+  if (!split) expect(jobs[0]?.job_id).toBe((await readJobAdmission(response)).job_id);
+
+  for (const job of jobs) {
+    const directory = await mkdtemp(join(stateDirectory, "attempt-"));
+    const session = createGoProcessingSession({ job, store, signal: new AbortController().signal }, options, directory);
+
+    expect((await session("next", null)).stage).toBe("extract");
+    const receipt = await session("call/start", null);
+    await session("extract/complete" + GO_BRIDGE.usageSuffix, {
+      receipt, result: { choices: [{ message: { content: '{"results":[{"field_id":"total","status":"ok","answer":42}]}' } }] },
+    });
+    await leases.release(job);
+  }
+
+  const processing = trips() - upload - packetTrips;
+  if (process.env.POSTGRES_TEST_TRIP_DELAY_MS) console.log({ split, upload, packetTrips, processing, uploadMs: accepted - start, packetMs: materialized - accepted, processingMs: performance.now() - materialized });
+
+  for (const job of jobs) {
+    expect(await store.getExtractionJob(job.job_id)).toMatchObject({
+      status: "completed", results: [{ field_id: "total", status: "ok", answer: 42 }],
+    });
+  }
   expect(upload).toBeGreaterThan(0);
-  expect(upload).toBeLessThanOrEqual(25);
-  expect(processing).toBeLessThanOrEqual(32);
-});
+  expect(upload).toBeLessThanOrEqual(split ? 29 : 25);
+  expect(packetTrips).toBeLessThanOrEqual(split ? 144 : 0);
+  expect(processing).toBeLessThanOrEqual(split ? 66 : 32);
+}, 30_000);
