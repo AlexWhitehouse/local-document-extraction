@@ -52,11 +52,13 @@ For individual journey specs and output paths, see [Browser tests](../e2e/README
 
 The backend evidence run includes services and real-process smoke. It writes JUnit, timing and coverage reports under `.scratch/ci/backend/` by default.
 
+The backend runners cap Bun at two test workers (`--parallel=2`). The weekly `Backend worker benchmark` job compares two and four workers on GitHub's 4-vCPU Linux runner and the self-hosted Mac. To measure a change before moving the cap, start the CI workflow manually (Actions, CI, Run workflow), which runs the benchmark and the randomized repetition lane, then compare the `backend-test-parallel-*` artifacts. Timings from a developer machine with more cores do not predict the CI runners.
+
 `bun run test:installer` packages a fresh release once, then runs the installer test files in parallel. Each file installs into its own temporary directories, and `bun run test:installer` passes every file the same release. Tests that build on the main installation's state stay in order in `scripts/installer.bun.test.ts`; put independent installer tests in another `scripts/installer*.bun.test.ts` file. Set `INSTALLER_TEST_RELEASE_DIR` to matching existing release assets to skip packaging. That directory needs the application archive, its checksum, `install.sh`, and this host's PostgreSQL and RustFS archives, which `bun scripts/managedServiceAssets.ts --previous-postgres-major --output DIR` adds. The suite checks the archive checksum and checkout revision.
 
 ## Continuous integration
 
-The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64, Linux arm64 and macOS arm64, plus browser journeys, Go race checks and release packaging, concurrently. Vite, Vitest and Playwright run on the Node version in [.node-version](../.node-version).
+The [CI workflow](../.github/workflows/ci.yml) runs quality checks on Linux x64, Linux arm64 and macOS arm64, plus browser journeys, Go race checks and release packaging, concurrently. The Linux x64 quality job runs the backend evidence run and enforces `backend/coverage-baseline.json`. The Linux arm64 and macOS jobs run the same backend tests with `bun run --cwd backend test`, without coverage. All three run frontend coverage. Vite, Vitest and Playwright run on the Node version in [.node-version](../.node-version).
 
 Installer checks run on Linux x64, Linux arm64 and macOS arm64 as soon as packaging finishes, independently of the quality checks. They download only the application archive, its checksum and `install.sh`, and require the checksum that packaging recorded. They then add their own platform's PostgreSQL and RustFS archives with `bun scripts/managedServiceAssets.ts`, which takes each archive from `.local/service-downloads` or downloads it, and rejects it unless its SHA-256 matches the pin in [scripts/managedServiceAssets.ts](../scripts/managedServiceAssets.ts). Packaging verifies the same pins, so these are the bytes a release publishes.
 

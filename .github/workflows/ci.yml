@@ -73,9 +73,13 @@ jobs:
           - ubuntu-24.04
           - ubuntu-24.04-arm
           - macos-arm64
-        # macOS runs on the maintainer's self-hosted Mac Studio. Fork PRs never reach it:
-        # jobs skip fork PRs and the repository requires approval for external contributors.
         include:
+          # One job measures backend coverage, enforces backend/coverage-baseline.json and uploads the
+          # backend evidence. The others run the same backend tests without coverage.
+          - os: ubuntu-24.04
+            backend-coverage: true
+          # macOS runs on the maintainer's self-hosted Mac Studio. Fork PRs never reach it:
+          # jobs skip fork PRs and the repository requires approval for external contributors.
           - os: macos-arm64
             runner: [self-hosted, macOS, ARM64]
     runs-on: ${{ matrix.runner || matrix.os }}
@@ -148,7 +152,7 @@ jobs:
 
       - name: Generate backend test evidence
         id: backend-evidence
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.backend-coverage }}
         run: bun run --cwd backend test:evidence
 
       - name: Upload backend test evidence
@@ -163,6 +167,10 @@ jobs:
             .scratch/ci/backend/backend-test-output.txt
             .scratch/ci/backend/backend-coverage-summary.md
             .scratch/ci/backend/coverage/lcov.info
+
+      - name: Run backend tests
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && !matrix.backend-coverage }}
+        run: bun run --cwd backend test
 
       - name: Stop managed services
         if: always() && steps.dependencies.outcome == 'success'
