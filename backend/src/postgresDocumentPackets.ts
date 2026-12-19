@@ -473,7 +473,7 @@ export function createPostgresDocumentPacketStore(workspace: ReturnType<typeof b
   };
 }
 
-/** The INSERT returned a new packet with no children or cost receipts yet. */
-export function decodeSubmittedPacket(row: PacketRow) {
+/** Submission and split claims need the packet itself, without child or cost hydration. */
+export function decodeUnretainedPacket(row: PacketRow) {
   return decodePacket(row, [], new Map(), false, emptyCosts());
 }

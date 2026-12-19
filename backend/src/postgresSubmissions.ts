@@ -1,7 +1,7 @@
 import type { DocumentProcessingJobs } from "./documentProcessingJobs";
 import type { DocumentProcessingStore } from "./localDocumentProcessingStore";
 import type { bindPostgresWorkspace } from "./postgresConnection";
-import { decodeSubmittedPacket } from "./postgresDocumentPackets";
+import { decodeUnretainedPacket } from "./postgresDocumentPackets";
 
 type Reservation = { id: string; objectKey: string; version: number | null };
 
@@ -29,12 +29,12 @@ export function createPostgresSubmissionStore({ invoke, cleanupTransaction }: Re
 
       return { ...reservation, keyHash };
     },
-    acknowledgeDocumentUpload: (reservation: Reservation) => cleanupTransaction((db) =>
+    acknowledgeDocumentUpload: (reservation: Pick<Reservation, "id" | "objectKey">) => cleanupTransaction((db) =>
       db.run("DELETE FROM source_object_publications WHERE id = $1 AND object_key = $2", reservation.id, reservation.objectKey)),
     acceptJobUpload: (publication: Publication, input: Job) =>
       accept<ReturnType<DocumentProcessingJobs["createQueuedExtractionJob"]>>(publication, input),
     async acceptPacketUpload(publication: Publication, input: Packet) {
-      return decodeSubmittedPacket(await accept<Parameters<typeof decodeSubmittedPacket>[0]>(publication, input));
+      return decodeUnretainedPacket(await accept<Parameters<typeof decodeUnretainedPacket>[0]>(publication, input));
     },
   };
 }

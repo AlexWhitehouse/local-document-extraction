@@ -286,6 +286,7 @@ export async function handleLocalDocumentSubmission({
 
       try {
         const admission = submissionKeyHash ? await productStore.admissionContext() : null;
+
         const readAdmission = async () => {
           const storage = await sourceStorage(workspaceId, admission?.destination);
           const sourceRetained = newOriginalRetentionBlocker(storage, workspace.source_retention_disabled) === null;

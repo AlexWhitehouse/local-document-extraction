@@ -554,6 +554,7 @@ test("a waiting extraction claim observes configuration rotation and a waiting c
   const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
   const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
   const jobId = "rotate";
+
   const config = await store.postgresModelConfiguration.put({
     configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
   });
@@ -601,6 +602,7 @@ test("competing finishes commit one receipt, result, index, working delete and s
   const jobId = "race";
   const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
   const object = "installation/" + sourceFileKey;
+
   const config = await store.postgresModelConfiguration.put({
     configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
   });
@@ -675,6 +677,7 @@ test("concurrent reservations and acceptances consume only one matching pair of 
       jobId, templateId: "invoice", templateVersion: 1, sourceFileKey: key, sourceName: null,
       sourceMimeType: "application/pdf", sourceFilePageCount: 1, submittedAt,
     });
+
     await database.admin.run("UPDATE workspaces SET api_key_hash = 'rotated'");
     await expect(accept()).rejects.toMatchObject({ code: "forbidden" });
     expect(await database.admin.get("SELECT 1 FROM source_files")).toBeNull();
@@ -709,6 +712,74 @@ test("a reservation waiting for the Workspace lock sees deletion committed by th
     expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
   } finally {
     await waiting;
+    await store.close();
+  }
+});
+
+test("concurrent split claims resume one round and the last child publishes once with packet cleanup", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { primary, store } = await prepareWork(database);
+  const leases = createPostgresProcessingLeases(database.admin, primary, 30_000, database);
+  const packetId = "split";
+  const source = `workspaces/${workspaceId}/working/jobs/${packetId}/attempt/source.pdf`;
+  const config = await store.postgresModelConfiguration.put({
+    configuration: sequentialModel, expectedRevision: null, updatedAt: submittedAt,
+  });
+
+  if (!config) throw new Error("Missing configuration");
+  await store.createDocumentPacket({
+    packetId, templateId: "invoice", templateVersion: 1, templateTags: [], selectedPages: [1, 2],
+    sourceFileKey: source, sourceName: null, sourceFilePageCount: 2, sourceMimeType: "application/pdf", submittedAt,
+    processingPolicy: { enable_smart_splitting: true, exclude_blank_pages: false },
+  });
+  const [claim] = await leases.claim("packet", 1);
+
+  if (!claim) throw new Error("Missing packet claim");
+  const token = claim.claim_token;
+  const { credential_ciphertext: _credential, ...model } = sequentialModel;
+  const input = { packetId, token, config, snapshot: { ...model, revision: config.revision }, at: submittedAt };
+
+  try {
+    const [packet, resumed] = await Promise.all([store.claimLeasedSplit(input), store.claimLeasedSplit(input)]);
+
+    if (!packet || !resumed) throw new Error("Missing split round");
+    expect([packet.assessment_rounds, resumed.assessment_rounds]).toEqual([1, 1]);
+
+    const accept = () => store.acceptLeasedSplit({
+      packet, token, at: submittedAt, receipt: null, groups: [[1, 2]], evidence: ["page numbers"], reason: "one document", exclusions: [],
+    });
+    const plans = await Promise.all([accept(), accept()]);
+    expect(plans.filter(Boolean)).toHaveLength(1);
+    const slot = plans.find(Boolean)?.[0];
+
+    if (!slot) throw new Error("Missing slot");
+    const jobId = slot.job_id;
+    const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+    const objectKey = "installation/" + sourceFileKey;
+    const child = { packetId, token, jobId, sourceFileKey };
+    const reserve = () => store.reservePacketUpload({ ...child, objectKey, size: 100 });
+    const reservations = await Promise.all([reserve(), reserve()]);
+    expect(reservations.filter(Boolean)).toHaveLength(1);
+    const reservation = reservations.find(Boolean);
+
+    if (!reservation) throw new Error("Missing reservation");
+    const packetObject = "installation/" + source;
+    const publish = () => store.acceptPacketChildUpload({ ...child, reservation, pages: 2, at: submittedAt, packetObject });
+    await database.admin.run("UPDATE source_object_manifest SET phase = 'deleting'");
+    await expect(publish()).rejects.toMatchObject({ code: "source_storage_unavailable" });
+    expect(await database.admin.all("SELECT id FROM source_object_publications")).toEqual([{ id: reservation.id }]);
+    expect(await database.admin.get("SELECT id FROM jobs")).toBeNull();
+    await database.admin.run("UPDATE source_object_manifest SET phase = 'preparing'");
+
+    const results = await Promise.allSettled([publish(), publish()]);
+    expect(results).toContainEqual({ status: "fulfilled", value: expect.objectContaining({ finished: true, job_id: jobId }) });
+    expect(results).toContainEqual({ status: "rejected", reason: expect.objectContaining({ code: "processing_lease_lost" }) });
+    expect(await store.getDocumentPacket(packetId)).toMatchObject({ status: "processing_children", children: [{ job_id: jobId, source_pages: [1, 2] }] });
+    expect(await database.admin.get("SELECT 1 FROM workspace_processing_slots")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_object_manifest")).toBeNull();
+    expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+    expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toEqual([{ object_key: packetObject }]);
+  } finally {
     await store.close();
   }
 });

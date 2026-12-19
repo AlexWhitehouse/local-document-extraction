@@ -93,6 +93,7 @@ export function createInstallationSourceFiles({
     const cacheRevision = cache.revision;
 
     const workspaceId = key.split("/")[1]!;
+
     const put = async () => {
       try {
         await objects.put({ key: object, file, mimeType });
@@ -105,6 +106,7 @@ export function createInstallationSourceFiles({
     };
 
     if (!publication) return protectPublication(workspaceId, object, put);
+
     if (publication.objectKey !== object) throw new Error("Source upload does not match its reservation");
     await put();
   };

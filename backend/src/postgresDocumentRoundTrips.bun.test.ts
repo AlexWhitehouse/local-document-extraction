@@ -35,7 +35,11 @@ function countRoundTrips(...pools: Pool[]) {
     pool.on("acquire", (client) => {
       if (observed.has(client)) return;
       observed.add(client);
-      client.connection.on("readyForQuery", () => { count++; if (delay) Bun.sleepSync(delay); });
+      client.connection.on("readyForQuery", () => {
+        count++;
+
+        if (delay) Bun.sleepSync(delay);
+      });
     });
   }
 
@@ -98,6 +102,7 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
   form.set("template_id", "invoice");
   const pdf = await PDFDocument.create();
   pdf.addPage();
+  const child = Uint8Array.from(await pdf.save());
   pdf.addPage();
   const bytes = Uint8Array.from(await pdf.save());
 
@@ -115,6 +120,7 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
   expect(response.status).toBe(202);
   const upload = trips();
   const accepted = performance.now();
+
   const options = {
     stateDirectory, sourceFiles, sourceObjects, timeoutMs: 1000, retryDelayMs: 0, schedule: () => {}, outcome: () => {},
   };
@@ -134,7 +140,7 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
     expect((await session("next", null)).stage).toBe("materialize");
     const artifacts = ["artifact-first", "artifact-second"];
 
-    for (const name of artifacts) await Bun.write(join(stateDirectory, name), bytes);
+    for (const name of artifacts) await Bun.write(join(stateDirectory, name), child);
     await session("materialize/complete", { artifacts });
     await leases.release(packet);
   }
@@ -159,15 +165,31 @@ test.each([false, true])("PostgreSQL round trips for explicit Template submissio
   }
 
   const processing = trips() - upload - packetTrips;
-  if (process.env.POSTGRES_TEST_TRIP_DELAY_MS) console.log({ split, upload, packetTrips, processing, uploadMs: accepted - start, packetMs: materialized - accepted, processingMs: performance.now() - materialized });
+
+  if (process.env.POSTGRES_TEST_TRIP_DELAY_MS) {
+    console.log({
+      split, upload, packetTrips, processing, uploadMs: accepted - start,
+      packetMs: materialized - accepted, processingMs: performance.now() - materialized,
+    });
+  }
+
+  expect(await database.admin.all("SELECT object_key FROM installation_object_deletions")).toHaveLength(split ? 3 : 1);
+  expect(await database.admin.get("SELECT 1 FROM source_object_publications")).toBeNull();
+  expect(await database.admin.get("SELECT 1 FROM source_object_manifest")).toBeNull();
+  expect(await database.admin.get("SELECT 1 FROM source_file_deletion_intents")).toBeNull();
+  expect(await database.admin.get("SELECT 1 FROM model_call_costs WHERE finished_at IS NULL")).toBeNull();
+  expect(await database.admin.all("SELECT num_value FROM job_field_values")).toEqual(jobs.map(() => ({ num_value: 42 })));
+
+  if (split) expect(await database.admin.get("SELECT status, claim_token FROM document_packets")).toEqual({ status: "completed", claim_token: null });
 
   for (const job of jobs) {
     expect(await store.getExtractionJob(job.job_id)).toMatchObject({
       status: "completed", results: [{ field_id: "total", status: "ok", answer: 42 }],
     });
   }
+
   expect(upload).toBeGreaterThan(0);
   expect(upload).toBeLessThanOrEqual(4);
-  expect(packetTrips).toBeLessThanOrEqual(split ? 139 : 0);
+  expect(packetTrips).toBeLessThanOrEqual(split ? 8 : 0);
   expect(processing).toBeLessThanOrEqual(split ? 7 : 4);
 }, 30_000);

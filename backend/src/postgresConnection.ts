@@ -412,10 +412,15 @@ export function bindPostgresWorkspace(pool: Pool, workspaceId: string) {
     } catch (error) {
       if (error instanceof DatabaseError) {
         if (error.code === "DX004") throw new HttpError(403, "forbidden", "Workspace access denied.");
+
         if (error.code === "DX005") throw new HttpError(404, "template_not_found", "Template not found");
+
         if (error.code === "DX006") throw new HttpError(503, "source_storage_unavailable", "The working Source publication expired. Please try again.");
+
         if (error.code === "DX001") assertWorkspaceWritable(true, true);
+
         if (error.code === "DX002") assertWorkspaceWritable(false, false);
+
         if (error.code === "DX003") throw new HttpError(409, "processing_lease_lost", "Processing lease expired or was transferred");
       }
 

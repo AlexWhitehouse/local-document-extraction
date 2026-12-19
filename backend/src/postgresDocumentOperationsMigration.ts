@@ -87,6 +87,15 @@ export const documentOperationsMigration: RollingPostgresMigration = {
         WHERE model_call_costs.id = u.id AND owner_id = $1 AND finished_at IS NULL;
       END`,
   }, {
+    signature: "finish_document_call(text, text, jsonb, text)",
+    returns: "void",
+    sql: `
+      BEGIN
+        -- A paid receipt may settle after lease loss, but never after Workspace revocation.
+        PERFORM lock_document_workspace($1);
+        PERFORM settle_document_call($2, $3, $4);
+      END`,
+  }, {
     signature: "document_admission_context(text)",
     returns: "jsonb",
     sql: `
