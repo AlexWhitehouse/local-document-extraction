@@ -796,6 +796,7 @@ test("a reused application connection scopes admission and late receipts to one 
   const other = "other-workspace";
   await database.seedWorkspaces(other);
   const second = createPostgresWorkspaceProductStore(bindPostgresWorkspace(database.pool, other));
+
   const usage = { cost: 2, currency: "USD", cost_source: "usage.cost", request_id: null,
     input_tokens: 1, output_tokens: 2, cached_input_tokens: null } as const;
 
@@ -808,6 +809,7 @@ test("a reused application connection scopes admission and late receipts to one 
 
     const ownerId = "paid";
     await enqueueJob(store, ownerId);
+
     const id = await store.modelCallObserver({
       ownerId, stage: "extraction", model: "test", configurationRevision: 1, now: () => submittedAt,
     }).started();
@@ -820,6 +822,41 @@ test("a reused application connection scopes admission and late receipts to one 
     expect(await database.get("SELECT * FROM model_call_costs")).toBeNull();
   } finally {
     await second.close();
+    await store.close();
+  }
+});
+
+test("acceptance waiting behind Source cleanup rolls back both the owner and publication acknowledgement", async () => {
+  await using database = await createTestControlDatabase({ DOCUMENT_EXTRACTION_RELEASE: release });
+  const { store } = await prepareWork(database);
+  const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 2_000 });
+  const jobId = "expiring";
+  const sourceFileKey = `workspaces/${workspaceId}/working/jobs/${jobId}/attempt/source.pdf`;
+  await database.admin.run("UPDATE workspaces SET api_key_hash = 'test-hash'");
+  const reservation = await store.reserveDocumentUpload("test-hash", jobId, sourceFileKey, "installation/" + sourceFileKey, "invoice");
+  let waiting: Promise<unknown> | undefined;
+
+  try {
+    await database.admin.transaction(async (tx) => {
+      await tx.get("SELECT 1 FROM source_file_deletion_intents WHERE job_id = $1 FOR UPDATE", jobId);
+      waiting = store.acceptJobUpload(reservation, {
+        jobId, templateId: "invoice", templateVersion: 1, sourceFileKey, sourceName: null,
+        sourceMimeType: "application/pdf", sourceFilePageCount: 1, submittedAt,
+      }).catch((error) => error);
+
+      await waitFor(() => tx.get("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"), "cleanup lock");
+      await tx.run("UPDATE source_file_deletion_intents SET publication_expires_at = NULL, not_before = NULL WHERE job_id = $1", jobId);
+    });
+    expect(await waiting).toMatchObject({ code: "source_storage_unavailable" });
+    expect(await database.admin.get("SELECT id FROM jobs")).toBeNull();
+    expect(await database.admin.get("SELECT key FROM source_files")).toBeNull();
+    expect(await database.admin.get("SELECT id FROM source_object_publications")).toEqual({ id: reservation.id });
+
+    await store.acknowledgeDocumentUpload(reservation);
+    expect(await database.admin.get("SELECT id FROM source_object_publications")).toBeNull();
+    expect(await database.admin.get("SELECT source_file_key FROM source_file_deletion_intents")).toEqual({ source_file_key: sourceFileKey });
+  } finally {
+    await waiting;
     await store.close();
   }
 });
