@@ -1,7 +1,7 @@
 import type { NormalizedModelField } from "./consumer/modelResultNormalizer";
 import { replacePostgresJobFieldValues } from "./jobFieldValueIndex";
 import type { DeletedLocalWorkspaceExtractionJob, DocumentProcessingJobs } from "./documentProcessingJobs";
-import { insertPostgresSubmittedSourceFile, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
+import { SUBMITTED_SOURCE_SQL, submittedSourceParameters, upsertPostgresSourceDeletionIntent } from "./localSourceFileRecord";
 import { finishedPacketStatus } from "./documentPacketCompletion";
 import type { LocalClaimedExtractionJob, LocalScheduledExtractionJob } from "./localWorkspaceProductStore";
 import { postgresUtcTimestamp, type bindPostgresWorkspace, type PostgresDatabase } from "./postgresConnection";
@@ -81,11 +81,11 @@ export async function createPostgresQueuedExtractionJob(
   db: PostgresDatabase,
   input: Parameters<DocumentProcessingJobs["createQueuedExtractionJob"]>[0],
 ): Promise<ReturnType<DocumentProcessingJobs["createQueuedExtractionJob"]>> {
-  await insertPostgresSubmittedSourceFile(db, input.jobId, input);
   await db.run(
-    `INSERT INTO jobs (id, template_id, template_version, status, source_file_key, source_mime_type, source_name, created_at, updated_at)
-     VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7, $7)`,
-    input.jobId, input.templateId, input.templateVersion, input.sourceFileKey, input.sourceMimeType, input.sourceName, input.submittedAt,
+    `WITH source AS (${SUBMITTED_SOURCE_SQL})
+     INSERT INTO jobs (id, template_id, template_version, status, source_file_key, source_mime_type, source_name, created_at, updated_at)
+     SELECT job_id, $9, $10, 'queued', key, mime_type, name, created_at, created_at FROM source`,
+    ...submittedSourceParameters(input.jobId, input), input.templateId, input.templateVersion,
   );
 
   if (!input.templateId || input.templateTags !== undefined || input.parentPacketId || input.sourcePages) {

@@ -99,6 +99,7 @@ export function createPostgresWorkspaceProductStore(workspace: ReturnType<typeof
       transaction((db) => deletePostgresExtractionJob(db, input, retainDeletedPostgresCostDocument)),
     deleteDocumentPacket: ({ packetId }: { packetId: string }) =>
       transaction((db) => deletePostgresDocumentPacket(db, packetId, retainDeletedPostgresCostPacket)),
+    readTransaction: <T>(work: () => Promise<T>) => workspace.read(work),
     transaction: <T>(work: () => T | Promise<T>) => transaction(async () => work()),
     templateTransaction: <T>(work: () => T | Promise<T>) => workspace.transaction(async (db) => {
       // Match bulk retry: Workspace fence, Template advisory lock, then job rows.

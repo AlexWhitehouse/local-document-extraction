@@ -17,14 +17,17 @@ export type SubmittedSourceFile = {
  */
 export const RETAINED_SOURCE_AVAILABLE_SQL = "s.retained = 1 AND (s.retained_key IS NOT NULL OR s.deleted_at IS NULL)";
 
-/** Called inside the transaction that accepts the owning Document or packet. */
-export function insertPostgresSubmittedSourceFile(db: PostgresDatabase, ownerId: string, source: SubmittedSourceFile) {
-  return db.run(
-    `INSERT INTO source_files (key, job_id, mime_type, name, page_count, created_at, retained, retained_key)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+/** The owning job or packet takes its Source metadata from this INSERT's RETURNING rows. */
+export const SUBMITTED_SOURCE_SQL = `INSERT INTO source_files
+  (key, job_id, mime_type, name, page_count, created_at, retained, retained_key)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+  RETURNING job_id, key, mime_type, name, page_count, created_at`;
+
+export function submittedSourceParameters(ownerId: string, source: SubmittedSourceFile) {
+  return [
     source.sourceFileKey, ownerId, source.sourceMimeType, source.sourceName, source.sourceFilePageCount,
     source.submittedAt, Number(Boolean(source.sourceRetained || source.retainedObjectKey)), source.retainedObjectKey ?? null,
-  );
+  ] as const;
 }
 
 export function upsertPostgresSourceDeletionIntent(

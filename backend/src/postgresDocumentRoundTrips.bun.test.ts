@@ -119,6 +119,6 @@ test("an explicit Template upload and leased extraction stay within their Postgr
     status: "completed", results: [{ field_id: "total", status: "ok", answer: 42 }],
   });
   expect(upload).toBeGreaterThan(0);
-  expect(upload).toBeLessThanOrEqual(35);
+  expect(upload).toBeLessThanOrEqual(25);
   expect(processing).toBeLessThanOrEqual(44);
 });
