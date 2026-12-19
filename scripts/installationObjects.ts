@@ -1,5 +1,6 @@
 import { isInstallationStagingKey } from "../backend/src/installationSourceKeys";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import type { S3SourceStorageConfiguration } from "../backend/src/localConfiguration";
@@ -124,8 +125,19 @@ export async function writeTransferObject(
   path: string, content: AsyncIterable<Uint8Array>, expected: { size?: number }, signal?: AbortSignal,
 ) {
   const transfer = checkedTransfer(content, expected, signal);
+  const output = createWriteStream(path, { flags: "wx", mode: 0o600 });
 
-  await pipeline(transfer.bytes, createWriteStream(path, { flags: "wx", mode: 0o600 }), { signal });
+  // A write stream opens its file lazily. Without these waits, a source that fails
+  // early lets the file appear after the caller has already removed it.
+  await once(output, "ready");
+
+  try {
+    await pipeline(transfer.bytes, output, { signal });
+  } catch (error) {
+    if (!output.closed) await once(output, "close");
+
+    throw error;
+  }
 
   return transfer.digest;
 }

@@ -121,7 +121,16 @@ test("PostgreSQL packet materialization retains accepted children and settles wh
       FOR EACH STATEMENT EXECUTE FUNCTION count_document_projection()
   `);
 
-  await createPostgresCostProjectionSweep().run(admin, (id) => bindPostgresWorkspace(database.pool, id), runUnclaimedScheduledItem, new AbortController().signal);
+  // The projection lock is a database-wide advisory lock keyed by Workspace id. Test schemas share one
+  // database, so a parallel test file using the same Workspace id can hold it. A contended run projects nothing.
+  const sweep = createPostgresCostProjectionSweep();
+
+  for (let attempt = 0; attempt < 50 && await admin.get("SELECT 1 FROM cost_dirty WHERE id = $1", packetId); attempt += 1) {
+    await sweep.run(admin, (id) => bindPostgresWorkspace(database.pool, id), runUnclaimedScheduledItem, new AbortController().signal);
+
+    if (await admin.get("SELECT 1 FROM cost_dirty WHERE id = $1", packetId)) await Bun.sleep(20);
+  }
+
   expect(await admin.get("SELECT count(*)::integer AS statements FROM document_projection_statements")).toEqual({ statements: 1 });
   expect(await admin.get("SELECT count(*)::integer AS documents FROM cost_documents WHERE upload_id = $1", packetId)).toEqual({ documents: 2 });
   expect(await generation()).toBeNull();
