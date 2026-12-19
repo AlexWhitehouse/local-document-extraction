@@ -482,7 +482,7 @@ test("the first S3 destination is recorded and its location cannot change afterw
   await manifest.assertDestination("s3|aws|documents|app/|virtual-hosted");
 
   for (const changed of ["s3|aws|other-bucket|app/|virtual-hosted", null])
-    expect(async () => await manifest.assertDestination(changed)).toThrow("The installation bucket location changed");
+    await expect(async () => await manifest.assertDestination(changed)).toThrow("The installation bucket location changed");
   expect(await recorded()).toBe("s3|aws|documents|app/|virtual-hosted");
   expect(await manifest.namespace()).toBe(namespace);
 });

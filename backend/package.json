@@ -28,7 +28,7 @@
     "@types/busboy": "1.5.5",
     "@types/node": "26.6.12",
     "@types/pg": "^8.23.1",
-    "bun-types": "1.4.5",
+    "bun-types": "1.5.0",
     "pdf-lib": "^1.17.1",
     "typescript": "^6.0.3"
   },

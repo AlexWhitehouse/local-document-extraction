@@ -240,7 +240,7 @@ test("an expired invitation can be replaced while a live invitation still blocks
   const workspace = await f.control.createWorkspace({ userId: owner.id, name: "Invitations" });
   const input = { workspaceId: workspace.workspace_id, inviterUserId: owner.id, email: "invitee@example.org" };
   const old = await f.control.createInvitation(input);
-  expect(async () => await f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
+  await expect(async () => await f.control.createInvitation({ ...input, email: " INVITEE@example.org " })).toThrow("pending invitation");
   await f.database.admin.run("UPDATE workspace_invitations SET expires_at = $1 WHERE id = $2", "2000-01-01T00:00:00.000Z", old.id);
   expect(await f.control.listPendingInvitations({ email: input.email })).toEqual([]);
   const replacement = await f.control.createInvitation(input);
@@ -248,7 +248,7 @@ test("an expired invitation can be replaced while a live invitation still blocks
   expect((await f.control.listPendingInvitations({ email: input.email })).map((invite) => invite.id)).toEqual([
     replacement.id,
   ]);
-  expect(async () => await f.control.createInvitation(input)).toThrow("pending invitation");
+  await expect(async () => await f.control.createInvitation(input)).toThrow("pending invitation");
 });
 
 test("refresh allows the invitation itself and checks for conflicts only in its Workspace", async () => {
@@ -268,5 +268,5 @@ test("refresh allows the invitation itself and checks for conflicts only in its 
   await f.control.createInvitation(input);
   await f.database.admin.run("UPDATE workspace_invitations SET status = 'pending' WHERE id = $1", invitation.id);
 
-  expect(refresh).toThrow(expect.objectContaining({ code: "invite_exists" }));
+  await expect(refresh).toThrow(expect.objectContaining({ code: "invite_exists" }));
 });

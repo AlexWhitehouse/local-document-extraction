@@ -153,7 +153,7 @@ test("account access and the recipient inbox stop seeing a pending invitation at
     expect(await f.control.listWorkspaceInvitations({ workspaceId: f.workspace.id, userId: f.admin.id })).toEqual([
       expect.objectContaining({ id: invitation.id, status: "pending", expired: true }),
     ]);
-    expect(async () => await f.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email }))
+    await expect(async () => await f.control.acceptInvitation({ invitationId: invitation.id, userId: user.id, userEmail: email }))
       .toThrow(expect.objectContaining({ code: "forbidden" }));
   } finally {
     setSystemTime();

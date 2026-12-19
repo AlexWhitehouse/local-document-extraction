@@ -219,8 +219,8 @@ test.each([
   const db = testProductQueries(h.path);
   await db.run(`UPDATE document_routing SET ${column}=$1 WHERE job_id='job_auto'`, raw);
   const message = `Invalid persisted JSON in document_routing.${column}`;
-  expect(async () => await h.store.getDocumentRouting("job_auto")).toThrow(message);
-  expect(async () => await h.store.getExtractionJobSummaries(["job_auto"])).toThrow(message);
+  await expect(async () => await h.store.getDocumentRouting("job_auto")).toThrow(message);
+  await expect(async () => await h.store.getExtractionJobSummaries(["job_auto"])).toThrow(message);
 });
 
 test.each([
@@ -236,7 +236,7 @@ test.each([
   await packet(h.store);
   const db = testProductQueries(h.path);
   await db.run(`UPDATE document_packets SET ${column}=$1 WHERE id='packet'`, raw);
-  expect(async () => await h.store.getDocumentPacket("packet")).toThrow(`Invalid persisted JSON in document_packets.${column}`);
+  await expect(async () => await h.store.getDocumentPacket("packet")).toThrow(`Invalid persisted JSON in document_packets.${column}`);
 });
 
 test("packet child pages are validated in both the slot list and the single-child read", async () => {
@@ -247,8 +247,8 @@ test("packet child pages are validated in both the slot list and the single-chil
   const db = testProductQueries(h.path);
   await db.run("UPDATE document_packet_children SET pages=$1 WHERE job_id=$2", "[1", jobId);
   const message = "Invalid persisted JSON in document_packet_children.pages";
-  expect(async () => await h.store.getDocumentPacket("packet")).toThrow(message);
-  expect(async () => await h.store.getDocumentPacketChild("packet", jobId)).toThrow(message);
+  await expect(async () => await h.store.getDocumentPacket("packet")).toThrow(message);
+  await expect(async () => await h.store.getDocumentPacketChild("packet", jobId)).toThrow(message);
 });
 
 test("routing binds only the assessed metadata, tags and exact field version, and keeps its budget across restart", async () => {
@@ -385,9 +385,9 @@ test("zero-child completion requires exact coverage, enabled blank removal, and 
     updatedAt: at,
   };
 
-  expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, exclusions: [] })).toThrow();
-  expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, exclusions: [blank(1)] })).toThrow();
-  expect(async () => await h.store.acceptDocumentPacketPlan(input)).toThrow("independently verified");
+  await expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, exclusions: [] })).toThrow();
+  await expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, exclusions: [blank(1)] })).toThrow();
+  await expect(async () => await h.store.acceptDocumentPacketPlan(input)).toThrow("independently verified");
   expect((await h.store.getDocumentPacket("packet"))?.plan_accepted).toBe(false);
   await h.store.recordPacketAssessment({
     packetId: "packet",
@@ -405,7 +405,7 @@ test("zero-child completion requires exact coverage, enabled blank removal, and 
   expect(await h.store.listRetainedTerminalSourceFiles({ failedBefore: earlier })).toMatchObject([{ job_id: "packet" }]);
   await packet(h.store, "disabled");
   await round(h.store, "disabled");
-  expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, packetId: "disabled" })).toThrow();
+  await expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, packetId: "disabled" })).toThrow();
 });
 
 test("manual allblank review requires independently verified pages, not request booleans", async () => {
@@ -422,8 +422,8 @@ test("manual allblank review requires independently verified pages, not request 
     updatedAt: at,
   };
 
-  expect(async () => await h.store.acceptDocumentPacketPlan(input)).toThrow("independently verified");
-  expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, verifiedBlankPages: [1] })).toThrow(
+  await expect(async () => await h.store.acceptDocumentPacketPlan(input)).toThrow("independently verified");
+  await expect(async () => await h.store.acceptDocumentPacketPlan({ ...input, verifiedBlankPages: [1] })).toThrow(
     "independently verified",
   );
   expect((await h.store.acceptDocumentPacketPlan({ ...input, verifiedBlankPages: [1, 2] }))?.outcome).toBe("no_documents");

@@ -434,7 +434,7 @@ test("bounded pagination searches sparse matches without truncation and sorts th
   expect(new Set(shortFound).size).toBe(shortFound.length);
   expect(shortFound).toContain("job_0001");
   const page = await f.store.listCostUploads({ ...range, sort: "total", kind: "all", search: "" });
-  expect(async () =>
+  await expect(async () =>
     await f.store.listCostUploads({ ...range, sort: "recent", kind: "all", search: "", cursor: page.cursor }),
   ).toThrow("Invalid cost cursor");
 });
