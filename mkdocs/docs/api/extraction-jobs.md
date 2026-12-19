@@ -7,28 +7,28 @@ POST /v1/extract
 Authorization: Bearer <workspace_api_key>
 ```
 
-Submit one multipart `document` with a `template_id` or nonempty `template_tags`. PDF submissions may include original page numbers in `pages`. Follow the [submission contract](overview.md#document-submission) for validation, Workspace settings and job versus packet responses.
+Send a multipart `document` along with either `template_id` or a non-empty `template_tags` array. For PDFs, you can also pass `pages` to pick specific original page numbers. See the [submission contract](overview.md#document-submission) for validation rules and when a upload creates a job vs. a packet.
 
-## Get results and handle review holds
+## Poll for results and handle holds
 
-Poll the returned `Location`. Jobs use `GET /v1/jobs/{job_id}`. Packets use `GET /v1/packets/{packet_id}` and include child job summaries.
+Follow the `Location` header returned in the `202 Accepted` response:
 
-Completed jobs contain `results`; packet child summaries do not. Retrieve each child `job_id` from the packet. Read `/v1/jobs/{job_id}` for its results. A failed packet can contain successful or running children. Monitor each child independently.
+- **Jobs** poll `GET /v1/jobs/{job_id}` and return extracted `results` once `completed`.
+- **Packets** (multi-page PDFs submitted with Smart splitting enabled) poll `GET /v1/packets/{packet_id}` and return child job summaries. Fetch each child's `GET /v1/jobs/{job_id}` for its actual extracted fields. Even if a packet fails overall, individual children may still be running or completed — track each child independently.
+- **All-blank PDFs** (with blank exclusion enabled) finish as `completed` with `outcome: "no_documents"` and no children.
+- **Accepted 1-document splits** from multi-page PDFs stay packets in the API, even though the browser displays them like ordinary documents.
 
-A verified all-blank packet completes with `outcome: "no_documents"` and no children.
+If Smart splitting or automatic template selection still can't decide after its initial pass and up to two targeted reassessments, the item pauses as `awaiting_review` (packet) or `awaiting_template` (job). Stop polling, have a Workspace member [resolve it in the browser](../usage/document-extraction.md#progress-and-review), and then resume polling with the same IDs — no re-upload needed.
 
-Automatic processing permits one initial assessment and at most two targeted reassessments to resolve ambiguity. If the choice remains unresolved, pause polling. Direct a Workspace member to **Documents** in the browser. They can [select a template or review page groups](../usage/document-extraction.md#progress-and-review) for `awaiting_template` or `awaiting_review`. Keep the IDs and resume polling after review. The app reuses the existing source without another upload.
+Use `GET /v1/jobs` to list extraction jobs (including packet children), `GET /v1/packets` to list packets, `GET|HEAD /v1/jobs/{job_id}/source` for a job's source (only its assigned pages for packet children), and `GET|HEAD /v1/packets/{packet_id}/source` for the full uploaded PDF. Deleting a child leaves the packet original intact; `DELETE /v1/packets/{packet_id}` removes the whole group.
 
-`GET /v1/jobs` lists extraction jobs, including packet children. `GET /v1/packets` lists parents. You can read, export, and delete children independently. Child deletion keeps the retained parent original. `DELETE /v1/packets/{packet_id}` deletes the group.
-
-Accepted one-document plans from multi-page uploads retain packet identity, even when the frontend presents them as ordinary documents. Read child sources with `GET|HEAD /v1/jobs/{job_id}/source`. Read the full original with `GET|HEAD /v1/packets/{packet_id}/source`. Retention and review-source availability control access.
-
-The [packet request-chain example](overview.md#follow-the-packet-and-child-request-chain) covers submission, child discovery, and result retrieval. The [quickstart](overview.md#quickstart-document-to-structured-data) covers explicit extraction. The [full reference](overview.md#jobs-and-results) covers polling, exports, retention, and deletion.
+See the [quickstart](overview.md#quickstart-document-to-structured-data), [packet request-chain example](overview.md#follow-the-packet-and-child-request-chain), and [full jobs reference](overview.md#jobs-and-results).
 
 ## Model costs
 
-Job and packet representations include `costs` with `currency: "USD"` and `total`, `split`, `auto_template`, and `extraction` entries. Each entry contains `amount`, `complete`, `reported_calls`, and `unreported_calls`. `amount` is the known subtotal, or `null` when calls occurred but none reported a usable cost. `complete: false` identifies missing call costs. A stage with no calls has amount zero. Active work reports costs so far; completeness does not mean processing has finished.
+Job and packet responses include a `costs` object (`currency: "USD"`) broken down into `total`, `split`, `auto_template`, and `extraction`. Each entry has `amount`, `complete`, `reported_calls`, and `unreported_calls`:
 
-Cost capture recognizes `usage.cost`, `cost_breakdown.total_cost`, and the `x-litellm-response-cost` header, in that precedence order, without requiring a provider selection. Only one total is recorded per call. These supported conventions use USD; explicitly different currencies remain unavailable. Token usage alone does not produce a price estimate. Historical unrecorded calls and interrupted requests remain unknown.
-
-Child costs include `split_allocation` with `document_pages` and `packet_pages`. The latter counts selected pages submitted for splitting. `split.amount` is allocated by their ratio. Packet costs include `excluded_pages_cost`, the excluded pages' share already contained in `split`, not an additional charge. Packet totals retain incurred costs of deleted children. Job entity tags change when their cost representation changes.
+- `amount` is the known subtotal, `0` when no calls ran, or `null` if calls ran without reporting a cost.
+- `complete: false` flags missing call costs (and doesn't imply the job is still running; in-progress jobs report costs accrued so far).
+- Cost capture reads `usage.cost`, `cost_breakdown.total_cost`, or the `x-litellm-response-cost` response header (in that order) when reported in USD. Token counts alone are never converted into estimates, and interrupted calls remain unknown.
+- Child jobs include `split_allocation` (`document_pages` / `packet_pages`) showing their proportional share of the packet's split cost. Packet costs also expose `excluded_pages_cost` (already included in `split`, not extra) and keep the cost of deleted children. Job ETags update whenever costs change.

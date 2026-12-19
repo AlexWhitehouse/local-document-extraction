@@ -131,8 +131,37 @@ async function stageUpstream(asset: Asset, destination: string, cache: string) {
 export async function packageManagedServices({
   output, cache, currentOnly,
 }: { output: string; cache: string; currentOnly: boolean }) {
-  await mkdir(cache, { recursive: true });
   const assets = (currentOnly ? [currentTarget()] : targets).flatMap((target) => [...assetsFor(target), ...legacyTransferAssets(target)]);
+  const checksums = await stageAssets(assets, output, cache);
+
+  return `${JSON.stringify(checksums, null, 2)}\n`;
+}
+
+/**
+ * Copies this host's archives for a packaged release next to its application archive: the current PostgreSQL
+ * and RustFS, plus, for the installer tests, the previous PostgreSQL major that the major-update test starts from.
+ * Each archive comes from `cache` or upstream and must match its pinned SHA-256, so it is byte-identical to the
+ * archive that release packaging publishes.
+ */
+export async function stageHostServiceAssets({
+  output, cache, previousPostgresMajor,
+}: { output: string; cache: string; previousPostgresMajor: boolean }) {
+  const target = currentTarget();
+  const previous = `postgresql-${MANAGED_POSTGRES_MAJOR - 1}.`;
+
+  const assets = [
+    ...assetsFor(target),
+    ...(previousPostgresMajor ? legacyTransferAssets(target).filter(({ name }) => name.startsWith(previous)) : []),
+  ];
+
+  if (previousPostgresMajor && assets.length !== 3) throw new Error(`No pinned PostgreSQL ${MANAGED_POSTGRES_MAJOR - 1} archive.`);
+
+  return stageAssets(assets, output, cache);
+}
+
+async function stageAssets(assets: Asset[], output: string, cache: string) {
+  await mkdir(cache, { recursive: true });
+  await mkdir(output, { recursive: true });
   const checksums: Record<string, string> = {};
   const temporary = await mkdtemp(join(output, ".verify-"));
 
@@ -148,7 +177,7 @@ export async function packageManagedServices({
     await rm(temporary, { recursive: true, force: true });
   }
 
-  return `${JSON.stringify(checksums, null, 2)}\n`;
+  return checksums;
 }
 
 type BinarySource =
@@ -247,4 +276,18 @@ async function installServiceAsset(
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const output = args[args.indexOf("--output") + 1];
+
+  if (!args.includes("--output") || !output) {
+    throw new Error("Usage: bun scripts/managedServiceAssets.ts --output DIRECTORY [--cache DIRECTORY] [--previous-postgres-major]");
+  }
+
+  const cache = args.includes("--cache") ? args[args.indexOf("--cache") + 1]! : join(import.meta.dir, "..", ".local/service-downloads");
+  const staged = await stageHostServiceAssets({ output, cache, previousPostgresMajor: args.includes("--previous-postgres-major") });
+
+  for (const [name, sha256] of Object.entries(staged)) console.log(`${sha256}  ${name}`);
 }

@@ -1,6 +1,7 @@
 import { testServiceConfigurationFile } from "../testing/testServicesConfigPath";
 import { createTestControlDatabase } from "../testing/controlDatabaseFixture";
 import { testInstallationSecrets } from "../testing/installationSecrets";
+import { serverRuntimeFlags } from "../serverRuntimeFlags";
 import { isJsonObject, parseJson } from "../../../shared/json";
 
 type CapturedOutput = {
@@ -32,7 +33,9 @@ export async function startLocalRuntimeSmokeProcess({
   let lastHealthResult = "not attempted";
   const originReported = Promise.withResolvers<string>();
 
-  const child = Bun.spawn([process.execPath, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), "src/server.ts"], {
+  const child = Bun.spawn([
+    process.execPath, ...serverRuntimeFlags, "--no-env-file", `--env-file=${testServiceConfigurationFile()}`, ...(watch ? ["--watch"] : []), "src/server.ts",
+  ], {
     cwd: backendDirectory,
     env: {
       ...testInstallationSecrets,

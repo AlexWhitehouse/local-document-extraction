@@ -165,8 +165,25 @@ function Harness({ context, flows, label = "Open palette", initiallyOpen = false
   );
 }
 
-const paletteClosed = () =>
-  waitFor(() => expect(screen.queryByRole("dialog", { name: "Search and actions" })).toBeNull());
+let user;
+
+// The palette waits on timers: name matches and refreshes are debounced, and a close finishes on
+// its fallback because jsdom never fires animationend. Fake timers skip those waits. They still
+// follow real time, so findBy and waitFor keep polling. The 1 ms tick matters: Testing Library
+// can't see Vitest's fake timers and ends each user action on a zero-delay timeout, which would
+// otherwise wait for the default 20 ms tick and double this file's run time.
+beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: true, advanceTimeDelta: 1 });
+  user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+});
+
+async function paletteClosed() {
+  await act(() => vi.advanceTimersByTimeAsync(CLOSE_FALLBACK_MS));
+  expect(screen.queryByRole("dialog", { name: "Search and actions" })).toBeNull();
+}
+
+// Debounced work must start within a second, the limit waitFor gave it under real timers.
+const passDebounce = () => act(() => vi.advanceTimersByTimeAsync(1000));
 
 async function openPalette(context, user) {
   render(<Harness context={context} />);
@@ -180,12 +197,6 @@ const input = () => screen.getByRole("combobox", { name: "Search or ask" });
 const pills = () => screen.getByRole("combobox", { name: "Your request" });
 
 describe("CommandPalette", () => {
-  let user;
-
-  beforeEach(() => {
-    user = userEvent.setup();
-  });
-
   it("traps focus, steps back once per Esc and restores focus when it closes", async () => {
     const context = createContext();
     const dialog = await openPalette(context, user);
@@ -250,8 +261,9 @@ describe("CommandPalette", () => {
     const context = createContext({ request: createRequest({ documentMatches: () => ({ jobs: [jobs[0]] }) }) });
     await openPalette(context, user);
     await user.type(input(), "20517");
+    await passDebounce();
 
-    const group = await screen.findByRole("group", { name: "Documents" });
+    const group = screen.getByRole("group", { name: "Documents" });
     expect(within(group).getByText("hnh-inv-20517.pdf")).toBeTruthy();
     expect(context.request).toHaveBeenCalledWith("/jobs?search=20517", expect.objectContaining({ method: "GET" }));
   });
@@ -491,9 +503,8 @@ describe("CommandPalette", () => {
     const before = context.request.mock.calls.filter(([path]) => path === "/jobs/search").length;
 
     view.rerender(<CommandPalette context={{ ...context, ...changes }} onClose={() => {}} />);
-    await waitFor(() =>
-      expect(context.request.mock.calls.filter(([path]) => path === "/jobs/search").length).toBeGreaterThan(before),
-    );
+    await passDebounce();
+    expect(context.request.mock.calls.filter(([path]) => path === "/jobs/search").length).toBeGreaterThan(before);
   });
 });
 
@@ -522,12 +533,6 @@ function searchWith(ids, { total = ids.length, statuses } = {}) {
 }
 
 describe("CommandPalette bulk actions", () => {
-  let user;
-
-  beforeEach(() => {
-    user = userEvent.setup();
-  });
-
   async function ask(context, sentence) {
     await openPalette(context, user);
     await user.type(input(), sentence);
@@ -599,12 +604,6 @@ describe("CommandPalette bulk actions", () => {
 });
 
 describe("CommandPalette focus and lifecycle", () => {
-  let user;
-
-  beforeEach(() => {
-    user = userEvent.setup();
-  });
-
   // A two-step flow whose step change unmounts the focused button.
   function StepFlow({ onFinish, registerBack }) {
     const [step, setStep] = useState(1);
@@ -800,7 +799,6 @@ describe("CommandPalette closing", () => {
   });
 
   it("drops a request still waiting for the catalogue when the palette closes", async () => {
-    const user = userEvent.setup();
     const pending = deferred();
     const context = createContext({ catalog: null, catalogStatus: "loading", refreshCatalog: vi.fn(() => pending.promise) });
     await openPalette(context, user);
@@ -816,7 +814,6 @@ describe("CommandPalette closing", () => {
   });
 
   it("drops a request still waiting for the catalogue when the palette unmounts", async () => {
-    const user = userEvent.setup();
     const pending = deferred();
     const context = createContext({ catalog: null, catalogStatus: "loading", refreshCatalog: vi.fn(() => pending.promise) });
     const view = render(<CommandPalette context={context} onClose={() => {}} />);
@@ -831,12 +828,6 @@ describe("CommandPalette closing", () => {
 });
 
 describe("CommandPalette review regressions", () => {
-  let user;
-
-  beforeEach(() => {
-    user = userEvent.setup();
-  });
-
   const manyJobs = Array.from({ length: 130 }, (_, index) => ({
     ...jobs[0],
     job_id: `job-${index + 1}`,
@@ -988,7 +979,6 @@ describe("CommandPalette in the app", () => {
   });
 
   it("opens from the sidebar Search button and with ⌘K or Ctrl+K, even from a field", async () => {
-    const user = userEvent.setup();
     window.history.replaceState(null, "", "/workspaces/a/documents");
     render(<App createAuthClient={createAuthClient} notifications={{ error: vi.fn(), success: vi.fn() }} />);
 
@@ -1094,21 +1084,19 @@ describe("CommandPalette in the app", () => {
   });
 
   it("closes when the workspace changes, so nothing acts on the previous workspace", async () => {
-    const user = userEvent.setup();
     await user.click(await openApp());
     expect(screen.getByRole("dialog", { name: "Search and actions" })).toBeTruthy();
 
     await act(async () => {
       window.history.pushState(null, "", "/workspaces/b/documents");
       window.dispatchEvent(new PopStateEvent("popstate"));
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await vi.advanceTimersByTimeAsync(30);
     });
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Search and actions" })).toBeNull());
+    await paletteClosed();
   });
 
   it("fades out with the workspace it was opened in when the workspace changes", async () => {
-    const user = userEvent.setup();
     await user.click(await openApp());
     await user.type(input(), "Workspace a");
 
@@ -1124,7 +1112,6 @@ describe("CommandPalette in the app", () => {
   });
 
   it("reopens fresh when ⌘K is pressed while it fades out", async () => {
-    const user = userEvent.setup();
     const search = await openApp();
     await user.click(search);
     await user.type(input(), "export");
@@ -1139,7 +1126,7 @@ describe("CommandPalette in the app", () => {
     await waitFor(() => expect(document.activeElement).toBe(input()));
 
     // The earlier palette's close finishing doesn't take the new one with it.
-    await new Promise((resolve) => setTimeout(resolve, CLOSE_FALLBACK_MS + 50));
+    await act(() => vi.advanceTimersByTimeAsync(CLOSE_FALLBACK_MS + 50));
     expect(screen.getByRole("dialog", { name: "Search and actions" })).toBe(dialog);
 
     await user.keyboard("{Escape}");

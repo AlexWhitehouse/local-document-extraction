@@ -54,6 +54,7 @@ const roots = new Set([
   "package.json",
   "bun.lock",
   "bunfig.toml",
+  ".node-version",
   ".env.example",
   ".gitignore",
   ".gitleaksignore",

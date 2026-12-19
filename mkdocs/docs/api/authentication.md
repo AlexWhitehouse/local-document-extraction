@@ -1,22 +1,21 @@
 # API keys
 
-Scripts and applications authenticate with a **Workspace API key**.
+Scripts and external services authenticate with a **Workspace API key**.
 
-1. As an owner or admin, open the Workspace page.
-2. Generate or rotate the key.
-3. Copy the key immediately. The app shows it once.
-4. Send the key with each request:
+1. As a Workspace owner or admin, open **Workspaces**.
+2. Generate (or rotate) the API key and copy it right away — it's only shown once.
+3. Send it in the `Authorization` header on every request:
 
 ```http
 Authorization: Bearer <workspace_api_key>
 ```
 
-The key identifies its Workspace. Requests do not need another Workspace identifier. Keep the key secret. Rotation invalidates the previous key.
+Each key is scoped to one Workspace, so you don't pass a separate Workspace ID. Rotating a key immediately invalidates the old one.
 
-An API key permits template and tag management, template generation, document submission, and processing-setting reads. It also permits job and packet reads, deletion, and result export.
+With an API key you can manage templates and tags, generate template drafts from samples, submit documents, read processing settings, poll jobs and packets, search and retry jobs, delete jobs or packets, and export results.
 
-Manage [accounts, members, invitations, and model settings](../usage/accounts-and-workspaces.md) in the browser. Open **Templates → Assistant** for [draft assistance](../usage/templates.md#ask-the-template-assistant). Open **Documents** to [review held work](../usage/document-extraction.md#progress-and-review).
+Browser-only features stay in the web app: managing accounts, members, invitations, and [model settings](../usage/accounts-and-workspaces.md), using the [Template assistant](../usage/templates.md#using-the-template-assistant), and [reviewing held documents](../usage/document-extraction.md#progress-and-review).
 
-The model gateway credential is separate. The app uses that credential to call your AI model.
+Note that your **model gateway key** is separate — the server uses that key to call your AI provider.
 
 See [Authentication and setup](overview.md#authentication-and-setup) in the full specification.

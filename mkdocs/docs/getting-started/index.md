@@ -2,25 +2,23 @@
 
 ## Install and start
 
-Use the [release installer](https://github.com/AlexWhitehouse/local-document-extraction#install). It prints the launcher path. For a source checkout, follow [source setup](https://github.com/AlexWhitehouse/local-document-extraction/blob/main/CONTRIBUTING.md#set-up).
+Run the [release installer](https://github.com/AlexWhitehouse/local-document-extraction#install-in-one-command) (it prints the launcher path when it finishes), or follow [source setup](https://github.com/AlexWhitehouse/local-document-extraction/blob/main/CONTRIBUTING.md#set-up) if you're running from a git checkout.
 
-Open `http://127.0.0.1:8787` or the address printed by your installation.
+Then open `http://127.0.0.1:8787` (or the URL printed during install).
 
 ## Create your account
 
-Sign up with your name, email address, and password. Google sign-in appears only when the operator enables it.
+Sign up with your name, email, and password. Google sign-in also appears if the operator turned it on.
 
-Email and password accounts must verify their email by default. Open the verification link to finish setup.
+New email/password accounts need to verify their email before signing in:
 
-- With Cloudflare email delivery, find the link in your inbox.
-- With local email capture, ask the installation operator for the link. Operators can use the launcher’s `mail` command or read the server log in a source installation.
+- **Cloudflare email enabled:** Check your inbox for the verification link.
+- **Local email (the default):** Nothing is actually emailed. Grab the link with `document-extraction mail`, or check the server log in a source checkout.
 
-Local email does not send messages. Keep verification links private because they give access to your account.
+Keep verification links private — anyone with the link can verify and access the account.
 
-## Choose a Workspace
+## Pick a Workspace
 
-Select an accepted Workspace. In open sign-up mode, new accounts receive a personal Workspace with an example invoice template. On an invite-only installation, ordinary invitees use their invited Workspace. See [Accounts and Workspaces](../usage/accounts-and-workspaces.md).
+With open sign-up, your new account automatically gets a personal Workspace with a sample invoice template ready to try. On invite-only installations, you'll land straight in the Workspace you were invited to. See [Accounts and Workspaces](../usage/accounts-and-workspaces.md) for roles and invitations.
 
-**Configure a Workspace model before you upload documents.** The next guide gives the procedure.
-
-Continue with [your first extraction](first-extraction.md).
+Before uploading files, you'll need to **connect a model to your Workspace**. Next up: [your first extraction](first-extraction.md).

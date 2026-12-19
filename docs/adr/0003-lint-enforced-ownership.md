@@ -17,4 +17,6 @@ In the frontend, clipboard writes go through `copyWithFeedback`, and App may imp
 
 `lint:docs` checks that relative links and backticked repository paths in the guides, context maps and ADRs name files that exist, so agents don't follow stale paths. Release notes are historical and exempt.
 
+Bun's built-in linter runs both configs. `bun lint` reads one config per run and prefers `oxlint.config.ts`, so `lint:eslint` passes `--config eslint.config.mjs` and `lint:anti-slop` passes `--config oxlint.config.ts --deny-warnings`. Package scripts add `--no-script`, because the root `lint` script would otherwise replace the built-in command and call itself. The linter runs the ESLint core, TypeScript ESLint and React Hooks rules natively and loads React Refresh and the anti-slop plugin as JavaScript. The `eslint`, `oxlint` and plugin packages stay installed: the configs import them and editors use them. ESLint warnings, such as React Refresh's, are reported without failing the run, as they were under `eslint .`.
+
 Each rule names its owner in the lint message. To add an exemption, the module must own a different protocol or process contract. Record that reason here.

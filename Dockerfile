@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
 ARG GO_VERSION=1.27.1
 FROM golang:${GO_VERSION}-bookworm AS go
 FROM oven/bun:${BUN_VERSION}-debian AS dependencies

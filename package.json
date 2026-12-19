@@ -2,7 +2,7 @@
   "name": "document-extraction",
   "private": true,
   "license": "MIT",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "backend",
     "frontend"
@@ -22,14 +22,15 @@
     "package:diff-evidence": "bun scripts/generatePackageDiffEvidence.ts",
     "package:hygiene": "bun scripts/packageHygiene.ts",
     "package:release": "bun scripts/packageRelease.ts",
-    "start": "bun --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" --env-file=.env backend/src/server.ts",
-    "lint": "bun run lint:eslint && bun run lint:anti-slop && bun run lint:css && bun run lint:architecture && bun run lint:docs && bun run lint:tests",
-    "lint:eslint": "bunx eslint .",
-    "lint:anti-slop": "bun --bun oxlint --deny-warnings .",
+    "start": "bun --disallow-code-generation-from-strings=strict --env-file=\"$(bun --env-file=.env scripts/developmentConfiguration.ts)\" --env-file=.env backend/src/server.ts",
+    "lint": "bun run lint:eslint && bun run lint:anti-slop && bun run lint:css && bun run lint:architecture && bun run lint:docs && bun run lint:tests && bun run lint:async-assertions",
+    "lint:eslint": "bun lint --no-script --config eslint.config.mjs",
+    "lint:anti-slop": "bun lint --no-script --config oxlint.config.ts --deny-warnings",
     "lint:architecture": "bun scripts/generateDependencyGraph.ts --check",
     "lint:css": "bun scripts/checkCssTokens.ts",
     "lint:docs": "bun scripts/checkDocumentationPaths.ts",
     "lint:tests": "bun scripts/testSuites.ts --check",
+    "lint:async-assertions": "bun scripts/checkAsyncAssertions.ts",
     "test:tooling": "bun scripts/testSuites.ts tooling",
     "test": "bun run test:tooling && bun run build:go && bun run --cwd backend test && bun run --cwd frontend test",
     "test:e2e": "bun run build && bun --no-env-file scripts/testSuites.ts e2e-support --no-env-file && BACKEND_TEST_SERVICES_CONFIG_FILE=\"${BACKEND_TEST_SERVICES_CONFIG_FILE:-$(bun --env-file=.env scripts/developmentConfiguration.ts)}\" bun --no-env-file x playwright test",
@@ -46,16 +47,16 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@oxlint/plugins": "1.95.0",
-    "@playwright/test": "1.65.1",
-    "@types/node": "26.6.7",
-    "bun-types": "1.4.5",
-    "eslint": "^10.15.0",
+    "@oxlint/plugins": "1.98.0",
+    "@playwright/test": "1.66.0",
+    "@types/node": "26.6.12",
+    "bun-types": "1.5.0",
+    "eslint": "^10.17.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
-    "globals": "^17.14.0",
-    "oxlint": "1.95.0",
+    "globals": "^17.15.0",
+    "oxlint": "1.98.0",
     "typescript": "6.0.3",
-    "typescript-eslint": "^8.74.0"
+    "typescript-eslint": "^8.76.0"
   }
 }

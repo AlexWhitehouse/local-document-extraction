@@ -1,228 +1,184 @@
 # Configuration
 
-The default settings provide a private app on your machine, with email and password accounts. Use this guide when you need to change a setting.
+Out of the box, Document Extraction runs privately on your machine with email/password accounts and sensible defaults. Use this guide when you want to put it behind a reverse proxy, turn on Google sign-in or Cloudflare email, raise upload limits, or tune storage and concurrency.
 
 - [How settings work](#how-settings-work)
-- Guides: [access from other machines](#access-from-other-machines) · [Google sign-in](#google-sign-in) · [transactional email](#transactional-email) · [larger uploads](#allow-larger-uploads)
-- Reference: [network and access](#network-and-access) · [accounts and sign-in](#accounts-and-sign-in) · [email](#email) · [uploads and extraction](#uploads-and-extraction) · [resources and cleanup](#resources-and-cleanup)
-- [Model settings are per Workspace](#model-settings-are-per-workspace)
+- **Guides:** [Access from other machines](#access-from-other-machines) · [Connected apps (MCP)](#connected-apps-mcp) · [Google sign-in](#google-sign-in) · [Transactional email](#transactional-email) · [Larger uploads](#allow-larger-uploads) · [Original retention](#keep-original-documents)
+- **Reference:** [Data & secrets](#installation-data-and-secrets) · [Network & access](#network-and-access) · [Accounts & sign-in](#accounts-and-sign-in) · [Email](#email) · [Uploads & extraction](#uploads-and-extraction) · [Resources & cleanup](#resources-and-cleanup)
+- **Per-Workspace:** [Model gateway](#model-settings-are-per-workspace) · [Document processing](#workspace-document-processing)
+
+---
 
 ## How settings work
 
-The app loads machine configuration and installation settings at startup. Changes to `FAILED_SOURCE_RETENTION_MS` and [original document storage policy](#keep-original-documents) take effect on running machines. **Restart each app process after changing other settings.**
+Settings fall into two buckets: **machine settings** (read from `config.env` / `.env` at startup) and **installation-wide settings** (stored in PostgreSQL so every machine shares them).
 
-| Setup | Settings file |
-| --- | --- |
-| Installer | `config.env` holds machine settings, connection details and the installation secrets. The installer's [setup questions](setup.md#first-time-setup-questions) seed PostgreSQL with installation-wide settings. |
-| Source checkout | `.local/services/config.env` from `bun run services` and local overrides in `.env`. The first `bun run migrate` seeds PostgreSQL with installation settings. |
+- **Restart each app process** after changing settings — except `FAILED_SOURCE_RETENTION_MS` and [original document storage policy](#keep-original-documents), which apply live without a restart.
+- **Installer setups:** Machine settings, DB/S3 connection details, and installation secrets live in `config.env`. Use `document-extraction config set NAME=value` (supports multiple pairs at once) to update installation-wide settings in PostgreSQL (auth, email, upload limits, MCP, analytics, retention).
+- **Source checkouts:** `bun run services` writes `.local/services/config.env`, and `.env` holds local overrides. Update installation-wide settings with:
+  ```bash
+  bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value
+  ```
 
-Use `document-extraction config set NAME=value` for sign-in providers, sign-up rules, email, upload limits, MCP, analytics and original document storage policy. You can supply several assignments in one command. From a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/setInstallationSettings.ts NAME=value`.
+A few syntax rules:
 
-Use these rules for all settings:
+- `config.env` / `.env` use dotenv syntax — don't `source` them in a shell.
+- Installed launchers read `config.env` before shell env vars; source checkouts let shell env vars override `.env`. PostgreSQL wins for installation-wide settings after migration.
+- Empty optional values behave like unset values. Booleans accept `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. Sizes are whole bytes; durations are whole milliseconds.
+- Validate settings without starting the app using `document-extraction doctor` (or in source: `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/checkConfiguration.ts`). Errors point out the bad key without printing secrets.
 
-- The file uses dotenv syntax. Do not `source` it as a shell script.
-- The installed launcher uses saved machine settings before falling back to shell environment variables. In a source checkout, shell environment variables override the machine settings file. PostgreSQL supplies installation-wide values after migration.
-- An empty optional value has the same effect as an unset value.
-- Boolean settings accept `true`/`false`, `1`/`0`, `yes`/`no`, or `on`/`off`. Give sizes as whole numbers of bytes. Give durations as whole numbers of milliseconds.
-- Never put secrets in frontend files, source code, issue reports, or Git.
-
-To validate settings without starting the app, run the launcher’s `doctor` command. For a source checkout, run `bun --env-file="$(bun --env-file=.env scripts/developmentConfiguration.ts)" --env-file=.env backend/src/checkConfiguration.ts`. Errors identify the incorrect setting and do not show secret values.
+---
 
 ## Installation data and secrets
 
-The runtime uses a restricted PostgreSQL role and a shared application pool. Migrations, batched Workspace erasure and cross-Workspace cleanup discovery use the installation owner through sessions that `postgresConnection.ts` opens. Product writes use synchronous commit. The restored database needs its matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`. [Shared PostgreSQL and object storage](adr/0005-shared-postgresql-and-object-storage.md)
+The app runs queries as a restricted PostgreSQL role over a shared pool, while migrations, Workspace erasure, and cross-Workspace cleanup use the owner role ([ADR 0005](adr/0005-shared-postgresql-and-object-storage.md)). Restored databases require their matching `BETTER_AUTH_SECRET` and `MODEL_CREDENTIAL_KEY`.
 
 | Setting | Meaning |
 | --- | --- |
-| `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated names of services the launcher runs locally. Use `postgres,objects` for both, one name for mixed hosting, or leave it empty when both services are external. |
-| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL URL including a database name. Put credentials in the URL authority, as in `postgres://user:password@host/database`. Remote PostgreSQL must be 16 or later and provide the `pg_trgm` extension. The connection user must own the installation database and be able to create the application role with `CREATEROLE`. For external servers, keep statement logging disabled on the migration connection or grant the owner permission to set the provisioning log parameters. Role creation sends a SCRAM verifier. Remote hosts use `sslmode=verify-full`. Set `sslrootcert` to the provider’s public CA bundle when it uses a private CA. Managed setup uses a URL with the private socket directory in the `host` query parameter. |
-| `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Maximum application pool connections per machine, default 40. Each machine also needs one dedicated PostgreSQL listener connection. When machines share a database, budget for each machine's application pool, listener and maintenance connections, plus other clients. The runtime caps the local pool against PostgreSQL's usable slots after allowing for the listener and maintenance headroom. |
-| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTPS origin. Omit it for AWS S3. Loopback endpoints may use HTTP. |
-| `DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES` | Set to `true` to permit remote HTTP S3 and explicit PostgreSQL URL modes weaker than `verify-full`, such as `sslmode=disable`. Use only over a trusted, separately encrypted network. Unix sockets and loopback connections do not require this setting. |
-| `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket. An existing bucket must have versioning and Object Lock disabled. |
-| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials and optional temporary session token. The setup credential needs permissions to read the bucket's versioning and Object Lock configuration and to write, read, and delete a test object. Runtime credentials also need to list objects. |
-| `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style and object key prefix. Custom endpoints default to path-style. The default prefix is `document-extraction/`. |
-| `BETTER_AUTH_SECRET` | Session and verification signing secret with at least 32 characters. Generated during setup. |
-| `MODEL_CREDENTIAL_KEY` | 32-byte encryption key encoded as 64 hexadecimal characters. Generated during setup. |
-| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES` | Memory reservation per on-machine service when resident memory cannot be measured. Each defaults to 256 MiB. |
-| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES` | CPU reservation per on-machine service when sampling fails. Each defaults to 250, one quarter of a CPU core. |
-| `DOCUMENT_EXTRACTION_SERVICE_STATE_DIR` | Optional path to the state folder of services on the same host when app and service state folders differ. Defaults to the app state folder. |
+| `DOCUMENT_EXTRACTION_MANAGED_SERVICES` | Comma-separated local services managed by the launcher: `postgres,objects`, one of them, or empty if both are external. |
+| `DOCUMENT_EXTRACTION_POSTGRES_URL` | PostgreSQL 16+ URL with database name and credentials (`postgres://user:pass@host/db`). Needs `pg_trgm`, database ownership, and `CREATEROLE`. Remote hosts default to `sslmode=verify-full` (set `sslrootcert` for private CAs). Managed installs use a private Unix socket via `host=`. Keep statement logging off on external migration connections (or allow log-param overrides). |
+| `DOCUMENT_EXTRACTION_POSTGRES_POOL_MAX` | Max app pool connections per machine (default `40`), plus 1 dedicated listener connection. Auto-capped against PostgreSQL's available slots. |
+| `DOCUMENT_EXTRACTION_S3_ENDPOINT` | S3-compatible HTTPS origin (omit for AWS S3; loopback may use HTTP). |
+| `DOCUMENT_EXTRACTION_ALLOW_INSECURE_DATA_SERVICES` | Set `true` to allow remote HTTP S3 or PostgreSQL SSL modes weaker than `verify-full`. Only use on a separately encrypted network. |
+| `DOCUMENT_EXTRACTION_S3_REGION`, `DOCUMENT_EXTRACTION_S3_BUCKET` | Region and installation bucket (**versioning and Object Lock must be disabled**). |
+| `DOCUMENT_EXTRACTION_S3_ACCESS_KEY_ID`, `DOCUMENT_EXTRACTION_S3_SECRET_ACCESS_KEY`, `DOCUMENT_EXTRACTION_S3_SESSION_TOKEN` | Bucket credentials (optional session token). Needs list/read/write/delete plus reading bucket versioning & Object Lock config during setup. |
+| `DOCUMENT_EXTRACTION_S3_FORCE_PATH_STYLE`, `DOCUMENT_EXTRACTION_S3_PREFIX` | Addressing style (custom endpoints default to path-style) and key prefix (default `document-extraction/`). |
+| `BETTER_AUTH_SECRET` | Session & verification signing secret (≥32 chars, auto-generated during setup). |
+| `MODEL_CREDENTIAL_KEY` | 32-byte hex encryption key (64 hex chars, auto-generated). Encrypts model keys, Workspace bucket keys, Google OAuth secrets, and Cloudflare tokens. |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_BYTES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_BYTES` | Fallback RAM reservation per local service if RSS sampling fails (default `256 MiB` each). |
+| `DOCUMENT_EXTRACTION_POSTGRES_RESERVE_MILLICORES`, `DOCUMENT_EXTRACTION_OBJECTS_RESERVE_MILLICORES` | Fallback CPU reservation per local service if sampling fails (default `250`, i.e. 0.25 core). |
+| `DOCUMENT_EXTRACTION_SERVICE_STATE_DIR` | Path to local services' state folder if separate from the app state folder. |
 
-Google OAuth client secrets and Cloudflare email API tokens in PostgreSQL are encrypted with `MODEL_CREDENTIAL_KEY`. The installation database owner can update installation settings through the launcher. Keep the two installation secrets with the matching data backup. When starting the app outside the installer or development commands, provide both values in its environment or pass the relevant config file to Bun.
+---
 
 ## Access from other machines
 
-By default, the app accepts connections only from its own machine. To allow access from other machines, use this procedure:
+By default the app only accepts connections from `127.0.0.1`. To expose it safely:
 
-1. Put an HTTPS reverse proxy in front of the app.
-2. Configure the proxy to forward `/api/auth`, `/v1`, and the Workspace live-update WebSocket.
-3. Set `BETTER_AUTH_URL` to the public HTTPS address, for example `https://documents.example.com`. Account emails and Google sign-in use this address.
-4. Keep `HOST` at `127.0.0.1` if the proxy runs on the same machine. Use `HOST=0.0.0.0` only with firewall rules that control network access.
-5. If the proxy supplies the visitor’s IP address, specify its header in `AUTH_TRUSTED_IP_HEADERS`. The proxy must always overwrite this header to prevent forged addresses. Without a trusted header, all visitors share the proxy’s sign-in rate limit. Use `cf-connecting-ip` only when traffic comes through Cloudflare.
+1. Put an **HTTPS reverse proxy** in front of it, forwarding `/api/auth`, `/v1`, and the Workspace live-update WebSocket (`/v1/workspaces/*/live`).
+2. Set `BETTER_AUTH_URL` to your public HTTPS origin (e.g. `https://documents.example.com`).
+3. Leave `HOST=127.0.0.1` if the proxy is on the same box. Only bind `0.0.0.0` behind strict firewall rules.
+4. Configure the proxy to **overwrite** a client-IP header (e.g. `X-Real-IP` or `cf-connecting-ip` on Cloudflare) and list it in `AUTH_TRUSTED_IP_HEADERS` so visitors don't share one sign-in rate limit.
 
 ### Machine-to-machine settings
 
 | Setting | Purpose |
 | --- | --- |
-| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` and `PORT` | Address and port where the machine accepts app traffic from the load balancer. `HOST` is also accepted when no listen address is set. |
-| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Private address or hostname advertised in the machine registry. `add-machine` configures it and uses it for managed services and the join listener. |
-| `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port used while an online join is available. The default is 8788. |
-| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine registry ID. Set a name or UUID when installing, joining, restoring or recovering to save it in `config.env`. The installer assigns an ID when this setting is omitted. A provisioned machine can leave it unset and supply a Pod name or instance ID at launch. |
-| `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Time since the last heartbeat after which a machine is eligible for cleanup. Defaults to 10 minutes (`600000`). |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS`, `PORT` | Load-balancer-facing bind address (`HOST` fallback) and port (default `8787`). |
+| `DOCUMENT_EXTRACTION_MACHINE_ADDRESS` | Private address/hostname advertised in `status` and used by `add-machine` for managed services. |
+| `DOCUMENT_EXTRACTION_JOIN_PORT` | TCP port for online joins (default `8788`). |
+| `DOCUMENT_EXTRACTION_MACHINE_ID` | Unique machine ID (name or UUID). Set it explicitly for read-only containers or before running `move-data`. |
+| `DOCUMENT_EXTRACTION_MACHINE_STALE_AFTER_MS` | Heartbeat expiry before clearing stale registrations (default `600000` / 10 min). |
 
-With a configured machine ID, startup can read `config.env` on a read-only filesystem. A config-file runtime that supplies no ID generates a persistent ID beside the settings file and needs write access there on its first start.
-
-When enabled, the metrics listener uses the selected machine-to-machine IP after `add-machine`. A remote metrics listener requires a bearer token. See the [private metrics listener](setup.md#private-metrics-listener) for the port and authentication settings.
-
-Give each environment-provisioned machine a stable `DOCUMENT_EXTRACTION_MACHINE_ID` before moving data. Keep that ID when redeploying it with the destination PostgreSQL and S3 settings. For managed TLS, use the destination services host's network listener and configure the destination CA file. See [Moving to hosted services](setup.md#moving-to-hosted-services).
-
-Start waits up to 60 seconds for configured local addresses, including overlay interfaces. `status` and `doctor` report missing addresses and managed service certificates within 30 days of expiry. The services host renews its one-year certificates at startup and through a daily scheduled task. The private CA is valid for ten years. Joined machines receive its public certificate to verify service connections.
+Startup waits up to 60s for configured local/overlay interfaces. Managed TLS certs (1-year) auto-renew within 30 days of expiry; the private CA lasts 10 years. See [private metrics listener](setup.md#private-metrics-listener) for Prometheus scraping.
 
 ### Load balancing across machines
 
-- Forward WebSocket upgrades on `/v1/workspaces/*/live`. Any ready machine can serve a WebSocket or HTTP request, so session affinity is optional.
-- Set the idle timeout above `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` for `/mcp`, `/v1/templates/generate`, `/v1/templates/assist` and `/v1/evaluations/run`.
-- Set the request body limit to at least `MAX_SOURCE_FILE_BYTES` plus multipart overhead.
-- Configure the load balancer to overwrite a header such as `X-Real-IP` with a single client IP address on every request, and set `AUTH_TRUSTED_IP_HEADERS=x-real-ip` on each machine. Restrict direct access to the backend so clients cannot bypass the load balancer and supply that header themselves.
-- Set the shared `BETTER_AUTH_URL` to the load balancer's public HTTPS address. The installer stores it in PostgreSQL.
-- Use `GET /v1/ready` for readiness. Remove a machine from rotation before sending it SIGTERM.
-- Prefer least-connections routing to account for long-lived WebSockets and model requests.
+- Forward WebSocket upgrades on `/v1/workspaces/*/live` (session affinity is optional; prefer least-connections routing).
+- Set proxy idle timeouts above `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` for `/mcp`, `/v1/templates/generate`, `/v1/templates/assist`, and `/v1/evaluations/run`.
+- Set max request body size to at least `MAX_SOURCE_FILE_BYTES` + multipart overhead.
+- Overwrite a trusted client-IP header, set `AUTH_TRUSTED_IP_HEADERS`, and block direct backend access.
+- Point readiness checks at `GET /v1/ready` and remove machines from rotation before sending `SIGTERM`.
+
+---
 
 ## Connected apps (MCP)
 
-MCP is disabled by default. [Connected apps through MCP](mcp.md) describes public HTTPS/proxy setup, callbacks, permissions, approvals, file transfer and client qualification.
+Off by default. See [Connected apps through MCP](mcp.md) for full proxy rules, OAuth flows, scopes, and browser approvals.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `MCP_ENABLED` | `false` | Enable OAuth-backed MCP at exact `/mcp` and dynamic client registration with validated callbacks. Connection listing/revocation stays available when disabled. |
-| `MCP_SENSITIVE_ACTIONS_ENABLED` | `false` | Enable browser-approved delegated Workspace changes and deletion. |
+| `MCP_ENABLED` | `false` | Enable OAuth-backed MCP at `/mcp` with dynamic client registration. (Listing/revoking existing grants still works when disabled.) |
+| `MCP_SENSITIVE_ACTIONS_ENABLED` | `false` | Allow browser-approved Workspace settings changes, member/API-key actions, and deletions over MCP. |
 
-`BETTER_AUTH_URL` fixes both the public issuer and protected resource origin. Hosted clients need a reachable HTTPS installation. Clients register their own HTTPS or loopback callbacks; no deployment allowlist is required. Claude Desktop and ChatGPT are the intended compatibility targets; users must qualify their specific client/deployment before enabling sensitive administration.
+`BETTER_AUTH_URL` sets the public OAuth issuer and resource origin (hosted clients need reachable HTTPS; no client callback allowlist is needed).
+
+---
 
 ## Google sign-in
 
-1. Create an OAuth web client in the [Google credentials console](https://console.cloud.google.com/apis/credentials).
-2. Configure its consent screen and test users as Google requires.
-3. Register the redirect address with your host and port. Use `http://127.0.0.1:8787/api/auth/callback/google` locally, or `https://documents.example.com/api/auth/callback/google` behind a proxy.
-4. Add these settings.
+1. Create an OAuth web client in the [Google credentials console](https://console.cloud.google.com/apis/credentials) and configure its consent screen.
+2. Add the redirect URI: `http://127.0.0.1:8787/api/auth/callback/google` (local) or `https://documents.example.com/api/auth/callback/google` (behind a proxy).
+3. Save these settings and restart:
+   ```dotenv
+   AUTH_GOOGLE_ENABLED=true
+   GOOGLE_CLIENT_ID=your-google-client-id
+   GOOGLE_CLIENT_SECRET=your-google-client-secret
+   BETTER_AUTH_URL=http://127.0.0.1:8787
+   ```
+4. Once verified, you can optionally disable password login with `AUTH_EMAIL_PASSWORD_ENABLED=false`.
 
-```dotenv
-AUTH_GOOGLE_ENABLED=true
-GOOGLE_CLIENT_ID=your-google-client-id
-GOOGLE_CLIENT_SECRET=your-google-client-secret
-BETTER_AUTH_URL=http://127.0.0.1:8787
-```
+*(Google is the only built-in external provider — OIDC, SAML, and Entra ID aren't supported out of the box. See [Better Auth's Google guide](https://better-auth.com/docs/authentication/google).)*
 
-5. Restart the app.
-6. Verify that Google sign-in works.
-
-To permit only Google sign-in, set `AUTH_EMAIL_PASSWORD_ENABLED=false` after you verify Google sign-in. Google is the only supported sign-in provider. OIDC, SAML, and Microsoft Entra ID require code changes. See [Better Auth’s Google guide](https://better-auth.com/docs/authentication/google).
+---
 
 ## Transactional email
 
-The app sends account verification, password reset and Workspace invitation emails. Invitation email is best effort: if delivery fails, the invitation still exists and its link can be shared directly. Each Workspace can attempt 20 invitation emails in a rolling 24 hours. Each invitation allows 3 resends, at least 10 minutes apart; resending refreshes expiry to 7 days.
+The app sends verification, password-reset, and Workspace invitation emails. (Invitations are best-effort: even if email fails, the invite exists in-app and its link can be shared directly. Limit: 20 invite emails per Workspace per rolling 24h, and up to 3 resends per invite at least 10 minutes apart, refreshing the 7-day expiry. Note that invite emails show the Workspace name and inviter's name/email.)
 
-Invitation emails reveal the Workspace name and the inviter’s name and email address to the invited address. Check the recipient before sending. Cancelling an invitation sends no email.
-
-**By default, the app captures email in PostgreSQL for the installation.** Email links appear in the server log. Installer users can retrieve them with the launcher’s `mail` command.
-
-Open each link in the browser you use for the app. These links give access to accounts. Do not share them or include them in screenshots.
-
-Local email is suitable for a single user or a machine you control. Configure Cloudflare delivery when other users need to receive their own emails.
+**By default (`EMAIL_PROVIDER=local`), emails are never sent** — they're captured in PostgreSQL and logged so you can grab links with `document-extraction mail`. Keep those links private; they grant account access.
 
 ### Send email with Cloudflare
 
-1. Add a sending domain in Cloudflare Email Service.
-2. Complete its DNS configuration. The domain must use Cloudflare DNS. See [Cloudflare’s setup guide](https://developers.cloudflare.com/email-service/get-started/send-emails/).
-3. Find your account ID in the [Cloudflare dashboard](https://dash.cloudflare.com/). Search for **Copy account ID**, or see [where to find it](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/).
-4. Under [API Tokens](https://dash.cloudflare.com/profile/api-tokens), create a custom token. Give it **Account → Email Sending → Edit** permission for that account only.
-5. Add these settings with your values.
-
-```dotenv
-EMAIL_PROVIDER=cloudflare
-EMAIL_FROM_ADDRESS=no-reply@your-domain.example
-EMAIL_FROM_NAME="Document Extraction"
-CLOUDFLARE_ACCOUNT_ID=your-account-id
-CLOUDFLARE_EMAIL_API_TOKEN=your-send-capable-token
-BETTER_AUTH_URL=https://documents.your-domain.example
-```
-
-6. Restart the app.
-7. Request a password reset for an inbox you control.
-8. Verify that the email arrives.
-
-`BETTER_AUTH_URL` must be accessible to the email recipient. Cloudflare delivery bypasses the PostgreSQL mail sink. Cloudflare acceptance does not guarantee delivery. Examine Cloudflare’s delivery logs if an email does not arrive. This configuration does not need a Cloudflare Worker.
+1. Add and verify a sending domain in [Cloudflare Email Service](https://developers.cloudflare.com/email-service/get-started/send-emails/) (domain must use Cloudflare DNS; no Worker needed).
+2. Grab your [Account ID](https://developers.cloudflare.com/fundamentals/account/find-account-and-zone-ids/) and create a scoped [API Token](https://dash.cloudflare.com/profile/api-tokens) with **Account → Email Sending → Edit** for that account only.
+3. Configure and restart:
+   ```dotenv
+   EMAIL_PROVIDER=cloudflare
+   EMAIL_FROM_ADDRESS=no-reply@your-domain.example
+   EMAIL_FROM_NAME="Document Extraction"
+   CLOUDFLARE_ACCOUNT_ID=your-account-id
+   CLOUDFLARE_EMAIL_API_TOKEN=your-send-capable-token
+   BETTER_AUTH_URL=https://documents.your-domain.example
+   ```
+4. Request a password reset to an inbox you own and confirm delivery (check Cloudflare's delivery logs if anything bounces).
 
 ### Require email verification
 
-By default, new accounts must verify their email before signing in:
+On by default (`AUTH_REQUIRE_EMAIL_VERIFICATION=true`). New accounts must click their verification link before signing in (unverified users get a fresh link if they try to sign in again). Don't set this to `false` on shared or invite-only installations — otherwise someone could register an invited or admin email they don't own.
 
-```dotenv
-AUTH_REQUIRE_EMAIL_VERIFICATION=true
-```
-
-With local email, use the `mail` command to retrieve verification links and give them to the account owners. Cloudflare delivery sends these links directly. An unverified account receives a new link when its owner tries to sign in. Existing signed-in sessions remain active. Operators who explicitly set `AUTH_REQUIRE_EMAIL_VERIFICATION=false` keep immediate sign-in and accept that someone could register an invited or admin address they do not control. Verification protects the email match used by invitations.
-
-Upgrades preserve explicit installation settings. Remove an explicit `false` or set it to `true` to enable verification on an existing installation.
+---
 
 ## Allow larger uploads
 
-The default upload limit is 10 MiB per file. To permit larger files, increase the file limit and the shared upload budget. The budget must hold at least one maximum-size file:
+The default max file size is **10 MiB**. To raise it, increase both the per-file limit and the shared in-flight upload budget (plus your reverse proxy's upload limit):
 
 ```dotenv
-MAX_SOURCE_FILE_BYTES=52428800         # 50 MiB per file
-SUBMISSION_MAX_RESERVED_BYTES=268435456 # 256 MiB shared between uploads in progress
+MAX_SOURCE_FILE_BYTES=52428800          # 50 MiB per file
+SUBMISSION_MAX_RESERVED_BYTES=268435456 # 256 MiB shared across active uploads
 ```
 
-A higher limit does not guarantee a file can be processed:
+Keep in mind that PDF inspection has a hard **32 MiB** cap (plus decoded-content bounds, so heavily compressed PDFs can still hit `pdf_source_file_limit_exceeded`), image preparation has its own memory cap, and your AI provider may enforce smaller payload limits.
 
-- PDF limits are fixed at 32 MiB per file, with additional limits on decoded content. A small, heavily compressed PDF can fail with `pdf_source_file_limit_exceeded`.
-- Separate memory limits apply when the app prepares images for the model.
-- Your model provider may have its own request size limit.
-
-If you use a reverse proxy, raise its upload limit too.
+---
 
 ## Keep original documents
 
-The installation bucket stores working Sources and uploads. By default, the app keeps extraction results, deletes working files after successful processing, and keeps failed working files for seven days. Set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` to let users view and download originals after processing. The setting affects new uploads. Existing originals remain until their Document or Workspace is deleted.
+By default, the app keeps extracted results, deletes working files right after successful extraction, and keeps failed working files for **7 days**.
 
-On an installed app, run `document-extraction storage configure` to change retention and whether to allow Workspace buckets. Both settings are shared in PostgreSQL and apply to new uploads on every machine without a restart. You can also change either setting with `config set`, including from a [source checkout](#how-settings-work).
+Set `SOURCE_ORIGINAL_RETENTION_ENABLED=true` (or run `document-extraction storage configure`) to keep original files in the installation bucket so users can view them side-by-side and download them later. Changes apply live to **new uploads** across all machines without restarting; existing originals stay until deleted.
 
-On first install or when upgrading from machine-local storage policy, migration seeds any missing values from the configuration of the machine running it. Run that migration from the machine whose policy you want to keep. After migration, PostgreSQL supplies both values and machines ignore copies in `config.env`, `.env` or the shell environment.
-
-Setup provisions RustFS or accepts an existing S3-compatible installation bucket. Configure it with the [installation data settings](#installation-data-and-secrets). The bucket needs versioning and Object Lock disabled, and the runtime needs permissions to list the bucket and read, write and delete objects. Credentials can rotate. Keep the endpoint, bucket, prefix and addressing style fixed while using this installation.
-
-Each machine keeps a 512 MiB reusable Source cache under `scratch/source-cache`. Workspace and Document deletions clear that Workspace's cache entries on connected machines. Each runtime clears its cache before serving and when its PostgreSQL event listener reconnects, so missed deletion notifications do not leave stale entries. Removing cached files causes any Sources still needed to be fetched from object storage. Working storage failures can prevent uploads and processing until the bucket returns. Existing results remain available.
+Each machine keeps a 512 MiB local cache under `scratch/source-cache` (automatically cleared on deletions, startup, and DB listener reconnects).
 
 ### Workspace buckets
 
-Workspace owners and admins can store their Workspace's originals in its own S3-compatible bucket, under **Workspaces → Original document storage**. A Workspace bucket holds that Workspace's new retained uploads, packet originals and Evaluation library saves. Working Sources and staging remain in the installation bucket.
+Workspace owners and admins can route their Workspace's retained originals (uploads, packet originals, and Evaluation library files) to their own S3-compatible bucket under **Workspaces → Original document storage** (working staging stays in the installation bucket):
 
-- Before saving, the app writes, reads, and deletes a small test file in the bucket. If a step fails, it saves nothing. The admin must confirm that the bucket uses neither object versioning nor Object Lock.
-- A changed endpoint, bucket, prefix, or addressing style affects new uploads only. Originals already saved stay in their earlier location and remain available until they are moved or deleted. Changing only the access keys keeps the location.
-- **Use default storage** sends new uploads back to installation storage. Originals in the Workspace bucket stay there and remain available.
-- Deleting a Document or Workspace deletes its originals from whichever bucket holds them. The app keeps each bucket's settings until it has deleted everything it stored there, even after the Workspace is gone.
-- Access keys are encrypted with `MODEL_CREDENTIAL_KEY` and never shown again. Include the private settings file in backups. Workspace buckets themselves are not part of application backups.
-- Endpoints on link-local or cloud metadata addresses, such as `169.254.169.254`, are refused. Private network addresses are allowed, so give the owner and admin roles only to people you trust.
-- If one Workspace's bucket is slow or unavailable, other Workspaces' uploads, downloads, and cleanup carry on.
-
-A Workspace bucket keeps new originals unless the Workspace turns off **Retain original documents**. `SOURCE_ORIGINAL_RETENTION_ENABLED` applies to installation storage only.
-
-To turn Workspace buckets off, set `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=false`. Saved Workspace buckets then take no new originals. New uploads use installation storage instead, and existing originals stay readable.
-
-With the default `SOURCE_ORIGINAL_RETENTION_ENABLED=false`, Workspaces can retain new originals by configuring their own bucket.
+- Saving validates write/read/delete with a small test file and requires confirming versioning and Object Lock are disabled.
+- Changing buckets only affects new uploads; existing originals stay readable from their old bucket until moved or deleted. Deleting a Document or Workspace cleans up whichever bucket holds its files.
+- Keys are encrypted with `MODEL_CREDENTIAL_KEY` and never shown again. Workspace buckets aren't included in `.dxa` backups — back them up separately.
+- Link-local / cloud metadata IPs (`169.254.169.254`, etc.) are blocked, while private network addresses are allowed — only make trusted people owners/admins.
+- A Workspace bucket retains new originals unless the Workspace disables **Retain original documents** (even when installation-wide `SOURCE_ORIGINAL_RETENTION_ENABLED=false`). To block Workspace buckets globally, set `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED=false`.
 
 ### Moving originals
 
-The same page shows how many originals each bucket holds. Owners and admins can move originals to the current destination, either the Workspace bucket or the installation bucket.
+On the same page, owners and admins can start a background move of existing originals (Documents, packets, children, and Evaluation library files) to the current destination bucket:
 
-- The move runs in the background, survives restarts and can be cancelled. Uploads, downloads and deletion keep working.
-- It covers Document, packet, packet child and Evaluation library originals. Documents still processing wait and are retried, up to six passes.
-- Each original is copied through the server, read back and compared by size and SHA-256. The Document is then pointed at the new copy, and the old copy is deleted by background cleanup about 10 minutes later. Providers may charge egress for data leaving the old bucket.
-- An unreachable bucket only holds back the originals in it. If the new location is unreachable, the move pauses and retries.
-- Emptied earlier Workspace buckets are forgotten automatically, along with their keys.
-- Moves share each bucket with uploads and downloads, so each takes at most two requests per bucket at once and four overall. They don't count against `SUBMISSION_MAX_CONCURRENCY`.
-- MCP clients can't start moves.
+- Survives restarts, can be cancelled, and doesn't block uploads/downloads/deletes (throttled to 2 requests per bucket / 4 total).
+- Copies through the server, verifies size + SHA-256, switches pointers, and cleans up old copies ~10 minutes later (watch for provider egress fees). Emptied legacy buckets and their keys are removed automatically.
+- MCP clients can't trigger moves.
+
+---
 
 ## Reference
 
@@ -230,141 +186,99 @@ The same page shows how many originals each bucket holds. Owners and admins can 
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` or `HOST` | Loopback for personal use. All interfaces for remote provisioning with a public URL. | Address the app listens on. `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` takes precedence. |
-| `PORT` | `8787` | Port the app listens on. |
-| `BETTER_AUTH_URL` | The app's own local address | The address people open in their browser. Used in email links and Google sign-in. Must be just an origin: no path, query, or login details. |
-| `DOCUMENT_EXTRACTION_STATE_DIR` | `.local/` in a source checkout | Where data is stored. The installer manages this for you. Use an absolute path. |
-| `DOCUMENT_EXTRACTION_ASSETS_DIR` | `frontend/dist/` in a source checkout | Where the built web app is. The installer manages this for you. |
-| `DOCUMENT_EXTRACTION_ADMIN_EMAILS` | Empty | Comma-separated emails that become Application admins **when their account is created**. Adding an email later does not promote an existing account; an existing admin can do that in the app. |
-| `AUTH_TRUSTED_ORIGINS` | Empty | Extra comma-separated browser addresses allowed to sign in, such as a development server. The app's own address is always allowed. Wildcards are not supported. |
-| `AUTH_TRUSTED_IP_HEADERS` | Empty | Header names a trusted proxy uses for the visitor's IP address. See [access from other machines](#access-from-other-machines). |
-| `DEV_API_ORIGIN` | `http://127.0.0.1:<PORT>` | Development only: where the Vite dev server forwards API requests. |
+| `DOCUMENT_EXTRACTION_LISTEN_ADDRESS` / `HOST` | Loopback (local) / all interfaces (remote provisioning) | Listen address (`DOCUMENT_EXTRACTION_LISTEN_ADDRESS` wins). |
+| `PORT` | `8787` | Listen port. |
+| `BETTER_AUTH_URL` | App's local URL | Public browser origin (scheme + host + optional port; no path/query). |
+| `DOCUMENT_EXTRACTION_STATE_DIR` | `.local/` (source) | Absolute path to data directory (must be a dedicated real folder — rejects `/`, `$HOME`, repo root, symlinks). |
+| `DOCUMENT_EXTRACTION_ASSETS_DIR` | `frontend/dist/` (source) | Path to built frontend assets. |
+| `DOCUMENT_EXTRACTION_ADMIN_EMAILS` | Empty | Comma-separated emails granted Application admin on **account creation** (also allowed to register in invite-only mode and create Workspaces). |
+| `AUTH_TRUSTED_ORIGINS` | Empty | Extra allowed sign-in origins (comma-separated, no wildcards; Vite `:5173` allowed locally). |
+| `AUTH_TRUSTED_IP_HEADERS` | Empty | Proxy client-IP header name(s). |
+| `DEV_API_ORIGIN` | `http://127.0.0.1:<PORT>` | Dev only: Vite proxy target. |
 
-Notes:
-
-- Browsers treat `localhost` and `127.0.0.1` as different addresses. Use one address consistently. Local installations automatically permit the usual Vite development addresses on port 5173.
-- Use a dedicated, real data folder. The app rejects the filesystem root, home folder, repository root, and symlinks. During startup, it restricts folder access to the owner.
-- Sign-in rate limits are always enabled. Too many attempts return HTTP 429 with `X-Retry-After` in seconds. Restarting the app resets these limits. IPv6 visitors share a limit within each `/64` network.
+*Notes:* Treat `localhost` and `127.0.0.1` as distinct origins. Sign-in rate limits are always on (HTTP `429` + `X-Retry-After`; IPv6 grouped by `/64`; resets on restart).
 
 ### Accounts and sign-in
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `AUTH_EMAIL_PASSWORD_ENABLED` | `true` | Allow email and password sign-in. |
-| `AUTH_GOOGLE_ENABLED` | `false` | Allow Google sign-in. Needs both Google settings below. |
-| `AUTH_SIGNUP_ENABLED` | `true` | `true`: open sign-up. `false`: invite-only sign-up for configured admin emails and pending, unexpired Workspace invitations; existing accounts need installation admin status, a pending invitation, or Workspace membership to sign in. |
-| `AUTH_REQUIRE_EMAIL_VERIFICATION` | `true` | Require people to confirm their email before signing in. |
-| `GOOGLE_CLIENT_ID` | Not set | Google OAuth client ID. |
-| `GOOGLE_CLIENT_SECRET` | Not set | Google OAuth client secret. Never sent to the browser. |
+| `AUTH_EMAIL_PASSWORD_ENABLED` | `true` | Allow email + password sign-in. |
+| `AUTH_GOOGLE_ENABLED` | `false` | Allow Google sign-in (needs both Google vars). |
+| `AUTH_SIGNUP_ENABLED` | `true` | `true` = open sign-up; `false` = invite-only (configured admin emails + pending Workspace invites only). |
+| `AUTH_REQUIRE_EMAIL_VERIFICATION` | `true` | Require email confirmation before sign-in. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Unset | Google OAuth credentials (supply both or neither). |
 
-Notes:
-
-- Enable at least one sign-in method. Supply both Google values or neither, even when Google sign-in is disabled.
-- In invite-only mode, only installation admins (Application admins or accounts whose emails are in `DOCUMENT_EXTRACTION_ADMIN_EMAILS`) can create Workspaces. Other accounts automatically accept pending invitations when they have no memberships, receive no personal Workspace, and cannot leave their last Workspace. Removing their last membership locks out existing sessions unless they still have a pending invitation. Listing an existing email grants installation access and Workspace creation without changing its Application admin role.
-- Without `AUTH_REQUIRE_EMAIL_VERIFICATION=true`, anyone who knows an admin or invited email address could register it first. Require email verification on shared installations.
-- The app has no built-in admin account or default password. Set `DOCUMENT_EXTRACTION_ADMIN_EMAILS` to allow those emails to register even in invite-only mode.
-- Passwords require at least eight characters, including an uppercase letter, a number, and a special character. Password reset links expire after one hour. A password change signs out the account’s other sessions.
-- Setup generates `BETTER_AUTH_SECRET` and saves it in the private settings file. Include that file in backups.
+*Notes:* At least one sign-in method must be enabled. There is no built-in default admin user or password. Passwords require ≥8 chars with an uppercase letter, number, and special character; reset links last 1 hour and password changes sign out other sessions. In invite-only mode, only installation admins can create Workspaces; non-admin invitees auto-accept pending invites, don't get a personal Workspace, and can't leave their last Workspace.
 
 ### Email
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `EMAIL_PROVIDER` | `local` | `local` captures email in PostgreSQL. `cloudflare` sends it. |
-| `EMAIL_FROM_ADDRESS` | `no-reply@example.com` (local only) | Sender address. With Cloudflare, it must be on your sending domain. |
-| `EMAIL_FROM_NAME` | `Document Extraction` | Sender name. |
-| `CLOUDFLARE_ACCOUNT_ID` | Not set | 32-character Cloudflare account ID. Required for Cloudflare. |
-| `CLOUDFLARE_EMAIL_API_TOKEN` | Not set | Cloudflare API token that can send email. Required for Cloudflare. |
-
-Set both Cloudflare values or neither, even with local email.
+| `EMAIL_PROVIDER` | `local` | `local` (capture in PostgreSQL) or `cloudflare`. |
+| `EMAIL_FROM_ADDRESS` | `no-reply@example.com` (local) | Sender address (must be on your Cloudflare sending domain when using Cloudflare). |
+| `EMAIL_FROM_NAME` | `Document Extraction` | Sender display name. |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN` | Unset | Required for Cloudflare (supply both or neither). |
 
 ### Uploads and extraction
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `MAX_SOURCE_FILE_BYTES` | 10 MiB (`10485760`) | Largest PDF, PNG, JPEG, or WebP file that can be uploaded. |
-| `MAX_JSON_REQUEST_BYTES` | 1 MiB (`1048576`) | Largest JSON request body (everything except file uploads). |
-| `SUBMISSION_MAX_CONCURRENCY` | `24` | How many uploads can be received at once. |
-| `SUBMISSION_MAX_RESERVED_BYTES` | 288 MiB (`301989888`) | Total space shared by uploads in progress. Must be at least `MAX_SOURCE_FILE_BYTES + 40960` (40 KiB of multipart overhead). |
-| `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` | 5 minutes (`300000`) | How long to wait for the model to answer. |
-| `EXTRACTION_RETRY_DELAY_MS` | `1000` | Wait before retrying after a temporary model failure. |
-| `EXTRACTION_MAX_CONCURRENCY` | CPU/RAM-derived | Initial local processing permits; provider waits release these permits. |
-| `EXTRACTION_MAX_CONCURRENCY_LIMIT` | CPU/RAM-derived | Maximum local permits when adaptive concurrency scales up. |
-| `GO_MODEL_CONCURRENCY` | `96`, or explicit `EXTRACTION_MAX_CONCURRENCY` | Independent maximum simultaneous model requests, from 1 to 4096. An explicit value also limits jobs waiting on the provider. Startup fails when the value, or its fallback, is outside that range. An empty value counts as unset. |
-| `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Scale the number of simultaneous extractions up or down with the machine's load. |
-| `EXTRACTION_MAX_BUFFERED` | `10000` | How many queued jobs are held in memory. All jobs are also stored in the database. |
+| `MAX_SOURCE_FILE_BYTES` | `10485760` (10 MiB) | Max uploaded PDF/PNG/JPEG/WebP size. |
+| `MAX_JSON_REQUEST_BYTES` | `1048576` (1 MiB) | Max JSON body size. |
+| `SUBMISSION_MAX_CONCURRENCY` | `24` | Max simultaneous incoming uploads. |
+| `SUBMISSION_MAX_RESERVED_BYTES` | `301989888` (288 MiB) | Shared in-flight upload byte budget (must be ≥ `MAX_SOURCE_FILE_BYTES + 40960`). |
+| `MODEL_GATEWAY_REQUEST_TIMEOUT_MS` | `300000` (5 min) | Per-request model gateway timeout. |
+| `EXTRACTION_RETRY_DELAY_MS` | `1000` | Initial retry wait after transient model errors. |
+| `EXTRACTION_MAX_CONCURRENCY`, `EXTRACTION_MAX_CONCURRENCY_LIMIT` | Derived from CPU/RAM | Initial and adaptive max local processing permits (released while waiting on providers). |
+| `GO_MODEL_CONCURRENCY` | `96` (or explicit `EXTRACTION_MAX_CONCURRENCY`) | Max simultaneous model HTTP requests (`1`–`4096`). Lower this to match your provider's rate limits. |
+| `EXTRACTION_ADAPTIVE_CONCURRENCY` | `true` | Dynamically scale concurrency with machine load. |
+| `EXTRACTION_MAX_BUFFERED` | `10000` | Queued jobs buffered in memory (all jobs persist in PostgreSQL). |
 
-Local processing permits default to the minimum of 16 per logical CPU, 256, and one per 128 MiB of physical RAM, with a minimum of one. Lower `GO_MODEL_CONCURRENCY` to match provider capacity. Jobs beyond the memory buffer stay queued in PostgreSQL. See the [Go processor controls](../backend-go/README.md#controls) for PDF workers and artifact and response budgets.
+See [Go processor controls](../backend-go/README.md#controls) for PDF worker counts and memory budgets.
 
-Some limits are fixed in the code rather than configurable:
+**Fixed built-in limits:**
 
-- Each document has at most three extraction attempts. Retry delays cannot exceed 60 seconds.
-- Automatic selection permits at most 100 matching templates and 64 KiB of candidate metadata. Narrow the tags if the scope exceeds these limits. Smart splitting assesses at most 128 selected PDF pages and creates at most 100 child Documents. Work above these limits stops with an actionable result. The app never silently truncates pages or candidates.
-- Split planning and each child classification have separate durable budgets. Each permits one initial assessment and at most two targeted reassessments. Separate bounds apply to transport retries.
-- PDF subsets, previews, and derived files use isolated, cancellable processing. Limits are four active operations, eight waiting operations, and 20 seconds per operation. Workers recycle after 128 operations, 384 MiB sampled RSS, or five seconds idle. An active worker is stopped at 1 GiB RSS. Derived PDFs are limited to 32 MiB each and 64 MiB in total. Previews are limited to 16 MiB. [Page-operation limits](../backend/src/lib/pdfPageOperations.ts)
-- The **Test** button times out after 30 seconds.
-- PDF pages sent as images are rendered with PDFium at up to 144 DPI and at most 2000 pixels on each side, with at most 64 MiB of lossless PNG images per document. Some providers reject larger edges in requests with more than 20 images.
-- PDF inspection permits 32 MiB, 10,000 pages and five seconds per validation. Eight inspections run concurrently and eight more can wait for up to five seconds. The pool reserves at most 64 MiB of Source bytes. Workers recycle after 2,048 operations, 128 MiB sampled RSS or five seconds idle. An active inspector is stopped at 256 MiB RSS. A full queue returns `503 pdf_validation_capacity_unavailable`. [Inspection limits](../backend/src/lib/pdfInspectionLimits.ts)
-- Excel exports: at most 500 documents and 32 MiB of results, with two exports running at a time.
+- Max **3 extraction attempts** per document (retry delay capped at 60s). **Test connection** times out at 30s.
+- Auto-selection: max **100** candidate templates and **64 KiB** candidate metadata. Smart splitting: max **128** selected PDF pages and **100** child documents. Split & classification each allow 1 initial pass + up to 2 targeted reassessments.
+- PDF rendering: up to **144 DPI**, **2000 px** max side, **64 MiB** lossless PNGs per document.
+- PDF inspection: **32 MiB**, **10,000 pages**, 5s timeout, 8 concurrent + 8 waiting (`503 pdf_validation_capacity_unavailable` when full; [limits](../backend/src/lib/pdfInspectionLimits.ts)).
+- PDF page operations (subsets/previews): 4 active + 8 waiting, 20s timeout, **32 MiB** per derived PDF / **64 MiB** total, **16 MiB** per preview ([limits](../backend/src/lib/pdfPageOperations.ts)).
+- Exports: max **500** documents, **32 MiB** of results, 2 concurrent exports.
 
 ### Resources and cleanup
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `LOCAL_CPU_LIMIT_RATIO` | `0.85` | CPU usage, as a fraction of the machine's capacity, above which the app slows down new work. |
-| `LOCAL_MEMORY_LIMIT_RATIO` | `0.8` | Memory usage, as a fraction of the machine's RAM, above which the app slows down new work. |
-| `MODEL_PREPARATION_MAX_BYTES` | 90% of the memory allowance | Memory set aside for preparing documents for the model. Can only be lowered. |
-| `MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES` | 4 MiB (`4194304`) | Uploads at least this size are refused while the operating system reports low memory. |
-| `LOCAL_DISK_RESERVE_BYTES` | 1 GiB (`1073741824`) | Free disk space to keep; uploads are refused below it. `0` turns this off. |
-| `SOURCE_RETENTION_SWEEP_INTERVAL_MS` | 1 hour (`3600000`) | How often uploaded files that are not kept as originals are cleaned up. |
-| `FAILED_SOURCE_RETENTION_MS` | 7 days (`604800000`) | How long to keep the uploaded file of a failed job when originals are not kept. `0` removes it at the next cleanup. |
-| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Installation-wide. Keep originals of new uploads in installation storage. `false` stops keeping new ones without removing existing ones. Workspace buckets are not affected. |
-| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Installation-wide. Let Workspace owners and admins keep their originals in their own S3-compatible bucket. See [Workspace buckets](#workspace-buckets). |
-| `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` | 2 minutes (`120000`) | How long to let active requests, uploads and processing finish after `SIGTERM`. Set the platform's termination grace period above this value. [Drain on scale-in](setup.md#drain-on-scale-in) |
-| `LOCAL_ANALYTICS_ENABLED` | `true` | Write privacy-filtered usage events to the installation database. |
+| `LOCAL_CPU_LIMIT_RATIO` | `0.85` | CPU fraction (0–1] above which new work throttles. |
+| `LOCAL_MEMORY_LIMIT_RATIO` | `0.8` | RAM fraction (0–1] above which new work throttles. |
+| `MODEL_PREPARATION_MAX_BYTES` | 90% of available memory budget | Cap for document preparation memory (can only be lowered). |
+| `MEMORY_PRESSURE_LARGE_SUBMISSION_BYTES` | `4194304` (4 MiB) | Reject uploads at or above this size under OS low-memory pressure. |
+| `LOCAL_DISK_RESERVE_BYTES` | `1073741824` (1 GiB) | Minimum free disk space before rejecting uploads (`0` disables). |
+| `SOURCE_RETENTION_SWEEP_INTERVAL_MS` | `3600000` (1 hour) | Cleanup sweep interval for unretained working files. |
+| `FAILED_SOURCE_RETENTION_MS` | `604800000` (7 days) | How long failed working files stay when retention is off (`0` = next sweep). |
+| `SOURCE_ORIGINAL_RETENTION_ENABLED` | `false` | Installation-wide: keep originals for new uploads in installation storage. |
+| `SOURCE_STORAGE_WORKSPACE_OVERRIDES_ENABLED` | `true` | Installation-wide: allow Workspace-owned S3 buckets. |
+| `DOCUMENT_EXTRACTION_DRAIN_TIMEOUT_MS` | `120000` (2 min) | Graceful drain time on `SIGTERM` ([details](setup.md#drain-on-scale-in)). |
+| `LOCAL_ANALYTICS_ENABLED` | `true` | Record privacy-filtered usage events in PostgreSQL. |
 
-Notes:
-
-- Ratios must be greater than 0 and no greater than 1. Other values must be positive whole numbers. The disk reserve and failed-file retention also permit 0.
-- Document preparation defaults to 90% of the memory allowance left after reserving resident memory for managed PostgreSQL and RustFS. Service CPU usage also counts towards the CPU limit. `/v1/health` reports `reservedForServicesBytes` and `serviceCpuRatio` under resource diagnostics. PostgreSQL receives RAM-based `shared_buffers`, `work_mem`, and `max_connections` settings during initialisation.
-- Without original retention, successful jobs lose their working files immediately. Failed jobs keep them for the retention period. The app keeps installation mail and analytics until deleted. Deleted PostgreSQL records can remain in write-ahead logs and backups until their retention periods expire.
+---
 
 ## Model settings are per Workspace
 
-Configure the AI model separately for each Workspace. An owner or admin sets its gateway URL, credential, and models under **Workspaces → Model gateway**. The Workspace rejects uploads until this configuration is complete.
+Each Workspace configures its own AI endpoint under **Workspaces → Model gateway** (owners and admins only; uploads are rejected until set up):
 
-After you save, the panel shows a summary. Select **Edit** to change the settings. The **Models** table shows each role’s model and declared capabilities: direct PDF input and structured output.
+- **Extraction** — Extraction jobs and Evaluations.
+- **Document classification & splitting** — Tag-based template selection and Smart splitting (inherits Extraction unless set to **Different model**; custom models don't fall back to Extraction on error).
+- **Template assistant** — Draft assistance, prompt suggestions, and Auto generate (inherits Extraction unless set to **Different model**).
 
-- **Extraction** runs Extraction jobs and Evaluations.
-- **Document classification & splitting** selects tag-matching Templates and identifies PDF boundaries, including targeted reassessments. It inherits Extraction settings unless you select **Different model**. A different model has its own direct PDF and structured-output settings. It shares the Workspace gateway, credential, and sequential-call policy. Failure of a custom model does not cause a fallback to Extraction.
-- **Template assistant** supplies assistance, suggested requests, and Auto generate. It inherits the extraction model unless you select **Different model**. A different model shares the gateway, credential, and call behavior, with its own capabilities. **Test** tests each distinct model.
+Custom role models share the Workspace gateway URL, encrypted API key, and sequential-call toggle, while keeping separate **Direct PDF input** and **Structured output** flags. **Test** verifies text connectivity to each distinct model — it does not verify image/PDF support or provider payload limits.
 
-The app encrypts model credentials with `MODEL_CREDENTIAL_KEY`. Include the private settings file in backups. Workspace admins can select any gateway address, including private network addresses. Give this role only to people you trust.
-
-Select model routes that support the required document input. Without Direct PDF input, each assessment sends selected pages as images in one request. Provider limits on image count, payload, context, or output can be lower than application limits. The app does not automatically batch requests to meet provider limits.
-
-A successful text-only connection test does not verify document capabilities. Configure a suitable Document classification & splitting model. If necessary, narrow the PDF page selection through the API.
+*Security note:* Workspace admins can point a gateway at any address (including private LAN IPs), so only assign owner/admin roles to trusted users.
 
 ## Workspace document processing
 
-Workspace owners and admins can change **Enable smart splitting** and **Exclude blank pages** under **Workspaces → Document processing**. These controls are immediately below Model gateway. Each toggle saves immediately and shows a notification. A failed save restores the previous value.
+Under **Workspaces → Document processing** (right below Model gateway), owners and admins can toggle **Enable smart splitting** and **Exclude blank pages** (both off by default; changes save immediately and apply to future uploads only).
 
-Both settings default to **off** for new and existing Workspaces. They apply to later browser uploads and API submissions. Each accepted item records its effective policy. Later changes do not alter accepted work. Uploads and requests cannot override the policy.
-
-Smart splitting identifies logical documents within PDFs. Image uploads continue to produce one document. API clients can supply PDF `pages` to limit source pages before processing. Browser uploads use all pages. Page selection does not override Workspace settings.
-
-With splitting disabled, the selected pages produce one extraction job. No blank pages are removed. With splitting enabled, blank pages remain unless **Exclude blank pages** is also enabled. Nonblank cover pages remain.
-
-With both settings enabled, a packet can complete as **No documents to extract**. This requires independent verification that every selected page is blank. The packet records exclusions and creates no child jobs.
-
-Automatic template selection has no enable/disable setting. Supply an explicit Template ID or one or more Template tags. Without an ID, the candidate pool includes templates that match **any** supplied tag. The classification model receives the document and candidate IDs, names, and descriptions. It does not receive field definitions or field guidance.
-
-An explicit ID takes priority and fixes the same Template version for all children. Splitting still runs. With tags, each child selects a template independently after splitting. No candidates or unresolved ambiguity eventually requires manual selection. You do not need to upload the file again.
-
-Held packets and documents keep the working source necessary for resolution, even with completed-original retention disabled. Each child Document owns a separate derived PDF. Deleting a child keeps its siblings and the packet original. Deleting a packet removes the group. Deleting a child does not redact its pages from a retained packet original.
-
-The browser shows a single-page upload or an accepted one-document split as a normal Document. It has its own results, download, and export. Multiple documents or unresolved packets use the packet overview. Deleting a Document created by a one-document split also deletes its hidden parent and original.
-
-One-page PDF uploads skip splitting and blank-page checks and create ordinary extraction jobs. The API exposes a packet for multi-page PDF uploads accepted with splitting enabled, even if only one page is selected. This includes one-child and all-blank results.
-
-Members can view effective settings under **Workspaces → Document processing**. Owners and admins can change the toggles. To resolve a held document, open it in **Documents**. Select a Template or confirm its page groups. See [Reviewing documents](../mkdocs/docs/usage/document-extraction.md#progress-and-review) for browser steps. See the [packet API](../mkdocs/docs/api/overview.md#document-packets-and-review) to poll progress from an integration.
+- Smart splitting splits multi-page PDFs into logical documents (images and 1-page PDFs skip splitting; API clients can pass `pages` to restrict input pages without overriding Workspace toggles).
+- Blank exclusion requires Smart splitting and only drops pages independently verified as blank (if every selected page is verified blank, the packet completes as **No documents to extract**).
+- Explicit template IDs pin one template version for every split child; tag-based selection classifies each child independently. Held items keep their working source until resolved in **Documents** ([browser guide](../mkdocs/docs/usage/document-extraction.md#progress-and-review) · [packet API](../mkdocs/docs/api/overview.md#document-packets-and-review)).

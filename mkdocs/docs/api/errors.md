@@ -1,6 +1,6 @@
 # Errors
 
-All errors use this structure:
+All API errors return the same JSON shape:
 
 ```json
 {
@@ -11,19 +11,19 @@ All errors use this structure:
 }
 ```
 
-Use the HTTP status and `error.code` in application logic. The `message` provides a human-readable explanation and can change.
+Branch on the HTTP status and `error.code` in code — `error.message` is for humans and may change over time.
 
-| Status | Usual meaning |
+| Status | Usual cause |
 | --- | --- |
-| `400` | The request is invalid. |
-| `401` | The request has no Workspace API key. |
-| `403` | The key is invalid or does not permit access to the Workspace. |
-| `404` | The route or resource does not exist. |
-| `409` | The request conflicts with current state. For example, the Workspace has no configured model. |
-| `413` | The request or export exceeds a size limit. |
-| `415` | The content type is incorrect. File uploads require multipart form data. |
-| `503` | The app is busy, starting, or stopping. Wait, then retry according to `Retry-After`. |
+| `400` | Invalid request body, multipart fields, filters, or unsupported file. |
+| `401` | Missing Workspace API key. |
+| `403` | Invalid key, wrong Workspace, or insufficient permission (e.g. searching by cost with an API key). |
+| `404` | Route or resource not found (or source not retained). |
+| `409` | State conflict — for example, no model configured for the Workspace, or tag name conflict. |
+| `413` | Request body or export exceeds size limits. |
+| `415` | Wrong `Content-Type` (file uploads must be `multipart/form-data`). |
+| `503` | Server is busy, starting up, or draining. Back off and retry using `Retry-After`. |
 
-Reading a failed job still returns `200`. Inspect its `error_code` and `error_message` for the failure.
+Note: reading a failed extraction job still returns HTTP `200` — check `status: "failed"` along with `error_code` and `error_message` on the job itself.
 
-See [Errors and limits](overview.md#errors-and-limits) for all error codes.
+Full list of codes: [Errors and limits](overview.md#errors-and-limits).
