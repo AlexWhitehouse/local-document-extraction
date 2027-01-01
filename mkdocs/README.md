@@ -2,7 +2,7 @@
 
 This folder holds the [MkDocs Material](https://squidfunk.github.io/mkdocs-material/) user and API docs (`docs/` for Markdown pages, `mkdocs.yml` for navigation).
 
-Preview locally:
+To preview locally, use Python 3.11 or newer.
 
 ```bash
 pip install -r mkdocs/requirements.txt

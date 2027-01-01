@@ -3,7 +3,18 @@ import { once } from "node:events";
 import { pipeline } from "node:stream/promises";
 import { managedProcessEnvironment, parseManagedProcessIdentity } from "../backend/src/localManagedServiceResources";
 
-export function processStatus(pid: number) {
+export function processStatus(pid: number, read = readProcessStatus) {
+  const current = read(pid);
+
+  // During exec or exit macOS ps can report only "(bash)" or "(bun)".
+  // Recheck argv once, without following the PID to a different process.
+  if (!current || current.exited || !/^\([^)]+\)$/.test(current.command)) return current;
+  const next = read(pid);
+
+  if (next?.startedAt === current.startedAt) return next;
+}
+
+function readProcessStatus(pid: number) {
   const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "stat=,lstart=,command="], {
     encoding: "utf8", env: managedProcessEnvironment,
   });

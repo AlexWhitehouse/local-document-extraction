@@ -38,6 +38,9 @@ Object.defineProperty(window, "matchMedia", {
   value: (query) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} }),
 });
 
+// Longer than the 1000 / 60 ms that jsdom waits before running a frame.
+const JSDOM_FRAME_MS = 17;
+
 const capturedDescriptors = [
   ...["fetch", "WebSocket", "URL"].map((key) => captureDescriptor(globalThis, key)),
   ...["localStorage", "sessionStorage", "location"].map((key) => captureDescriptor(window, key)),
@@ -54,7 +57,11 @@ afterEach(() => {
   clearStorage(window.localStorage);
   clearStorage(window.sessionStorage);
 
+  // jsdom queues its frames with the global setTimeout, so under fake timers a frame waits on the
+  // faked clock. Dropping it unrun stops requestAnimationFrame for every later test in the worker.
+  // Tests should leave restoring real timers to this hook.
   if (vi.isFakeTimers()) {
+    vi.advanceTimersByTime(JSDOM_FRAME_MS);
     vi.clearAllTimers();
     vi.useRealTimers();
   }

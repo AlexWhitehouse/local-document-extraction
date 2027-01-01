@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PDFDocument, rgb } from "pdf-lib";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import {
@@ -11,6 +14,74 @@ import {
   verifyPdfBlankPages,
 } from "./pdfPageOperations";
 import { pdfWithPageContent } from "../testing/pdfSourceFixtures";
+import { createWaitFor } from "../testing/waitFor";
+import { hasFilesystemErrorCode } from "../localStatePaths";
+
+const waitFor = createWaitFor({ intervalMs: 10, timeoutMs: 5_000 });
+
+async function withinDeadline<T>(work: Promise<T>, description: string) {
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(() => deadline.reject(new Error(`Timed out waiting for ${description}`)), 5_000);
+
+  try {
+    return await Promise.race([work, deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function blockedWorkerResult(
+  operations: ReturnType<typeof createPdfPageOperations>,
+  source: Uint8Array,
+  mode: "timeout" | "cancel",
+) {
+  const original = process.env.GO_PDF_WORKER_BINARY;
+  const directory = await mkdtemp(join(tmpdir(), "blocked-pdf-worker-"));
+  const binary = join(directory, "worker");
+  const pidFile = `${binary}.pid`;
+  const controller = new AbortController();
+  let cleanupPid: number | undefined;
+
+  try {
+    // exec keeps the recorded PID and leaves no child holding stdout open.
+    await writeFile(pidFile, "");
+    await writeFile(binary, '#!/bin/sh\nprintf "%s\\n" "$$" > "$0.pid" || exit 1\nexec /bin/sleep 30\n', { mode: 0o700 });
+    process.env.GO_PDF_WORKER_BINARY = binary;
+    // Observe rejection immediately, even if the worker fails before publishing its PID.
+    const running = Promise.allSettled([operations.materialize(source, [[1]], controller.signal)]);
+
+    const pid = await waitFor(async () => {
+      const record = await readFile(pidFile, "utf8");
+      const value = Number(record);
+
+      return /^[1-9]\d*\n$/.test(record) && value > 1 && value <= 2_147_483_647 ? value : null;
+    }, "the PDF worker PID");
+
+    cleanupPid = pid;
+
+    if (mode === "cancel") controller.abort();
+    const [result] = await withinDeadline(running, "the blocked PDF operation to settle");
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+
+    return result;
+  } catch (error) {
+    // close() drains active requests, so unblock the pipe first on failure.
+    if (cleanupPid === undefined) controller.abort();
+    else {
+      try {
+        process.kill(cleanupPid, "SIGKILL");
+      } catch (killError) {
+        if (!hasFilesystemErrorCode(killError, "ESRCH")) throw killError;
+      }
+    }
+
+    throw error;
+  } finally {
+    if (original === undefined) delete process.env.GO_PDF_WORKER_BINARY;
+    else process.env.GO_PDF_WORKER_BINARY = original;
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 async function fixture() {
   const pdf = await PDFDocument.create();
@@ -81,12 +152,19 @@ describe("isolated PDF page operations", () => {
   }, 30_000);
 
   it("kills timed-out processes and frees capacity", async () => {
-    const operations = createPdfPageOperations({ timeoutMs: 1 });
-    await expect(operations.materialize(await fixture(), [[1]])).rejects.toMatchObject({
-      code: "pdf_source_file_limit_exceeded",
-    });
-    expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
-  });
+    const operations = createPdfPageOperations({ timeoutMs: 2_000, maxConcurrent: 1 });
+
+    try {
+      const source = await fixture();
+      const result = await blockedWorkerResult(operations, source, "timeout");
+      expect(result).toMatchObject({ status: "rejected", reason: { code: "pdf_source_file_limit_exceeded" } });
+      expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
+      const [output] = await operations.materialize(source, [[1]]);
+      expect((await PDFDocument.load(output!)).getPageCount()).toBe(1);
+    } finally {
+      await withinDeadline(operations.close(), "the PDF pool to close");
+    }
+  }, 20_000);
 
   it("reports an unavailable worker as an operation failure, not an invalid PDF", async () => {
     const binary = process.env.GO_PDF_WORKER_BINARY;
@@ -168,16 +246,18 @@ describe("isolated PDF page operations", () => {
 
   it("cancels a running process and sanitizes malformed source errors", async () => {
     const operations = createPdfPageOperations();
-    const controller = new AbortController();
-    const running = operations.materialize(await fixture(), [[1]], controller.signal);
-    await Bun.sleep(1);
-    controller.abort();
-    await expect(running).rejects.toHaveProperty("name", "AbortError");
-    expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
-    await expect(operations.materialize(new TextEncoder().encode("private malformed source"), [[1]])).rejects.toThrow(
-      "PDF Source file could not be read",
-    );
-  });
+
+    try {
+      const result = await blockedWorkerResult(operations, await fixture(), "cancel");
+      expect(result).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+      expect(operations.diagnostics()).toMatchObject({ active: 0, queued: 0 });
+      await expect(operations.materialize(new TextEncoder().encode("private malformed source"), [[1]])).rejects.toThrow(
+        "PDF Source file could not be read",
+      );
+    } finally {
+      await withinDeadline(operations.close(), "the PDF pool to close");
+    }
+  }, 20_000);
 });
 
 it("recycles page workers after bounded use and retires them after malformed inputs", async () => {

@@ -132,6 +132,37 @@ test("SIGKILL releases the installation lock and closes the child process gate b
   });
 });
 
+test("process status rechecks a bare process name during exec and exit without following a reused PID", () => {
+  const gate = { pid: 123, startedAt: 100, exited: false, command: "(bash)" };
+  const server = { ...gate, command: "bun /app/backend/src/server.ts" };
+  const exiting = { ...gate, command: "(bun)" };
+
+  function observe(first: typeof gate, next: typeof gate | undefined) {
+    const samples = [first, next];
+
+    return processStatus(first.pid, () => samples.shift());
+  }
+
+  expect(observe(gate, server)).toEqual(server);
+  expect(observe(exiting, undefined)).toBeUndefined();
+  expect(observe(gate, { ...server, startedAt: 101 })).toBeUndefined();
+  expect(observe(gate, gate)).toEqual(gate);
+  expect(observe({ ...gate, command: "bun /other.ts" }, server)?.command).toBe("bun /other.ts");
+});
+
+test("a live PID with the recorded start time and a different server is refused", async () => {
+  await fixture(async (root) => {
+    const pid = process.pid;
+    const startedAt = processStatus(pid)?.startedAt;
+    expect(startedAt).toBeDefined();
+    await writeFile(join(root, "running.json"), JSON.stringify({ pid, startedAt, server: join(root, "other.ts") }));
+
+    await expect(runningInstallation(root)).rejects.toThrow(
+      "Saved process ID belongs to a different process; refusing to signal it. Inspect running.json.",
+    );
+  });
+});
+
 test("a second launcher adopts the process recorded before the first launcher died waiting for readiness", async () => {
   await fixture(async (directory) => {
     const { root, release, command } = await launcherFixture(directory);
