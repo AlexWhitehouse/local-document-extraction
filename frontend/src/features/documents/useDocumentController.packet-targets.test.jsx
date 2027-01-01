@@ -1,6 +1,6 @@
 import { deferred } from "../../test/appHarness.js";
 import { act, fireEvent, renderHook, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useDocumentController } from "./useDocumentController.js";
 
 const childJob = (id, pages) => ({
@@ -34,11 +34,6 @@ const packet = {
 };
 
 const failure = () => Object.assign(new Error("Temporary failure"), { status: 500 });
-
-afterEach(() => {
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-});
 
 async function setup({ route = {}, getDocument, documents = [] } = {}) {
   vi.useFakeTimers();
